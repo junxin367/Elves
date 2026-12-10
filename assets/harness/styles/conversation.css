@@ -1,0 +1,1673 @@
+/* Harness 会话正文流、Markdown、过程/工具/子代理卡、输入区 Composer、审批坞与多源引用样式（ARCH-007）。 */
+@layer features {
+/* 历史分页加载按钮锁宽 */
+.history-load.ui-button{min-width:128px}
+.messages{overflow:auto;flex:1;min-height:0;padding:26px var(--content-padding-end,24px) calc(26px + var(--messages-shrink-buffer,0px)) var(--content-padding-start,24px);scroll-behavior:auto;scrollbar-width:thin}.welcome{margin:22vh auto;text-align:center;color:var(--muted)}.welcome h1{color:var(--text);font-size:2rem;font-weight:500}.welcome small{font-size:0.85714rem}.empty-conversation{text-align:center;color:var(--muted);padding:12vh 16px}.turn{padding-bottom:24px}.message{padding:6px 0 20px}.user-message{display:flex;justify-content:flex-end}.user-bubble{max-width:85%;background:var(--user-message-bg);color:var(--user-message-text);border-radius:18px;padding:12px 18px;white-space:pre-wrap;line-height:1.8;overflow-wrap:anywhere}.agent-message{font-size:1rem;line-height:1.9;overflow-wrap:anywhere}.agent-message.commentary{color:var(--text-secondary);font-size:0.92857rem;padding-bottom:8px}.markdown p{margin:0 0 14px}.markdown h1,.markdown h2,.markdown h3{line-height:1.5;margin:22px 0 12px;font-size:1.35714rem}.markdown h1{font-size:1.71429rem}.markdown h3{font-size:1.14286rem}.markdown ul,.markdown ol{padding-left:24px;margin:8px 0 16px}.markdown li{padding:2px 0}.markdown blockquote{margin:14px 0;padding:4px 14px;border-left:3px solid var(--line);color:var(--muted)}.markdown a{color:var(--accent-text);text-decoration:underline;text-underline-offset:3px}.markdown code{font-family:"JetBrains Mono",Consolas,monospace;font-size:.88em;background:var(--code);padding:2px 5px;border-radius:4px}.markdown hr{border:0;border-top:1px solid var(--line);margin:20px 0}.code-block{border:1px solid var(--line);border-radius:10px;background:var(--code);overflow:hidden;margin:16px 0}.code-header{display:flex;justify-content:space-between;align-items:center;padding:7px 14px;border-bottom:1px solid var(--line);font-size:0.78571rem;color:var(--muted)}.copy-code{border:0;padding:2px 5px;font-size:0.78571rem}.code-block pre{margin:0;padding:16px;overflow:auto;line-height:1.65}.code-block pre code{background:none;padding:0}.table-scroll{overflow:auto;margin:16px 0}.markdown table{border-collapse:collapse;min-width:60%;font-size:0.85714rem}.markdown th,.markdown td{border:1px solid var(--line);padding:7px 12px;text-align:left}.markdown th{background:var(--side)}
+.tool-item{color:var(--muted);font-size:0.85714rem;margin:4px 0 12px;border:1px solid transparent;border-radius:8px}.tool-item[open]{border-color:var(--line);background:var(--side)}.tool-item summary{display:flex;gap:8px;align-items:center;cursor:pointer;list-style:none;padding:9px 10px}.tool-item summary strong{font-weight:500;white-space:nowrap}.tool-description{font-family:Consolas,monospace;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;min-width:0;font-size:0.78571rem}.tool-state{font-size:0.78571rem}.tool-item.failed{color:var(--danger)}.tool-output{white-space:pre-wrap;overflow:auto;overflow-wrap:anywhere;max-height:360px;padding:10px 14px;margin:0;font:.78571rem/1.75 Consolas,monospace}.turn-end{display:block;text-align:right}
+.composer-area{padding:14px var(--content-padding-end) calc(12px + var(--safe-area-bottom)) var(--content-padding-start);flex-shrink:0}.composer{border:1px solid var(--line);border-radius:18px;background:var(--side);padding:12px 15px;box-shadow:0 2px 8px #00000004}.composer .prompt-editor{font-size:var(--font-size);width:100%;height:100px;min-height:100px;max-height:var(--prompt-editor-max-height);overflow-y:hidden;background:transparent;border:0;padding:0 0 0 4px;line-height:1.7;white-space:pre-wrap;overflow-wrap:anywhere;caret-color:var(--text)}.composer .prompt-editor:focus{outline:0}.prompt-editor:empty::before,.prompt-editor.goal-only::after{content:attr(data-placeholder);color:var(--muted);pointer-events:none}.prompt-editor[aria-disabled=true]{opacity:.45;cursor:not-allowed}.inline-skill,.inline-goal,.inline-scheduled{display:inline-flex;align-items:baseline;gap:3px;max-width:100%;margin-right:.3em;color:var(--skill-mention-text,var(--skill-text,var(--skill)));font-weight:500;line-height:inherit;vertical-align:baseline;white-space:nowrap}.inline-skill-icon{display:inline-flex;align-self:center;width:14px;height:14px;align-items:center;justify-content:center;flex-shrink:0}.inline-skill-icon svg{width:100%;height:100%}.inline-skill-name{min-width:0;overflow:hidden;text-overflow:ellipsis}.composer-toolbar{display:flex;justify-content:space-between;align-items:center;gap:12px;margin-top:6px}.composer-toolbar>.muted{font-size:0.71429rem}.composer-toolbar>div{display:flex;align-items:center;gap:7px}.send-button{width:34px;height:34px;padding:0;border-radius:50%;font-size:22px}.stop-button{font-size:0.78571rem}.composer-toolbar .text-button{font-size:0.71429rem}.composer-note{display:block;text-align:center;font-size:0.71429rem;color:var(--muted);margin-top:9px}#model-settings[hidden],.model-settings[hidden]{display:none}#project-select{width:100%;margin-bottom:12px;font-size:0.85714rem}.approval-area{max-height:35vh;overflow:auto;padding:0 var(--content-padding-end) 0 var(--content-padding-start)}.approval-card{border:1px solid #d4b773;border-radius:12px;background:var(--side);padding:16px;margin-bottom:8px;font-size:0.85714rem}.approval-description{white-space:pre-wrap;overflow-wrap:anywhere;max-height:130px;overflow:auto;font:.78571rem/1.6 Consolas,monospace}.approval-actions{display:flex;flex-wrap:wrap;gap:8px}.approval-actions button{font-size:var(--control-font-size-md)}.question-label{display:flex;flex-direction:column;gap:8px;margin:12px 0;line-height:1.7}.question-options{display:flex;flex-wrap:wrap;gap:5px}.question-options button{font-size:0.78571rem}.pending-banner{font-size:0.78571rem;color:#926300;margin-bottom:9px;line-height:1.8}
+@media(prefers-color-scheme:dark){.approval-card{border-color:#615031}}
+@media(max-width:760px){.messages{padding:22px 18px calc(22px + var(--messages-shrink-buffer,0px))}.composer-area{padding:10px 12px calc(10px + var(--safe-area-bottom))}.approval-area{padding:0 12px}.user-bubble{max-width:95%;font-size:0.92857rem}.agent-message{font-size:0.92857rem}.composer-note{font-size:0.64286rem}.welcome{margin:16vh auto}.welcome h1{font-size:1.71429rem}}
+/* AGY 原生最终提示沿用普通回复字号与颜色；保留原文换行，长错误与时区在窄屏正常折行。 */
+.native-turn-error-text{white-space:pre-wrap;overflow-wrap:anywhere}
+/* 用户要求输入区上内边距为 4px，下内边距至少 20px 并叠加底部安全区（使底栏 20px 额度/统计行完全高于透明导航栏）；桌面和手机共用，两侧留白沿用各自规则。 */
+.composer-area{padding-top:4px;padding-bottom:calc(20px + var(--safe-area-bottom))}
+/* 用户要求编辑框内“定时发送”标签支持点击修改时间且鼠标 hover 显示对应可点击效果；
+ * 遵循 DESIGN.md 第 43/44/45 条：可用态显示手型光标与文字下划线反馈，编辑框禁用态显示 not-allowed 且不显示悬停反馈；
+ * 不改变行内标签高度、字号、基线或间距，避免输入区布局跳动。 */
+.inline-scheduled{cursor:pointer}
+.prompt-editor:not([aria-disabled=true]) .inline-scheduled:hover>.inline-skill-name{text-decoration:underline;text-underline-offset:3px}
+.prompt-editor[aria-disabled=true] .inline-scheduled{cursor:not-allowed}
+/* 用户要求参考 Codex App 优化编辑区与用户气泡 Skill 标签：
+ * 1) Codex 插入 Skill 已自动补真实尾空格，.inline-skill 去掉固定 .3em 假间距（.inline-goal/.inline-scheduled 保持原间距）；
+ * 2) 具真实文件路径的 Skill 标签在可用态呈现手型光标，悬停显示虚线下划线，点击打开 SKILL.md；编辑框禁用态显示 not-allowed 且无悬停反馈；
+ * 3) 不改变行内标签高度、字号或基线，遵循 DESIGN.md 第 14/43/44/45/46 条。 */
+.inline-skill{margin-right:0}
+/* 纯 ProseMirror 会话编辑区样式（对照 Codex App 26.1120.6357.0）：
+ * - 段落无外边距且保持 1.7em 行高，视觉高度与原单层输入框一致；
+ * - 原子节点在编辑区内禁用内部文本选中（user-select:none），关闭默认节点蓝框，
+ *   跨选时通过 Decoration 属性 data-composer-inline-atom-selected 呈现高对比无缝反色；
+ * - 未解析 Skill（path 为空）呈现淡灰半透明降级态。 */
+.prompt-editor.ProseMirror{position:relative;word-wrap:break-word;white-space:pre-wrap;white-space:break-spaces;-webkit-font-variant-ligatures:none;font-variant-ligatures:none;font-feature-settings:"liga" 0}
+.prompt-editor.ProseMirror>p{margin:0;min-height:1.7em}
+/* 空态占位符左侧偏移 4px，与 .composer .prompt-editor 的 padding-left:4px 保持对齐，防止光标与占位文字错位。 */
+.prompt-editor.ProseMirror.is-empty::before{content:attr(data-placeholder);position:absolute;top:0;left:4px;right:0;color:var(--muted);pointer-events:none}
+.prompt-editor.ProseMirror.goal-only::after{content:none}
+.prompt-editor.ProseMirror .prompt-inline-placeholder{color:var(--muted);pointer-events:none;user-select:none;-webkit-user-select:none}
+.prompt-editor.ProseMirror .ProseMirror-selectednode{outline:none}
+.prompt-editor.ProseMirror .inline-skill,.prompt-editor.ProseMirror .inline-file,.prompt-editor.ProseMirror .inline-quote,.prompt-editor.ProseMirror .inline-goal,.prompt-editor.ProseMirror .inline-scheduled{user-select:none;-webkit-user-select:none}
+.prompt-editor.ProseMirror [data-composer-inline-atom-selected]{color:var(--text);background:color-mix(in srgb,var(--text) 12%,transparent);border-radius:3px}
+.prompt-editor.ProseMirror.ProseMirror-focused [data-composer-inline-atom-selected]{color:var(--text);background:color-mix(in srgb,var(--skill-mention-text,var(--accent-indicator,var(--skill-text))) 28%,transparent);border-radius:3px}
+.prompt-editor.ProseMirror.ProseMirror-focused .inline-file[data-composer-inline-atom-selected]{color:var(--text);background:color-mix(in srgb,var(--file-mention-text) 28%,transparent);border-radius:3px}
+.prompt-editor.ProseMirror.ProseMirror-focused .inline-quote[data-composer-inline-atom-selected]{color:var(--text);border-color:color-mix(in srgb,var(--accent-indicator) 62%,var(--line));background:color-mix(in srgb,var(--accent-indicator) 22%,var(--composer-bg));border-radius:6px}
+.prompt-editor.ProseMirror [data-composer-inline-atom-selected]::selection,.prompt-editor.ProseMirror [data-composer-inline-atom-selected] *::selection{background:transparent}
+.prompt-editor.ProseMirror .inline-skill[data-skill-unresolved=true]{background:color-mix(in srgb,var(--text) 6%,transparent);color:var(--muted);opacity:.72;border-radius:4px;padding:0 4px}
+.prompt-editor:not([aria-disabled=true]) .inline-skill[data-skill-openable=true],.message-skill[data-skill-interactive=true]{cursor:pointer}
+.prompt-editor[aria-disabled=true] .inline-skill[data-skill-openable=true]{cursor:not-allowed}
+/* 用户拍板方案 A（2026-12-08）+ 用户要求（2026-12-09 统一行内引用宽度）：
+ * 编辑区 .inline-file 与已发送气泡 .message-file-mention 采用青绿无底框同款样式（视觉 100% 一致），
+ * 桌面端最大宽度统一收紧为 200px（与已发送顶部引用胶囊、文件胶囊对齐），手机 <=760px 收紧至 140px；
+ * 气泡内必须使用不含 100% 百分比的确定长度 min(200px, calc(100vw - 84px))，避免 Chromium 在 shrink-to-fit .user-bubble
+ * 计算固有最大宽度时将 min(100%, ...) 视为 none 而把气泡宽度误撑大至未截断全文长度；编辑框内另以 min(100%, 200px) 适配窄侧栏。 */
+.inline-file,.message-file-mention,.markdown a.message-file-mention{display:inline-flex;align-items:baseline;gap:3px;max-width:min(200px,calc(100vw - 84px));margin-right:0;color:var(--file-mention-text);font-family:var(--code-font-family,Consolas,"SFMono-Regular",ui-monospace,monospace);font-size:.92em;font-weight:500;line-height:inherit;vertical-align:baseline;white-space:nowrap;text-decoration:none}
+.markdown a.message-file-mention:hover{color:var(--file-mention-text);text-decoration:none}
+.inline-file-icon{display:inline-flex;align-self:center;width:14px;height:14px;align-items:center;justify-content:center;flex-shrink:0}
+.inline-file-icon svg{width:100%;height:100%}
+.inline-file-name{min-width:0;overflow:hidden;text-overflow:ellipsis}
+.inline-file-dir-prefix{opacity:.72;font-weight:400}
+.inline-file[data-file-mention-unresolved=true],.message-file-mention[data-file-mention-unresolved=true],.markdown a.message-file-mention[data-file-mention-unresolved=true],.markdown a.message-file-mention[data-file-mention-unresolved=true]:hover{background:color-mix(in srgb,var(--text) 6%,transparent);color:var(--muted);opacity:.72;border-radius:4px;padding:0 4px;cursor:default;text-decoration:none}
+.inline-file[data-file-mention-unresolved=true]>.inline-file-name,.message-file-mention[data-file-mention-unresolved=true]>.inline-file-name{text-decoration:line-through}
+.prompt-editor:not([aria-disabled=true]) .inline-file:not([data-file-mention-unresolved=true]),.message-file-mention:not([data-file-mention-unresolved=true]){cursor:pointer}
+.prompt-editor[aria-disabled=true] .inline-file{cursor:not-allowed}
+/* 用户要求（2026-12-09）：短内容引用（无路径、单行、<=60 字符）直接内联在编辑信息正文与已发送气泡中，
+ * 视觉与顶部 .quote-pill 同源但按单行正文行高收紧为 22px 高度 + 6px 圆角紧凑胶囊，左右 2px 留白避免粘连文字；
+ * 因不含 × 关闭钮，桌面端最大宽度收紧至 200px 与已发送顶部引用胶囊/文件胶囊保持一致、手机 <=760px 收紧至 140px，
+ * 并用不含 100% 的确定宽度 min(200px, calc(100vw - 84px)) 防止 shrink-to-fit .user-bubble 被未截断文本撑宽（同步核对底部 @media 断点）。 */
+.inline-quote,.message-inline-quote{display:inline-flex;align-items:center;gap:4px;max-width:min(200px,calc(100vw - 84px));min-width:0;height:22px;margin:0 2px;padding:0 7px 0 6px;border:1px solid var(--line);border-radius:6px;background:color-mix(in srgb,var(--text) 5%,var(--composer-bg));color:var(--text);font-size:var(--control-font-size-sm);font-weight:500;line-height:1;vertical-align:-0.2em;white-space:nowrap;transition:border-color 120ms ease,background-color 120ms ease}
+.prompt-editor .inline-file,.prompt-editor .inline-quote{max-width:min(100%,200px)}
+.user-bubble .message-inline-quote{background:color-mix(in srgb,var(--text) 7%,transparent);border-color:color-mix(in srgb,var(--text) 16%,transparent)}
+.inline-quote-icon{display:inline-flex;align-items:center;justify-content:center;width:14px;height:14px;flex:0 0 14px;color:var(--muted)}
+.inline-quote-icon svg{width:100%;height:100%}
+.inline-quote[data-kind="code"] .inline-quote-icon,.message-inline-quote[data-kind="code"] .inline-quote-icon{color:var(--accent-text)}
+.inline-quote[data-role="error"] .inline-quote-icon,.message-inline-quote[data-role="error"] .inline-quote-icon{color:var(--danger-text)}
+.inline-quote-label{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.inline-quote-label.is-mono{font-family:var(--code-font-family,Consolas,"SFMono-Regular",ui-monospace,monospace);font-size:.95em}
+.prompt-editor:not([aria-disabled=true]) .inline-quote,.message-inline-quote{cursor:pointer}
+.prompt-editor[aria-disabled=true] .inline-quote{cursor:not-allowed;opacity:.68}
+.inline-quote.is-previewing{border-color:color-mix(in srgb,var(--accent-indicator) 52%,var(--line));background:var(--hover)}
+:root:not([data-input-modality="pointer"]) .message-inline-quote:focus-visible{outline:1px solid var(--focus-ring);outline-offset:-1px}
+@media(hover:hover){
+  .prompt-editor:not([aria-disabled=true]) .inline-quote:hover,.message-inline-quote:hover{border-color:color-mix(in srgb,var(--text) 24%,var(--line));background:color-mix(in srgb,var(--text) 9%,var(--composer-bg))}
+  .user-bubble .message-inline-quote:hover{border-color:color-mix(in srgb,var(--text) 28%,transparent);background:color-mix(in srgb,var(--text) 12%,transparent)}
+  .prompt-editor:not([aria-disabled=true]) .inline-skill[data-skill-openable=true]:hover>.inline-skill-name,
+  .message-skill[data-skill-interactive=true]:hover>.inline-skill-name{text-decoration:underline dashed .5px currentColor;text-underline-offset:2px}
+  .prompt-editor:not([aria-disabled=true]) .inline-file:not([data-file-mention-unresolved=true]):hover>.inline-file-name,
+  .message-file-mention:not([data-file-mention-unresolved=true]):hover>.inline-file-name,
+  .markdown a.message-file-mention:not([data-file-mention-unresolved=true]):hover>.inline-file-name{text-decoration:underline dashed .5px currentColor;text-underline-offset:2px}
+}
+/* 用户指定（2026-12-10）：会话编辑区上下、左右内边距均为 6px，外框圆角 18px，文字区 .prompt-editor 左侧保留 4px 内边距（0 0 0 4px），
+ * 桌面与手机共用；空态占位符 left:4px、过期提示 .side-thread-expired-banner 等高计算、占用横幅及审批紧凑态圆角须同步核对。 */
+.composer{position:relative;border-radius:18px;background:var(--composer-bg,var(--side));padding:6px 6px;transition:border-color .2s ease-out,box-shadow .2s ease-out}
+/* 用户要求当前会话存在后台任务时，对应编辑框增加强调色发光描边，与右上角会话菜单任务提示同源联动。
+ * 保持 1px 边框宽度不变，不影响输入框高度及过期提示等高计算；外发光半径控制在 10px 内，保证桌面与手机 12px 留白均不被裁切。 */
+.composer.has-background-tasks{
+  border-color:color-mix(in srgb,var(--accent-indicator) 82%,var(--line));
+  box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--accent-indicator) 22%,transparent),
+    0 0 0 1px color-mix(in srgb,var(--accent-indicator) 32%,transparent),
+    0 0 10px color-mix(in srgb,var(--accent-indicator) 38%,transparent),
+    0 2px 8px #00000004
+}
+@media(prefers-reduced-motion:reduce){.composer{transition:none}}
+/* 用户要求 PC 会话编辑区减少 20px：桌面初始高度由 100px 调整为 80px；
+ * resizeComposerInput 按 min-height 自动增高，手机沿用下方独立的 80px 规则。 */
+@media(min-width:761px){.composer .prompt-editor{height:80px;min-height:80px}}
+.composer-anchor{position:relative;min-width:0}
+/* 用户要求占用提示在原输入框位置就地替换：复用 .composer-area/.composer-anchor 的底部布局、宽度与边距；只保留重试，不另做浮层或分叉入口。 */
+.thread-ownership-banner{display:flex;align-items:center;gap:12px;min-width:0;min-height:76px;padding:16px 20px;border:1px solid var(--line);border-radius:18px;background:var(--composer-bg,var(--side));color:var(--text)}
+.thread-ownership-banner>.thread-ownership-copy{display:flex;flex:1;flex-direction:column;gap:4px;min-width:0;line-height:1.5;overflow-wrap:anywhere}
+.thread-ownership-banner strong{font-size:1rem;font-weight:600}
+.thread-ownership-copy>span{font-size:.85714rem;color:var(--muted)}
+#thread-ownership-icon,.thread-ownership-icon{display:flex;flex-shrink:0}
+#thread-ownership-icon>.ui-icon,.thread-ownership-icon>.ui-icon{width:20px;height:20px}
+.thread-ownership-actions{display:flex;flex-shrink:0;align-items:center;gap:8px;border-inline-start:1px solid var(--line);padding-inline-start:12px}
+.thread-ownership-actions>.text-button{min-width:64px;min-height:32px;font-size:var(--control-font-size-sm);white-space:nowrap}
+/* 用户要求“关闭其他占用”并排在重试右侧：会结束别的应用的进程，用危险语义色；进入“关闭中…”时保持原宽度（6 个汉字 + 左右各 9px 内边距）。 */
+.thread-ownership-actions>.text-button.danger-text{color:var(--danger);min-width:calc(6em + 18px)}
+.composer-anchor:has(.thread-ownership-banner:not([hidden]))>.composer-metrics{display:none}
+@media(max-width:760px){.thread-ownership-banner{gap:8px;padding:12px;border-radius:18px}.thread-ownership-actions{padding-inline-start:8px}.thread-ownership-actions>.text-button{min-width:56px}}
+/* 用户确认额度放在输入框下方现有空位：20px 高度复用 .composer-area 已有的至少 20px 下边距。
+ * 绝对定位不参与布局，禁止为额度增加 margin/padding/行高或移动输入框；右侧保持原内侧对齐。 */
+/* 用户要求额度底栏只显示“5h xx%  7d xx%”：去掉中间圆点，且 5h 前不得显示“剩余”“上次记录”或任何描述词；
+ * 单项名称与百分比保持 5px 间距，不改变底行高度或右侧对齐。 */
+.composer-anchor>.claude-usage{position:absolute;top:100%;right:12px;display:flex;align-items:center;justify-content:flex-end;gap:5px;max-width:calc(100% - 24px);height:20px;min-height:0;margin:0;padding:0 2px;border:0;border-radius:0;background:transparent;color:var(--text);font:inherit;font-size:calc(var(--font-size)*.785714);font-variant-numeric:tabular-nums;line-height:20px;white-space:nowrap;cursor:pointer}
+.composer-anchor>.claude-usage:is(:hover,:active,[aria-expanded=true]){background:transparent}
+/* 用户确认“48tk/s 本轮 20步 1m 总 5m”放在输入框外侧左下方，与右侧额度共用既有 20px 空位。
+ * 12px 内侧对齐、.785714 × 默认 14px = 11px 字号与额度一致；方案 1 仅保留左侧 2px 内边距（右侧收至 0）并配 2px 防撞缝（文字间最小 4px），
+ * 极端超长溢出时仅对单行统计追加 10px 透明 mask-image 柔和渐隐，不叠加纯色遮底、完整兼容自定义背景图片。
+ * 用户要求 Token 统计弹窗改为点击出现、去除 hover 出现逻辑，入口按 DESIGN.md 第 43 条使用 pointer 光标。 */
+.composer-anchor>.composer-metrics{position:absolute;top:100%;left:12px;display:inline-flex;align-items:center;gap:10px;max-width:calc(100% - 24px - var(--composer-quota-width,0px));height:20px;margin:0;padding:0 0 0 2px;color:var(--text);font-size:calc(var(--font-size)*.785714);font-variant-numeric:tabular-nums;line-height:20px;white-space:nowrap;overflow:hidden;cursor:pointer}
+.composer-anchor>.composer-metrics[data-overflow=true]{-webkit-mask-image:linear-gradient(to right,#000 calc(100% - 10px),transparent);mask-image:linear-gradient(to right,#000 calc(100% - 10px),transparent)}
+.composer-metric-group{display:inline-flex;align-items:center;flex:0 0 auto;white-space:pre}
+/* 用户要求底栏数值增大向上滚、减小向下滚；只动画数字，不改变已有 20px 底行、字号和左右位置。 */
+.composer-metric-number{position:relative;display:inline-flex;line-height:1em;font-variant-numeric:tabular-nums}
+.composer-metric-animating>.composer-metric-value{color:transparent}
+.composer-metric-rolling{position:absolute;inset:0;display:inline-flex;align-items:center;pointer-events:none}
+.composer-metric-character{display:inline-block;height:1em;line-height:1em;white-space:pre}
+.composer-metric-character::before{content:attr(data-character)}
+.composer-metric-character[data-character=""]::before{content:none}
+.composer-metric-digit{width:1ch;overflow:hidden}
+.composer-metric-track{display:block;line-height:1em;will-change:transform}
+.composer-metric-track::before{content:attr(data-digits);display:block;white-space:pre;line-height:1em}
+@media(prefers-reduced-motion:reduce){.composer-metric-animating>.composer-metric-value{color:inherit}.composer-metric-rolling{display:none}}
+@media(max-width:760px){.composer-anchor>.composer-metrics{gap:7px}}
+/* 用户要求侧边底栏显示完整统计：窄侧栏按组折行；单行仍占用原有的 20px 底部空间。 */
+.conversation-pane--side .composer-area:has(.composer-metrics:not([hidden])),
+.workspace.related-session-view .composer-area:has(.composer-metrics:not([hidden])){
+  padding-bottom:var(--safe-area-bottom)
+}
+.conversation-pane--side .composer-anchor>.composer-metrics,
+.workspace.related-session-view .composer-anchor>.composer-metrics{
+  position:static;display:flex;flex-wrap:wrap;gap:0 7px;max-width:none;height:auto;min-height:20px;padding-inline:14px;overflow:visible
+}
+/* 与左侧 .composer-metric-group 对齐：接入 .composer-metric-number 逐位滚动后保持 20px 底行内垂直居中。 */
+.claude-usage-window{display:inline-flex;align-items:center;gap:5px}
+.claude-usage-percent{display:inline-flex;align-items:center;font-weight:400}
+.claude-usage-tooltip.ui-popup{display:block;gap:0;padding:14px;border-color:var(--menu-divider,var(--line));border-radius:10px;background:var(--control-bg,var(--side));color:var(--text);font-size:12px;line-height:1.5;overflow:auto}
+/* 用户要求账号邮箱默认脱敏、眼睛紧跟账号；订阅等级固定在行右侧，过长邮箱省略，title 只包含当前显示版本。 */
+.claude-usage-title{display:flex;align-items:center;gap:8px;margin-bottom:12px;font-size:13px;font-weight:600;white-space:nowrap}
+.claude-usage-title-text{min-width:0;flex:0 1 auto;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+/* 等级通过自动左边距保持在行右侧，不再把紧跟账号的眼睛挤到末尾；320px 弹层和手机字号保持不变。 */
+.claude-usage-subscription{display:inline-block;flex:0 1 auto;min-width:0;max-width:128px;height:20px;margin-left:auto;padding:0 6px;border:1px solid color-mix(in srgb,#ad83e7 45%,transparent);border-radius:6px;background:color-mix(in srgb,#ad83e7 15%,transparent);color:color-mix(in srgb,#ad83e7 65%,var(--text));font-size:11px;font-weight:600;line-height:18px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+/* 用户指定眼睛开关紧跟账号文本；使用现有 eye/eyeOff 图标，不增加文字按钮。 */
+.claude-usage-account-toggle{display:inline-grid;place-items:center;flex:0 0 24px;width:24px;height:20px;padding:0;border:0;border-radius:4px;background:transparent;color:var(--muted);cursor:pointer}
+.claude-usage-account-toggle:is(:hover,:active){background:var(--control-hover);color:var(--text)}
+.claude-usage-account-toggle>.ui-icon{width:14px;height:14px}
+/* Antigravity 双模型分组（Gemini / Claude · GPT）紧凑切换条，保持 320px 弹层宽度不变。 */
+.claude-usage-groups{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:4px;margin-bottom:12px;padding:2px;border-radius:7px;background:color-mix(in srgb,var(--text) 7%,transparent)}
+.claude-usage-group-tab{height:24px;min-width:0;padding:0 8px;border:0;border-radius:5px;background:transparent;color:var(--muted);font-size:11px;font-weight:500;line-height:24px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;cursor:pointer}
+.claude-usage-group-tab:hover{color:var(--text)}
+.claude-usage-group-tab[aria-selected=true]{background:var(--control-bg,var(--side));color:var(--text);font-weight:600;box-shadow:0 1px 2px #0002}
+.claude-usage-section+.claude-usage-section{margin-top:16px}
+.claude-usage-detail-row{display:flex;align-items:center;justify-content:space-between;gap:12px;white-space:nowrap;font-variant-numeric:tabular-nums}
+.claude-usage-remaining{font-size:11px}
+.claude-usage-track{height:3px;margin-top:6px;overflow:hidden;border-radius:2px;background:color-mix(in srgb,var(--text) 18%,transparent)}
+.claude-usage-fill{height:100%;background:color-mix(in srgb,var(--text) 70%,transparent)}
+/* 用户要求弹层固定 320px，数字、预测及右侧重置时间保持一行，手机不缩字号；
+ * 重置时间通过 margin-left:auto 固定在右侧，即使左侧额度预测为空也保持靠右，不再按内容撑宽。 */
+.claude-usage-metrics{display:flex;align-items:center;justify-content:space-between;column-gap:12px;margin-top:8px;font-size:11px;font-variant-numeric:tabular-nums;color:color-mix(in srgb,var(--text) 75%,var(--muted));white-space:nowrap}
+.claude-usage-stats{display:flex;align-items:center;gap:10px;min-width:0}
+.claude-usage-metric{display:inline-flex;align-items:center;gap:4px}
+/* 用户要求“使用额度”和“预测额度”的文字恢复 11px，对应图标调整为 12px。 */
+.claude-usage-metric>.ui-icon{display:inline-flex;align-items:center;justify-content:center;flex:0 0 12px;width:12px;height:12px;padding:0;border-radius:4px}
+/* 用户参考图：消耗为蓝色折线，预测为紫色上升箭头，均保留淡色圆角底。 */
+.claude-usage-consumed>.ui-icon{color:#4998e3;background:color-mix(in srgb,#4998e3 16%,transparent)}
+.claude-usage-forecast>.ui-icon{color:#ae86e8;background:color-mix(in srgb,#ae86e8 16%,transparent)}
+.claude-usage-metric>.ui-icon svg{width:12px;height:12px;stroke-width:1.8}
+.claude-usage-slash,.claude-usage-reset{color:var(--muted)}
+.claude-usage-reset{margin:0 0 0 auto;flex:0 0 auto;font-size:11px;text-align:right}
+/* 用户要求（2026-12-07）：问答与审批弹层贴近输入栏，间隔固定 3px，与 composer-rules.js fitFloatingApprovalArea 同步。 */
+.composer-anchor>.approval-area{position:absolute;left:0;right:0;bottom:calc(100% + 3px + var(--approval-lift,0px));z-index:10;max-height:min(35dvh,var(--approval-available-height,35dvh));padding:0;overflow:auto;overscroll-behavior:contain;scrollbar-width:thin;border-radius:12px;background:var(--side);box-shadow:0 8px 28px #0002}
+.composer-anchor>.approval-area:empty{display:none}
+.approval-area>.approval-card:last-child{margin-bottom:0}
+.composer-input-content{min-width:0}
+@media(max-width:760px){
+  .composer .prompt-editor{height:80px;min-height:80px}
+  .composer-input{display:grid;grid-template-rows:minmax(0,var(--composer-rows,1fr));opacity:var(--composer-reveal,1);transition:grid-template-rows .18s ease-out,opacity .18s ease-out}
+  .composer-input-content{min-height:0;overflow:hidden}
+  .composer-input-content>.composer-attachments{padding-top:var(--composer-attachment-pad,5px)}
+  .composer-toolbar{margin-top:var(--composer-toolbar-gap,6px)}
+}
+.composer-context{--composer-context-row-height:max(34px,calc(1.4rem + 8px));display:flex;flex-direction:column;max-height:min(32dvh,260px);overflow:auto;overscroll-behavior:contain;scrollbar-width:thin}
+.composer-controls{flex:1;min-width:0;display:flex;align-items:center;justify-content:flex-start;gap:8px;flex-wrap:nowrap;overflow:hidden}
+.composer-toolbar>.composer-controls{gap:8px;align-items:center}
+/* 用户要求权限入口紧邻「＋」，二者留在左侧，其余功能仍靠近发送按钮。
+ * 空白由权限入口后的自动外边距吸收，不能把提示词优化、上下文、Fast 或发送按钮挤到下一行。 */
+/* 旧服务未开放权限入口时，仍由「＋」后的外边距保持原右侧功能对齐。 */
+.composer-toolbar>.composer-controls>.composer-add-button{margin-inline-end:auto;flex-shrink:0}
+.composer-toolbar>.composer-controls>.composer-add-button:has(+.permission-button:not([hidden])){margin-inline-end:0}
+.composer-toolbar>.composer-controls>.permission-button{margin-inline-end:auto}
+/* 用户要求输入区工具栏按钮字号对齐 Codex App（92.86% 取整，与对应下拉菜单同档）；桌面端按内容自适应宽高（width/height:auto，上限 150px，min-height:30px 并在大字号时自然撑高），不套用表单型 Select 固定尺寸。 */
+.composer-toolbar .permission-button{display:inline-flex;align-items:center;justify-content:center;gap:5px;flex:0 0 auto;width:auto;min-width:0;max-width:150px;height:auto;min-height:30px;padding:4px 6px;border:0;border-radius:7px;background:transparent;color:var(--muted);font-size:var(--control-font-size-md);white-space:nowrap}
+.composer-toolbar .permission-button .ui-icon{flex:0 0 16px;width:16px;height:16px}
+/* 用户要求会话权限入口不显示右侧下拉箭头；通用 Select 和其他控件继续保留各自箭头。 */
+.permission-button>.ui-icon:last-child{display:none}
+.permission-button .permission-button-label{min-width:0;overflow:hidden;text-overflow:ellipsis}
+/* Codex“完全访问”、Claude“绕过权限”与 Antigravity“无限制模式”共用警示色；入口、菜单标题和图标随明暗主题同步。 */
+:root{--permission-elevated-color:light-dark(#9d690a,#e3b35e)}
+.permission-button[data-permission-backend=codex][data-permission-mode=full-access],.permission-button[data-permission-backend=claude][data-permission-mode=bypassPermissions],.permission-button[data-permission-backend=antigravity][data-permission-mode=bypassPermissions]{color:var(--permission-elevated-color)}
+:root:not([data-input-modality=pointer]) .composer-toolbar .permission-button:focus-visible,.composer-toolbar .permission-button[aria-expanded=true]{background:var(--composer-hover,var(--hover))}
+@media(hover:hover) and (pointer:fine){.composer-toolbar .permission-button:hover:not(:disabled){background:var(--composer-hover,var(--hover))}}
+.context-info{position:relative;display:flex;align-items:center;justify-content:center;flex:0 0 28px;width:28px;height:28px;min-width:0;padding:0;border:0;border-radius:6px;font-size:calc(var(--font-size)*.78);white-space:nowrap}
+.context-info[aria-expanded=true]{color:var(--text)}
+/* 用户要求提示词优化在普通、加载和完成状态均固定显示彩色 ✨；完成态仅保留淡绿色背景，不替换或隐藏图标。 */
+.prompt-optimize-button{display:grid;place-items:center;flex:0 0 24px;width:24px;height:28px;padding:0;border-radius:6px;color:var(--text)}
+.prompt-optimize-emoji{font-family:"Segoe UI Emoji","Apple Color Emoji","Noto Color Emoji",sans-serif;font-size:16px;line-height:1}
+.prompt-optimize-button[data-state=loading]{animation:pulse 1s ease-in-out infinite}
+.prompt-optimize-button[data-state=optimized]{background:color-mix(in srgb,var(--green) 14%,transparent)}
+/* 用户确认弹窗效果稿：600px 宽、最大 760px 高、无供应商副标题；上方 2×2 四个 240px Select（会话实例/模型、思考深度/优化风格）+ 跨整行非交互上下文开关条。 */
+.prompt-optimization-settings{width:min(600px,calc(100vw - 40px));max-height:min(760px,calc(100dvh - 40px));padding:0;border:1px solid var(--line);border-radius:18px;background:var(--bg);color:var(--text);box-shadow:0 24px 80px #0005;overflow:hidden}
+.prompt-optimization-settings[open]{display:flex;flex-direction:column}
+.prompt-optimization-settings::backdrop{background:#0008}
+.prompt-optimization-settings-header{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:16px 20px 14px;border-bottom:1px solid var(--line)}
+.prompt-optimization-settings-header h2{margin:0;font-size:1.285714rem;line-height:1.3}
+.prompt-optimization-settings-header>.icon-button{width:var(--control-icon-size);height:var(--control-icon-size);padding:0;font-size:20px}
+.prompt-optimization-settings-header>.icon-button>.ui-icon{width:16px;height:16px}
+.prompt-optimization-settings-body{flex:1;min-height:0;padding:16px 20px 20px;overflow:auto;scrollbar-gutter:stable}
+.prompt-optimization-settings-body:empty{display:none}
+.prompt-optimization-settings-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+.prompt-optimization-settings-field{display:flex;flex-direction:column;gap:7px;min-width:0}
+.prompt-optimization-settings-field>span,.prompt-optimization-prompt-heading{font-size:.857143rem;color:var(--muted)}
+.prompt-optimization-settings .select-trigger{width:100%;min-width:0;min-height:36px;background:var(--composer-bg,var(--side))}
+.prompt-optimization-settings .select-label{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+:root:not([data-input-modality=pointer]) .prompt-optimization-settings .select-trigger:focus-visible,.prompt-optimization-settings .select-trigger[aria-expanded=true]{background:var(--composer-hover,var(--hover))}
+@media(hover:hover) and (pointer:fine){.prompt-optimization-settings .select-trigger:hover:not(:disabled){background:var(--composer-hover,var(--hover))}}
+.prompt-optimization-context-row{grid-column:1 / -1;display:flex;align-items:center;justify-content:space-between;gap:12px;min-height:36px;margin-top:2px;padding:6px 0 0;border-top:1px solid color-mix(in srgb,var(--line) 70%,transparent)}
+.prompt-optimization-context-copy{display:inline-flex;align-items:baseline;flex-wrap:wrap;gap:6px 8px;min-width:0;cursor:default;user-select:none}
+.prompt-optimization-context-title{font-size:var(--control-font-size-md);color:var(--text)}
+.prompt-optimization-context-hint{font-size:var(--control-font-size-sm);color:var(--muted)}
+.prompt-optimization-settings-prompt{margin-top:14px}
+.prompt-optimization-prompt-heading{display:flex;align-items:center;justify-content:space-between;gap:12px;min-height:32px;margin-bottom:7px}
+.prompt-optimization-prompt-heading>.text-button{padding:0;border:0;font-size:var(--control-font-size-sm);color:var(--muted)}
+.prompt-optimization-settings textarea{display:block;width:100%;min-height:210px;max-height:45dvh;padding:10px 12px;resize:vertical;background:var(--composer-bg,var(--side));font-family:var(--code-font-family);font-size:.857143rem;line-height:1.65}
+.prompt-optimization-settings-status{margin:0;padding:0 20px 14px;font-size:.857143rem;white-space:pre-wrap;overflow-wrap:anywhere}
+.prompt-optimization-settings-status:empty{display:none}
+/* 遵循 DESIGN.md 与设置页统一底栏规范：状态提示置于底栏左侧顶对齐，右侧操作按钮组靠右固定不折行。 */
+.prompt-optimization-settings-footer{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:nowrap;padding:12px 20px 16px;border-top:1px solid var(--line)}
+.prompt-optimization-settings-footer>.prompt-optimization-settings-status{flex:1 1 auto;min-width:0;margin:0;padding:9px 0;line-height:1.5;overflow-wrap:anywhere}
+.prompt-optimization-settings-footer>.prompt-optimization-settings-actions{display:flex;align-items:center;gap:12px;flex-shrink:0;margin-left:auto}
+.prompt-optimization-settings-footer button{font-size:var(--control-font-size-md)}
+/* 圆心继续与输入框共用 --composer-bg；用户要求参考 Codex 后，详细提示改用控件表面 --control-bg。
+ * 用户指定已达到进度部分宽 2px、未达到部分宽 1px，直径保持 18px；两层径向遮罩各保留 .5px 平滑内缘。
+ * 上层径向遮罩和锥形渐变绘制 2px 进度，下层径向遮罩和默认 --line 底色绘制 1px 未达到部分。 */
+.context-usage-ring{display:grid;width:18px;height:18px;place-items:center;flex:0 0 18px;border-radius:50%;background:radial-gradient(circle closest-side,var(--composer-bg,var(--side)) calc(100% - 2px),transparent calc(100% - 1.5px)),conic-gradient(var(--text-secondary) var(--context-progress),transparent 0),radial-gradient(circle closest-side,var(--composer-bg,var(--side)) calc(100% - 1px),transparent calc(100% - .5px)),var(--line);color:var(--text);font-size:6.5px;font-variant-numeric:tabular-nums;line-height:1}
+.context-usage-tooltip.ui-popup{gap:5px;padding:10px 12px;overflow:auto;overflow-wrap:anywhere;background:var(--control-bg,var(--side));font-size:calc(var(--font-size)*.8);line-height:1.6}
+.composer-tooltip{position:fixed;inset:auto;margin:0;max-width:min(320px,calc(100vw - 16px));max-height:calc(100dvh - 16px);padding:6px 10px;border:1px solid color-mix(in srgb,var(--tooltip-text) 18%,var(--tooltip-bg));border-radius:12px;background:var(--tooltip-bg);color:var(--tooltip-text);box-shadow:0 4px 16px #0002;font-size:var(--control-font-size-sm);line-height:1.5;white-space:normal;overflow-wrap:anywhere;overflow:hidden;pointer-events:none;user-select:none;z-index:calc(var(--layer-menu,200) + 1)}
+/* Token 统计的纯文字回退保持视口内换行；详情卡片按下方 composer-metrics-detail 的尺寸展示。 */
+.composer-tooltip.composer-metrics-tooltip{width:max-content;max-width:calc(100vw - 16px);font-variant-numeric:tabular-nums}
+/* 用户确认按数据内容取宽，沿用菜单说明字号（界面字号的 78.57% 取整）；视口两侧各 8px 与 ui/tooltip.js 同步。 */
+.composer-tooltip.composer-metrics-detail{width:max-content;max-width:calc(100vw - 16px);padding:0;border:1px solid var(--line);border-radius:12px;background:var(--control-bg,var(--side));color:var(--text);font-size:var(--menu-description-font-size);line-height:1.6;white-space:normal;overflow:auto;overscroll-behavior:contain;pointer-events:auto;user-select:text;scrollbar-width:thin;--detail-pad:12px;--detail-gutter:16px;--detail-gap:8px}
+.composer-metrics-detail-header{position:sticky;top:0;z-index:1;contain:inline-size;padding:10px var(--detail-pad) 7px;display:flex;align-items:center;background:var(--control-bg,var(--side))}
+.composer-metrics-detail-header strong{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:inherit;font-weight:600}
+/* 用户要求 Token 弹窗除标题、分隔线和仅剩单侧汇总等明确跨列元素外，所有用量、双列汇总与耗时指标项严格保持一行两列等宽均分结构：
+ * 通过 repeat(2, minmax(0, 1fr)) + subgrid 让分项明细、汇总行（左“本轮”、右“累计”）与下方耗时区共用同一对等宽列轨道，禁止奇数末尾项跨列占满整行；
+ * 所有标签在列内左对齐、数值在列内右对齐，并限定 min-width:0 / max-width:100% 防止长文本或长数值撑破网格。 */
+.composer-metrics-detail-body{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));column-gap:var(--detail-gutter);padding:0 var(--detail-pad) 11px}
+.composer-metrics-detail-usage,.composer-metrics-detail-timings{display:grid;grid-column:1/-1;grid-template-columns:subgrid;row-gap:3px}
+.composer-metrics-detail-field,.composer-metrics-detail-timing-item{display:flex;align-items:baseline;align-content:start;justify-content:space-between;flex-wrap:wrap;gap:0 var(--detail-gap);min-width:0}
+.composer-metrics-detail-label,.composer-metrics-detail-fee{color:var(--muted)}
+.composer-metrics-detail-label{white-space:nowrap;flex:0 0 auto}
+/* 用户确认方案 A（2026-12-07）：原单行“合计”改为同排双列汇总行（左“本轮”、右“累计”），上方以 1px 淡虚线区分明细与汇总；
+ * 金额与 Token 同色加粗强调，不可见占位伪元素保持常规字重（400）避免加粗撑宽卡片；仅剩一项汇总时跨满整行不留空洞。 */
+.composer-metrics-detail-totals{grid-column:1/-1;display:grid;grid-template-columns:subgrid;margin-top:4px;padding-top:5px;border-top:1px dashed color-mix(in srgb,var(--line) 72%,transparent)}
+.composer-metrics-detail-totals:first-child{margin-top:0;padding-top:0;border-top:0}
+.composer-metrics-detail-totals>.composer-metrics-detail-field{font-weight:600}
+.composer-metrics-detail-totals>.composer-metrics-detail-field :is(.composer-metrics-detail-label,.composer-metrics-detail-fee){color:inherit}
+.composer-metrics-detail-totals>.composer-metrics-detail-field .composer-metrics-detail-value::before,.composer-metrics-detail-totals>.composer-metrics-detail-field .composer-metrics-detail-value::after{font-weight:400}
+.composer-metrics-detail-totals.is-single>.composer-metrics-detail-field{grid-column:1/-1}
+/* 仅给整串留位；实际数值不拆列，数量、一个空格、斜杠、一个空格和美元金额仍是连续的可复制文字；
+ * 隐藏占位使用 overflow:clip 避免改变 baseline 对齐并在极窄列内裁切防越界，真实数值允许在极窄列内折行而不截断或撞列。 */
+.composer-metrics-detail-value{display:inline-grid;justify-items:end;text-align:right;margin-inline-start:auto;min-width:0;max-width:100%}
+.composer-metrics-detail-value::before,.composer-metrics-detail-value::after,.composer-metrics-detail-text{grid-area:1/1}
+.composer-metrics-detail-value::before,.composer-metrics-detail-value::after{visibility:hidden;pointer-events:none;user-select:none;white-space:pre;max-width:100%;overflow:clip}
+.composer-metrics-detail-text{white-space:pre-wrap;overflow-wrap:anywhere;max-width:100%}
+.composer-metrics-detail-value::before{content:"999.9k / $99.99"}
+.composer-metrics-detail-value::after{content:"99.9M / $99.99"}
+.composer-metrics-detail-usage+.composer-metrics-detail-timings{margin-top:8px;padding-top:7px;border-top:1px solid var(--line)}
+.composer-metrics-detail-timing-item b{font-weight:400;white-space:normal;overflow-wrap:anywhere;max-width:100%;text-align:right;margin-inline-start:auto}
+/* 320px 手机仅收窄外侧留白；仍按相同顺序补位，字号和数值自身的空格不变。 */
+@media(max-width:340px){.composer-tooltip.composer-metrics-detail{--detail-pad:7px;--detail-gutter:8px;--detail-gap:5px}}
+/* 用户要求压缩 hover 分行展示模型与实测统计；宽度最多 420px，继续使用通用提示层的 8px 视口边距。 */
+.composer-tooltip.compaction-tooltip,.composer-tooltip.transcript-event-tooltip{max-width:min(420px,calc(100vw - 16px));padding:10px 12px;white-space:pre-line;font-variant-numeric:tabular-nums;line-height:1.65}
+/* 点击固定后的事件详情气泡开放可选中与长文本内部滚动，避免 pointer-events:none 穿透误关或裁切长目标/说明。 */
+.composer-tooltip.compaction-tooltip[data-pinned=true],.composer-tooltip.transcript-event-tooltip[data-pinned=true]{pointer-events:auto;-webkit-user-select:text;user-select:text;max-height:min(60dvh,360px);overflow:auto;overscroll-behavior:contain;scrollbar-width:thin}
+/* 用户要求上下文用量文字使用主题正文色；兼容旧标签页仍保有 muted 类时加载到这份样式。 */
+.context-usage-value{color:var(--text);font-weight:600;font-variant-numeric:tabular-nums}
+@media(pointer:coarse){.context-info{flex-basis:32px;width:32px;height:36px}}
+.context-percent{border:0;padding:0;color:var(--text)}
+.composer-toolbar .model-button{font-size:var(--control-font-size-md);padding:5px 7px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:260px;min-width:0;flex:0 1 auto}
+/* 用户要求 Fast 紧靠模型名称左侧，关闭为空心、开启为实心蓝色渐变流光。
+ * 28px 点击区与上下文按钮对齐，手机沿用模型按钮的 36px 高度；18px 闪电保持两端布局一致。
+ * 用户要求总时长由 6s 改为 2s；仍扫一整遍、再扫半遍停在中央，每遍用时按 2s ÷ 1.5 计算。
+ * 250% 渐变从 125% 移到 -25%，半程正好为 50%；亮部也居于渐变中央，forwards 保持中央较亮，不循环或改变布局。 */
+.composer-toolbar .fast-button{display:grid;place-items:center;flex:0 0 28px;width:28px;height:28px;min-width:0;padding:0;border:0;border-radius:6px;background:transparent;color:var(--muted)}
+/* 桌面工具栏 gap 为 8px，模型前回收 6px 得到 2px；手机原 gap 已是 2px，必须取消回收，避免点击区重叠。 */
+.composer-toolbar .fast-button:not([hidden])+.model-button{margin-left:-6px}
+.fast-bolt{position:relative;display:block;width:18px;height:18px}
+.fast-bolt svg{display:block;width:100%;height:100%}
+.fast-button[aria-pressed=true]{color:#3b82f6}
+.fast-button[aria-pressed=true] .fast-bolt svg{fill:currentColor}
+.fast-button[aria-pressed=true] .fast-bolt::after{content:"";position:absolute;inset:0;background:linear-gradient(115deg,#1d4ed8 0%,#3b82f6 28%,#38bdf8 42%,#a5edff 50%,#38bdf8 58%,#3b82f6 72%,#1d4ed8 100%);background-size:250% 100%;background-position:50% 50%;background-repeat:no-repeat;mask:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='white' d='M13 2 3 14h8l-1 8 11-12h-8V2Z'/%3E%3C/svg%3E") center/contain no-repeat;animation:fast-flow calc(2s / 1.5) linear 1.5 forwards;pointer-events:none}
+.fast-button:disabled .fast-bolt::after{animation-play-state:paused}
+:root:not([data-input-modality=pointer]) .fast-button:focus-visible{outline:1px solid var(--focus-ring);outline-offset:-1px;background:var(--composer-hover,var(--hover))}
+@media(hover:hover) and (pointer:fine){.composer-toolbar .fast-button:hover:not(:disabled){background:var(--composer-hover,var(--hover))}}
+@media(max-width:760px),(pointer:coarse){.composer-toolbar .fast-button{height:36px;flex-basis:32px;width:32px}}
+@media(max-width:760px){.composer-toolbar .fast-button:not([hidden])+.model-button{margin-left:0}}
+/* 减少动态效果时只停流光，开启态仍保留实心渐变；不增加 JS 定时器或布局动画。 */
+@keyframes fast-flow{from{background-position:125% 50%}to{background-position:-25% 50%}}
+/* 模型按钮在自己的输入框底色上高亮；菜单打开和键盘聚焦使用同色，触屏不保留鼠标 hover。 */
+:root:not([data-input-modality=pointer]) .composer-toolbar .model-button:focus-visible,.composer-toolbar .model-button[aria-expanded=true]{background:var(--composer-hover,var(--hover))}
+@media(hover:hover) and (pointer:fine){.composer-toolbar .model-button:hover:not(:disabled){background:var(--composer-hover,var(--hover))}}
+.composer-toolbar>.composer-send{flex-shrink:0}
+.composer-popover{position:absolute;bottom:calc(100% + 10px);left:0;width:min(380px,100%);max-height:52dvh;overflow:auto;scrollbar-width:thin}
+#model-settings,.model-settings{position:fixed;inset:auto;display:flex;flex-direction:column;gap:0;max-width:calc(100vw - 16px);overflow:hidden}
+.model-settings[popover]{margin:0}
+.model-settings[popover]:not(:popover-open){display:none}
+.popover-title{padding:8px 10px;font-size:calc(var(--font-size)*.8);color:var(--muted);font-weight:500}
+.model-options,.effort-options{display:grid;grid-template-columns:minmax(0,1fr);grid-auto-rows:max-content;align-content:start;gap:0;min-width:0}
+/* 模型与推理等级仍用 1px 分隔，仅深色通过派生的重边框色提高辨识度，浅色沿用原线色。 */
+.model-options{border-bottom:1px solid var(--menu-divider,var(--line));padding-bottom:var(--menu-padding);flex:1 1 auto;min-height:0;overflow:auto;overscroll-behavior:contain;scrollbar-width:thin}
+.effort-options{flex-shrink:0;min-height:0;padding-top:var(--menu-padding);overflow:auto;overscroll-behavior:contain;scrollbar-width:thin}
+.model-option-label>span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+/* 用户要求 / 菜单底部功能按钮必须全部完整露出、不被遮挡且不出滚动条：
+ * 底部命令区使用 flex:0 0 auto 与 overflow:visible 不参与收缩，所有高度收缩与滚动由上方 Skill 列表承担；
+ * 仅在极矮视口连底部功能区都装不下时，由外层 .skill-menu 兜底纵向滚动而不裁剪。 */
+.skill-menu{display:flex;flex-direction:column;overflow-x:hidden;overflow-y:auto;overscroll-behavior:contain;scrollbar-width:thin}
+.skill-options{flex:1 1 auto;min-height:0;overflow:auto;overscroll-behavior:contain;scrollbar-width:thin}
+.skill-options:empty{display:none}
+.skill-menu-footer{flex:0 0 auto;overflow:visible;border-top:1px solid var(--menu-divider,var(--line));margin-top:var(--menu-padding);padding-top:var(--menu-padding)}
+.skill-options:empty+.skill-menu-footer{border-top:0;margin-top:0;padding-top:0}
+.skill-option .menu-item-name{max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+/* 用户要求 / 菜单中的 Skill 描述最多显示 1 行，超出部分省略号截断（完整描述仍保留在原生 title）。 */
+.skill-options .skill-option .menu-description{display:block;max-width:100%;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+/* 用户要求未选中的 / 命令图标与命令标题保持正文前景色；仅说明文字使用 muted，彩色提示词优化图标继续由 Emoji 自己着色。 */
+.slash-command-option .slash-command-icon{color:var(--text)}
+/* 行内 `@` 工作区文件/目录提及弹层（复用 .composer-popover.ui-menu）：路径单行省略，右侧紧凑展示 Git 变更状态角标。 */
+.file-mention-menu{display:flex;flex-direction:column;overflow-x:hidden;overflow-y:auto;overscroll-behavior:contain;scrollbar-width:thin}
+.file-mention-options{flex:1 1 auto;min-height:0;overflow:auto;overscroll-behavior:contain;scrollbar-width:thin}
+.file-mention-options:empty{display:none}
+.file-mention-option .menu-item-name{max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.file-mention-option .menu-description{display:block;max-width:100%;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-family:var(--code-font-family,Consolas,"SFMono-Regular",ui-monospace,monospace);font-size:.78em}
+.file-mention-git-badge{flex-shrink:0;display:inline-flex;align-items:center;justify-content:center;min-width:1.6em;padding:1px 5px;border-radius:4px;font-family:var(--code-font-family,Consolas,"SFMono-Regular",ui-monospace,monospace);font-size:.71429rem;font-weight:600;line-height:1.3;color:var(--muted);background:color-mix(in srgb,var(--text) 7%,transparent)}
+.file-mention-git-badge[data-status=A],.file-mention-git-badge[data-status="?"],.file-mention-git-badge[data-status=U]{color:var(--green-text,var(--green));background:color-mix(in srgb,var(--green) 10%,var(--bg))}
+.file-mention-git-badge[data-status=M],.file-mention-git-badge[data-status=R]{color:var(--skill-text,var(--skill));background:color-mix(in srgb,var(--skill) 10%,var(--bg))}
+.file-mention-git-badge[data-status=D]{color:var(--danger-text,var(--danger));background:color-mix(in srgb,var(--danger) 10%,var(--bg))}
+[data-theme=light] .approval-card{border-color:#d4b773}
+[data-theme=dark] .approval-card{border-color:#615031}
+.agent-message{font-size:var(--font-size)}
+.agent-message.commentary{font-size:calc(var(--font-size)*.93)}
+@media(max-width:760px){.composer-toolbar{margin-left:-7px}.composer-toolbar>.composer-controls{gap:2px}.composer-toolbar .model-button{max-width:100%;min-width:0}.context-info{font-size:calc(var(--font-size)*.72)}.user-bubble{font-size:var(--font-size)}}
+/* 用户确认权限菜单按公共主文字/说明/搜索三档计算，图标 1em、选中仅勾选；入口尺寸及权限风险色保留。 */
+.composer-permissions-popup .popup-title{color:var(--muted)}
+.composer-codex-permissions-popup .popup-option[data-value=full-access]>.ui-icon,.composer-codex-permissions-popup .popup-option[data-value=full-access]>.popup-option-label>span,.composer-claude-permissions-popup .popup-option[data-value=bypassPermissions]>.ui-icon,.composer-claude-permissions-popup .popup-option[data-value=bypassPermissions]>.popup-option-label>span,.composer-antigravity-permissions-popup .popup-option[data-value=bypassPermissions]>.ui-icon,.composer-antigravity-permissions-popup .popup-option[data-value=bypassPermissions]>.popup-option-label>span{color:var(--permission-elevated-color)}
+.composer-permissions-popup .popup-note{flex-shrink:0;margin:var(--menu-padding) 0 0;padding:var(--menu-item-padding-block) var(--menu-item-padding-inline);border-top:1px solid var(--menu-divider,var(--line))}
+.composer-claude-permissions-popup .popup-note,.composer-antigravity-permissions-popup .popup-note{margin:0 8px 4px;border-top:0;border-bottom:1px solid var(--menu-divider,var(--line))}
+.composer-add-popup .popup-option>.ui-icon{color:var(--muted)}
+#project-select{font-size:var(--control-font-size-md)}
+/* 用户要求新建项目栏更矮：默认约 37px = 30px 选择按钮 + 上下各 3px + 顶边框 1px；
+   手机断点同步使用 30px 最小按钮高度，大字号仍允许内容自然撑高，不压缩文字。 */
+.new-chat-project{position:relative;z-index:1;display:flex;align-items:center;width:calc(100% - 24px);min-width:0;margin:0 12px -1px;padding:3px 8px;border:1px solid var(--line);border-bottom:0;border-radius:12px 12px 0 0;background:var(--side)}
+.new-chat-project-control{position:relative;display:inline-flex;min-width:0;max-width:min(100%,320px)}
+#project-select.new-chat-project-select{width:auto;max-width:100%;height:auto;min-height:30px;margin:0;padding:3px 10px;border-color:transparent;border-radius:999px;background:transparent;color:var(--text);font-size:var(--control-font-size-md);line-height:1.2}
+#project-select.new-chat-project-select:is(:hover,[aria-expanded=true]),:root:not([data-input-modality=pointer]) #project-select.new-chat-project-select:focus-visible{background:var(--hover)}
+.new-chat-project-control:has(>.new-chat-project-clear:hover)>#project-select{background:var(--hover)}
+:root:not([data-input-modality=pointer]) .new-chat-project-control:has(>:focus-visible)>#project-select{background:var(--hover)}
+#project-select.new-chat-project-select>.ui-icon:first-child{width:14px;height:14px;color:var(--muted)}
+.new-chat-project-clear{position:absolute;left:7px;top:50%;transform:translateY(-50%);display:grid;place-items:center;width:22px;height:22px;padding:4px;border:0;border-radius:50%;background:transparent;color:var(--muted);opacity:0;pointer-events:none}
+.new-chat-project-clear:hover{background:transparent;color:var(--text)}
+.new-chat-project-clear .ui-icon{width:14px;height:14px}
+.new-chat-project-clear svg circle{fill:currentColor;stroke:none}
+.new-chat-project-clear svg path{stroke:var(--side)}
+.new-chat-project-control[data-selected=true]:hover>.new-chat-project-clear{opacity:1;pointer-events:auto}
+:root:not([data-input-modality=pointer]) .new-chat-project-control[data-selected=true]:has(>:focus-visible)>.new-chat-project-clear{opacity:1;pointer-events:auto}
+.new-chat-project-control[data-selected=true]:hover>#project-select>.ui-icon:first-child{opacity:0}
+:root:not([data-input-modality=pointer]) .new-chat-project-control[data-selected=true]:has(>:focus-visible)>#project-select>.ui-icon:first-child{opacity:0}
+/* 用户要求新建会话显示真实分支；45% 给项目名保留余宽，24em 限制桌面长分支；8px 间距与标题路径行同步核对。 */
+.new-chat-project-control{flex-shrink:1}
+.new-chat-project>.new-chat-branch{margin-left:8px;max-width:min(45%,24em)}
+/* 用户要求类型选择位于分支右侧；选择器不压缩，项目/分支可收缩，窄屏不足时允许换行。 */
+.new-chat-project{flex-wrap:wrap;row-gap:3px}
+/* 用户要求类型按钮与项目按钮的字号、30px 最小高度、内边距、胶囊圆角和展开背景一致，且宽高按内容自适应（width/height:auto），不套用表单型 Select 固定宽高；品牌图文间距仍为 3px。 */
+.new-chat-project>.new-chat-backend{flex:0 0 auto;width:auto;min-width:0;max-width:100%;height:auto;margin-left:8px;min-height:30px;padding:3px 10px;border:0;border-radius:999px;background:transparent;font-size:var(--control-font-size-md);line-height:1.2}
+.new-chat-project>.new-chat-backend:is(:hover,[aria-expanded=true]),:root:not([data-input-modality=pointer]) .new-chat-project>.new-chat-backend:focus-visible{background:var(--hover)}
+/* 用户要求最近会话标题行、项目/置顶列表、顶部标题、收起类型按钮的品牌图标与文字均间隔 3px；
+   调整时同步核对这四处，不给项目名行预留图标列，也不改变其他选择器的 8px 间距与箭头。 */
+.thread-label-line,.thread-title-line,.new-chat-project>.new-chat-backend{gap:3px}
+.thread-link:has(>.session-type-icon){gap:3px}
+.thread-label-line,.thread-title-line{display:flex;align-items:center;min-width:0}
+.thread-label-line>.thread-label,.thread-title-line>strong{flex:1;min-width:0}
+.thread-backend-icon{display:flex;align-items:center;justify-content:center;align-self:center;flex:0 0 1em;width:1em;height:1em;line-height:1}
+.thread-backend-icon>.ui-icon{width:100%;height:100%}
+/* 用户要求两类品牌图标与文字在同一水平线上：按各自文字的 1em 缩放并在所在行居中，
+   图标自身用单倍行高消除内联基线留白；最近、项目/置顶、类型按钮及弹层同步核对，3px 间距保持不变。
+   实例筛选菜单也与文字等大；无文字的顶部筛选按钮改用上方与右侧图标共用的 16px 规则。 */
+.thread-link>.session-type-icon,.thread-label-line>.session-type-icon,.new-chat-project>.new-chat-backend>.ui-icon,.backend-picker-popup .popup-option>.ui-icon,.sidebar-type-popup .popup-option>.ui-icon{display:inline-flex;align-items:center;justify-content:center;align-self:center;flex:0 0 1em;width:1em;height:1em;line-height:1;vertical-align:middle}
+/* 用户要求 Claude 保持品牌橙色；菜单需兼容旧值 claude 与 claude:local / claude:wsl:… 实例 ID。
+   颜色仅作用于指定位置的图标，不染文字、Codex 或勾选。 */
+.new-chat-backend>.backend-icon-claude,.backend-picker-popup .popup-option:is([data-value=claude],[data-value^="claude:"])>.ui-icon,.thread-link>.claude-session-icon,.thread-label-line>.claude-session-icon,.thread-backend-icon[data-backend=claude]{color:#d97757}
+.new-chat-backend>.backend-icon-antigravity,.backend-picker-popup .popup-option:is([data-value=antigravity],[data-value^="antigravity:"])>.ui-icon,.thread-link>.antigravity-session-icon,.thread-label-line>.antigravity-session-icon,.thread-backend-icon[data-backend=antigravity]{color:#3186ff}
+/* 用户指定 Codex 白色结形标识；深色主题使用纯白，浅色沿用文字色以免不可见，旧浏览器仍可继承主题文字色。 */
+.new-chat-backend>.backend-icon-codex,.backend-picker-popup .popup-option[data-value=codex]>.ui-icon,.thread-link>.codex-session-icon,.thread-label-line>.codex-session-icon,.thread-backend-icon[data-backend=codex]{color:var(--text);color:light-dark(var(--text),#fff)}
+/* 会话类型和项目选择器共用通用 Select 的勾选、鼠标悬停与键盘轮廓，不再单独定义选中填色。 */
+/* 项目与实例列表接入公共菜单；保留项目搜索、固定顶部/底部入口、单行省略不换行与各自宽度，不再使用专用行高与圆角。 */
+.ui-popup .popup-list.has-header,.ui-popup .popup-list.has-footer{display:flex;flex-direction:column;overflow:hidden}
+.ui-popup .popup-options{overflow:auto;min-height:0;scrollbar-width:thin;overscroll-behavior:contain}
+.ui-popup .popup-option-header,.ui-popup .popup-option-footer{flex-shrink:0}
+.project-picker-popup .popup-list{scrollbar-width:thin}
+/* 用户要求定时任务项目菜单与新建会话项目菜单一致：定时任务顶部固定“不在项目中工作”，新建会话保持底部固定；
+ * 两者菜单项文字均单行超出省略隐藏、不换行，防止长项目名折行撑高选项。 */
+.project-picker-popup .popup-option-header{margin-bottom:4px;border-bottom:1px solid var(--line)}
+.project-picker-popup .popup-option-footer{margin-top:4px;border-top:1px solid var(--line)}
+.project-picker-popup .popup-option>.ui-icon{color:var(--muted)}
+.project-picker-popup .popup-option-label>.menu-item-name,.project-picker-popup .popup-option-label>.menu-description{display:block;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.goal-edit-actions button,.approval-actions button{display:inline-flex;align-items:center;justify-content:center;gap:5px;min-height:36px;font-size:var(--control-font-size-md);line-height:1.2}
+/* 限定输入框并覆盖手机端旧的 36px 规则；按钮尺寸与工具栏高度分别控制。 */
+.composer .send-button{display:grid;place-items:center;width:var(--composer-send-size);height:var(--composer-send-size);padding:0;border:0;line-height:1}
+.send-button .ui-icon{width:18px;height:18px}
+.send-button .ui-icon svg{stroke-width:1.8}
+.send-button:disabled:hover{background:var(--primary-bg)}
+.composer-send{position:relative;flex-shrink:0}
+.composer-send-status{position:absolute;bottom:calc(100% + 6px);left:50%;transform:translateX(-50%);z-index:1;font-size:.78571rem;color:var(--muted);white-space:nowrap;pointer-events:none}
+.composer-send-status:empty{display:none}
+.send-button[data-action=sending]{opacity:1;cursor:wait}
+/* 用户要求编辑区发送中效果同步采用方案 B 星轨彗星（16px 居中，底轨按 --primary-text 反色派生以适配 28px 实心圆钮）。 */
+.send-button>.send-sending-icon{width:16px;height:16px;color:var(--primary-text)}
+.send-button>.send-sending-icon>svg{overflow:visible}
+.send-button>.send-sending-icon .session-active-track{stroke:var(--primary-text);stroke-opacity:.24}
+.composer-toolbar .model-button{display:inline-flex;align-items:center;gap:6px}
+.model-name{color:var(--text);min-width:0;overflow:hidden;text-overflow:ellipsis}
+.model-effort{color:var(--muted);flex-shrink:0}
+@media(max-width:760px){.composer-toolbar .model-button{min-height:36px}.send-button{width:36px;height:36px}.context-info{font-size:calc(var(--font-size)*.72)}}
+@media(hover:none),(max-width:760px){.copy-code{min-height:32px;padding:4px 10px}}
+@media(max-width:760px){
+  #project-select.new-chat-project-select{max-width:100%;min-height:30px}
+  .project-picker-popup,.backend-picker-popup{max-width:calc(100vw - 16px)}
+}
+.model-search{background:var(--composer-bg,var(--side))}
+.messages{overflow-anchor:none}
+.messages.ui-state-stage{--messages-shrink-buffer:0px!important}
+/* 用户要求会话区独占缺省态（欢迎页、空会话、历史读取/缺失错误块）复用 .ui-state-stage 置于 4/6 线；
+ * 清除 .welcome 原桌面 22vh / 手机 16vh 外边距与 .empty-conversation 原 12vh 顶距，避免与 4:6 伪元素弹簧叠加偏移。 */
+.messages.ui-state-stage>.welcome{margin:0 auto}
+.messages.ui-state-stage>.welcome>:first-child{margin-top:0}
+.messages.ui-state-stage>.empty-conversation{padding:16px}
+@media(min-width:761px){.messages{scrollbar-gutter:stable both-edges}}
+.messages-shell{position:relative;display:flex;flex:1;min-width:0;min-height:0}
+/* 用户要求按钮对齐消息列/输入框的内容中轴：(容器宽 + 左留白 - 右留白) / 2；
+   复用内容留白变量随侧栏展开/收起更新；窄屏两侧留白对称，在下方断点回到 50%，不移动消息列或输入框。 */
+/* 用户要求消息区圆形按钮外边框为 1.5px，保留原按钮直径和随主题变化的边框色。 */
+.scroll-to-bottom{position:absolute;left:calc(50% + (var(--content-padding-start) - var(--content-padding-end)) / 2);bottom:12px;transform:translateX(-50%);display:grid;place-items:center;width:var(--control-icon-size);height:var(--control-icon-size);padding:0;border:1.5px solid var(--line);border-radius:50%;background:var(--bg);color:var(--muted);box-shadow:0 2px 8px #0002;z-index:2}
+.scroll-to-bottom[data-state=latest]>.ui-icon{transform:rotate(180deg)}
+/* 用户确认优化 A（流体弹性波浪三点）：保留 32px 单层 1.5px 圆钮与居中三圆点结构，
+   尺寸调优至 3.5px 匀称比例并采用柔和前景色，结合弹性抛物线位移与 0.84↔1.16 呼吸缩放。 */
+.scroll-working-dots{display:flex;align-items:center;gap:3.5px;color:var(--text-secondary,var(--muted))}
+.scroll-working-dots>span{width:3.5px;height:3.5px;border-radius:50%;background:currentColor;animation:scroll-working-dot 1.32s cubic-bezier(.36,.07,.19,.97) infinite}
+.scroll-working-dots>span:nth-child(2){animation-delay:.15s}
+.scroll-working-dots>span:nth-child(3){animation-delay:.3s}
+@keyframes scroll-working-dot{0%,68%,100%{opacity:.3;transform:translateY(.6px) scale(.84)}30%{opacity:1;transform:translateY(-2.8px) scale(1.16)}52%{opacity:.56;transform:translateY(.9px) scale(.94)}}
+@media(max-width:760px){.scroll-to-bottom{left:50%;bottom:10px}}
+.turn{min-width:0}
+.agent-message{line-height:1.75}
+.markdown>:first-child{margin-top:0}
+.markdown>:last-child{margin-bottom:0}
+.markdown h4,.markdown h5,.markdown h6{font-size:1rem;line-height:1.5;margin:20px 0 10px}
+.markdown li>p{margin:4px 0}
+.markdown li>ul,.markdown li>ol{margin:4px 0 8px}
+.markdown blockquote>p:last-child{margin-bottom:0}
+.markdown input[type=checkbox]{width:14px;height:14px;min-width:0;margin:0 6px 0 0;padding:0;vertical-align:middle;accent-color:var(--accent-solid)}
+.markdown th[align=center],.markdown td[align=center]{text-align:center}
+.markdown th[align=right],.markdown td[align=right]{text-align:right}
+.local-file-reference{font-family:"JetBrains Mono",Consolas,monospace;font-size:.9em;background:var(--code);border-radius:4px;padding:2px 4px;overflow-wrap:anywhere}
+.markdown a.local-file-reference{color:var(--skill);background:transparent;padding:0;text-decoration:none;cursor:pointer}
+.markdown a.local-file-reference:hover{text-decoration:underline;text-underline-offset:3px}
+/* 正文用文件图标加原标签；1em 图标跟随正文阅读字号，垂直下移 1/8 em 与文字基线对齐。 */
+.markdown a.message-file-reference{display:inline-flex;align-items:baseline;gap:4px;max-width:100%;font:inherit;font-weight:600;color:var(--accent-text)}
+.message-file-reference>.ui-icon{width:1em;height:1em;position:relative;top:.125em}
+.message-file-label{min-width:0;overflow-wrap:anywhere}
+/* 用户确认方案 A（参考 Codex App 消除正文隐式路径 2 行变 1 行坍缩闪烁）：
+ * 隐式路径升级为文件链接后保留原完整路径文本、维持 inline 自然折行与原字重/代码底色，
+ * 避免切换 inline-flex 整块换行或缩短基名引发的整页跳动；显式 Markdown 链接维持上方胶囊样式。 */
+.markdown a.message-file-reference.message-file-reference--implicit{display:inline;font:inherit;color:var(--accent-text);overflow-wrap:anywhere}
+.markdown a.message-file-reference.message-file-reference--implicit>.ui-icon{display:inline-block;width:1em;height:1em;position:relative;top:0;vertical-align:-.125em}
+/* 遵循 DESIGN.md 第 12.1 / 56.1 条：不在 .ui-icon 本体设置外边距，图标与路径文本间距由标签起始边距承载；
+ * 通过零宽连字伪元素防止 inline-block 图标与后续文本之间出现孤立断行，且不污染选区复制内容。 */
+.markdown a.message-file-reference.message-file-reference--implicit>.ui-icon+.message-file-label{margin-inline-start:.25em}
+.markdown a.message-file-reference.message-file-reference--implicit>.ui-icon+.message-file-label::before{content:"\2060"}
+.markdown a.message-file-reference.message-file-reference--code{font-family:var(--code-font-family,ui-monospace,Consolas,monospace);font-weight:var(--code-font-weight,400);font-size:var(--code-font-size,12px);background:var(--code);padding:1px 6px;border-radius:6px}
+.markdown a.message-file-reference:hover,.markdown a.message-file-reference.message-file-reference--implicit:hover{color:var(--accent-text-hover);text-decoration:none}
+.markdown a.message-file-reference:hover>.message-file-label{text-decoration:underline}
+.markdown a.message-file-reference:focus-visible{outline:1px solid var(--focus-ring);outline-offset:-1px}
+.markdown a.message-file-reference.message-file-reference--implicit:not(.message-file-reference--code):focus-visible{outline-offset:1px}
+/* 正文文件、文件树与变更列表共用紧凑二级右键弹层；下限 112px 自适应，允许长项文字自然换行。 */
+.local-file-reference-popup .popup-option-label>span{white-space:normal}
+.attachment-placeholder{display:block;margin-top:8px;color:var(--muted);font-size:.85714rem}
+.image-load-retry{white-space:normal}
+/* 用户选定方案 A + 方案 D 双侧渐变横线（2026-12-09）并要求全局生效：
+   全部会话事件行（压缩、切换模型、目标已完成/已取消、任务通知等）统一复用双侧渐变淡出横线，
+   各类事件仅通过 --transcript-event-line-end 覆盖靠近中心一侧的语义色，不各自重复画线。 */
+.transcript-event{display:flex;align-items:center;gap:7px;min-width:0;margin:20px 0;font-size:.78571rem;line-height:1.5;text-align:center}
+.transcript-event::before,.transcript-event::after{content:"";height:1px;min-width:18px;flex:1}
+.transcript-event::before{background:linear-gradient(90deg,transparent,var(--line) 35%,var(--transcript-event-line-end,var(--line-heavy)))}
+.transcript-event::after{background:linear-gradient(90deg,var(--transcript-event-line-end,var(--line-heavy)),var(--line) 65%,transparent)}
+.transcript-event-icon{width:14px;height:14px;flex-shrink:0;opacity:.72}
+.transcript-event-label{min-width:0;overflow-wrap:anywhere}
+.transcript-event.goal-event.goal-event--completed{--transcript-event-line-end:var(--line-heavy)}
+@supports (color:color-mix(in srgb,red,blue)){.transcript-event.goal-event.goal-event--completed{--transcript-event-line-end:color-mix(in srgb,var(--green) 28%,var(--line))}}
+.transcript-event.goal-event.goal-event--completed .transcript-event-icon{color:var(--green);opacity:1}
+.transcript-event.goal-event.goal-event--completed .transcript-event-label{color:var(--text);font-weight:500}
+.transcript-event.goal-event.goal-event--cancelled{--transcript-event-line-end:var(--line-heavy)}
+.transcript-event.goal-event.goal-event--cancelled .transcript-event-icon{color:var(--muted);opacity:.85}
+.transcript-event-info{display:grid;width:var(--control-inline-size);height:var(--control-inline-size);flex:0 0 var(--control-inline-size);place-items:center;padding:0;border:0;border-radius:50%;color:var(--muted)}
+.transcript-event-info:hover,:root:not([data-input-modality=pointer]) .transcript-event-info:focus-visible{color:var(--text)}
+.transcript-event-info>.ui-icon{width:16px;height:16px}
+/* 用户确认上下文压缩采用上下收敛箭头 + 中央摘要线，进行中向中央轻盈收拢呼吸，结束后回归静态 muted。 */
+.context-compaction[role=status] .transcript-event-icon{color:var(--session-status-active);opacity:1}
+.context-compaction[role=status] .compaction-arrow-top{animation:compaction-converge-top 1.35s ease-in-out infinite}
+.context-compaction[role=status] .compaction-arrow-bottom{animation:compaction-converge-bottom 1.35s ease-in-out infinite}
+.context-compaction[role=status] .compaction-mid-bar{transform-box:fill-box;transform-origin:center;animation:compaction-converge-mid 1.35s ease-in-out infinite}
+@keyframes compaction-converge-top{0%,100%{transform:translateY(-.8px);opacity:.55}50%{transform:translateY(1.4px);opacity:1}}
+@keyframes compaction-converge-bottom{0%,100%{transform:translateY(.8px);opacity:.55}50%{transform:translateY(-1.4px);opacity:1}}
+@keyframes compaction-converge-mid{0%,100%{opacity:.55;transform:scaleX(.9)}50%{opacity:1;transform:scaleX(1.04)}}
+@media(prefers-reduced-motion:reduce){.context-compaction[role=status] .compaction-arrow-top,.context-compaction[role=status] .compaction-arrow-bottom,.context-compaction[role=status] .compaction-mid-bar{animation:none}}
+.tool-body>.text-button{display:block;margin:0 14px 10px;font-size:.78571rem}
+/* 过程明细状态符与 14px 图标同宽并水平垂直居中；进行中采用 12px 同源微缩星轨彗星，终态采用方案 A 无框精绘线性微符。 */
+.tool-state{display:inline-flex;align-items:center;justify-content:center;width:14px;height:14px;flex:0 0 14px;line-height:1;text-align:center}
+.tool-state.is-active{color:var(--session-status-active)}
+.tool-state.is-active>svg{width:12px;height:12px;overflow:visible}
+.tool-state.is-done{color:var(--muted)}
+.tool-state.is-failed{color:var(--danger-text,var(--danger))}
+.tool-state.is-interrupted{color:var(--muted);opacity:.78}
+.tool-state.is-unknown{color:var(--warning-text,var(--warning))}
+.tool-state:is(.is-done,.is-failed,.is-interrupted,.is-unknown)>svg{width:14px;height:14px}
+.spinner{display:inline-flex;align-items:center;justify-content:center;width:13px;height:13px;color:var(--accent-solid,var(--primary-bg));flex-shrink:0}
+.media-preview-loading-label>.spinner,.pair-submit>.spinner{color:currentColor}
+/* 用户要求会话内容流光每行统一只显示单个流光，长行首尾呼应、短行避免过于频繁：
+ * 1. 保留底色 var(--muted) + 经明暗可读性校正的 var(--accent-text, var(--accent)) 轻主题微光 9 色标钟形波束；
+ * 2. 以 @property --working-shimmer-progress (0 -> 1, 2.5s linear) 驱动双层 no-repeat 固定宽度光束（--working-shimmer-beam: 11em），
+ *    动态波长 P = max(元素宽度 W = 100% + 11em, 最小周期 --working-shimmer-min-cycle = 40em)：
+ *    - 短行与常规中等行（W <= 29em，约 <= 406px，含全部手机屏及“正在思考”等短词）：副层始终处于视口外，整行严格单流光并保留最小休止间隔（4em 短词约 1.67s 留白），避免短行频闪；
+ *    - 长行（W > 29em，如 PC 950px 思考摘要）：主段 84%+ 仅显示单个流光，仅在行尾淡出瞬间由行首无缝淡入（首尾呼应，间距 >= 40em），彻底消除原 22em repeat-x 同行出现 2~3 个流光的问题；
+ * 3. 102deg 倾角左右各留 8%（0.88em）纯透明缓冲避免边缘硬切；保持 color: var(--muted) + -webkit-text-fill-color: transparent 防止 WebKit 省略号隐形，并与 items.js 通用工具节点原地复用联动。 */
+.working-label{--working-shimmer-beam:11em;--working-shimmer-min-cycle:40em;--working-shimmer-peak:color-mix(in srgb,color-mix(in srgb,var(--text) 72%,#000) 80%,var(--accent-text,var(--accent)));--working-shimmer-mid:color-mix(in srgb,color-mix(in srgb,var(--text) 56%,transparent) 66%,color-mix(in srgb,var(--accent-text,var(--accent)) 44%,transparent));--working-shimmer-soft:color-mix(in srgb,var(--accent-text,var(--accent)) 18%,transparent);--working-shimmer-wave:linear-gradient(102deg,transparent 0%,transparent 8%,var(--working-shimmer-soft) 22%,var(--working-shimmer-mid) 36%,var(--working-shimmer-peak) 50%,var(--working-shimmer-mid) 64%,var(--working-shimmer-soft) 78%,transparent 92%,transparent 100%);background-color:var(--muted);background-image:var(--working-shimmer-wave),var(--working-shimmer-wave);background-size:var(--working-shimmer-beam) 100%,var(--working-shimmer-beam) 100%;background-repeat:no-repeat,no-repeat;background-position:calc(var(--working-shimmer-progress) * max(100% + var(--working-shimmer-beam),var(--working-shimmer-min-cycle)) - var(--working-shimmer-beam)) 0,calc((var(--working-shimmer-progress) + 1) * max(100% + var(--working-shimmer-beam),var(--working-shimmer-min-cycle)) - var(--working-shimmer-beam)) 0;background-clip:text;-webkit-background-clip:text;color:var(--muted);-webkit-text-fill-color:transparent;animation:working-shimmer 2.5s linear infinite}
+.working-label::selection,.working-label *::selection{-webkit-text-fill-color:var(--selection-text)}
+@media(prefers-color-scheme:dark){:root:not([data-theme=light]) .working-label{--working-shimmer-peak:color-mix(in srgb,color-mix(in srgb,var(--text) 35%,#fff) 84%,var(--accent-text,var(--accent)));--working-shimmer-mid:color-mix(in srgb,color-mix(in srgb,#fff 54%,transparent) 68%,color-mix(in srgb,var(--accent-text,var(--accent)) 44%,transparent));--working-shimmer-soft:color-mix(in srgb,var(--accent-text,var(--accent)) 22%,transparent)}}
+:root[data-theme=dark] .working-label{--working-shimmer-peak:color-mix(in srgb,color-mix(in srgb,var(--text) 35%,#fff) 84%,var(--accent-text,var(--accent)));--working-shimmer-mid:color-mix(in srgb,color-mix(in srgb,#fff 54%,transparent) 68%,color-mix(in srgb,var(--accent-text,var(--accent)) 44%,transparent));--working-shimmer-soft:color-mix(in srgb,var(--accent-text,var(--accent)) 22%,transparent)}
+/* Claude 与 Codex 共用任务统计标题，沿用任务清单字号、颜色与行高；标题和清单之间只保留 2px 间距。 */
+.turn-plan-title{margin:10px 0 2px;font-size:.85714rem;color:var(--muted);line-height:1.8}
+.turn-plan-title+.turn-plan{margin-top:0}
+.turn-plan{list-style:none;margin:10px 0;padding:0;font-size:.85714rem;color:var(--muted);line-height:1.8}
+.turn-plan>.inProgress{color:var(--text)}
+.turn-plan>.completed{text-decoration:line-through}
+/* 用户要求所有实例的任务列表按自身内容宽度占位（不占满会话区域），默认收起；
+   details 只增加折叠能力，不改变原有标题和清单间距。 */
+.turn-plan-block{width:fit-content;max-width:100%;min-width:0;margin:0}
+.turn-plan-block>summary{display:flex;align-items:center;gap:6px;width:fit-content;max-width:100%;min-width:0;cursor:pointer;list-style:none}
+.turn-plan-block>summary::-webkit-details-marker{display:none}
+.turn-plan-block>summary:focus-visible{outline:1px solid var(--focus-ring);outline-offset:-1px}
+.turn-plan-block>summary:hover{color:var(--text)}
+.turn-plan-chevron{width:14px;height:14px;flex-shrink:0;transition:transform var(--duration-control)}
+.turn-plan-block[open] .turn-plan-chevron{transform:rotate(180deg)}
+/* 用户要求任务列表明细固定最多 120px，按内容实际宽度占位（上限 100%）；
+   PC 端（hover:hover 且 pointer:fine）在按内容尺寸显示的前提下，展开态最小宽度为 350px（窄会话区受 100% 上限约束，min(350px,100%)），
+   明细区右侧额外增加 50px 空白区域（padding-inline-end:50px）并随父容器对齐（min-width:100%），最大仍不超过会话区域宽度（100%），
+   超出高度出现滚动时在右侧边缘显示细滚动条与稳定滚动槽；移动端/触屏仍隐藏滚动条并保留触摸滚动，标题行始终可见。 */
+.turn-plan-block>.turn-plan{width:fit-content;max-width:100%;min-width:0;max-height:120px;overflow-x:hidden;overflow-y:auto;overscroll-behavior-x:contain;overscroll-behavior-y:auto;scrollbar-width:none;-ms-overflow-style:none}
+.turn-plan-block>.turn-plan>li{overflow-wrap:anywhere}
+@media(hover:hover) and (pointer:fine){
+  .turn-plan-block[open]{min-width:min(350px,100%)}
+  .turn-plan-block>.turn-plan{min-width:100%;padding-inline-end:50px;scrollbar-width:thin;scrollbar-gutter:stable;-ms-overflow-style:auto}
+}
+/* 保留 120px 内部滚动；控制器预先接管清单纵向滑动，手指越界后可交给会话，横滑和双指缩放仍由浏览器处理。
+   只在控制器已挂载时限制原生纵向手势，未挂载或已释放时沿用原生滚动。 */
+.task-plan-scroll-enabled .turn-plan-block>.turn-plan{touch-action:pan-x pinch-zoom}
+@media(hover:none),(pointer:coarse){.turn-plan-block>.turn-plan::-webkit-scrollbar{display:none}}
+.send-button[data-action=stop] .ui-icon{width:18px;height:18px}
+/* 通过 @property --working-shimmer-progress (0 -> 1) 驱动双层 no-repeat 光束按 max(行宽, 40em) 首尾无缝循环，长行首尾呼应、短行保持最小留白间隔。 */
+@keyframes working-shimmer{from{--working-shimmer-progress:0}to{--working-shimmer-progress:1}}
+@media(prefers-reduced-motion:reduce){.working-label{background:none;background-clip:border-box;-webkit-background-clip:border-box;color:var(--muted);-webkit-text-fill-color:currentColor;animation:none}}
+/* 用户确认方案 A（折叠过程行渐缓与柔和过渡）：
+ * 1. .command-group-title-stage 叠加新旧两层文案实现 180ms 纯 opacity 交叉淡入淡出（退场 140ms）；
+ * 2. 外层 .command-group 使用 overflow-x: clip、.command-group-summary 使用 overflow: visible，
+ *    让旧长文案在淡出期间按锁定原宽自然消隐而不被瞬间截短闪烁；
+ * 3. 运行中思考态（.command-group.running.thinking-group）保留柔化图标槽与淡化箭头，消除与操作态切换时的 22px 水平跳动。 */
+.command-group{min-width:0;margin:2px 0 8px;color:var(--muted);overflow-x:clip}
+.command-group-summary{position:relative;display:grid;grid-template-columns:16px minmax(0,1fr) 12px;align-items:center;gap:6px;width:fit-content;max-width:100%;min-width:0;min-height:26px;padding:3px 0;overflow:visible;border-radius:6px;cursor:pointer;list-style:none;isolation:isolate;touch-action:manipulation}
+.command-group-summary:hover{color:var(--text)}
+.command-group-summary::-webkit-details-marker{display:none}
+.command-group-summary>*{position:relative;z-index:1}
+.command-group-state{position:relative;display:grid;width:16px;height:16px;place-items:center;color:var(--muted);transition:opacity var(--duration-control)}
+.command-group-state>.ui-icon{grid-area:1/1;width:16px;height:16px}
+.command-group-state>.ui-icon.is-entering{animation:command-group-icon-in 170ms ease-out both}
+.command-group-state>.ui-icon.is-exiting{pointer-events:none;animation:command-group-icon-out 130ms ease-out forwards}
+.command-group-state>.spinner{width:12px;height:12px}
+.command-group-failed-mark{color:var(--danger);font-size:.85714rem;font-weight:700}
+.command-group-title-stage{position:relative;display:grid;align-items:center;min-width:0}
+.command-group-title{grid-area:1/1;display:block;min-width:0;overflow:hidden;color:inherit;font-size:1rem;font-weight:400;line-height:1.4;text-overflow:ellipsis;white-space:nowrap}
+.command-group-title.working-label{color:var(--muted);-webkit-text-fill-color:transparent}
+.command-group-title.is-entering{animation:command-group-fade-in 180ms ease-out both}
+.command-group-title.working-label.is-entering{animation:working-shimmer 2.5s linear infinite,command-group-fade-in 180ms ease-out both}
+.command-group-title.is-exiting{position:absolute;top:0;left:0;max-width:none;pointer-events:none;color:var(--muted);-webkit-text-fill-color:currentColor;background:none;animation:command-group-fade-out 140ms ease-out forwards}
+.command-group-title.markdown-inline code,.command-group-title.is-exiting code{font-family:Consolas,monospace;font-size:.9em}
+.thinking-status{display:block;width:fit-content;max-width:100%;min-width:0;min-height:26px;margin:2px 0 8px;padding:3px 0;font-size:1rem;line-height:1.4;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.thinking-group>.command-group-summary{display:block;width:100%}
+.thinking-group>.command-group-summary>.command-group-title-stage,.thinking-group>.command-group-summary>.command-group-title{width:fit-content;max-width:100%}
+.thinking-group>.command-group-summary>.command-group-state,.thinking-group>.command-group-summary>.command-group-chevron{display:none}
+.command-group.running.thinking-group>.command-group-summary{display:grid;width:fit-content}
+.command-group.running.thinking-group>.command-group-summary>.command-group-state{display:grid;color:var(--text-secondary,var(--text));opacity:1}
+.command-group.running.thinking-group>.command-group-summary>.command-group-chevron{display:inline-grid;opacity:.35}
+.command-group.running.thinking-group>.command-group-summary:hover>.command-group-chevron{opacity:.85}
+/* 用户确认正文过程图标运行态微动效（#3 柔光思考灯泡 / #5 呼吸终端光标 / #6 扫光地球与柔焦放大镜 / #7 工具模块呼吸 / 方案 J 双层技能卡 J1 星辉柔呼吸）：
+   静态与完成态自动隐藏内部运行态高光，仅在 .command-group.running、.tool-item.running 或 .skill-read-item.running 期间呈现克制微呼吸。 */
+.thinking-bulb-core,.thinking-bulb-spark,.search-lens-glint,.skill-card-glow{opacity:0}
+.command-group.running .thinking-bulb-core{fill:var(--session-status-active);transform-box:fill-box;transform-origin:center;animation:thinking-bulb-core 1.85s ease-in-out infinite}
+.command-group.running .thinking-bulb-spark{stroke:var(--session-status-active);animation:thinking-bulb-spark 1.85s ease-in-out infinite}
+:is(.command-group.running,.tool-item.running) .terminal-cursor{stroke:var(--session-status-active);stroke-width:1.85;animation:terminal-cursor-pulse 1.05s ease-in-out infinite}
+:is(.command-group.running,.tool-item.running) .globe-meridian{stroke:var(--session-status-active);stroke-dasharray:14 14;animation:globe-meridian-scan 1.75s linear infinite}
+:is(.command-group.running,.tool-item.running) .search-lens-glint{fill:var(--session-status-active);transform-box:fill-box;transform-origin:center;animation:search-lens-glint 1.4s ease-in-out infinite}
+:is(.command-group.running,.tool-item.running) .tool-mod-a{stroke:var(--session-status-active);animation:tool-mod-pulse-a 1.25s ease-in-out infinite}
+:is(.command-group.running,.tool-item.running) .tool-mod-b{animation:tool-mod-pulse-b 1.25s ease-in-out infinite}
+:is(.command-group.running,.tool-item.running,.skill-read-item.running) .skill-card-glow{fill:var(--session-status-active);transform-box:fill-box;transform-origin:center;animation:skill-card-glow 1.75s ease-in-out infinite}
+:is(.command-group.running,.tool-item.running,.skill-read-item.running) .skill-card-star{stroke:var(--session-status-active);transform-box:fill-box;transform-origin:center;animation:skill-card-star 1.75s ease-in-out infinite}
+@keyframes thinking-bulb-core{0%,100%{opacity:.16;transform:scale(.86)}50%{opacity:.56;transform:scale(1.06)}}
+@keyframes thinking-bulb-spark{0%,100%{opacity:.24}50%{opacity:.95}}
+@keyframes terminal-cursor-pulse{0%,100%{opacity:.16}45%,65%{opacity:1}}
+/* 避免动画 stroke-dashoffset 触发每帧主线程 SVG 路径重光栅化，保留虚线造型并改为纯 opacity 合成器呼吸。 */
+@keyframes globe-meridian-scan{0%,100%{opacity:.38}50%{opacity:1}}
+@keyframes search-lens-glint{0%,100%{opacity:.24;transform:scale(.82)}50%{opacity:.96;transform:scale(1.08)}}
+@keyframes tool-mod-pulse-a{0%,100%{opacity:.4}50%{opacity:1}}
+@keyframes tool-mod-pulse-b{0%,100%{opacity:1}50%{opacity:.4}}
+@keyframes skill-card-glow{0%,100%{opacity:.14;transform:scale(.82)}50%{opacity:.55;transform:scale(1.16)}}
+@keyframes skill-card-star{0%,100%{opacity:.42;transform:scale(.92)}50%{opacity:1;transform:scale(1.06)}}
+@media(prefers-reduced-motion:reduce){:is(.command-group.running,.tool-item.running,.skill-read-item.running) .skill-card-glow{animation:none;opacity:.28}:is(.command-group.running,.tool-item.running,.skill-read-item.running) .skill-card-star{animation:none;opacity:1}}
+.command-group.failed>.command-group-summary .command-group-title{color:var(--danger)}
+.command-group-chevron{width:12px;height:12px;opacity:.7;transform:rotate(-90deg);transition:transform var(--duration-control),opacity var(--duration-control)}
+.command-group[open]>.command-group-summary .command-group-chevron{transform:rotate(0deg)}
+@keyframes command-group-fade-in{from{opacity:0}to{opacity:1}}
+@keyframes command-group-fade-out{from{opacity:.85}to{opacity:0}}
+@keyframes command-group-icon-in{from{opacity:0;transform:scale(.92)}to{opacity:1;transform:scale(1)}}
+@keyframes command-group-icon-out{from{opacity:.85;transform:scale(1)}to{opacity:0;transform:scale(.92)}}
+.command-group-panel{min-width:0;margin:2px 0 6px;padding:0}
+.command-group-panel>.tool-item{min-width:0;margin:0;border-radius:4px}
+.command-group-panel>.tool-item:last-child{margin-bottom:0}
+/* 展开过程明细行：使用无单位行高 1.45 随界面字号缩放；前置图标限定排除右侧折叠箭头并锁定 14px 槽位，
+ * 避免与 .generic-tool-item/.tool-chevron/.command-chevron 特指度冲突造成矩形变形。 */
+.command-group-panel>.tool-item>summary{min-width:0;min-height:28px;padding:3px 0;gap:6px;font-size:1rem;line-height:1.45}
+.command-group-panel>.tool-item>summary strong{font-size:inherit;font-weight:400}
+.command-group-panel>.tool-item .tool-description{min-width:0;font-family:inherit;font-size:inherit}
+.command-group-panel>.command-item .tool-description{font-family:Consolas,monospace;font-size:.92857rem}
+.command-group-panel>.tool-item>summary>.ui-icon:not(.tool-chevron):not(.command-chevron){width:14px;height:14px;flex:0 0 14px}
+@media(hover:none),(max-width:760px){.command-group-summary,.thinking-status{min-height:32px}}
+@media(prefers-reduced-motion:reduce){.command-group-title.working-label{color:inherit;-webkit-text-fill-color:currentColor}.command-group-chevron{transition:none}}
+@media(prefers-reduced-motion:reduce){.command-group-title.is-entering,.command-group-title.is-exiting,.command-group-title.working-label.is-entering,.command-group-state>.ui-icon.is-entering,.command-group-state>.ui-icon.is-exiting{animation:none}.command-group-title.is-exiting,.command-group-state>.ui-icon.is-exiting{display:none}.command-group-state{transition:none}}
+.skill-read-item{display:flex;align-items:center;gap:7px;min-width:0;min-height:28px;margin:0 0 4px;color:var(--muted);font-size:1rem;line-height:1.5}
+.skill-read-item.failed{color:var(--danger)}
+.skill-read-item.interrupted{opacity:.72}
+.skill-read-icon{display:grid;width:16px;height:16px;flex:0 0 16px;place-items:center}
+.skill-read-icon.ui-icon>svg{width:16px;height:16px;overflow:visible}
+/* 技能读取行运行态与终态保持 16px 双层技能卡，运行中卡片本体提亮至次主色并由中央四芒星触发 J1 星辉柔呼吸。 */
+.skill-read-item.running>.skill-read-icon{color:var(--text-secondary,var(--text))}
+.skill-read-label{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.activity-group{margin:8px 0 16px;color:var(--muted);font-size:1rem;min-width:0}
+.activity-group.collapsible>.activity-summary{width:100%;padding-bottom:8px;border-bottom:1px solid var(--line)}
+.activity-summary{display:flex;align-items:center;gap:8px;list-style:none;cursor:pointer;min-height:28px;padding:4px 0;width:fit-content;max-width:100%;line-height:1.5}
+.activity-summary::-webkit-details-marker{display:none}
+.activity-summary>.ui-icon{width:12px;height:12px;transform:rotate(-90deg);transition:transform var(--duration-control)}
+.activity-group[open]>.activity-summary>.ui-icon{transform:rotate(0deg)}
+.activity-complete{display:none}
+.activity-body{padding-top:8px;min-width:0}
+.activity-continuation>.activity-body{padding-top:0}
+.activity-body>.commentary{padding:4px 0 12px;line-height:1.625;font-size:1rem;color:var(--text)}
+.activity-body>.tool-item{margin:0 0 4px}
+.activity-body>.tool-item summary{padding:5px 0;min-height:28px}
+.activity-body>.tool-item summary strong{font-size:1rem}
+.activity-body>.tool-item .tool-description{font-family:inherit;font-size:1rem}
+.activity-body>.tool-item .tool-state:not(.spinner):not(.is-active):not(.is-failed):not(.is-unknown){opacity:.78}
+.reconnecting-status{min-width:0;margin:0 0 4px;font-size:.92857rem;line-height:1.55;overflow-wrap:anywhere}
+.reconnecting-status.is-plain{display:flex;align-items:center;min-height:28px;padding:4px 0}
+.reconnecting-status>summary{display:flex;align-items:center;gap:6px;width:fit-content;max-width:100%;min-height:28px;padding:4px 0;border-radius:4px;cursor:pointer;list-style:none;transition:color var(--duration-control,.15s)}
+.reconnecting-status>summary:hover{color:var(--text)}
+.reconnecting-status>summary:focus-visible,.activity-error-summary:focus-visible{outline:1px solid var(--focus-ring);outline-offset:-1px}
+.reconnecting-status>summary::-webkit-details-marker{display:none}
+.reconnecting-chevron{width:12px;height:12px;flex-shrink:0;opacity:.6;transform:rotate(-90deg);transition:transform var(--duration-control),opacity var(--duration-control)}
+.reconnecting-status>summary:hover>.reconnecting-chevron,.activity-error-summary:hover>.activity-error-chevron>.reconnecting-chevron{opacity:1}
+.reconnecting-status[open]>summary>.reconnecting-chevron,.activity-error-details[open]>summary>.activity-error-chevron>.reconnecting-chevron{transform:rotate(0deg)}
+.reconnecting-error{max-height:280px;margin:2px 0 8px;padding:2px 0 2px 10px;border-left:2px solid var(--line);color:var(--muted);white-space:pre-wrap;overflow:auto;overflow-wrap:anywhere;font-family:inherit;font-size:.85714rem;line-height:1.6}
+/* 用户要求三实例（Codex、Claude、Antigravity）会话内终态错误统一采用无边框扁平样式，并确认采用方案 A 双级语义直染：
+ * 左侧 16px 图标 + 右侧报错原文（含可选真实上游 HTTP 错误码）；无卡片、无边框、无底色填充；
+ * 取消中性灰错误，杜绝报错正文与正常会话内容（--text）同色混淆：
+ * 1) 限流/额度用完(429)与过载(529/overloaded/capacity)归 tone-warning，图标/错误码/正文统一用 >=4.5:1 的 --warning-text；
+ * 2) 其余一切失败(404/400/401/402/403/5xx/网络/CLI 退出/通用失败)归 tone-danger（及默认兜底），统一用 >=4.5:1 的 --danger-text；
+ * 3) AGY 副详情（.turn-error-subdetail）采用同色系 76% 轻度降阶；外链保持 --accent-text、重试按钮保持中性极轻样式；
+ * 4) 末尾独立 URL 强制换行独占一行（含尾标点完整保留）；仅 Codex 限额/过载终态在末尾提供内联无边框“重试”按钮；
+ * 5) 用户要求错误左侧图标与右侧首行内容精确垂直居中：遵循 DESIGN.md 第 12.1 / 56.1 条，由 .turn-error-icon 容器设 height:1lh
+ *    （旧版 WebView 回退 1.65em，须与 .turn-error-notice 的 line-height:1.65 同步）承载居中，禁止硬编码 margin-top 或改动 .ui-icon 16px 尺寸；
+ *    内联重试按钮采用 vertical-align:middle（手机断点配 margin-block:-3px）避免撑高首行行框导致图标与正文错位；
+ * 与 features/conversation/turn-error.js 及 features/appearance/theme.js 的 --danger-text / --warning-text 同步核对。 */
+.turn-error-notice{display:flex;align-items:flex-start;gap:8px;min-width:0;padding:6px 0 4px;color:var(--danger-text,var(--danger));font-size:.92857rem;line-height:1.65;background:transparent;border:0;border-radius:0;box-shadow:none}
+.turn-error-icon{flex:0 0 16px;width:16px;height:1.65em;height:1lh;display:inline-flex;align-items:center;justify-content:center;color:var(--danger-text,var(--danger))}
+.turn-error-icon>.ui-icon{width:16px;height:16px}
+.turn-error-body{flex:1;min-width:0}
+.turn-error-text{color:var(--danger-text,var(--danger));white-space:pre-wrap;overflow-wrap:anywhere}
+.turn-error-code{display:inline;margin-right:6px;font-family:"JetBrains Mono",Consolas,monospace;font-weight:600;font-size:.92em;color:var(--danger-text,var(--danger))}
+.turn-error-notice.tone-warning,.turn-error-notice.tone-warning .turn-error-icon,.turn-error-notice.tone-warning .turn-error-code,.turn-error-notice.tone-warning .turn-error-text{color:var(--warning-text,var(--warning))}
+.turn-error-notice.tone-danger,.turn-error-notice.tone-danger .turn-error-icon,.turn-error-notice.tone-danger .turn-error-code,.turn-error-notice.tone-danger .turn-error-text{color:var(--danger-text,var(--danger))}
+.turn-error-link{color:var(--accent-text);text-decoration:underline;text-underline-offset:3px;overflow-wrap:anywhere}
+.turn-error-link:hover{color:var(--accent-text-hover,var(--text))}
+.turn-error-tail-link{display:block;margin-top:3px;width:fit-content;max-width:100%;overflow-wrap:anywhere}
+.turn-error-tail-link-wrap{display:block;margin-top:3px;max-width:100%;overflow-wrap:anywhere}
+.turn-error-tail-link-wrap>.turn-error-tail-link{display:inline;margin-top:0}
+.turn-error-subdetail{margin-top:4px;color:var(--danger-text,var(--danger));color:color-mix(in srgb,var(--danger-text,var(--danger)) 76%,var(--muted));font-size:.85714rem;line-height:1.55;white-space:pre-wrap;overflow-wrap:anywhere}
+.turn-error-notice.tone-warning .turn-error-subdetail{color:var(--warning-text,var(--warning));color:color-mix(in srgb,var(--warning-text,var(--warning)) 76%,var(--muted))}
+.turn-error-notice.tone-danger .turn-error-subdetail{color:var(--danger-text,var(--danger));color:color-mix(in srgb,var(--danger-text,var(--danger)) 76%,var(--muted))}
+.turn-error-retry-inline{display:inline-flex;align-items:center;justify-content:center;gap:4px;min-width:58px;margin-left:8px;padding:1px 6px;border:0;border-radius:6px;background:transparent;color:var(--muted);font:inherit;font-size:.85714rem;font-weight:500;line-height:1.4;white-space:nowrap;vertical-align:middle;cursor:pointer;transition:color var(--duration-control,.15s),background-color var(--duration-control,.15s)}
+.turn-error-tail-link+.turn-error-retry-inline,.turn-error-tail-link-wrap+.turn-error-retry-inline{margin-left:0;margin-top:4px;margin-bottom:0}
+.turn-error-retry-inline:hover:not(:disabled){color:var(--text);background:var(--hover)}
+.turn-error-retry-inline:active:not(:disabled){background:var(--accent-soft-active,var(--hover))}
+.turn-error-retry-inline:focus-visible{outline:1px solid var(--focus-ring);outline-offset:-1px}
+.turn-error-retry-inline:disabled{opacity:.55;cursor:not-allowed}
+.turn-error-retry-inline>.ui-icon{width:13px;height:13px;flex-shrink:0}
+.turn-error-retry-inline.is-loading>.ui-icon{animation:thread-spin .85s linear infinite}
+.turn-inline-error{padding-top:2px;padding-bottom:16px}
+@media(max-width:760px),(pointer:coarse){.turn-error-retry-inline{min-height:28px;padding:3px 8px;margin-block:-3px}.turn-error-tail-link+.turn-error-retry-inline,.turn-error-tail-link-wrap+.turn-error-retry-inline{margin-top:4px;margin-bottom:0}}
+/* 过程错误条目（Codex/Claude 活动报错与 AGY 历史 ERROR_MESSAGE）采用紧凑无边框双级语义轻降阶着色（86% 语义色 + 14% muted），
+ * 视觉权重略轻于终态错误但与普通灰字命令/思考清晰区分；瞬态重连条（.reconnecting-status）继续保持柔和 muted。
+ * 遵循 DESIGN.md 第 12.1 / 56.1 条：左侧 .activity-error-icon 与右侧 .activity-error-chevron 均通过独立容器 height:1lh
+ * （回退 1.55em，与 line-height:1.55 同步）与首行垂直居中，.ui-icon / .reconnecting-chevron 仅保留图形尺寸，不叠加 margin-top。 */
+.activity-error-row{display:flex;align-items:flex-start;gap:7px;min-width:0;padding:4px 0;color:var(--danger-text,var(--danger));color:color-mix(in srgb,var(--danger-text,var(--danger)) 86%,var(--muted));font-size:.85714rem;line-height:1.55;overflow-wrap:anywhere}
+.activity-error-details{min-width:0;margin:0 0 4px;color:var(--danger-text,var(--danger));color:color-mix(in srgb,var(--danger-text,var(--danger)) 86%,var(--muted));font-size:.85714rem;line-height:1.55;overflow-wrap:anywhere}
+.activity-error-summary{display:flex;align-items:flex-start;gap:7px;width:fit-content;max-width:100%;padding:4px 0;border-radius:4px;cursor:pointer;list-style:none;transition:color var(--duration-control,.15s)}
+.activity-error-summary:hover{color:var(--danger-text,var(--danger))}
+.activity-error-summary::-webkit-details-marker{display:none}
+.activity-error-chevron{flex:0 0 12px;width:12px;height:1.55em;height:1lh;display:inline-flex;align-items:center;justify-content:center}
+.activity-error-icon{flex:0 0 14px;width:14px;height:1.55em;height:1lh;display:inline-flex;align-items:center;justify-content:center;color:var(--danger-text,var(--danger))}
+.activity-error-icon>.ui-icon{width:14px;height:14px}
+.activity-error-row.tone-warning,.activity-error-details.tone-warning{color:var(--warning-text,var(--warning));color:color-mix(in srgb,var(--warning-text,var(--warning)) 86%,var(--muted))}
+.activity-error-details.tone-warning .activity-error-summary:hover{color:var(--warning-text,var(--warning))}
+.activity-error-row.tone-warning .activity-error-icon,.activity-error-details.tone-warning .activity-error-icon,.activity-error-row.tone-warning .turn-error-code,.activity-error-details.tone-warning .turn-error-code{color:var(--warning-text,var(--warning))}
+.activity-error-details.tone-warning .activity-error-detail{border-left-color:color-mix(in srgb,var(--warning-text,var(--warning)) 32%,var(--line))}
+.activity-error-row.tone-danger,.activity-error-details.tone-danger{color:var(--danger-text,var(--danger));color:color-mix(in srgb,var(--danger-text,var(--danger)) 86%,var(--muted))}
+.activity-error-details.tone-danger .activity-error-summary:hover{color:var(--danger-text,var(--danger))}
+.activity-error-row.tone-danger .activity-error-icon,.activity-error-details.tone-danger .activity-error-icon,.activity-error-row.tone-danger .turn-error-code,.activity-error-details.tone-danger .turn-error-code{color:var(--danger-text,var(--danger))}
+.activity-error-details.tone-danger .activity-error-detail{border-left-color:color-mix(in srgb,var(--danger-text,var(--danger)) 32%,var(--line))}
+.activity-error-text{flex:1;min-width:0;white-space:pre-wrap;overflow-wrap:anywhere}
+.activity-error-detail{margin:2px 0 6px 21px;padding-left:10px;border-left:2px solid var(--line);border-left-color:color-mix(in srgb,var(--danger-text,var(--danger)) 32%,var(--line));color:var(--muted);font-size:.85714rem;line-height:1.55;white-space:pre-wrap;overflow-wrap:anywhere}
+.activity-error-detail-line+.activity-error-detail-line{margin-top:4px}
+/* 用户要求位于助手回复之后、直接呈现在主会话流中的报错独占一行并以主级红/琥珀报错样式展示，
+ * 视觉字号、图标与纯色对比度对齐 .turn-error-notice，同时保留折叠活动抽屉内 .activity-body 的紧凑 86% 样式；
+ * 图标容器与折叠箭头同步按 line-height:1.65（1lh / 回退 1.65em）与首行垂直居中。 */
+.turn>.activity-error-row{gap:8px;padding:6px 0 4px;font-size:.92857rem;line-height:1.65;color:var(--danger-text,var(--danger))}
+.turn>.activity-error-row.tone-warning{color:var(--warning-text,var(--warning))}
+.turn>.activity-error-row.tone-danger{color:var(--danger-text,var(--danger))}
+.turn>.activity-error-details>.activity-error-summary{gap:8px;padding:6px 0 4px}
+.turn>.activity-error-details>.activity-error-detail{margin-left:24px}
+.turn>.activity-error-row>.activity-error-icon,.turn>.activity-error-details>.activity-error-summary>.activity-error-icon{flex:0 0 16px;width:16px;height:1.65em;height:1lh}
+.turn>.activity-error-row>.activity-error-icon>.ui-icon,.turn>.activity-error-details>.activity-error-summary>.activity-error-icon>.ui-icon{width:16px;height:16px}
+.turn>.activity-error-details>.activity-error-summary>.activity-error-chevron{height:1.65em;height:1lh}
+.turn>.activity-error-details{font-size:.92857rem;line-height:1.65}
+.turn>.activity-error-details.tone-warning{color:var(--warning-text,var(--warning))}
+.turn>.activity-error-details.tone-danger{color:var(--danger-text,var(--danger))}
+@media(prefers-reduced-motion:reduce){.turn-error-retry-inline.is-loading>.ui-icon{animation:none}.reconnecting-chevron{transition:none}}
+.tool-item[open]{border-color:transparent;background:transparent}
+.generic-tool-item{margin:0 0 4px}
+.generic-tool-item.interrupted{opacity:.72}
+.generic-tool-item>summary{width:fit-content;max-width:100%;min-height:28px;padding:4px 0;gap:7px}
+.generic-tool-item>summary>.ui-icon{width:16px;height:16px;flex:0 0 16px}
+.generic-tool-item>summary>.tool-description{font-family:inherit;font-size:1rem}
+.generic-tool-item>summary>.tool-status-label:empty{display:none}
+.generic-tool-item>summary>.tool-chevron,.reasoning-item>summary>.tool-chevron{width:12px;height:12px;flex:0 0 12px;opacity:.7;transform:rotate(-90deg);transition:transform var(--duration-control)}
+.generic-tool-item[open]>summary>.tool-chevron,.reasoning-item[open]>summary>.tool-chevron{transform:rotate(0deg)}
+.generic-tool-body{min-width:0;margin:3px 0 8px}
+.tool-result-section{min-width:0;margin-bottom:8px;border:1px solid var(--line);border-radius:8px;background:var(--code);overflow:hidden}
+.tool-result-label{padding:6px 10px 0;color:var(--muted);font-size:.78571rem;line-height:20px}
+.generic-tool-body .tool-output{max-height:min(240px,36vh);padding:6px 10px 10px;overscroll-behavior:contain;scrollbar-width:thin}
+.generic-tool-body .message-image-link{margin:8px 0}
+.tool-result-empty{margin:4px 0 8px;font-size:.85714rem}
+.activity-summary:focus-visible{outline:1px solid var(--focus-ring);outline-offset:-1px;border-radius:4px}
+.activity-summary.uncollapsible{cursor:default}
+.activity-summary.uncollapsible>.ui-icon{display:none}
+.reasoning-item:not(.running) .tool-state{display:none}
+.reasoning-item .tool-description:empty{display:none}
+.reasoning-output{font-family:inherit;font-size:.85714rem;line-height:1.5;white-space:normal;max-height:8.75rem}
+.command-item>summary>small:empty{display:none}
+.command-item>summary>.command-chevron{width:12px;height:12px;flex:0 0 12px;opacity:.7;transform:rotate(-90deg);transition:transform var(--duration-control)}
+.command-item[open]>summary>.command-chevron{transform:rotate(0deg)}
+.command-item[open]{border-color:transparent;background:transparent}
+.command-group-panel>.command-item[open]>summary{padding-left:0;padding-right:0}
+.command-shell{min-width:0;margin:2px 0 8px;border:1px solid var(--line);border-radius:10px;background:var(--code);overflow:hidden}
+.command-shell-title{display:flex;align-items:center;justify-content:space-between;min-height:28px;padding:4px 8px 0;font-size:.85714rem;line-height:20px;color:var(--muted)}
+.command-shell-copy{display:grid;width:var(--control-inline-size);height:var(--control-inline-size);place-items:center;padding:0;border:0;color:var(--muted)}
+.command-shell-copy:hover{color:var(--text)}
+.command-shell-copy>.ui-icon{width:16px;height:16px}
+.command-shell>.command-output{padding:6px 8px 10px;max-height:min(180px,32vh);font-size:.92857rem;line-height:1.5}
+.command-prompt{font-weight:600}
+.command-shell>.text-button{margin:0 4px 6px;font-size:.85714rem}
+.approval-card.command-approval-card{border-color:var(--line);padding:14px}
+.approval-identity{display:flex;align-items:center;gap:7px;margin-bottom:8px;color:var(--muted);font-size:.78571rem;line-height:20px}
+.approval-title{display:block;margin-bottom:10px;font-size:.92857rem;font-weight:600;line-height:1.6;white-space:pre-wrap;overflow-wrap:anywhere}
+.approval-reason{margin:0 0 12px;font-size:.85714rem;line-height:1.6;overflow-wrap:anywhere}
+.approval-command-preview{min-width:0;margin:0 0 12px;border-radius:8px;background:var(--code);overflow:hidden}
+.approval-command-code{max-height:min(240px,32dvh);margin:0;padding:8px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;font:.78571rem/1.6 Consolas,monospace;scrollbar-width:thin}
+.approval-command-preview.collapsed .approval-command-code{display:-webkit-box;max-height:calc(4.8em + 16px);-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
+.approval-command-toggle{display:block;margin:0 4px 4px auto;padding:4px 8px;font-size:.78571rem;color:var(--muted)}
+@media(prefers-reduced-motion:reduce){.command-item>summary>.command-chevron{transition:none}}
+.message-image-link{display:block;width:fit-content;max-width:min(100%,150px);margin:16px 0;text-decoration:none!important}
+.message-image{display:block;max-width:min(100%,150px);max-height:150px;width:auto;height:auto;object-fit:contain;border:1px solid var(--line);border-radius:8px}
+@media(max-width:760px){.message-image-link,.message-image{max-width:min(100%,120px)}.message-image{max-height:120px}}
+.user-bubble .message-image-link:last-child{margin-bottom:0}
+.user-message{flex-direction:column;align-items:flex-end;gap:8px}
+.user-bubble.markdown{white-space:pre-wrap;line-height:1.625}
+.user-attachments,.image-view-body{--thumbnail-size:80px;min-width:0;overflow-x:auto;overflow-y:hidden;overscroll-behavior-x:contain;scrollbar-width:thin}
+.user-attachments{display:flex;justify-content:flex-start;align-items:flex-start;flex-wrap:nowrap;gap:8px;max-width:100%}
+.user-attachments .message-image-link{flex:0 0 var(--thumbnail-size);width:var(--thumbnail-size);height:var(--thumbnail-size);margin:0}
+.user-attachments button.message-image-link{padding:0;border:0;background:transparent;border-radius:8px}
+.user-attachments .message-image{width:var(--thumbnail-size);height:var(--thumbnail-size);max-width:var(--thumbnail-size);max-height:var(--thumbnail-size);object-fit:cover}
+.user-attachments .message-video-preview{flex:0 0 auto;margin:0}
+/* 用户要求已发送用户消息按「图片 → 文件 → 引用 → 会话」四层分层展示：
+ * 文件胶囊独立成层（.user-file-attachments），与图片行（.user-attachments）物理分离，避免同行时被 80px/50px 图片高度拉高；
+ * 沿用与图片行一致的单行横向滚动（flex-wrap:nowrap + overflow-x:auto，不换行堆叠），单胶囊保持 32px 紧凑高度且 flex:0 0 auto 不压缩，
+ * 桌面端最大宽 200px（与下方已发送引用胶囊对齐）、手机 <=760px 收紧至 168px；图标复用 .workspace-file-icon 按格式着浅深双色。 */
+.user-file-attachments{display:flex;justify-content:flex-start;align-items:center;flex-wrap:nowrap;gap:6px;max-width:100%;min-width:0;overflow-x:auto;overflow-y:hidden;overscroll-behavior-x:contain;scrollbar-width:thin}
+.user-file-attachments>.message-file-attachment{flex:0 0 auto}
+.message-file-attachment{display:inline-flex;align-items:center;gap:6px;min-width:0;max-width:min(100%,200px);min-height:32px;margin:0;padding:5px 10px;border:1px solid var(--line);border-radius:16px;background:color-mix(in srgb,var(--text) 6%,var(--side));color:var(--text);font-size:.85714rem;line-height:20px}
+.message-file-attachment>.ui-icon{width:16px;height:16px;flex:0 0 16px}
+.message-file-attachment>.ui-icon:not(.workspace-file-icon){color:var(--muted)}
+.message-file-attachment-name{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+/* 用户确认 PC/手机资源预览框内外共用一层 #000b 遮罩，不铺灰底、不重复叠加。
+ * 图片、流程图和视频均保留最大宽度 90vw、最大高度 --popup-max-height（80dvh），不能因透明效果或图片放大取消上限。
+ * 用户要求关闭按钮不再在顶部单独占一行（原 padding-top:44px），改为叠加在预览区域右上角以释放更多显示高度；
+ * fitMediaPreview 自动读取 panel 上下内边距并跳过绝对定位的关闭按钮，手机断点同步收紧安全内边距。 */
+.image-preview-dialog{--preview-margin:16px;--preview-min-width:120px;width:90vw;max-width:90vw;max-height:var(--popup-max-height);height:fit-content;margin:auto;padding:0;border:0;border-radius:12px;background:transparent;color:#ededed;overflow:hidden}
+.image-preview-dialog::backdrop{background:#000b}
+#image-preview-dialog::backdrop,.image-preview-dialog.image-preview-presented{animation:image-preview-appear var(--motion-enter-ms) var(--motion-ease-enter) both}
+@keyframes image-preview-appear{from{opacity:0}to{opacity:1}}
+@media(prefers-reduced-motion:reduce){#image-preview-dialog::backdrop{animation:none}}
+.image-preview-dialog.media-preview-loading{visibility:hidden;background:transparent;border-color:transparent}
+.image-preview-dialog.media-preview-loading::backdrop{visibility:visible}
+.media-preview-loading-indicator{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:16px;visibility:visible;color:#fff;pointer-events:none}
+.media-preview-loading-label{display:flex;align-items:center;gap:10px;font-size:.92857rem}
+.media-preview-loading-label>.spinner{width:18px;height:18px;border-color:#fff5;border-top-color:#fff;border-right-color:#fff}
+.image-preview-panel{position:relative;display:flex;flex-direction:column;align-items:center;min-width:0;max-height:var(--popup-max-height);margin:0;padding:8px 12px 10px;overflow:auto}
+.image-preview-image{display:block;max-width:100%;max-height:calc(100dvh - 80px);width:auto;height:auto;object-fit:contain}
+.image-preview-panel>.image-preview-image{max-height:none}
+.image-preview-viewport{position:relative;display:grid;place-items:center;flex-shrink:0;min-height:0;width:100%;height:160px;overflow:hidden;touch-action:none;user-select:none;cursor:zoom-in}
+.image-preview-viewport.image-preview-zoomed{cursor:grab}
+.image-preview-viewport.image-preview-zoomed:active{cursor:grabbing}
+.image-preview-viewport:focus-visible{outline:2px solid #7b9eff;outline-offset:-2px}
+.image-preview-viewport .image-preview-image{position:absolute;top:50%;left:50%;max-width:none;max-height:none;transform-origin:center;visibility:hidden;-webkit-user-drag:none}
+.image-preview-viewport .image-preview-image.image-preview-ready{visibility:visible}
+/* 流程图 / Mermaid SVG 在浅色主题下默认透明底配深色线条，在 #000b 深色遮罩弹窗中叠加当前主题背景色保证线条与文字可读；
+ * 不添加内边距以免改变 naturalWidth/offsetWidth 比例，保持 enableImagePreviewZoom 与 mediaPreviewContainsPoint 精确命中。 */
+.image-preview-image.image-preview-diagram{background:var(--bg);border-radius:10px;box-shadow:0 8px 30px #0006}
+/* 关闭按钮直接叠加在预览区域右上角，z-index:3 高于放大图片与视频加载/错误浮层（z-index:2），深色毛玻璃底保证浅色图/白底流程图上清晰可辨。 */
+.image-preview-close{position:absolute;top:12px;right:16px;display:grid;place-items:center;width:var(--control-icon-size);height:var(--control-icon-size);padding:0;border:1px solid rgba(255,255,255,.28);border-radius:50%;background:rgba(0,0,0,.58);color:#fff;box-shadow:0 2px 10px rgba(0,0,0,.32);backdrop-filter:blur(6px);line-height:1;z-index:3}
+.image-preview-close:hover{background:rgba(0,0,0,.78);border-color:rgba(255,255,255,.45)}
+.image-preview-close:focus-visible{outline:1px solid #fff;outline-offset:-1px}
+/* 透明预览始终叠在深色遮罩上，说明与关闭按钮使用浅色，浅色外观下同样保持可读。 */
+.image-preview-caption{max-width:100%;margin:10px 0 0;color:#ddd;text-shadow:0 1px 4px #000;font-size:.78571rem;overflow-wrap:anywhere;text-align:center}
+/* 图片和视频预览按整个页面居中；固定视口的 inset:0 配合上方 margin:auto，
+ * 不能按 PC 聊天栏或侧边文件面板偏移，放大仅改变框内图片，不改变图片弹窗尺寸与中心。 */
+#image-preview-dialog,#video-preview-dialog{position:fixed;inset:0}
+.image-preview-unavailable{padding:0 16px;color:#ddd;text-align:center}
+/* 用户要求正文视频卡片保留原比例显示（含 9:16 竖屏不裁切），但收紧尺寸上限与正文图片（.message-image）对齐：
+ * 桌面端封面宽高均不超过 150px，手机端（<=760px）均不超过 120px；底部文件名栏通过 width:0;min-width:100% 严格跟随封面宽度省略，不撑宽竖屏卡片。 */
+.message-video-preview{--video-preview-max:150px;display:inline-flex;flex-direction:column;width:fit-content;max-width:min(100%,var(--video-preview-max));margin:8px 4px 4px 0;padding:0;border:1px solid var(--line);border-radius:10px;overflow:hidden;background:var(--side);color:var(--text);text-align:left;vertical-align:top;cursor:pointer}
+.message-video-cover{position:relative;display:grid;place-items:center;min-width:min(100%,64px);min-height:60px;background:#252830}
+.message-video-cover:has(>.message-video-poster[hidden]){width:var(--video-preview-max);max-width:100%;aspect-ratio:16/9}
+.message-video-poster{display:block;width:auto;height:auto;max-width:min(100%,var(--video-preview-max));max-height:var(--video-preview-max);object-fit:contain}
+.message-video-badge{position:absolute;display:grid;place-items:center;width:28px;height:28px;border-radius:50%;background:#0009;color:#fff;font-size:13px;pointer-events:none}
+.message-video-name{display:block;width:0;min-width:100%;padding:5px 8px;font-size:.78571rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.video-preview-dialog{--preview-min-width:280px}
+.video-preview-panel{position:relative;display:flex;flex-direction:column;align-items:center;padding:8px 12px 10px;min-width:0;max-height:var(--popup-max-height);overflow:auto}
+/* 用户确认留白只透出图片预览的同一遮罩，不再铺独立底板。控件由 fitMediaPreview 随画面同宽；
+ * 窄画面可换行，进度条预留 48px 供拖动，画面更窄时不超过画面的实际宽度。
+ * 弹窗播放的加载、缓冲与失败提示复用文件视频方案 A 的画面内毛玻璃浮层（.file-video-loading / .file-video-error），不再在控制栏下方占位挤压。 */
+.video-preview-stage{position:relative;flex-shrink:0;max-width:100%;width:320px;height:180px;border-radius:6px;overflow:hidden;background:transparent}
+/* 用户确认方案 C：视频无首帧封面且未出真实帧时，使用细斜纹胶片暗底与 1px 细边界勾勒画面框，
+ * 避免弹窗透明发空或与纯黑视频混淆；出帧后移除 .is-no-poster 立即恢复原透明底板。 */
+.video-preview-stage.is-no-poster,.file-video-box.is-no-poster{background:repeating-linear-gradient(-45deg,rgba(255,255,255,.028) 0,rgba(255,255,255,.028) 7px,transparent 7px,transparent 14px),linear-gradient(165deg,#242936 0%,#13161e 100%);box-shadow:inset 0 0 0 1px rgba(255,255,255,.14)}
+.video-no-poster{position:absolute;inset:0;z-index:2;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;padding:12px;opacity:0;visibility:hidden;pointer-events:none;transition:opacity 150ms ease,visibility 0s linear 150ms}
+.video-no-poster.is-visible{opacity:1;visibility:visible;pointer-events:auto;transition:opacity 160ms ease-out,visibility 0s linear 0s}
+.video-no-poster-play{position:static;inset:auto;margin:0}
+.video-no-poster-chip{display:inline-flex;align-items:center;justify-content:center;gap:5px;max-width:calc(100% - 16px);padding:3px 9px;border:1px solid rgba(255,255,255,.16);border-radius:999px;background:rgba(0,0,0,.44);color:rgba(255,255,255,.78);font-size:.71429rem;font-weight:500;line-height:1.3;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;pointer-events:none}
+.video-no-poster-chip>.ui-icon{flex:0 0 12px;width:12px;height:12px}
+.video-no-poster-chip[hidden]{display:none}
+.file-video-no-poster-chip{position:absolute;left:50%;top:calc(50% + 36px);z-index:2;transform:translateX(-50%)}
+.video-preview-media{display:block;width:100%;height:100%;object-fit:contain;background:transparent;border-radius:6px}
+.video-preview-stage>.file-video-error{padding:12px}
+.video-preview-controls{display:flex;flex-shrink:0;flex-wrap:wrap;align-items:center;gap:4px 12px;width:320px;max-width:100%;min-width:0;margin-top:12px}
+.video-preview-play{flex:0 0 auto;max-width:100%;border-radius:50%}
+.video-preview-play>.ui-icon{width:24px;max-width:100%;height:24px}
+.video-preview-progress{flex:1 1 0;min-width:min(48px,100%);width:0;margin:0;padding:0;border:0;border-radius:0;background:transparent;accent-color:var(--accent-solid)}
+.video-preview-time{flex:0 0 auto;max-width:100%;margin-left:auto;font-size:.78571rem;font-variant-numeric:tabular-nums;overflow-wrap:anywhere;text-align:right;color:inherit}
+@media(max-width:760px){.message-video-preview{--video-preview-max:120px}.message-video-name{padding:5px 6px}.video-preview-panel{padding:6px 8px 8px}.video-preview-controls{column-gap:8px}}
+.image-view-item,.image-view-item[open]{border-color:transparent;background:transparent}
+.image-view-summary{width:fit-content;max-width:100%;min-width:0}
+.image-view-summary::-webkit-details-marker{display:none}
+.image-view-summary>.image-view-icon,.image-view-summary>.ui-icon{width:16px;height:16px;flex-shrink:0}
+.image-view-summary>.image-view-icon{display:inline-flex}
+.image-view-summary>.image-view-icon>svg{width:100%;height:100%}
+.image-view-summary>.image-view-icon.is-active{align-items:center;justify-content:center;color:var(--session-status-active)}
+.image-view-summary>.image-view-icon.is-active>svg{width:12px;height:12px;overflow:visible}
+.image-view-summary>.ui-icon{width:12px;height:12px;opacity:.7;transform:rotate(-90deg);transition:transform var(--duration-control)}
+.image-view-item[open]>.image-view-summary>.ui-icon{transform:rotate(0deg)}
+.activity-body>.image-view-item[open]>.image-view-summary{padding-left:0;padding-right:0}
+.image-view-body{display:flex;max-width:100%;flex-wrap:nowrap;gap:8px;padding:4px 0}
+.image-view-entry{display:block;flex:0 0 var(--thumbnail-size);width:var(--thumbnail-size);height:var(--thumbnail-size);min-width:0}
+.image-view-entry .message-image-link{width:var(--thumbnail-size);height:var(--thumbnail-size);margin:0}
+.image-view-entry .message-image{width:var(--thumbnail-size);height:var(--thumbnail-size);max-width:var(--thumbnail-size);max-height:var(--thumbnail-size);object-fit:cover;cursor:zoom-in}
+.image-view-placeholder,.image-view-entry .attachment-placeholder{display:grid;width:var(--thumbnail-size);height:var(--thumbnail-size);margin:0;padding:6px;place-items:center;border:1px dashed var(--line);border-radius:8px;color:var(--muted);font-size:.71429rem;line-height:1.35;text-align:center}
+@media(max-width:760px){.user-attachments,.image-view-body{--thumbnail-size:50px}}
+@media(prefers-reduced-motion:reduce){.image-view-summary>.ui-icon{transition:none}}
+@media(max-width:760px){.image-preview-dialog{--preview-margin:8px}.image-preview-panel{max-height:var(--popup-max-height);padding:6px 8px 8px}.image-preview-close{top:calc(10px + var(--safe-area-top));right:calc(12px + var(--safe-area-right))}.image-preview-image{max-height:calc(100dvh - 68px)}.image-preview-viewport .image-preview-image{max-height:none}}
+.agent-message{line-height:1.625}
+.markdown h1,.markdown h2,.markdown h3,.markdown h4,.markdown h5,.markdown h6{font-weight:600}
+.markdown h1{font-size:1.5em;line-height:1.33333;margin:1em 0 .5em}
+.markdown h2{font-size:1.25em;line-height:1.4;margin:1em 0 .25em}
+.markdown h3{font-size:1.125em;line-height:1.55556;margin:1em 0 .25em}
+.markdown h4{font-size:1em;line-height:1.5;margin:1em 0 0}
+.markdown h5,.markdown h6{font-size:1em;line-height:1.625;margin:0}
+.markdown code{font-size:.92em;padding:1px 6px;border-radius:6px}
+.markdown pre code{padding:0}
+.markdown li{padding:0}
+.markdown p{margin-bottom:1em}
+.markdown .code-block{margin-block:1.25em}
+/* 用户要求会话 Markdown 表格字号对齐 Codex App：按所在正文 87.5% 缩放并以 --code-font-size 兜底，
+ * 避免小界面字号或大代码字号下表格文字小于表内代码；须位于下方 .session-files-markdown table 之前，
+ * 确保文件查看器 Markdown 表格继续相对 --file-reading-font-size 独立缩放。 */
+.markdown table{font-size:max(var(--code-font-size,12px),.875em)}
+.mermaid-render-stage{position:fixed;left:-100000px;top:0;width:800px;visibility:hidden;pointer-events:none;font-size:16px}
+.mermaid-block .code-header{gap:8px;flex-wrap:nowrap}
+.mermaid-block .code-header>:first-child{margin-right:auto}
+.mermaid-source-toggle{border:0;padding:2px 5px;font-size:inherit}
+.mermaid-status{min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;font-size:inherit;color:var(--muted)}
+/* 用户要求会话内容中的 flowchart 渲染图片支持点击放大查看，并与图片、视频共用同一个媒体预览容器（#image-preview-dialog）；
+ * 触发按钮默认透明无边框融入正文，悬停提供轻量底色与 zoom-in 光标反馈，键盘聚焦采用 1px 内描边且不引起布局跳动。 */
+.mermaid-diagram-trigger{display:block;width:fit-content;max-width:100%;margin:16px auto;padding:4px;border:0;border-radius:10px;background:transparent;cursor:zoom-in;line-height:0;transition:background-color var(--duration-control-color,var(--duration-control))}
+.mermaid-diagram-trigger[hidden]{display:none}
+@media(hover:hover) and (pointer:fine){.mermaid-diagram-trigger:hover:not(:disabled){background:var(--hover)}}
+@media(prefers-reduced-motion:reduce){.mermaid-diagram-trigger{transition:none}}
+.mermaid-diagram-trigger:focus-visible{outline:1px solid var(--focus-ring);outline-offset:-1px}
+.mermaid-diagram{display:block;width:auto;height:auto;max-width:100%;margin:16px auto}
+.mermaid-diagram-trigger>.mermaid-diagram{margin:0}
+.mermaid-ready{border-color:transparent;background:transparent}
+.mermaid-ready .code-header{border:0;padding-inline:0}
+.mermaid-ready .code-header>:first-child{visibility:hidden}
+/* 用户确认三实例问答气泡采用方案 A（卡片同源原位推荐徽标 + header 轻标签 + “ — ”说明拆层 + 多题轻分隔线）：
+ * 长题干自然折行不再单行一刀切省略；推荐徽标沿用 .question-rec-badge（后置）与 .question-rec-badge--prefix（前置）。 */
+.user-question-reply{white-space:normal;min-width:0}
+.user-question-reply+.user-question-reply{margin-top:11px;padding-top:11px;border-top:1px solid color-mix(in srgb,currentColor 10%,transparent)}
+.user-reply-question{display:block;margin-bottom:3px;color:color-mix(in srgb,currentColor 72%,transparent);font-size:.93em;font-weight:400;line-height:1.5;white-space:pre-wrap;overflow-wrap:anywhere}
+.user-reply-header-tag,.user-reply-note-tag{display:inline-flex;align-items:center;max-width:100%;height:19px;padding:0 6px;margin-right:6px;border-radius:4px;background:color-mix(in srgb,currentColor 8%,transparent);color:color-mix(in srgb,currentColor 82%,transparent);font-size:.78571rem;font-weight:500;line-height:1;vertical-align:1px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.user-reply-answer{display:flex;flex-direction:column;gap:4px;white-space:pre-wrap}
+.user-reply-entry{min-width:0;line-height:1.65;overflow-wrap:anywhere}
+.user-reply-multi-dot{display:inline-block;width:5px;height:5px;margin-right:7px;border-radius:50%;background:currentColor;opacity:.45;vertical-align:2px}
+.user-reply-desc{display:block;margin-top:2px;font-size:.88em;line-height:1.5;color:color-mix(in srgb,currentColor 72%,transparent)}
+/* 未作答题目沿用弱化颜色，与已回答内容区分。 */
+.user-reply-answer.unanswered{color:color-mix(in srgb,currentColor 72%,transparent);font-style:italic}
+.message-action-space{min-height:var(--control-inline-size);width:100%}
+/* 用户要求消息操作栏相邻图标的可见图形净距视觉对齐“图标到日期”的净距（以原图标到日期的紧凑间距为基准：桌面 ~14px / 移动 ~16px）：
+ * 按钮内 16px SVG 图标（viewBox 24x24、stroke-width 1.6）单侧画布留白约 2px；
+ * 将容器设为 gap:0，按钮宽按 --message-action-button-width（桌面 26px / 移动 28px，高度维持 --control-inline-size 保证触控区），
+ * 容器 min-height 统一跟随 --control-inline-size 消除流式结束生成按钮时的 2px 高度跳动；
+ * 使相邻两图标可见净距为 (按钮宽 - 16px) + 4px；紧邻按钮一侧的 .message-time 补齐单侧留白 (按钮宽 - 16px)/2 + 2px（桌面 7px / 移动 8px），
+ * 使助手回复（图标→图标→日期）与用户消息（日期→图标→图标）两侧净距均对齐，且无按钮时日期不带多余边距。须与下方移动端断点及 icons.js 16px 规格同步维护。 */
+.message-actions{--message-action-button-width:26px;display:flex;align-items:center;gap:0;min-height:var(--control-inline-size);color:var(--muted);font-size:.78571rem}
+.user-message-action{justify-content:flex-end;opacity:0;transition:opacity var(--duration-control)}
+/* 用户要求全库统一焦点治理（UI-003 扩展）：悬停消息操作栏与回复 ⋯ 按钮仅在悬停、菜单展开或键盘导航态 :focus-visible 下保持可见，
+   避免鼠标点完「复制」/「编辑」移开鼠标后仍因 :focus-within 滞留不消失；含 :has() 规则单独成块，兼容旧版 Android WebView。 */
+.user-message:hover>.message-action-space .user-message-action{opacity:1}
+:root:not([data-input-modality=pointer]) .user-message:has(:focus-visible)>.message-action-space .user-message-action{opacity:1}
+.agent-message>.message-action-space .message-time{opacity:0;transition:opacity var(--duration-control)}
+.agent-message:hover>.message-action-space .message-time{opacity:1}
+:root:not([data-input-modality=pointer]) .agent-message:has(:focus-visible)>.message-action-space .message-time{opacity:1}
+.message-action-button{display:grid;place-items:center;width:var(--message-action-button-width);height:var(--control-inline-size);padding:0;border:0;color:var(--muted);border-radius:6px}
+.message-action-button:hover{color:var(--text)}
+.message-action-button .ui-icon{width:16px;height:16px}
+/* 用户要求回复悬停后显示 ⋯；键盘焦点（仅非 pointer 模态）及已打开菜单保持可见，触屏始终可操作。 */
+.message-more-button{opacity:0;transition:opacity var(--duration-control)}
+.agent-message:hover .message-more-button,.message-more-button[aria-expanded="true"]{opacity:1}
+:root:not([data-input-modality=pointer]) .agent-message:has(:focus-visible) .message-more-button{opacity:1}
+/* 继续自聊天入口标题较长折行时保持左侧 16px 图标与首行垂直居中：
+ * 遵循 DESIGN.md 第 12.1 / 56.1 条，由 .fork-source-icon 槽位容器设 height:1lh（旧版 WebView 回退 1.5em，须与 line-height:1.5 同步）承载居中，
+ * .ui-icon 仅保留 16px 图形规格，禁止对 .ui-icon 使用 margin/padding 承担布局职责；.fork-source-label 设 min-width:0 防长标题溢出。 */
+.fork-source{display:flex;align-items:flex-start;gap:6px;max-width:100%;margin:0 auto 20px;padding:6px 10px;line-height:1.5;text-align:left;overflow-wrap:anywhere}
+.fork-source-icon{display:inline-flex;align-items:center;justify-content:center;flex:0 0 16px;width:16px;height:1.5em;height:1lh}
+.fork-source-icon>.ui-icon{width:16px;height:16px}
+.fork-source-label{min-width:0}
+@media(hover:none),(pointer:coarse),(max-width:760px){.message-more-button{opacity:1}}
+.message-editor{width:100%;min-width:0;margin:0;padding:12px 14px;box-sizing:border-box;background:var(--hover);border-radius:18px}
+.message-editor-input{display:block;box-sizing:border-box;width:100%;min-height:54px;max-height:var(--prompt-editor-max-height);overflow-y:hidden;margin:0;padding:0;resize:none;border:0;outline:0;background:transparent;color:var(--text);font:inherit;line-height:1.625}
+.message-editor-input:focus{outline:0}
+.message-editor-actions{display:flex;justify-content:flex-end;align-items:center;gap:6px;margin-top:10px}
+.message-editor-actions>button{display:inline-flex;flex-shrink:0;align-items:center;justify-content:center;min-width:48px;min-height:32px;padding:0 var(--ui-button-pad-x,5px);border:1px solid transparent;border-radius:var(--radius-control);font-size:var(--control-font-size-md);line-height:1.2;white-space:nowrap}
+.message-editor-actions>.message-editor-cancel{border-color:color-mix(in srgb,var(--text) 12%,transparent);background:color-mix(in srgb,var(--text) 8%,transparent);color:var(--text)}
+.message-editor-cancel:hover:not(:disabled){background:color-mix(in srgb,var(--text) 12%,transparent)}
+.message-editor-send,.message-editor-send:disabled:hover{background:var(--text);color:var(--bg)}
+.message-editor-send:hover:not(:disabled){background:var(--text);opacity:.85}
+/* 发送中保持全不透明与 wait 光标（与主编辑区 .send-button[data-action=sending] 一致），避免 .ui-button:disabled 45% 透明度冲淡星轨彗星。 */
+.message-editor-send[aria-busy=true]{opacity:1;cursor:wait}
+.message-editor-status{display:block;flex:1;min-width:0;margin:0;font-size:var(--control-font-size-sm,.85714rem);line-height:1.45;overflow-wrap:anywhere}
+/* 用户要求（2026-12-02）：当对接引擎编辑提交会回退工作区文件（如 Antigravity /rewind）时，在按钮行左侧明确提示；
+   操作行始终保持单行不折行（不加 flex-wrap），使用 >=4.5:1 对比度的 --warning-text，
+   并与 .message-editor-status 统一字号/行高（1.45）消除切换跳动；图标固定 1em，由 1.45em 独立首行槽位对齐首行文字。 */
+.message-editor-hint{display:inline-flex;align-items:flex-start;gap:5px;flex:1;min-width:0;margin:0;color:var(--warning-text,var(--warning));font-size:var(--control-font-size-sm,.85714rem);line-height:1.45;overflow-wrap:anywhere}
+.message-editor-hint[hidden]{display:none}
+.message-editor-hint-icon{display:inline-flex;align-items:center;justify-content:center;height:1.45em;flex-shrink:0}
+.message-editor-hint-icon>.ui-icon{width:1em;height:1em;flex-shrink:0}
+/* 用户确认方案 1（2026-12-10）：Antigravity 首次 CLI 引导独立提示区置于输入区与按钮行之间，
+   避免挤压底部「取消 / 发送」按钮行（遵循 DESIGN.md 第 31.1 / 39.4 / 47 条）；图标由 1.45em 首行槽位承载。 */
+.message-editor-onboarding{display:flex;flex-direction:column;gap:8px;margin-top:8px;padding:10px 12px;border:1px solid color-mix(in srgb,var(--warning-text,var(--warning)) 30%,var(--line));border-radius:var(--radius-control,8px);background:color-mix(in srgb,var(--warning-text,var(--warning)) 8%,var(--bg));color:var(--text)}
+.message-editor-onboarding[hidden]{display:none}
+.message-editor-onboarding-head{display:flex;align-items:flex-start;gap:6px;font-size:var(--control-font-size-sm,.85714rem);line-height:1.45;color:var(--warning-text,var(--warning))}
+.message-editor-onboarding-icon{display:inline-flex;align-items:center;justify-content:center;height:1.45em;flex-shrink:0}
+.message-editor-onboarding-icon>.ui-icon{width:1em;height:1em;flex-shrink:0}
+.message-editor-onboarding-text{flex:1;min-width:0;overflow-wrap:anywhere}
+.message-editor-onboarding-cmd{display:block;min-width:0;margin:0;padding:6px 8px;border:1px solid var(--line);border-radius:var(--radius-control,8px);background:var(--bg);color:var(--text);font-family:var(--code-font-family,ui-monospace,SFMono-Regular,Menlo,Consolas,monospace);font-size:var(--control-font-size-sm,.85714rem);line-height:1.45;overflow-wrap:anywhere;user-select:text;-webkit-user-select:text}
+.message-editor-onboarding-cmd[hidden]{display:none}
+.message-editor-onboarding-actions{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.message-editor-onboarding-actions[hidden]{display:none}
+.message-editor:focus-within{outline:1px solid var(--line)}
+@media(max-width:760px){.message-editor-actions>button{min-height:32px}}
+.message-time{white-space:nowrap}
+.message-action-button+.message-time{margin-left:calc((var(--message-action-button-width) - 16px)/2 + 2px)}
+.user-message-action>.message-time:not(:last-child){margin-right:calc((var(--message-action-button-width) - 16px)/2 + 2px)}
+@media(hover:none),(pointer:coarse),(max-width:760px){.message-actions{--message-action-button-width:28px}.user-message{padding-bottom:14px}.user-message-action,.agent-message>.message-action-space .message-time{opacity:1}}
+.edited-files-card{width:100%;min-width:0;margin:0 0 20px;border:1px solid var(--line);border-radius:12px;background:var(--side);overflow:hidden;font-size:1rem}
+.edited-files-heading{display:flex;align-items:center;gap:12px;padding:12px 14px;font-weight:600;line-height:1.5}
+/* 用户要求图标尺寸仅按图形规格设置，不承担布局职责：40×40 底框与居中由 .edited-files-icon 承载，内部图标固定 20px 规格。 */
+.edited-files-icon{display:inline-flex;align-items:center;justify-content:center;flex:0 0 40px;width:40px;height:40px;border-radius:10px;background:var(--bg);color:var(--muted)}
+.edited-files-icon>.ui-icon{width:20px;height:20px}
+.edited-files-title{display:grid;gap:3px;min-width:0}
+.edited-files-counts{display:inline-flex;gap:4px;white-space:nowrap;font-size:.85714rem;font-weight:400}
+.edited-files-counts .diff-added{color:var(--green)}
+.edited-files-counts .diff-deleted{color:var(--danger)}
+.edited-files-summary>.edited-files-counts{margin-left:auto;padding-left:12px;flex-shrink:0}
+.edited-files-list{min-width:0;border-top:1px solid var(--line)}
+.edited-files-row{min-width:0}
+.edited-files-summary{display:flex;align-items:center;min-width:0;padding:7px 14px;cursor:pointer;list-style:none;line-height:1.5}
+.edited-files-summary::-webkit-details-marker{display:none}
+.edited-files-summary:hover{background:var(--hover)}
+.edited-files-path{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:.92857rem;color:var(--muted)}
+.edited-files-name{color:var(--text)}
+.edited-files-detail{min-width:0;padding:0 14px 12px}
+.edited-files-detail-label{padding:4px 0 7px;color:var(--muted);font-size:.75rem}
+/* 用户要求文件阅读字号覆盖差异正文；文件名、列表与工具栏仍使用原字号。须与完整差异和文件查看同步。 */
+.edited-files-diff{max-width:100%;max-height:300px;margin:0;padding:10px 12px;overflow:auto;border-radius:8px;background:var(--code);white-space:pre;tab-size:2;font:var(--file-reading-font-size,13px)/1.65 "JetBrains Mono",Consolas,monospace}
+.edited-files-more{display:flex;align-items:center;gap:6px;width:100%;min-height:36px;padding:8px 14px;border:0;border-radius:0;color:var(--muted);text-align:left;font-size:.92857rem;font-weight:500}
+.edited-files-more>.ui-icon{width:14px;height:14px;transition:transform var(--duration-control)}
+.edited-files-more[aria-expanded=true]>.ui-icon{transform:rotate(180deg)}
+.edited-files-more:hover{background:var(--hover);color:var(--text)}
+@media(max-width:760px){.edited-files-card{margin-bottom:16px}.edited-files-heading,.edited-files-summary{padding-left:12px;padding-right:12px}.edited-files-detail{padding-left:12px;padding-right:12px}}
+.subagent-item{display:grid;grid-template-columns:1.14286rem minmax(0,1fr) auto;align-items:center;column-gap:8px;width:fit-content;max-width:100%;min-width:0;margin:0;padding:2px 0;color:var(--muted);font-size:.85714rem;line-height:1.5}
+/* 用户要求子代理卡片支持点击查看子代理页面，并按设计规范提供可点击态 hover、active 与 focus-visible 反馈。 */
+.subagent-item[role=button]:not(.subagent-item-disabled){cursor:pointer;border-radius:4px;transition:color var(--duration-control),opacity var(--duration-control)}
+@media(hover:hover) and (pointer:fine){.subagent-item[role=button]:not(.subagent-item-disabled):not(.failed):hover{color:var(--text)}.subagent-item[role=button]:not(.subagent-item-disabled).failed:hover{opacity:.85}}
+.subagent-item[role=button]:not(.subagent-item-disabled):active{opacity:.75}
+.subagent-item[role=button]:not(.subagent-item-disabled):focus-visible{outline:1px solid var(--focus-ring);outline-offset:-1px}
+.subagent-item.failed{color:var(--danger)}
+.subagent-icon{display:inline-flex;align-items:center;justify-content:center;flex-shrink:0;align-self:center;width:1.14286rem;height:1.14286rem;line-height:1}
+.subagent-icon>svg{display:block;width:100%;height:100%;overflow:visible}
+/* 用户要求子智能体卡片运行态保留 12 套彩色图形与轻缓自旋，去除外扩波纹环（不得给 .subagent-icon 添加 ::after 等外扩圆圈动效），完成态立即定格。 */
+.subagent-item.running>.subagent-icon>svg{animation:thread-spin 6s linear infinite}
+/* 用户要求子智能体内置图标扩展为 12 套几何图形与 12 色（0～5 保留原色，6～11 新增且浅深背景均满足非文本 ≥ 3:1）。 */
+.subagent-icon[data-variant="0"]{color:#35aa87}
+.subagent-icon[data-variant="1"]{color:#df8c4f}
+.subagent-icon[data-variant="2"]{color:#8a70dc}
+.subagent-icon[data-variant="3"]{color:#d96591}
+.subagent-icon[data-variant="4"]{color:#4a91d1}
+.subagent-icon[data-variant="5"]{color:#9a9b3c}
+.subagent-icon[data-variant="6"]{color:#2699b0}
+.subagent-icon[data-variant="7"]{color:#d8645a}
+.subagent-icon[data-variant="8"]{color:#6278df}
+.subagent-icon[data-variant="9"]{color:#3d9b4d}
+.subagent-icon[data-variant="10"]{color:#be68c9}
+.subagent-icon[data-variant="11"]{color:#b68422}
+.subagent-title{min-width:0;overflow:hidden;color:inherit;font-weight:400;text-overflow:ellipsis;white-space:nowrap}
+.subagent-state{display:flex;align-items:center;white-space:nowrap}
+.subagent-item[data-status=completed] .subagent-state{color:inherit}
+.subagent-item[data-status=closed] .subagent-state,.subagent-item[data-status=interrupted] .subagent-state,.subagent-item[data-status=unknown] .subagent-state,.subagent-item[data-status=updated] .subagent-state{color:var(--muted)}
+.subagent-item[data-status=failed] .subagent-state{color:var(--danger)}
+.activity-body>.subagent-item{margin:0 0 4px;padding:2px 0}
+.composer-context:has(>:is(#queued-area,.queued-area):not([hidden]),>:is(#scheduled-area,.scheduled-area):not([hidden]),>:is(#goal-area,.goal-area):not([hidden])){margin:0 12px -1px;border:1px solid var(--line);border-bottom:0;border-radius:14px 14px 0 0;background:var(--control-bg,var(--side));overflow:auto}
+:is(#queued-area,.queued-area):not([hidden])+:is(#scheduled-area,.scheduled-area):not([hidden]),:is(#scheduled-area,.scheduled-area):not([hidden])+:is(#goal-area,.goal-area):not([hidden]),:is(#queued-area,.queued-area):not([hidden])+:is(#goal-area,.goal-area):not([hidden]){border-top:1px solid var(--line)}
+#queued-area,.queued-area{display:flex;flex-direction:column;min-height:0}
+#goal-area,.goal-area{min-width:0;flex-shrink:0}
+/* 与排队消息一样只在定时列表内部滚动：压缩到装不下时不能让各行互相叠压或盖住目标栏；行不参与收缩。 */
+#scheduled-area,.scheduled-area{display:flex;flex-direction:column;min-height:0;max-height:calc(4 * var(--composer-context-row-height));overflow-y:auto;overscroll-behavior:contain;scrollbar-width:thin}
+#scheduled-area>.scheduled-message,.scheduled-area>.scheduled-message{flex-shrink:0}
+.scheduled-message{display:flex;align-items:center;gap:8px;min-width:0;min-height:var(--composer-context-row-height);padding:4px 7px 4px 10px}
+.scheduled-message-icon{width:16px;height:16px;flex:0 0 16px;color:var(--primary-bg,var(--muted))}
+.scheduled-message-copy{min-width:0;flex:1}
+.scheduled-message-heading-line{display:flex;align-items:center;gap:7px;min-width:0}
+.scheduled-message-heading-line strong{font-size:.85714rem;font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.scheduled-message-status{flex:0 0 auto;color:var(--danger);font-size:.75rem}
+.scheduled-message[data-status=running] .scheduled-message-status{color:var(--muted)}
+.scheduled-message-text{margin:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--muted);font-size:.85714rem}
+.scheduled-message-reason{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--danger);font-size:.75rem}
+.scheduled-message[data-status=error] .scheduled-message-icon,.scheduled-message[data-status=unknown] .scheduled-message-icon{color:var(--danger)}
+.scheduled-send-dialog{width:min(420px,calc(100% - 32px));padding:0;border:1px solid var(--line);border-radius:var(--radius-popup);background:var(--bg);color:var(--text)}
+.scheduled-send-dialog[open]{display:flex;flex-direction:column;max-height:calc(100dvh - 32px)}
+.scheduled-send-dialog::backdrop{background:#0008}
+.scheduled-send-heading{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:12px 16px;border-bottom:1px solid var(--line)}
+.scheduled-send-heading h2{margin:0;font-size:1.08rem}
+.scheduled-send-body{padding:16px;overflow-y:auto;min-height:0}
+.scheduled-send-heading,.scheduled-send-actions{flex-shrink:0}
+.scheduled-send-content{margin-bottom:12px}
+/* 编辑已创建的定时消息时复用时间弹窗；正文可换行，附件保留，窄屏不横向溢出。 */
+.scheduled-send-prompt{width:100%;min-height:120px;max-height:30dvh;resize:vertical;padding:10px;font:inherit;font-size:var(--control-font-size-md)}
+.scheduled-send-attachments{margin:0 0 12px;color:var(--muted);font-size:.85714rem}
+.scheduled-send-field{display:flex;flex-direction:column;gap:7px}
+.scheduled-send-label{font-size:.85714rem;color:var(--muted)}
+/* 定时发送时间字段已统一接入 ui/datetime.js（.ui-datetime-trigger）；36px 高度、10px/5px 边距、1px 内描边与错误态由公共组件样式提供。 */
+.scheduled-send-hint,.scheduled-send-error{min-height:1.5em;margin:10px 0 0;font-size:.78571rem;color:var(--muted)}
+.scheduled-send-error{color:var(--danger)}
+.scheduled-send-actions{display:flex;justify-content:flex-end;gap:8px;padding:12px 16px;border-top:1px solid var(--line)}
+.scheduled-send-actions button{font-size:var(--control-font-size-md)}
+.goal-card-shell{display:grid;grid-template-columns:minmax(0,1fr) 34px;align-items:start;min-width:0}
+.goal-card{min-width:0;border:0;background:transparent}
+.goal-summary{display:flex;align-items:center;gap:8px;min-height:var(--composer-context-row-height);padding:4px 10px;cursor:pointer;list-style:none}
+.goal-summary::-webkit-details-marker{display:none}
+.goal-summary:focus-visible{outline:1px solid var(--focus-ring);outline-offset:-1px}
+.goal-heading{display:flex;align-items:center;gap:6px;flex-shrink:0}
+.goal-heading>.ui-icon{width:14px;height:14px;color:var(--muted)}
+.goal-heading strong{font-size:1rem;font-weight:600;white-space:nowrap}
+.goal-preview{display:block;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--muted);font-size:1rem;line-height:1.4}
+.goal-duration{flex-shrink:0;color:var(--muted);font-size:.85714rem;font-variant-numeric:tabular-nums;white-space:nowrap}
+.goal-body{min-width:0;max-height:min(30dvh,240px);overflow:auto;overscroll-behavior:contain;padding:0 12px 10px;border-top:1px solid var(--line)}
+.goal-objective{margin:10px 0;white-space:pre-wrap;overflow-wrap:anywhere;font-size:.85714rem;line-height:1.6}
+.goal-metrics{display:flex;flex-wrap:wrap;gap:7px 16px;margin:0;color:var(--muted);font-size:.71429rem}
+.goal-metric{display:flex;gap:5px;min-width:0}
+.goal-metric dt,.goal-metric dd{margin:0}
+.goal-metric dd{color:var(--text)}
+.goal-active .goal-heading>.ui-icon,.goal-complete .goal-heading>.ui-icon{color:var(--green)}
+.goal-paused .goal-heading>.ui-icon,.goal-budgetLimited .goal-heading>.ui-icon,.goal-usageLimited .goal-heading>.ui-icon{color:#b7791f}
+.goal-blocked .goal-heading>.ui-icon{color:var(--danger)}
+.goal-controls{display:flex;flex-direction:column;align-items:center;gap:4px;margin-top:calc((var(--composer-context-row-height) - var(--control-inline-size))/2)}
+.goal-edit-button,.goal-action-button{display:grid;place-items:center;flex-shrink:0;width:var(--control-inline-size);height:var(--control-inline-size);margin:0;padding:0;border:0;border-radius:7px;color:var(--muted)}
+.goal-action-button{display:none}
+.goal-card[open]+.goal-controls .goal-action-button{display:grid}
+.goal-edit-button:not(:disabled):hover,.goal-action-button:not(:disabled):hover{color:var(--text)}
+.goal-delete-button:not(:disabled):hover{color:var(--danger)}
+.goal-edit-button>.ui-icon,.goal-action-button>.ui-icon{width:16px;height:16px}
+.goal-recovery-row{display:flex;align-items:center;gap:8px;min-height:34px;padding:3px 4px 3px 10px;color:var(--muted);font-size:.78571rem}
+.goal-recovery-row>.ui-icon{width:14px;height:14px}
+.goal-recovery-row>span:nth-child(2){flex:1}
+.goal-edit-dialog{width:min(600px,calc(100% - 32px));max-height:min(520px,var(--popup-max-height),calc(var(--goal-edit-viewport-height,100dvh) - 32px));padding:0;overflow:hidden;border:1px solid var(--line);border-radius:var(--radius-popup);background:var(--bg);color:var(--text)}
+.goal-edit-dialog::backdrop{background:#0008}
+.goal-edit-dialog[open]{display:flex;flex-direction:column}
+.goal-edit-heading{display:flex;align-items:center;justify-content:space-between;min-height:58px;flex-shrink:0;gap:16px;padding:12px 16px;border-bottom:1px solid var(--line)}
+.goal-edit-heading h2{margin:0;font-size:1.14286rem;line-height:1.4}
+.goal-edit-close{display:grid;width:var(--control-icon-size);height:var(--control-icon-size);flex-shrink:0;place-items:center;padding:0;line-height:1}
+.goal-edit-scroll{display:flex;flex:1 1 auto;flex-direction:column;min-height:0;overflow:auto;overscroll-behavior:contain;padding:16px;scrollbar-width:thin}
+.goal-edit-field{position:relative;display:flex;flex:1 1 auto;flex-direction:column;min-width:0;min-height:72px}
+.goal-edit-input{display:block;flex:1 1 auto;width:100%;height:240px;min-height:72px;padding:11px 12px 38px;overflow:auto;overscroll-behavior:contain;resize:none;background:var(--bg);font-size:var(--control-font-size-md);line-height:1.65;scrollbar-width:thin}
+.goal-edit-count{position:absolute;right:11px;bottom:9px;max-width:calc(100% - 22px);padding-left:8px;background:var(--bg);font-size:calc(var(--font-size)*.72);font-variant-numeric:tabular-nums;line-height:1.5;pointer-events:none}
+.goal-edit-status{flex-shrink:0;margin-top:10px;overflow-wrap:anywhere;font-size:calc(var(--font-size)*.78);line-height:1.5}
+.goal-edit-actions{display:flex;align-items:center;justify-content:space-between;flex-shrink:0;gap:12px;padding:12px 16px;border-top:1px solid var(--line)}
+.goal-edit-receipt-actions{display:flex;align-items:center;flex-wrap:wrap;gap:8px}
+.goal-edit-receipt-actions:not(:has(>button:not([hidden]))){display:none}
+.goal-edit-primary-actions{display:grid;grid-template-columns:repeat(3,76px);align-items:center;gap:8px;margin-left:auto}
+.goal-edit-actions button{min-height:36px;padding:0 var(--ui-button-pad-x,10px);font-size:var(--control-font-size-md)}
+.goal-edit-primary-actions button{width:100%;height:40px;padding:7px 10px}
+@media(max-width:760px){.composer-context:has(>:is(#queued-area,.queued-area):not([hidden]),>:is(#goal-area,.goal-area):not([hidden])){margin-inline:8px}.goal-body{padding-left:12px;padding-right:12px}.goal-edit-dialog{position:fixed;inset:calc(var(--goal-edit-viewport-height,100lvh)*.06) 0 auto;width:calc(100% - 16px);height:calc(var(--goal-edit-viewport-height,100lvh)*.48);max-height:none;margin:0 auto}.goal-edit-heading{min-height:52px;padding:10px 12px}.goal-edit-scroll{padding:12px}.goal-edit-field{min-height:0}.goal-edit-input{height:100%;min-height:0}.goal-edit-actions{flex-direction:column;align-items:stretch;padding:10px 12px}.goal-edit-receipt-actions{width:100%}.goal-edit-primary-actions{grid-template-columns:repeat(3,minmax(0,1fr));width:100%;margin-left:0}}
+@media(max-width:390px){.goal-metrics{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:7px 10px}}
+@media(max-width:760px){.composer-context:has(>:is(#scheduled-area,.scheduled-area):not([hidden])){margin-inline:8px}}
+@media(hover:none),(max-width:760px){.composer-context{--composer-context-row-height:max(36px,calc(1.4rem + 8px))}}
+.queued-messages{display:block;min-height:0;max-height:calc(4 * var(--composer-context-row-height));margin:0;padding:0;overflow-y:auto;overscroll-behavior:contain;scrollbar-width:thin;border:0;border-radius:0;background:transparent}
+.queued-message{display:flex;align-items:center;gap:8px;min-width:0;height:var(--composer-context-row-height);min-height:var(--composer-context-row-height);padding:0 7px 0 10px}
+.queued-message+.queued-message{box-shadow:inset 0 1px var(--line)}
+.queued-message[data-reorderable=true]{cursor:grab}
+/* 用户要求（2026-12-04）消息队列同时展示图片与文件/文件夹附件，不再写死 20px 单槽隐藏文件或多附件：
+ * 保持 20px 紧凑高度对齐单行队列（桌面 34px / 手机 36px），图片缩略图、+N 计数与文件名称芯片并排展示，
+ * 窄屏收缩文件芯片上限，不挤压右侧引导/更多操作按钮；图标按 DESIGN.md 第 12.1 条仅设 14px 图形尺寸。 */
+.queued-message-attachments{display:inline-flex;align-items:center;gap:4px;flex:0 1 auto;min-width:0;max-width:50%;height:20px;overflow:hidden}
+.queued-message-attachment-group{display:inline-flex;align-items:center;gap:4px;flex:0 0 auto}
+.queued-message-attachment{display:block;width:20px;height:20px;flex:0 0 20px;object-fit:cover;border:1px solid var(--line);border-radius:4px}
+.queued-message-attachment-count{display:inline-flex;align-items:center;justify-content:center;height:20px;flex:0 0 auto;padding:0 4px;border:1px solid var(--line);border-radius:4px;background:color-mix(in srgb,var(--text) 5%,transparent);color:var(--muted);font-size:.71429rem;font-variant-numeric:tabular-nums;line-height:1}
+.queued-message-file-attachment{display:inline-flex;align-items:center;gap:4px;min-width:0;max-width:160px;height:20px;flex:0 1 auto;padding:0 6px 0 4px;border:1px solid var(--line);border-radius:4px;background:color-mix(in srgb,var(--text) 5%,transparent);color:var(--muted);font-size:.78571rem;line-height:1}
+.queued-message-file-attachment>.ui-icon{width:14px;height:14px;flex:0 0 14px}
+.queued-message-file-name{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--text)}
+.queued-message-file-count{flex:0 0 auto;color:var(--muted);font-size:.71429rem;font-variant-numeric:tabular-nums}
+@media(max-width:760px){.queued-message-file-attachment{max-width:110px}}
+/* 用户要求 PC 端场景下编辑框上方附件（图片、视频、文件、文件夹）统一为 80×80px；
+ * 手机网页（<=760px 或无悬停粗指针）与 Android 容器（data-mobile-navigation=true）保持 40×40px 紧凑尺寸；
+ * Elves Windows 客户端缩窄窗口仍保持 data-mobile-navigation=false，固定沿用 PC 端 80×80px。
+ * 同步核对下方 .composer-attachment*、.composer-local-attachment（min-height = size + 4px 间距 + 16px 名称行高）、
+ * .composer-video-play-badge 及 .composer-attachment-remove（容器上/右内边距须不小于移除按钮外探距离，多行超 2 行时区内部滚动）。 */
+.composer-attachments{--composer-attachment-size:80px;--composer-attachment-gap:12px;--composer-attachment-pad:6px;--composer-attachment-icon-size:24px;--composer-video-play-size:28px;--composer-video-play-icon-size:16px;--composer-attachment-remove-size:20px;--composer-attachment-remove-offset:-6px;display:flex;flex-wrap:wrap;gap:var(--composer-attachment-gap);max-height:calc(var(--composer-attachment-size) * 2 + 64px);margin:0 0 8px;padding:var(--composer-attachment-pad) var(--composer-attachment-pad) 0 0;overflow-y:auto;overscroll-behavior:contain;scrollbar-width:thin}
+@media(max-width:760px),(hover:none) and (pointer:coarse){.composer-attachments{--composer-attachment-size:40px;--composer-attachment-gap:8px;--composer-attachment-pad:5px;--composer-attachment-icon-size:20px;--composer-video-play-size:20px;--composer-video-play-icon-size:12px;--composer-attachment-remove-size:18px;--composer-attachment-remove-offset:-5px}}
+.remote-shell[data-mobile-navigation=false] .composer-attachments{--composer-attachment-size:80px;--composer-attachment-gap:12px;--composer-attachment-pad:6px;--composer-attachment-icon-size:24px;--composer-video-play-size:28px;--composer-video-play-icon-size:16px;--composer-attachment-remove-size:20px;--composer-attachment-remove-offset:-6px}
+.remote-shell[data-mobile-navigation=true] .composer-attachments{--composer-attachment-size:40px;--composer-attachment-gap:8px;--composer-attachment-pad:5px;--composer-attachment-icon-size:20px;--composer-video-play-size:20px;--composer-video-play-icon-size:12px;--composer-attachment-remove-size:18px;--composer-attachment-remove-offset:-5px}
+.attachment-support-note{display:block;margin:0 0 8px;color:var(--muted);font-size:.78571rem;line-height:1.5}
+.composer-attachment{position:relative;flex:0 0 var(--composer-attachment-size);width:var(--composer-attachment-size);height:var(--composer-attachment-size);margin:0}
+.composer-attachment-preview{display:block;width:var(--composer-attachment-size);height:var(--composer-attachment-size);margin:0;padding:0;border:0;border-radius:8px;background:transparent;cursor:zoom-in}
+.composer-attachment-preview:focus-visible{outline:1px solid var(--focus-ring);outline-offset:-1px}
+.composer-attachment-image{display:block;width:var(--composer-attachment-size);height:var(--composer-attachment-size);object-fit:cover;border:1px solid var(--line);border-radius:8px}
+.composer-attachment>figcaption{display:none}
+/* 文件/文件夹图标框与图片共用 --composer-attachment-size（PC 80×80px / 移动端 40×40px），名称置于框下方；
+ * 最小高度固定为 框高 + 4px 间距 + 16px 行高，删除按钮继续贴图标框右上角。 */
+.composer-attachment.composer-local-attachment{height:auto;min-height:calc(var(--composer-attachment-size) + 20px)}
+.composer-local-attachment-icon{display:grid;place-items:center;cursor:default;background:color-mix(in srgb,var(--text) 7%,var(--composer-bg,var(--side)));border:1px solid var(--line);color:var(--muted)}
+.composer-local-attachment-icon>.ui-icon{width:var(--composer-attachment-icon-size);height:var(--composer-attachment-icon-size)}
+.composer-local-attachment>figcaption{display:block;width:var(--composer-attachment-size);margin-top:4px;font-size:.71429rem;line-height:16px;text-align:center;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+/* 编辑区视频附件与图片共用 --composer-attachment-size（PC 80×80px / 移动端 40×40px）+ 底部名称行，居中叠加播放角标，点击打开统一视频预览弹窗。 */
+.composer-video-preview-trigger{position:relative;overflow:hidden;border:1px solid var(--line);cursor:pointer;background:color-mix(in srgb,var(--text) 7%,var(--composer-bg,var(--side)))}
+.composer-video-preview-trigger>.composer-video-poster{width:100%;height:100%;border:0;border-radius:inherit}
+.composer-video-play-badge{position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);display:grid;place-items:center;width:var(--composer-video-play-size);height:var(--composer-video-play-size);border-radius:50%;background:color-mix(in srgb,#000 56%,transparent);color:#fff;box-shadow:0 1px 3px #0005;pointer-events:none}
+.composer-video-play-badge>svg{display:block;width:var(--composer-video-play-icon-size);height:var(--composer-video-play-icon-size)}
+.composer-attachment-remove{position:absolute;top:var(--composer-attachment-remove-offset);right:var(--composer-attachment-remove-offset);display:grid;place-items:center;width:var(--composer-attachment-remove-size);height:var(--composer-attachment-remove-size);padding:0;border-radius:50%;background:var(--composer-bg,var(--side));font-size:14px;line-height:1}
+.composer-attachment-remove>svg{display:block;width:12px;height:12px}
+@media(hover:hover) and (pointer:fine){.composer-attachment-remove:hover:not(:disabled){background:var(--hover)}}
+.attachments-locked .composer-attachment{opacity:.7}
+/* 用户要求「+」恢复正常前景色，并在悬停、按下和菜单展开时沿用模型按钮的输入区背景。 */
+.composer-add-button{display:grid;place-items:center;width:30px;height:30px;flex:0 0 30px;padding:0;border:0;border-radius:50%;color:var(--text);line-height:1}
+.composer-toolbar .composer-add-button:is(:focus-visible,:active,[aria-expanded=true]){background:var(--composer-hover,var(--hover))}
+:root[data-input-modality=pointer] .composer-toolbar .composer-add-button:focus-visible:not(:hover,:active,[aria-expanded=true]){background:transparent}
+.composer-add-button:active:not(:disabled){opacity:1}
+@media(hover:hover) and (pointer:fine){.composer-toolbar .composer-add-button:hover:not(:disabled){background:var(--composer-hover,var(--hover))}}
+/* 附件落点使用当前强调色的弱底和焦点色，不依赖绿色/蓝色固定值；仍保持聊天与附件操作可用。 */
+.composer-image-dragover{outline:2px dashed var(--focus-ring);outline-offset:-4px;background:var(--accent-soft-active)}
+.queued-message-icon{display:grid;width:16px;height:16px;flex-shrink:0;place-items:center;color:var(--muted)}
+.queued-message-icon>.ui-icon{width:16px;height:16px}
+.queued-drag-handle{width:28px;height:28px;margin:0 -6px;padding:6px;border:0;border-radius:6px;cursor:grab;touch-action:none;user-select:none;-webkit-touch-callout:none;-webkit-user-drag:none}
+.queued-drag-handle:disabled{cursor:default}
+.queue-reordering,.queue-reordering .queued-message,.queue-reordering .queued-drag-handle{cursor:grabbing}
+.queue-reordering .queued-steer-button,.queue-reordering .queued-menu-button{pointer-events:none}
+.queued-message.queued-dragging{position:relative;z-index:1;background:var(--hover);box-shadow:inset 0 0 0 1px var(--line)}
+.queued-message-text{flex:1;min-width:0;margin:0;overflow:hidden;color:var(--muted);font-size:1rem;line-height:1.4;text-overflow:ellipsis;white-space:nowrap}
+.queued-edit-recovery{min-width:0;padding:8px 10px;color:var(--muted);font-size:.85714rem;line-height:1.5}
+.queued-edit-recovery-text{margin:4px 0;white-space:normal;overflow-wrap:anywhere}
+.queued-edit-recovery-actions{display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px}
+.queued-edit-recovery-actions .text-button{font-size:inherit;white-space:nowrap}
+.queued-menu-button{display:grid;width:var(--control-inline-size);height:var(--control-inline-size);flex-shrink:0;place-items:center;padding:0;border:0;border-radius:7px;color:var(--muted)}
+.queued-menu-button>.ui-icon{width:16px;height:16px}
+.queued-menu-button:hover{color:var(--text)}
+.queued-message-popup .popup-option[data-value=remove]{color:var(--danger)}
+.queued-steer-button{display:flex;align-items:center;gap:4px;height:28px;flex-shrink:0;padding:4px 6px;border:0;border-radius:7px;color:var(--muted);font-size:var(--control-font-size-sm)}
+.queued-steer-button>.ui-icon{width:14px;height:14px}
+.queued-steer-button:hover{color:var(--text)}
+/* 独立拆分 :has() 与降级类 .has-question-card，避免旧版 Android WebView（<105）因顶层选择器含 :has() 丢弃整条规则。 */
+.composer-anchor>.approval-area.has-question-card{max-height:min(55dvh,560px,var(--approval-available-height,55dvh))}
+.composer-anchor>.approval-area:has(.question-card){max-height:min(55dvh,560px,var(--approval-available-height,55dvh))}
+.composer-anchor>.approval-area.multiple-requests{max-height:min(55dvh,560px,var(--approval-available-height,55dvh))}
+.approval-queue-summary{position:sticky;top:0;z-index:1;padding:9px 16px;border-bottom:1px solid var(--line);background:var(--side);font-size:.78571rem;line-height:1.6}
+.approval-risk-label{color:light-dark(#8c6100,#efc46f);font-weight:600}
+.approval-tool-details{margin:0 0 12px}
+.approval-tool-details>summary{cursor:pointer;color:var(--muted);font-size:.78571rem}
+.tool-approval-card .approval-actions{justify-content:flex-end}
+/* 用户确认三实例问答弹窗（Codex 异步/同步、Claude 实时、Antigravity 表单与选项提问）视觉与交互统一对齐：
+   以 Codex 异步卡为基准，统一头部去噪与题数角标、纵向自然换行整行选项卡片（单选圆形编号 / 多选方形复选，根治普通单行按钮长选项左右爆框）、
+   内嵌自由回答框与 32px 等高右对齐页脚；保留 .is-checked/.is-disabled 类以兼容旧版 Android WebView。 */
+.approval-card.question-card{border-color:var(--line);padding:12px 14px;font-size:.85714rem}
+.question-card-header{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:4px}
+.question-card-title{min-width:0;font-size:.92857rem;font-weight:600;line-height:1.45;color:var(--text);overflow-wrap:anywhere}
+.question-count-pill{flex-shrink:0;padding:1px 7px;border-radius:999px;background:var(--hover);color:var(--muted);font-size:.78571rem;font-weight:500;line-height:1.5}
+.question-card-lead{margin:0 0 8px;font-size:.85714rem;line-height:1.55;white-space:pre-wrap;overflow-wrap:anywhere}
+.question-card .question-label{gap:6px;margin:10px 0}
+.question-field{min-width:0;margin:10px 0 0;padding:10px 0 0;border:0;border-top:1px solid var(--line)}
+.question-card-header+.question-field,.question-card-lead+.question-field,.async-question-form>.question-field:first-child{margin-top:6px;padding-top:0;border-top:0}
+.question-field-head{display:flex;flex-wrap:wrap;align-items:center;gap:4px 6px;line-height:1.5}
+.question-field-title{min-width:0;font-size:.85714rem;font-weight:500;line-height:1.55;color:var(--text);white-space:pre-wrap;overflow-wrap:anywhere}
+.question-field-desc{margin:0;font-size:.78571rem;line-height:1.5;overflow-wrap:anywhere}
+.question-tag{display:inline-flex;align-items:center;padding:1px 6px;border-radius:5px;background:var(--hover);color:var(--muted);font-size:.75rem;font-weight:600;line-height:1.4}
+.question-tag--multi{background:color-mix(in srgb,var(--info) 14%,transparent);color:var(--info)}
+.question-tag--required{background:color-mix(in srgb,var(--warning) 16%,transparent);color:var(--warning)}
+.question-card .question-options button,.question-card .approval-actions button{min-height:32px;padding:0 var(--ui-button-pad-x,10px);border-radius:var(--radius-control);font-size:var(--control-font-size-sm);line-height:1.2}
+.question-card .approval-actions button{height:32px;min-height:32px}
+.question-options--list{display:flex;flex-direction:column;gap:5px;margin-top:4px}
+.question-options--inline-pair{flex-direction:row;flex-wrap:nowrap}
+.question-options--inline-pair>.question-option{flex:1 1 0;min-width:0}
+/* 用户要求等待回答时整行可点击的选项禁止文字拖选，兼容 button 与 label 两种结构；
+ * 问题正文、说明及选项之外的自定义回答输入框继续保留原生选择与编辑能力。 */
+.question-card .question-options .question-option,.question-option{position:relative;display:flex;align-items:flex-start;justify-content:flex-start;gap:8px;width:100%;max-width:100%;height:auto;min-height:34px;padding:7px 10px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--text);font-family:inherit;font-size:.85714rem;font-weight:400;line-height:1.45;text-align:left;white-space:normal;cursor:pointer;touch-action:manipulation;box-shadow:none;-webkit-user-select:none;user-select:none}
+@media(hover:hover) and (pointer:fine){.question-card .question-options .question-option:hover:not(:disabled,.is-checked,[aria-pressed=true]),.question-option:hover:not(:disabled,.is-disabled,.is-checked,[aria-pressed=true]){background:var(--composer-hover,var(--hover))}}
+/* 禁止把 :has() 与 .is-checked/.is-disabled 混在同一顶层选择器列表，确保不支持 :has() 的旧版 Android WebView 完整生效。 */
+.question-card .question-options .question-option[aria-pressed=true],.question-card .question-options .question-option.is-checked,.question-option[aria-pressed=true],.question-option.is-checked,.async-question-option.is-checked{border-color:var(--accent-text);background:var(--accent-soft);box-shadow:none}
+.async-question-option:has(input:checked){border-color:var(--accent-text);background:var(--accent-soft);box-shadow:none}
+:root:not([data-input-modality=pointer]) .question-card .question-options .question-option:focus-visible,:root:not([data-input-modality=pointer]) .question-option:focus-visible{outline:1px solid var(--focus-ring);outline-offset:-1px;border-color:transparent}
+.question-card .question-options .question-option:disabled,.question-option:disabled,.question-option.is-disabled,.async-question-option.is-disabled{cursor:not-allowed;opacity:.55}
+.async-question-option:has(input:disabled){cursor:not-allowed;opacity:.55}
+.question-option-indicator,.async-question-option-number{display:inline-flex;align-items:center;justify-content:center;flex-shrink:0;width:18px;height:18px;margin-top:1px;border:1px solid var(--line);border-radius:50%;background:var(--side);color:var(--muted);font-size:.71429rem;font-weight:600;line-height:1}
+.question-option-indicator--check{border-radius:5px;font-size:.78571rem}
+.question-option[aria-pressed=true] .question-option-indicator,.question-option.is-checked .question-option-indicator,.async-question-option.is-checked .async-question-option-number{border-color:var(--accent-solid);background:var(--accent-solid);color:var(--on-accent)}
+.async-question-option:has(input:checked) .async-question-option-number{border-color:var(--accent-solid);background:var(--accent-solid);color:var(--on-accent)}
+.question-option-copy,.async-question-option-copy{display:flex;flex-direction:column;gap:2px;flex:1 1 auto;min-width:0;white-space:normal;overflow-wrap:anywhere;line-height:1.45}
+.question-option-label{font-weight:500;color:var(--text)}
+.question-option-desc,.async-question-option-copy small{font-size:.78571rem;line-height:1.45}
+.question-rec-badge{display:inline-block;margin-left:5px;padding:0 5px;border-radius:4px;background:color-mix(in srgb,var(--green) 14%,transparent);color:color-mix(in srgb,var(--green) 72%,currentColor);font-size:.71429rem;font-weight:600;line-height:1.45;vertical-align:1px;white-space:nowrap}
+/* 用户确认推荐徽标跟随各实例原文位置：前置（如 AGY `(Recommended) `）改用右侧间距，提问卡片与已回答气泡共用。 */
+.question-rec-badge--prefix{margin-left:0;margin-right:5px}
+.question-limit-hint{margin:4px 0 0;font-size:.78571rem;line-height:1.5}
+.question-secret-wrap{width:100%}
+/* 兼容保留旧选择器防止外部引用回退，具体选中态已收口至 .question-option */
+.question-options button[aria-pressed=true]:not(.question-option){background:var(--hover);box-shadow:inset 0 0 0 1px var(--text)}
+.async-question-field{min-width:0;padding:0;border:0}
+.async-question-field.question-field{padding-top:10px;border-top:1px solid var(--line)}
+.async-question-form>.async-question-field.question-field:first-child{margin-top:6px;padding-top:0;border-top:0}
+.async-question-field legend,.async-question-field .question-field-title{max-width:100%;padding:0;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.55}
+.async-question-options{display:flex;flex-direction:column;gap:5px;margin-top:6px}
+.async-question-option{position:relative;display:flex;align-items:flex-start;gap:8px;min-height:34px;padding:7px 10px;border:1px solid var(--line);border-radius:8px;background:var(--bg);cursor:pointer}
+:root:not([data-input-modality=pointer]) .async-question-option:has(input:focus-visible){outline:1px solid var(--focus-ring);outline-offset:-1px;border-color:transparent}
+.async-question-option>input{position:absolute;width:1px;height:1px;opacity:0;padding:0}
+/* 自由回答默认单行 34px，与 renderAsyncQuestion 的 rows=1 同步；多行内容保留滚动和 120px 拉高上限。
+   仅非 flex 异步题组（fieldset）需要额外 margin-top:6px，flex 容器 .question-label 已有 gap:6px 避免双重间距。 */
+.async-question-input,.question-other-input{width:100%;min-height:34px;max-height:120px;resize:vertical;padding:5px 9px;font-size:inherit;line-height:1.5}
+.async-question-field>.async-question-input{margin-top:6px}
+/* AGY 单行问答文本域沿用 36px 紧凑起高，与同行数字输入和单行问答卡片比例协调，同时保留拖拽多行扩展能力与 120px 拉高上限。 */
+.elicitation-text-input{min-height:36px;max-height:120px;padding:6px 10px;line-height:1.5}
+.async-question-footer,.question-footer{display:flex;flex-wrap:wrap;align-items:center;justify-content:flex-end;gap:6px 10px;margin-top:10px;padding-top:8px;border-top:1px solid var(--line)}
+.async-question-status,.question-status{flex:1 1 10em;min-width:0;margin:0;font-size:.78571rem;line-height:1.6;overflow-wrap:anywhere}
+.async-question-status:empty,.question-status:empty,.question-status[hidden]{display:none}
+.remote-approval-reply-status{display:flex;flex-wrap:wrap;align-items:center;gap:6px;flex:1 1 10em;min-width:0;margin:0;font-size:.78571rem;line-height:1.6}
+.async-question-form .approval-actions,.question-actions{justify-content:flex-end;flex-shrink:0;max-width:100%;gap:6px}
+/* Claude 计划审批（用户要求网页能审阅计划后批准或提修改意见）：计划正文是 Markdown，改用界面字体与正常换行；
+   正文自身最高 min(240px,26dvh) 内部滚动，让按钮尽量留在 35dvh 的审批区内；修改意见框沿用问答卡输入框的 34px/120px。 */
+.approval-description.approval-plan{max-height:min(240px,26dvh);margin:0 0 12px;padding:6px 12px;border:1px solid var(--line);border-radius:8px;white-space:normal;font-family:inherit;font-size:.85714rem;line-height:1.7}
+.plan-feedback{display:block;width:100%;min-height:34px;max-height:120px;resize:vertical;margin:0 0 10px;padding:5px 8px;font-size:inherit;line-height:1.6}
+.markdown-plain-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+.markdown-deferred { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 6px; font-size: .85714rem; color: var(--muted); }
+.markdown-load-retry[hidden] { display: none; }
+.message-image-loading{position:relative;min-width:1px;min-height:1.6em}
+.message-image-loading::before{content:"正在加载图片…";display:block;color:var(--muted);font-size:.85714rem;line-height:1.6}
+.message-image.message-image-pending{position:absolute;top:0;left:0;width:1px;height:1px;max-width:1px;max-height:1px;border:0;opacity:0;pointer-events:none}
+@container conversation-pane (min-width:680px){
+  .conversation-pane--side,.conversation-pane--subagent{--content-half-width:min(calc(var(--conversation-max-width,950px)/2),max(0px,calc((100% - 48px)/2)));--content-padding-start:max(24px,calc(50% - var(--content-half-width)));--content-padding-end:max(24px,calc(50% - var(--content-half-width)))}
+  .conversation-pane--side>.composer-area{padding:4px var(--content-padding-end) calc(20px + var(--safe-area-bottom)) var(--content-padding-start)}
+}
+/* 用户确认 PC 右侧只读子代理标签页保留 36px 极简单行元信息条（实例图标 + 模型/思考深度 + 右侧只读子智能体）；按 UI-001 去除异常状态图标。 */
+.conversation-pane-meta{display:flex;align-items:center;gap:8px;min-height:36px;padding:6px 14px;border-bottom:1px solid var(--line);background:transparent;flex-shrink:0}
+.conversation-pane-meta .thread-backend-icon{flex:0 0 1rem;width:1rem;height:1rem}
+.conversation-pane-meta .related-session-model{display:inline-flex;align-items:baseline;gap:4px;min-width:0;flex:0 1 auto;justify-content:flex-start;max-width:none;font-size:var(--menu-search-font-size,.85714rem);color:var(--text-secondary)}
+.conversation-pane-meta .related-session-model .related-session-model-effort{color:var(--muted)}
+.conversation-pane-meta .related-session-readonly-badge{display:inline-flex;align-items:center;margin-inline-start:auto;flex:0 0 auto;font-size:var(--menu-description-font-size,.78571rem);line-height:1.3;white-space:nowrap}
+/* 首次冷加载纯结构骨架（遵循 DESIGN.md 第 28/101/102 条：不显示“正在读取”文案与转圈占位，直接贴合真实消息节奏）。 */
+.conversation-pane-skeleton{display:flex;flex-direction:column;gap:20px;padding:8px 0}
+.conversation-pane-skeleton-group{display:flex;flex-direction:column;gap:10px;width:100%;max-width:92%}
+.conversation-pane-skeleton-group.is-user{align-self:flex-end;align-items:flex-end;max-width:72%}
+.conversation-pane-skeleton-line{display:block;height:13px;border-radius:6px}
+.related-session-readonly-badge{display:none}
+
+/*
+ * 用户要求：侧边会话过期提示块仅调整高度，与整个输入框等高，保留原有提示样式。
+ * 高度对齐无附件、无编辑提示且完全展开的空输入框：
+ * 桌面：80px 输入区（用户要求减少 20px）+ 12px 上下内边距（6px×2）+ 2px 边框 + 6px 工具栏间距 + 工具栏高度，默认 132px。
+ * 手机：80px 输入区 + 同样的 20px 固定间距 + 工具栏高度，默认 136px。
+ * 调整 .composer、.prompt-editor、.composer-toolbar 或 --control-toolbar-size 时，
+ * 须同步核对本块及下方 760px 断点；不要据此改动原有字体颜色、背景、边框、圆角或内边距。
+ * 使用 min-height，允许大字号或窄屏下的提示文字换行撑高，避免裁切。
+ */
+.composer-anchor>.side-thread-expired-banner{min-height:calc(100px + var(--control-toolbar-size))}
+.side-thread-expired-banner{display:flex;flex-direction:column;gap:4px;margin:0;padding:12px 14px;border:1px solid color-mix(in srgb,var(--danger) 28%,var(--line));border-radius:10px;background:color-mix(in srgb,var(--danger) 7%,var(--side));color:var(--text);line-height:1.6}
+.side-thread-expired-banner strong{font-size:.85714rem;color:var(--danger);font-weight:600}
+.side-thread-expired-banner span{font-size:.78571rem;color:var(--muted)}
+@media(max-width:760px){.composer-anchor>.side-thread-expired-banner{min-height:calc(100px + var(--control-toolbar-size))}}
+
+/* 手机底栏可用宽度有限：权限与上下文按钮等宽，仅占 28px，隐藏文字和箭头；36px 高度对齐手机模型/Fast。
+ * 原右侧图标及发送按钮保持宽度。
+ * 回收原控制间距 2px 和外层间距 12px 的一部分，所有按钮强制单行；模型名称沿用原有省略行为。
+ * 同步核对 .composer-controls、.fast-button、.context-info 及 .send-button 的固定点击区，禁止缩小右侧图标来腾位置。 */
+@media(max-width:760px){
+  .composer-toolbar{gap:6px;flex-wrap:nowrap}
+  .composer-toolbar>.composer-controls{gap:0;flex-wrap:nowrap}
+  .composer-toolbar .permission-button{flex:0 0 28px;width:28px;max-width:28px;height:36px;gap:0;padding:0}
+  .permission-button>.permission-button-label{display:none}
+  .composer-toolbar>.composer-send{flex:0 0 auto;flex-wrap:nowrap}
+}
+/* 顶部 Toast 与输入区状态提示使用独立语义层，避免深色主题下与普通控件表面混在一起。 */
+.pending-banner{
+  margin-bottom:9px;padding:9px 12px;border:1px solid var(--notice-border);
+  border-left:3px solid var(--notice-accent);border-radius:8px;
+  background:var(--notice-bg);color:var(--notice-text);font-size:.78571rem;line-height:1.8
+}
+.pending-banner .text-button{color:var(--notice-accent)}
+/* 用户确认流式词元轻渐显（D2=0.35s，D4 遵循系统 prefers-reduced-motion 自动归零）：
+   严格遵循 DESIGN.md 第 33 条，仅动画 opacity，不触发布局重排；动画由尾部活动块新增词元触发，稳定前缀块自动剥离。 */
+@keyframes stream-token-fade-in{from{opacity:0}to{opacity:1}}
+.stream-token-fade{display:inline;animation:stream-token-fade-in var(--duration-stream-fade,350ms) cubic-bezier(.37,.55,.86,.88) both}
+@media(prefers-reduced-motion:reduce){.stream-token-fade{animation:none;opacity:1}}
+/* =====================================================================
+ * 用户确认（2026-12-06）问答与审核流程双端重构（PC + 手机 + 侧边会话通用）：
+ * 1) 审批/问答迁移至底部文档流 .composer-dock-stage，彻底消除悬空遮挡正文；
+ * 2) 用户要求（2026-12-07）：问答无论展开还是收起为 38px 胶囊均直接叠压在消息队列上方（grid-area:1/1，贴近输入栏 3px，不叠加队列高度）；
+ *    普通审核保留避让在消息队列上方 3px；
+ * 3) 弹窗展开时下方原有 .composer 收紧为两行紧凑态（单行 24px 编辑区 + 原有完整工具栏按钮与外侧 20px 统计/额度）；
+ *    点击输入框或手动点右上角收起按钮时均平滑恢复 80px 完整编辑区，点击输入区触发的收起在点击他处时自动恢复弹窗；
+ * 4) 所有降级与联动状态均通过显式类名控制，不依赖 :has()，兼容旧版 Android WebView。
+ * 同步核对：approvals.js、approval-deck.js、session-composer.js、prompt-editor.js、composer-rules.js。
+ * ===================================================================== */
+.composer-dock-stage{position:relative;display:flex;flex-direction:column;min-width:0}
+.composer-dock-stage>.approval-area{position:relative;left:auto;right:auto;bottom:auto;z-index:6;width:100%;max-height:none;margin:0;padding:0;overflow:visible;border-radius:0;background:transparent;box-shadow:none}
+.composer-dock-stage>.approval-area:empty{display:none}
+/* 问答模式（展开与收起态均叠在排队上方）：同占 1/1 网格单元并底边贴齐输入栏顶边；
+ * 用 !important 压过 style.css:2148 含 ID 权重的 :has(>:is(#queued-area,...)) overflow:auto，杜绝底侧滚条与高队列探头。 */
+.composer-dock-stage.is-qa-overlap{display:grid;grid-template-columns:minmax(0,1fr);align-items:end}
+.composer-dock-stage.is-qa-overlap>.approval-area,.composer-dock-stage.is-qa-overlap>.composer-context{grid-area:1/1;min-width:0}
+.composer-dock-stage.is-qa-overlap>.composer-context{z-index:2;max-height:36px!important;overflow:hidden!important;pointer-events:none;border-color:var(--line)}
+.composer-dock-stage.is-qa-overlap>.composer-context>*{opacity:0;transition:opacity 150ms ease}
+/* 问答收起为 38px 胶囊时，将底层排队卡座进一步收束为 <=24px 且加大水平内缩至 18px，严丝合缝藏于半圆胶囊底弧内 */
+.composer-dock-stage.is-qa-overlap.is-approval-collapsed>.composer-context{max-height:24px!important;margin-inline:18px!important}
+.composer-dock-stage.is-qa-overlap>.approval-area .approval-card{box-shadow:0 6px 20px #00000024}
+/* 展开态卡片与收起态 38px 胶囊的 240ms 平滑网格行高过渡；用户要求（2026-12-07）与下方编辑框/队列保持 3px 间距（与 composer-rules.js 同步） */
+.approval-expanded-wrap{display:grid;grid-template-rows:1fr;opacity:1;margin-bottom:3px;transition:grid-template-rows 240ms cubic-bezier(.22,1,.36,1),opacity 180ms ease,margin-bottom 240ms cubic-bezier(.22,1,.36,1)}
+.approval-expanded-wrap.is-collapsed{grid-template-rows:0fr;opacity:0;margin-bottom:0;pointer-events:none}
+.approval-expanded-inner{min-height:0;overflow:hidden}
+.approval-pill-wrap{display:grid;grid-template-rows:0fr;opacity:0;margin-bottom:0;pointer-events:none;transition:grid-template-rows 240ms cubic-bezier(.22,1,.36,1),opacity 180ms ease,margin-bottom 240ms cubic-bezier(.22,1,.36,1)}
+.approval-pill-wrap.is-visible{grid-template-rows:1fr;opacity:1;margin-bottom:3px;pointer-events:auto}
+.approval-pill-inner{min-height:0;overflow:hidden}
+/* 精简卡片视觉（对齐 Codex App 紧凑密度并沿用 Elves 主题表面令牌） */
+.composer-dock-stage .approval-card{margin-bottom:0;padding:10px 12px;border:1px solid var(--line);border-radius:20px;background:var(--side);max-height:min(360px,46vh,var(--approval-available-height,46vh));max-height:min(360px,46dvh,var(--approval-available-height,46dvh));overflow-y:auto;overscroll-behavior:contain;scrollbar-width:thin}
+.composer-dock-stage .approval-card.question-card{padding:10px 12px;border-color:var(--line);max-height:min(400px,50vh,var(--approval-available-height,50vh));max-height:min(400px,50dvh,var(--approval-available-height,50dvh))}
+.composer-dock-stage .approval-card .approval-title{display:block;font-size:.92857rem;font-weight:500;line-height:1.45;margin-bottom:4px}
+.composer-dock-stage .approval-card .approval-reason{margin:0 0 6px;font-size:.78571rem;line-height:1.45}
+.composer-dock-stage .approval-card .approval-identity{margin-bottom:0}
+.approval-deck-top-row{display:flex;align-items:center;justify-content:space-between;gap:8px;min-width:0;margin-bottom:4px}
+.approval-deck-top-row>.approval-title{margin-bottom:0;min-width:0;flex:1}
+/* 用户要求（2026-12-07）问答卡片去掉「XXX 需要你回答」独立行，直接以问题第一行承载右侧步进/收起控件；
+ * 14px*1.55≈21.7px 首行文字与 26px 收起按钮存在约 4px 高度差，控件上移 2px 实现首行基线光学居中，长问题折行时控件始终钉在右上角。 */
+.approval-deck-question-row,.approval-deck-lead-row{align-items:flex-start;margin-bottom:0}
+.approval-deck-lead-row{margin-bottom:4px}
+.approval-deck-question-row>.question-field-head,.approval-deck-question-row>.question-field-title,.approval-deck-question-row>legend,.approval-deck-lead-row>.question-card-lead{flex:1 1 auto;min-width:0;margin-bottom:0}
+.approval-deck-question-row>.approval-deck-controls,.approval-deck-lead-row>.approval-deck-controls{margin-top:-2px}
+.approval-deck-fallback-row{justify-content:flex-end}
+.approval-deck-controls{display:inline-flex;align-items:center;gap:2px;flex-shrink:0;margin-left:auto;color:var(--muted);font-size:.78571rem;font-variant-numeric:tabular-nums}
+.approval-deck-nav-label{padding:0 2px;font-size:.71429rem;color:var(--muted);white-space:nowrap}
+.approval-deck-counter{padding:0 3px;white-space:nowrap}
+.approval-deck-sep{width:1px;height:12px;margin:0 3px;background:var(--line)}
+.approval-deck-icon-btn,.approval-deck-collapse-btn{display:inline-grid;place-items:center;width:24px;height:24px;padding:0;border:0;border-radius:6px;background:transparent;color:var(--muted);cursor:pointer}
+.approval-deck-collapse-btn{width:26px;height:26px;border-radius:7px}
+.approval-deck-icon-btn>.ui-icon,.approval-deck-collapse-btn>.ui-icon{width:14px;height:14px}
+.approval-deck-icon-btn:disabled{opacity:.32;cursor:not-allowed}
+@media(hover:hover) and (pointer:fine){.approval-deck-icon-btn:hover:not(:disabled),.approval-deck-collapse-btn:hover:not(:disabled){background:var(--hover);color:var(--text)}}
+/* 极简无外框选项行与防压扁叠字（权重严格压过 2344/2346 旧规则，三实例视觉统一，且不混写 :has() 以兼容旧版 WebView） */
+.composer-dock-stage .question-card-header{margin-bottom:4px}
+.composer-dock-stage .question-card-title{font-size:.78571rem;font-weight:500;color:var(--muted)}
+.composer-dock-stage .question-field{margin-top:4px;padding-top:6px}
+.composer-dock-stage .question-card-header+.question-field,.composer-dock-stage .question-card-lead+.question-field,.composer-dock-stage .async-question-form>.question-field:first-child,.composer-dock-stage .question-card.is-multi-question .question-field{margin-top:2px;padding-top:0;border-top:0}
+.composer-dock-stage .question-card.has-inline-question-row .question-field{margin:0;padding-top:0;border-top:0}
+.composer-dock-stage .question-field.is-step-hidden{display:none}
+.composer-dock-stage .question-options--list,.composer-dock-stage .async-question-options{gap:3px;margin-top:4px}
+.composer-dock-stage .question-card .question-options .question-option,.composer-dock-stage .question-option,.composer-dock-stage .async-question-option{flex-shrink:0;min-height:32px;padding:6px 8px;border-color:transparent;border-radius:10px;background:transparent}
+@media(hover:hover) and (pointer:fine){.composer-dock-stage .question-card .question-options .question-option:hover:not(:disabled,.is-disabled,.is-checked,[aria-pressed=true]),.composer-dock-stage .question-option:hover:not(:disabled,.is-disabled,.is-checked,[aria-pressed=true]),.composer-dock-stage .async-question-option:hover:not(.is-disabled,.is-checked){background:var(--hover);background:color-mix(in srgb,var(--text) 6%,transparent)}}
+.composer-dock-stage .question-card .question-options .question-option.is-checked,.composer-dock-stage .question-card .question-options .question-option[aria-pressed=true],.composer-dock-stage .question-option.is-checked,.composer-dock-stage .question-option[aria-pressed=true],.composer-dock-stage .async-question-option.is-checked{border-color:transparent;background:var(--hover);background:color-mix(in srgb,var(--text) 10%,transparent)}
+.composer-dock-stage .async-question-footer,.composer-dock-stage .question-footer{margin-top:6px;padding-top:6px;border-top:0}
+/* 收起态 38px 极简胶囊条 */
+.approval-collapsed-pill{display:flex;align-items:center;gap:8px;height:38px;min-width:0;padding:0 6px 0 12px;border:1px solid var(--line);border-radius:999px;background:var(--side);cursor:pointer;transition:background-color 140ms ease,border-color 140ms ease}
+@media(hover:hover) and (pointer:fine){.approval-collapsed-pill:hover{background:var(--hover);border-color:var(--accent-solid)}}
+.approval-collapsed-dot{width:7px;height:7px;flex:0 0 7px;border-radius:50%;background:var(--accent-solid)}
+.approval-collapsed-dot.is-warn{background:var(--warning,#e3b35e)}
+.approval-collapsed-text{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:.85714rem;font-weight:500;color:var(--text)}
+.approval-collapsed-badge{flex:0 0 auto;font-size:.78571rem;color:var(--muted);font-variant-numeric:tabular-nums}
+.approval-collapsed-expand{display:inline-flex;align-items:center;justify-content:center;gap:3px;flex:0 0 auto;height:26px;padding:0 10px;border:0;border-radius:999px;background:var(--primary-bg);color:var(--primary-text);font-size:.78571rem;font-weight:600;line-height:1;cursor:pointer}
+.approval-collapsed-expand>.ui-icon{width:13px;height:13px}
+@media(hover:hover) and (pointer:fine){.approval-collapsed-expand:hover{background:var(--primary-hover)}}
+/* 审核卡片 PC 顶层 fixed 拆分主按钮 & 手机 body 挂载单行底栏 + 底部操作表 */
+.approval-actions.approval-actions--split{justify-content:flex-end;align-items:center;gap:7px;margin-top:6px}
+.approval-split-source-btn{display:none!important}
+.approval-mobile-more-btn{display:none}
+.approval-split-wrap{position:relative;display:inline-flex;align-items:stretch}
+.approval-split-main{border-top-right-radius:0!important;border-bottom-right-radius:0!important;border-right:1px solid #ffffff38!important;border-right:1px solid color-mix(in srgb,var(--primary-text) 22%,transparent)!important}
+.approval-split-caret{min-width:26px!important;width:26px;padding:0!important;border-top-left-radius:0!important;border-bottom-left-radius:0!important;border-left:0!important}
+.approval-split-caret>.ui-icon{width:14px;height:14px}
+.approval-split-menu{position:fixed;z-index:var(--layer-overlay,400);display:flex;flex-direction:column;gap:2px;min-width:228px;max-width:min(320px,calc(100vw - 16px));padding:4px;border:1px solid var(--line);border-radius:12px;background:var(--control-bg,var(--side));box-shadow:0 8px 26px #00000038}
+.approval-split-item{display:flex;flex-direction:column;gap:2px;width:100%;padding:6px 10px;border:0;border-radius:8px;background:transparent;color:var(--text);text-align:left;cursor:pointer}
+.approval-split-item:disabled{opacity:.45;cursor:not-allowed}
+@media(hover:hover) and (pointer:fine){.approval-split-item:hover:not(:disabled){background:var(--control-hover,var(--hover))}.approval-split-item:hover:not(:disabled) .approval-split-item-desc{color:var(--text-secondary,var(--muted))}}
+.approval-split-item-title{font-size:var(--control-font-size-md);font-weight:500;line-height:1.35}
+.approval-split-item-desc{font-size:var(--menu-description-font-size,.78571rem);color:var(--muted);line-height:1.35}
+.approval-split-item.is-danger .approval-split-item-title,.approval-mobile-sheet-opt.is-danger .approval-split-item-title{color:var(--danger-text,var(--danger))}
+.approval-mobile-sheet-backdrop{position:fixed;inset:0;z-index:var(--layer-modal,500);display:flex;align-items:flex-end;background:#0007}
+.approval-mobile-sheet{width:100%;max-height:70vh;max-height:70dvh;overflow:auto;padding:12px 12px max(16px,calc(12px + var(--safe-area-bottom)));border-top:1px solid var(--line);border-radius:18px 18px 0 0;background:var(--control-bg,var(--side));display:flex;flex-direction:column;gap:6px;box-shadow:0 -8px 28px #0005}
+.approval-mobile-sheet-title{padding:2px 4px 4px;font-size:.78571rem;font-weight:600;color:var(--muted)}
+.approval-mobile-sheet-list{display:flex;flex-direction:column;gap:6px}
+.approval-mobile-sheet-opt{display:flex;flex-direction:column;gap:2px;width:100%;padding:10px 12px;border:0;border-radius:10px;background:var(--hover);color:var(--text);text-align:left;cursor:pointer}
+.approval-mobile-sheet-opt:disabled{opacity:.45;cursor:not-allowed}
+.approval-mobile-sheet-cancel{width:100%;margin-top:4px}
+/* Elves 输入框两行紧凑态（弹窗展开时：上 1 行按 max(24px,1.7em) 适配 10~20px 字号不裁字 + 下 1 行原有全部按钮） */
+.composer-input-content{position:relative}
+.composer .prompt-editor{transition:height 240ms cubic-bezier(.22,1,.36,1),min-height 240ms cubic-bezier(.22,1,.36,1),max-height 240ms cubic-bezier(.22,1,.36,1)}
+/* 与常态 .composer 的 18px 圆角保持一致，避免进入审批紧凑态时圆角反向变大跳变。 */
+.composer.is-compact-for-approval{border-radius:18px}
+.composer.is-compact-for-approval .prompt-editor{height:max(24px,1.7em);min-height:max(24px,1.7em);max-height:max(24px,1.7em);overflow:hidden}
+.composer.is-compact-for-approval .composer-toolbar{margin-top:4px}
+/* 锚定到底部右侧（而非顶部），确保上方存在 .composer-attachments 附件条时徽标仍贴齐底部编辑器单行 */
+.composer-draft-badge{position:absolute;bottom:2px;right:4px;z-index:1;padding:1px 6px;border:1px solid var(--line);border-radius:999px;background:var(--control-bg,var(--side));color:var(--muted);font-size:.71429rem;line-height:1.4;pointer-events:none;opacity:0;transition:opacity 150ms ease}
+.composer.is-compact-for-approval .composer-draft-badge.visible{opacity:1}
+@media(max-width:760px),(hover:none) and (pointer:coarse){
+  .composer-dock-stage .approval-card{padding:9px 10px;border-radius:18px;max-height:min(300px,44vh,var(--approval-available-height,44vh));max-height:min(300px,44dvh,var(--approval-available-height,44dvh))}
+  .composer-dock-stage .approval-card.question-card{padding:9px 10px;max-height:min(320px,46vh,var(--approval-available-height,46vh));max-height:min(320px,46dvh,var(--approval-available-height,46dvh))}
+  .approval-deck-collapse-btn{width:28px;height:28px}
+  .approval-actions.approval-actions--split{flex-wrap:nowrap;justify-content:stretch;gap:7px}
+  .approval-actions.approval-actions--split .approval-mobile-more-btn{display:inline-grid;place-items:center;flex:0 0 34px;width:34px;min-width:34px!important;height:34px;min-height:34px;padding:0!important;color:var(--muted)}
+  .approval-mobile-more-btn>.ui-icon{width:16px;height:16px}
+  .approval-split-caret{display:none!important}
+  .approval-actions.approval-actions--split .approval-split-decline{flex:1 1 0;height:34px;min-height:34px}
+  .approval-split-wrap{flex:1.35 1 0;min-width:0}
+  .approval-actions.approval-actions--split .approval-split-main{width:100%;height:34px;min-height:34px;border-radius:var(--radius-control)!important;border-right-color:transparent!important}
+}
+/* 极窄屏（<=480px）并发多请求且含多题问答时双级控件较宽，允许首行（问题行或业务导语行）换行避免文字被压扁成竖条 */
+@media(max-width:480px){
+  .approval-area.multiple-requests .question-card.is-multi-question .approval-deck-question-row,
+  .approval-area.multiple-requests .question-card.is-multi-question .approval-deck-lead-row{flex-wrap:wrap;row-gap:4px}
+  .approval-area.multiple-requests .question-card.is-multi-question .approval-deck-question-row>.question-field-head,
+  .approval-area.multiple-requests .question-card.is-multi-question .approval-deck-question-row>.question-field-title,
+  .approval-area.multiple-requests .question-card.is-multi-question .approval-deck-lead-row>.question-card-lead{flex:1 1 140px}
+}
+@media(prefers-reduced-motion:reduce){
+  .approval-expanded-wrap,.approval-pill-wrap,.composer .prompt-editor,.composer-dock-stage.is-qa-overlap>.composer-context>*{transition:none}
+}
+
+/* ==========================================================================
+   OPT-011 多源内容引用（编辑框弹性胶囊栏、点击预览 Popover、PC/手机划词条、静态不可展开气泡条与定位脉冲）
+   用户最终拍板（2026-12-08）硬性约束：
+   1. 外部上传附件（.composer-attachments，80×80 / 40×40）保持不变；引用胶囊独立挂载于 .composer-context-bar；
+   2. 胶囊采用基于 --control-font-size-sm 的弹性高度，配前置线性图标（非仅靠色条，遵循 DESIGN.md 第 13 条），
+      × 按钮在触屏经伪元素扩热区至 >=32×32px（遵循 DESIGN.md 第 115 条）；
+   3. 已发送气泡内彻底去除展开效果、不允许展开：单条为 1 行紧凑微引用条，多条为单行紧凑横排微胶囊，点击直接定位原内容；
+   4. 手机全屏文件/变更页吸底条采用 position: fixed; z-index: 340 脱离文档流（>300），不推挤选区且点击后留页连续收集；
+   5. PC 工具条与预览 Popover 遵循 120ms 淡出与 prefers-reduced-motion 降级。
+   ========================================================================== */
+.code-header,
+.session-files-row-number,
+.session-files-spreadsheet thead th,
+.message-file-attachment,
+[data-no-quote="true"]{user-select:none;-webkit-user-select:none}
+
+/* 编辑框 & 历史行内编辑框引用胶囊栏（用户拍板 2026-12-08 方案 B：图片/文件在上、引用在下，去除内部分隔线，纯 8px 留白分层；
+ * 用户要求单行展示并支持左右横向滚动，不换行堆叠挤压输入区高度；胶囊与清空按钮均 flex:0 0 auto 不压缩）。 */
+.composer-context-bar{display:flex;flex-wrap:nowrap;align-items:center;gap:6px;min-width:0;max-width:100%;overflow-x:auto;overflow-y:hidden;overscroll-behavior-x:contain;padding:0;margin:0 0 8px;border-bottom:0;scrollbar-width:thin}
+.composer-context-bar[hidden]{display:none}
+.composer-context-bar.is-compact-summary{flex-wrap:nowrap;overflow:hidden;padding:0 0 4px;margin:0 0 2px;border-bottom:0}
+.message-editor-quotes{margin:0 0 8px;padding:0}
+
+/* 用户要求收紧编辑区引用胶囊宽度：桌面端最大 220px（为右侧 × 预留约 20px，正文区与已发送 200px 胶囊一致），手机 <=760px 收紧至 140px；配合父栏单行横向滚动设置 flex:0 0 auto。 */
+.quote-pill{display:inline-flex;align-items:center;flex:0 0 auto;max-width:min(100%,220px);min-height:28px;border:1px solid var(--line);border-radius:8px;background:color-mix(in srgb,var(--text) 4%,var(--composer-bg));color:var(--text);font-size:var(--control-font-size-sm);line-height:1.35;transition:border-color 120ms ease,background-color 120ms ease}
+.quote-pill:hover{border-color:color-mix(in srgb,var(--text) 24%,var(--line));background:color-mix(in srgb,var(--text) 7%,var(--composer-bg))}
+.quote-pill-main{display:inline-flex;align-items:center;gap:6px;min-width:0;max-width:100%;padding:4px 6px 4px 8px;border:0;background:transparent;color:inherit;font:inherit;cursor:pointer;text-align:left;border-radius:7px 0 0 7px}
+:root:not([data-input-modality="pointer"]) .quote-pill-main:focus-visible,
+:root:not([data-input-modality="pointer"]) .quote-pill-rm:focus-visible,
+:root:not([data-input-modality="pointer"]) .quote-clear-all:focus-visible,
+:root:not([data-input-modality="pointer"]) .quote-compact-summary-pill:focus-visible,
+:root:not([data-input-modality="pointer"]) .quote-toolbar-btn:focus-visible,
+:root:not([data-input-modality="pointer"]) .quote-preview-close:focus-visible,
+:root:not([data-input-modality="pointer"]) .quote-mobile-bar-btn:focus-visible,
+:root:not([data-input-modality="pointer"]) .quote-mobile-dock-back:focus-visible{outline:1px solid var(--focus-ring);outline-offset:-1px}
+.quote-pill-main.is-previewing{background:var(--hover)}
+.quote-pill-icon{width:14px;height:14px;flex:0 0 14px;color:var(--muted)}
+.quote-pill[data-kind="file"] .quote-pill-icon,
+.quote-pill[data-kind="workspaceFile"] .quote-pill-icon,
+.quote-pill[data-kind="code"] .quote-pill-icon{color:var(--accent-text)}
+.quote-pill[data-kind="diff"] .quote-pill-icon{color:var(--warning-text)}
+.quote-pill[data-role="error"] .quote-pill-icon{color:var(--danger-text)}
+.quote-pill-label{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:500}
+.quote-pill-label.is-mono{font-family:Consolas,"SFMono-Regular",ui-monospace,monospace}
+.quote-pill-rm{position:relative;display:inline-flex;align-items:center;justify-content:center;flex:0 0 auto;width:24px;min-height:26px;padding:0;border:0;border-left:1px solid color-mix(in srgb,var(--line) 65%,transparent);border-radius:0 7px 7px 0;background:transparent;color:var(--muted);cursor:pointer}
+.quote-pill-rm:hover:not(:disabled){background:var(--hover);color:var(--text)}
+.quote-pill-rm>.ui-icon{width:12px;height:12px}
+.quote-clear-all{flex:0 0 auto;min-height:28px;padding:4px 8px;border:0;border-radius:6px;background:transparent;color:var(--muted);font-size:var(--control-font-size-sm);white-space:nowrap;cursor:pointer}
+.quote-clear-all:hover:not(:disabled){background:var(--hover);color:var(--text)}
+.quote-compact-summary-pill{display:inline-flex;align-items:center;gap:6px;max-width:100%;min-height:24px;padding:2px 8px;border:1px solid var(--line);border-radius:999px;background:color-mix(in srgb,var(--text) 5%,var(--composer-bg));color:var(--text);font-size:var(--control-font-size-sm);cursor:pointer}
+.quote-compact-summary-pill:hover:not(:disabled){background:var(--hover)}
+
+/* 已发送消息气泡静态引用胶囊（用户第 3 项拍板：严格静态、无任何展开交互；
+ * 用户要求 2026-12-08：
+ * 1) 视觉与结构与编辑区 .quote-pill 保持一致：8px 圆角卡、28px 高度、4px 8px 内边距、同色边框/底色/悬停态、
+ *    14px 语义色图标（file/workspaceFile/code 着强调色 --accent-text，diff 着 --warning-text，error 着 --danger-text）；
+ * 2) 去除所有引用内容中的来源/角色信息描述（如“AI 回复”等），单条与多条引用均仅保留「语义色图标 + 单段省略内容」且桌面端最大宽度收紧为 200px（与上方文件胶囊对齐），手机 <=760px 进一步收紧为 140px（同步核对下方 @media 断点）。 */
+.message-quotes-bar{display:flex;align-items:center;justify-content:flex-end;gap:6px;max-width:min(100%,520px);min-width:0}
+.message-quotes-bar.is-single{max-width:min(100%,200px)}
+.message-quotes-bar.is-multi{flex-wrap:wrap}
+.message-quote-line,.message-quote-chip{display:inline-flex;align-items:center;gap:6px;max-width:min(100%,200px);min-width:0;min-height:28px;padding:4px 8px;border:1px solid var(--line);border-radius:8px;background:color-mix(in srgb,var(--text) 4%,var(--composer-bg));color:var(--text);font-size:var(--control-font-size-sm);line-height:1.35;cursor:pointer;text-align:left;transition:border-color 120ms ease,background-color 120ms ease}
+.message-quote-line:hover,.message-quote-chip:hover{border-color:color-mix(in srgb,var(--text) 24%,var(--line));background:color-mix(in srgb,var(--text) 7%,var(--composer-bg))}
+:root:not([data-input-modality="pointer"]) .message-quote-line:focus-visible,
+:root:not([data-input-modality="pointer"]) .message-quote-chip:focus-visible{outline:1px solid var(--focus-ring);outline-offset:-1px}
+.message-quote-icon{width:14px;height:14px;flex:0 0 14px;color:var(--muted)}
+.message-quote-line[data-kind="file"] .message-quote-icon,
+.message-quote-line[data-kind="workspaceFile"] .message-quote-icon,
+.message-quote-line[data-kind="code"] .message-quote-icon,
+.message-quote-chip[data-kind="file"] .message-quote-icon,
+.message-quote-chip[data-kind="workspaceFile"] .message-quote-icon,
+.message-quote-chip[data-kind="code"] .message-quote-icon{color:var(--accent-text)}
+.message-quote-line[data-kind="diff"] .message-quote-icon,.message-quote-chip[data-kind="diff"] .message-quote-icon{color:var(--warning-text)}
+.message-quote-line[data-role="error"] .message-quote-icon,.message-quote-chip[data-role="error"] .message-quote-icon{color:var(--danger-text)}
+.message-quote-label{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:500;color:var(--text)}
+.message-quote-label.is-mono{font-family:Consolas,"SFMono-Regular",ui-monospace,monospace}
+
+/* PC 划词浮动工具条（z-index: 345 覆盖窄屏全屏工具层，120ms 淡出） */
+.quote-selection-toolbar{position:fixed;z-index:345;display:inline-flex;align-items:center;gap:2px;padding:3px;border:1px solid var(--line);border-radius:10px;background:var(--control-bg);box-shadow:0 8px 24px rgba(0,0,0,.14);opacity:1;transform:translateY(0);transition:opacity 120ms ease,transform 120ms ease}
+.quote-selection-toolbar[hidden]{display:none}
+.quote-selection-toolbar.is-closing{opacity:0;transform:translateY(4px);pointer-events:none}
+.quote-toolbar-btn{display:inline-flex;align-items:center;gap:5px;min-height:28px;padding:0 10px;border:0;border-radius:7px;background:transparent;color:var(--text);font-size:var(--control-font-size-sm);font-weight:500;cursor:pointer;white-space:nowrap}
+.quote-toolbar-btn:hover{background:var(--control-hover)}
+.quote-toolbar-btn.is-primary{background:var(--primary-bg);color:var(--primary-text)}
+.quote-toolbar-btn.is-primary:hover{background:var(--primary-hover)}
+.quote-toolbar-btn>.ui-icon{width:14px;height:14px;flex:0 0 14px}
+
+/* 手机端脱离文档流悬浮吸底条 & 全屏文件/变更页留页收集条（bar 345 > dock 340 > 300） */
+.quote-mobile-bar,.quote-mobile-dock{position:fixed;left:12px;right:12px;bottom:calc(12px + var(--safe-area-bottom));z-index:340;display:flex;align-items:center;justify-content:center;gap:10px;padding:8px 12px;border:1px solid var(--line);border-radius:12px;background:var(--control-bg);box-shadow:0 10px 28px rgba(0,0,0,.18)}
+.quote-mobile-bar{z-index:345}
+.quote-mobile-bar[hidden],.quote-mobile-dock[hidden]{display:none}
+.quote-mobile-bar-btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;width:100%;min-height:36px;padding:0 14px;border:0;border-radius:9px;background:var(--primary-bg);color:var(--primary-text);font-size:var(--control-font-size-md);font-weight:500;cursor:pointer}
+.quote-mobile-bar-btn>.ui-icon{width:15px;height:15px}
+.quote-mobile-dock{justify-content:space-between}
+.quote-mobile-dock-count{font-size:var(--control-font-size-sm);font-weight:500;color:var(--text)}
+.quote-mobile-dock-back{min-height:32px;padding:0 12px;border:0;border-radius:8px;background:var(--primary-bg);color:var(--primary-text);font-size:var(--control-font-size-sm);font-weight:500;cursor:pointer}
+
+/* 编辑框胶囊点击预览 Popover（z-index: 350，类名与 render.js 严格对齐，120ms 淡出） */
+.quote-preview-popover{position:fixed;z-index:350;width:min(420px,calc(100vw - 16px));border:1px solid var(--line);border-radius:12px;background:var(--control-bg);color:var(--text);box-shadow:0 12px 32px rgba(0,0,0,.18);overflow:hidden;opacity:1;transform:translateY(0);transition:opacity 120ms ease,transform 120ms ease}
+.quote-preview-popover.is-closing{opacity:0;transform:translateY(4px);pointer-events:none}
+.quote-preview-header{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:10px 12px;border-bottom:1px solid var(--menu-divider);background:color-mix(in srgb,var(--text) 3%,var(--control-bg))}
+.quote-preview-title-wrap{display:flex;align-items:center;gap:6px;min-width:0;flex:1 1 auto}
+.quote-preview-icon{width:14px;height:14px;flex:0 0 14px;color:var(--muted)}
+.quote-preview-title{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:var(--control-font-size-sm);font-weight:600;color:var(--text)}
+.quote-preview-path{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-family:Consolas,"SFMono-Regular",ui-monospace,monospace;font-size:11px;color:var(--muted)}
+.quote-preview-close{display:inline-flex;align-items:center;justify-content:center;flex:0 0 auto;width:26px;height:26px;padding:0;border:0;border-radius:6px;background:transparent;color:var(--muted);cursor:pointer}
+.quote-preview-close:hover{background:var(--hover);color:var(--text)}
+.quote-preview-close>.ui-icon{width:13px;height:13px}
+.quote-preview-body{max-height:min(280px,42dvh);overflow:auto;padding:10px 12px;scrollbar-width:thin}
+.quote-preview-meta{margin:0;font-size:var(--control-font-size-sm);line-height:1.55;color:var(--muted);overflow-wrap:anywhere}
+.quote-preview-code{margin:0;white-space:pre-wrap;overflow-wrap:anywhere;font-family:Consolas,"SFMono-Regular",ui-monospace,monospace;font-size:var(--control-font-size-sm);line-height:1.55;color:var(--text)}
+.quote-preview-text{margin:0;white-space:pre-wrap;overflow-wrap:anywhere;font-size:var(--control-font-size-sm);line-height:1.6;color:var(--text)}
+.quote-preview-actions{display:flex;align-items:center;justify-content:flex-end;gap:6px;padding:8px 12px;border-top:1px solid var(--menu-divider);background:color-mix(in srgb,var(--text) 2%,var(--control-bg))}
+
+/* 排队与定时消息轻量引用角标 */
+.queued-quote-badge,.scheduled-quote-badge{display:inline-flex;align-items:center;gap:4px;flex:0 0 auto;padding:1px 7px;border:1px solid var(--line);border-radius:999px;background:color-mix(in srgb,var(--text) 5%,transparent);color:var(--muted);font-size:var(--control-font-size-sm);line-height:1.4;white-space:nowrap}
+.queued-quote-badge>.ui-icon{width:12px;height:12px;flex:0 0 12px}
+
+/* 定位原内容高亮脉冲反馈 */
+.quote-locate-pulse{animation:quote-locate-highlight 1.5s ease-out}
+@keyframes quote-locate-highlight{
+  0%{box-shadow:0 0 0 2px var(--accent-indicator);background-color:color-mix(in srgb,var(--accent-soft) 75%,transparent)}
+  100%{box-shadow:0 0 0 0 transparent;background-color:transparent}
+}
+
+/* 触屏热区规范（DESIGN.md 第 115 条：不让 × 伪元素向左重叠正文按钮，统一给出 >=32px 独立触控热区） */
+@media(pointer:coarse),(max-width:760px){
+  .quote-pill{min-height:32px}
+  .quote-pill-main{min-height:32px}
+  .quote-pill-rm{width:32px;min-height:32px}
+  .quote-pill-rm::after{content:"";position:absolute;inset:-2px -4px -2px 0}
+  .quote-clear-all{min-height:32px}
+  .quote-preview-close{width:32px;height:32px}
+  .quote-compact-summary-pill,.message-quote-line,.message-quote-chip{min-height:32px}
+  .message-quotes-bar.is-multi{max-width:100%}
+}
+/* 用户确认：手机窄屏（<=760px）已发送文件胶囊最大 168px（单行横滚）；已发送与编辑区引用气泡进一步收紧至 140px，保证 360px~390px 视口双列并排不拥挤。 */
+@media(max-width:760px){
+  .message-file-attachment{max-width:min(100%,168px)}
+  .quote-pill,.message-quotes-bar.is-single,.message-quote-line,.message-quote-chip{max-width:min(100%,140px)}
+  .inline-file,.message-file-mention,.markdown a.message-file-mention,.inline-quote,.message-inline-quote{max-width:min(140px,calc(100vw - 84px))}
+  .prompt-editor .inline-file,.prompt-editor .inline-quote{max-width:min(100%,140px)}
+}
+@media(prefers-reduced-motion:reduce){
+  .quote-selection-toolbar,.quote-preview-popover,.quote-pill,.inline-quote,.message-inline-quote,.message-quote-line,.message-quote-chip{transition:none}
+  .quote-locate-pulse{animation:none}
+}
+}

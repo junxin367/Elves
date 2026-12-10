@@ -5023,17 +5023,11 @@ test("真实浏览器验证：主内容区独占缺省效果按 4:6 视觉重心
     return;
   }
 
-  const [managerStylesCss, harnessStyleCss] = await Promise.all([
+  // ARCH-007：直接读取独立公共组件共享样式文件，不再从 style.css 做注释正则切片。
+  const [managerStylesCss, extractedSharedCss] = await Promise.all([
     readFile(path.join(repoRoot, "apps/elves-management/src/styles.css"), "utf8"),
-    readFile(path.join(repoRoot, "assets/harness/style.css"), "utf8"),
+    readFile(path.join(repoRoot, "assets/harness/styles/shared-ui.css"), "utf8"),
   ]);
-  const sharedBlocks = [];
-  const sharedPattern = /\/\*\s*@harness-shared-ui:start\s+([a-z0-9-]+)\s*\*\/([\s\S]*?)\/\*\s*@harness-shared-ui:end\s+\1\s*\*\//g;
-  let sharedMatch;
-  while ((sharedMatch = sharedPattern.exec(harnessStyleCss)) !== null) {
-    sharedBlocks.push(sharedMatch[2].trim());
-  }
-  const extractedSharedCss = `${sharedBlocks.join("\n\n")}\n`;
 
   const harnessHtml = `<!doctype html>
 <html lang="zh-CN" data-theme="dark">
@@ -5392,14 +5386,8 @@ test("真实浏览器验证（OPT-002）：全部菜单组件与日期时间浮�
     return;
   }
 
-  const harnessStyleCss = await readFile(path.join(repoRoot, "assets/harness/style.css"), "utf8");
-  const sharedBlocks = [];
-  const sharedPattern = /\/\*\s*@harness-shared-ui:start\s+([a-z0-9-]+)\s*\*\/([\s\S]*?)\/\*\s*@harness-shared-ui:end\s+\1\s*\*\//g;
-  let sharedMatch;
-  while ((sharedMatch = sharedPattern.exec(harnessStyleCss)) !== null) {
-    sharedBlocks.push(sharedMatch[2].trim());
-  }
-  const extractedSharedCss = `${sharedBlocks.join("\n\n")}\n`;
+  // ARCH-007：直接读取独立公共组件共享样式文件，不再从 style.css 做注释正则切片。
+  const extractedSharedCss = await readFile(path.join(repoRoot, "assets/harness/styles/shared-ui.css"), "utf8");
 
   const html = `<!doctype html>
 <html lang="zh-CN" data-theme="dark">

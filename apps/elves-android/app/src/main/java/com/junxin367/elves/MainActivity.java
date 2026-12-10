@@ -2,6 +2,7 @@ package com.junxin367.elves;
 
 import android.annotation.SuppressLint;
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.ActivityNotFoundException;
 import android.content.ClipData;
 import android.content.Intent;
@@ -86,6 +87,8 @@ public final class MainActivity extends Activity {
     private static final long READY_TIMEOUT_MS = 15_000L;
     private static final long UPDATE_CHECK_INTERVAL_MS = 15L * 60L * 1000L;
     private static final long MAX_ATTACHMENT_BYTES = 512L * 1024L * 1024L;
+    // 2026-12-10 用户拍板 Android WebView 最低基线 Chromium 99+：进程内仅提醒一次，不反复打断也不阻断降级展示。
+    private static volatile boolean legacyWebViewWarningShown;
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final ExecutorService background = Executors.newSingleThreadExecutor();
@@ -163,6 +166,7 @@ public final class MainActivity extends Activity {
             "phase", "create", "sdk", Build.VERSION.SDK_INT,
             "webViewVersion", webViewVersion, "network", diagnosticsNetwork()
         ));
+        maybeWarnLegacyWebView();
         root = new FrameLayout(this);
         root.setBackgroundColor(getColor(R.color.login_background));
         installWindowInsetsListener(root);
@@ -2573,6 +2577,40 @@ public final class MainActivity extends Activity {
         } catch (RuntimeException ignored) {
             return "unknown";
         }
+    }
+
+    // 2026-12-10 用户拍板 Android WebView 最低基线 Chromium 99+（支持 CSS @layer 分层样式）：
+    // 启动时轻量检测系统 WebView 主版本，低于 99 时弹出非阻塞中文提示，不崩溃、不阻断后续登录与降级渲染。
+    private void maybeWarnLegacyWebView() {
+        int major = WebViewVersionPolicy.detectChromiumMajor(this);
+        if (!WebViewVersionPolicy.isBelowBaseline(major)) {
+            return;
+        }
+        diagnostic("native.lifecycle", DiagnosticsPolicy.fields(
+            "phase", "create",
+            "reason", "unsupported",
+            "webViewVersion", webViewVersion
+        ));
+        if (legacyWebViewWarningShown) {
+            return;
+        }
+        legacyWebViewWarningShown = true;
+        final String message = WebViewVersionPolicy.buildUpgradeNotice(major);
+        mainHandler.post(() -> {
+            if (isFinishing() || isDestroyed()) {
+                return;
+            }
+            try {
+                new AlertDialog.Builder(this)
+                    .setTitle("建议升级系统 WebView")
+                    .setMessage(message)
+                    .setCancelable(true)
+                    .setPositiveButton("我知道了", null)
+                    .show();
+            } catch (RuntimeException ignored) {
+                Toast.makeText(this, message, Toast.LENGTH_LONG).show();
+            }
+        });
     }
 
     private static String normalizedDiagnosticsOrigin(String origin) {

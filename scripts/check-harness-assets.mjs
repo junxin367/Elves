@@ -2,6 +2,8 @@ import { readFile, readdir } from "node:fs/promises";
 import { dirname, posix, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseThemeDocument, parseThemeManifest } from "../assets/harness/features/appearance/theme-files.js";
+import { checkHarnessCoreTypes } from "./check-harness-core-types.mjs";
+import { clearHarnessCssCache, loadHarnessCss, parseCss } from "./harness-css-helper.mjs";
 import { listHarnessUiResources, harnessResourceContentTypes, separatelyServedResources } from "./harness-resources.mjs";
 import { checkTestHygiene } from "./harness-test-hygiene.mjs";
 import { analyzeHarnessModules, loadTypeScript } from "./harness-undeclared-names.mjs";
@@ -401,6 +403,154 @@ for (const implementation of ruleImplementations) {
     if (!text.includes(name)) errors.push(`${implementation}: 未排除独立提供的 ${name}`);
   for (const extension of Object.keys(harnessResourceContentTypes))
     if (!text.includes(`"${extension.slice(1)}"`)) errors.push(`${implementation}: 未按统一规则处理 .${extension.slice(1)} 资源`);
+}
+
+// 样式分层静态架构门禁（ARCH-007）：
+// 1. 校验 5 份物理分层 CSS（tokens / shared-ui / layout / conversation / features）均在网页资源清单中；
+// 2. 校验 style.css 顶层显式声明固定 7 层 @layer 顺序（reset < tokens < base < components < layout < features < overrides）；
+// 3. 校验 style.css 及其递归 @import 零悬空、零越界、零循环，且 styles/*.css 零孤立未引用文件；
+// 4. 校验 @property 全部置于顶层（不包在 @layer 内），styles/shared-ui.css 自身不含外层 @layer（由 style.css 经 layer(components) 引入，保持代理管理器直连零回归）。
+{
+  const expectedStyleLayers = ["reset", "tokens", "base", "components", "layout", "features", "overrides"];
+  const expectedLayeredCssFiles = [
+    "styles/tokens.css",
+    "styles/shared-ui.css",
+    "styles/layout.css",
+    "styles/conversation.css",
+    "styles/features.css",
+  ];
+  const resourceFileSet = new Set(resources.map(resource => resource.file));
+
+  for (const relCss of ["style.css", ...expectedLayeredCssFiles]) {
+    if (!resourceFileSet.has(relCss)) {
+      errors.push(`assets/harness/${relCss}: 分层样式文件缺失或未进入网页资源清单`);
+    }
+  }
+
+  const entryStylePath = resolve(assetRoot, "style.css");
+  let entryStyleText = "";
+  try {
+    entryStyleText = await readFile(entryStylePath, "utf8");
+  } catch (error) {
+    errors.push(`assets/harness/style.css: 无法读取样式入口文件：${error.message}`);
+  }
+
+  if (entryStyleText) {
+    const entryParsed = parseCss(entryStyleText, { source: "style.css" });
+    const layerStatements = entryParsed.getAtRules("layer").filter(rule => rule.statement && Array.isArray(rule.layers));
+    const hasValidLayerOrder = layerStatements.some(rule =>
+      rule.layers.length === expectedStyleLayers.length
+      && rule.layers.every((name, idx) => name === expectedStyleLayers[idx])
+    );
+    if (!hasValidLayerOrder) {
+      errors.push(
+        `assets/harness/style.css: 顶层缺少有效的 @layer 顺序声明（期望：@layer ${expectedStyleLayers.join(", ")};）`
+      );
+    }
+
+    // 递归校验 @import 闭包：零悬空、零越界、零循环
+    const importedCssFiles = new Set();
+    const visitingStack = [];
+    const visitedCss = new Set();
+
+    async function walkCssImports(relFile) {
+      const fullPath = resolve(assetRoot, relFile);
+      if (visitingStack.includes(relFile)) {
+        errors.push(`assets/harness/${relFile}: CSS @import 存在循环引用（${[...visitingStack, relFile].join(" → ")}）`);
+        return;
+      }
+      if (visitedCss.has(relFile)) return;
+      visitedCss.add(relFile);
+      visitingStack.push(relFile);
+
+      let text;
+      try {
+        text = await readFile(fullPath, "utf8");
+      } catch (error) {
+        errors.push(`assets/harness/${relFile}: 无法读取样式文件：${error.message}`);
+        visitingStack.pop();
+        return;
+      }
+      const parsed = parseCss(text, { source: relFile });
+      for (const atRule of parsed.getAtRules("import")) {
+        const href = String(atRule.href || "").trim();
+        if (!href) {
+          errors.push(`assets/harness/${relFile}: 存在无效的 @import 语句：${atRule.prelude}`);
+          continue;
+        }
+        if (/^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(href)) {
+          errors.push(`assets/harness/${relFile}: 禁止外部 CSS @import：${href}`);
+          continue;
+        }
+        const cleanHref = href.split(/[?#]/)[0];
+        const targetPath = cleanHref.startsWith("/")
+          ? resolve(assetRoot, cleanHref.replace(/^\/+/, ""))
+          : resolve(dirname(fullPath), cleanHref);
+        if (!targetPath.startsWith(`${assetRoot}${sep}`)) {
+          errors.push(`assets/harness/${relFile}: @import 越过网页资源目录：${href}`);
+          continue;
+        }
+        const targetRel = relative(assetRoot, targetPath).split(sep).join("/");
+        if (!resourceFileSet.has(targetRel)) {
+          errors.push(`assets/harness/${relFile}: 悬空 @import，目标不是已提供的网页资源：${href}`);
+          continue;
+        }
+        importedCssFiles.add(targetRel);
+        await walkCssImports(targetRel);
+      }
+      visitingStack.pop();
+    }
+
+    await walkCssImports("style.css");
+
+    // 校验 assets/harness/styles/ 下不存在孤立未引用的 .css 文件
+    const stylesDir = resolve(assetRoot, "styles");
+    try {
+      const styleEntries = await readdir(stylesDir, { withFileTypes: true });
+      const actualStyleCss = styleEntries
+        .filter(entry => entry.isFile() && entry.name.endsWith(".css"))
+        .map(entry => `styles/${entry.name}`)
+        .sort();
+      for (const relCss of actualStyleCss) {
+        if (!importedCssFiles.has(relCss)) {
+          errors.push(`assets/harness/${relCss}: 存在孤立未被引用的样式文件，请从 style.css 导入或清理`);
+        }
+      }
+    } catch (error) {
+      errors.push(`assets/harness/styles/: 无法扫描分层样式目录：${error.message}`);
+    }
+
+    // 校验 shared-ui.css 自身不含 @layer 块（确保管理端直连无分层反压），且全量 @property 均位于顶层
+    if (resourceFileSet.has("styles/shared-ui.css")) {
+      const sharedText = await readFile(resolve(assetRoot, "styles/shared-ui.css"), "utf8");
+      const sharedParsed = parseCss(sharedText, { source: "styles/shared-ui.css" });
+      if (sharedParsed.getAtRules("layer").length > 0) {
+        errors.push("assets/harness/styles/shared-ui.css: 共享组件样式自身禁止包裹 @layer（须由 style.css 通过 @import ... layer(components) 纳入分层，以兼容代理管理器未分层样式）");
+      }
+      const { blocks, errors: sharedBlockErrors } = sharedParsed.listSharedUiBlocks();
+      for (const msg of sharedBlockErrors) errors.push(msg);
+      if (blocks.length < 6) {
+        errors.push(`assets/harness/styles/shared-ui.css: @harness-shared-ui 共享区块数量异常（实得 ${blocks.length}）`);
+      }
+    }
+
+    clearHarnessCssCache();
+    const fullSheet = loadHarnessCss(assetRoot);
+    const layeredProperties = fullSheet.getProperties().filter(prop => prop.layer.length > 0);
+    if (layeredProperties.length > 0) {
+      errors.push(
+        `assets/harness/styles/: @property 规则必须置于文件顶层而不能包裹在 @layer 内（违规：${layeredProperties.map(p => p.name).slice(0, 5).join("、")}）`
+      );
+    }
+  }
+}
+
+// 前端核心契约零构建 checkJs 静态类型防线（ARCH-003 阶段 1）：覆盖 tsconfig.harness-core.json 登记的无 DOM 核心与协议契约文件。
+{
+  const coreTypeResult = checkHarnessCoreTypes(root);
+  for (const finding of coreTypeResult.errors) {
+    errors.push(finding);
+  }
 }
 
 // 前端测试卫生防回归门禁（ARCH-006）：禁止新增 harness-source.mjs / vm.runInContext / vm.createContext 与直接读取 style.css 债务。
