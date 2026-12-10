@@ -167,8 +167,8 @@
 .claude-usage-account-toggle>.ui-icon{width:14px;height:14px}
 /* Antigravity 双模型分组（Gemini / Claude · GPT）紧凑切换条，保持 320px 弹层宽度不变。 */
 .claude-usage-groups{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:4px;margin-bottom:12px;padding:2px;border-radius:7px;background:color-mix(in srgb,var(--text) 7%,transparent)}
-.claude-usage-group-tab{height:24px;min-width:0;padding:0 8px;border:0;border-radius:5px;background:transparent;color:var(--muted);font-size:11px;font-weight:500;line-height:24px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;cursor:pointer}
-.claude-usage-group-tab:hover{color:var(--text)}
+/* 复用 .ui-segmented-item 的默认背景/字色/指针与 :hover/:disabled 状态，仅覆盖紧凑尺寸与选中态阴影，避免 @layer features 反压 shared-ui.css。 */
+.claude-usage-group-tab{height:24px;min-width:0;padding:0 8px;border-radius:5px;font-size:11px;font-weight:500;line-height:24px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .claude-usage-group-tab[aria-selected=true]{background:var(--control-bg,var(--side));color:var(--text);font-weight:600;box-shadow:0 1px 2px #0002}
 .claude-usage-section+.claude-usage-section{margin-top:16px}
 .claude-usage-detail-row{display:flex;align-items:center;justify-content:space-between;gap:12px;white-space:nowrap;font-variant-numeric:tabular-nums}
@@ -210,7 +210,8 @@
 .composer-toolbar>.composer-controls>.composer-add-button:has(+.permission-button:not([hidden])){margin-inline-end:0}
 .composer-toolbar>.composer-controls>.permission-button{margin-inline-end:auto}
 /* 用户要求输入区工具栏按钮字号对齐 Codex App（92.86% 取整，与对应下拉菜单同档）；桌面端按内容自适应宽高（width/height:auto，上限 150px，min-height:30px 并在大字号时自然撑高），不套用表单型 Select 固定尺寸。 */
-.composer-toolbar .permission-button{display:inline-flex;align-items:center;justify-content:center;gap:5px;flex:0 0 auto;width:auto;min-width:0;max-width:150px;height:auto;min-height:30px;padding:4px 6px;border:0;border-radius:7px;background:transparent;color:var(--muted);font-size:var(--control-font-size-md);white-space:nowrap}
+.composer-toolbar .permission-button{display:inline-flex;align-items:center;justify-content:center;gap:5px;flex:0 0 auto;width:auto;min-width:0;max-width:150px;height:auto;min-height:30px;padding:4px 6px;border:0;border-radius:7px;background:transparent;font-size:var(--control-font-size-md);white-space:nowrap}
+.composer-toolbar .permission-button:not([aria-expanded=true]){color:var(--muted)}
 .composer-toolbar .permission-button .ui-icon{flex:0 0 16px;width:16px;height:16px}
 /* 用户要求会话权限入口不显示右侧下拉箭头；通用 Select 和其他控件继续保留各自箭头。 */
 .permission-button>.ui-icon:last-child{display:none}
@@ -457,7 +458,7 @@
   #project-select.new-chat-project-select{max-width:100%;min-height:30px}
   .project-picker-popup,.backend-picker-popup{max-width:calc(100vw - 16px)}
 }
-.model-search{background:var(--composer-bg,var(--side))}
+/* 模型菜单搜索框外层 .menu-search-wrap 已统一设置背景色，内层 .model-search 保持透明以透出 .ui-input-action-wrap 悬停高亮。 */
 .messages{overflow-anchor:none}
 .messages.ui-state-stage{--messages-shrink-buffer:0px!important}
 /* 用户要求会话区独占缺省态（欢迎页、空会话、历史读取/缺失错误块）复用 .ui-state-stage 置于 4/6 线；
@@ -1013,8 +1014,11 @@
 .message-editor-input:focus{outline:0}
 .message-editor-actions{display:flex;justify-content:flex-end;align-items:center;gap:6px;margin-top:10px}
 .message-editor-actions>button{display:inline-flex;flex-shrink:0;align-items:center;justify-content:center;min-width:48px;min-height:32px;padding:0 var(--ui-button-pad-x,5px);border:1px solid transparent;border-radius:var(--radius-control);font-size:var(--control-font-size-md);line-height:1.2;white-space:nowrap}
-.message-editor-actions>.message-editor-cancel{border-color:color-mix(in srgb,var(--text) 12%,transparent);background:color-mix(in srgb,var(--text) 8%,transparent);color:var(--text)}
+/* 取消按钮常态边框色限定 :not(:focus-visible)，避免 @layer features 反压 shared-ui.css 键盘聚焦 border-color:transparent。 */
+.message-editor-actions>.message-editor-cancel{background:color-mix(in srgb,var(--text) 8%,transparent);color:var(--text)}
+.message-editor-actions>.message-editor-cancel:not(:focus-visible){border-color:color-mix(in srgb,var(--text) 12%,transparent)}
 .message-editor-cancel:hover:not(:disabled){background:color-mix(in srgb,var(--text) 12%,transparent)}
+.message-editor-cancel:active:not(:disabled){background:color-mix(in srgb,var(--text) 16%,transparent)}
 .message-editor-send,.message-editor-send:disabled:hover{background:var(--text);color:var(--bg)}
 .message-editor-send:hover:not(:disabled){background:var(--text);opacity:.85}
 /* 发送中保持全不透明与 wait 光标（与主编辑区 .send-button[data-action=sending] 一致），避免 .ui-button:disabled 45% 透明度冲淡星轨彗星。 */
@@ -1175,6 +1179,7 @@
 .goal-edit-field{position:relative;display:flex;flex:1 1 auto;flex-direction:column;min-width:0;min-height:72px}
 .goal-edit-input{display:block;flex:1 1 auto;width:100%;height:240px;min-height:72px;padding:11px 12px 38px;overflow:auto;overscroll-behavior:contain;resize:none;background:var(--bg);font-size:var(--control-font-size-md);line-height:1.65;scrollbar-width:thin}
 .goal-edit-count{position:absolute;right:11px;bottom:9px;max-width:calc(100% - 22px);padding-left:8px;background:var(--bg);font-size:calc(var(--font-size)*.72);font-variant-numeric:tabular-nums;line-height:1.5;pointer-events:none}
+@media(hover:hover) and (pointer:fine){.goal-edit-input:hover:not(:disabled,:focus),.goal-edit-input:hover:not(:disabled,:focus)+.goal-edit-count{background:var(--composer-hover,var(--hover))}}
 .goal-edit-status{flex-shrink:0;margin-top:10px;overflow-wrap:anywhere;font-size:calc(var(--font-size)*.78);line-height:1.5}
 .goal-edit-actions{display:flex;align-items:center;justify-content:space-between;flex-shrink:0;gap:12px;padding:12px 16px;border-top:1px solid var(--line)}
 .goal-edit-receipt-actions{display:flex;align-items:center;flex-wrap:wrap;gap:8px}
@@ -1324,7 +1329,8 @@
 .async-question-option>input{position:absolute;width:1px;height:1px;opacity:0;padding:0}
 /* 自由回答默认单行 34px，与 renderAsyncQuestion 的 rows=1 同步；多行内容保留滚动和 120px 拉高上限。
    仅非 flex 异步题组（fieldset）需要额外 margin-top:6px，flex 容器 .question-label 已有 gap:6px 避免双重间距。 */
-.async-question-input,.question-other-input{width:100%;min-height:34px;max-height:120px;resize:vertical;padding:5px 9px;font-size:inherit;line-height:1.5}
+.async-question-input,.question-other-input{width:100%;min-height:34px;max-height:120px;padding:5px 9px;font-size:inherit;line-height:1.5}
+.async-question-input:not(:disabled),.question-other-input:not(:disabled){resize:vertical}
 .async-question-field>.async-question-input{margin-top:6px}
 /* AGY 单行问答文本域沿用 36px 紧凑起高，与同行数字输入和单行问答卡片比例协调，同时保留拖拽多行扩展能力与 120px 拉高上限。 */
 .elicitation-text-input{min-height:36px;max-height:120px;padding:6px 10px;line-height:1.5}
@@ -1336,7 +1342,8 @@
 /* Claude 计划审批（用户要求网页能审阅计划后批准或提修改意见）：计划正文是 Markdown，改用界面字体与正常换行；
    正文自身最高 min(240px,26dvh) 内部滚动，让按钮尽量留在 35dvh 的审批区内；修改意见框沿用问答卡输入框的 34px/120px。 */
 .approval-description.approval-plan{max-height:min(240px,26dvh);margin:0 0 12px;padding:6px 12px;border:1px solid var(--line);border-radius:8px;white-space:normal;font-family:inherit;font-size:.85714rem;line-height:1.7}
-.plan-feedback{display:block;width:100%;min-height:34px;max-height:120px;resize:vertical;margin:0 0 10px;padding:5px 8px;font-size:inherit;line-height:1.6}
+.plan-feedback{display:block;width:100%;min-height:34px;max-height:120px;margin:0 0 10px;padding:5px 8px;font-size:inherit;line-height:1.6}
+.plan-feedback:not(:disabled){resize:vertical}
 .markdown-plain-text { white-space: pre-wrap; overflow-wrap: anywhere; }
 .markdown-deferred { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 6px; font-size: .85714rem; color: var(--muted); }
 .markdown-load-retry[hidden] { display: none; }

@@ -14,37 +14,93 @@ import { stripJsComments } from "./harness-test-hygiene.mjs";
 export const MODULEPRELOAD_START_MARKER = "<!-- @harness-modulepreload:start -->";
 export const MODULEPRELOAD_END_MARKER = "<!-- @harness-modulepreload:end -->";
 
+const HTML_LINK_TAG_RE = /<link\b((?:"[^"]*"|'[^']*'|[^>"'])*)>/gi;
+const HTML_SCRIPT_TAG_RE = /<script\b((?:"[^"]*"|'[^']*'|[^>"'])*)>/gi;
+const HTML_COMMENT_OR_LINK_RE = /<!--[\s\S]*?-->|<link\b((?:"[^"]*"|'[^']*'|[^>"'])*)>/gi;
+
 function stripHtmlComments(html) {
   return String(html || "").replace(/<!--[\s\S]*?-->/g, "");
 }
 
+// 单趟词法扫描 HTML 标签属性表：属性名须完整读取（起于起始/空白或前属性值闭合后），
+// 彻底排除 data-rel / data-href 等连字符前缀与引号内伪属性子串，并安全剔除自闭合尾部 `/`。
+function parseHtmlAttrs(rawAttrs) {
+  const src = String(rawAttrs || "");
+  const n = src.length;
+  const attrs = new Map();
+  let i = 0;
+
+  while (i < n) {
+    while (i < n && (/\s/.test(src[i]) || src[i] === "/")) i++;
+    if (i >= n) break;
+
+    const nameStart = i;
+    while (i < n && !/[\s=\/"'<>]/.test(src[i])) i++;
+    const name = src.slice(nameStart, i).toLowerCase();
+    if (!name) {
+      i++;
+      continue;
+    }
+
+    while (i < n && /\s/.test(src[i])) i++;
+
+    let value = "";
+    if (i < n && src[i] === "=") {
+      i++;
+      while (i < n && /\s/.test(src[i])) i++;
+      if (i < n && (src[i] === "\"" || src[i] === "'")) {
+        const quote = src[i++];
+        const valStart = i;
+        while (i < n && src[i] !== quote) i++;
+        value = src.slice(valStart, i);
+        if (i < n && src[i] === quote) i++;
+      } else {
+        const valStart = i;
+        while (i < n && !/[\s"'=<>`]/.test(src[i])) i++;
+        value = src.slice(valStart, i);
+        // 剔除未加引号属性紧贴自闭合斜杠的尾部 `/`（如 <link rel=modulepreload href=/ui/btn.js/>）
+        if (value.endsWith("/") && /^\s*$/.test(src.slice(i))) {
+          value = value.slice(0, -1);
+        }
+      }
+    }
+
+    if (!attrs.has(name)) {
+      attrs.set(name, value.trim());
+    }
+  }
+
+  return attrs;
+}
+
 function readHtmlAttr(attrs, name) {
-  const re = new RegExp(`\\b${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s"'=<>\`]+))`, "i");
-  const match = String(attrs || "").match(re);
-  return match ? (match[1] ?? match[2] ?? match[3] ?? "").trim() : null;
+  const map = attrs instanceof Map ? attrs : parseHtmlAttrs(attrs);
+  const key = String(name || "").toLowerCase();
+  return map.has(key) ? map.get(key) : null;
 }
 
 // 解析 <script ...> 属性（忽略 HTML 注释、支持 type/src 任意属性顺序）
 function extractModuleScriptsFromHtml(html) {
   const found = [];
   const cleaned = stripHtmlComments(html);
-  for (const match of cleaned.matchAll(/<script\b([^>]*?)>/gi)) {
-    const attrs = match[1];
-    const type = readHtmlAttr(attrs, "type");
+  for (const match of cleaned.matchAll(HTML_SCRIPT_TAG_RE)) {
+    const attrMap = parseHtmlAttrs(match[1]);
+    const type = readHtmlAttr(attrMap, "type");
     if (!type || type.toLowerCase() !== "module") continue;
-    const src = readHtmlAttr(attrs, "src");
-    if (src && src.startsWith("/")) found.push(src.slice(1));
+    const src = readHtmlAttr(attrMap, "src");
+    if (src && src.startsWith("/") && src.length > 1) found.push(src.slice(1));
   }
   return found;
 }
 
 function parseModulepreloadHref(attrs) {
-  const rel = readHtmlAttr(attrs, "rel");
+  const attrMap = parseHtmlAttrs(attrs);
+  const rel = readHtmlAttr(attrMap, "rel");
   if (!rel) return null;
   const relTokens = rel.toLowerCase().split(/\s+/);
   if (!relTokens.includes("modulepreload")) return null;
-  const href = readHtmlAttr(attrs, "href");
-  if (!href || !href.startsWith("/")) return null;
+  const href = readHtmlAttr(attrMap, "href");
+  if (!href || !href.startsWith("/") || href.length <= 1) return null;
   return href.slice(1);
 }
 
@@ -52,26 +108,71 @@ function parseModulepreloadHref(attrs) {
 function extractModulepreloadsFromHtml(html) {
   const found = [];
   const cleaned = stripHtmlComments(html);
-  for (const match of cleaned.matchAll(/<link\b([^>]*?)>/gi)) {
+  for (const match of cleaned.matchAll(HTML_LINK_TAG_RE)) {
     const file = parseModulepreloadHref(match[1]);
     if (file) found.push(file);
   }
   return found;
 }
 
-// 清理标记区块外的真实游离 <link rel="modulepreload">：保留 HTML 注释不误删，并支持任意属性顺序
+// 清理标记区块外的真实游离 <link rel="modulepreload">：
+// 1. 保留 HTML 注释与 data-rel / 引号内伪属性等非 modulepreload 标签；
+// 2. 仅当整行只含游离标签及空白时才删除整行，不吞同行后续合法标签缩进；
+// 3. 同一行连续多个游离标签合并清理，确保不残留空行。
 function stripStrayModulepreloads(htmlFragment) {
   const src = String(htmlFragment || "");
-  return src.replace(
-    /<!--[\s\S]*?-->|([ \t]*)<link\b([^>]*?)>([ \t]*(?:\r?\n)?)/gi,
-    (match, leading, attrs, trailing, offset) => {
-      if (match.startsWith("<!--")) return match;
-      if (!parseModulepreloadHref(attrs)) return match;
-      const atLineStart = offset === 0 || src[offset - 1] === "\n";
-      if (atLineStart && (!trailing || /\r?\n$/.test(trailing))) return "";
-      return `${leading || ""}${trailing || ""}`;
+  const removals = [];
+  for (const match of src.matchAll(HTML_COMMENT_OR_LINK_RE)) {
+    if (match[0].startsWith("<!--")) continue;
+    if (!parseModulepreloadHref(match[1])) continue;
+    removals.push({ start: match.index, end: match.index + match[0].length });
+  }
+  if (!removals.length) return src;
+
+  const groups = [];
+  for (const item of removals) {
+    const prev = groups[groups.length - 1];
+    if (prev && /^[ \t]*$/.test(src.slice(prev.end, item.start))) {
+      prev.end = item.end;
+    } else {
+      groups.push({ start: item.start, end: item.end });
     }
-  );
+  }
+
+  let out = "";
+  let cursor = 0;
+  for (const group of groups) {
+    let wsStart = group.start;
+    while (wsStart > cursor && (src[wsStart - 1] === " " || src[wsStart - 1] === "\t")) {
+      wsStart--;
+    }
+    let wsEnd = group.end;
+    while (wsEnd < src.length && (src[wsEnd] === " " || src[wsEnd] === "\t")) {
+      wsEnd++;
+    }
+    let eolEnd = wsEnd;
+    if (src[eolEnd] === "\r" && src[eolEnd + 1] === "\n") eolEnd += 2;
+    else if (src[eolEnd] === "\n") eolEnd += 1;
+
+    const atLineStart = wsStart === 0 || src[wsStart - 1] === "\n";
+    const atLineEnd = eolEnd > wsEnd || wsEnd === src.length;
+
+    if (atLineStart && atLineEnd) {
+      out += src.slice(cursor, wsStart);
+      cursor = eolEnd;
+    } else if (atLineStart) {
+      out += src.slice(cursor, group.start);
+      cursor = wsEnd;
+    } else if (atLineEnd) {
+      out += src.slice(cursor, wsStart);
+      cursor = wsEnd;
+    } else {
+      out += src.slice(cursor, group.start);
+      cursor = wsStart < group.start ? wsEnd : group.end;
+    }
+  }
+  out += src.slice(cursor);
+  return out;
 }
 
 // 与 check-harness-assets.mjs 共享同一静态/动态本地导入提取规则，先剥离 JS 注释避免注释内伪 import/from 误报。

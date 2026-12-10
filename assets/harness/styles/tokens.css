@@ -216,6 +216,7 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible,a:focus-vis
 /* 实心底圆形发送/停止按钮保留 2px 外扩焦点环，确保深浅主题下键盘聚焦均有清晰对比度。 */
 :root:not([data-input-modality=pointer]) .send-button:focus-visible{outline:1px solid var(--focus-ring);outline-offset:2px}
 /* 指针模式下抑制非文本输入控件的默认焦点框，保留 .ui-input / .ui-textarea 内描边、.ui-segmented-item 选中阴影与已展开下拉/日期触发器。 */
+:root[data-input-modality=pointer] :where(:is(button,input,textarea,select,.prompt-editor,.subagent-item[role=button]):not(.ui-input,.ui-textarea,.ui-segmented-item,.select-trigger[aria-expanded=true],.ui-datetime-trigger[aria-expanded=true]):focus:not(:focus-visible)){outline:none;box-shadow:none}
 .confirmation-actions button{display:inline-flex;align-items:center;justify-content:center;gap:5px;min-height:36px;font-size:var(--control-font-size-md);line-height:1.2}
 .danger-button{background:var(--danger-solid,var(--danger));border-color:var(--danger-solid,var(--danger));color:var(--on-danger-solid,var(--on-danger,var(--bg)))}
 .danger-button:hover{background:var(--danger-solid-hover,var(--danger));border-color:var(--danger-solid-hover,var(--danger))}

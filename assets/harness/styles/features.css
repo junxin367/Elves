@@ -14,8 +14,10 @@
 .scheduled-title{display:flex;align-items:center;gap:8px;min-width:0}
 .scheduled-title h1{margin:0;font-size:1.5rem;line-height:1.3}
 .scheduled-summary{margin:0;font-size:.82rem;color:var(--muted);line-height:1.45;font-variant-numeric:tabular-nums}
-/* 用户要求“新建任务”入口在深色主题中保持可见，且普通按钮统一遵循 DESIGN.md 36px/10px/5px 与自定义按钮色规范。 */
-.scheduled-primary-button,.scheduled-editor-actions .primary-button{flex-shrink:0;display:inline-flex;align-items:center;justify-content:center;gap:5px;min-height:36px;padding:0 var(--ui-button-pad-x,10px);border:1px solid var(--surface-button-outline,var(--button-outline,transparent));border-radius:var(--radius-control);background:var(--surface-button-bg,var(--button-bg,var(--primary-bg)));color:var(--surface-button-text,var(--button-text,var(--primary-text)));font-size:var(--control-font-size-md);font-weight:500;cursor:pointer}
+/* 用户要求“新建任务”入口在深色主题中保持可见，且普通按钮统一遵循 DESIGN.md 36px/10px/5px 与自定义按钮色规范；
+ * 常态不覆写 cursor 且边框色限定 :not(:focus-visible)，避免 @layer features 反压 shared-ui.css 的 :disabled / [aria-busy=true] / :focus-visible。 */
+.scheduled-primary-button,.scheduled-editor-actions .primary-button{flex-shrink:0;display:inline-flex;align-items:center;justify-content:center;gap:5px;min-height:36px;padding:0 var(--ui-button-pad-x,10px);border-width:1px;border-style:solid;border-radius:var(--radius-control);background:var(--surface-button-bg,var(--button-bg,var(--primary-bg)));color:var(--surface-button-text,var(--button-text,var(--primary-text)));font-size:var(--control-font-size-md);font-weight:500}
+.scheduled-primary-button:not(:focus-visible),.scheduled-editor-actions .primary-button:not(:focus-visible){border-color:var(--surface-button-outline,var(--button-outline,transparent))}
 .scheduled-primary-button:hover:not(:disabled),.scheduled-editor-actions .primary-button:hover:not(:disabled){background:var(--surface-button-hover,var(--button-hover,var(--primary-hover)))}
 .scheduled-primary-button:active:not(:disabled),.scheduled-editor-actions .primary-button:active:not(:disabled){background:var(--surface-button-active,var(--button-active,var(--primary-active)))}
 .scheduled-toolbar{display:flex;align-items:center;justify-content:space-between;gap:12px;margin:0 0 16px;flex-wrap:wrap;flex-shrink:0}
@@ -180,10 +182,13 @@
 .remote-panel-head-actions{display:flex;align-items:center;gap:12px;flex-shrink:0;flex-wrap:wrap}
 .remote-switch-label{display:inline-flex;align-items:center;gap:8px;font-size:.82rem;color:var(--text);cursor:pointer;user-select:none;white-space:nowrap}
 .remote-switch-text{color:var(--muted)}
-.remote-action-button,.remote-secondary-button{display:inline-flex;align-items:center;justify-content:center;gap:5px;height:36px;min-height:36px;padding:0 var(--ui-button-pad-x,10px);border-radius:var(--radius-control);font-size:var(--control-font-size-md);font-weight:500;white-space:nowrap;cursor:pointer}
-.remote-secondary-button{border:1px solid var(--line);background:var(--control-bg,var(--bg));color:var(--text)}
+/* 常态不覆写 cursor、边框色限定 :not(:focus-visible)、禁用态豁免 [aria-busy=true]，避免反压 shared-ui.css 焦点与按钮 Loading 态。 */
+.remote-action-button,.remote-secondary-button{display:inline-flex;align-items:center;justify-content:center;gap:5px;height:36px;min-height:36px;padding:0 var(--ui-button-pad-x,10px);border-radius:var(--radius-control);font-size:var(--control-font-size-md);font-weight:500;white-space:nowrap}
+.remote-secondary-button{border-width:1px;border-style:solid;background:var(--control-bg,var(--bg));color:var(--text)}
+.remote-secondary-button:not(:focus-visible){border-color:var(--line)}
 .remote-secondary-button:hover:not(:disabled){background:var(--hover)}
-.remote-secondary-button:disabled,.remote-action-button:disabled{opacity:.45;cursor:not-allowed}
+.remote-secondary-button:active:not(:disabled){background:var(--hover)}
+.remote-secondary-button:disabled:not([aria-busy=true]),.remote-action-button:disabled:not([aria-busy=true]){opacity:.45;cursor:not-allowed}
 .remote-secondary-button .ui-icon,.remote-device-revoke .ui-icon{width:1em;height:1em}
 .remote-access-fields{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px 18px;margin-top:14px}
 .remote-access-fields-top{grid-template-columns:repeat(3,minmax(0,1fr));margin-top:10px}
@@ -342,6 +347,7 @@
 .pair-label{margin-bottom:8px;font-size:.85714rem;font-weight:500;line-height:1.5}
 /* 登录访问密钥框复用 ui/input.js createActionInput（.ui-input-action-wrap），仅保留登录页大号 50px 外框、13px 边距与 20px 显隐图标。 */
 .pair-key-field{--ui-input-height:50px;--ui-input-pad-x:13px;background:var(--bg);font-size:var(--control-font-size-lg)}
+@media(hover:hover) and (pointer:fine){.pair-key-field:hover:not(:has(>.ui-input-action-field:disabled),:focus-within){background:var(--composer-hover,var(--hover))}}
 .pair-key-field>.ui-input-action-field{font-size:var(--control-font-size-lg);line-height:1.5}
 .pair-key-toggle{min-width:44px}
 .pair-key-toggle>.ui-icon{width:20px;height:20px;flex-basis:20px}
@@ -478,7 +484,7 @@
 .color-hex{font-family:Consolas,monospace;font-size:.85714rem}
 /* 用户要求模型搜索及设置输入框复用会话输入框表面色；排除滑条、开关和文件选择器，避免破坏各自轨道及选中状态；
  * textarea 与取色器 HEX 框限定非 hover/disabled/focus 态，避免 @layer features 压死 shared-ui.css 的组件 hover 高亮。 */
-.appearance-screen input:not([type=range],[type=checkbox],[type=radio],[type=file],[type=color],[type=hidden],.ui-datetime-input){background:var(--composer-bg,var(--side))}
+.appearance-screen input:not([type=range],[type=checkbox],[type=radio],[type=file],[type=color],[type=hidden],.popup-search,.ui-input-action-field,.ui-input-unit-field,.ui-datetime-input):not(:hover),.appearance-screen input:not([type=range],[type=checkbox],[type=radio],[type=file],[type=color],[type=hidden],.popup-search,.ui-input-action-field,.ui-input-unit-field,.ui-datetime-input):disabled,.appearance-screen input:not([type=range],[type=checkbox],[type=radio],[type=file],[type=color],[type=hidden],.popup-search,.ui-input-action-field,.ui-input-unit-field,.ui-datetime-input):focus{background:var(--composer-bg,var(--side))}
 .appearance-screen textarea:not(:hover),.appearance-screen textarea:disabled,.appearance-screen textarea:focus,.appearance-color-picker .color-hex:not(:hover),.appearance-color-picker .color-hex:disabled,.appearance-color-picker .color-hex:focus{background:var(--composer-bg,var(--side))}
 .appearance-screen .select-trigger{background:var(--composer-bg,var(--side))}
 :root:not([data-input-modality=pointer]) .appearance-screen .select-trigger:focus-visible,.appearance-screen .select-trigger[aria-expanded=true]{background:var(--composer-hover,var(--hover))}
@@ -762,6 +768,7 @@
 .session-tools-status.error-text{color:var(--danger-text,var(--danger))}
 .session-tools-warning{padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:var(--side);color:var(--text)}
 .session-tools-file-search-control{flex-shrink:0;width:calc(100% - 28px);margin:10px 14px 0;background:var(--side);font-size:var(--control-font-size-sm)}
+@media(hover:hover) and (pointer:fine){.session-tools-file-search-control:hover:not(:has(>.ui-input-action-field:disabled),:focus-within){background:var(--composer-hover,var(--hover))}}
 .session-tools-file-search{font-size:var(--control-font-size-sm)}
 /* 多仓库按相对目录分组，仓库内继续保留暂存分区，手机端不横向挤压文件名。 */
 .session-tools-repository+.session-tools-repository{border-top:1px solid var(--line);padding-top:8px;margin-top:4px}
@@ -1379,9 +1386,11 @@ html[data-theme=dark] .workspace-file-icon{color:var(--file-icon-dark,var(--mute
 .instance-upgrade-log-pre{margin:0;padding:12px;max-height:50vh;max-height:50dvh;overflow:auto;border:1px solid var(--line);border-radius:8px;background:var(--code);color:var(--text);font-family:var(--code-font-family,"Cascadia Code",Consolas,monospace);font-size:var(--code-font-size,.85714rem);line-height:1.55;white-space:pre-wrap;overflow-wrap:anywhere;user-select:text;scrollbar-width:thin}
 @media(prefers-reduced-motion:reduce){.instance-version-tag-spinner .session-active-rotor,.instance-version-tag-spinner .session-active-halo{animation:none}}
 /* 用户要求 Codex 记忆卡片「删除 Codex 记忆」提供危险红按钮，与普通按钮形成明确视觉区分。 */
-.instance-danger-btn{height:32px;min-height:32px;min-width:48px;padding:0 var(--ui-button-pad-x,10px);border:1px solid color-mix(in srgb,var(--danger) 45%,transparent);border-radius:var(--radius-control);background:color-mix(in srgb,var(--danger) 12%,transparent);color:var(--danger);font:inherit;font-size:var(--control-font-size-sm);font-weight:500;line-height:1.2;white-space:nowrap;cursor:pointer}
+.instance-danger-btn{height:32px;min-height:32px;min-width:48px;padding:0 var(--ui-button-pad-x,10px);border-width:1px;border-style:solid;border-radius:var(--radius-control);background:color-mix(in srgb,var(--danger) 12%,transparent);color:var(--danger);font:inherit;font-size:var(--control-font-size-sm);font-weight:500;line-height:1.2;white-space:nowrap}
+.instance-danger-btn:not(:focus-visible){border-color:color-mix(in srgb,var(--danger) 45%,transparent)}
 .instance-danger-btn:hover:not(:disabled){background:color-mix(in srgb,var(--danger) 20%,transparent)}
-.instance-danger-btn:disabled{opacity:.45;cursor:not-allowed}
+.instance-danger-btn:active:not(:disabled){background:color-mix(in srgb,var(--danger) 26%,transparent)}
+.instance-danger-btn:disabled:not([aria-busy=true]){opacity:.45;cursor:not-allowed}
 /* 用户要求本机端「API 设置」以独立子视图呈现，仅保留名称、API 请求地址、API Key、模型列表/模型映射四项，控件统一 36px 外框。 */
 /* 用户确认方案 B：会话实例主页顶部标题与全站标题行共用 36px 下距槽（有可见描述时由 :has() 清零让描述占槽，窄屏 32px）；
  * 进入 API 设置子页时原地切为「API 设置」（右侧展示当前实例标识）并隐藏原说明块，下边距收紧至 12px 紧接面包屑与分割线，不再重复展示子页标题与副标题。 */
@@ -1406,7 +1415,8 @@ html[data-theme=dark] .workspace-file-icon{color:var(--file-icon-dark,var(--mute
 .instance-api-field-label-row>.instance-api-field-label{margin:0}
 .instance-api-field-label{display:flex;align-items:center;gap:4px;margin:0 0 8px;font-size:var(--control-font-size-md);line-height:1.4;font-weight:500}
 .instance-api-auth-seg{display:inline-flex;align-items:center;gap:2px;box-sizing:border-box;height:22px;padding:1px;border:1px solid var(--line);border-radius:6px;background:var(--side)}
-.instance-api-auth-btn{display:inline-flex;align-items:center;height:18px;padding:0 7px;border:0;border-radius:4px;background:transparent;color:var(--muted);font:inherit;font-size:var(--menu-description-font-size);line-height:1;white-space:nowrap;cursor:pointer}
+/* 常态背景/字色/指针及 :hover 轻底色交由 shared-ui.css .ui-segmented-item 承接，仅覆盖 18px 紧凑尺寸与选中态阴影。 */
+.instance-api-auth-btn{display:inline-flex;align-items:center;height:18px;padding:0 7px;border-radius:4px;font:inherit;font-size:var(--menu-description-font-size);line-height:1;white-space:nowrap}
 .instance-api-auth-btn:hover:not(:disabled){color:var(--text)}
 .instance-api-auth-btn[aria-pressed=true]{background:var(--composer-bg);color:var(--text);font-weight:500;box-shadow:0 1px 2px #0001}
 .instance-api-auth-btn:disabled{opacity:.45;cursor:not-allowed}
@@ -1420,15 +1430,17 @@ html[data-theme=dark] .workspace-file-icon{color:var(--file-icon-dark,var(--mute
 .instance-api-model-heading>h4{display:inline-flex;align-items:center;gap:8px;margin:0;font-size:var(--control-font-size-md);font-weight:500}
 .instance-api-model-count{display:inline-flex;align-items:center;justify-content:center;min-width:20px;height:20px;padding:0 6px;border-radius:4px;background:var(--side);color:var(--muted);font-size:var(--menu-description-font-size)}
 /* 普通操作按钮遵循 DESIGN.md：36px 高、每侧 10px 内边距、图标与文字间隔 5px；主按钮复用外观统一 --button-* 变量与状态层，Loading 态保持原宽度不跳动。 */
-.instance-api-btn{position:relative;display:inline-flex;align-items:center;justify-content:center;gap:5px;min-width:54px;padding:0 var(--settings-control-padding,10px);border:1px solid var(--line);border-radius:var(--radius-control);background:var(--composer-bg);color:var(--text);font:inherit;font-size:var(--control-font-size-md);line-height:1.2;white-space:nowrap;cursor:pointer}
+.instance-api-btn{position:relative;display:inline-flex;align-items:center;justify-content:center;gap:5px;min-width:54px;padding:0 var(--settings-control-padding,10px);border-width:1px;border-style:solid;border-radius:var(--radius-control);background:var(--composer-bg);color:var(--text);font:inherit;font-size:var(--control-font-size-md);line-height:1.2;white-space:nowrap}
+.instance-api-btn:not(:focus-visible){border-color:var(--line)}
 .instance-api-btn:not(.ui-button--sm){height:36px}
 .instance-api-btn .ui-icon{width:1em;height:1em}
 .instance-api-btn:hover:not(:disabled){background:var(--composer-hover)}
+.instance-api-btn:active:not(:disabled){background:var(--hover)}
 .instance-api-btn.primary{background:var(--surface-button-bg,var(--button-bg));color:var(--surface-button-text,var(--button-text));font-weight:500}
 .instance-api-btn.primary:not(:focus-visible){border-color:var(--surface-button-outline,var(--button-outline,transparent))}
 .instance-api-btn.primary:hover:not(:disabled){background:var(--surface-button-hover,var(--button-hover))}
 .instance-api-btn.primary:active:not(:disabled){background:var(--surface-button-active,var(--button-active))}
-.instance-api-btn:disabled{opacity:.45;cursor:not-allowed}
+.instance-api-btn:disabled:not([aria-busy=true]){opacity:.45;cursor:not-allowed}
 /* 用户要求 API 模型表格与模型映射表在桌面常规宽度下完整自适应展示，不出现横向滚动条：
  * 固定窄列使用精确像素，菜单显示名与实际请求模型两列不设百分比以自动均分剩余空间，避免“百分比 + px > 100%”溢出。 */
 .instance-api-model-scroll{width:100%;overflow:visible}
@@ -1645,7 +1657,7 @@ html[data-theme=dark] .workspace-file-icon{color:var(--file-icon-dark,var(--mute
   outline:1px solid var(--settings-outline,var(--settings-field-focus,var(--focus-ring)));
   outline-offset:-1px;border-color:transparent;transition-property:background-color,opacity
 }
-:is(.appearance-screen,.settings-prompt-dialog) :is(input:not([type=range],[type=checkbox],[type=radio],[type=file],[type=color],[type=hidden],.ui-datetime-input),textarea,select)[aria-invalid=true]{
+:is(.appearance-screen,.settings-prompt-dialog) :is(input:not([type=range],[type=checkbox],[type=radio],[type=file],[type=color],[type=hidden],.ui-datetime-input),textarea,select)[aria-invalid=true]:not(:focus){
   border-color:var(--settings-field-error,var(--danger))
 }
 :is(.appearance-screen,.settings-prompt-dialog) [aria-invalid=true]{--settings-outline:var(--settings-field-error,var(--danger))}
@@ -2051,7 +2063,8 @@ html[data-theme=dark] .workspace-file-icon{color:var(--file-icon-dark,var(--mute
 .skill-desc-sub{font-family:inherit}
 .skill-modal-dialog{width:min(680px,calc(100vw - 32px))}
 .skill-modal-meta-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
-.skill-body-textarea{width:100%;min-height:220px;resize:vertical;line-height:1.55}
+.skill-body-textarea{width:100%;min-height:220px;line-height:1.55}
+.skill-body-textarea:not(:disabled){resize:vertical}
 .skill-extra-files-hint{display:flex;align-items:flex-start;gap:8px;padding:10px 12px;border:1px solid var(--line);border-radius:var(--radius-control,8px);background:color-mix(in srgb,var(--info) 8%,transparent);color:var(--text-secondary);font-size:var(--control-font-size-sm,12px);line-height:1.5}
 .skill-extra-files-hint[hidden]{display:none}
 .skill-extra-files-hint-icon{display:inline-flex;align-items:center;justify-content:center;flex:0 0 15px;width:15px;height:1.5em;height:1lh;color:var(--info)}
@@ -2097,7 +2110,6 @@ html[data-theme=dark] .workspace-file-icon{color:var(--file-icon-dark,var(--mute
 /* 未展开 popover 与菜单关闭 120ms 退场态在 @layer overrides 同步兜底，防止 @layer features 的 display / animation:none 规则反压（shared-ui.css 保留同款供代理管理器直连）。 */
 .ui-popup[popover]:not(:popover-open),.ui-datetime-popover[popover]:not(:popover-open){display:none}
 .ui-menu-closing.ui-menu-closing[data-menu-closing=true]{animation:menu-fade-out var(--duration-menu-exit,120ms) var(--motion-ease-exit,cubic-bezier(0.4,0,1,1)) forwards;pointer-events:none}
-:root[data-input-modality=pointer] :where(:is(button,input,textarea,select,.prompt-editor,.subagent-item[role=button]):not(.ui-input,.ui-textarea,.ui-segmented-item,.select-trigger[aria-expanded=true],.ui-datetime-trigger[aria-expanded=true]):focus:not(:focus-visible)){outline:none;box-shadow:none}
 @media(prefers-reduced-motion:reduce){
   *,*::before,*::after{animation:none!important;transition:none!important;scroll-behavior:auto!important}
   /* 减少动态模式下顶部重检扫描线改用静态半透明整条可见态，避免停在裁切区不可见。 */

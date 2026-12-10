@@ -7,6 +7,11 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
+import {
+  EXPECTED_STYLE_LAYERS,
+  validateLayeredCssRules,
+  validateStyleEntryLayerPrelude,
+} from "./check-harness-assets.mjs";
 import { createHarnessModuleLoader, withHarnessMocks } from "./harness-esm-loader.mjs";
 import { loadHarnessCss, normalizePrelude, normalizeSelector, parseCss, stripCssComments } from "./harness-css-helper.mjs";
 import {
@@ -16,7 +21,9 @@ import {
   countTestHygieneDebt,
   LEGACY_DIRECT_STYLE_CSS_READ_CEILINGS,
   LEGACY_VM_AND_HARNESS_SOURCE_CEILINGS,
+  stripJsComments,
 } from "./harness-test-hygiene.mjs";
+import { extractLocalImports } from "./sync-harness-preloads.mjs";
 
 const REPO_ROOT = resolve(import.meta.dirname, "..");
 const ASSET_ROOT = resolve(REPO_ROOT, "assets/harness");
@@ -571,4 +578,147 @@ test("harness-test-hygiene：同样拦截直接读取 assets/harness/styles/*.cs
   ]);
   assert.equal(overflowErrors.length, 1, "shared-ui 白名单超出上限时必须拦截");
   assert.match(overflowErrors[0], /检测到 1 处.*harness-css-helper\.mjs/);
+});
+
+test("harness-test-hygiene：拦截多参数 join/resolve 拆段绕过，按括号平衡区间扫描防止跨括号误报 HTML 夹具", () => {
+  // 1) 多参数拆段拼接（不含连续 styles/xxx.css 字面量时 QUICK_DEBT_HINT_RE 也不得漏检）
+  const multiArgSource = `
+    const p1 = path.join(root, "assets", "harness", "styles", "features.css");
+    const p2 = resolve(root, "assets/harness/styles", "features.css");
+    const css = await readFile(path.join(root, "assets", "harness", "styles", "layout.css"), "utf8");
+    const css2 = fs.readFileSync(resolve(root, "assets", "harness", "style.css"), "utf8");
+  `;
+  const multiDebt = countTestHygieneDebt(multiArgSource);
+  assert.equal(multiDebt.directStyleCssReadCount, 4, "4 处多参数拼接/嵌套读取应精确计 4 处，不漏检也不重复计数");
+  assert.equal(multiDebt.directNonSharedStyleCssReadCount, 4);
+
+  const multiErrors = checkTestHygieneEntries([["scripts/bypass-multi-arg.test.mjs", multiArgSource]]);
+  assert.equal(multiErrors.length, 1);
+  assert.match(multiErrors[0], /检测到 4 处.*harness-css-helper\.mjs/);
+
+  // 2) 多参数拼接 shared-ui.css 仍受 BROWSER_FIXTURE_SHARED_UI_SERVE_CEILINGS 精准约束
+  const multiSharedAllowed = checkTestHygieneEntries([
+    ["scripts/conversation-pane-dom.test.mjs", `
+      const s1 = await readFile(path.join(repoRoot, "assets", "harness", "styles", "shared-ui.css"), "utf8");
+      const s2 = await readFile(resolve(repoRoot, "assets/harness/styles", "shared-ui.css"), "utf8");
+    `],
+  ]);
+  assert.deepEqual(multiSharedAllowed, [], "白名单上限内的多参数 shared-ui.css 伺服应精准放行");
+
+  // 3) 跨括号防误报：readFile/readFileSync 括号闭合后紧跟 HTML <link rel="stylesheet" href="/styles/features.css"> 夹具必须 0 误报
+  const crossParenClean = `
+    const tpl = await readFile(getFixtureHtmlPath(), "utf8");
+    const html = '<link rel="stylesheet" href="/styles/features.css">';
+    const inlineJoin = readFileSync(fixturePath, "utf8") + '<link rel="stylesheet" href="/styles/tokens.css">';
+    const mgmtCss = await readFile(path.join(root, "apps", "elves-management", "src", "styles.css"), "utf8");
+  `;
+  const cleanDebt = countTestHygieneDebt(crossParenClean);
+  assert.equal(cleanDebt.directStyleCssReadCount, 0, "不得跨过 readFile/readFileSync 的 ')' 吞掉后续 HTML 夹具或误报管理端 styles.css");
+  assert.deepEqual(checkTestHygieneEntries([["scripts/clean-cross-paren.test.mjs", crossParenClean]]), []);
+});
+
+test("stripJsComments：正确处理 ++/--、成员属性 .return、换行 ASI 与条件 ) 后正则上下文", () => {
+  // 1) ++ / -- 后紧跟除法与行尾注释，不得把 `/ 2; //` 误判为正则导致注释残留
+  const incDecSample = `
+    const a = count++ / 2; // import "./fake-inc.js";
+    const b = count-- / 2; // from "./fake-dec.js";
+    import { realInc } from "./real-inc.js";
+  `;
+  assert.deepEqual([...extractLocalImports(incDecSample)], ["./real-inc.js"]);
+
+  // 2) 成员访问 `.` / `?.` 后的关键字属性名（如 obj.return / 2）不得命中 REGEX_PREV_KEYWORDS
+  const memberSample = `
+    const r1 = obj.return / 2; // import "./fake-member-return.js";
+    const r2 = obj?.in / 2; // import "./fake-member-in.js";
+    const r3 = obj.delete / 2; /* import { x } from "./fake-member-delete.js"; */
+    import { realMember } from "./real-member.js";
+  `;
+  assert.deepEqual([...extractLocalImports(memberSample)], ["./real-member.js"]);
+
+  // 3) 换行 ASI 与 if/while/for 条件 `)` 后的正则字面量（含引号 `"`），不得破坏状态机吞掉后续代码/注释；
+  //    同时跨行除法 `total\n  / count; // ...` 仍须正确剥离行尾注释
+  const asiAndControlSample = `
+    const ok = true
+    /"/.test(s)
+    // import "./fake-after-asi-regex.js";
+    if (ok) /"/.test(s); // import "./fake-after-if-regex.js";
+    while (ok) /"/.test(s); // import "./fake-after-while-regex.js";
+    for (let i = 0; i < 1; i++) /"/.test(s); // import "./fake-after-for-regex.js";
+    const ratio = total
+      / count; // import "./fake-after-multiline-div.js";
+    import { realOk } from "./real-ok.js";
+  `;
+  const stripped = stripJsComments(asiAndControlSample);
+  assert.doesNotMatch(stripped, /fake-after-/);
+  assert.deepEqual([...extractLocalImports(asiAndControlSample)], ["./real-ok.js"]);
+});
+
+test("check-harness-assets CSS 分层门禁：严格校验 style.css 前导层序与全量规则 7 层白名单", () => {
+  const validEntry = `
+    @charset "utf-8";
+    /* 注释放行 */
+    @layer reset, tokens, base, components, layout, features, overrides;
+    @import "./styles/tokens.css";
+    @import "./styles/shared-ui.css" layer(components);
+  `;
+  assert.deepEqual(validateStyleEntryLayerPrelude(validEntry), [], "合法 @charset + 唯一 7 层 @layer 前导应通过");
+
+  // 负向 1：首个 @import 之前存在多余 @layer 声明或重复声明
+  const extraLayerStmt = `
+    @layer extra;
+    @layer reset, tokens, base, components, layout, features, overrides;
+    @import "./styles/tokens.css";
+  `;
+  assert.ok(validateStyleEntryLayerPrelude(extraLayerStmt).length >= 1, "应拦截多余 @layer 声明");
+
+  const dupLayerStmt = `
+    @layer reset, tokens, base, components, layout, features, overrides;
+    @layer reset, tokens, base, components, layout, features, overrides;
+    @import "./styles/tokens.css";
+  `;
+  assert.ok(validateStyleEntryLayerPrelude(dupLayerStmt).length >= 1, "应拦截重复 @layer 顺序声明");
+
+  // 负向 2：首个 @import 之前出现带 {} 的 @layer 块
+  const layerBlockBeforeImport = `
+    @layer reset, tokens, base, components, layout, features, overrides;
+    @layer base { .bad { color: red; } }
+    @import "./styles/tokens.css";
+  `;
+  assert.ok(validateStyleEntryLayerPrelude(layerBlockBeforeImport).length >= 1, "应拦截首个 @import 之前的 @layer {} 块");
+
+  // 负向 3：首个 @import 之前出现普通样式规则
+  const ruleBeforeImport = `
+    @layer reset, tokens, base, components, layout, features, overrides;
+    body { margin: 0; }
+    @import "./styles/tokens.css";
+  `;
+  assert.ok(validateStyleEntryLayerPrelude(ruleBeforeImport).length >= 1, "应拦截首个 @import 之前的普通样式规则");
+
+  // 负向 4：@layer 放在 @import 之后
+  const layerAfterImport = `
+    @import "./styles/tokens.css";
+    @layer reset, tokens, base, components, layout, features, overrides;
+  `;
+  assert.ok(validateStyleEntryLayerPrelude(layerAfterImport).length >= 1, "应拦截位于 @import 之后的 @layer 声明");
+
+  // 负向 5 & 6：全量规则拦截匿名 @layer {}（顶层层名 ""）、拼错层名 feature 与未分层规则
+  const badSheet = parseCss(`
+    @layer { .anon { color: red; } }
+    @layer feature { .typo { color: blue; } }
+    .unlayered { color: green; }
+  `, { source: "bad.css" });
+  const ruleErrors = validateLayeredCssRules(badSheet.allRules, EXPECTED_STYLE_LAYERS);
+  assert.equal(ruleErrors.length, 2, `应同时报告未分层规则与匿名/未知层名规则，实得：${ruleErrors.join(" | ")}`);
+  assert.match(ruleErrors[0], /未分层/);
+  assert.match(ruleErrors[1], /匿名 @layer \{\}|未知顶层层名/);
+  assert.match(ruleErrors[1], /\.anon/);
+  assert.match(ruleErrors[1], /\.typo/);
+
+  // 正向：真实全量样式表 + 合法嵌套子层均通过
+  const goodSubLayerSheet = parseCss(`
+    @layer features { @layer sub { .ok { color: green; } } }
+    @layer features.sub { .ok2 { color: green; } }
+  `, { source: "good.css" });
+  assert.deepEqual(validateLayeredCssRules(goodSubLayerSheet.allRules), []);
+  assert.deepEqual(validateLayeredCssRules(loadHarnessCss(ASSET_ROOT).allRules), []);
 });

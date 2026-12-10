@@ -280,3 +280,78 @@ test("HTML 扫描忽略注释中的 modulepreload，支持反转属性顺序并�
     await rm(tempRoot, { recursive: true, force: true });
   }
 });
+
+test("HTML 词法属性解析与同行游离清理：排除 data-rel/data-href/引号子串、支持自闭合尾部 /、保留同行合法缩进且不留空行", async () => {
+  const tempRoot = await mkdtemp(join(tmpdir(), "elves-sync-preloads-edges-"));
+  try {
+    const assetRoot = join(tempRoot, "assets/harness");
+    await writeFixtureFile(assetRoot, "ui/a.js", "export const a = 1;\n");
+    await writeFixtureFile(assetRoot, "ui/b.js", "export const b = 2;\n");
+    await writeFixtureFile(assetRoot, "ui/fake.js", "export const fake = 0;\n");
+    await writeFixtureFile(
+      assetRoot,
+      "app.js",
+      'import { a } from "./ui/a.js";\nimport { b } from "./ui/b.js";\nexport const ready = a + b;\n'
+    );
+
+    const trickyHtml = [
+      "<!doctype html>",
+      "<html>",
+      "<head>",
+      '  <link data-rel="modulepreload" data-href="/ui/fake.js" rel="stylesheet" href="/style.css">',
+      '  <link title=\'rel="modulepreload" href="/ui/fake.js"\' rel="icon" href="/favicon.ico">',
+      '  <link rel="modulepreload" href="/ui/a.js"/><link rel="stylesheet" href="/keep-indent.css">',
+      '  <link rel=modulepreload href=/ui/a.js/> <link rel="modulepreload" href="/ui/b.js">',
+      '  <link rel="stylesheet" href="/tail-keep.css"> <link rel="modulepreload" href="/ui/b.js"/>',
+      `  ${MODULEPRELOAD_START_MARKER}`,
+      `  ${MODULEPRELOAD_END_MARKER}`,
+      '  <script data-type="module" data-src="/ui/fake.js" type="module" src="/app.js"></script>',
+      "</head>",
+      "<body></body>",
+      "</html>",
+      "",
+    ].join("\n");
+    await writeFixtureFile(assetRoot, "index.html", trickyHtml);
+
+    // 1. 词法解析不得把 data-rel / data-href / title 引号内子串误识别为 modulepreload 或入口脚本
+    const computed = await computeFirstScreenPreloads(assetRoot);
+    assert.deepEqual(computed.scripts, ["app.js"]);
+    assert.deepEqual(computed.preloads, ["ui/a.js", "ui/b.js"]);
+
+    // 2. --check 精确捕获 4 处真实游离标签（含带引号/无引号自闭合尾部 `/`），绝不含 /ui/fake.js
+    const checked = await syncHarnessPreloads(tempRoot, { write: false });
+    assert.equal(checked.ok, false);
+    assert.deepEqual(checked.stray, ["ui/a.js", "ui/a.js", "ui/b.js", "ui/b.js"]);
+
+    // 3. --write 清理游离标签并重写规范区块
+    const written = await syncHarnessPreloads(tempRoot, { write: true });
+    assert.equal(written.ok, true);
+    assert.equal(written.changed, true);
+
+    const nextHtml = await readFile(join(assetRoot, "index.html"), "utf8");
+    const expectedHtml = [
+      "<!doctype html>",
+      "<html>",
+      "<head>",
+      '  <link data-rel="modulepreload" data-href="/ui/fake.js" rel="stylesheet" href="/style.css">',
+      '  <link title=\'rel="modulepreload" href="/ui/fake.js"\' rel="icon" href="/favicon.ico">',
+      '  <link rel="stylesheet" href="/keep-indent.css">',
+      '  <link rel="stylesheet" href="/tail-keep.css">',
+      `  ${MODULEPRELOAD_START_MARKER}`,
+      '  <link rel="modulepreload" href="/ui/a.js">',
+      '  <link rel="modulepreload" href="/ui/b.js">',
+      `  ${MODULEPRELOAD_END_MARKER}`,
+      '  <script data-type="module" data-src="/ui/fake.js" type="module" src="/app.js"></script>',
+      "</head>",
+      "<body></body>",
+      "</html>",
+      "",
+    ].join("\n");
+    assert.equal(nextHtml, expectedHtml, "清理后应保留合法缩进与 data-*/引号属性，且同行连续游离标签不残留空行");
+
+    const rechecked = await syncHarnessPreloads(tempRoot, { write: false });
+    assert.equal(rechecked.ok, true, `重写后应零错误通过，实得：${rechecked.errors.join("; ")}`);
+  } finally {
+    await rm(tempRoot, { recursive: true, force: true });
+  }
+});

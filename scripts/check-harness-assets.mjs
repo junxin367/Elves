@@ -1,15 +1,222 @@
 import { readFile, readdir } from "node:fs/promises";
 import { dirname, posix, relative, resolve, sep } from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseThemeDocument, parseThemeManifest } from "../assets/harness/features/appearance/theme-files.js";
 import { checkHarnessCoreTypes } from "./check-harness-core-types.mjs";
-import { clearHarnessCssCache, loadHarnessCss, parseCss } from "./harness-css-helper.mjs";
+import { clearHarnessCssCache, loadHarnessCss, parseCss, stripCssComments } from "./harness-css-helper.mjs";
 import { listHarnessUiResources, harnessResourceContentTypes, separatelyServedResources } from "./harness-resources.mjs";
 import { checkTestHygiene } from "./harness-test-hygiene.mjs";
 import { analyzeHarnessModules, loadTypeScript } from "./harness-undeclared-names.mjs";
 import { spawnHiddenSync } from "./hidden-process.mjs";
 import { extractLocalImports, syncHarnessPreloads } from "./sync-harness-preloads.mjs";
 
+export const EXPECTED_STYLE_LAYERS = Object.freeze([
+  "reset",
+  "tokens",
+  "base",
+  "components",
+  "layout",
+  "features",
+  "overrides",
+]);
+
+function skipCssQuoted(src, start, end) {
+  const quote = src[start];
+  let i = start + 1;
+  while (i < end) {
+    if (src[i] === "\\" && i + 1 < end) { i += 2; continue; }
+    if (src[i] === quote) return i + 1;
+    i++;
+  }
+  return end;
+}
+
+function skipCssBlock(src, openIdx, end) {
+  let depth = 0;
+  let i = openIdx;
+  while (i < end) {
+    const ch = src[i];
+    if (ch === "\"" || ch === "'") { i = skipCssQuoted(src, i, end); continue; }
+    if (ch === "\\" && i + 1 < end) { i += 2; continue; }
+    if (ch === "{") depth++;
+    else if (ch === "}") {
+      depth--;
+      if (depth === 0) return i + 1;
+    }
+    i++;
+  }
+  return end;
+}
+
+function scanTopLevelCssStatements(cssText) {
+  const src = stripCssComments(cssText);
+  const end = src.length;
+  const items = [];
+  let i = 0;
+
+  while (i < end) {
+    while (i < end && (/\s/.test(src[i]) || src[i] === ";")) i++;
+    if (i >= end) break;
+
+    const stmtStart = i;
+    let parenDepth = 0;
+    let bracketDepth = 0;
+    let termIdx = end;
+    let termChar = "";
+
+    while (i < end) {
+      const ch = src[i];
+      if (ch === "\"" || ch === "'") { i = skipCssQuoted(src, i, end); continue; }
+      if (ch === "\\" && i + 1 < end) { i += 2; continue; }
+      if (ch === "(") parenDepth++;
+      else if (ch === ")" && parenDepth > 0) parenDepth--;
+      else if (ch === "[") bracketDepth++;
+      else if (ch === "]" && bracketDepth > 0) bracketDepth--;
+      else if (parenDepth === 0 && bracketDepth === 0 && (ch === ";" || ch === "{")) {
+        termIdx = i;
+        termChar = ch;
+        break;
+      }
+      i++;
+    }
+
+    const head = src.slice(stmtStart, termIdx).trim();
+    if (head.startsWith("@")) {
+      const match = head.match(/^@([A-Za-z0-9_-]+)([\s\S]*)$/);
+      const name = match ? match[1].toLowerCase() : "";
+      const prelude = match ? match[2].trim() : "";
+      items.push({
+        kind: termChar === "{" ? "at-block" : "at-statement",
+        name,
+        prelude,
+      });
+    } else if (head) {
+      items.push({
+        kind: termChar === "{" ? "qualified-rule" : "stray-statement",
+        name: "",
+        prelude: head,
+      });
+    }
+
+    if (termChar === "{") i = skipCssBlock(src, termIdx, end);
+    else if (termChar === ";") i = termIdx + 1;
+    else i = end;
+  }
+
+  return items;
+}
+
+// 校验 style.css 首个 @import 之前仅允许 @charset 与唯一的 7 层 @layer 顺序声明语句，
+// 严禁多余 @layer 声明、带 {} 的 @layer 块、其他 @ 规则或普通样式规则破坏浏览器层序判定。
+export function validateStyleEntryLayerPrelude(entryStyleText, expectedStyleLayers = EXPECTED_STYLE_LAYERS) {
+  const findings = [];
+  const items = scanTopLevelCssStatements(entryStyleText);
+  const firstImportIdx = items.findIndex(item => item.kind === "at-statement" && item.name === "import");
+  const preludeItems = firstImportIdx >= 0 ? items.slice(0, firstImportIdx) : items;
+
+  const isExactExpectedLayerOrder = item => {
+    if (item.kind !== "at-statement" || item.name !== "layer") return false;
+    const rawParts = item.prelude.split(",").map(part => part.replace(/\s+/g, ""));
+    return rawParts.length === expectedStyleLayers.length
+      && rawParts.every((name, idx) => name === expectedStyleLayers[idx]);
+  };
+
+  let validLayerOrderCount = 0;
+  for (const item of preludeItems) {
+    if (item.kind === "at-statement" && item.name === "charset") continue;
+    if (item.kind === "at-statement" && item.name === "layer") {
+      if (isExactExpectedLayerOrder(item)) {
+        validLayerOrderCount++;
+        if (validLayerOrderCount > 1) {
+          findings.push(
+            `assets/harness/style.css: 首个 @import 之前禁止重复声明 @layer 顺序语句（仅允许唯一一条 @layer ${expectedStyleLayers.join(", ")};）`
+          );
+        }
+      } else {
+        findings.push(
+          `assets/harness/style.css: 首个 @import 之前禁止多余或错误层序的 @layer 声明（实得：@layer ${item.prelude};；期望唯一语句：@layer ${expectedStyleLayers.join(", ")};）`
+        );
+      }
+      continue;
+    }
+    if (item.kind === "at-block" && item.name === "layer") {
+      findings.push(
+        `assets/harness/style.css: 首个 @import 之前禁止带 {} 的 @layer 块（@layer ${item.prelude || "<anonymous>"} { ... }）`
+      );
+      continue;
+    }
+    if (item.kind === "qualified-rule") {
+      findings.push(
+        `assets/harness/style.css: 首个 @import 之前禁止普通样式规则（${item.prelude} { ... }）`
+      );
+      continue;
+    }
+    findings.push(
+      `assets/harness/style.css: 首个 @import 之前仅允许 @charset 与唯一的 7 层 @layer 顺序语句，发现非法项：${item.name ? `@${item.name} ${item.prelude}` : item.prelude}`
+    );
+  }
+
+  if (validLayerOrderCount === 0) {
+    const laterValid = firstImportIdx >= 0 && items.slice(firstImportIdx + 1).some(isExactExpectedLayerOrder);
+    if (laterValid) {
+      findings.push(
+        `assets/harness/style.css: @layer ${expectedStyleLayers.join(", ")}; 顺序声明必须出现在全部 @import 之前，避免先导入的样式表提前确定错误层序`
+      );
+    } else {
+      findings.push(
+        `assets/harness/style.css: 顶层缺少有效的 @layer 顺序声明（期望：@layer ${expectedStyleLayers.join(", ")};）`
+      );
+    }
+  }
+
+  return findings;
+}
+
+// 校验全量样式表的每条普通样式规则必须显式归属白名单内的合法顶层 @layer：
+// 同步拦截未分层规则（layer.length === 0）、匿名 @layer {} 产出的空层名（""）与拼错顶层层名（如 feature）。
+export function validateLayeredCssRules(allRules, expectedStyleLayers = EXPECTED_STYLE_LAYERS) {
+  const findings = [];
+  const allowedTopLayers = new Set(expectedStyleLayers);
+  const unlayeredRules = [];
+  const invalidLayerRules = [];
+
+  for (const rule of allRules || []) {
+    if (!Array.isArray(rule.layer) || rule.layer.length === 0) {
+      unlayeredRules.push(rule);
+      continue;
+    }
+    const rawTop = typeof rule.layer[0] === "string" ? rule.layer[0].trim() : "";
+    const segments = rawTop ? rawTop.split(".") : [];
+    const topLayerName = segments.length > 0 && segments.every(Boolean) ? segments[0] : "";
+    if (!topLayerName || !allowedTopLayers.has(topLayerName)) {
+      invalidLayerRules.push({ rule, rawTop });
+    }
+  }
+
+  if (unlayeredRules.length > 0) {
+    const sample = unlayeredRules
+      .slice(0, 5)
+      .map(rule => `${rule.source} -> ${rule.normalizedSelectorText}`)
+      .join("；");
+    findings.push(
+      `assets/harness/styles/: 禁止存在未分层（layer.length === 0）普通样式规则（共 ${unlayeredRules.length} 条，示例：${sample}）`
+    );
+  }
+
+  if (invalidLayerRules.length > 0) {
+    const sample = invalidLayerRules
+      .slice(0, 5)
+      .map(({ rule, rawTop }) => `${rule.source} [layer=${rawTop ? JSON.stringify(rawTop) : '""'}] -> ${rule.normalizedSelectorText}`)
+      .join("；");
+    findings.push(
+      `assets/harness/styles/: 禁止匿名 @layer {}（顶层层名为空）或白名单（${expectedStyleLayers.join(", ")}）之外的未知顶层层名（共 ${invalidLayerRules.length} 条，示例：${sample}）`
+    );
+  }
+
+  return findings;
+}
+
+async function runCheckHarnessAssets() {
 const root = resolve(import.meta.dirname, "..");
 const assetRoot = resolve(root, "assets/harness");
 
@@ -387,11 +594,11 @@ for (const implementation of ruleImplementations) {
 
 // 样式分层静态架构门禁（ARCH-007）：
 // 1. 校验 5 份物理分层 CSS（tokens / shared-ui / layout / conversation / features）均在网页资源清单中；
-// 2. 校验 style.css 顶层显式声明固定 7 层 @layer 顺序（reset < tokens < base < components < layout < features < overrides），且必须出现在全部 @import 之前；
+// 2. 校验 style.css 首个 @import 之前仅允许 @charset 与唯一的 7 层 @layer 顺序声明语句（禁止多余 @layer、@layer {} 块或普通规则）；
 // 3. 校验 style.css 导入 styles/shared-ui.css 必须显式带 layer(components)，且递归 @import 零悬空、零越界、零循环，styles/*.css 零孤立未引用文件；
-// 4. 校验 @property 全部置于顶层（不包在 @layer 内），styles/shared-ui.css 自身不含外层 @layer，且全量 fullSheet.allRules 零未分层普通样式规则。
+// 4. 校验 @property 全部置于顶层（不包在 @layer 内），styles/shared-ui.css 自身不含外层 @layer，且全量 fullSheet.allRules 全部归属 7 层白名单（零未分层、零匿名 @layer {}、零拼错层名）。
 {
-  const expectedStyleLayers = ["reset", "tokens", "base", "components", "layout", "features", "overrides"];
+  const expectedStyleLayers = EXPECTED_STYLE_LAYERS;
   const expectedLayeredCssFiles = [
     "styles/tokens.css",
     "styles/shared-ui.css",
@@ -417,22 +624,8 @@ for (const implementation of ruleImplementations) {
 
   if (entryStyleText) {
     const entryParsed = parseCss(entryStyleText, { source: "style.css" });
-    const entryAtRules = entryParsed.getAtRules();
-    const isExpectedLayerOrderRule = rule => rule.name === "layer"
-      && rule.statement
-      && Array.isArray(rule.layers)
-      && rule.layers.length === expectedStyleLayers.length
-      && rule.layers.every((name, idx) => name === expectedStyleLayers[idx]);
-    const layerOrderIdx = entryAtRules.findIndex(isExpectedLayerOrderRule);
-    const firstImportIdx = entryAtRules.findIndex(rule => rule.name === "import");
-    if (layerOrderIdx < 0) {
-      errors.push(
-        `assets/harness/style.css: 顶层缺少有效的 @layer 顺序声明（期望：@layer ${expectedStyleLayers.join(", ")};）`
-      );
-    } else if (firstImportIdx >= 0 && layerOrderIdx > firstImportIdx) {
-      errors.push(
-        `assets/harness/style.css: @layer ${expectedStyleLayers.join(", ")}; 顺序声明必须出现在全部 @import 之前，避免先导入的样式表提前确定错误层序`
-      );
+    for (const msg of validateStyleEntryLayerPrelude(entryStyleText, expectedStyleLayers)) {
+      errors.push(msg);
     }
 
     // 校验 style.css 导入 styles/shared-ui.css 必须显式带 layer(components)，防止退化为未分层样式反压全部 @layer
@@ -555,16 +748,9 @@ for (const implementation of ruleImplementations) {
         `assets/harness/styles/: @property 规则必须置于文件顶层而不能包裹在 @layer 内（违规：${layeredProperties.map(p => p.name).slice(0, 5).join("、")}）`
       );
     }
-    // 全量普通样式规则必须全部显式归属某个 @layer，禁止出现未分层（layer.length === 0）规则反压全部已分层规则。
-    const unlayeredRules = fullSheet.allRules.filter(rule => !Array.isArray(rule.layer) || rule.layer.length === 0);
-    if (unlayeredRules.length > 0) {
-      const sample = unlayeredRules
-        .slice(0, 5)
-        .map(rule => `${rule.source} -> ${rule.normalizedSelectorText}`)
-        .join("；");
-      errors.push(
-        `assets/harness/styles/: 禁止存在未分层（layer.length === 0）普通样式规则（共 ${unlayeredRules.length} 条，示例：${sample}）`
-      );
+    // 全量普通样式规则必须全部显式归属 7 层白名单中的合法顶层 @layer（拦截未分层、匿名 @layer {} 及拼错层名）。
+    for (const msg of validateLayeredCssRules(fullSheet.allRules, expectedStyleLayers)) {
+      errors.push(msg);
     }
   }
 }
@@ -587,4 +773,18 @@ if (errors.length) {
   process.exitCode = 1;
 } else {
   console.log(`Harness 资源检查通过：${resources.length} 个网页资源，${jsFiles.length} 个 JS 文件语法、import 与导出链接、未声明名字、重复声明、未使用变量/导入、分层、无循环依赖与预加载均有效。`);
+}
+}
+
+function isExecutedDirectly() {
+  if (!process.argv[1]) return false;
+  const selfPath = resolve(fileURLToPath(import.meta.url));
+  const invokedPath = resolve(process.argv[1]);
+  return process.platform === "win32"
+    ? selfPath.toLowerCase() === invokedPath.toLowerCase()
+    : selfPath === invokedPath;
+}
+
+if (isExecutedDirectly()) {
+  await runCheckHarnessAssets();
 }
