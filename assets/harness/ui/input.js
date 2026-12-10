@@ -97,9 +97,8 @@ export function applyUnitInput(wrap, {
     ...(className ? [className] : []),
   ]);
   applyUnitWidthStyle(wrap, width);
-  const input = typeof wrap.querySelector === "function"
-    ? wrap.querySelector("input")
-    : (wrap.children || []).find(child => String(child?.tagName || "").toLowerCase() === "input") || null;
+  const input = (typeof wrap.querySelector === "function" ? wrap.querySelector("input") : null)
+    || (wrap.children || []).find(child => String(child?.tagName || child?.tag || "").toLowerCase() === "input") || null;
   const suffix = typeof wrap.querySelector === "function"
     ? wrap.querySelector(".ui-input-unit-suffix") || wrap.querySelector("span")
     : (wrap.children || []).find(child => child !== input) || null;
@@ -360,9 +359,8 @@ export function applyActionInput(wrap, {
     ...(className ? [className] : []),
   ]);
   applyUnitWidthStyle(wrap, width);
-  const input = typeof wrap.querySelector === "function"
-    ? wrap.querySelector("input")
-    : findDirectChild(wrap, child => String(child?.tagName || "").toLowerCase() === "input");
+  const input = (typeof wrap.querySelector === "function" ? wrap.querySelector("input") : null)
+    || findDirectChild(wrap, child => String(child?.tagName || child?.tag || "").toLowerCase() === "input");
   if (input) {
     input.className = joinUnitClasses(input.className || "", ["ui-input-action-field", inputClassName]);
     bindActionInputFocusState(wrap, input);
@@ -464,9 +462,10 @@ export function applySearchInput(wrap, {
     if (!input.type || input.type === "text") input.type = "search";
     if (!input.autocomplete) input.autocomplete = "off";
   }
-  let clearButton = typeof wrap.querySelector === "function"
+  let clearButton = (typeof wrap.querySelector === "function"
     ? wrap.querySelector(".ui-input-search-clear") || wrap.querySelector("button")
-    : findDirectChild(wrap, child => String(child?.tagName || "").toLowerCase() === "button");
+    : null)
+    || findDirectChild(wrap, child => String(child?.tagName || child?.tag || "").toLowerCase() === "button");
   if (!clearButton) {
     clearButton = createUnitNode("button", "");
     clearButton.type = "button";
@@ -485,7 +484,7 @@ export function applySearchInput(wrap, {
     if (!clearButton.title) clearButton.title = resolvedClearLabel;
   }
   const hasChildren = (clearButton.children?.length || 0) > 0 || (clearButton.childNodes?.length || 0) > 0;
-  if (!hasChildren) clearButton.append(icon("close"));
+  if (!hasChildren && typeof icon === "function") clearButton.append(icon("close"));
 
   let clearing = false;
   const sync = () => {
@@ -495,6 +494,9 @@ export function applySearchInput(wrap, {
   const clear = ({ focus = true } = {}) => {
     if (!input || input.disabled) return;
     input.value = "";
+    // 先把焦点切回输入框再隐藏清除按钮并触发 onClear，避免隐藏当前聚焦按钮时焦点瞬时跌落至 document.body
+    // 导致下拉菜单误判失焦关闭，同时让重绘菜单（如模型菜单）能识别原焦点仍在搜索框内并正确回焦。
+    if (focus) input.focus?.({ preventScroll: true });
     sync();
     if (typeof onClear === "function") {
       onClear(input);
@@ -506,7 +508,7 @@ export function applySearchInput(wrap, {
         clearing = false;
       }
     }
-    if (focus) input.focus?.({ preventScroll: true });
+    if (focus && input.isConnected !== false) input.focus?.({ preventScroll: true });
   };
   const handleInput = event => {
     sync();
@@ -597,7 +599,7 @@ export function createSearchInput({
     setUnitAttr(clearButton, "aria-label", clearLabel);
     clearButton.title = clearLabel;
   }
-  clearButton.append(icon("close"));
+  if (typeof icon === "function") clearButton.append(icon("close"));
   wrap.append(input, clearButton);
   return applySearchInput(wrap, {
     size,

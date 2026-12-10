@@ -1536,8 +1536,18 @@ test("UI-003: 全库焦点治理（输入模态仲裁、动作/右键弹层回�
     "设置页通用按钮焦点规则须豁免 .ui-input-action-btn 与 .ui-datetime-icon-btn 防止覆写再现双层套框");
   assert.match(r2HarnessCss, /\.thread-row\.selected\{background:var\(--sidebar-row-highlight\)\}/,
     ".thread-row.selected 须与 :has() 拆分为独立规则兼容旧版 WebView");
-  assert.match(r2HarnessCss, /:root:not\(\[data-input-modality=pointer\]\) \.ui-input-action-btn:focus-visible\{outline:none;background:var\(--control-hover,var\(--hover\)\);color:var\(--text\)\}/,
-    "复合输入框后置按钮在键盘态由外框承接单一 1px 内描边，消除双层套框");
+  assert.match(r2HarnessCss, /:root:not\(\[data-input-modality=pointer\]\) \.ui-input-action-btn:focus-visible\{outline:none;background:transparent;color:var\(--text\)\}/,
+    "复合输入框后置按钮采用方案 C 纯净透明无底框，在键盘态由外框承接单一 1px 内描边并仅以 ::before 圆环标示按钮落点");
+  assert.match(r2HarnessCss, /:root:not\(\[data-input-modality=pointer\]\) \.ui-input-action-btn:focus-visible::before\{[^}]*border-radius:50%;border:1px solid var\(--focus-ring\)/,
+    "方案 C 键盘聚焦态须为输入框内后置按钮提供居中圆形焦点环提示");
+  assert.match(r2HarnessCss, /\.ui-input-action-btn:hover:not\(:disabled\)\{background:transparent;color:var\(--text\)\}/,
+    "方案 C 悬停态不得再铺全高贴边灰块，仅提亮图标");
+  assert.match(r2HarnessCss, /\.ui-datetime-trigger>\.ui-datetime-icon-btn:hover:not\(:disabled\)\{background:transparent;color:var\(--text\)\}/,
+    "日期时间输入框内日历按钮同步对齐方案 C 纯净透明无底框");
+  assert.match(r2HarnessCss, /\.ui-datetime-trigger>\.ui-datetime-icon-btn\{[^}]*min-width:32px/,
+    "日期时间输入框内日历按钮须保证 >=32px 最小点击热区宽度");
+  assert.match(r2HarnessCss, /\.appearance-screen \.ui-input-action-wrap:not\(\.menu-search-wrap\)\{/,
+    "设置页作为弹层宿主时须排除 .menu-search-wrap，防止覆写菜单搜索框 32px 高度与 8px 内边距");
 });
 
 

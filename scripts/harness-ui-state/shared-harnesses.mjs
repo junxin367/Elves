@@ -111,9 +111,15 @@ export function sessionFilterPopupHarness({ enabled = ["codex:local", "claude:ws
       const descendants = [];
       const visit = node => { for (const child of node.children) { descendants.push(child); visit(child); } };
       visit(this);
-      return descendants.filter(node => selector.split(",").some(part => {
-        if (part.startsWith(".") && !node.className.split(" ").includes(part.slice(1))) return false;
-        if (part.startsWith("button") && node.tag !== "button") return false;
+      return descendants.filter(node => selector.split(",").some(rawPart => {
+        const part = rawPart.trim();
+        const tagMatch = part.match(/^([a-z][a-z0-9-]*)/i);
+        if (tagMatch && node.tag !== tagMatch[1].toLowerCase()) return false;
+        const classMatches = part.match(/\.[a-z0-9_-]+/gi) || [];
+        const nodeClasses = String(node.className || "").split(/\s+/);
+        for (const cls of classMatches) {
+          if (!nodeClasses.includes(cls.slice(1))) return false;
+        }
         if (part.includes(":not(:disabled)") && node.disabled) return false;
         const checked = part.match(/\[(aria-selected|aria-checked)="true"\]/);
         return !checked || node.getAttribute(checked[1]) === "true";
@@ -1891,9 +1897,10 @@ export function installUnifiedModelMenuHarness(targetContext, runner = vm) {
         const modelMenu = getModelMenu(), modelBtn = getModelBtn(), prompt = getPrompt();
         if (!modelMenu || modelMenu.hidden) return;
         const prevSearch = modelMenu.querySelector(".model-search");
-        const searchFocused = !!prevSearch && document.activeElement === prevSearch;
-        const searchSelection = searchFocused ? [prevSearch.selectionStart, prevSearch.selectionEnd] : null;
-        const focusIndex = [...modelMenu.querySelectorAll("button")].indexOf(document.activeElement);
+        const prevSearchWrap = modelMenu.querySelector(".menu-search-wrap");
+        const searchFocused = !!prevSearch && (document.activeElement === prevSearch || !!prevSearchWrap?.contains?.(document.activeElement));
+        const searchSelection = searchFocused && document.activeElement === prevSearch ? [prevSearch.selectionStart, prevSearch.selectionEnd] : null;
+        const focusIndex = [...modelMenu.querySelectorAll("button.menu-item")].indexOf(document.activeElement);
         const focusKey = modelMenu.contains(document.activeElement) ? document.activeElement?.dataset?.choiceKey : null;
         const modelScroll = modelMenu.querySelector(".model-options")?.scrollTop || 0;
         const effortScroll = modelMenu.querySelector(".effort-options")?.scrollTop || 0;

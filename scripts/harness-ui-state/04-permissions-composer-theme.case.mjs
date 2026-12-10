@@ -1004,14 +1004,34 @@ test("菜单搜索默认关闭，自动在第九个候选出现且保持到本�
   h.context.renderPopup();
   const input = popup.input;
   assert.ok(input);
-  assert.equal(popup.node.children[0], input, "异步加入搜索仍放在顶部说明之前");
+  assert.ok(popup.searchWrap, "菜单搜索框应通过公共 ui/input.js 容器挂载");
+  assert.equal(popup.node.children[0], popup.searchWrap, "异步加入搜索仍放在顶部说明之前");
+  assert.ok(popup.searchWrap.contains(input));
+  const clearBtn = popup.searchWrap.querySelector(".ui-input-search-clear");
+  assert.ok(clearBtn, "菜单搜索框应内置公共清除按钮");
+  assert.equal(clearBtn.hidden, true, "空态时隐藏菜单搜索清除按钮");
   input.value = "候选 1"; input.oninput({ isComposing: false });
+  assert.equal(clearBtn.hidden, false, "输入搜索词后显示菜单搜索清除按钮");
+  // Tab / Shift+Tab 须可在搜索输入框与可见清除按钮间往返而不误关弹层
+  input.focus();
+  let tabPrevented = false;
+  popup.node.onkeydown({ key: "Tab", shiftKey: false, isComposing: false, target: input, preventDefault() { tabPrevented = true; } });
+  assert.equal(tabPrevented, true, "有可见清除按钮时在菜单搜索框按 Tab 应阻止默认跳出");
+  assert.equal(h.context.activePopup, popup, "按 Tab 切到清除按钮不得关闭弹层");
+  assert.equal(h.context.document.activeElement, clearBtn, "按 Tab 应聚焦菜单搜索清除按钮");
+  let shiftTabPrevented = false;
+  popup.node.onkeydown({ key: "Tab", shiftKey: true, isComposing: false, target: clearBtn, preventDefault() { shiftTabPrevented = true; } });
+  assert.equal(shiftTabPrevented, true, "在清除按钮按 Shift+Tab 应阻止默认跳出");
+  assert.equal(h.context.activePopup, popup, "在清除按钮按 Shift+Tab 不得关闭弹层");
+  assert.equal(h.context.document.activeElement, input, "在清除按钮按 Shift+Tab 应回焦搜索输入框");
   assert.equal(popup.choices.filter(option => !option.footer).length, 1);
   assert.equal(popup.input, input, "筛选后只有一个结果仍保留搜索");
   h.trigger.menuOptions = choices.slice(0, 1);
   h.context.renderPopup();
   assert.equal(popup.input, input, "目录刷新减少候选也不能移除已出现的搜索");
-  input.value = ""; input.oninput({ isComposing: false });
+  clearBtn.dispatchEvent({ type: "click" });
+  assert.equal(input.value, "", "点击清除按钮应清空菜单搜索词");
+  assert.equal(clearBtn.hidden, true, "清空后清除按钮重新隐藏");
   assert.equal(popup.input, input, "清空查询后仍保留到关闭");
   h.context.closePopup();
   h.context.openPopup(h.trigger);
@@ -1185,7 +1205,7 @@ test("公共菜单全端统一采用 32px 行高与 5px 10px 内边距，且不�
   assert.match(css, /\.menu-item\{[^}]*min-height:var\(--menu-item-height\);padding:var\(--menu-item-padding-block\) var\(--menu-item-padding-inline\)/);
   assert.match(css, /\.menu-button\{[^}]*min-height:var\(--menu-item-height\)/);
   assert.match(css, /\.popup-header>\.popup-help\{[^}]*min-height:var\(--menu-item-height\)/);
-  assert.match(css, /\.menu-search\{[^}]*padding:var\(--menu-item-padding-block\) 8px;min-height:32px/);
+  assert.match(css, /\.menu-search-wrap\{[^}]*--ui-input-height:32px;--ui-input-pad-x:8px;[^}]*min-height:32px/);
 });
 
 

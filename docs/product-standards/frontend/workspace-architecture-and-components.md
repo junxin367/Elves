@@ -137,7 +137,7 @@ flowchart TB
 - `createMenuSurface` 创建菜单表面；`createMenuGroup`、`createMenuSeparator`、`createMenuTitle`、`createMenuGroupLabel`、`createMenuDescription`、`createMenuEmpty` 提供分组和文字结构。
 - `createMenuItem` 接收主文字、说明、`icon` / `renderIcon`、禁用、危险语义、子菜单标记与动作回调。`descriptionPlacement` 默认为 `below`，“＋”定时发送、压缩与目标显式传 `inline`。`role` 与 `selected` 表达选择语义，勾选保留等宽占位；Slash 传 `showCheck: false`，活动项及 `aria-activedescendant` 仍由编辑器管理。
 - `shouldShowMenuSearch(mode, candidateCount, wasVisible)` 是搜索显示的统一判断入口，参数值和数量规则见[菜单搜索框](../core/product-behavior.md#菜单搜索框)。调用方在触发器上显式设置 `searchMode`，普通 Select 默认 `off`；候选数使用查询过滤之前的列表，本次展开状态由弹层宿主管理。
-- `createMenuSearch` 只提供搜索结构与输入事件，通过标准 `addEventListener("compositionend", ...)`（不依赖非标准 `oncompositionend` 属性）监听输入法组合完成并通知 `onQuery`，合并组合结束及随后的重复输入事件。Popup 在原列表/说明前动态插入搜索框，支持通过 `selectSearchLabelOnly` / 选项 `searchLabelOnly` 仅按选项主标签匹配（项目选择默认启用，不匹配路径 `description`），模型菜单复用相同显示判断；调用方仍须核对输入节点属于当前菜单，避免旧节点更新新的查询。
+- `createMenuSearch` 复用 `ui/input.js` 的 `createSearchInput`（`.menu-search-wrap`，`32px` 紧凑高度、方案 C 纯净透明无底框清除按钮与 `clearOnEscape: false`），不再渲染裸原生 `<input type="search">`；通过标准 `addEventListener("compositionend", ...)`（不依赖非标准 `oncompositionend` 属性）监听输入法组合完成并通知 `onQuery`，合并组合结束及随后的重复输入事件。Popup 在原列表/说明前动态插入搜索框容器，支持通过 `selectSearchLabelOnly` / 选项 `searchLabelOnly` 仅按选项主标签匹配（项目选择默认启用，不匹配路径 `description`），模型菜单复用相同显示判断；调用方仍须核对输入节点属于当前菜单，避免旧节点更新新的查询。
 - `createMenuButton` 对独立按钮的图标与文字整体居中；`createMenuHelp` 提供说明字号的帮助链接。菜单图标统一使用 `.menu-icon`，保留 SVG、图片及彩色 Emoji 的原有图案。
 - `features/appearance/apply.js` 的 `applyAppearance` 是字号计算入口，一次写入 `--control-font-size-lg`、`--control-font-size-md`、`--control-font-size-sm` 与 `--menu-font-size`、`--menu-description-font-size`、`--menu-search-font-size`。控件与菜单组件只引用计算结果，外观更新沿用现有菜单重定位和各页面同步机制。
 

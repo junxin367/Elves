@@ -1130,15 +1130,11 @@ export async function loadHarnessAppSource(root = defaultRoot) {
         }
       };
     }
-    // 菜单渲染片段复用真实公共内容组件；显式注入的用例桩优先，DOM/图标依赖沿用当前 VM 的提供者。
+    // 统一输入组件复用真实 ui/input.js（需先于 ui/menu-parts.js 注入，供 createMenuSearch 复用 createSearchInput）；显式注入的用例桩优先。
     const menuParts = ["createMenuSurface", "createMenuDescription", "createMenuTitle", "createMenuGroupLabel", "createMenuEmpty",
       "createMenuGroup", "createMenuSeparator", "createMenuItem", "createMenuSearch", "createMenuButton", "createMenuHelp",
       "shouldShowMenuSearch"];
-    if (menuParts.some(missing)) {
-      const implementations = runInContext(`(() => {\n${moduleText("ui/menu-parts.js")}\nreturn { ${menuParts.join(", ")} };\n})()`, context);
-      for (const name of menuParts) if (!Object.hasOwn(context, name)) context[name] = implementations[name];
-    }
-    // 统一普通按钮组件复用真实 ui/button.js；显式注入的用例桩优先，DOM/图标依赖沿用当前 VM 的提供者。
+    const needsMenuParts = menuParts.some(missing);
     const inputParts = [
       "INPUT_HEIGHTS", "INPUT_WIDTHS", "INPUT_SIZES",
       "createTextInput", "applyTextInput",
@@ -1147,9 +1143,14 @@ export async function loadHarnessAppSource(root = defaultRoot) {
       "createUnitInput", "applyUnitInput",
       "createTextarea", "applyTextarea"
     ];
-    if (inputParts.some(name => !Object.hasOwn(context, name) && new RegExp(`\\b${name}\\b`).test(code))) {
+    if (needsMenuParts || inputParts.some(name => !Object.hasOwn(context, name) && new RegExp(`\\b${name}\\b`).test(code))) {
       const implementations = runInContext(`(() => {\n${moduleText("ui/input.js")}\nreturn { ${inputParts.join(", ")} };\n})()`, context);
       for (const name of inputParts) if (!Object.hasOwn(context, name)) context[name] = implementations[name];
+    }
+    // 菜单渲染片段复用真实公共内容组件；显式注入的用例桩优先，DOM/图标依赖沿用当前 VM 的提供者。
+    if (needsMenuParts) {
+      const implementations = runInContext(`(() => {\n${moduleText("ui/menu-parts.js")}\nreturn { ${menuParts.join(", ")} };\n})()`, context);
+      for (const name of menuParts) if (!Object.hasOwn(context, name)) context[name] = implementations[name];
     }
     const switchParts = ["createSwitch", "applySwitch", "setSwitchState"];
     if (switchParts.some(name => !Object.hasOwn(context, name) && new RegExp(`\\b${name}\\b`).test(code))) {

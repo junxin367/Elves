@@ -524,9 +524,10 @@ export function createSessionMenuController({
   function renderSessionModelMenu() {
     if (modelMenu.hidden) return;
     const prevSearch = modelMenu.querySelector(".model-search");
-    const searchFocused = !!prevSearch && document.activeElement === prevSearch;
-    const searchSelection = searchFocused ? [prevSearch.selectionStart, prevSearch.selectionEnd] : null;
-    const focusIndex = [...modelMenu.querySelectorAll("button")].indexOf(document.activeElement);
+    const prevSearchWrap = modelMenu.querySelector(".menu-search-wrap");
+    const searchFocused = !!prevSearch && (document.activeElement === prevSearch || !!prevSearchWrap?.contains?.(document.activeElement));
+    const searchSelection = searchFocused && document.activeElement === prevSearch ? [prevSearch.selectionStart, prevSearch.selectionEnd] : null;
+    const focusIndex = [...modelMenu.querySelectorAll("button.menu-item")].indexOf(document.activeElement);
     const focusKey = modelMenu.contains(document.activeElement) ? document.activeElement?.dataset?.choiceKey : null;
     const modelScroll = modelMenu.querySelector(".model-options")?.scrollTop || 0;
     const effortScroll = modelMenu.querySelector(".effort-options")?.scrollTop || 0;
@@ -550,7 +551,7 @@ export function createSessionMenuController({
     const nodes = [];
     let searchInput = null;
     if (modelMenu.menuSearchVisible) {
-      searchInput = createMenuSearch({
+      const searchControl = createMenuSearch({
         className: "model-search",
         label: "搜索模型",
         placeholder: "搜索模型…",
@@ -561,7 +562,8 @@ export function createSessionMenuController({
           renderSessionModelMenu();
         }
       });
-      nodes.push(searchInput);
+      searchInput = searchControl?.input || searchControl;
+      nodes.push(searchControl?.wrap || searchControl);
     }
     const applyModelChoice = () => {
       state.modelChoiceVersion = (state.modelChoiceVersion || 0) + 1;
@@ -657,7 +659,7 @@ export function createSessionMenuController({
       searchInput.focus({ preventScroll: true });
       if (searchSelection) searchInput.setSelectionRange(...searchSelection);
     } else if (focusIndex >= 0 || searchFocused) {
-      const buttons = [...modelMenu.querySelectorAll("button")];
+      const buttons = [...modelMenu.querySelectorAll("button.menu-item")];
       (buttons.find(node => node.dataset.choiceKey === focusKey && !node.disabled)
         || (buttons[focusIndex]?.disabled ? null : buttons[focusIndex])
         || buttons.find(node => !node.disabled))?.focus({ preventScroll: true });
@@ -673,7 +675,7 @@ export function createSessionMenuController({
       const owner = typeof conversationPaneFromNode === "function" ? conversationPaneFromNode(active) : null;
       if (owner && owner !== pane) return;
     }
-    modelMenu.querySelector('[aria-checked="true"]:not(:disabled), button:not(:disabled)')?.focus({ preventScroll: true });
+    modelMenu.querySelector('[aria-checked="true"]:not(:disabled), button.menu-item:not(:disabled)')?.focus({ preventScroll: true });
   }
 
   modelBtn.searchMode = "auto";
@@ -736,11 +738,12 @@ export function createSessionMenuController({
     if (event.isComposing) return;
     if (event.target?.classList?.contains?.("model-search") && ["Home", "End"].includes(event.key)) return;
     if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
-    const choices = [...modelMenu.querySelectorAll("button:not(:disabled)")];
+    const choices = [...modelMenu.querySelectorAll("button.menu-item:not(:disabled)")];
     if (!choices.length) return;
     event.preventDefault();
     const current = choices.indexOf(document.activeElement);
     const index = event.key === "Home" ? 0 : event.key === "End" ? choices.length - 1
+      : current < 0 ? (event.key === "ArrowDown" ? 0 : choices.length - 1)
       : (current + (event.key === "ArrowDown" ? 1 : choices.length - 1)) % choices.length;
     choices[index].focus();
   };

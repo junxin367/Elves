@@ -2,6 +2,7 @@
 // 用户要求排除常驻分组菜单：仅显式接入 ui-menu / menu-* 的弹出内容采用统一字号、图标与状态。
 import { button, element } from "./dom.js";
 import { icon } from "./icons.js";
+import { createSearchInput } from "./input.js";
 
 // 用户要求聊天输入区、设置及定时任务中的全部模型菜单统一最小宽度 250px，按内容自适应且不超过 350px；
 // 窄视口仍由定位逻辑按视口宽度减两侧各 8px 安全边距收窄。
@@ -204,27 +205,54 @@ export function createMenuItem({
   return node;
 }
 
-export function createMenuSearch({ id, label, placeholder = label, value = "", onQuery, className = "" }) {
-  const input = element("input", `menu-search ${className}`.trim());
-  if (id) input.id = id;
-  input.type = "search"; input.autocomplete = "off"; input.value = value;
-  input.placeholder = placeholder; input.setAttribute("aria-label", label);
+// 用户要求下拉菜单搜索框统一改为公共搜索组件 ui/input.js createSearchInput，不再渲染裸原生 <input type="search">；
+// 右侧自带方案 C 纯净透明无底框清除按钮，Esc 仍保留关闭菜单的既有交互（clearOnEscape: false），并维持中文输入法 compositionend 去重。
+export function createMenuSearch({ id, label, placeholder = label, value = "", onQuery, className = "", clearLabel = "清除搜索" }) {
   let applied = value;
+  let input = null;
   const update = () => {
-    if (input.value === applied) return;
-    applied = input.value; onQuery?.(input.value);
+    if (!input || input.value === applied) return;
+    applied = input.value;
+    onQuery?.(input.value);
   };
-  input.oninput = event => { if (!event?.isComposing) update(); };
-  // HTMLInputElement 不存在标准 oncompositionend 属性，真实浏览器/WebView2 必须通过 addEventListener 监听；
-  // 同时补一次去重微任务，兼容部分中文输入法（如微信输入法、搜狗）在 compositionend 后稍晚刷入最终值且不再补发 input 的时序。
-  const onCompositionEnd = () => {
-    update();
-    Promise.resolve().then(() => {
-      if (input.isConnected !== false) update();
-    });
-  };
-  input.addEventListener?.("compositionend", onCompositionEnd);
-  return input;
+  const control = createSearchInput({
+    id,
+    value,
+    placeholder,
+    ariaLabel: label,
+    clearLabel,
+    size: "sm",
+    clearOnEscape: false,
+    className: "menu-search-wrap",
+    inputClassName: `menu-search ${className}`.trim(),
+    onClear: () => update(),
+  });
+  input = control.input;
+  if (input) {
+    input.oninput = event => {
+      control.sync();
+      if (!event?.isComposing) update();
+    };
+    // HTMLInputElement 不存在标准 oncompositionend 属性，真实浏览器/WebView2 必须通过 addEventListener 监听；
+    // 同时补一次去重微任务，兼容部分中文输入法（如微信输入法、搜狗）在 compositionend 后稍晚刷入最终值且不再补发 input 的时序。
+    const onCompositionEnd = () => {
+      control.sync();
+      update();
+      Promise.resolve().then(() => {
+        if (input.isConnected !== false) {
+          control.sync();
+          update();
+        }
+      });
+    };
+    input.addEventListener?.("compositionend", onCompositionEnd);
+    const baseDispose = control.dispose;
+    control.dispose = () => {
+      input.removeEventListener?.("compositionend", onCompositionEnd);
+      baseDispose?.();
+    };
+  }
+  return control;
 }
 
 export function createMenuButton({ label, accessibleLabel = label, icon: iconName, action, className = "" }) {

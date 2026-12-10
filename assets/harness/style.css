@@ -466,7 +466,7 @@ button{appearance:none;-webkit-appearance:none;border:1px solid var(--line);bord
 .section-label-text,.appearance-nav-group-title,.session-related-menu-heading{-webkit-user-select:none;user-select:none}
 /* 图标按钮保持透明，触屏不继承鼠标悬停底色。 */
 @media(hover:hover) and (pointer:fine){
-  :where(button:not(:disabled):not(.icon-button,.pair-key-toggle,.priority-clear-button,.row-menu-button,.context-info,.message-action-button,.command-shell-copy,.transcript-event-info,.goal-edit-button,.goal-action-button,.queued-menu-button,.queued-drag-handle,.new-chat-project-clear,.scroll-to-bottom,.image-preview-close,.composer-attachment-remove,.appearance-theme-button,.workspace-reader-tab-select,.workspace-reader-tab-close,.mermaid-diagram-trigger)):hover{background:var(--hover)}
+  :where(button:not(:disabled):not(.icon-button,.ui-input-action-btn,.ui-datetime-icon-btn,.pair-key-toggle,.priority-clear-button,.row-menu-button,.context-info,.message-action-button,.command-shell-copy,.transcript-event-info,.goal-edit-button,.goal-action-button,.queued-menu-button,.queued-drag-handle,.new-chat-project-clear,.scroll-to-bottom,.image-preview-close,.composer-attachment-remove,.appearance-theme-button,.workspace-reader-tab-select,.workspace-reader-tab-close,.mermaid-diagram-trigger)):hover{background:var(--hover)}
 }
 button:disabled{opacity:.45;cursor:not-allowed}
 /* 用户要求服务模式中的侧边会话和子智能体只置灰，不增加提示。 */
@@ -606,14 +606,23 @@ input[type=checkbox],input[type=radio],input[type=range]{accent-color:var(--acce
 .ui-input-search:has(>.session-files-search-spinner:not([hidden]))>.ui-input-search-field{padding-right:0}
 .ui-input-search>.ui-input-search-field::-webkit-search-cancel-button{appearance:none;-webkit-appearance:none}
 .ui-input-search>.ui-input-search-field::-ms-clear{display:none}
+/* 用户选定方案 C（纯净透明无底框，2026-12-09）：
+ * 搜索清除按钮及输入框内其他后置动作按钮（复制、显隐小眼睛等）统一保持 ≥32px × 全高透明热区，
+ * Hover 与 Active 不铺贴边灰块，仅图标从 --muted 提亮至 --text（按压降透 0.7 + 图标微缩 0.9）；
+ * 键盘 Tab 聚焦时由外层 .ui-input-action-wrap 承接单一 1px 内描边，按钮自身 outline:none 并在图标周围以 ::before 呈现居中 22×22px 轻圆环，消除双层套框与竖直色块割裂。 */
 .ui-input-action-buttons{display:inline-flex;align-items:stretch;flex:0 0 auto;height:100%}
-.ui-input-action-btn{display:inline-flex;align-items:center;justify-content:center;flex:0 0 auto;width:auto;min-width:32px;height:100%;min-height:0;padding:0 8px;border:0;border-radius:0;background:transparent;color:var(--muted);cursor:pointer;touch-action:manipulation}
+.ui-input-action-btn{display:inline-flex;align-items:center;justify-content:center;flex:0 0 auto;width:auto;min-width:32px;height:100%;min-height:0;padding:0 8px;position:relative;border:0;border-radius:0;background:transparent;color:var(--muted);cursor:pointer;touch-action:manipulation;transition:color 140ms ease,opacity 140ms ease}
 .ui-input-action-btn[hidden]{display:none}
 .ui-input-action-btn:last-child{padding-right:var(--ui-input-pad-x);border-radius:0 calc(var(--radius-control) - 1px) calc(var(--radius-control) - 1px) 0}
 .ui-input-action-btn>.ui-icon,.ui-input-action-btn>svg{width:16px;height:16px;flex:0 0 16px}
-@media(hover:hover) and (pointer:fine){.ui-input-action-btn:hover:not(:disabled){background:color-mix(in srgb,var(--text) 7%,transparent);color:var(--text)}}
-:root:not([data-input-modality=pointer]) .ui-input-action-btn:focus-visible{outline:none;background:var(--control-hover,var(--hover));color:var(--text)}
+.ui-input-action-btn>.ui-icon,.ui-input-action-btn>svg{position:relative;z-index:1;transition:transform 140ms ease}
+@media(hover:hover) and (pointer:fine){.ui-input-action-btn:hover:not(:disabled){background:transparent;color:var(--text)}}
+.ui-input-action-btn:active:not(:disabled){background:transparent;color:var(--text);opacity:.7}
+.ui-input-action-btn:active:not(:disabled)>.ui-icon,.ui-input-action-btn:active:not(:disabled)>svg{transform:scale(.9)}
+:root:not([data-input-modality=pointer]) .ui-input-action-btn:focus-visible{outline:none;background:transparent;color:var(--text)}
+:root:not([data-input-modality=pointer]) .ui-input-action-btn:focus-visible::before{content:"";position:absolute;width:22px;height:22px;border-radius:50%;border:1px solid var(--focus-ring);background:color-mix(in srgb,var(--focus-ring) 12%,transparent);pointer-events:none}
 .ui-input-action-btn:disabled{opacity:.4;cursor:not-allowed}
+@media(prefers-reduced-motion:reduce){.ui-input-action-btn,.ui-input-action-btn>.ui-icon,.ui-input-action-btn>svg{transition:none}.ui-input-action-btn:active:not(:disabled)>.ui-icon,.ui-input-action-btn:active:not(:disabled)>svg{transform:none}}
 /* 用户要求设置页带单位后缀数字框统一收口到公共组件 ui/input.js（.ui-input-unit）：
  * 遵循根 DESIGN.md 普通单行 Input 规范：三档高度 32/36（默认）/40px，宽度档位 80/100（默认）/120/160/200/240px（最小宽 60px），
  * 宽度与左右内边距在 360px～760px 视口连续线性收缩（宽度 100%→75%、内边距 10px→5px、图文间距 6px→4px；紧凑模式固定 5px/4px），
@@ -747,13 +756,17 @@ input[type=checkbox],input[type=radio],input[type=range]{accent-color:var(--acce
 .ui-datetime-trigger>.ui-datetime-input::placeholder{color:var(--muted)}
 .ui-datetime-trigger>.ui-datetime-input:focus{outline:none;box-shadow:none}
 .ui-datetime-trigger>.ui-datetime-input:disabled{cursor:not-allowed}
-.ui-datetime-trigger>.ui-datetime-icon-btn{display:inline-flex;align-items:center;justify-content:center;flex:0 0 auto;height:100%;padding:0 var(--ui-datetime-pad-x) 0 8px;border:0;border-radius:0 calc(var(--radius-control) - 1px) calc(var(--radius-control) - 1px) 0;background:transparent;color:var(--muted);font-family:inherit;font-size:inherit;line-height:1;cursor:pointer;touch-action:manipulation}
-.ui-datetime-trigger>.ui-datetime-icon-btn>.ui-datetime-icon{color:inherit}
-.ui-datetime-trigger>.ui-datetime-icon-btn:active:not(:disabled){background:var(--hover);color:var(--text)}
-.ui-datetime-trigger>.ui-datetime-icon-btn[aria-expanded=true]{background:color-mix(in srgb,var(--text) 7%,transparent);color:var(--text)}
-:root:not([data-input-modality=pointer]) .ui-datetime-trigger>.ui-datetime-icon-btn:focus-visible{outline:none;background:var(--control-hover,var(--hover));color:var(--text)}
+/* 日期时间输入框内日历图标按钮同步对齐方案 C（纯净透明无底框），保持 ≥32px × 全高透明点击热区，与 .ui-input-action-btn 保持一致悬停、按压与键盘轻圆环反馈。 */
+.ui-datetime-trigger>.ui-datetime-icon-btn{display:inline-flex;align-items:center;justify-content:center;flex:0 0 auto;height:100%;padding:0 var(--ui-datetime-pad-x) 0 8px;min-width:32px;position:relative;border:0;border-radius:0 calc(var(--radius-control) - 1px) calc(var(--radius-control) - 1px) 0;background:transparent;color:var(--muted);font-family:inherit;font-size:inherit;line-height:1;cursor:pointer;touch-action:manipulation;transition:color 140ms ease,opacity 140ms ease}
+.ui-datetime-trigger>.ui-datetime-icon-btn>.ui-datetime-icon{color:inherit;position:relative;z-index:1;transition:transform 140ms ease}
+.ui-datetime-trigger>.ui-datetime-icon-btn:active:not(:disabled){background:transparent;color:var(--text);opacity:.7}
+.ui-datetime-trigger>.ui-datetime-icon-btn:active:not(:disabled)>.ui-datetime-icon{transform:scale(.9)}
+.ui-datetime-trigger>.ui-datetime-icon-btn[aria-expanded=true]{background:transparent;color:var(--text)}
+:root:not([data-input-modality=pointer]) .ui-datetime-trigger>.ui-datetime-icon-btn:focus-visible{outline:none;background:transparent;color:var(--text)}
+:root:not([data-input-modality=pointer]) .ui-datetime-trigger>.ui-datetime-icon-btn:focus-visible::before{content:"";position:absolute;width:22px;height:22px;border-radius:50%;border:1px solid var(--focus-ring);background:color-mix(in srgb,var(--focus-ring) 12%,transparent);pointer-events:none}
 .ui-datetime-trigger>.ui-datetime-icon-btn:disabled{opacity:1;cursor:not-allowed}
-@media(hover:hover) and (pointer:fine){.ui-datetime-trigger--mode-trigger:hover:not(:disabled){background:var(--composer-hover,var(--hover))}.ui-datetime-trigger--mode-trigger:hover:not(:disabled)>.ui-datetime-icon{color:var(--text)}.ui-datetime-trigger--mode-trigger[data-empty=true]:hover:not(:disabled)>.ui-datetime-value,.ui-datetime-trigger--mode-icon:hover:not([data-disabled=true],:focus-within)>.ui-datetime-input::placeholder{color:var(--text-secondary,var(--muted))}.ui-datetime-trigger--mode-icon:hover:not([data-disabled=true],:focus-within){background:var(--composer-hover,var(--hover))}.ui-datetime-trigger>.ui-datetime-icon-btn:hover:not(:disabled){background:color-mix(in srgb,var(--text) 7%,transparent);color:var(--text)}}
+@media(hover:hover) and (pointer:fine){.ui-datetime-trigger--mode-trigger:hover:not(:disabled){background:var(--composer-hover,var(--hover))}.ui-datetime-trigger--mode-trigger:hover:not(:disabled)>.ui-datetime-icon{color:var(--text)}.ui-datetime-trigger--mode-trigger[data-empty=true]:hover:not(:disabled)>.ui-datetime-value,.ui-datetime-trigger--mode-icon:hover:not([data-disabled=true],:focus-within)>.ui-datetime-input::placeholder{color:var(--text-secondary,var(--muted))}.ui-datetime-trigger--mode-icon:hover:not([data-disabled=true],:focus-within){background:var(--composer-hover,var(--hover))}.ui-datetime-trigger>.ui-datetime-icon-btn:hover:not(:disabled){background:transparent;color:var(--text)}}
+@media(prefers-reduced-motion:reduce){.ui-datetime-trigger>.ui-datetime-icon-btn,.ui-datetime-trigger>.ui-datetime-icon-btn>.ui-datetime-icon{transition:none}.ui-datetime-trigger>.ui-datetime-icon-btn:active:not(:disabled)>.ui-datetime-icon{transform:none}}
 .ui-datetime-trigger--mode-trigger:active:not(:disabled){background:var(--hover)}
 :root:not([data-input-modality=pointer]) .ui-datetime-trigger:focus-visible,:root:not([data-input-modality=pointer]) .ui-datetime-trigger--mode-icon:focus-within,:is(:root,:root[data-input-modality=pointer]) .ui-datetime-trigger--mode-icon[data-input-focused=true]:focus-within,:is(:root,:root[data-input-modality=pointer]) .ui-datetime-trigger[aria-expanded=true]{outline:1px solid var(--focus-ring);outline-offset:-1px;border-color:transparent;transition-property:background-color,opacity}
 .ui-datetime-trigger--mode-trigger[aria-expanded=true]{background:var(--composer-hover,var(--hover))}
@@ -920,6 +933,7 @@ input[type=checkbox],input[type=radio],input[type=range]{accent-color:var(--acce
 .pair-key-field>.ui-input-action-field{font-size:var(--control-font-size-lg);line-height:1.5}
 .pair-key-toggle{min-width:44px}
 .pair-key-toggle>.ui-icon{width:20px;height:20px;flex-basis:20px}
+:root:not([data-input-modality=pointer]) .pair-key-toggle:focus-visible::before{width:28px;height:28px}
 .pair-hint,.pair-status{margin:0;font-size:.78571rem;line-height:1.6}
 .pair-hint{margin-top:7px}
 .pair-submit{display:flex;align-items:center;justify-content:center;gap:8px;width:100%;height:auto;min-height:46px;margin-top:18px;font-size:var(--control-font-size-lg);font-weight:600}
@@ -1568,9 +1582,10 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible,a:focus-vis
 /* 公共菜单分组标签：遵循说明文字 78.57% 字号层级，与菜单项左对齐且不可拖选。 */
 .menu-group-label{flex-shrink:0;padding:5px var(--menu-item-padding-inline) 3px;font-size:var(--menu-description-font-size);font-weight:var(--ui-font-weight,400);line-height:1.4;color:var(--muted)}
 .menu-empty{margin:0;padding:var(--menu-item-padding-block) var(--menu-item-padding-inline)}
-.menu-search{width:calc(100% - 8px);flex-shrink:0;margin:var(--menu-padding);padding:var(--menu-item-padding-block) 8px;min-height:32px;border:1px solid var(--line);border-radius:var(--radius-control);background:var(--composer-bg,var(--side));color:var(--text);font-family:var(--ui-font-family);font-size:var(--menu-search-font-size);font-weight:var(--ui-font-weight,400)}
-.menu-search::placeholder{color:var(--muted)}
-.menu-search:focus{outline:1px solid var(--focus-ring);outline-offset:-1px;border-color:transparent}
+/* 用户要求下拉菜单搜索框统一复用 ui/input.js createSearchInput（.ui-input-action-wrap.ui-input-search.menu-search-wrap），
+ * 保留 32px 紧凑高度、--menu-search-font-size 字号与 8px 左右内边距，右侧使用方案 C 纯净透明无底框清除按钮，不再使用裸原生 <input type="search">。 */
+.menu-search-wrap{--ui-input-height:32px;--ui-input-pad-x:8px;width:calc(100% - 8px);flex-shrink:0;margin:var(--menu-padding);min-height:32px;background:var(--composer-bg,var(--side));font-family:var(--ui-font-family);font-size:var(--menu-search-font-size);font-weight:var(--ui-font-weight,400)}
+.menu-search{font-family:var(--ui-font-family);font-size:var(--menu-search-font-size);font-weight:var(--ui-font-weight,400)}
 /* 图标与所属文字为同一个 1em；只缩放菜单内的图标框，保留品牌图案、彩色 Emoji 和外部入口尺寸。 */
 .ui-menu .menu-icon{display:inline-flex;align-items:center;justify-content:center;flex:0 0 1em;width:1em;height:1em;font-size:inherit;line-height:1}
 .ui-menu .menu-icon>svg,.ui-menu .menu-icon>img,.ui-menu .menu-icon>.ui-icon{width:100%;height:100%;object-fit:contain}
@@ -1582,8 +1597,8 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible,a:focus-vis
 /* 独立按钮按普通 Button 的 5px 图文间距、左右 10px 内边距整体居中；高度沿用公共菜单行高，普通菜单项继续左对齐。 */
 .menu-button{display:inline-flex;align-items:center;justify-content:center;gap:5px;min-height:var(--menu-item-height);padding:5px 10px;border:0;border-radius:var(--radius-control);background:transparent;color:var(--text);font-family:var(--ui-font-family);font-size:var(--menu-font-size);font-weight:var(--ui-font-weight,400);line-height:1.4;text-align:center}
 .menu-help{display:flex;align-items:center;gap:5px;text-decoration:none}
-/* 用户要求菜单键盘焦点保留 1px 内描边；原生 focus-visible 判定不能被全局 pointer 模式的清除规则覆盖。 */
-:root .ui-menu :is(.menu-item,.menu-button,.menu-help,.menu-search):focus-visible{outline:1px solid var(--focus-ring);outline-offset:-1px}
+/* 用户要求菜单键盘焦点保留 1px 内描边；原生 focus-visible 判定不能被全局 pointer 模式的清除规则覆盖（菜单搜索框外框由 .ui-input-action-wrap 统一承接单圈焦点描边）。 */
+:root .ui-menu :is(.menu-item,.menu-button,.menu-help):focus-visible{outline:1px solid var(--focus-ring);outline-offset:-1px}
 @media(hover:hover) and (pointer:fine){.menu-item:not(:disabled):hover,.menu-button:not(:disabled):hover,.menu-help:hover{background:var(--hover)}.menu-item:not(:disabled):hover :is(.menu-description,.menu-shortcut){color:var(--text-secondary,var(--muted))}}
 @media(hover:none),(pointer:coarse){.ui-menu .menu-item:hover,.ui-menu .menu-button:hover,.ui-menu .menu-help:hover{background:transparent}}
 /* Slash 的 active 是编辑器键盘活动项；已提交的单选、多选仍仅用勾号，不填色或加粗。 */
@@ -3910,10 +3925,11 @@ body{font-weight:var(--ui-font-weight,400)}
 /* 本机 API 设置页输入框在表单列和表格列内自适应占满宽度，复合带后置图标/搜索/单位后缀输入框统一由 .ui-input-action-wrap / .ui-input-unit 承载边框与焦点，内部输入保持无边框弹性排版。 */
 .appearance-screen .instance-api-settings-page .instance-api-input{width:100%;min-width:0}
 .appearance-screen .ui-input-unit{--ui-input-height:var(--settings-control-height);--ui-input-width:120px;--ui-input-responsive-width:var(--settings-input-width);--ui-input-pad-x:var(--settings-control-padding);border-radius:var(--settings-control-radius);background:var(--settings-control-bg,var(--composer-bg))}
-.appearance-screen .ui-input-action-wrap{--ui-input-height:var(--settings-control-height);--ui-input-pad-x:var(--settings-control-padding);border-radius:var(--settings-control-radius);background:var(--settings-control-bg,var(--composer-bg))}
+/* 设置页 .appearance-screen 自身作为 data-popup-host 挂载下拉菜单，排除 .menu-search-wrap 避免覆写菜单搜索框的 32px 紧凑高度与 8px 内边距。 */
+.appearance-screen .ui-input-action-wrap:not(.menu-search-wrap){--ui-input-height:var(--settings-control-height);--ui-input-pad-x:var(--settings-control-padding);border-radius:var(--settings-control-radius);background:var(--settings-control-bg,var(--composer-bg))}
 @media(hover:hover) and (pointer:fine){
   .appearance-screen .ui-input-unit:hover:not(:has(>.ui-input-unit-field:disabled),:focus-within),
-  .appearance-screen .ui-input-action-wrap:hover:not(:has(>.ui-input-action-field:disabled),:focus-within){--settings-control-bg:var(--composer-hover)}
+  .appearance-screen .ui-input-action-wrap:not(.menu-search-wrap):hover:not(:has(>.ui-input-action-field:disabled),:focus-within){--settings-control-bg:var(--composer-hover)}
 }
 :is(:root,:root[data-input-modality=pointer]) .appearance-screen .ui-input-unit:focus-within,
 :is(:root,:root[data-input-modality=pointer]) .appearance-screen .ui-input-action-wrap[data-input-focused=true]:focus-within,
@@ -3929,9 +3945,9 @@ body{font-weight:var(--ui-font-weight,400)}
   border:0;border-radius:0;background:transparent
 }
 .appearance-screen .ui-input-unit>.ui-input-unit-field{padding:0}
-.appearance-screen .ui-input-action-wrap>.ui-input-action-field{padding:0 0 0 var(--settings-control-padding)}
-.appearance-screen .ui-input-search>.ui-input-search-field{padding:0 var(--settings-control-padding)}
-.appearance-screen .ui-input-search:has(>.ui-input-search-clear:not([hidden]))>.ui-input-search-field{padding-right:0}
+.appearance-screen .ui-input-action-wrap:not(.menu-search-wrap)>.ui-input-action-field{padding:0 0 0 var(--settings-control-padding)}
+.appearance-screen .ui-input-search:not(.menu-search-wrap)>.ui-input-search-field{padding:0 var(--settings-control-padding)}
+.appearance-screen .ui-input-search:not(.menu-search-wrap):has(>.ui-input-search-clear:not([hidden]))>.ui-input-search-field{padding-right:0}
 .ui-input-search:has(>.session-files-search-spinner:not([hidden]))>.ui-input-search-field{padding-right:0}
 .appearance-screen .ui-input-unit>.ui-input-unit-field:focus,
 .appearance-screen .ui-input-action-wrap>.ui-input-action-field:focus{outline:none;box-shadow:none;border-color:transparent}

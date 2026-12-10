@@ -1908,9 +1908,18 @@ function claudeAliasModelMenuHarness() {
     setAttribute(name, value) { this.attributes[name] = value; }
     contains(value) { return !!value && (this === value || this.children.some(node => node.contains(value))); }
     querySelectorAll(selector) {
+      const match = (node, rawPart) => {
+        const part = rawPart.trim();
+        if (part.startsWith("#")) return node.id === part.slice(1);
+        const tagMatch = part.match(/^([a-z][a-z0-9-]*)/i);
+        if (tagMatch && node.tag !== tagMatch[1].toLowerCase()) return false;
+        const classes = part.match(/\.[a-z0-9_-]+/gi) || [];
+        const nodeClasses = String(node.className || "").split(/\s+/);
+        return classes.every(cls => nodeClasses.includes(cls.slice(1)));
+      };
+      const parts = selector.split(",");
       return this.children.flatMap(node => [
-        ...(selector === "button" ? node.tag === "button" : selector.startsWith("#") ? node.id === selector.slice(1)
-          : node.className.split(" ").includes(selector.slice(1))) ? [node] : [],
+        ...(parts.some(part => match(node, part)) ? [node] : []),
         ...node.querySelectorAll(selector),
       ]);
     }

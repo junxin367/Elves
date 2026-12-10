@@ -154,6 +154,7 @@ export function closePopup(restoreFocus = false, { exceptTrigger = null, immedia
   if (activePopup.submenuTimer) clearTimeout(activePopup.submenuTimer);
   cancelPopupSubmenuPreloads(activePopup);
   if (activePopup.submenu) closePopupSubmenu(false, { immediate });
+  activePopup.searchDispose?.();
   const { node, trigger, dismiss, managesAria, restoreFocusOnClose } = activePopup;
   activePopup = null;
   if (managesAria) {
@@ -352,12 +353,19 @@ export function openPopup(trigger, {
       const selected = list.querySelectorAll("button")[activePopup.index];
       (selected && !selected.disabled ? selected : options[0])?.click();
     } else if (event.key === "Tab") {
-      if (help && event.target !== help && !event.shiftKey) {
+      // 菜单搜索框接入公共清除按钮后，允许键盘按 Tab / Shift+Tab 在搜索输入框与可见清除按钮间往返，不误关弹层。
+      const rawClear = activePopup.searchWrap?.querySelector?.(".ui-input-search-clear");
+      const clearBtn = rawClear && !rawClear.hidden && !rawClear.disabled ? rawClear : null;
+      if (event.target === input && clearBtn && !event.shiftKey) {
+        event.preventDefault(); clearBtn.focus();
+      } else if (event.target === clearBtn && input && event.shiftKey) {
+        event.preventDefault(); input.focus();
+      } else if (help && event.target !== help && !event.shiftKey) {
         event.preventDefault(); help.focus();
       } else if (help && event.target === help && event.shiftKey) {
-        event.preventDefault(); options.at(-1)?.focus();
+        event.preventDefault(); (options.at(-1) || clearBtn || input)?.focus();
       } else closePopup(true);
-    } else if (event.target !== input && event.key.length === 1 && !event.ctrlKey && !event.metaKey && event.key !== " ") {
+    } else if (event.target !== input && !activePopup.searchWrap?.contains?.(event.target) && event.key.length === 1 && !event.ctrlKey && !event.metaKey && event.key !== " ") {
       const start = options.indexOf(document.activeElement) + 1;
       const ordered = [...options.slice(start), ...options.slice(0, start)];
       const matched = ordered.find(option => option.textContent.trim().toLowerCase().startsWith(event.key.toLowerCase()));
@@ -372,22 +380,26 @@ export function openPopup(trigger, {
   };
 }
 function syncPopupSearch(popup) {
-  const { trigger, node, list, input } = popup;
+  const { trigger, node, list, input, searchWrap } = popup;
   // 调用方已过滤隐藏对象；不把禁用占位或固定顶部/底部操作计入门槛，也不使用当前搜索结果数。
   const candidates = (trigger.selectOptions || trigger.menuOptions).filter(option => !option.disabled && !option.header && !option.footer);
   const visible = shouldShowMenuSearch(trigger.searchMode, candidates.length, !!input);
-  const restoreFocus = !!input && document.activeElement === input && !visible;
+  const restoreFocus = !!input && (document.activeElement === input || !!searchWrap?.contains?.(document.activeElement)) && !visible;
   if (!visible) {
-    input?.remove();
+    popup.searchDispose?.();
+    (searchWrap || input)?.remove();
     popup.input = null;
+    popup.searchWrap = null;
+    popup.searchDispose = null;
     popup.query = "";
   } else if (!input) {
-    const search = createMenuSearch({
+    let searchInput = null;
+    const created = createMenuSearch({
       className: "popup-search", value: popup.query,
       label: trigger.selectSearchLabel || "搜索可选项目",
       placeholder: trigger.selectSearchPlaceholder || "搜索项目名称",
       onQuery(value) {
-        if (activePopup !== popup || popup.input !== search) return;
+        if (activePopup !== popup || popup.input !== searchInput) return;
         popup.query = value; popup.index = 0;
         list.scrollTop = 0;
         const options = list.querySelector(".popup-options");
@@ -403,9 +415,13 @@ function syncPopupSearch(popup) {
         }
       }
     });
-    popup.input = search;
+    const nextWrap = created?.wrap || created;
+    searchInput = created?.input || created;
+    popup.input = searchInput;
+    popup.searchWrap = nextWrap;
+    popup.searchDispose = typeof created?.dispose === "function" ? created.dispose : null;
     // 异步加载跨过门槛时在同一弹层内加入搜索，保持原说明顺序，不重新打开弹层或抢走焦点。
-    node.insertBefore(search, popup.searchBefore);
+    node.insertBefore(nextWrap, popup.searchBefore);
   }
   return restoreFocus;
 }
