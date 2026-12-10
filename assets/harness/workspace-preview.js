@@ -72,8 +72,9 @@ function applyAppearance() {
     root.dataset.theme = snapshot.theme; root.style.colorScheme = snapshot.theme;
     for (const [name, value] of Object.entries(snapshot.values || {})) {
       if (typeof value !== "string" || value.length > 512 || /[;{}<>\u0000-\u001f]/u.test(value)) continue;
+      // 独立预览窗同步界面、代码与文件阅读字号，校验范围与 theme.js（最小 6px、统一上限 fontSizeMax=32px）保持一致。
       const valid = colorTokens.has(name) ? CSS.supports("color", value)
-        : sizeTokens.has(name) ? /^\d+(?:\.\d+)?px$/.test(value) && parseFloat(value) >= 6 && parseFloat(value) <= 24
+        : sizeTokens.has(name) ? /^\d+(?:\.\d+)?px$/.test(value) && parseFloat(value) >= 6 && parseFloat(value) <= 32
         : fontTokens.has(name) && CSS.supports(name.endsWith("weight") ? "font-weight" : "font-family", value);
       if (valid) root.style.setProperty(`--${name}`, value);
     }

@@ -1134,21 +1134,21 @@ test("手机侧栏遮罩100ms后接受独立点击，早期触摸和跨区域手
 });
 
 
-test("文件阅读字号默认12，旧配置和新设置都限制在6至32且独立于全局字号", () => {
+test("文件阅读字号默认13，旧配置和新设置都限制在6至32且独立于全局字号", () => {
   const disk = storage();
   const context = vm.createContext({ nativeConnectionVersion: 1, localStorage: disk, matchMedia: () => ({ matches: false }) });
   vm.runInContext((sourceSection("const APPEARANCE_COLOR_FIELDS =", "let ambientLightStatus =") + sourceSection("function conversationBackend(", "function privateInputScope(") + sourceSection("function sessionFilterValue(")), context);
-  for (const [saved, expected] of [[undefined, 12], [null, 12], [6, 6], [12, 12], [14, 14], [16, 16], [32, 32], [40, 32], [5, 6], ["8", 12]]) {
+  for (const [saved, expected] of [[undefined, 13], [null, 13], [6, 6], [12, 12], [13, 13], [14, 14], [16, 16], [32, 32], [40, 32], [5, 6], ["8", 13]]) {
     disk.setItem("elves-web-appearance", JSON.stringify({ fontSize: 20, fileReadingFontSize: saved }));
     context.appearance = context.readAppearance();
     assert.equal(context.currentFileReadingFontSize(), expected);
     assert.equal(context.appearance.fontSize, 20);
   }
-  assert.equal(context.defaultAppearance().fileReadingFontSize, 12);
+  assert.equal(context.defaultAppearance().fileReadingFontSize, 13);
 });
 
 
-test("新会话设置默认仅 Codex、正文950和界面14代码阅读12px字体，兼容旧颜色及隔离主题", () => {
+test("新会话设置默认仅 Codex、正文950和界面14代码12文件阅读13px字体，兼容旧颜色及隔离主题", () => {
   const disk = storage();
   const context = vm.createContext({ nativeConnectionVersion: 1, localStorage: disk, matchMedia: () => ({ matches: false }) });
   vm.runInContext((sourceSection("const APPEARANCE_COLOR_FIELDS =", "let ambientLightStatus =") + sourceSection("function conversationBackend(", "function privateInputScope(") + sourceSection("function sessionFilterValue(")), context);
@@ -1156,7 +1156,7 @@ test("新会话设置默认仅 Codex、正文950和界面14代码阅读12px字�
   assert.deepEqual(JSON.parse(JSON.stringify(defaults.sessionTypes)), { codex: true, claude: false, antigravity: false });
   assert.equal(defaults.conversationWidth, 950);
   assert.equal(defaults.fontSize, 14); assert.equal(defaults.codeFontSize, 12);
-  assert.equal(defaults.fileReadingFontSize, 12);
+  assert.equal(defaults.fileReadingFontSize, 13);
   assert.equal(defaults.uiFont, ""); assert.equal(defaults.codeFont, "");
   assert.equal(defaults.themePreset, "elver");
   assert.deepEqual(JSON.parse(JSON.stringify(defaults.colors)), {
@@ -1164,11 +1164,11 @@ test("新会话设置默认仅 Codex、正文950和界面14代码阅读12px字�
     dark: { background: "#222222", foreground: "#d4d4d4", accent: "#0078d4", button: "#16a34a", contrast: 60 }
   });
   assert.equal(defaults.backgroundOpacity, 5);
-  disk.setItem("elves-web-appearance", JSON.stringify({ fontSize: 17, codeFontSize: 18, fileReadingFontSize: 13, conversationWidth: 100000,
+  disk.setItem("elves-web-appearance", JSON.stringify({ fontSize: 17, codeFontSize: 18, fileReadingFontSize: 15, conversationWidth: 100000,
     uiFont: "Consolas;url(invalid)", colors: { dark: { background: "#232323" } } }));
   const migrated = context.readAppearance();
   assert.equal(migrated.fontSize, 17); assert.equal(migrated.conversationWidth, 950);
-  assert.equal(migrated.codeFontSize, 18); assert.equal(migrated.fileReadingFontSize, 13);
+  assert.equal(migrated.codeFontSize, 18); assert.equal(migrated.fileReadingFontSize, 15);
   assert.equal(migrated.uiFont, "");
   assert.equal(migrated.colors.dark.background, "#232323");
   assert.equal(migrated.palettes["vscode-plus"].dark.background, "#1f1f1f");

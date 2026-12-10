@@ -225,12 +225,12 @@ export const projectThreadLimits = [5, 10, 20, 50];
 export const backgroundOpacityMin = 1, backgroundOpacityMax = 100;
 // 用户要求背景图片透明度默认值为 5%（范围 1～100%），已保存的自定义值继续保留；与产品规范同步。
 export const backgroundOpacityDefault = 5;
-// 用户要求界面、代码、文件阅读三项字号的最大值统一为 32px（最小值与默认值不变：界面 10/14、代码 8/12、阅读 6/12）；
+// 用户要求界面、代码、文件阅读三项字号的最大值统一为 32px（最小值与默认值：界面 10/14、代码 8/12、阅读 6/13）；
 // 设置页输入超过 32 时按 32 填入（见 dialog.js bindAppearanceNumberValue 的 clampToMax），已保存的旧值同样以此上限读取。
 // 修改上限时需同步核对 dialog.js 的 input max 属性与 clamp 范围、产品规范及 scripts/harness-ui-state 测试。
 export const fontSizeMax = 32;
-// 用户要求文件阅读字号统一控制变更预览和文件查看，范围 6～32px、默认 12px、步长 1px；文件列表继续使用原字号。
-export const fileReadingFontMin = 6, fileReadingFontMax = fontSizeMax, fileReadingFontDefault = 12;
+// 用户要求文件阅读字号统一控制变更预览和文件查看，范围 6～32px、默认 13px、步长 1px；文件列表继续使用原字号。
+export const fileReadingFontMin = 6, fileReadingFontMax = fontSizeMax, fileReadingFontDefault = 13;
 // 用户要求在常规设置中提供“会话缓存数”，默认 4 个（范围 1～20 个），仅保存于当前客户端；执行中会话始终保留不淘汰。
 export const liveThreadCacheMin = 1, liveThreadCacheMax = 20, liveThreadCacheDefault = 4;
 // 用户要求光照阈值范围为 5～40 lux、默认 10 lux、步长 1 lux；存储校验和滑块共用此范围，已保存的有效选择继续保留。
@@ -253,7 +253,7 @@ export function defaultAppearance(theme = systemAppearanceTheme()) {
   const palettes = buildRegisteredPalettes();
   const themePreset = activeDefaultThemeId();
   return { theme, themeMode: "manual", automaticThemeLightLux: automaticThemeLightLuxDefault,
-    // 用户要求默认字号为界面 14px、代码及文件阅读 12px；同步核对 fileReadingFontDefault、设置说明和 CSS 回退值，保留已保存字号。
+    // 用户要求默认字号为界面 14px、代码 12px、文件阅读 13px；同步核对 fileReadingFontDefault、设置说明和 CSS 回退值，保留已保存字号。
     fontSize: 14, codeFontSize: 12, uiFont: "", codeFont: "", uiFontWeight: 400, codeFontWeight: 400,
     conversationWidth: conversationWidthDefault, sessionTypes: { codex: true, claude: false, antigravity: false }, sessionInstances: null, sessionFilter: "all",
     // 首次使用及“恢复默认外观”均选择主题清单声明的默认主题（Elver）；读取时继续保留已保存的主题和自定义配色。
@@ -332,7 +332,7 @@ export function legacySharedAppearance() {
   } catch { return {}; }
 }
 export function currentFileReadingFontSize() {
-  // 用户已将默认值改为固定 12px；兼容旧版保存的 null，旧范围内的 15/16px 则收敛到 14px。
+  // 默认文件阅读字号为 13px（fileReadingFontDefault），缺失或旧版 null 回退默认，其余有效值钳制在 6～32px。
   return Math.min(fileReadingFontMax, Math.max(fileReadingFontMin, appearance.fileReadingFontSize ?? fileReadingFontDefault));
 }
 export function currentAutomaticThemeLightLux() {

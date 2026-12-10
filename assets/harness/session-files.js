@@ -218,15 +218,15 @@ export function compactSpreadsheetWidths(rows, columnCount, styles = [], merges 
     }
   }
   // 最小 48px、最大 480px；10px 包含左右各 4px、1px 边框及 1px 测量余量。
-  // 文本宽度以阅读字号 12px 为基准，CSS 按阅读字号缩放后再封顶；内容再长也不会突破最大列宽。
-  return widths.map(width => `clamp(48px,calc(${Math.ceil(width) / 12} * var(--file-reading-font-size,12px) + 10px),480px)`);
+  // 文本宽度以 12px 为测量基数，CSS 按阅读字号（默认 13px）同比缩放后再封顶；内容再长也不会突破最大列宽。
+  return widths.map(width => `clamp(48px,calc(${Math.ceil(width) / 12} * var(--file-reading-font-size,13px) + 10px),480px)`);
 }
 function applySpreadsheetStyle(cell, style) {
   if (!style) return;
   if (style.background) cell.style.backgroundColor = style.background;
   if (style.color) cell.style.color = style.color;
-  // 原文件字号以 pt 记录：默认阅读字号 12px 时按 1pt=4/3px 还原，调整阅读字号时同比缩放。
-  if (style.fontSize != null) cell.style.fontSize = `calc(var(--file-reading-font-size,12px) * ${style.fontSize / 9})`;
+  // 原文件字号以 pt 记录：12px 基线下按 1pt=4/3px 还原，随文件阅读字号（默认 13px）同比缩放。
+  if (style.fontSize != null) cell.style.fontSize = `calc(var(--file-reading-font-size,13px) * ${style.fontSize / 9})`;
   cell.style.fontWeight = style.bold ? "700" : "400";
   cell.style.fontStyle = style.italic ? "italic" : "normal";
   cell.style.textDecoration = [style.underline && "underline", style.strike && "line-through"].filter(Boolean).join(" ") || "none";

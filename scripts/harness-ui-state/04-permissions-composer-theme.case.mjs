@@ -1256,18 +1256,34 @@ test("触发按钮、标准按钮、输入框与工具栏字号对齐 Codex App 
   assert.match(css, /\.pair-submit\{[^}]*font-size:var\(--control-font-size-lg\)/);
   assert.match(css, /\.composer \.prompt-editor\{font-size:var\(--font-size\)/);
   assert.match(css, /\.instruction-content\{[^}]*font-size:var\(--code-font-size,12px\)/);
-  // 会话 Markdown 表格字号对齐 Codex App：max(代码字号, 正文 × 0.875)，且位于文件查看器 .session-files-markdown table 之前不破坏其独立阅读字号
+  // 会话 Markdown 表格字号对齐 Codex App：max(代码字号, 正文 × 0.875)；文件查看器 .session-files-markdown 全部相对 --file-reading-font-size（默认 13px）独立缩放并对齐比例
+  const baseMarkdownTableIndex = css.indexOf(".markdown table{border-collapse:collapse;");
   const markdownTableFallbackRule = /\.markdown table\{font-size:max\(var\(--code-font-size,12px\),\.875em\)\}/;
-  const sessionFilesTableRule = /\.session-files-markdown table\{font-size:\.85714em\}/;
+  const sessionFilesTableRule = /\.session-files-markdown table\{font-size:\.875em\}/;
+  const globalMarkdownCodeRule = /\.markdown code,\.code-block pre,\.tool-output,\.approval-command-code,\.appearance-code-preview\{font-size:var\(--code-font-size,12px\)\}/;
+  const sessionFilesCodeRule = /\.markdown\.session-files-markdown code,\.markdown\.session-files-markdown \.code-block pre,\.markdown\.session-files-markdown a\.message-file-reference\.message-file-reference--code\{font-size:\.92em\}/;
+  assert.ok(baseMarkdownTableIndex >= 0, "须存在基础 .markdown table 规则以验证层叠顺序");
   assert.match(css, markdownTableFallbackRule);
   assert.match(css, sessionFilesTableRule);
+  assert.match(css, globalMarkdownCodeRule);
+  assert.match(css, /\.session-files-markdown\{[^}]*font-size:var\(--file-reading-font-size,13px\)/);
+  assert.doesNotMatch(css, /\.session-files-markdown h[1-6]\{/, "文件 Markdown 标题应直接继承 .markdown 的 1.5/1.25/1.125/1em 比例，不再使用旧版覆写");
+  assert.match(css, sessionFilesCodeRule);
+  assert.match(css, /\.markdown\.session-files-markdown \.code-block pre code\{font-size:inherit\}/);
+  assert.match(css, /\.markdown\.session-files-markdown \.code-header\{font-size:\.85em\}/);
+  assert.match(css, /\.markdown\.session-files-markdown \.copy-code\{font-size:inherit\}/);
+  assert.match(css, /\.markdown\.session-files-markdown \.attachment-placeholder,\.markdown\.session-files-markdown \.markdown-deferred\{font-size:\.85714em\}/);
   assert.ok(
-    css.search(markdownTableFallbackRule) > css.indexOf(".markdown table{border-collapse:collapse;"),
+    css.search(markdownTableFallbackRule) > baseMarkdownTableIndex,
     "会话 Markdown 表格兜底规则须覆写基础 0.85714rem 规则",
   );
   assert.ok(
     css.search(markdownTableFallbackRule) < css.search(sessionFilesTableRule),
     "会话 Markdown 表格规则须位于文件查看器 .session-files-markdown table 之前",
+  );
+  assert.ok(
+    css.search(sessionFilesCodeRule) > css.search(globalMarkdownCodeRule),
+    "文件 Markdown 代码相对字号规则须位于全局 .markdown code 规则之后，确保完全跟随 --file-reading-font-size",
   );
   assert.match(css, /\.appearance-screen \.appearance-reading-font-hint>\.text-button\{font-size:inherit\}/);
   assert.match(css, /--settings-control-height:36px/);

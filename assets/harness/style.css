@@ -2453,7 +2453,7 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible,a:focus-vis
 .edited-files-detail{min-width:0;padding:0 14px 12px}
 .edited-files-detail-label{padding:4px 0 7px;color:var(--muted);font-size:.75rem}
 /* 用户要求文件阅读字号覆盖差异正文；文件名、列表与工具栏仍使用原字号。须与完整差异和文件查看同步。 */
-.edited-files-diff{max-width:100%;max-height:300px;margin:0;padding:10px 12px;overflow:auto;border-radius:8px;background:var(--code);white-space:pre;tab-size:2;font:var(--file-reading-font-size,12px)/1.65 "JetBrains Mono",Consolas,monospace}
+.edited-files-diff{max-width:100%;max-height:300px;margin:0;padding:10px 12px;overflow:auto;border-radius:8px;background:var(--code);white-space:pre;tab-size:2;font:var(--file-reading-font-size,13px)/1.65 "JetBrains Mono",Consolas,monospace}
 .edited-files-more{display:flex;align-items:center;gap:6px;width:100%;min-height:36px;padding:8px 14px;border:0;border-radius:0;color:var(--muted);text-align:left;font-size:.92857rem;font-weight:500}
 .edited-files-more>.ui-icon{width:14px;height:14px;transition:transform var(--duration-control)}
 .edited-files-more[aria-expanded=true]>.ui-icon{transform:rotate(180deg)}
@@ -3174,7 +3174,7 @@ html[data-session-window=true] .workspace>.sidebar,html[data-session-window=true
 .session-tools-detail-controls button[aria-pressed=true]{background:var(--hover)}
 .session-tools-cache-note{flex-shrink:0;margin:7px 14px}
 /* 文件阅读字号仅作用于预览正文及继承字号的行号，文件列表不读取该变量。 */
-.session-tools-diff{overflow:auto;border-top:1px solid var(--line);border-bottom:1px solid var(--line);background:var(--code);font:var(--file-reading-font-size,12px)/1.75 Consolas,"JetBrains Mono",monospace;tab-size:4}
+.session-tools-diff{overflow:auto;border-top:1px solid var(--line);border-bottom:1px solid var(--line);background:var(--code);font:var(--file-reading-font-size,13px)/1.75 Consolas,"JetBrains Mono",monospace;tab-size:4}
 .session-tools-diff-line{display:flex;width:max-content;min-width:100%}
 .session-tools-diff-line>code{flex:1;padding:0 10px;white-space:pre}
 .session-tools-line-number{flex:0 0 var(--line-number-width,3.2ch);width:var(--line-number-width,3.2ch);padding:0 .45ch;text-align:right;color:var(--muted);background:color-mix(in srgb,var(--side) 70%,transparent);user-select:none;border-right:1px solid var(--line)}
@@ -3323,13 +3323,12 @@ html[data-theme=dark] .workspace-file-icon{color:var(--file-icon-dark,var(--mute
 .session-files-screen .session-tools-status{margin:0;padding:8px 16px;font-size:.85714rem;white-space:pre-wrap}
 .session-files-screen .session-tools-status>button{margin-left:10px}
 .session-files-content{overflow:auto;min-height:0;flex:1;padding:0}
-.session-files-markdown{padding:16px;font-size:var(--file-reading-font-size,12px);line-height:1.65;overflow-wrap:anywhere}
-/* 文件预览内的标题和表格相对阅读字号缩放，避免继续使用全局 rem 而与正文脱节。 */
-.session-files-markdown h1{font-size:1.71429em}
-.session-files-markdown h2{font-size:1.35714em}
-.session-files-markdown h3{font-size:1.14286em}
-.session-files-markdown table{font-size:.85714em}
-.session-files-source{min-width:100%;width:max-content;padding:12px 0;font:var(--file-reading-font-size,12px)/1.6 "JetBrains Mono",Consolas,monospace}
+.session-files-markdown{padding:16px;font-size:var(--file-reading-font-size,13px);line-height:1.65;overflow-wrap:anywhere}
+/* 用户要求文件阅读字号默认 13px，且文件查看器 Markdown 整页彻底跟随 --file-reading-font-size 并对齐会话排版比例：
+ * 标题直接继承 .markdown 的 1.5/1.25/1.125/1em；表格用 .875em 覆写会话 .markdown table 的 --code-font-size 兜底，
+ * 行内代码、代码块与代码顶栏在下方 .markdown code 规则之后统一按 em 相对当前阅读字号缩放，避免混用三套字号变量或表内代码大于表格文字。 */
+.session-files-markdown table{font-size:.875em}
+.session-files-source{min-width:100%;width:max-content;padding:12px 0;font:var(--file-reading-font-size,13px)/1.6 "JetBrains Mono",Consolas,monospace}
 .session-files-source-line{display:flex;min-height:1.6em}
 .session-files-source-line>.session-tools-line-number{flex:0 0 5ch;padding:0 1ch;text-align:right;user-select:none}
 .session-files-source-line>code{display:block;flex:1;white-space:pre;padding-right:16px}
@@ -3348,7 +3347,7 @@ html[data-theme=dark] .workspace-file-icon{color:var(--file-icon-dark,var(--mute
 .session-files-selected-line>.session-tools-line-number,.session-files-selected-line .session-files-token-comment{color:var(--text-secondary)}
 /* 用户要求手机在线读表格、文档：表格只在自身容器横向滚动，不能撑宽文件页；字号沿用文件阅读设置。 */
 /* 用户要求预览左右及工作表选择与数据之间均为 2px，文档/PDF 使用相同外边距；行数放入文件大小行。 */
-.session-files-rich-preview{min-width:0;padding:2px;font-size:var(--file-reading-font-size,12px);line-height:1.6}
+.session-files-rich-preview{min-width:0;padding:2px;font-size:var(--file-reading-font-size,13px);line-height:1.6}
 .session-files-sheet-tabs{display:flex;gap:2px;max-width:100%;overflow-x:auto;scrollbar-width:none;margin:0;padding:0 0 2px}
 .session-files-sheet-tabs::-webkit-scrollbar{display:none}
 .session-files-sheet-tabs>button{flex-shrink:0;max-width:18em;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;border:1px solid var(--line);border-radius:7px;padding:6px 12px;font:inherit}
@@ -3377,7 +3376,7 @@ html[data-theme=dark] .workspace-file-icon{color:var(--file-icon-dark,var(--mute
 .session-files-spreadsheet-preview .session-files-sheet-tabs,.session-files-spreadsheet-preview .session-files-empty{flex-shrink:0}
 .session-files-spreadsheet-preview .session-files-table-scroll{flex:1;min-height:0;max-height:none}
 .session-files-table{min-width:100%;width:max-content;border-collapse:separate;border-spacing:0;font:inherit;background:color-mix(in srgb,var(--bg) 90%,transparent)}
-.session-files-spreadsheet{--sheet-index-font-size:var(--file-reading-font-size,12px);--sheet-row-number-width:max(44px,calc(var(--sheet-row-number-digits,3) * .65 * var(--sheet-index-font-size) + 21px));table-layout:fixed;min-width:0;background:#fff;color:#1f1f1f}
+.session-files-spreadsheet{--sheet-index-font-size:var(--file-reading-font-size,13px);--sheet-row-number-width:max(44px,calc(var(--sheet-row-number-digits,3) * .65 * var(--sheet-index-font-size) + 21px));table-layout:fixed;min-width:0;background:#fff;color:#1f1f1f}
 .session-files-table.session-files-spreadsheet td,.session-files-table.session-files-spreadsheet th{min-width:0;max-width:none}
 .session-files-table td,.session-files-table th{min-width:72px;max-width:360px;border-right:1px solid var(--line);border-bottom:1px solid var(--line);padding:7px 10px;white-space:pre-wrap;overflow-wrap:anywhere;text-align:left;vertical-align:top}
 .session-files-table tr>:last-child{border-right:0}
@@ -3427,7 +3426,7 @@ html[data-theme=dark] .workspace-file-icon{color:var(--file-icon-dark,var(--mute
 .side-thread-expired-banner span{font-size:.78571rem;color:var(--muted)}
 @media(max-width:760px){.composer-anchor>.side-thread-expired-banner{min-height:calc(104px + var(--control-toolbar-size))}}
 
-/* 用户要求默认界面 14px、代码与文件阅读 12px；代码回退值与 defaultAppearance 同步，文件预览继续使用独立阅读字号。 */
+/* 用户要求默认界面 14px、代码 12px、文件阅读 13px；代码回退值与 defaultAppearance 同步，文件预览全部使用独立阅读字号。 */
 :root{font-family:var(--ui-font-family,-apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif)}
 body{font-weight:var(--ui-font-weight,400)}
 .markdown code,.local-file-reference,.color-hex,.command-group-title.markdown-inline code,.command-group-title.is-exiting code,
@@ -3438,6 +3437,14 @@ body{font-weight:var(--ui-font-weight,400)}
   font-weight:var(--code-font-weight,400)
 }
 .markdown code,.code-block pre,.tool-output,.approval-command-code,.appearance-code-preview{font-size:var(--code-font-size,12px)}
+/* 文件查看器 Markdown 须位于上方 .markdown code/.code-block pre 之后：行内代码、代码块、文件引用代码态按 .92em 相对 --file-reading-font-size 缩放，
+ * pre code 继承 pre 字号避免二次缩放；表内行内代码按表格 .875em 的 92% 缩放，保证始终略小于表格正文；
+ * 代码块顶栏按 .85em，内部 .copy-code 继承顶栏字号避免嵌套 em 二次缩放；附件占位与延迟渲染提示同样按 em 缩放脱离 rem。 */
+.markdown.session-files-markdown code,.markdown.session-files-markdown .code-block pre,.markdown.session-files-markdown a.message-file-reference.message-file-reference--code{font-size:.92em}
+.markdown.session-files-markdown .code-block pre code{font-size:inherit}
+.markdown.session-files-markdown .code-header{font-size:.85em}
+.markdown.session-files-markdown .copy-code{font-size:inherit}
+.markdown.session-files-markdown .attachment-placeholder,.markdown.session-files-markdown .markdown-deferred{font-size:.85714em}
 .appearance-code-preview{margin:12px 0 20px;padding:12px;overflow:auto;background:var(--code);border-radius:8px;line-height:1.7}
 .appearance-font-preview{padding:12px;background:var(--side);border-radius:8px}
 /* 用户要求先按右侧实际可用宽度保留正文上限，空间不足才收窄；有足够留白才以整个窗口居中。
