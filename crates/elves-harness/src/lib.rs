@@ -133,6 +133,8 @@ pub use codex_request_timing::{CODEX_TIMING_HOOK_ARG, run_codex_timing_hook};
 mod session_metrics_cost;
 mod shared_settings;
 mod skills;
+#[cfg(windows)]
+mod terminal_launch;
 mod storage;
 pub mod storage_upgrade;
 

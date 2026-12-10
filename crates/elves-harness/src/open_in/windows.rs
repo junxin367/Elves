@@ -598,13 +598,6 @@ fn icon_data_uncached(path: &Path) -> Option<String> {
     png_data_url(width, height, rgba)
 }
 
-fn windows_terminal() -> Option<PathBuf> {
-    in_path("wt.exe").or_else(|| {
-        let base = PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
-        executable(base.join(r"Microsoft\WindowsApps\wt.exe"))
-    })
-}
-
 fn is_cli_session_target(target: &str) -> bool {
     matches!(target, "wsl" | "codexCli" | "claudeCli" | "antigravityCli")
 }
@@ -616,16 +609,6 @@ fn uses_terminal_host(target: &str) -> bool {
 fn is_batch_script(path: &Path) -> bool {
     path.extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"))
-}
-
-fn cmd_executable() -> PathBuf {
-    std::env::var_os("ComSpec")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute() && path.is_file())
-        .or_else(|| {
-            std::env::var_os("WINDIR").map(|base| PathBuf::from(base).join(r"System32\cmd.exe"))
-        })
-        .unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32\cmd.exe"))
 }
 
 fn window_title(application: &Application, root: &Path) -> String {
@@ -667,30 +650,21 @@ fn command_spec(
         Some(CliSessionLaunch::Local { .. })
     ) && is_batch_script(&application.executable);
     let direct_program = if local_cli_batch {
-        cmd_executable()
+        crate::terminal_launch::windows_cmd_exe()
     } else {
         application.executable.clone()
     };
     let program = terminal.unwrap_or(&direct_program).to_path_buf();
-    let mut args: Vec<OsString> = Vec::new();
-    if terminal.is_some() {
+    let mut args: Vec<OsString> = if terminal.is_some() {
         // 用户要求终端在当前会话目录可见打开；显式指定 PowerShell/WSL/本机 CLI，不能误用 Windows Terminal 的默认配置。
-        args.extend(
-            [
-                "-w",
-                "new",
-                "new-tab",
-                "-d",
-                &directory_path,
-                "--title",
-                &window_title(application, directory),
-                "--suppressApplicationTitle",
-            ]
-            .into_iter()
-            .map(OsString::from),
-        );
-        args.push(direct_program.as_os_str().to_os_string());
-    }
+        crate::terminal_launch::wt_new_tab_prefix(
+            directory,
+            &window_title(application, directory),
+            &direct_program,
+        )
+    } else {
+        Vec::new()
+    };
     match application.target {
         "githubDesktop" => {
             // GitHub Desktop 原生 CLI 使用 --cli-open；--path 只会启动程序而不会切到指定仓库。
@@ -737,27 +711,19 @@ fn command_spec(
                     linux_cwd,
                     executable,
                 } => {
-                    args.push(OsString::from("--distribution"));
-                    args.push(OsString::from(distribution));
-                    if !user.is_empty() {
-                        args.push(OsString::from("--user"));
-                        args.push(OsString::from(user));
-                    }
-                    args.extend(
-                        [
-                            "--cd",
-                            linux_cwd.as_str(),
-                            "--exec",
-                            "/bin/bash",
-                            "-lc",
-                            "exec \"$@\"",
-                            "--",
-                            executable.as_str(),
-                        ]
-                        .into_iter()
-                        .map(OsString::from),
+                    // 复用共享零双引号 WSL Bash 封装，规避 wt.exe 重拼子命令行时剥离内嵌 `"` 导致含空格路径拆词，
+                    // 并对 Antigravity CLI 同步注入 `AGY_CLI_DISABLE_AUTO_UPDATE=true`。
+                    let script = crate::terminal_launch::wsl_bash_exec_script(
+                        application.target == "antigravityCli",
                     );
-                    args.extend(session.arguments.iter().map(OsString::from));
+                    args.extend(crate::terminal_launch::build_wsl_login_exec_args(
+                        distribution,
+                        user,
+                        linux_cwd,
+                        crate::terminal_launch::WslBashInvocation::InlineCommand(&script),
+                        executable,
+                        &session.arguments,
+                    ));
                 }
                 CliSessionLaunch::Local { .. } => {
                     if local_cli_batch {
@@ -810,15 +776,7 @@ fn additional_owner_exe_names(application: &Application, terminal: Option<&Path>
         // PowerShell / WSL / 本机 CLI：显式通过 wt.exe 启动时宿主为 WindowsTerminal.exe；
         // 未走 wt.exe 时，Windows 11 默认终端设置也可能把控制台宿主转交给 WindowsTerminal.exe 或 OpenConsole/conhost。
         "powershell" | "wsl" | "codexCli" | "claudeCli" | "antigravityCli" => {
-            if terminal.is_some() {
-                vec!["WindowsTerminal.exe".into()]
-            } else {
-                vec![
-                    "WindowsTerminal.exe".into(),
-                    "OpenConsole.exe".into(),
-                    "conhost.exe".into(),
-                ]
-            }
+            crate::terminal_launch::terminal_owner_exe_names(terminal)
         }
         // Git Bash 启动器 git-bash.exe 会立即派生 mintty.exe 承载可见终端窗口。
         "gitBash" => vec!["mintty.exe".into()],
@@ -844,7 +802,7 @@ pub(super) fn start_launch(
     }
     validate_workspace_root(root)?;
     let terminal = uses_terminal_host(application.target)
-        .then(windows_terminal)
+        .then(crate::terminal_launch::find_windows_terminal)
         .flatten();
     // 应用列表读取后文件可能被替换；实际启动前再次核对同一个允许根目录内的原文件，不能只相信网页路径。
     let file = application
@@ -879,11 +837,8 @@ pub(super) fn start_launch(
                     escape_wt_semicolon: terminal.is_some(),
                     preserve_electron_isolation: true,
                 },
-                foreground_policy: if terminal.is_some() {
-                    ForegroundPolicy::StrictNewTitled
-                } else if uses_terminal_host(application.target) {
-                    // 未通过 wt.exe 启动的 PowerShell/WSL/本机 CLI 仍属显式新建终端，仅匹配本次新出现窗口，不复用同目录旧终端。
-                    ForegroundPolicy::FreshOnly
+                foreground_policy: if uses_terminal_host(application.target) {
+                    crate::terminal_launch::terminal_foreground_policy(terminal.as_deref())
                 } else {
                     ForegroundPolicy::FreshOrTitleMatch
                 },
@@ -1099,13 +1054,34 @@ mod tests {
                     "--exec",
                     "/bin/bash",
                     "-lc",
-                    "exec \"$@\"",
+                    crate::terminal_launch::BASH_EXEC_ARGS_ZERO_DQ,
                     "--",
                     "/home/elves-test/.local/bin/claude",
                     "--resume",
                     "native-id"
                 ]
             );
+            assert!(
+                args(&cli_spec).iter().all(|arg| !arg.contains('"')),
+                "WSL CLI 启动参数不得含双引号，避免 wt.exe 二次重拼拆词"
+            );
+            let mut agy_cli_app = application("antigravityCli", r"C:\Windows\System32\wsl.exe");
+            agy_cli_app.cli_session = Some(super::super::CliSession {
+                backend: "antigravity",
+                instance_id: "antigravity:wsl:fixture".into(),
+                launch: CliSessionLaunch::Wsl {
+                    distribution: "wsl-elves-us".into(),
+                    user: "elves-test".into(),
+                    linux_cwd: "/mnt/e/项目".into(),
+                    executable: "/home/elves-test/.local/bin/agy".into(),
+                },
+                arguments: vec!["--resume".into(), "native-id".into()],
+                window_title: "Antigravity CLI · fixture [native-id]".into(),
+            });
+            let agy_cli_spec = command_spec(&agy_cli_app, Path::new(root), Some(Path::new(r"C:\Apps\wt.exe")), None);
+            let agy_args = args(&agy_cli_spec);
+            assert!(agy_args.iter().all(|arg| !arg.contains('"')));
+            assert!(agy_args.iter().any(|arg| arg.contains("AGY_CLI_DISABLE_AUTO_UPDATE=true")));
             let wsl_spec = command_spec(&wsl_app, Path::new(root), None, None);
             assert_eq!(
                 args(&wsl_spec),
