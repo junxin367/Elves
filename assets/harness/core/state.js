@@ -119,18 +119,41 @@ export let session = null;
 /** @type {SidebarState | null} */
 export let sidebar = null;
 
-// 保留单行 setter 签名格式，确保既有测试辅助 scripts/harness-source.mjs 的 setter 提取正则持续生效。
+// 所有模块级状态 setter 均实时同步写入 coreStateStore，彻底消除旧变量与响应式 Store 之间的脏快照脱节；
+// 既有 VM 测试辅助 scripts/harness-source.mjs 已在显式 setter 映射表中登记以下 7 个 setter，保持 100% 兼容。
 /**
  * @param {SessionState | null} value
  * @returns {SessionState | null}
  */
-export function setSession(value) { return session = value; }
+export function setSession(value) {
+  session = value;
+  const sessionRecord = /** @type {(SessionState & { serverVersion?: string, appVersion?: string, version?: string }) | null} */ (value);
+  /** @type {CoreRuntimeStatePatch} */
+  const patch = {
+    readOnly: Boolean(value?.readOnly === true || value?.device?.readOnly === true),
+    deviceId: typeof value?.device?.id === "string" ? value.device.id : ""
+  };
+  if (typeof sessionRecord?.serverVersion === "string") {
+    patch.serverVersion = sessionRecord.serverVersion;
+  } else if (typeof sessionRecord?.version === "string") {
+    patch.serverVersion = sessionRecord.version;
+  }
+  if (typeof sessionRecord?.appVersion === "string") {
+    patch.appVersion = sessionRecord.appVersion;
+  }
+  coreStateStore.patchState(patch, "setSession");
+  return session;
+}
 
 /**
  * @param {SidebarState | null} value
  * @returns {SidebarState | null}
  */
-export function setSidebar(value) { return sidebar = value; }
+export function setSidebar(value) {
+  sidebar = value;
+  coreStateStore.patchState({ sidebar: value }, "setSidebar");
+  return sidebar;
+}
 
 /** @type {boolean} */
 export let connected = false;
@@ -142,7 +165,11 @@ export let busy = false;
  * @param {boolean} value
  * @returns {boolean}
  */
-export function setConnected(value) { return connected = value; }
+export function setConnected(value) {
+  connected = value;
+  coreStateStore.patchState({ connected: Boolean(value) }, "setConnected");
+  return connected;
+}
 
 // 传输层在线（浏览器 <-> Harness WS/网络在线），独立于主面板当前所选后端的服务可用状态；
 // 初始为 null，表示尚未由连接层接管（兼容仅直接设置 connected 的独立单元测试）。
@@ -163,7 +190,11 @@ export function setTransportConnected(value) {
  * @param {boolean} value
  * @returns {boolean}
  */
-export function setBusy(value) { return busy = value; }
+export function setBusy(value) {
+  busy = value;
+  coreStateStore.patchState({ busy: Boolean(value) }, "setBusy");
+  return busy;
+}
 
 /** @type {number} */
 export let nativeConnectionVersion = 0;
@@ -172,7 +203,14 @@ export let nativeConnectionVersion = 0;
  * @param {number} value
  * @returns {number}
  */
-export function setNativeConnectionVersion(value) { return nativeConnectionVersion = value; }
+export function setNativeConnectionVersion(value) {
+  nativeConnectionVersion = value;
+  coreStateStore.patchState(
+    { nativeConnectionVersion: Number.isFinite(value) ? value : 0 },
+    "setNativeConnectionVersion"
+  );
+  return nativeConnectionVersion;
+}
 
 /** @type {boolean} */
 export let pageLeaving = false;
@@ -181,7 +219,11 @@ export let pageLeaving = false;
  * @param {boolean} value
  * @returns {boolean}
  */
-export function setPageLeaving(value) { return pageLeaving = value; }
+export function setPageLeaving(value) {
+  pageLeaving = value;
+  coreStateStore.patchState({ pageLeaving: Boolean(value) }, "setPageLeaving");
+  return pageLeaving;
+}
 
 /** @type {boolean} */
 export let stopping = false;
@@ -190,7 +232,11 @@ export let stopping = false;
  * @param {boolean} value
  * @returns {boolean}
  */
-export function setStopping(value) { return stopping = value; }
+export function setStopping(value) {
+  stopping = value;
+  coreStateStore.patchState({ stopping: Boolean(value) }, "setStopping");
+  return stopping;
+}
 
 /**
  * 应用级核心运行时状态快照（由 core/store.js 响应式单向写通道承载）。
@@ -209,6 +255,7 @@ export function setStopping(value) { return stopping = value; }
  * @property {string} appVersion - 客户端/网页应用版本号（未上报时为空字符串）
  * @property {boolean} readOnly - 当前会话授权是否只读
  * @property {string} deviceId - 当前已授权设备 ID（未授权时为空字符串）
+ * @property {SidebarState | null} sidebar - 最近同步的侧栏状态快照
  */
 
 /**
@@ -232,14 +279,14 @@ function createInitialCoreRuntimeState() {
     serverVersion: "",
     appVersion: "",
     readOnly: false,
-    deviceId: ""
+    deviceId: "",
+    sidebar: null
   };
 }
 
 // ARCH-003 响应式核心运行时状态 Store：
-// 追踪连接态、传输层在线态、页面可见性、主导航路由与版本信息，支持单调 revision 与细粒度切片订阅；
-// 既有 7 个单行 `setXxx(value)` 必须保持原始单行格式以兼容旧 VM 辅助 scripts/harness-source.mjs，
-// 响应式写入与双向镜像统一经由 syncCoreStateStore / updateConnectionState / setTransportConnected 收口。
+// 追踪连接态、传输层在线态、页面可见性、主导航路由、侧栏快照与版本信息，支持单调 revision 与细粒度切片订阅；
+// 全部模块级 setter（含 7 个既有 setXxx 与 setTransportConnected）均实时同步写入本 Store，保障单真相源。
 /** @type {import("./store.js").Store<CoreRuntimeState>} */
 export const coreStateStore = createStore(createInitialCoreRuntimeState());
 
@@ -267,8 +314,9 @@ function readLegacyCoreStateMirror() {
     nativeConnectionVersion: Number.isFinite(nativeConnectionVersion) ? nativeConnectionVersion : 0,
     serverVersion,
     appVersion,
-    readOnly: session?.readOnly === true,
-    deviceId: typeof session?.device?.id === "string" ? session.device.id : ""
+    readOnly: Boolean(session?.readOnly === true || session?.device?.readOnly === true),
+    deviceId: typeof session?.device?.id === "string" ? session.device.id : "",
+    sidebar
   };
 }
 
@@ -328,6 +376,10 @@ export function syncCoreStateStore(patch = null, meta) {
     }
     if (typeof patch.deviceId === "string") {
       nextPatch.deviceId = patch.deviceId;
+    }
+    if (patch.sidebar !== undefined) {
+      sidebar = patch.sidebar;
+      nextPatch.sidebar = patch.sidebar;
     }
   }
   return coreStateStore.patchState(nextPatch, meta);
@@ -410,6 +462,8 @@ export function batchCoreState(fn) {
  * @returns {boolean}
  */
 export function resetCoreStateStore(meta = "reset") {
+  session = null;
+  sidebar = null;
   connected = false;
   transportConnected = null;
   busy = false;

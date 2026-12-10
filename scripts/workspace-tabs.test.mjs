@@ -6545,3 +6545,215 @@ test("[W5-4 回归] api.openChange 列表新对象引用直接命中、跨分区
   assert.equal(mobileChangeRequests.length, beforeCloseRequests, "退出页面后不得继续拉取差异详情");
   m.api.dispose();
 });
+
+test("[Fix-2 / P1-6 & P2-3 回归] 桌面端并发双击同一变更文件不销毁标签且保留骨架，移动端切上下文与切任务/子智能体后迟到 openChange 不误关新页", async () => {
+  const revA = "a".repeat(64);
+  const revB = "b".repeat(64);
+
+  // 1) 桌面端并发双击同一变更文件（标签尚不存在 -> 请求 1 hadExisting=false，请求 2 紧随其后）：
+  //    旧请求 1 返回 false 时，既不得 closeTab 销毁正在加载的标签，也不得清空请求 2 正在展示的加载骨架。
+  const desktopDeferredLists = [];
+  const desktopChangeRequests = [];
+  let desktopIgnoreAbort = false;
+  const waitForCalls = async (bucket, count) => {
+    for (let i = 0; i < 30 && bucket.length < count; i++) {
+      await new Promise(resolve => setTimeout(resolve, 0));
+    }
+    assert.equal(bucket.length, count, `应捕获到 ${count} 次挂起的 /api/workspace/changes 请求`);
+  };
+
+  const h = await harness({
+    desktop: true,
+    requestRemote: async (reqPath, init) => {
+      const reqBody = init?.body ? JSON.parse(init.body) : {};
+      if (String(reqPath).includes("/api/workspace/changes")) {
+        return await new Promise((resolve, reject) => {
+          const entry = {
+            signal: init?.signal || null,
+            resolve: (files = [{ path: "src/double-click.js", section: "unstaged", status: "M" }], revision = revA) =>
+              resolve({
+                ok: true,
+                status: 200,
+                json: async () => ({
+                  ok: true,
+                  root: "/repo",
+                  revision,
+                  truncated: false,
+                  files,
+                }),
+              }),
+          };
+          desktopDeferredLists.push(entry);
+          if (!desktopIgnoreAbort) {
+            init?.signal?.addEventListener("abort", () => {
+              reject(new DOMException("aborted", "AbortError"));
+            }, { once: true });
+          }
+        });
+      }
+      desktopChangeRequests.push(reqBody);
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ok: true,
+          root: "/repo",
+          revision: revA,
+          path: reqBody.path,
+          section: reqBody.section,
+          kind: "text",
+          diff: `@@ -1,1 +1,2 @@\n const keep = 1;\n+const loaded = "${reqBody.path}";\n`,
+          truncated: false,
+        }),
+      };
+    },
+  });
+
+  // 1a) 标准 AbortError 路径：请求 1 被请求 2 中止并返回 false，标签和请求 2 骨架均须完好保留
+  const firstDoubleClick = h.api.openChange("src/double-click.js", { section: "unstaged" });
+  await waitForCalls(desktopDeferredLists, 1);
+  assert.equal(h.tablist.children.length, 1, "首次 openChange 应创建 1 个变更标签");
+
+  const secondDoubleClick = h.api.openChange("src/double-click.js", { section: "unstaged" });
+  await waitForCalls(desktopDeferredLists, 2);
+  assert.equal(desktopDeferredLists[0].signal?.aborted, true, "第二次双击同文件时应中止前一次列表请求");
+
+  const firstDoubleClickOk = await firstDoubleClick;
+  assert.equal(firstDoubleClickOk, false, "被新点击取代的旧 openChange 须返回 false");
+  assert.equal(h.tablist.children.length, 1, "旧请求 1 返回 false 绝不能反杀关闭请求 2 正在加载的标签");
+  const viewNode = h.views.children[0];
+  assert.ok(viewNode?.querySelector(".ui-skel"), "旧请求 1 的 targetEpoch 已过期，绝不能清空请求 2 正在显示的骨架");
+
+  desktopDeferredLists[1].resolve();
+  assert.equal(await secondDoubleClick, true, "请求 2 须成功完成加载并返回 true");
+  assert.equal(h.tablist.children.length, 1);
+  assert.deepEqual(desktopChangeRequests.map(r => r.path), ["src/double-click.js"]);
+  const loadedDiff = viewNode.querySelector(".session-tools-diff");
+  assert.ok(loadedDiff, "请求 2 完成后须渲染完整 diff 视图");
+  assert.match(loadedDiff.textContent, /const loaded = "src\/double-click\.js"/);
+
+  // 1b) 忽略 AbortError 的迟到回包路径：新建第二个文件的双击并发，即便请求 1 强行回包也不得销毁标签或清空骨架
+  desktopIgnoreAbort = true;
+  const lateFirst = h.api.openChange("src/double-click-late.js", { section: "unstaged" });
+  await waitForCalls(desktopDeferredLists, 3);
+  const lateSecond = h.api.openChange("src/double-click-late.js", { section: "unstaged" });
+  await waitForCalls(desktopDeferredLists, 4);
+  desktopDeferredLists[2].resolve([{ path: "src/double-click-late.js", section: "unstaged", status: "M" }], revB);
+  assert.equal(await lateFirst, false, "迟到回包的旧请求须返回 false");
+  assert.equal(h.tablist.children.length, 2, "迟到旧请求不得反杀新标签");
+  const lateViewNode = h.views.children[1];
+  assert.ok(lateViewNode?.querySelector(".ui-skel"), "迟到旧请求绝不得清空请求 2 正在显示的骨架");
+  desktopDeferredLists[3].resolve([{ path: "src/double-click-late.js", section: "unstaged", status: "M" }], revB);
+  assert.equal(await lateSecond, true);
+  assert.ok(lateViewNode.querySelector(".session-tools-diff"));
+  h.api.dispose();
+
+  // 2) 移动端切上下文 / 切后台任务 / 切子智能体后，迟到 openChange 返回 false 不得误关新页面
+  const mobileDeferredLists = [];
+  let mobileFiles = [{ path: "src/ctx-old.js", section: "unstaged", status: "M" }];
+  const m = await harness({
+    desktop: false,
+    requestRemote: async (reqPath, init) => {
+      const reqBody = init?.body ? JSON.parse(init.body) : {};
+      if (String(reqPath).includes("/api/workspace/changes")) {
+        return await new Promise(resolve => {
+          mobileDeferredLists.push({
+            signal: init?.signal || null,
+            resolve: (files = mobileFiles) =>
+              resolve({
+                ok: true,
+                status: 200,
+                json: async () => ({
+                  ok: true,
+                  root: "/repo",
+                  revision: revA,
+                  truncated: false,
+                  files,
+                }),
+              }),
+          });
+        });
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ok: true,
+          root: "/repo",
+          revision: revA,
+          path: reqBody.path,
+          section: reqBody.section,
+          kind: "text",
+          diff: `@@ -1,1 +1,2 @@\n const keep = 1;\n+const mobile = "${reqBody.path}";\n`,
+          truncated: false,
+        }),
+      };
+    },
+  });
+
+  // 2a) 纯 updateContext() 切上下文（不触发其他 open()）：
+  //     在 thread-1 挂起 openChange（模拟无 AbortError 迟到回包），切到 thread-2 调用 updateContext()，
+  //     随后释放 thread-1 的迟到 openChange 返回 false，绝不能再次触发 mobile.hide()！
+  m.state.threadId = "thread-ctx-1";
+  m.api.updateContext();
+  const staleCtxOnlyChange = m.api.openChange("src/ctx-old.js", { section: "unstaged" });
+  await waitForCalls(mobileDeferredLists, 1);
+  const filesRenderer = m.renderers.find(r => r.kind === "files");
+  assert.ok(filesRenderer, "移动端应已挂载共享文件页实例");
+
+  m.state.threadId = "thread-ctx-2";
+  m.api.updateContext();
+  const closeCallsAfterSwitchOnly = filesRenderer.calls.filter(c => c[0] === "close").length;
+  mobileDeferredLists[0].resolve([]);
+  assert.equal(await staleCtxOnlyChange, false, "切上下文后的迟到 openChange 须返回 false");
+  assert.equal(
+    filesRenderer.calls.filter(c => c[0] === "close").length,
+    closeCallsAfterSwitchOnly,
+    "updateContext() 自身必须推进 mobileOpenChangeEpoch，禁止旧上下文迟到 openChange 返回 false 后再次调用 mobile.hide()"
+  );
+
+  // 2a-2) 切上下文后立即打开新上下文文件页，旧上下文迟到 openChange 同样不得误关新页面
+  m.state.threadId = "thread-ctx-3";
+  m.api.updateContext();
+  const staleCtxChange = m.api.openChange("src/ctx-old-2.js", { section: "unstaged" });
+  await waitForCalls(mobileDeferredLists, 2);
+
+  m.state.threadId = "thread-ctx-4";
+  m.api.updateContext();
+  m.api.open("files");
+  const closeCallsBeforeStale = filesRenderer.calls.filter(c => c[0] === "close").length;
+  mobileDeferredLists[1].resolve([]);
+  assert.equal(await staleCtxChange, false, "切上下文后的迟到 openChange 须返回 false");
+  assert.equal(
+    filesRenderer.calls.filter(c => c[0] === "close").length,
+    closeCallsBeforeStale,
+    "旧上下文迟到 openChange 返回 false 绝不能调用 mobile.hide 误关新上下文文件页"
+  );
+
+  // 2b) 发起 openChange 挂起期间切到移动端后台任务页与子智能体页，迟到 openChange 返回 false 同样不得误调 hide
+  const staleTaskChange = m.api.openChange("src/before-task.js", { section: "unstaged" });
+  await waitForCalls(mobileDeferredLists, 3);
+  m.api.openTask({ id: "task-mobile-1", name: "后台任务" });
+  const closeCallsBeforeTaskStale = filesRenderer.calls.filter(c => c[0] === "close").length;
+  mobileDeferredLists[2].resolve([]);
+  assert.equal(await staleTaskChange, false);
+  assert.equal(
+    filesRenderer.calls.filter(c => c[0] === "close").length,
+    closeCallsBeforeTaskStale,
+    "taskPageFor 已推进 mobileOpenChangeEpoch，迟到 openChange 不得再触发 mobile.hide"
+  );
+
+  const staleSubagentChange = m.api.openChange("src/before-subagents.js", { section: "unstaged" });
+  await waitForCalls(mobileDeferredLists, 4);
+  m.api.openSubagents();
+  const closeCallsBeforeSubagentStale = filesRenderer.calls.filter(c => c[0] === "close").length;
+  mobileDeferredLists[3].resolve([]);
+  assert.equal(await staleSubagentChange, false);
+  assert.equal(
+    filesRenderer.calls.filter(c => c[0] === "close").length,
+    closeCallsBeforeSubagentStale,
+    "openSubagents 已推进 mobileOpenChangeEpoch，迟到 openChange 不得再触发 mobile.hide"
+  );
+
+  m.api.dispose();
+});

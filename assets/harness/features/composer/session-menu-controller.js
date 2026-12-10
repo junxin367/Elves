@@ -5,6 +5,7 @@
 import { composerLocalInputsSupported } from "../../attachments.js";
 import { formatReasoningEffortLabel } from "../../display-labels.js";
 import { closeComposerMenus, loadModels, loadPaneSkillChoices, loadSkillChoices } from "../../core/actions.js";
+import { evaluateComposerGuards } from "../../core/action-guards.js";
 import { closeOverlaysForOwner, pathContainsNode, registerOverlay } from "../../core/overlay-coordinator.js";
 import { conversationPaneFromNode } from "../../core/pane-registry.js";
 import { connected, nativeConnectionVersion, session } from "../../core/state.js";
@@ -29,11 +30,11 @@ import {
 } from "../session/capabilities.js";
 import { sessionInstanceEnabled } from "../session/instances.js";
 import { sessionTools } from "../shell-state.js";
-import { threadDeletionLocked } from "../sidebar/deletion-state.js";
+import { threadDeleted, threadDeletionLocked } from "../sidebar/deletion-state.js";
 import { claudeUsageState, closeClaudeUsageTip } from "./claude-usage.js";
 import {
   SLASH_COMMAND_ALIASES, buildComposerAddMenuOptions, deriveSlashMenuViewState,
-  evaluateAtSuppression, evaluateSlashSuppression, fitFloatingModelMenu,
+  evaluateAtSuppression, evaluateSlashSuppression, fitFloatingModelMenu, isThreadOwnedElsewhere,
   readAtQuery, readSlashQuery, recordAtSuppression, recordSlashSuppression,
   resolveSessionSkillList, scoreSlashCandidate, supportedModelEffortsFor, supportsSessionGoalComposer
 } from "./composer-rules.js";
@@ -91,7 +92,9 @@ export function createSessionMenuController({
   getScheduleDialog,
   fitApprovalArea,
   getOpenFilePaths = null,
-  getCachedChanges = null
+  getCachedChanges = null,
+  evaluateActionGuards = null,
+  sendController = null
 }) {
   const {
     form, prompt, addBtn, optimizeBtn, modelBtn, modelMenu, skillMenu,
@@ -1810,24 +1813,92 @@ export function createSessionMenuController({
     const id = currentThreadId();
     const t = activeThread();
     const creating = creatingNow();
-    const deleting = !creating && !session?.readOnly && !!id && threadDeletionLocked(id);
-    const editing = Boolean(
-      (capabilities.allowEdit && editingMessage)
-      || (capabilities.queuedEdit && (typeof getPaneEditingQueuedMessage === "function" ? getPaneEditingQueuedMessage(typeof pane !== "undefined" ? pane : null) : editingQueuedMessage))
+    const deleting = !creating && !!id && (
+      (typeof threadDeletionLocked === "function" && threadDeletionLocked(id))
+      || (typeof threadDeleted === "function" && threadDeleted(id))
     );
-    const readOnly = isReadOnly();
+    const activeQueuedEdit = capabilities.queuedEdit === true
+      ? (typeof getPaneEditingQueuedMessage === "function"
+        ? getPaneEditingQueuedMessage(typeof pane !== "undefined" ? pane : null)
+        : editingQueuedMessage)
+      : null;
+    const editingMsg = Boolean(capabilities.allowEdit && editingMessage);
+    const editing = Boolean(editingMsg || activeQueuedEdit);
+    const readOnly = Boolean(isReadOnly());
     const instanceId = activePaneInstanceId();
     const enabled = !instanceId || sessionInstanceEnabled(instanceId);
+    const backend = activePaneBackend();
     const usage = contextUsage(t?.tokenUsage);
     const goalReason = state.selectedGoal ? "" : goalComposerReason();
     const scheduledSupported = session?.capabilities?.scheduledMessages === true;
-    const paneOnline = pane.primaryMain ? connected : (typeof backendConnected === "function" ? backendConnected(activePaneBackend()) : connected);
-    const scheduledDisabled = creating || !!state.selectedGoal || editing || readOnly || !id || !paneOnline || !enabled;
+    const paneOnline = pane.primaryMain
+      ? connected
+      : (typeof backendConnected === "function" ? backendConnected(backend) : connected);
+    const activity = !creating && id && typeof receiptActivityForThread === "function"
+      ? receiptActivityForThread(id)
+      : null;
+    const busySending = Boolean(state.sending || activity?.busy);
+    const busyStopping = Boolean(state.stopping || activity?.stopping);
+    const selectedScheduledAt = !state.selectedGoal
+      && Number.isSafeInteger(state.selectedScheduledAt)
+      && state.selectedScheduledAt > 0
+      ? state.selectedScheduledAt
+      : null;
+    const ownedElsewhere = Boolean(t && typeof isThreadOwnedElsewhere === "function" && isThreadOwnedElsewhere(t));
+    const compacting = !creating && Boolean(id && typeof compactionLocked === "function" && compactionLocked(id));
+    const hasQueuedMessages = Array.isArray(t?.queuedMessages) && t.queuedMessages.length > 0;
+    const queuePaused = Boolean(hasQueuedMessages && t.queuedMessages.some(item => item?.paused === true || item?.manualPaused === true));
+    const goalVisible = goalEntryVisible();
+    // ARCH-003 / UI-010 单源门禁：+ 菜单直接由 sendController.evaluateActionGuards 或 core/action-guards.js 驱动，
+    // 不再绕过 action-guards.js 手动硬覆盖 scheduledDisabled；打开时间选择器时将 scheduledAtMs 置空避免过期时间锁死修改入口。
+    const guardEvaluator = typeof evaluateActionGuards === "function"
+      ? evaluateActionGuards
+      : (typeof sendController !== "undefined" && typeof sendController?.evaluateActionGuards === "function"
+        ? overrides => sendController.evaluateActionGuards(overrides)
+        : null);
+    const guardSnapshot = {
+      thread: t,
+      threadId: id || null,
+      connected: Boolean(paneOnline),
+      instanceEnabled: Boolean(enabled),
+      readOnly,
+      ownedElsewhere,
+      deleting,
+      creating,
+      hasThread: Boolean(id && t),
+      backend,
+      running: !creating && Boolean(pane?.isActiveThread?.()),
+      compacting,
+      busySending,
+      busyStopping,
+      pendingReceipt: Boolean(hasPendingReceipt()),
+      quotaLimited: Boolean(t?.quotaLimited),
+      hasQueuedMessages,
+      queuePaused,
+      queuedCount: Array.isArray(t?.queuedMessages) ? t.queuedMessages.length : 0,
+      goalMode: Boolean(state.selectedGoal),
+      scheduling: selectedScheduledAt !== null,
+      scheduledAtMs: null,
+      editingMessage: editingMsg,
+      editingQueued: Boolean(activeQueuedEdit),
+      editingQueuedLoading: Boolean(activeQueuedEdit?.state === "starting" || activeQueuedEdit?.hydrating),
+      supportsScheduled: scheduledSupported,
+      supportsGoal: goalVisible,
+      attachmentsLoading: Boolean(attachments?.isLoading?.())
+    };
+    const resolvedGuards = guardEvaluator
+      ? guardEvaluator({ scheduledAtMs: null, supportsScheduled: scheduledSupported, supportsGoal: goalVisible })
+      : (typeof evaluateComposerGuards === "function" ? evaluateComposerGuards(guardSnapshot) : null);
+    // 仅在旧 VM 源码切片剥离 import（无 action-guards.js 运行时）时退回等价离散判定，确保历史 harness-ui-state 用例零回归。
+    const fallbackScheduledDisabled = resolvedGuards
+      ? null
+      : (creating || deleting || !!state.selectedGoal || editing || readOnly || !id || !paneOnline || !enabled || busySending || busyStopping);
     addBtn.menuOptions = buildComposerAddMenuOptions({
       readOnly: readOnly || !enabled,
       inlineDescriptions: capabilities.allowCreating === true,
+      guards: resolvedGuards,
       scheduledSupported,
-      scheduledDisabled,
+      scheduledDisabled: fallbackScheduledDisabled,
       selectedScheduledAt: state.selectedScheduledAt,
       scheduledLabel: state.selectedScheduledAt ? scheduledTimeLabel(state.selectedScheduledAt) : "",
       onOpenSchedule: () => openSchedulePicker(),
@@ -1835,7 +1906,7 @@ export function createSessionMenuController({
       compactUsageText: compactUsageDescription(usage),
       compactDisabled: !compactEntryAvailable(),
       onTriggerCompaction: () => void triggerCompaction(),
-      goalSupported: goalEntryVisible(),
+      goalSupported: goalVisible,
       selectedGoal: state.selectedGoal,
       goalDisabled: !!state.selectedScheduledAt || !!goalReason || editing,
       goalDescription: state.selectedGoal ? "点击取消目标模式" : goalReason,

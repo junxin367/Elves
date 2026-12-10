@@ -685,9 +685,10 @@ export function mountSessionTools(options) {
     const value = { ...(getContext() || {}) }, nextAuthorization = authorizationIdentity(value);
     // 会话/新建项目分别保留标签、内容、选中项、显隐、宽度及标签滚动；注销或更换授权才释放全部页面与请求。
     if (nextAuthorization !== authorizationKey) {
+      ++mobileOpenChangeEpoch;
       mobileTasks?.dispose();mobileTasks=null;
       mobileSubagents?.dispose();mobileSubagents=null;
-      // 授权变更时同步收起移动端变更/文件整页，确保 inertState 恢复且内部 lastOverlayActive 归零不失步。
+      // 授权变更时同步收起移动端变更/文件整页并推进代次，确保 inertState 恢复、内部 lastOverlayActive 归零且迟到 openChange 不误关新页。
       mobile?.hide?.();
       mobileSubagentsOverlayActive=false;mobileTasksOverlayActive=false;mobileToolsOverlayActive=false;
       stopRequests.clear();
@@ -697,7 +698,8 @@ export function mountSessionTools(options) {
     if (next !== contextKey || !currentContext) {
       closePanelPopup();
       mobileTasks?.dispose();mobileTasks=null;
-      // 主会话或新建项目切换时收起移动端跨项目/跨会话覆写页并清空 mobileOverride，防止旧浮层滞留遮挡新上下文。
+      // 主会话或新建项目切换时递增移动端打开代次并收起跨项目/跨会话覆写页，防止旧浮层滞留或迟到 openChange 回包反杀新上下文页面。
+      ++mobileOpenChangeEpoch;
       if (mobileOverride || (!desktop() && mobileToolsOverlayActive)) {
         mobileOverride = null;
         mobile?.hide?.();
@@ -756,7 +758,10 @@ export function mountSessionTools(options) {
       selectTab(existing);
       if (item.kind === "file") void existing.renderer.openFile(item.path, item.line);
       else if (item.kind === "change") {
-        if (!item.deferOpen) void existing.renderer.openChange(item.file, item.list);
+        if (!item.deferOpen) {
+          existing.openChangeEpoch = (existing.openChangeEpoch || 0) + 1;
+          void existing.renderer.openChange(item.file, item.list);
+        }
       }
       else if (item.kind === "changes") existing.renderer.open("changes");
       else void existing.renderer.open();
@@ -1044,7 +1049,10 @@ export function mountSessionTools(options) {
     }
     else if (item.kind === "changes") renderer.open("changes");
     else if (item.kind === "change") {
-      if (!item.deferOpen) void renderer.openChange(item.file, item.list);
+      if (!item.deferOpen) {
+        record.openChangeEpoch = (record.openChangeEpoch || 0) + 1;
+        void renderer.openChange(item.file, item.list);
+      }
     }
     else if (item.kind === "files" || taskPage || subagentsPage) void renderer.open();
     else void renderer.openFile(item.path, item.line);
@@ -1086,7 +1094,8 @@ export function mountSessionTools(options) {
     updateContext();
     if(!currentContext?.value.threadId || currentContext.value.creating)return;
     if(desktop())return openTab(item);
-    // 先释放互斥覆盖层并经 beforeOpen 关闭侧栏/弹层，再挂载后台任务页并锁工作区，避免侧栏被 hasMobileOverlay 挡住或备份脏 inert。
+    // 先推进移动端打开代次、释放互斥覆盖层并经 beforeOpen 关闭侧栏/弹层，再挂载后台任务页并锁工作区，避免迟到 openChange 反杀或备份脏 inert。
+    ++mobileOpenChangeEpoch;
     disposeActiveMobileSubagents();
     mobile?.hide?.();
     beforeOpen?.();
@@ -1125,7 +1134,8 @@ export function mountSessionTools(options) {
         return;
       }
     }
-    // 打开移动端列表整页（z-index:200）前先收起更高层级的后台任务或文件/变更整页，防止被遮挡与 inert 互锁。
+    // 打开移动端列表整页（z-index:200）前先推进移动端打开代次并收起更高层级的后台任务或文件/变更整页，防止迟到 openChange 反杀与 inert 互锁。
+    ++mobileOpenChangeEpoch;
     mobileTasks?.dispose();
     mobileTasks = null;
     mobile?.hide?.();
@@ -1138,7 +1148,8 @@ export function mountSessionTools(options) {
       openSubagent: (agent, parentThreadId) => options.openSubagent?.(agent, parentThreadId),
       canResume: () => !desktop(),
       beforeResume: () => {
-        // 从只读详情恢复列表整页前同步冲刷残留的后台任务/文件/变更退出定时器，防止退场兜底回调误还原 inert 或抢焦点。
+        // 从只读详情恢复列表整页前同步推进打开代次并冲刷残留的后台任务/文件/变更退出定时器，防止迟到 openChange 或退场兜底误还原 inert。
+        ++mobileOpenChangeEpoch;
         mobileTasks?.dispose();
         mobileTasks = null;
         mobile?.hide?.();
@@ -1211,9 +1222,13 @@ export function mountSessionTools(options) {
       const hadExisting = Boolean(ctx?.tabs?.has(key));
       const record = openTab({ ...itemSpec, deferOpen: true });
       if (!record?.renderer?.openChange) return false;
+      // 回归防护（Fix-2 / P1-6）：为桌面端每个变更标签维护 per-record openChangeEpoch，
+      // 双击同一变更文件触发并发 openChange 时，旧请求中止返回 false 不得反杀新请求正在加载的标签。
+      const openEpoch = (record.openChangeEpoch || 0) + 1;
+      record.openChangeEpoch = openEpoch;
       const loaded = await record.renderer.openChange(target);
       if (!loaded) {
-        if (!hadExisting && ctx?.tabs?.get(record.key) === record) {
+        if (openEpoch === record.openChangeEpoch && !hadExisting && ctx?.tabs?.get(record.key) === record) {
           closeTab(record.key, false, ctx);
         }
         return false;
@@ -1473,6 +1488,7 @@ export function mountSessionTools(options) {
         && (!parentThreadId || mobileSubagents.parentThreadId === parentThreadId)),
     hideMobileOverlays() {
       if (disposed) return;
+      ++mobileOpenChangeEpoch;
       mobileTasks?.dispose();
       mobileTasks = null;
       mobile?.hide?.();
@@ -1558,6 +1574,7 @@ export function mountSessionTools(options) {
         mobileSubagentsOverlayActive = false;
       }
       if (affectedCurrent) {
+        ++mobileOpenChangeEpoch;
         mobileTasks?.dispose();
         mobileTasks = null;
         mobile?.hide?.();
@@ -3312,7 +3329,6 @@ function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, bef
         repository: file.repository || "",
         epoch: targetEpoch
       };
-      openingChange = openToken;
       detailTitle.textContent = fileParts(file).name;
       showDetail({ recordHistory: false });
       if (!detailRecord) {
@@ -3320,18 +3336,21 @@ function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, bef
         else setDetailNotice(unavailableChanges(), true);
       }
       try {
+        // 将 openingChange 赋值放在 try 首行，确保任何异常路径均由 finally 清理，杜绝脏引用残留。
+        openingChange = openToken;
         const list = listResponse(snapshot);
         if (list && project) acceptList(project, list);
         else await refreshChanges({ fresh: true });
       } finally {
         if (openingChange === openToken) openingChange = null;
       }
-      // 回归防护（W5-4）：acceptList 刷新后会用 listResponse 新构造的对象引用替换 selectedFile，
+      // 回归防护（W5-4 / P1-6）：acceptList 刷新后会用 listResponse 新构造的对象引用替换 selectedFile，
       // 必须按 detailKey 语义主键比对而非严格引用相等（selectedFile !== file），否则只要文件在列表中就会误判切换并恒返回 false。
-      // 异步拉取期间若用户已点返回退出、关闭详情、切到其他差异目标或触发新的详情代次，立即中止且不得写历史或清空后继目标骨架。
+      // 异步拉取期间若用户已点返回退出、关闭详情、切到其他差异目标或触发新的详情代次，立即中止且不得写历史；
+      // 特别地，当 targetEpoch !== detailEpoch 时表示新请求已接管详情视图，严禁过期请求清空新请求正在展示的加载骨架。
       const sameTarget = Boolean(selectedFile && detailKey(selectedFile) === targetKey);
       if (!liveActive() || !detailVisible || targetEpoch !== detailEpoch || !sameTarget) {
-        if (!detailRecord && (!detailVisible || sameTarget || !selectedFile)) {
+        if (!detailRecord && (!detailVisible || (targetEpoch === detailEpoch && (sameTarget || !selectedFile)))) {
           detail.replaceChildren(); clearDetailControls();
         }
         return false;

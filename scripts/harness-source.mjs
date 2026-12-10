@@ -70,6 +70,13 @@ export async function loadHarnessAppSource(root = defaultRoot) {
       setters.set(match[1], match[2]);
   }
   for (const [setter, name] of [
+    ["setSession", "session"],
+    ["setSidebar", "sidebar"],
+    ["setConnected", "connected"],
+    ["setBusy", "busy"],
+    ["setNativeConnectionVersion", "nativeConnectionVersion"],
+    ["setPageLeaving", "pageLeaving"],
+    ["setStopping", "stopping"],
     ["setSelectedModel", "selectedModel"],
     ["setSelectedEffort", "selectedEffort"],
     ["setModelChoiceVersion", "modelChoiceVersion"],

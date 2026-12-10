@@ -39,6 +39,7 @@ import { editingQueuedMessage, getPaneEditingQueuedMessage, queueDrag, queuedEdi
 import { antigravityThreadId, backendConnected, claudeThreadId, conversationBackend, privateInputScope } from "../session/capabilities.js";
 import { conversationInstanceId, sessionInstanceEnabled } from "../session/instances.js";
 import { renderRelatedOperationStatus } from "../session/related.js";
+import { threadDeleted, threadDeletionLocked } from "../sidebar/deletion-state.js";
 import {
   buildSchedulePresets, fitFloatingApprovalArea, isPersistentSideThread, maxScheduledAtMs,
   minScheduledAtMs, scheduleInputValueMs
@@ -134,18 +135,24 @@ export function createSessionAuxController({
     const pendingReceiptRecord = typeof getPendingReceipt === "function"
       ? getPendingReceipt()
       : (id ? receiptForPayload({ threadId: id }) : null);
+    const deleting = !creating && Boolean(id && (
+      (typeof threadDeletionLocked === "function" && threadDeletionLocked(id))
+      || (typeof threadDeleted === "function" && threadDeleted(id))
+    ));
     return {
       thread: t,
       threadId: id || null,
       supportsScheduled: session?.capabilities?.scheduledMessages === true,
       connected: Boolean(isPaneOnlineNow()),
       instanceEnabled: !instanceId || sessionInstanceEnabled(instanceId),
+      deleting,
       readOnly: Boolean(isReadOnly()),
       creating,
       hasThread: Boolean(id && t),
       backend,
       running: Boolean(!creating && pane?.isActiveThread?.()),
       compacting: Boolean(id && compactionLocked(id)),
+      quotaLimited: Boolean(t?.quotaLimited),
       goalMode: Boolean(state.selectedGoal),
       editingMessage: editingMsg,
       editingQueued: Boolean(activeQueuedEdit),
@@ -172,6 +179,9 @@ export function createSessionAuxController({
     }
     if (!snapshot.connected) {
       return { allowed: false, code: "offline", reason: "连接中断，恢复连接后可设置定时发送" };
+    }
+    if (snapshot.deleting) {
+      return { allowed: false, code: "deleting", reason: "此会话正在删除或待核对删除结果" };
     }
     if (snapshot.readOnly) {
       return { allowed: false, code: "read_only", reason: "当前会话仅支持只读查看" };

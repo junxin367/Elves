@@ -219,6 +219,7 @@ export function createSessionSendController({
       busySending: Boolean(state.sending || activity?.busy),
       busyStopping: Boolean(state.stopping || activity?.stopping),
       pendingReceipt: Boolean(hasPendingReceipt()),
+      quotaLimited: Boolean(t?.quotaLimited),
       hasUnfinishedGoal,
       goalMode: Boolean(state.selectedGoal),
       scheduling: selectedScheduledAt !== null,

@@ -19,6 +19,7 @@ import { busy, connected, nativeConnectionVersion, pageLeaving, session, stoppin
 import { recoveryStore } from "../../core/stores.js";
 import { randomId } from "../../core/util.js";
 import { api, receiptResultState } from "../api.js";
+import { buildMainComposerGuardSnapshot } from "./composer.js";
 import { buildSchedulePresets, maxScheduledAtMs, minScheduledAtMs, scheduleInputValueMs } from "./composer-rules.js";
 import { failedInputRecoveries, inputDraftEmpty, persistInputDraft, recoveryGeneration, rememberDraft,
   snapshotDraft, storeDraft, storedDraft } from "./drafts.js";
@@ -26,12 +27,14 @@ import { restoreDraft } from "./draft-restore.js";
 import { queuedMessageInputDraft } from "./input-content.js";
 import { ensureScheduledPromptSpacing, focusPromptEditor, promptSelection } from "./prompt-editor.js";
 import { pending, reportMutationError } from "../conversation/pending-state.js";
-import { beginReceiptActivity, captureReceiptOwner } from "../conversation/receipt-context.js";
+import { beginReceiptActivity, captureReceiptOwner, receiptActivityForThread } from "../conversation/receipt-context.js";
 import { editingMessage } from "../messages/message-edit.js";
 import { editingQueuedMessage } from "../queue/state.js";
 import { renderSelectedSkills } from "./selected-skills.js";
 import { scheduledTimeLabel, setSelectedScheduledAt } from "./scheduled-state.js";
 import { privateInputScope, threadReadOnly } from "../session/capabilities.js";
+import { activeInstanceId, conversationInstanceId, sessionInstanceEnabled } from "../session/instances.js";
+import { threadDeleted, threadDeletionLocked } from "../sidebar/deletion-state.js";
 
 let scheduledMessages = [], scheduledRequest = null, scheduledLoadedThread = null, scheduledLoadedScope = null;
 let scheduledReadScope = null;
@@ -61,15 +64,38 @@ export function scheduledMessagesSupported() {
   return session?.capabilities?.scheduledMessages === true;
 }
 
-// ARCH-003 / UI-010 单源门禁：主会话定时发送的打开弹窗与确认时间统一经 core/action-guards.js 的 canScheduleMessage 判定，
-// 在「额度受限 + 存在排队消息 / 队列暂停 / 正在运行」等场景下与 + 菜单、发送控制器保持 100% 一致，不被即时发送限制误拦截；
+// ARCH-003 / UI-010 单源门禁：主会话定时发送的打开弹窗与确认时间优先直接复用 composer.js::buildMainComposerGuardSnapshot，
+// 并统一经 core/action-guards.js 的 canScheduleMessage 判定（含 deleting、instanceEnabled、activity?.busy/stopping 与完整只读态），
+// 确保在「删除锁定 / 实例停用 / 额度受限 + 存在排队消息 / 队列暂停 / 正在运行」等场景下与 + 菜单、发送控制器保持 100% 一致；
 // 保留 typeof 探测兜底，确保旧 vm 切片测试（scripts/harness-source.mjs）剥离 import 时零回归。
 function buildMainScheduleGuardSnapshot(overrides = {}) {
+  if (typeof buildMainComposerGuardSnapshot === "function") {
+    return buildMainComposerGuardSnapshot({
+      supportsScheduled: scheduledMessagesSupported(),
+      ...overrides
+    });
+  }
   const sessionState = readMainSessionState();
   const composerState = readMainComposerState();
-  const selectedId = sessionState.selectedId || "";
-  const thread = sessionState.thread && (!selectedId || sessionState.thread.id === selectedId)
+  const creating = sessionState.creating === true;
+  const selectedId = creating ? "" : (sessionState.selectedId || "");
+  const thread = !creating && sessionState.thread && (!selectedId || sessionState.thread.id === selectedId)
     ? sessionState.thread
+    : null;
+  const targetId = thread?.id || selectedId;
+  const deleting = !creating && Boolean(targetId && (
+    (typeof threadDeletionLocked === "function" && threadDeletionLocked(targetId))
+    || (typeof threadDeleted === "function" && threadDeleted(targetId))
+  ));
+  const instanceId = (typeof conversationInstanceId === "function"
+    ? conversationInstanceId(thread || (selectedId ? { id: selectedId } : null))
+    : "")
+    || (typeof activeInstanceId === "function" ? activeInstanceId() : "");
+  const instanceEnabled = !instanceId
+    || typeof sessionInstanceEnabled !== "function"
+    || sessionInstanceEnabled(instanceId);
+  const activity = !creating && targetId && typeof receiptActivityForThread === "function"
+    ? receiptActivityForThread(targetId)
     : null;
   const editingQueued = typeof editingQueuedMessage !== "undefined" ? editingQueuedMessage : null;
   const editingMsg = typeof editingMessage !== "undefined" ? editingMessage : null;
@@ -78,15 +104,18 @@ function buildMainScheduleGuardSnapshot(overrides = {}) {
     threadId: selectedId || null,
     supportsScheduled: scheduledMessagesSupported(),
     connected: Boolean(connected),
-    readOnly: Boolean(threadReadOnly()),
-    creating: sessionState.creating === true,
+    instanceEnabled,
+    deleting,
+    readOnly: Boolean(threadReadOnly(selectedId)),
+    creating,
     hasThread: Boolean(selectedId && thread),
+    quotaLimited: Boolean(thread?.quotaLimited),
     goalMode: Boolean(composerState.selectedGoal),
     editingMessage: Boolean(editingMsg),
     editingQueued: Boolean(editingQueued),
     editingQueuedLoading: Boolean(editingQueued?.state === "starting" || editingQueued?.hydrating),
-    busySending: Boolean(busy),
-    busyStopping: Boolean(stopping),
+    busySending: Boolean(busy || activity?.busy),
+    busyStopping: Boolean(stopping || activity?.stopping),
     pendingReceipt: Boolean(pending),
     attachmentsLoading: getMainPaneAttachments()?.isLoading?.() === true,
     ...overrides
@@ -102,8 +131,14 @@ export function evaluateMainScheduleGuard(overrides = {}) {
   if (!snapshot.supportsScheduled) {
     return { allowed: false, code: "scheduled_unsupported", reason: "当前服务暂不支持定时发送" };
   }
+  if (snapshot.instanceEnabled === false) {
+    return { allowed: false, code: "instance_disabled", reason: "当前会话实例已在设置中停用" };
+  }
   if (!snapshot.connected) {
     return { allowed: false, code: "offline", reason: "连接中断，恢复连接后可设置定时发送" };
+  }
+  if (snapshot.deleting) {
+    return { allowed: false, code: "deleting", reason: "此会话正在删除或待核对删除结果" };
   }
   if (snapshot.readOnly) {
     return { allowed: false, code: "read_only", reason: "当前会话仅支持只读查看" };

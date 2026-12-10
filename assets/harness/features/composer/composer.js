@@ -12,20 +12,24 @@ import {
   evaluateComposerGuards
 } from "../../core/action-guards.js";
 import {
-  getMainConversationPane, getMainPaneComposer, getMainPaneRef, readMainSessionState
+  getMainConversationPane, getMainPaneComposer, getMainPaneRef, readMainComposerState, readMainSessionState
 } from "../../core/pane-registry.js";
-import { connected, pageLeaving, session } from "../../core/state.js";
+import { busy, connected, pageLeaving, session, stopping } from "../../core/state.js";
 import { api } from "../api.js";
+import { compactionLocked } from "../conversation/compaction.js";
 import { pending } from "../conversation/pending-state.js";
-import { receiptInView } from "../conversation/receipt-context.js";
+import { receiptActivityForThread, receiptInView } from "../conversation/receipt-context.js";
 import { taskPlanScrollHandled } from "../conversation/task-plan-scroll.js";
 import { editingMessage } from "../messages/message-edit.js";
 import { editingQueuedMessage } from "../queue/state.js";
 import {
-  antigravityThreadId, claudeThreadId, isActiveThread, privateInputScope
+  antigravityThreadId, claudeThreadId, isActiveThread, privateInputScope, threadReadOnly
 } from "../session/capabilities.js";
+import { activeInstanceId, conversationInstanceId, sessionInstanceEnabled } from "../session/instances.js";
 import { currentThreadDisplay } from "../session/thread-cache.js";
 import { rememberThreadDisplay } from "../session/thread-display.js";
+import { threadDeleted, threadDeletionLocked } from "../sidebar/deletion-state.js";
+import { isThreadOwnedElsewhere } from "./composer-rules.js";
 import {
   composerMetricsContext, composerMetricsHasTurn, composerMetricsLatestTurn, composerMetricsState,
   normalizeComposerMetrics, renderComposerMetrics, resetComposerMetrics, setComposerMetricsState
@@ -61,12 +65,14 @@ export function updateComposer(options = {}) {
 }
 
 // ARCH-003 / UI-010 主会话输入区集中式操作门禁桥接：
-// 统一从主面板状态、连接态、编辑态与排队状态构造 ActionGuardSnapshot 并委托给 core/action-guards.js，
-// 使加号菜单、定时发送弹窗与主发送按钮在「额度受限 + 存在排队消息 / 队列暂停 / 正在运行」等复合场景下完全同源。
+// 统一从主面板状态、连接态、实例启用态、删除锁定、只读、在途回执活动、编辑态与排队状态构造 ActionGuardSnapshot
+// 并委托给 core/action-guards.js，供 scheduled-message.js、主输入区与 + 菜单共用同一份真相源，
+// 确保在「删除锁定 / 实例停用 / 额度受限 + 存在排队消息 / 队列暂停 / 正在运行」等复合场景下完全同源。
 export function buildMainComposerGuardSnapshot(overrides = {}) {
   const sessionState = readMainSessionState();
   const mainComposer = getMainPaneComposer();
-  const composerState = mainComposer?.state || {};
+  const composerState = mainComposer?.state
+    || (typeof readMainComposerState === "function" ? readMainComposerState() : {});
   const creating = sessionState.creating === true;
   const selectedId = creating ? "" : (sessionState.selectedId || "");
   const thread = !creating && sessionState.thread && (!selectedId || sessionState.thread.id === selectedId)
@@ -76,6 +82,31 @@ export function buildMainComposerGuardSnapshot(overrides = {}) {
     || (selectedId && claudeThreadId(selectedId) ? "claude"
       : selectedId && antigravityThreadId(selectedId) ? "antigravity"
       : "codex");
+  const instanceId = (typeof conversationInstanceId === "function"
+    ? conversationInstanceId(thread || (selectedId ? { id: selectedId } : null))
+    : "")
+    || (typeof activeInstanceId === "function" ? activeInstanceId() : "");
+  const instanceEnabled = !instanceId
+    || typeof sessionInstanceEnabled !== "function"
+    || sessionInstanceEnabled(instanceId);
+  const deleting = !creating && Boolean(selectedId && (
+    (typeof threadDeletionLocked === "function" && threadDeletionLocked(selectedId))
+    || (typeof threadDeleted === "function" && threadDeleted(selectedId))
+  ));
+  const activity = !creating && selectedId && typeof receiptActivityForThread === "function"
+    ? receiptActivityForThread(selectedId)
+    : null;
+  const readOnly = Boolean(
+    session?.readOnly === true
+    || thread?.readOnly === true
+    || (typeof threadReadOnly === "function" && threadReadOnly(selectedId))
+  );
+  const ownedElsewhere = Boolean(
+    thread && typeof isThreadOwnedElsewhere === "function" && isThreadOwnedElsewhere(thread)
+  );
+  const compacting = !creating && Boolean(
+    selectedId && typeof compactionLocked === "function" && compactionLocked(selectedId)
+  );
   const selectedScheduledAt = !composerState.selectedGoal
     && Number.isSafeInteger(composerState.selectedScheduledAt)
     && composerState.selectedScheduledAt > 0
@@ -97,14 +128,19 @@ export function buildMainComposerGuardSnapshot(overrides = {}) {
     thread,
     threadId: selectedId || null,
     connected: Boolean(connected),
-    readOnly: Boolean(session?.readOnly === true || thread?.readOnly === true),
+    instanceEnabled,
+    readOnly,
+    ownedElsewhere,
+    deleting,
     creating,
     hasThread: Boolean(selectedId && thread),
     backend,
     running: !creating && Boolean(isActiveThread()),
-    busySending: Boolean(composerState.sending),
-    busyStopping: Boolean(composerState.stopping),
+    compacting,
+    busySending: Boolean(composerState.sending || busy || activity?.busy),
+    busyStopping: Boolean(composerState.stopping || stopping || activity?.stopping),
     pendingReceipt,
+    quotaLimited: Boolean(thread?.quotaLimited),
     goalMode: Boolean(composerState.selectedGoal),
     scheduling: selectedScheduledAt !== null,
     scheduledAtMs: selectedScheduledAt,
@@ -132,9 +168,11 @@ export function canScheduleMainComposerMessage(overrides = {}) {
     return canScheduleMessage(snapshot);
   }
   return {
-    allowed: Boolean(snapshot.supportsScheduled && snapshot.connected && !snapshot.readOnly
+    allowed: Boolean(snapshot.supportsScheduled && snapshot.instanceEnabled && snapshot.connected
+      && !snapshot.deleting && !snapshot.readOnly
       && !snapshot.creating && snapshot.hasThread && !snapshot.goalMode
-      && !snapshot.editingMessage && !snapshot.editingQueued && !snapshot.editingQueuedLoading),
+      && !snapshot.editingMessage && !snapshot.editingQueued && !snapshot.editingQueuedLoading
+      && !snapshot.busySending && !snapshot.busyStopping),
     code: "allowed",
     reason: ""
   };

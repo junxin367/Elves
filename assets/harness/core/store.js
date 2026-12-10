@@ -158,20 +158,42 @@ export function createStore(initialState, options = {}) {
   /** @type {unknown} */
   let batchLastMeta = undefined;
 
+  /** @type {Array<{ nextState: S, prevState: S, context: StoreChangeContext }>} */
+  const pendingNotifications = [];
+  /** @type {boolean} */
+  let notifying = false;
+
   /**
-   * 按注册快照安全分发变更事件；遍历中允许订阅者重入 setState 或退订其他订阅者。
+   * 按注册快照安全分发变更事件（trampoline 队列）：
+   * 遍历中若订阅者重入 setState / patchState / reset，状态与 revision 立即同步提交，
+   * 但后续通知压入 FIFO 队列，待当前轮次结束后按严格递增 revision 顺序依次派发，
+   * 杜绝后续监听器「先收到 rev 2 再收到过时 rev 1」的乱序现象，同时允许回调内退订其他订阅者。
    *
    * @param {S} nextState
    * @param {S} prevState
    * @param {StoreChangeContext} context
    */
   function notify(nextState, prevState, context) {
-    if (!subscribers.size) return;
-    const entries = [...subscribers];
-    for (let i = 0; i < entries.length; i += 1) {
-      const entry = entries[i];
-      if (!entry.active) continue;
-      entry.listener(nextState, prevState, context);
+    if (!subscribers.size && !notifying) return;
+    pendingNotifications.push({ nextState, prevState, context });
+    if (notifying) return;
+    notifying = true;
+    let head = 0;
+    try {
+      while (head < pendingNotifications.length) {
+        const item = pendingNotifications[head];
+        head += 1;
+        if (!subscribers.size) continue;
+        const entries = [...subscribers];
+        for (let i = 0; i < entries.length; i += 1) {
+          const entry = entries[i];
+          if (!entry.active) continue;
+          entry.listener(item.nextState, item.prevState, item.context);
+        }
+      }
+    } finally {
+      pendingNotifications.length = 0;
+      notifying = false;
     }
   }
 
@@ -300,11 +322,15 @@ export function createStore(initialState, options = {}) {
     /** @type {T} */
     let prevSlice = selector(currentState);
     if (fireImmediately) {
+      const initialRevision = revision;
       listener(prevSlice, prevSlice, {
-        revision,
-        prevRevision: revision,
+        revision: initialRevision,
+        prevRevision: initialRevision,
         meta: undefined
       });
+      // 若 fireImmediately 回调内部重入 setState，必须将基线 prevSlice 同步至最新状态，
+      // 避免过时 prevSlice 在后续回切时误判等价而吞掉真实变更。
+      prevSlice = selector(currentState);
     }
 
     return subscribe((nextState, _prevState, context) => {
