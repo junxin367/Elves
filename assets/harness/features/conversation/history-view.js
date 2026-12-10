@@ -12,6 +12,7 @@ import { notice } from "../../ui/notice.js";
 import { restoreTrackedScrollersIn } from "../../ui/scroll-follow.js";
 import { syncExclusiveEmptyStage } from "../../ui/state-block.js";
 import { renderItem, selectThread } from "../../core/actions.js";
+import { describeMessageObject } from "../../core/object-capabilities.js";
 import { getMainConversationPane, readMainSessionState } from "../../core/pane-registry.js";
 import { busy, connected, session, stopping } from "../../core/state.js";
 import { readCache, transcriptCache } from "../../core/stores.js";
@@ -510,8 +511,11 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
           : activeThread?.capabilities?.forkHistory !== false;
         const turnForkEligible = forkHistoryAllowed
           || (turn === lastVisibleTurn && turn === lastRealTurn && !isThreadRunning());
+        // ARCH-005 生产接入：由 features 层将 core/object-capabilities.js::describeMessageObject 注入 root 层 message-actions.js，
+        // 使生产消息动作栏 100% 走统一能力描述器裁决，同时严守 root 不依赖 core 的分层门禁。
         renderMessageActions(node, item, {
           threadId, inActivity,
+          describeMessage: describeMessageObject,
           readOnly: !allowEdit ? true : (paneReadOnly || !threadSentMessageEditAllowed(threadId)),
           turnInProgress: isThreadRunning(),
           editSupported: allowEdit && !item.remoteDirectSend && activeThread?.id === activeThreadId && connected && !busy && !stopping && !pending

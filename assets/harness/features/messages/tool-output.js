@@ -54,6 +54,12 @@ function renderGenericToolOutput(body, item) {
   };
   update(); body.append(more);
 }
+function removeExistingBody(existingBody) {
+  if (existingBody?._toolOutputState?.type === "deferred") {
+    existingBody._toolOutputState.disposed = true;
+  }
+  existingBody?.remove();
+}
 function scrollOutputWithFollow(output, streaming, update) {
   if (typeof withTrackedScrollUpdate === "function") {
     withTrackedScrollUpdate(output, update, {
@@ -86,38 +92,75 @@ export function restoreOutputScrollPosition(output, { streaming = false } = {}) 
 
 export function renderToolOutput(details, item, { streaming = false, streamKey = "", markdownOptions = null, onHydrate = null } = {}) {
   if (!details.open) {
-    details.querySelector(":scope > .tool-body")?.remove();
+    removeExistingBody(details.querySelector(":scope > .tool-body"));
     if (streamKey && typeof dropStreamPacerKey === "function") dropStreamPacerKey(streamKey);
     return;
   }
   const existingBody = details.querySelector(":scope > .tool-body");
+  const hasHydrate = typeof onHydrate === "function";
   // ARCH-005 首批生产接入：统一经 core/object-capabilities.js::describeToolOutputPipeline 解析
   // Phase 3 deferOutput 存根（{ deferred: true, blobId, byteLen, preview }）与常规工具输出；
   // 下方回退分支仅保留给剥离 import 的历史 harness-ui-state VM 源码切片测试，待 Phase 4 迁出至原生 ESM 后退役。
   const pipeline = typeof describeToolOutputPipeline === "function"
-    ? describeToolOutputPipeline(item, { streaming })
+    ? describeToolOutputPipeline(item, { streaming, canHydrate: hasHydrate })
     : null;
 
   if (pipeline?.mode === "deferred") {
     const prev = existingBody?._toolOutputState;
     const cmd = item.type === "commandExecution" ? commandText(item) : "";
-    if (prev?.type === "deferred" && prev.blobId === pipeline.blobId
-        && prev.previewText === pipeline.previewText && prev.summaryText === pipeline.summaryText
+    const fieldName = pipeline.fieldName || null;
+    const deferredKey = Array.isArray(pipeline.deferredBlobs)
+      ? pipeline.deferredBlobs.map(entry => `${entry.fieldName}:${entry.blobId}`).join("|")
+      : (pipeline.blobId || "");
+    if (prev?.type === "deferred"
+        && prev.blobId === pipeline.blobId
+        && prev.byteLen === pipeline.byteLen
+        && prev.fieldName === fieldName
+        && prev.deferredKey === deferredKey
+        && prev.previewText === pipeline.previewText
+        && prev.summaryText === pipeline.summaryText
+        && prev.hydrationActionLabel === pipeline.hydrationActionLabel
+        && prev.needsHydration === pipeline.needsHydration
+        && prev.hasHydrate === hasHydrate
         && prev.cmd === cmd) {
+      // 原位复用时必须同步刷新动态回调、最新 item 与管线快照，避免按钮保留过期闭包。
+      prev.onHydrate = hasHydrate ? onHydrate : null;
+      prev.item = item;
+      prev.pipeline = pipeline;
       return;
     }
-    existingBody?.remove();
+    removeExistingBody(existingBody);
     const isCommand = item.type === "commandExecution";
     const body = element("div", isCommand ? "tool-body command-shell" : "tool-body");
     if (body.dataset) {
       body.dataset.outputMode = "deferred";
       if (pipeline.blobId) body.dataset.blobId = pipeline.blobId;
     }
+    const defaultHydrateLabel = pipeline.hydrationActionLabel || "加载完整输出";
+    const deferredState = {
+      type: "deferred",
+      blobId: pipeline.blobId,
+      byteLen: pipeline.byteLen,
+      fieldName,
+      deferredKey,
+      previewText: pipeline.previewText,
+      summaryText: pipeline.summaryText,
+      hydrationActionLabel: defaultHydrateLabel,
+      needsHydration: pipeline.needsHydration,
+      hasHydrate,
+      cmd,
+      item,
+      pipeline,
+      onHydrate: hasHydrate ? onHydrate : null,
+      hydrating: false,
+      disposed: false,
+      errorEl: null
+    };
     if (isCommand) {
       const title = element("div", "command-shell-title");
       const titleLabel = element("span", "", "Shell · 输出已截取");
       const copy = button("", "复制已显示的命令输出",
-        () => void copyText(`$ ${cmd}\n${pipeline.previewText}`), "command-shell-copy");
+        () => void copyText(`$ ${deferredState.cmd}\n${deferredState.previewText}`), "command-shell-copy");
       copy.append(icon("copy"));
       title.append(titleLabel, copy);
       body.append(title);
@@ -133,24 +176,64 @@ export function renderToolOutput(details, item, { streaming = false, streamKey =
     if (pipeline.summaryText) {
       body.append(element("p", "tool-result-empty muted", pipeline.summaryText));
     }
-    if (pipeline.needsHydration && typeof onHydrate === "function") {
+    if (pipeline.needsHydration && hasHydrate) {
       const hydrateBtn = createButton({
-        label: pipeline.hydrationActionLabel,
-        accessibleLabel: pipeline.hydrationActionLabel,
+        label: defaultHydrateLabel,
+        accessibleLabel: defaultHydrateLabel,
         title: false,
         variant: "text",
         size: "sm",
-        onClick: () => void onHydrate({ blobId: pipeline.blobId, byteLen: pipeline.byteLen, item })
+        onClick: () => {
+          if (deferredState.hydrating || deferredState.disposed) return;
+          const currentOnHydrate = deferredState.onHydrate;
+          if (typeof currentOnHydrate !== "function") return;
+          deferredState.hydrating = true;
+          hydrateBtn.disabled = true;
+          hydrateBtn.textContent = "正在加载完整输出...";
+          hydrateBtn.setAttribute?.("aria-label", "正在加载完整输出...");
+          if (deferredState.errorEl) {
+            deferredState.errorEl.remove();
+            deferredState.errorEl = null;
+          }
+          const activePipeline = deferredState.pipeline;
+          const hydratePayload = {
+            blobId: activePipeline.blobId,
+            byteLen: activePipeline.byteLen,
+            ...(activePipeline.fieldName ? { fieldName: activePipeline.fieldName } : {}),
+            ...(activePipeline.deferredBlobs?.length ? { blobs: activePipeline.deferredBlobs } : {}),
+            item: deferredState.item
+          };
+          void (async () => {
+            try {
+              await currentOnHydrate(hydratePayload);
+              if (deferredState.disposed) return;
+              deferredState.hydrating = false;
+              hydrateBtn.disabled = false;
+              hydrateBtn.textContent = deferredState.hydrationActionLabel;
+              hydrateBtn.setAttribute?.("aria-label", deferredState.hydrationActionLabel);
+            } catch (error) {
+              if (deferredState.disposed) return;
+              deferredState.hydrating = false;
+              hydrateBtn.disabled = false;
+              hydrateBtn.textContent = deferredState.hydrationActionLabel;
+              hydrateBtn.setAttribute?.("aria-label", deferredState.hydrationActionLabel);
+              const reason = error instanceof Error && error.message
+                ? error.message
+                : (typeof error === "string" && error.trim() ? error.trim() : "");
+              const errorText = reason ? `加载完整输出失败：${reason}` : "加载完整输出失败，请重试。";
+              if (!deferredState.errorEl) {
+                deferredState.errorEl = element("p", "tool-result-empty muted tool-hydrate-error", errorText);
+                body.append(deferredState.errorEl);
+              } else {
+                deferredState.errorEl.textContent = errorText;
+              }
+            }
+          })();
+        }
       });
       body.append(hydrateBtn);
     }
-    body._toolOutputState = {
-      type: "deferred",
-      blobId: pipeline.blobId,
-      previewText: pipeline.previewText,
-      summaryText: pipeline.summaryText,
-      cmd
-    };
+    body._toolOutputState = deferredState;
     details.append(body);
     if ((isCommand || pipeline.previewText) && typeof initTrackedScroll === "function") {
       initTrackedScroll(output, { initialFollow: false, reengageThresholdPx: 8 });
@@ -161,7 +244,7 @@ export function renderToolOutput(details, item, { streaming = false, streamKey =
   // Claude 与 Antigravity 网页搜索带原生结果正文，展开时按通用结果显示，不输出条目 JSON。
   if (["mcpToolCall", "dynamicToolCall"].includes(item.type)
       || item.type === "webSearch" && ["claude", "antigravity"].includes(item.source)) {
-    existingBody?.remove();
+    removeExistingBody(existingBody);
     const body = element("div", "tool-body");
     renderGenericToolOutput(body, item);
     details.append(body);
@@ -182,7 +265,11 @@ export function renderToolOutput(details, item, { streaming = false, streamKey =
   } else {
     const content = item.type === "commandExecution" ? (finalBackground ? item.backgroundOutput : item.aggregatedOutput || item.output || "")
       : item.type === "reasoning" ? [item.summary, item.content].flatMap(value => Array.isArray(value) ? value.map(entry => entry.text || entry) : [value || ""]).join("\n\n")
-      : item.type === "fileChange" ? (item.changes || []).map(change => `${change.path || ""}\n${change.diff || ""}`).join("\n\n")
+      : item.type === "fileChange" ? (item.changes || []).map(change => {
+        const diffText = typeof change?.diff === "string" ? change.diff
+          : (typeof change?.patch === "string" ? change.patch : (typeof change?.content === "string" ? change.content : ""));
+        return `${change?.path || ""}\n${diffText}`;
+      }).join("\n\n")
       : item.type === "error" ? item.message : JSON.stringify(item, null, 2);
     text = typeof content === "string" ? content : JSON.stringify(content ?? "");
   }
@@ -205,7 +292,7 @@ export function renderToolOutput(details, item, { streaming = false, streamKey =
       });
       return;
     }
-    existingBody?.remove();
+    removeExistingBody(existingBody);
     const body = element("div", "tool-body");
     const output = element("div", "tool-output reasoning-output markdown");
     const newState = { type: "reasoning", output, shown: 20_000, visibleText: paced.text, streaming: paced.streaming, markdownOptions: mdBase, more: null };
@@ -269,7 +356,7 @@ export function renderToolOutput(details, item, { streaming = false, streamKey =
       }
       return;
     }
-    existingBody?.remove();
+    removeExistingBody(existingBody);
     const body = element("div", "tool-body command-shell");
     const output = element("pre", "tool-output command-output");
     const result = element("span", "command-result");
@@ -319,7 +406,7 @@ export function renderToolOutput(details, item, { streaming = false, streamKey =
   if (existingBody?._toolOutputState?.type === item.type && existingBody._toolOutputState.fullText === text) {
     return;
   }
-  existingBody?.remove();
+  removeExistingBody(existingBody);
   const body = element("div", "tool-body");
   let shown = 20_000;
   const output = element("pre", "tool-output");

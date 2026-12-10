@@ -351,6 +351,16 @@
  * @property {number} [maxPreviewChars]
  * @property {boolean} [fallbackJson]
  * @property {boolean} [streaming]
+ * @property {boolean} [canHydrate]
+ */
+
+/**
+ * @typedef {Object} DeferredToolOutputEntry
+ * @property {string} blobId
+ * @property {number | null} byteLen
+ * @property {string} fieldName
+ * @property {string | null} path
+ * @property {string} previewText
  */
 
 /**
@@ -371,6 +381,8 @@
  * @property {string} summaryText
  * @property {string} hydrationActionLabel
  * @property {string | null} mimeType
+ * @property {string | null} fieldName
+ * @property {readonly DeferredToolOutputEntry[]} deferredBlobs
  */
 
 // ---------------------------------------------------------------------------
@@ -1065,7 +1077,9 @@ export function describeMessageObject(message, env) {
   const turnStatus = typeof e.turnStatus === "string"
     ? e.turnStatus
     : (typeof m.turnStatus === "string" ? m.turnStatus : "");
-  const streaming = m.streaming === true || e.streaming === true || status === "inProgress" || status === "running";
+  const streaming = typeof e.streaming === "boolean"
+    ? e.streaming
+    : (m.streaming === true || status === "inProgress" || status === "running");
   const completed = !streaming && (
     e.completed === true
     || m.completed === true
@@ -1783,38 +1797,228 @@ function safeSliceChars(text, maxChars) {
   return text.slice(0, Math.max(0, end));
 }
 
+// 与 crates/elves-session-store/src/blob_codec.rs 保持一致的延迟拆离字段白名单；
+// 严禁包含 `result`，防止拦截 mcpToolCall / dynamicToolCall / webSearch 的常规业务返回对象。
+const DEFERRED_TOP_LEVEL_FIELDS = Object.freeze([
+  "deferredOutput",
+  "backgroundOutput",
+  "aggregatedOutput",
+  "output",
+  "stdout",
+  "stderr",
+  "diff",
+  "content"
+]);
+const DEFERRED_CHANGE_FIELDS = Object.freeze(["diff", "patch", "content"]);
+
 /**
- * 判定值是否为 `ARCH-001` Phase 3 `deferOutput` 延迟存储存根。
+ * 读取存根中合法的非空 `blobId`（兼容 `blobId` / `blob_id`）。
+ *
+ * @param {{ [key: string]: unknown }} obj
+ * @returns {string}
+ */
+function readDeferredStubBlobId(obj) {
+  if (typeof obj.blobId === "string" && obj.blobId.trim()) return obj.blobId.trim();
+  if (typeof obj.blob_id === "string" && obj.blob_id.trim()) return obj.blob_id.trim();
+  return "";
+}
+
+/**
+ * 读取存根中的预览文本（兼容 `preview` / `previewText` / `text`）。
+ *
+ * @param {DeferredToolOutputStub} stub
+ * @returns {string}
+ */
+function readDeferredStubPreview(stub) {
+  if (typeof stub.preview === "string") return stub.preview;
+  if (typeof stub.previewText === "string") return stub.previewText;
+  if (typeof stub.text === "string") return stub.text;
+  return "";
+}
+
+/**
+ * 读取存根中的原始字节数（兼容 `byteLen` / `byte_len` / `bytes`）。
+ *
+ * @param {DeferredToolOutputStub} stub
+ * @param {string} rawPreview
+ * @returns {number | null}
+ */
+function readDeferredStubByteLen(stub, rawPreview) {
+  if (typeof stub.byteLen === "number" && Number.isFinite(stub.byteLen) && stub.byteLen >= 0) {
+    return Math.floor(stub.byteLen);
+  }
+  if (typeof stub.byte_len === "number" && Number.isFinite(stub.byte_len) && stub.byte_len >= 0) {
+    return Math.floor(stub.byte_len);
+  }
+  if (typeof stub.bytes === "number" && Number.isFinite(stub.bytes) && stub.bytes >= 0) {
+    return Math.floor(stub.bytes);
+  }
+  return rawPreview ? utf8ByteLength(rawPreview) : null;
+}
+
+/**
+ * 判定值是否为 `ARCH-001` Phase 3 `deferOutput` 延迟存储存根（严格对齐 `blob_codec.rs` 契约）。
+ * 必须具备 `deferred === true` 与非空字符串 `blobId`（或 `blob_id`），且可选的 `byteLen`/`byte_len`/`bytes`
+ * 须为有限非负数、`preview`/`previewText` 须为字符串，避免误判常规业务 JSON（如 `{ deferred: true, orderId }`）。
  *
  * @param {unknown} value
  * @returns {value is DeferredToolOutputStub}
  */
 export function isDeferredToolOutputStub(value) {
-  return Boolean(value && typeof value === "object" && !Array.isArray(value)
-    && /** @type {{ deferred?: unknown }} */ (value).deferred === true);
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const obj = /** @type {{ [key: string]: unknown }} */ (value);
+  if (obj.deferred !== true) return false;
+  if (obj.blobId !== undefined && obj.blobId !== null && typeof obj.blobId !== "string") return false;
+  if (obj.blob_id !== undefined && obj.blob_id !== null && typeof obj.blob_id !== "string") return false;
+  if (!readDeferredStubBlobId(obj)) return false;
+  for (const lenKey of ["byteLen", "byte_len", "bytes"]) {
+    const lenVal = obj[lenKey];
+    if (lenVal !== undefined && lenVal !== null) {
+      if (typeof lenVal !== "number" || !Number.isFinite(lenVal) || lenVal < 0) return false;
+    }
+  }
+  for (const previewKey of ["preview", "previewText"]) {
+    const previewVal = obj[previewKey];
+    if (previewVal !== undefined && previewVal !== null && typeof previewVal !== "string") return false;
+  }
+  return true;
 }
 
 /**
+ * @typedef {Object} ExtractedDeferredHit
+ * @property {DeferredToolOutputStub} stub
+ * @property {boolean} isFinalBackground
+ * @property {string | null} fieldName
+ * @property {string | null} compositePreview
+ * @property {number | null} totalByteLen
+ * @property {Array<{ stub: DeferredToolOutputStub, blobId: string, byteLen: number | null, fieldName: string, path: string | null, previewText: string }>} deferredEntries
+ */
+
+/**
  * 从工具条目或直接入参中提取 `deferOutput` 存根（若存在）。
+ * 仅扫描与 `blob_codec.rs` 一致的拆离字段，不触碰 `result` 等业务返回载荷。
  *
  * @param {unknown} item
- * @returns {{ stub: DeferredToolOutputStub, isFinalBackground: boolean } | null}
+ * @returns {ExtractedDeferredHit | null}
  */
 function extractDeferredStub(item) {
   if (isDeferredToolOutputStub(item)) {
-    return { stub: item, isFinalBackground: false };
+    return {
+      stub: item,
+      isFinalBackground: false,
+      fieldName: null,
+      compositePreview: null,
+      totalByteLen: null,
+      deferredEntries: []
+    };
   }
   if (!item || typeof item !== "object" || Array.isArray(item)) return null;
   const obj = /** @type {{ [key: string]: unknown }} */ (item);
-  if (obj.type === "commandExecution" && isDeferredToolOutputStub(obj.backgroundOutput)) {
-    return { stub: obj.backgroundOutput, isFinalBackground: true };
-  }
-  for (const field of ["deferredOutput", "aggregatedOutput", "output", "result", "content"]) {
-    const candidate = obj[field];
-    if (isDeferredToolOutputStub(candidate)) {
-      return { stub: candidate, isFinalBackground: false };
+
+  // commandExecution 同时存在已补水字符串 backgroundOutput 与早期 deferred aggregatedOutput 时，
+  // 必须优先展示已补水的最终 backgroundOutput。
+  if (obj.type === "commandExecution") {
+    if (typeof obj.backgroundOutput === "string") {
+      return null;
+    }
+    if (isDeferredToolOutputStub(obj.backgroundOutput)) {
+      return {
+        stub: obj.backgroundOutput,
+        isFinalBackground: true,
+        fieldName: "backgroundOutput",
+        compositePreview: null,
+        totalByteLen: null,
+        deferredEntries: []
+      };
     }
   }
+
+  for (const field of DEFERRED_TOP_LEVEL_FIELDS) {
+    if (obj.type === "userMessage" && field === "content") continue;
+    const candidate = obj[field];
+    if (isDeferredToolOutputStub(candidate)) {
+      return {
+        stub: candidate,
+        isFinalBackground: obj.type === "commandExecution" && field === "backgroundOutput",
+        fieldName: field,
+        compositePreview: null,
+        totalByteLen: null,
+        deferredEntries: []
+      };
+    }
+  }
+
+  // 对齐 blob_codec.rs：扫描 fileChange 等条目的 changes[*].{diff,patch,content} 延迟存根，
+  // 保留文件路径与各变更预览摘要，避免把非字符串 diff 渲染为空。
+  if (Array.isArray(obj.changes) && obj.changes.length > 0) {
+    /** @type {Array<{ stub: DeferredToolOutputStub, blobId: string, byteLen: number | null, fieldName: string, path: string | null, previewText: string }>} */
+    const deferredEntries = [];
+    /** @type {string[]} */
+    const previewBlocks = [];
+    for (let idx = 0; idx < obj.changes.length; idx++) {
+      const change = obj.changes[idx];
+      if (!change || typeof change !== "object" || Array.isArray(change)) continue;
+      const c = /** @type {{ [key: string]: unknown }} */ (change);
+      const pathText = typeof c.path === "string" ? c.path : "";
+      /** @type {string[]} */
+      const stubPreviews = [];
+      let matchedInChange = false;
+      for (const field of DEFERRED_CHANGE_FIELDS) {
+        const candidate = c[field];
+        if (isDeferredToolOutputStub(candidate)) {
+          matchedInChange = true;
+          const blobId = readDeferredStubBlobId(/** @type {{ [key: string]: unknown }} */ (candidate));
+          const rawPreview = readDeferredStubPreview(candidate);
+          const byteLen = readDeferredStubByteLen(candidate, rawPreview);
+          deferredEntries.push({
+            stub: candidate,
+            blobId,
+            byteLen,
+            fieldName: `changes[${idx}].${field}`,
+            path: pathText || null,
+            previewText: rawPreview
+          });
+          if (rawPreview) stubPreviews.push(rawPreview);
+        }
+      }
+      if (matchedInChange) {
+        const bodyPreview = stubPreviews.join("\n");
+        const block = pathText && bodyPreview
+          ? `${pathText}\n${bodyPreview}`
+          : (pathText || bodyPreview);
+        if (block) previewBlocks.push(block);
+      } else {
+        const plainBody = typeof c.diff === "string"
+          ? c.diff
+          : (typeof c.patch === "string"
+            ? c.patch
+            : (typeof c.content === "string" ? c.content : ""));
+        const block = pathText && plainBody
+          ? `${pathText}\n${plainBody}`
+          : (pathText || plainBody);
+        if (block) previewBlocks.push(block);
+      }
+    }
+    if (deferredEntries.length > 0) {
+      let totalByteLen = 0;
+      let hasKnownByteLen = false;
+      for (const entry of deferredEntries) {
+        if (typeof entry.byteLen === "number" && Number.isFinite(entry.byteLen)) {
+          totalByteLen += entry.byteLen;
+          hasKnownByteLen = true;
+        }
+      }
+      return {
+        stub: deferredEntries[0].stub,
+        isFinalBackground: false,
+        fieldName: deferredEntries[0].fieldName,
+        compositePreview: previewBlocks.join("\n\n"),
+        totalByteLen: hasKnownByteLen ? totalByteLen : null,
+        deferredEntries
+      };
+    }
+  }
+
   return null;
 }
 
@@ -1877,7 +2081,13 @@ function extractRegularToolText(item, fallbackJson) {
     const changes = Array.isArray(obj.changes) ? obj.changes : [];
     const text = changes.map(change => {
       const c = change && typeof change === "object" ? /** @type {{ [key: string]: unknown }} */ (change) : {};
-      return `${typeof c.path === "string" ? c.path : ""}\n${typeof c.diff === "string" ? c.diff : ""}`;
+      const pathText = typeof c.path === "string" ? c.path : "";
+      const bodyText = typeof c.diff === "string"
+        ? c.diff
+        : (typeof c.patch === "string"
+          ? c.patch
+          : (typeof c.content === "string" ? c.content : ""));
+      return `${pathText}\n${bodyText}`;
     }).join("\n\n");
     return {
       text,
@@ -1888,35 +2098,14 @@ function extractRegularToolText(item, fallbackJson) {
   }
 
   if (obj.type === "error") {
-    const text = typeof obj.message === "string" ? obj.message : "";
+    const text = typeof obj.message === "string"
+      ? obj.message
+      : (obj.message == null ? "" : String(obj.message));
     return { text, isFinalBackground: false, backendTruncated: false, declaredByteLen };
   }
 
-  if (typeof obj.aggregatedOutput === "string") {
-    return {
-      text: obj.aggregatedOutput,
-      isFinalBackground: false,
-      backendTruncated: obj.outputTruncated === true || obj.truncated === true,
-      declaredByteLen
-    };
-  }
-  if (typeof obj.output === "string") {
-    return {
-      text: obj.output,
-      isFinalBackground: false,
-      backendTruncated: obj.outputTruncated === true || obj.truncated === true,
-      declaredByteLen
-    };
-  }
-  if (typeof obj.text === "string") {
-    return {
-      text: obj.text,
-      isFinalBackground: false,
-      backendTruncated: obj.outputTruncated === true || obj.truncated === true,
-      declaredByteLen
-    };
-  }
-
+  // 除 commandExecution / reasoning / fileChange / error 外的未知条目类型一律沿用原 JSON 序列化回退，
+  // 避免含空字符串 output/text 的条目（如 imageGeneration）被误短路为 empty 丢失完整载荷。
   if (!fallbackJson) {
     return { text: "", isFinalBackground: false, backendTruncated: false, declaredByteLen };
   }
@@ -1952,32 +2141,49 @@ export function describeToolOutputPipeline(item, options) {
     : DEFAULT_TOOL_OUTPUT_PREVIEW_CHARS;
   const fallbackJson = opts.fallbackJson !== false;
   const streaming = opts.streaming === true;
+  const canHydrate = opts.canHydrate !== false;
 
   const deferredHit = extractDeferredStub(item);
   if (deferredHit) {
-    const { stub, isFinalBackground } = deferredHit;
-    const rawBlobId = typeof stub.blobId === "string" ? stub.blobId.trim()
-      : (typeof stub.blob_id === "string" ? stub.blob_id.trim() : "");
-    const blobId = rawBlobId || null;
-    const rawPreview = typeof stub.preview === "string"
-      ? stub.preview
-      : (typeof stub.previewText === "string"
-        ? stub.previewText
-        : (typeof stub.text === "string" ? stub.text : ""));
+    const { stub, isFinalBackground, fieldName, compositePreview, totalByteLen, deferredEntries } = deferredHit;
+    const blobId = readDeferredStubBlobId(/** @type {{ [key: string]: unknown }} */ (stub)) || null;
+    const rawPreview = compositePreview !== null
+      ? compositePreview
+      : readDeferredStubPreview(stub);
     const previewText = safeSliceChars(rawPreview, maxPreviewChars);
-    const rawByteLen = typeof stub.byteLen === "number" && Number.isFinite(stub.byteLen) && stub.byteLen >= 0
-      ? Math.floor(stub.byteLen)
-      : (typeof stub.byte_len === "number" && Number.isFinite(stub.byte_len) && stub.byte_len >= 0
-        ? Math.floor(stub.byte_len)
-        : (typeof stub.bytes === "number" && Number.isFinite(stub.bytes) && stub.bytes >= 0
-          ? Math.floor(stub.bytes)
-          : (rawPreview ? utf8ByteLength(rawPreview) : null)));
+    const rawByteLen = totalByteLen !== null
+      ? totalByteLen
+      : readDeferredStubByteLen(stub, rawPreview);
     const formattedSize = formatByteLength(rawByteLen);
     const mimeType = typeof stub.mimeType === "string" && stub.mimeType.trim() ? stub.mimeType.trim() : null;
     const needsHydration = Boolean(blobId);
-    const summaryText = formattedSize
-      ? `完整输出已延迟存储（${formattedSize}），点击加载完整内容`
-      : "完整输出已延迟存储，点击加载完整内容";
+    const hydratable = needsHydration && canHydrate;
+    // 无补水回调或不可补水时仅说明“已延迟存储”，不误导用户“点击加载完整内容”。
+    const summaryText = hydratable
+      ? (formattedSize
+        ? `完整输出已延迟存储（${formattedSize}），点击加载完整内容`
+        : "完整输出已延迟存储，点击加载完整内容")
+      : (formattedSize
+        ? `完整输出已延迟存储（${formattedSize}）`
+        : "完整输出已延迟存储");
+    /** @type {DeferredToolOutputEntry[]} */
+    const deferredBlobs = deferredEntries.length > 0
+      ? deferredEntries.map(entry => Object.freeze({
+        blobId: entry.blobId,
+        byteLen: entry.byteLen,
+        fieldName: entry.fieldName,
+        path: entry.path,
+        previewText: safeSliceChars(entry.previewText, maxPreviewChars)
+      }))
+      : (blobId
+        ? [Object.freeze({
+          blobId,
+          byteLen: rawByteLen,
+          fieldName: fieldName || "",
+          path: null,
+          previewText
+        })]
+        : []);
 
     return Object.freeze({
       mode: "deferred",
@@ -1994,8 +2200,10 @@ export function describeToolOutputPipeline(item, options) {
       totalChars: rawPreview.length,
       remainingChars: Math.max(0, rawPreview.length - previewText.length),
       summaryText,
-      hydrationActionLabel: "加载完整输出",
-      mimeType
+      hydrationActionLabel: hydratable ? "加载完整输出" : "",
+      mimeType,
+      fieldName,
+      deferredBlobs: Object.freeze(deferredBlobs)
     });
   }
 
@@ -2018,7 +2226,9 @@ export function describeToolOutputPipeline(item, options) {
       remainingChars: 0,
       summaryText: streaming ? "工具正在执行，尚未返回输出。" : "暂无输出",
       hydrationActionLabel: "",
-      mimeType: null
+      mimeType: null,
+      fieldName: null,
+      deferredBlobs: Object.freeze([])
     });
   }
 
@@ -2053,6 +2263,8 @@ export function describeToolOutputPipeline(item, options) {
     remainingChars,
     summaryText,
     hydrationActionLabel: "",
-    mimeType: null
+    mimeType: null,
+    fieldName: null,
+    deferredBlobs: Object.freeze([])
   });
 }
