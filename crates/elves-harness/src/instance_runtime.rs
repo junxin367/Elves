@@ -262,8 +262,8 @@ pub(super) fn classify_install(
     let location = env_location_label(distribution, user);
     let trimmed = path.trim();
     if trimmed.is_empty() {
-        let installable = distribution.is_empty()
-            && matches!(backend, "codex" | "claude" | "antigravity");
+        let installable =
+            distribution.is_empty() && matches!(backend, "codex" | "claude" | "antigravity");
         return InstallClassification {
             kind: InstallKind::Missing,
             strategy: if installable {
@@ -350,9 +350,15 @@ pub(super) fn classify_install(
 
 pub(super) fn auto_update_description(backend: &str) -> &'static str {
     match backend {
-        "codex" => "写入 config.toml 关闭启动更新检查（check_for_update_on_startup = false），不影响手动升级。",
-        "claude" => "在原生配置写入 env.DISABLE_AUTOUPDATER = \"1\"，阻止 Claude CLI 后台自动更新，不影响手动升级。",
-        "antigravity" => "停止 Elves 在启动与空闲时自动执行 agy update，仅保留手动升级；子进程仍禁用自带弹窗自更新。",
+        "codex" => {
+            "写入 config.toml 关闭启动更新检查（check_for_update_on_startup = false），不影响手动升级。"
+        }
+        "claude" => {
+            "在原生配置写入 env.DISABLE_AUTOUPDATER = \"1\"，阻止 Claude CLI 后台自动更新，不影响手动升级。"
+        }
+        "antigravity" => {
+            "停止 Elves 在启动与空闲时自动执行 agy update，仅保留手动升级；子进程仍禁用自带弹窗自更新。"
+        }
         _ => "开启后停止自动升级，仅保留手动升级。",
     }
 }
@@ -360,7 +366,9 @@ pub(super) fn auto_update_description(backend: &str) -> &'static str {
 pub(super) fn install_description(backend: &str) -> &'static str {
     match backend {
         "codex" => "本机尚未安装 Codex CLI，点击右侧经 OpenAI 官方安装脚本一键安装。",
-        "claude" => "本机尚未安装 Claude CLI，点击右侧经 Anthropic 官方安装脚本一键安装（需已安装 Git for Windows）。",
+        "claude" => {
+            "本机尚未安装 Claude CLI，点击右侧经 Anthropic 官方安装脚本一键安装（需已安装 Git for Windows）。"
+        }
         "antigravity" => "本机尚未安装 Antigravity CLI，点击右侧经 Google 官方安装脚本一键安装。",
         _ => "本机尚未安装此 CLI。",
     }
@@ -422,8 +430,7 @@ pub(super) async fn probe_antigravity_version(
     let result = match crate::preferences::output(command).await {
         Ok(bytes) => {
             let text = String::from_utf8_lossy(&bytes);
-            parse_semver_display(&text)
-                .ok_or_else(|| "Antigravity CLI 版本输出无法识别".to_owned())
+            parse_semver_display(&text).ok_or_else(|| "Antigravity CLI 版本输出无法识别".to_owned())
         }
         Err(err) => Err(err.message),
     };
@@ -451,7 +458,10 @@ pub(super) async fn probe_claude_version(
     if config.executable.trim().is_empty() {
         return Err("未检测到 Claude CLI 可执行文件".into());
     }
-    let key = format!("{}:{}:{}", config.distribution, config.user, config.executable);
+    let key = format!(
+        "{}:{}:{}",
+        config.distribution, config.user, config.executable
+    );
     let cache = CLAUDE_VERSION_CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
     if !force {
         if let Some((at, result)) = cache.lock().await.get(&key)
@@ -487,7 +497,10 @@ pub(super) async fn probe_claude_version(
 
 pub(super) async fn invalidate_claude_version_cache(config: &crate::claude::WslConfig) {
     if let Some(cache) = CLAUDE_VERSION_CACHE.get() {
-        let key = format!("{}:{}:{}", config.distribution, config.user, config.executable);
+        let key = format!(
+            "{}:{}:{}",
+            config.distribution, config.user, config.executable
+        );
         cache.lock().await.remove(&key);
     }
     crate::instance_settings::invalidate_claude_capability_caches(config).await;
@@ -522,12 +535,9 @@ pub(super) async fn probe_local_codex_runtime(
     let (path, version, error) = match crate::codex_service::selected_runtime().await {
         Some(selected) => {
             let path_str = selected.path.to_string_lossy().into_owned();
-            let ver = selected
-                .version
-                .map(|v| v.raw)
-                .or_else(|| {
-                    crate::cli_wrapper::probe_codex_cli_version(&selected.path).map(|v| v.raw)
-                });
+            let ver = selected.version.map(|v| v.raw).or_else(|| {
+                crate::cli_wrapper::probe_codex_cli_version(&selected.path).map(|v| v.raw)
+            });
             let err = if ver.is_none() {
                 Some("未能读取 Codex CLI 版本输出".to_owned())
             } else {
@@ -537,7 +547,8 @@ pub(super) async fn probe_local_codex_runtime(
         }
         None => {
             let path_str = fallback_executable.trim().to_owned();
-            if path_str.is_empty() || crate::cli_wrapper::is_desktop_codex_path(Path::new(&path_str))
+            if path_str.is_empty()
+                || crate::cli_wrapper::is_desktop_codex_path(Path::new(&path_str))
             {
                 (
                     String::new(),
@@ -545,8 +556,8 @@ pub(super) async fn probe_local_codex_runtime(
                     Some("未检测到 Codex CLI 可执行文件".to_owned()),
                 )
             } else {
-                let ver =
-                    crate::cli_wrapper::probe_codex_cli_version(Path::new(&path_str)).map(|v| v.raw);
+                let ver = crate::cli_wrapper::probe_codex_cli_version(Path::new(&path_str))
+                    .map(|v| v.raw);
                 let err = if ver.is_none() {
                     Some("未能读取 Codex CLI 版本输出".to_owned())
                 } else {
@@ -645,7 +656,10 @@ async fn read_cached_update_check(instance_id: &str, path: &str) -> Option<Cache
 async fn clear_cached_update_check(instance_id: &str) {
     if let Some(cache) = UPDATE_CHECK_CACHE.get() {
         let prefix = format!("{instance_id}:");
-        cache.lock().await.retain(|key, _| !key.starts_with(&prefix));
+        cache
+            .lock()
+            .await
+            .retain(|key, _| !key.starts_with(&prefix));
     }
 }
 
@@ -667,7 +681,10 @@ pub(super) async fn check_codex_update(
         .map_err(|err| ApiError::new(502, format!("无法初始化版本检查客户端：{err}")))?;
     let response = client
         .get(CODEX_NPM_REGISTRY_URL)
-        .header(reqwest::header::ACCEPT, "application/vnd.npm.install-v1+json")
+        .header(
+            reqwest::header::ACCEPT,
+            "application/vnd.npm.install-v1+json",
+        )
         .send()
         .await
         .map_err(|err| ApiError::new(502, format!("检查新版本失败：{err}")))?;
@@ -681,7 +698,8 @@ pub(super) async fn check_codex_update(
         .json()
         .await
         .map_err(|err| ApiError::new(502, format!("无法解析版本元数据：{err}")))?;
-    let Some((latest, tag)) = select_codex_update_target(current_version, &body["dist-tags"]) else {
+    let Some((latest, tag)) = select_codex_update_target(current_version, &body["dist-tags"])
+    else {
         return Err(ApiError::new(502, "版本源未返回有效的最新版本号"));
     };
     let checked_at_ms = now_ms();
@@ -731,7 +749,9 @@ pub(super) async fn build_runtime_view(
     // 这里统一提前反馈「会话占用」，避免前端显示可用按钮点击后必然返回 409。
     let blocked_reason = match target.backend.as_str() {
         "antigravity" if antigravity_active_sessions > 0 => {
-            format!("当前有 {antigravity_active_sessions} 个进行中的会话，为避免中断任务请待会话结束后再升级。")
+            format!(
+                "当前有 {antigravity_active_sessions} 个进行中的会话，为避免中断任务请待会话结束后再升级。"
+            )
         }
         "codex" if instance_id == "codex:local" && class.strategy == "two-step" => {
             let active = codex_active_blocker_count(state).await;
@@ -946,11 +966,13 @@ fn classify_codex_version_transition(
         crate::cli_wrapper::parse_codex_cli_version(prev_str),
         crate::cli_wrapper::parse_codex_cli_version(curr_str),
     ) {
-        (Some(prev), Some(curr)) => match crate::cli_wrapper::compare_codex_versions(&curr, &prev) {
-            Ordering::Greater => CodexVersionTransition::Upgraded,
-            Ordering::Equal => CodexVersionTransition::Same,
-            Ordering::Less => CodexVersionTransition::Downgraded,
-        },
+        (Some(prev), Some(curr)) => {
+            match crate::cli_wrapper::compare_codex_versions(&curr, &prev) {
+                Ordering::Greater => CodexVersionTransition::Upgraded,
+                Ordering::Equal => CodexVersionTransition::Same,
+                Ordering::Less => CodexVersionTransition::Downgraded,
+            }
+        }
         _ => CodexVersionTransition::Unknown,
     }
 }
@@ -996,7 +1018,10 @@ pub(super) async fn execute_manual_upgrade(
                 class.kind,
                 InstallKind::OfficialInstaller | InstallKind::Npm | InstallKind::Pnpm
             ) {
-                return Err(ApiError::new(409, "未检测到可手动升级的 Codex CLI 安装路径。"));
+                return Err(ApiError::new(
+                    409,
+                    "未检测到可手动升级的 Codex CLI 安装路径。",
+                ));
             }
             // 先校验缓存目标是否确实高于当前版本；缓存缺失或已过期/外部已升级时先实时拉取版本源，
             // 防止官方安装脚本无 CODEX_RELEASE 时把 alpha 用户静默降级回稳定版，或拿旧缓存把新版降级。
@@ -1105,8 +1130,10 @@ pub(super) async fn execute_manual_upgrade(
                     output,
                 });
             }
-            let transition =
-                classify_codex_version_transition(before.version.as_deref(), after.version.as_deref());
+            let transition = classify_codex_version_transition(
+                before.version.as_deref(),
+                after.version.as_deref(),
+            );
             let upgraded = transition == CodexVersionTransition::Upgraded;
             let up_to_date = transition == CodexVersionTransition::Same;
             let message = match (transition, &before.version, &after.version) {
@@ -1165,7 +1192,8 @@ pub(super) async fn execute_manual_upgrade(
                 ]);
                 cmd
             };
-            let (ok, output) = run_command_with_output(command, "claude update", authorization).await?;
+            let (ok, output) =
+                run_command_with_output(command, "claude update", authorization).await?;
             invalidate_claude_version_cache(config).await;
             let after_version = probe_claude_version(config, true).await.ok();
             if !ok {
@@ -1234,7 +1262,9 @@ pub(super) async fn execute_manual_upgrade(
             let manual = agy_update::run_manual_update(config, authorization)
                 .await
                 .map_err(|blocked| match blocked {
-                    ManualUpdateBlocked::Updating => ApiError::new(409, "该实例正在升级中，请稍候。"),
+                    ManualUpdateBlocked::Updating => {
+                        ApiError::new(409, "该实例正在升级中，请稍候。")
+                    }
                     ManualUpdateBlocked::SessionRunning(n) => ApiError::new(
                         409,
                         format!("当前有 {n} 个进行中的会话，为避免中断任务请待会话结束后再升级。"),
@@ -1315,10 +1345,11 @@ fn build_codex_official_installer_command(
             &format!("irm {CODEX_WINDOWS_INSTALL_SCRIPT_URL} | iex"),
         ])
         .env("CODEX_NON_INTERACTIVE", "1");
-        if let Some(ver) = release
-            .map(str::trim)
-            .filter(|v| !v.is_empty() && v.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-')))
-        {
+        if let Some(ver) = release.map(str::trim).filter(|v| {
+            !v.is_empty()
+                && v.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
+        }) {
             cmd.env("CODEX_RELEASE", ver);
         }
         Ok(cmd)
@@ -1592,12 +1623,18 @@ mod tests {
         assert_eq!(npm_codex.kind, InstallKind::Npm);
         assert_eq!(npm_codex.strategy, "two-step");
 
-        let wsl_claude = classify_install("claude", "/home/junes/.local/bin/claude", "Ubuntu", "junes");
+        let wsl_claude =
+            classify_install("claude", "/home/junes/.local/bin/claude", "Ubuntu", "junes");
         assert_eq!(wsl_claude.kind, InstallKind::NativeCli);
         assert_eq!(wsl_claude.strategy, "one-step");
         assert!(wsl_claude.source_label.contains("Ubuntu"));
 
-        let local_agy = classify_install("antigravity", r"C:\Users\junes\AppData\Local\agy\bin\agy.exe", "", "");
+        let local_agy = classify_install(
+            "antigravity",
+            r"C:\Users\junes\AppData\Local\agy\bin\agy.exe",
+            "",
+            "",
+        );
         assert_eq!(local_agy.kind, InstallKind::NativeCli);
         assert_eq!(local_agy.strategy, "one-step");
     }
@@ -1645,7 +1682,7 @@ mod tests {
             assert!(is_upgrading(id));
             let conflict = UpgradeGuard::acquire(id);
             assert!(conflict.is_err());
-            assert_eq!(conflict.err().unwrap().code, 409);
+            assert_eq!(conflict.err().unwrap().status_code(), 409);
         }
         assert!(!is_upgrading(id));
     }

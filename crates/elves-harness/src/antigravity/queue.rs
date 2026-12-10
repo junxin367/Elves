@@ -128,7 +128,8 @@ impl AntigravityQueue {
                 // 用户要求（2026-12-09）：重启后不再保留旧版服务端 editing 事务，恢复为可见暂停项供核对、重试或取回草稿。
                 msg.state = "paused".into();
                 msg.manual_paused = false;
-                msg.reason = "服务曾重启，未完成的排队编辑已恢复为暂停项，请核对后重试或重新取回编辑".into();
+                msg.reason =
+                    "服务曾重启，未完成的排队编辑已恢复为暂停项，请核对后重试或重新取回编辑".into();
                 changed = true;
             }
         }
@@ -314,7 +315,9 @@ impl AntigravityQueue {
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         if let Some(existing) = self.messages.iter().find(|m| m.id == id) {
             if existing.direct || matches!(existing.state.as_str(), "sending" | "unknown") {
-                return Err(ApiError::new(409, "原消息送达状态待核对，不会重复发送").after_admission());
+                return Err(
+                    ApiError::new(409, "原消息送达状态待核对，不会重复发送").after_admission()
+                );
             }
             return Ok(existing.clone());
         }
@@ -325,7 +328,11 @@ impl AntigravityQueue {
 
     /// 兼容调用方只做同 ID 校验的入队入口。
     #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn enqueue_checked(&mut self, payload: Value, now_ms: u64) -> Result<QueuedMessage, ApiError> {
+    pub(crate) fn enqueue_checked(
+        &mut self,
+        payload: Value,
+        now_ms: u64,
+    ) -> Result<QueuedMessage, ApiError> {
         let id = payload["clientUserMessageId"]
             .as_str()
             .filter(|s| !s.is_empty())
@@ -333,7 +340,9 @@ impl AntigravityQueue {
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         if let Some(existing) = self.messages.iter().find(|m| m.id == id) {
             if existing.direct || matches!(existing.state.as_str(), "sending" | "unknown") {
-                return Err(ApiError::new(409, "原消息送达状态待核对，不会重复发送").after_admission());
+                return Err(
+                    ApiError::new(409, "原消息送达状态待核对，不会重复发送").after_admission()
+                );
             }
             return Ok(existing.clone());
         }
@@ -341,7 +350,11 @@ impl AntigravityQueue {
     }
 
     /// OPT-003：写入对可见队列隐藏的执行中直发引导保护项，不改变或解冻已有队列。
-    pub(crate) fn enqueue_direct(&mut self, payload: Value, now_ms: u64) -> Result<QueuedMessage, ApiError> {
+    pub(crate) fn enqueue_direct(
+        &mut self,
+        payload: Value,
+        now_ms: u64,
+    ) -> Result<QueuedMessage, ApiError> {
         let id = payload["clientUserMessageId"]
             .as_str()
             .filter(|s| !s.is_empty())
@@ -349,11 +362,17 @@ impl AntigravityQueue {
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         if let Some(existing) = self.messages.iter().find(|m| m.id == id) {
             if existing.direct || matches!(existing.state.as_str(), "sending" | "unknown") {
-                return Err(ApiError::new(409, "原消息送达状态待核对，不会重复发送").after_admission());
+                return Err(
+                    ApiError::new(409, "原消息送达状态待核对，不会重复发送").after_admission()
+                );
             }
             return Ok(existing.clone());
         }
-        if self.messages.iter().any(|m| matches!(m.state.as_str(), "sending" | "unknown")) {
+        if self
+            .messages
+            .iter()
+            .any(|m| matches!(m.state.as_str(), "sending" | "unknown"))
+        {
             return Err(ApiError::new(409, "请先核对尚未确认的消息"));
         }
         let msg = QueuedMessage {
@@ -442,7 +461,11 @@ impl AntigravityQueue {
     // 仅当存在正在派发（sending）或整队未暂停且队头（跳过编辑草稿与隐藏直发项）为待自动派发 queued 时返回 true；
     // 单条手动暂停、系统暂停或送达未知均不视为活跃队列。
     pub(crate) fn has_active_queue(&self) -> bool {
-        if self.messages.iter().any(|m| !m.direct && m.state == "sending") {
+        if self
+            .messages
+            .iter()
+            .any(|m| !m.direct && m.state == "sending")
+        {
             return true;
         }
         if self.paused {
@@ -455,7 +478,10 @@ impl AntigravityQueue {
     }
 
     pub(crate) fn ready_by_id(&self, id: &str) -> Result<QueuedMessage, ApiError> {
-        let msg = self.messages.iter().find(|m| !m.direct && m.id == id)
+        let msg = self
+            .messages
+            .iter()
+            .find(|m| !m.direct && m.id == id)
             .ok_or_else(|| ApiError::new(404, "待发送消息已不在队列中"))?;
         if !matches!(msg.state.as_str(), "" | "queued" | "paused") {
             return Err(ApiError::new(409, "消息送达结果待核对，不能重复发送或编辑"));
@@ -464,7 +490,10 @@ impl AntigravityQueue {
     }
 
     pub(crate) fn mark_sending(&mut self, id: &str) -> Result<(), ApiError> {
-        let msg = self.messages.iter_mut().find(|m| m.id == id)
+        let msg = self
+            .messages
+            .iter_mut()
+            .find(|m| m.id == id)
             .ok_or_else(|| ApiError::new(404, "待发送消息已不在队列中"))?;
         if !matches!(msg.state.as_str(), "" | "queued" | "paused") {
             return Err(ApiError::new(409, "消息送达结果待核对，不能重复发送或编辑"));
@@ -479,7 +508,11 @@ impl AntigravityQueue {
     /// 异步准备期撞上原生被动唤醒且尚未向 ACP 派发时，将当前 `sending` 项无损退回 `queued`，
     /// 绝不误标失败或暂停整条待发送队列。
     pub(crate) fn requeue_sending(&mut self, id: &str) {
-        if let Some(msg) = self.messages.iter_mut().find(|m| m.id == id && m.state == "sending") {
+        if let Some(msg) = self
+            .messages
+            .iter_mut()
+            .find(|m| m.id == id && m.state == "sending")
+        {
             msg.state = "queued".into();
             msg.reason.clear();
             msg.manual_paused = false;
@@ -541,7 +574,8 @@ impl AntigravityQueue {
                     edit.original.state = "paused".into();
                     edit.original.manual_paused = false;
                     if was_manual || edit.original.reason.is_empty() {
-                        edit.original.reason = "上一条消息投递失败，队列已暂停；请核对后手动重试".into();
+                        edit.original.reason =
+                            "上一条消息投递失败，队列已暂停；请核对后手动重试".into();
                     }
                 }
             }
@@ -552,12 +586,18 @@ impl AntigravityQueue {
     pub(crate) fn confirm_sent(&mut self, id: &str) {
         let before = self.messages.len();
         self.messages.retain(|m| m.id != id);
-        if self.messages.len() != before { self.revision += 1; }
+        if self.messages.len() != before {
+            self.revision += 1;
+        }
     }
 
     /// 经用户显式人工确认（confirmed: true）后清理送达结果未知项，解除异常阻塞。
     pub(crate) fn remove_confirmed_unknown(&mut self, id: &str) -> Result<(), ApiError> {
-        let Some(pos) = self.messages.iter().position(|m| m.id == id && m.state == "unknown") else {
+        let Some(pos) = self
+            .messages
+            .iter()
+            .position(|m| m.id == id && m.state == "unknown")
+        else {
             return self.remove(id);
         };
         self.messages.remove(pos);
@@ -606,7 +646,10 @@ impl AntigravityQueue {
             return Err(ApiError::new(409, "消息送达结果待核对，不能重复发送或编辑"));
         }
         if msg.state == "paused" && !msg.manual_paused {
-            return Err(ApiError::new(409, "该消息因异常或重启已暂停，请直接重试或引导"));
+            return Err(ApiError::new(
+                409,
+                "该消息因异常或重启已暂停，请直接重试或引导",
+            ));
         }
         if msg.state == "paused" && msg.manual_paused {
             msg.state = "queued".into();
@@ -623,8 +666,16 @@ impl AntigravityQueue {
         self.reorder_with_expected(None, ordered_ids)
     }
 
-    pub(crate) fn reorder_with_expected(&mut self, expected_ids: Option<&[String]>, ordered_ids: &[String]) -> Result<(), ApiError> {
-        let visible: Vec<_> = self.messages.iter().filter(|m| !m.direct && m.state != "editing").collect();
+    pub(crate) fn reorder_with_expected(
+        &mut self,
+        expected_ids: Option<&[String]>,
+        ordered_ids: &[String],
+    ) -> Result<(), ApiError> {
+        let visible: Vec<_> = self
+            .messages
+            .iter()
+            .filter(|m| !m.direct && m.state != "editing")
+            .collect();
         if ordered_ids.len() != visible.len() {
             return Err(ApiError::new(409, "队列内容已变化，请刷新后重试排序"));
         }
@@ -637,12 +688,15 @@ impl AntigravityQueue {
         // 先完整校验再重排，重复/失效标识不得改变用户原顺序。
         let unique: std::collections::HashSet<_> = ordered_ids.iter().collect();
         if unique.len() != visible.len()
-            || visible.iter().any(|m| !unique.contains(&m.id)
-                || !matches!(m.state.as_str(), "" | "queued" | "paused")) {
+            || visible.iter().any(|m| {
+                !unique.contains(&m.id) || !matches!(m.state.as_str(), "" | "queued" | "paused")
+            })
+        {
             return Err(ApiError::new(409, "队列排序标识无效或已变化"));
         }
         let mut by_id: BTreeMap<String, QueuedMessage> = visible
-            .into_iter().cloned()
+            .into_iter()
+            .cloned()
             .map(|m| (m.id.clone(), m))
             .collect();
         let mut next = Vec::with_capacity(ordered_ids.len());
@@ -652,7 +706,12 @@ impl AntigravityQueue {
             };
             next.push(msg);
         }
-        for (slot, message) in self.messages.iter_mut().filter(|m| !m.direct && m.state != "editing").zip(next) {
+        for (slot, message) in self
+            .messages
+            .iter_mut()
+            .filter(|m| !m.direct && m.state != "editing")
+            .zip(next)
+        {
             *slot = message;
         }
         self.revision += 1;
@@ -679,22 +738,33 @@ impl AntigravityQueue {
         let ready = self.ready_by_id(message_id)?;
         if &payload["originalText"] != crate::queue_input::prompt(&ready.payload)
             || payload["clientUserMessageId"] != ready.payload["clientUserMessageId"]
-            || payload["createdAt"] != ready.created_at {
+            || payload["createdAt"] != ready.created_at
+        {
             return Err(ApiError::new(409, "队列消息的内容或身份已变化"));
         }
         // 用户要求参考 Codex App 的队列编辑逻辑：允许编辑某条排队消息时继续取回编辑其他排队消息，
         // 不再按会话互斥阻断；各条通过独立 editId 保留各自原位槽位与原始附件快照。
         if let Some(expected) = payload["expectedImageSources"].as_array() {
-            let sources: Vec<_> = ready.payload["images"].as_array().into_iter().flatten()
-                .map(|image| json!(crate::queue_input::image_source(image))).collect();
-            if expected != &sources { return Err(ApiError::new(409, "队列图片已变化")); }
+            let sources: Vec<_> = ready.payload["images"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|image| json!(crate::queue_input::image_source(image)))
+                .collect();
+            if expected != &sources {
+                return Err(ApiError::new(409, "队列图片已变化"));
+            }
         }
         if ready.compact {
             return Err(ApiError::new(400, "压缩操作不支持编辑"));
         }
         // 用户要求取回只暂停该条，后续消息可继续；保留槽位供编辑完成后按剩余原位置续发。
         let msg = ready;
-        self.messages.iter_mut().find(|m| m.id == message_id).unwrap().state = "editing".into();
+        self.messages
+            .iter_mut()
+            .find(|m| m.id == message_id)
+            .unwrap()
+            .state = "editing".into();
         let view = msg.view(self.paused);
         self.edits.insert(
             edit_id.to_owned(),
@@ -727,14 +797,30 @@ impl AntigravityQueue {
         }
         let mut updated = edit.original.clone();
         updated.payload = crate::queue_input::edit_content(&updated.payload, payload, true)?;
-        let original: Vec<_> = edit.original.payload["images"].as_array().into_iter().flatten().collect();
+        let original: Vec<_> = edit.original.payload["images"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .collect();
         let retained = payload["retainedImageSources"].as_array();
-        if retained.is_some_and(|sources| sources.iter().any(|source|
-            !original.iter().any(|image| *source == json!(crate::queue_input::image_source(image))))) {
+        if retained.is_some_and(|sources| {
+            sources.iter().any(|source| {
+                !original
+                    .iter()
+                    .any(|image| *source == json!(crate::queue_input::image_source(image)))
+            })
+        }) {
             return Err(ApiError::new(409, "保留图片的来源已变化").into());
         }
-        let mut images: Vec<_> = original.into_iter().filter(|image| retained.is_none_or(|sources|
-            sources.contains(&json!(crate::queue_input::image_source(image))))).cloned().collect();
+        let mut images: Vec<_> = original
+            .into_iter()
+            .filter(|image| {
+                retained.is_none_or(|sources| {
+                    sources.contains(&json!(crate::queue_input::image_source(image)))
+                })
+            })
+            .cloned()
+            .collect();
         images.extend(payload["images"].as_array().into_iter().flatten().cloned());
         updated.payload["images"] = json!(images);
         crate::validate_merged_input_images(&updated.payload)?;
@@ -744,7 +830,10 @@ impl AntigravityQueue {
         updated.reason.clear();
         updated.manual_paused = false;
         let committed_id = updated.id.clone();
-        let slot = self.messages.iter_mut().find(|m| m.id == updated.id && m.state == "editing")
+        let slot = self
+            .messages
+            .iter_mut()
+            .find(|m| m.id == updated.id && m.state == "editing")
             .ok_or_else(|| ApiError::new(409, "编辑中的消息已变化"))?;
         *slot = updated.clone();
         // 明确提交只恢复本条，原任务失败/停止留下的其他待发消息与其余并发编辑（含原手动暂停项）显式转为系统 paused 防止被顺带续发。
@@ -771,7 +860,8 @@ impl AntigravityQueue {
                     && other_edit.original.id != committed_id
                     && (other_edit.original.state.is_empty()
                         || other_edit.original.state == "queued"
-                        || (other_edit.original.state == "paused" && other_edit.original.manual_paused))
+                        || (other_edit.original.state == "paused"
+                            && other_edit.original.manual_paused))
                 {
                     let was_manual = other_edit.original.manual_paused;
                     other_edit.original.state = "paused".into();
@@ -800,7 +890,11 @@ impl AntigravityQueue {
         Ok(result)
     }
 
-    pub(crate) fn cancel_edit(&mut self, edit_id: &str, payload: &Value) -> Result<Value, ApiError> {
+    pub(crate) fn cancel_edit(
+        &mut self,
+        edit_id: &str,
+        payload: &Value,
+    ) -> Result<Value, ApiError> {
         let Some(edit) = self.edits.get_mut(edit_id) else {
             return Err(ApiError::new(409, "队列编辑已失效"));
         };
@@ -825,7 +919,10 @@ impl AntigravityQueue {
                 }
             }
             let canceled_id = original.id.clone();
-            let slot = self.messages.iter_mut().find(|m| m.id == original.id && m.state == "editing")
+            let slot = self
+                .messages
+                .iter_mut()
+                .find(|m| m.id == original.id && m.state == "editing")
                 .ok_or_else(|| ApiError::new(409, "编辑中的消息已变化"))?;
             *slot = original;
             edit.state = "canceled".into();
@@ -842,7 +939,11 @@ impl AntigravityQueue {
     }
 
     pub(crate) fn dismiss_edit(&mut self, edit_id: &str) -> Result<Value, ApiError> {
-        if self.edits.get(edit_id).is_some_and(|e| e.state == "editing") {
+        if self
+            .edits
+            .get(edit_id)
+            .is_some_and(|e| e.state == "editing")
+        {
             return Err(ApiError::new(409, "编辑尚未结束，不能清除取回草稿"));
         }
         self.edits.remove(edit_id);
@@ -867,7 +968,12 @@ impl AntigravityQueue {
     }
 
     pub(crate) fn snapshot(&self, thread_id: &str, epoch: &str) -> Value {
-        let messages: Vec<Value> = self.messages.iter().filter(|m| !m.direct && m.state != "editing").map(|m| m.view(self.paused)).collect();
+        let messages: Vec<Value> = self
+            .messages
+            .iter()
+            .filter(|m| !m.direct && m.state != "editing")
+            .map(|m| m.view(self.paused))
+            .collect();
         let edits: Vec<Value> = self
             .edits
             .iter()
@@ -906,23 +1012,40 @@ mod tests {
         let m2 = queue.enqueue(json!({"prompt":"第二条","clientUserMessageId":"m2"}), 20);
         assert!(queue.pause_for_error("turn-failed", "上一轮出错，队列已暂停"));
         assert!(queue.paused);
-        assert!(queue.next_ready().is_none(), "失败暂停后不能继续自动发送排队消息");
+        assert!(
+            queue.next_ready().is_none(),
+            "失败暂停后不能继续自动发送排队消息"
+        );
         assert_eq!(queue.messages[0].state, "paused");
         assert_eq!(queue.messages[1].state, "paused");
         // 同一失败轮次不重复改写人工后续操作
         assert!(!queue.pause_for_error("turn-failed", "重复调用"));
 
         // 编辑第一条后只恢复第一条，第二条保持 paused 不被顺带续发
-        queue.begin_edit(&m1.id, "edit-1", &json!({
-            "originalText": "第一条",
-            "clientUserMessageId": "m1",
-            "createdAt": 10
-        })).unwrap();
-        let committed = queue.commit_edit("edit-1", &json!({"prompt": "修改后的第一条"})).unwrap();
-        assert!(committed["message"]["pausedReason"].is_null(), "提交后返回视图不应残留已暂停提示");
+        queue
+            .begin_edit(
+                &m1.id,
+                "edit-1",
+                &json!({
+                    "originalText": "第一条",
+                    "clientUserMessageId": "m1",
+                    "createdAt": 10
+                }),
+            )
+            .unwrap();
+        let committed = queue
+            .commit_edit("edit-1", &json!({"prompt": "修改后的第一条"}))
+            .unwrap();
+        assert!(
+            committed["message"]["pausedReason"].is_null(),
+            "提交后返回视图不应残留已暂停提示"
+        );
         assert!(!queue.paused);
         assert_eq!(queue.next_ready().unwrap().id, m1.id);
-        assert_eq!(queue.messages.iter().find(|m| m.id == m2.id).unwrap().state, "paused");
+        assert_eq!(
+            queue.messages.iter().find(|m| m.id == m2.id).unwrap().state,
+            "paused"
+        );
 
         // 严格 FIFO：当队头处于 paused 时，后追加的 queued 消息不能越过队头自动发送。
         let mut fifo = AntigravityQueue::default();
@@ -933,16 +1056,25 @@ mod tests {
         let _b = fifo.enqueue(json!({"prompt":"B","clientUserMessageId":"b"}), 2);
         assert_eq!(fifo.messages[0].id, a.id);
         assert_eq!(fifo.messages[0].state, "paused");
-        assert!(fifo.next_ready().is_none(), "队头 paused 必须阻塞后续 queued，严守 FIFO");
+        assert!(
+            fifo.next_ready().is_none(),
+            "队头 paused 必须阻塞后续 queued，严守 FIFO"
+        );
 
         // 编辑期间遇到错误暂停，取消编辑必须恢复为 paused。
         let mut edit_pause = AntigravityQueue::default();
         let c = edit_pause.enqueue(json!({"prompt":"C","clientUserMessageId":"c"}), 3);
         edit_pause
-            .begin_edit(&c.id, "e-c", &json!({"originalText":"C","clientUserMessageId":"c","createdAt":3}))
+            .begin_edit(
+                &c.id,
+                "e-c",
+                &json!({"originalText":"C","clientUserMessageId":"c","createdAt":3}),
+            )
             .unwrap();
         assert!(edit_pause.pause_for_error("t2", "出错暂停"));
-        edit_pause.cancel_edit("e-c", &json!({"editId":"e-c"})).unwrap();
+        edit_pause
+            .cancel_edit("e-c", &json!({"editId":"e-c"}))
+            .unwrap();
         assert_eq!(edit_pause.messages[0].state, "paused");
     }
 
@@ -953,8 +1085,20 @@ mod tests {
         let m2 = queue.enqueue(json!({"prompt":"第二条","clientUserMessageId":"m2"}), 20);
         let m3 = queue.enqueue(json!({"prompt":"第三条","clientUserMessageId":"m3"}), 30);
         // 连续取回两条，允许并存且第三条仍可执行
-        queue.begin_edit(&m1.id, "e1", &json!({"originalText":"第一条","clientUserMessageId":"m1","createdAt":10})).unwrap();
-        queue.begin_edit(&m2.id, "e2", &json!({"originalText":"第二条","clientUserMessageId":"m2","createdAt":20})).unwrap();
+        queue
+            .begin_edit(
+                &m1.id,
+                "e1",
+                &json!({"originalText":"第一条","clientUserMessageId":"m1","createdAt":10}),
+            )
+            .unwrap();
+        queue
+            .begin_edit(
+                &m2.id,
+                "e2",
+                &json!({"originalText":"第二条","clientUserMessageId":"m2","createdAt":20}),
+            )
+            .unwrap();
         let snap = queue.snapshot("t", "ep");
         assert_eq!(snap["queuedEdits"].as_array().unwrap().len(), 2);
         assert_eq!(snap["queuedEdits"][0]["createdAt"], 10);
@@ -962,7 +1106,9 @@ mod tests {
         assert_eq!(snap["queuedMessages"].as_array().unwrap().len(), 1);
         assert_eq!(queue.next_ready().unwrap().id, m3.id);
         // 先提交第二条修改，再撤销取回第一条，均回到原相对位置
-        queue.commit_edit("e2", &json!({"prompt":"第二条修改"})).unwrap();
+        queue
+            .commit_edit("e2", &json!({"prompt":"第二条修改"}))
+            .unwrap();
         queue.cancel_edit("e1", &json!({"editId":"e1"})).unwrap();
         let final_snap = queue.snapshot("t", "ep");
         assert_eq!(final_snap["queuedEdits"].as_array().unwrap().len(), 0);
@@ -975,8 +1121,18 @@ mod tests {
         let pa = pq.enqueue(json!({"prompt":"A","clientUserMessageId":"pa"}), 1);
         let pb = pq.enqueue(json!({"prompt":"B","clientUserMessageId":"pb"}), 2);
         let pc = pq.enqueue(json!({"prompt":"C","clientUserMessageId":"pc"}), 3);
-        pq.begin_edit(&pa.id, "ea", &json!({"originalText":"A","clientUserMessageId":"pa","createdAt":1})).unwrap();
-        pq.begin_edit(&pb.id, "eb", &json!({"originalText":"B","clientUserMessageId":"pb","createdAt":2})).unwrap();
+        pq.begin_edit(
+            &pa.id,
+            "ea",
+            &json!({"originalText":"A","clientUserMessageId":"pa","createdAt":1}),
+        )
+        .unwrap();
+        pq.begin_edit(
+            &pb.id,
+            "eb",
+            &json!({"originalText":"B","clientUserMessageId":"pb","createdAt":2}),
+        )
+        .unwrap();
         pq.pause_for_error("turn-err", "失败暂停");
         pq.commit_edit("eb", &json!({"prompt":"B-修改"})).unwrap();
         pq.cancel_edit("ea", &json!({"editId":"ea"})).unwrap();
@@ -986,15 +1142,28 @@ mod tests {
         assert_eq!(pq.messages[2].state, "paused");
 
         // reorder 校验 expectedMessageIds 顺序基线冲突返回 409
-        let err = pq.reorder_with_expected(Some(&[pc.id.clone(), pb.id.clone(), pa.id.clone()]), &[pb.id.clone(), pa.id.clone(), pc.id.clone()]).unwrap_err();
+        let err = pq
+            .reorder_with_expected(
+                Some(&[pc.id.clone(), pb.id.clone(), pa.id.clone()]),
+                &[pb.id.clone(), pa.id.clone(), pc.id.clone()],
+            )
+            .unwrap_err();
         assert_eq!(err.status_code(), 409);
 
         // dismiss_edit 禁止清除仍在 editing 中的项，对已 missing 项幂等返回
         let mut dq = AntigravityQueue::default();
         let dm = dq.enqueue(json!({"prompt":"D","clientUserMessageId":"dm"}), 5);
-        dq.begin_edit(&dm.id, "ed", &json!({"originalText":"D","clientUserMessageId":"dm","createdAt":5})).unwrap();
-        assert_eq!(dq.dismiss_edit("ed").unwrap_err().code, 409);
-        assert_eq!(dq.dismiss_edit("missing-id").unwrap()["editState"], "missing");
+        dq.begin_edit(
+            &dm.id,
+            "ed",
+            &json!({"originalText":"D","clientUserMessageId":"dm","createdAt":5}),
+        )
+        .unwrap();
+        assert_eq!(dq.dismiss_edit("ed").unwrap_err().status_code(), 409);
+        assert_eq!(
+            dq.dismiss_edit("missing-id").unwrap()["editState"],
+            "missing"
+        );
     }
 
     #[test]
@@ -1017,7 +1186,10 @@ mod tests {
         assert!(snap1["queuedMessages"][0]["pausedReason"].is_null());
         assert_eq!(snap1["queuedMessages"][1]["paused"], true);
         assert_eq!(snap1["queuedMessages"][1]["manualPaused"], true);
-        assert_eq!(snap1["queuedMessages"][1]["pausedReason"], MANUAL_PAUSED_REASON);
+        assert_eq!(
+            snap1["queuedMessages"][1]["pausedReason"],
+            MANUAL_PAUSED_REASON
+        );
 
         // 2) 暂停队头第 1 条与排队压缩项：严格 FIFO 不越过队头自动发送；恢复第 1 条后重复恢复幂等。
         assert!(queue.pause_item(&m1.id).unwrap());
@@ -1036,9 +1208,15 @@ mod tests {
 
         // 3) 手动暂停项编辑取消保留 manual_paused，提交编辑清除 manual_paused。
         queue
-            .begin_edit(&m2.id, "e-cancel", &json!({"originalText":"第二条","clientUserMessageId":"m2","createdAt":2}))
+            .begin_edit(
+                &m2.id,
+                "e-cancel",
+                &json!({"originalText":"第二条","clientUserMessageId":"m2","createdAt":2}),
+            )
             .unwrap();
-        queue.cancel_edit("e-cancel", &json!({"editId":"e-cancel"})).unwrap();
+        queue
+            .cancel_edit("e-cancel", &json!({"editId":"e-cancel"}))
+            .unwrap();
         assert!(queue.messages[1].manual_paused);
         assert_eq!(queue.messages[1].state, "paused");
 
@@ -1046,24 +1224,34 @@ mod tests {
         queue.pause("收到停止请求，队列已暂停");
         assert!(!queue.messages[1].manual_paused);
         assert_eq!(queue.messages[1].reason, "收到停止请求，队列已暂停");
-        assert_eq!(queue.resume_item(&m2.id).unwrap_err().code, 409);
-        assert_eq!(queue.pause_item("non-existent").unwrap_err().code, 409);
-        assert_eq!(queue.resume_item("non-existent").unwrap_err().code, 409);
+        assert_eq!(queue.resume_item(&m2.id).unwrap_err().status_code(), 409);
+        assert_eq!(
+            queue.pause_item("non-existent").unwrap_err().status_code(),
+            409
+        );
+        assert_eq!(
+            queue.resume_item("non-existent").unwrap_err().status_code(),
+            409
+        );
 
         // 5) delivery_failed 发生时同步升级正在编辑中的手动暂停原件，撤销编辑后不得残留 manual_paused。
         let mut dq = AntigravityQueue::default();
         let d1 = dq.enqueue(json!({"prompt":"发送中","clientUserMessageId":"d1"}), 1);
         let d2 = dq.enqueue(json!({"prompt":"暂停后编辑","clientUserMessageId":"d2"}), 2);
         dq.pause_item(&d2.id).unwrap();
-        dq.begin_edit(&d2.id, "ed2", &json!({"originalText":"暂停后编辑","clientUserMessageId":"d2","createdAt":2}))
-            .unwrap();
+        dq.begin_edit(
+            &d2.id,
+            "ed2",
+            &json!({"originalText":"暂停后编辑","clientUserMessageId":"d2","createdAt":2}),
+        )
+        .unwrap();
         dq.mark_sending(&d1.id).unwrap();
         dq.delivery_failed(&d1.id, false, "投递失败");
         assert!(!dq.edits["ed2"].original.manual_paused);
         dq.cancel_edit("ed2", &json!({"editId":"ed2"})).unwrap();
         assert_eq!(dq.messages[1].state, "paused");
         assert!(!dq.messages[1].manual_paused);
-        assert_eq!(dq.resume_item(&d2.id).unwrap_err().code, 409);
+        assert_eq!(dq.resume_item(&d2.id).unwrap_err().status_code(), 409);
 
         // 6) freeze_pending_if_paused 与 pause("") 同步升级 manual_paused（含编辑原件）；整队 paused 时 pause_item 不降级。
         let mut fq = AntigravityQueue::default();
@@ -1072,7 +1260,10 @@ mod tests {
         fq.pause_item(&f1.id).unwrap();
         fq.paused = true;
         assert_eq!(fq.snapshot("t", "ep")["queuedMessages"][1]["paused"], true);
-        assert!(!fq.pause_item(&f2.id).unwrap(), "整队暂停下不得降级为 manual_paused");
+        assert!(
+            !fq.pause_item(&f2.id).unwrap(),
+            "整队暂停下不得降级为 manual_paused"
+        );
         fq.freeze_pending_if_paused();
         assert!(!fq.messages[0].manual_paused);
         assert_eq!(fq.messages[0].reason, "原队列已暂停，请手动重试");
@@ -1114,7 +1305,11 @@ mod tests {
         let mut edit_only = AntigravityQueue::default();
         let e1 = edit_only.enqueue(json!({"prompt":"草稿","clientUserMessageId":"e1"}), 1);
         edit_only
-            .begin_edit(&e1.id, "ed1", &json!({"originalText":"草稿","clientUserMessageId":"e1","createdAt":1}))
+            .begin_edit(
+                &e1.id,
+                "ed1",
+                &json!({"originalText":"草稿","clientUserMessageId":"e1","createdAt":1}),
+            )
             .unwrap();
         assert!(!edit_only.has_active_queue());
         let _ = m2;
@@ -1137,8 +1332,8 @@ mod tests {
         assert_eq!(snap["queuedMessages"][0]["id"], visible.id);
         assert_eq!(queue.next_ready().unwrap().id, visible.id);
         assert!(queue.ready_by_id(&direct.id).is_err());
-        assert_eq!(queue.pause_item(&direct.id).unwrap_err().code, 409);
-        assert_eq!(queue.remove(&direct.id).unwrap_err().code, 404);
+        assert_eq!(queue.pause_item(&direct.id).unwrap_err().status_code(), 409);
+        assert_eq!(queue.remove(&direct.id).unwrap_err().status_code(), 404);
 
         // 2) direct 项允许内部 mark_sending；明确未送达直接移除且不暂停可见队列
         queue.mark_sending(&direct.id).unwrap();
@@ -1156,19 +1351,31 @@ mod tests {
         queue.mark_sending(&direct_unknown.id).unwrap();
         // 暂将 visible 暂停，验证 direct + sending 不让 has_active_queue 返回 true
         queue.pause_item(&visible.id).unwrap();
-        assert!(!queue.has_active_queue(), "隐藏 direct + sending 不得算作活跃可见队列");
+        assert!(
+            !queue.has_active_queue(),
+            "隐藏 direct + sending 不得算作活跃可见队列"
+        );
         queue.resume_item(&visible.id).unwrap();
         queue.delivery_failed(&direct_unknown.id, true, "连接断开");
-        assert!(!queue.paused, "direct 落入 unknown 不得设置整队 paused 冻结兄弟项");
+        assert!(
+            !queue.paused,
+            "direct 落入 unknown 不得设置整队 paused 冻结兄弟项"
+        );
         let snap_unknown = queue.snapshot("t", "ep");
         assert_eq!(snap_unknown["queuedMessages"].as_array().unwrap().len(), 2);
-        assert_eq!(snap_unknown["queuedMessages"][1]["remoteDeliveryState"], "outcome-unknown");
+        assert_eq!(
+            snap_unknown["queuedMessages"][1]["remoteDeliveryState"],
+            "outcome-unknown"
+        );
         assert_eq!(
             queue
-                .enqueue_checked(json!({"prompt":"重复普通入队","clientUserMessageId":"d2"}), 4)
+                .enqueue_checked(
+                    json!({"prompt":"重复普通入队","clientUserMessageId":"d2"}),
+                    4
+                )
                 .err()
                 .expect("同 ID 命中 unknown 必须返回 409 防重发")
-                .code,
+                .status_code(),
             409
         );
         assert_eq!(
@@ -1176,28 +1383,46 @@ mod tests {
                 .enqueue_direct(json!({"prompt":"重复直发","clientUserMessageId":"d3"}), 4)
                 .err()
                 .expect("存在未确认项时必须拒绝并发直发")
-                .code,
+                .status_code(),
             409
         );
         queue.remove_confirmed_unknown(&direct_unknown.id).unwrap();
-        assert_eq!(queue.snapshot("t", "ep")["queuedMessages"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            queue.snapshot("t", "ep")["queuedMessages"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
 
         // 4) recover() 对 direct + sending 转可见 unknown 且不暂停兄弟项；
         // 对尚未进入 sending 的 direct + queued 保护项直接清理，绝不遗留不可见僵尸项。
         let direct_queued_crash = queue
-            .enqueue_direct(json!({"prompt":"派发前崩溃","clientUserMessageId":"d-pre"}), 5)
+            .enqueue_direct(
+                json!({"prompt":"派发前崩溃","clientUserMessageId":"d-pre"}),
+                5,
+            )
             .unwrap();
         assert!(direct_queued_crash.direct);
         assert_eq!(direct_queued_crash.state, "queued");
         queue.recover();
         assert!(
-            queue.messages.iter().all(|m| m.id != direct_queued_crash.id),
+            queue
+                .messages
+                .iter()
+                .all(|m| m.id != direct_queued_crash.id),
             "未进入 sending 的 direct 保护项在重启 recover() 后必须被彻底清理"
         );
-        assert!(!queue.paused, "清理未进入 sending 的 direct 项不得暂停可见兄弟项");
+        assert!(
+            !queue.paused,
+            "清理未进入 sending 的 direct 项不得暂停可见兄弟项"
+        );
 
         let direct_restart = queue
-            .enqueue_direct(json!({"prompt":"重启中断","clientUserMessageId":"d-rst"}), 5)
+            .enqueue_direct(
+                json!({"prompt":"重启中断","clientUserMessageId":"d-rst"}),
+                5,
+            )
             .unwrap();
         queue.mark_sending(&direct_restart.id).unwrap();
         queue.recover();
@@ -1216,8 +1441,14 @@ mod tests {
         let promoted = queue.promote_direct_to_queued(&direct_promote.id).unwrap();
         assert!(!promoted.direct);
         assert_eq!(promoted.state, "queued");
-        assert!(!queue.paused, "晋升后整队 paused 必须清零避免晋升项与视图矛盾");
-        assert_eq!(queue.messages[0].state, "paused", "原暂停队列中的兄弟项应被显式冻结");
+        assert!(
+            !queue.paused,
+            "晋升后整队 paused 必须清零避免晋升项与视图矛盾"
+        );
+        assert_eq!(
+            queue.messages[0].state, "paused",
+            "原暂停队列中的兄弟项应被显式冻结"
+        );
         let after_promote = queue.snapshot("t", "ep");
         assert_eq!(after_promote["queuedMessages"].as_array().unwrap().len(), 2);
         assert_eq!(after_promote["queuedMessages"][1]["id"], direct_promote.id);
@@ -1226,14 +1457,27 @@ mod tests {
     #[test]
     fn recover_restores_legacy_editing_items_to_visible_paused_state() {
         let mut queue = AntigravityQueue::default();
-        let m1 = queue.enqueue(json!({"prompt":"旧编辑项","clientUserMessageId":"legacy-e1"}), 1);
-        let m2 = queue.enqueue(json!({"prompt":"后续排队","clientUserMessageId":"legacy-q2"}), 2);
+        let m1 = queue.enqueue(
+            json!({"prompt":"旧编辑项","clientUserMessageId":"legacy-e1"}),
+            1,
+        );
+        let m2 = queue.enqueue(
+            json!({"prompt":"后续排队","clientUserMessageId":"legacy-q2"}),
+            2,
+        );
         queue
-            .begin_edit(&m1.id, "legacy-edit", &json!({"originalText":"旧编辑项","clientUserMessageId":"legacy-e1","createdAt":1}))
+            .begin_edit(
+                &m1.id,
+                "legacy-edit",
+                &json!({"originalText":"旧编辑项","clientUserMessageId":"legacy-e1","createdAt":1}),
+            )
             .unwrap();
         let rev_before = queue.revision;
         queue.recover();
-        assert!(queue.revision > rev_before, "恢复旧 editing 项必须推进 revision");
+        assert!(
+            queue.revision > rev_before,
+            "恢复旧 editing 项必须推进 revision"
+        );
         assert_eq!(queue.messages[0].state, "paused");
         assert!(!queue.messages[0].manual_paused);
         assert_eq!(queue.messages[1].id, m2.id);

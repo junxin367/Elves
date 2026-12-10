@@ -8,8 +8,12 @@ fn codex_persistent_sides_default_off_and_preferences_are_instance_scoped() {
         r#"{"instances":{"codex:local":{"persistentSideThreads":true},"codex:other":{"persistentSideThreads":false}}}"#).unwrap();
     assert!(persistent_sides_enabled(directory.path(), "codex:local").unwrap());
     assert!(!persistent_sides_enabled(directory.path(), "codex:other").unwrap());
-    crate::storage::test_write(directory.path(), crate::storage::Domain::InstancePreferences,
-        r#"{"instances":{"codex:local":{"persistentSideThreads":"true"}}}"#).unwrap();
+    crate::storage::test_write(
+        directory.path(),
+        crate::storage::Domain::InstancePreferences,
+        r#"{"instances":{"codex:local":{"persistentSideThreads":"true"}}}"#,
+    )
+    .unwrap();
     assert!(persistent_sides_enabled(directory.path(), "codex:local").is_err());
 }
 
@@ -20,24 +24,39 @@ fn codex_model_visibility_defaults_to_all_and_preserves_native_catalog() {
         {"model":"gpt-5.4","supportedReasoningEfforts":[{"reasoningEffort":"high"}]},
         {"model":"gpt-5.4-mini","supportedReasoningEfforts":[{"reasoningEffort":"medium"}]}],
         "defaultModel":"gpt-5.4","defaultReasoningEffort":"high"});
-    let shown = decorate_codex_model_visibility(directory.path(), "codex:local", catalog.clone()).unwrap();
+    let shown =
+        decorate_codex_model_visibility(directory.path(), "codex:local", catalog.clone()).unwrap();
     assert_eq!(shown["data"].as_array().unwrap().len(), 2);
     assert_eq!(shown["data"][0]["hiddenByInstance"], false);
     assert_eq!(shown["data"][1]["hiddenByInstance"], false);
-    crate::storage::test_write(directory.path(), crate::storage::Domain::InstancePreferences,
+    crate::storage::test_write(
+        directory.path(),
+        crate::storage::Domain::InstancePreferences,
         serde_json::to_string(&json!({"instances":{
             "codex:local":{"hiddenModelIds":["gpt-5.4-mini"]},
             "codex:wsl:ubuntu":{"hiddenModelIds":["gpt-5.4"]}
-        }})).unwrap()).unwrap();
-    let local = decorate_codex_model_visibility(directory.path(), "codex:local", catalog.clone()).unwrap();
-    let wsl = decorate_codex_model_visibility(directory.path(), "codex:wsl:ubuntu", catalog.clone()).unwrap();
+        }}))
+        .unwrap(),
+    )
+    .unwrap();
+    let local =
+        decorate_codex_model_visibility(directory.path(), "codex:local", catalog.clone()).unwrap();
+    let wsl =
+        decorate_codex_model_visibility(directory.path(), "codex:wsl:ubuntu", catalog.clone())
+            .unwrap();
     assert_eq!(local["data"][0]["hiddenByInstance"], false);
     assert_eq!(local["data"][1]["hiddenByInstance"], true);
     assert_eq!(wsl["data"][0]["hiddenByInstance"], true);
     assert_eq!(wsl["data"][1]["hiddenByInstance"], false);
     assert_eq!(local["defaultModel"], "gpt-5.4");
-    assert_eq!(local["data"][1]["supportedReasoningEfforts"], catalog["data"][1]["supportedReasoningEfforts"]);
-    assert!(catalog["data"][1]["hiddenByInstance"].is_null(), "原始 Codex 目录缓存不能被展示偏好污染");
+    assert_eq!(
+        local["data"][1]["supportedReasoningEfforts"],
+        catalog["data"][1]["supportedReasoningEfforts"]
+    );
+    assert!(
+        catalog["data"][1]["hiddenByInstance"].is_null(),
+        "原始 Codex 目录缓存不能被展示偏好污染"
+    );
 }
 
 #[test]
@@ -47,55 +66,115 @@ fn claude_model_visibility_defaults_to_all_and_preserves_native_catalog() {
         {"model":"first","supportedReasoningEfforts":[{"reasoningEffort":"high"}]},
         {"model":"second","supportedReasoningEfforts":[]}],
         "defaultModel":"first","defaultReasoningEffort":"high"});
-    let shown = decorate_claude_model_visibility(directory.path(), "claude:wsl:one", catalog.clone()).unwrap();
+    let shown =
+        decorate_claude_model_visibility(directory.path(), "claude:wsl:one", catalog.clone())
+            .unwrap();
     assert_eq!(shown["data"].as_array().unwrap().len(), 2);
     assert_eq!(shown["data"][0]["hiddenByInstance"], false);
     assert_eq!(shown["data"][1]["hiddenByInstance"], false);
-    crate::storage::test_write(directory.path(), crate::storage::Domain::InstancePreferences,
+    crate::storage::test_write(
+        directory.path(),
+        crate::storage::Domain::InstancePreferences,
         serde_json::to_string(&json!({"instances":{
             "claude:wsl:one":{"hiddenModelIds":["first"]},
             "claude:wsl:two":{"hiddenModelIds":["second"]}
-        }})).unwrap()).unwrap();
-    let one = decorate_claude_model_visibility(directory.path(), "claude:wsl:one", catalog.clone()).unwrap();
-    let two = decorate_claude_model_visibility(directory.path(), "claude:wsl:two", catalog.clone()).unwrap();
+        }}))
+        .unwrap(),
+    )
+    .unwrap();
+    let one = decorate_claude_model_visibility(directory.path(), "claude:wsl:one", catalog.clone())
+        .unwrap();
+    let two = decorate_claude_model_visibility(directory.path(), "claude:wsl:two", catalog.clone())
+        .unwrap();
     assert_eq!(one["data"][0]["hiddenByInstance"], true);
     assert_eq!(one["data"][1]["hiddenByInstance"], false);
     assert_eq!(two["data"][0]["hiddenByInstance"], false);
     assert_eq!(two["data"][1]["hiddenByInstance"], true);
     assert_eq!(one["defaultModel"], "first");
-    assert_eq!(one["data"][0]["supportedReasoningEfforts"], catalog["data"][0]["supportedReasoningEfforts"]);
-    assert!(catalog["data"][0]["hiddenByInstance"].is_null(), "原始目录缓存不能被展示偏好污染");
+    assert_eq!(
+        one["data"][0]["supportedReasoningEfforts"],
+        catalog["data"][0]["supportedReasoningEfforts"]
+    );
+    assert!(
+        catalog["data"][0]["hiddenByInstance"].is_null(),
+        "原始目录缓存不能被展示偏好污染"
+    );
 }
 
 #[test]
 fn claude_model_visibility_new_models_show_and_reset_reuses_native_catalog() {
     let directory = tempfile::tempdir().unwrap();
-    crate::storage::test_write(directory.path(), crate::storage::Domain::InstancePreferences, r#"{"instances":{"claude:wsl:one":{"hiddenModelIds":["old"]}}}"#).unwrap();
+    crate::storage::test_write(
+        directory.path(),
+        crate::storage::Domain::InstancePreferences,
+        r#"{"instances":{"claude:wsl:one":{"hiddenModelIds":["old"]}}}"#,
+    )
+    .unwrap();
     let catalog = json!({"data":[{"model":"old"},{"model":"new"}],"catalogComplete":true});
-    let shown = decorate_claude_model_visibility(directory.path(), "claude:wsl:one", catalog.clone()).unwrap();
+    let shown =
+        decorate_claude_model_visibility(directory.path(), "claude:wsl:one", catalog.clone())
+            .unwrap();
     assert_eq!(shown["data"][0]["hiddenByInstance"], true);
     assert_eq!(shown["data"][1]["hiddenByInstance"], false);
-    crate::storage::test_write(directory.path(), crate::storage::Domain::InstancePreferences, r#"{"instances":{"claude:wsl:one":{"hiddenModelIds":[]}}}"#).unwrap();
-    let restored = decorate_claude_model_visibility(directory.path(), "claude:wsl:one", catalog).unwrap();
-    assert!(restored["data"].as_array().unwrap().iter().all(|row| row["hiddenByInstance"] == false));
+    crate::storage::test_write(
+        directory.path(),
+        crate::storage::Domain::InstancePreferences,
+        r#"{"instances":{"claude:wsl:one":{"hiddenModelIds":[]}}}"#,
+    )
+    .unwrap();
+    let restored =
+        decorate_claude_model_visibility(directory.path(), "claude:wsl:one", catalog).unwrap();
+    assert!(
+        restored["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["hiddenByInstance"] == false)
+    );
     assert_eq!(restored["catalogComplete"], true);
 }
 
 #[test]
 fn claude_model_visibility_validates_ids_without_writing_native_settings() {
-    assert_eq!(hidden_model_ids(&Value::Null).unwrap(), Vec::<String>::new());
+    assert_eq!(
+        hidden_model_ids(&Value::Null).unwrap(),
+        Vec::<String>::new()
+    );
     assert!(hidden_model_ids(&json!(["model", "model"])).is_err());
     assert!(hidden_model_ids(&json!([""])).is_err());
     assert!(hidden_model_ids(&json!(["bad\nid"])).is_err());
     assert!(hidden_model_ids(&json!(["x".repeat(201)])).is_err());
-    assert!(hidden_model_ids(&json!((0..513).map(|id| format!("model-{id}")).collect::<Vec<_>>())).is_err());
+    assert!(
+        hidden_model_ids(&json!(
+            (0..513).map(|id| format!("model-{id}")).collect::<Vec<_>>()
+        ))
+        .is_err()
+    );
     let catalog = json!({"data":[{"model":"present"}]});
     assert!(validate_hidden_model_selection(&["present".into()], &[], Some(&catalog)).is_ok());
     assert!(validate_hidden_model_selection(&["unknown".into()], &[], Some(&catalog)).is_err());
-    assert!(validate_hidden_model_selection(&["retired".into()], &["retired".into()], None).is_ok());
+    assert!(
+        validate_hidden_model_selection(&["retired".into()], &["retired".into()], None).is_ok()
+    );
     assert!(validate_hidden_model_selection(&[], &["retired".into()], None).is_ok());
-    assert!(updated_native("claude", "general", "{}", &json!({"hiddenModelIds":["present"]})).is_err());
-    assert!(updated_native("codex", "general", "", &json!({"hiddenModelIds":["present"]})).is_err());
+    assert!(
+        updated_native(
+            "claude",
+            "general",
+            "{}",
+            &json!({"hiddenModelIds":["present"]})
+        )
+        .is_err()
+    );
+    assert!(
+        updated_native(
+            "codex",
+            "general",
+            "",
+            &json!({"hiddenModelIds":["present"]})
+        )
+        .is_err()
+    );
 }
 
 #[test]
@@ -111,13 +190,14 @@ fn claude_skill_overrides_preserve_states_and_disable_plugin_toggles() {
     assert_eq!(inventory["data"][0]["enabled"], true);
     assert_eq!(inventory["data"][0]["canToggle"], true);
     assert_eq!(inventory["data"][1]["canToggle"], false);
-    assert_eq!(inventory["data"][1]["readOnlyReason"], "插件 Skill 由插件管理");
+    assert_eq!(
+        inventory["data"][1]["readOnlyReason"],
+        "插件 Skill 由插件管理"
+    );
 
-    let disabled = updated_claude_skill_override(
-        before,
-        &json!({"id":"claude-skill:review","enabled":false}),
-    )
-    .unwrap();
+    let disabled =
+        updated_claude_skill_override(before, &json!({"id":"claude-skill:review","enabled":false}))
+            .unwrap();
     let disabled_document = native_document("claude", &disabled).unwrap();
     assert_eq!(disabled_document["skillOverrides"]["review"], "off");
     assert_eq!(disabled_document["model"], "keep");
@@ -132,16 +212,17 @@ fn claude_skill_overrides_preserve_states_and_disable_plugin_toggles() {
     let restored_document = native_document("claude", &restored).unwrap();
     assert!(restored_document["skillOverrides"].is_null());
     assert_eq!(restored_document["model"], "keep");
-    assert!(updated_claude_skill_override(
-        before,
-        &json!({"id":"claude-skill:unknown","enabled":false})
-    )
-    .is_ok());
-    assert!(updated_claude_skill_override(
-        before,
-        &json!({"id":"claude-skill:review","enabled":"off"})
-    )
-    .is_err());
+    assert!(
+        updated_claude_skill_override(
+            before,
+            &json!({"id":"claude-skill:unknown","enabled":false})
+        )
+        .is_ok()
+    );
+    assert!(
+        updated_claude_skill_override(before, &json!({"id":"claude-skill:review","enabled":"off"}))
+            .is_err()
+    );
 }
 
 #[test]
@@ -149,11 +230,32 @@ fn merged_instance_settings_preserve_extra_and_compaction_native_contracts() {
     let before = "# 保留配置\nmodel = \"old\"\nmodel_reasoning_effort = \"high\"\n[features]\ngoals = true\n";
     // 用户要求移除设置页「实例默认值」，不再允许通过实例设置改写 Codex/Claude 默认模型与默认思考深度。
     assert!(updated_native("codex", "general", before, &json!({"model":"new"})).is_err());
-    assert!(updated_native("codex", "general", before, &json!({"reasoningEffort":"low"})).is_err());
-    assert!(updated_native("claude", "general", "{}", &json!({"model":"selected-model"})).is_err());
+    assert!(
+        updated_native(
+            "codex",
+            "general",
+            before,
+            &json!({"reasoningEffort":"low"})
+        )
+        .is_err()
+    );
+    assert!(
+        updated_native(
+            "claude",
+            "general",
+            "{}",
+            &json!({"model":"selected-model"})
+        )
+        .is_err()
+    );
     assert!(updated_native("claude", "general", "{}", &json!({"reasoningEffort":"max"})).is_err());
-    let updated = updated_native("codex", "general", before,
-        &json!({"reasoningSummary":"detailed","defaultServiceTier":"priority"})).unwrap();
+    let updated = updated_native(
+        "codex",
+        "general",
+        before,
+        &json!({"reasoningSummary":"detailed","defaultServiceTier":"priority"}),
+    )
+    .unwrap();
     let saved = native_document("codex", &updated).unwrap();
     assert_eq!(saved["model"], "old");
     assert_eq!(saved["model_reasoning_effort"], "high");
@@ -161,8 +263,24 @@ fn merged_instance_settings_preserve_extra_and_compaction_native_contracts() {
     assert_eq!(saved["service_tier"], "priority");
     assert_eq!(saved["features"]["goals"], true);
     assert!(updated.contains("# 保留配置"));
-    assert!(updated_native("codex", "general", before, &json!({"compactionModel":"invented"})).is_err());
-    assert!(updated_native("codex", "general", before, &json!({"autoCompactTokenLimit":600000})).is_err());
+    assert!(
+        updated_native(
+            "codex",
+            "general",
+            before,
+            &json!({"compactionModel":"invented"})
+        )
+        .is_err()
+    );
+    assert!(
+        updated_native(
+            "codex",
+            "general",
+            before,
+            &json!({"autoCompactTokenLimit":600000})
+        )
+        .is_err()
+    );
 }
 
 #[test]
@@ -172,25 +290,43 @@ fn codex_compaction_prompt_reuses_manager_default_and_respects_native_overrides(
     apply_codex_compaction_default(&json!({}), &mut params);
     assert_eq!(params["config"]["compact_prompt"], default);
     assert_eq!(params["config"]["model_reasoning_effort"], "high");
-    for config in [json!({"compact_prompt":"custom"}),
+    for config in [
+        json!({"compact_prompt":"custom"}),
         json!({"experimental_compact_prompt_file":"/fixture/custom.md"}),
         json!({"config":{},"layers":[{"config":{"experimental_compact_prompt_file":"/fixture/project.md"}}]}),
-        json!({"config":{"compact_prompt":"effective"},"layers":[]})] {
+        json!({"config":{"compact_prompt":"effective"},"layers":[]}),
+    ] {
         let mut params = json!({"config":{"model_reasoning_effort":"high"}});
         apply_codex_compaction_default(&config, &mut params);
         assert!(params["config"]["compact_prompt"].is_null());
     }
     let before = "\u{feff}# 保留\r\nmodel = \"fixture\" # 模型注释\r\n";
-    let saved = updated_native("codex", "general", before,
-        &json!({"compactionPrompt":"第一行\n第二行"})).unwrap();
-    assert_eq!(native_document("codex", &saved).unwrap()["compact_prompt"], "第一行\n第二行");
-    let cleared = updated_native("codex", "general", &saved,
-        &json!({"compactionPrompt":null})).unwrap();
+    let saved = updated_native(
+        "codex",
+        "general",
+        before,
+        &json!({"compactionPrompt":"第一行\n第二行"}),
+    )
+    .unwrap();
+    assert_eq!(
+        native_document("codex", &saved).unwrap()["compact_prompt"],
+        "第一行\n第二行"
+    );
+    let cleared = updated_native(
+        "codex",
+        "general",
+        &saved,
+        &json!({"compactionPrompt":null}),
+    )
+    .unwrap();
     assert!(native_document("codex", &cleared).unwrap()["compact_prompt"].is_null());
     assert!(cleared.contains("# 模型注释"));
     let mut values = json!({});
     let rows = options::append_view("codex", "general", &json!({}), &mut values, &features());
-    let prompt = rows.iter().find(|row| row["id"] == "compactionPrompt").unwrap();
+    let prompt = rows
+        .iter()
+        .find(|row| row["id"] == "compactionPrompt")
+        .unwrap();
     assert_eq!(prompt["defaultValue"], default);
     assert_eq!(prompt["readOnly"], false);
 }
@@ -203,7 +339,15 @@ fn claude_compaction_prompt_is_unsupported_and_rejected() {
     assert_eq!(row["readOnly"], true);
     assert_eq!(row["cliPreview"], "不支持");
     assert_eq!(row["readOnlyReason"], "");
-    assert!(updated_native("claude", "general", "{}", &json!({"compactionPrompt":"自定义"})).is_err());
+    assert!(
+        updated_native(
+            "claude",
+            "general",
+            "{}",
+            &json!({"compactionPrompt":"自定义"})
+        )
+        .is_err()
+    );
 }
 
 fn features() -> Value {
@@ -278,11 +422,20 @@ fn codex_memories_allow_tools_maps_official_disable_flag_and_cleans_legacy_key()
     assert_eq!(legacy["memoriesAllowTools"], false);
     // 写入 memoriesAllowTools = true 时写 disable_on_external_context = false 并清理旧键。
     let before = "[memories]\nno_memories_if_mcp_or_web_search = true\n";
-    let updated = updated_native("codex", "general", before, &json!({"memoriesAllowTools":true})).unwrap();
+    let updated = updated_native(
+        "codex",
+        "general",
+        before,
+        &json!({"memoriesAllowTools":true}),
+    )
+    .unwrap();
     let doc = native_document("codex", &updated).unwrap();
     assert_eq!(doc["memories"]["disable_on_external_context"], false);
     assert!(doc["memories"]["no_memories_if_mcp_or_web_search"].is_null());
-    assert_eq!(general_view("codex", &doc).unwrap()["memoriesAllowTools"], true);
+    assert_eq!(
+        general_view("codex", &doc).unwrap()["memoriesAllowTools"],
+        true
+    );
 }
 
 #[test]
@@ -304,8 +457,12 @@ fn extra_settings_validate_native_capabilities_sections_and_scalar_types() {
         "fast"
     );
     let compression_change = json!({"threadStoreCompression":null});
-    assert!(options::validate_changes("codex", "general", &compression_change, &features()).is_ok());
-    assert!(options::validate_changes("codex", "general", &compression_change, &json!({})).is_err());
+    assert!(
+        options::validate_changes("codex", "general", &compression_change, &features()).is_ok()
+    );
+    assert!(
+        options::validate_changes("codex", "general", &compression_change, &json!({})).is_err()
+    );
     let removed = json!({"local_thread_store_compression":{"stage":"removed"}});
     assert!(
         options::validate_changes(
@@ -491,13 +648,19 @@ fn codex_remote_compaction_v2_and_websocket_rules_enforce_provider_boundaries() 
     let ws_on_toml = api_config::apply_codex_websocket_enabled(&enabled_toml, true).unwrap();
     assert!(ws_on_toml.contains("# 保留注释"));
     let ws_on_doc = native_document("codex", &ws_on_toml).unwrap();
-    assert_eq!(ws_on_doc["model_providers"]["relay"]["supports_websockets"], true);
+    assert_eq!(
+        ws_on_doc["model_providers"]["relay"]["supports_websockets"],
+        true
+    );
     let ws_on_view = api_config::codex_websocket_view(&ws_on_doc, false);
     assert_eq!(ws_on_view["enabled"], true);
     assert_eq!(ws_on_view["canToggle"], true);
     let ws_off_toml = api_config::apply_codex_websocket_enabled(&ws_on_toml, false).unwrap();
     let ws_off_doc = native_document("codex", &ws_off_toml).unwrap();
-    assert_eq!(ws_off_doc["model_providers"]["relay"]["supports_websockets"], false);
+    assert_eq!(
+        ws_off_doc["model_providers"]["relay"]["supports_websockets"],
+        false
+    );
 
     // 本地代理（45221）同样直接开关 supports_websockets，adapter 只读实例仅禁用开关。
     let local_proxy_toml = "model_provider = \"relay\"\n[model_providers.relay]\nbase_url = \"http://127.0.0.1:45221/v1\"\nsupports_websockets = true\n";
@@ -508,7 +671,10 @@ fn codex_remote_compaction_v2_and_websocket_rules_enforce_provider_boundaries() 
     assert_eq!(ws_local["enabled"], true);
     let ws_local_off = api_config::apply_codex_websocket_enabled(local_proxy_toml, false).unwrap();
     let ws_local_off_doc = native_document("codex", &ws_local_off).unwrap();
-    assert_eq!(ws_local_off_doc["model_providers"]["relay"]["supports_websockets"], false);
+    assert_eq!(
+        ws_local_off_doc["model_providers"]["relay"]["supports_websockets"],
+        false
+    );
     let ws_readonly = api_config::codex_websocket_view(&local_proxy_doc, true);
     assert_eq!(ws_readonly["canToggle"], false);
 }
@@ -556,7 +722,13 @@ fn instance_api_models_merge_into_claude_catalog_and_codex_catalog_roundtrip() {
     assert_eq!(rows[0]["displayName"], "Opus 4.6 主力");
     assert_eq!(rows[0]["contextWindow"], 1_000_000);
     assert_eq!(rows[0]["hiddenByInstance"], false);
-    assert_eq!(rows[0]["supportedReasoningEfforts"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        rows[0]["supportedReasoningEfforts"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
     assert_eq!(rows[1]["model"], "custom-fast");
     assert_eq!(rows[1]["displayName"], "custom-fast");
     assert_eq!(rows[1]["hiddenByInstance"], true);
@@ -608,10 +780,8 @@ fn instance_api_models_merge_into_claude_catalog_and_codex_catalog_roundtrip() {
         )
         .unwrap()
     );
-    let catalog_json: Value = serde_json::from_str(
-        &std::fs::read_to_string(codex_home.join(filename)).unwrap(),
-    )
-    .unwrap();
+    let catalog_json: Value =
+        serde_json::from_str(&std::fs::read_to_string(codex_home.join(filename)).unwrap()).unwrap();
     assert_eq!(catalog_json["models"][0]["slug"], "gpt-5.4");
     assert_eq!(catalog_json["models"][0]["display_name"], "GPT-5.4 主力");
     assert_eq!(catalog_json["models"][0]["prefer_websockets"], false);
@@ -697,26 +867,53 @@ fn codex_chatgpt_jwt_identity_and_claude_api_config_text_preserve_boundaries() {
     let after = api_config::update_claude_api_config_text(before, &change_payload).unwrap();
     let doc = native_document("claude", &after).unwrap();
     assert_eq!(doc["awaySummaryEnabled"], true);
-    assert_eq!(doc["env"]["ANTHROPIC_BASE_URL"], "https://relay.example.com");
+    assert_eq!(
+        doc["env"]["ANTHROPIC_BASE_URL"],
+        "https://relay.example.com"
+    );
     assert_eq!(doc["env"]["ANTHROPIC_AUTH_TOKEN"], "sk-ant-new");
     assert!(doc["env"]["ANTHROPIC_API_KEY"].is_null());
     assert!(doc["env"]["ANTHROPIC_SMALL_FAST_MODEL"].is_null());
     assert_eq!(doc["env"]["CLAUDE_CODE_PROMPT_CACHE_TTL"], "1h");
-    assert_eq!(doc["env"]["ANTHROPIC_DEFAULT_SONNET_MODEL"], "gpt-6.1-sol[1m]");
-    assert_eq!(doc["env"]["ANTHROPIC_DEFAULT_SONNET_MODEL_NAME"], "GPT 6.1 Sol");
-    assert_eq!(doc["env"]["ANTHROPIC_DEFAULT_OPUS_MODEL"], "claude-opus-4-7[1m]");
+    assert_eq!(
+        doc["env"]["ANTHROPIC_DEFAULT_SONNET_MODEL"],
+        "gpt-6.1-sol[1m]"
+    );
+    assert_eq!(
+        doc["env"]["ANTHROPIC_DEFAULT_SONNET_MODEL_NAME"],
+        "GPT 6.1 Sol"
+    );
+    assert_eq!(
+        doc["env"]["ANTHROPIC_DEFAULT_OPUS_MODEL"],
+        "claude-opus-4-7[1m]"
+    );
     assert_eq!(doc["env"]["ANTHROPIC_DEFAULT_OPUS_MODEL_NAME"], "Opus 4.7");
-    assert_eq!(doc["env"]["ANTHROPIC_DEFAULT_FABLE_MODEL"], "gpt-6.1-sol[1m]");
-    assert_eq!(doc["env"]["ANTHROPIC_DEFAULT_HAIKU_MODEL"], "gpt-6.1-sol[1m]");
+    assert_eq!(
+        doc["env"]["ANTHROPIC_DEFAULT_FABLE_MODEL"],
+        "gpt-6.1-sol[1m]"
+    );
+    assert_eq!(
+        doc["env"]["ANTHROPIC_DEFAULT_HAIKU_MODEL"],
+        "gpt-6.1-sol[1m]"
+    );
     // 回退模型必须与 modelPicker 的精确 id（含 [1m]）一致，写成裸 id 会让 CLI 多追加一条同名 Custom 行。
     assert_eq!(doc["env"]["ANTHROPIC_MODEL"], "gpt-6.1-sol[1m]");
     assert_eq!(doc["model"], "gpt-6.1-sol[1m]");
     assert_eq!(doc["modelPicker"]["replaceBuiltInOptions"], true);
     let options = doc["modelPicker"]["options"].as_array().unwrap();
     assert_eq!(options.len(), 3);
-    assert_eq!(options[0], json!({"model": "gpt-6.1-sol[1m]", "label": "GPT 6.1 Sol"}));
-    assert_eq!(options[1], json!({"model": "claude-opus-4-7[1m]", "label": "Opus 4.7"}));
-    assert_eq!(options[2], json!({"model": "deepseek-reasoner", "label": "DeepSeek"}));
+    assert_eq!(
+        options[0],
+        json!({"model": "gpt-6.1-sol[1m]", "label": "GPT 6.1 Sol"})
+    );
+    assert_eq!(
+        options[1],
+        json!({"model": "claude-opus-4-7[1m]", "label": "Opus 4.7"})
+    );
+    assert_eq!(
+        options[2],
+        json!({"model": "deepseek-reasoner", "label": "DeepSeek"})
+    );
     assert_eq!(
         doc["availableModels"],
         json!(["gpt-6.1-sol", "claude-opus-4-7", "deepseek-reasoner"])
@@ -752,7 +949,11 @@ fn codex_chatgpt_jwt_identity_and_claude_api_config_text_preserve_boundaries() {
     assert_eq!(fallback_key, "sk-ant-only-key");
     assert_eq!(fallback_mode, "api_key");
     assert_eq!(merged_rows[0].supports_1m, false);
-    assert!(merged_rows.iter().any(|row| row.role == "custom" && row.request == "extra-whitelisted-model"));
+    assert!(
+        merged_rows
+            .iter()
+            .any(|row| row.role == "custom" && row.request == "extra-whitelisted-model")
+    );
 
     // 切换为 api_key 鉴权模式时，写入 ANTHROPIC_API_KEY 并清理 ANTHROPIC_AUTH_TOKEN。
     let mut api_key_cfg = cfg.clone();
@@ -810,7 +1011,7 @@ fn codex_chatgpt_jwt_identity_and_claude_api_config_text_preserve_boundaries() {
     std::fs::write(broken_home.path().join("auth.json"), "{broken json").unwrap();
     let broken_err =
         api_config::prepare_codex_auth_api_key_bytes(broken_home.path(), "sk-new").unwrap_err();
-    assert_eq!(broken_err.code, 422);
+    assert_eq!(broken_err.status_code(), 422);
 }
 
 #[test]
@@ -871,11 +1072,8 @@ fn claude_api_save_aligns_default_model_ids_with_picker_so_catalog_has_no_duplic
     assert_eq!(off["fallbackModel"], "gpt-6.1-sol");
     let reverted = native_document(
         "claude",
-        &api_config::update_claude_api_config_text(
-            &serde_json::to_string(&aligned).unwrap(),
-            &off,
-        )
-        .unwrap(),
+        &api_config::update_claude_api_config_text(&serde_json::to_string(&aligned).unwrap(), &off)
+            .unwrap(),
     )
     .unwrap();
     assert_eq!(reverted["model"], "gpt-6.1-sol");
@@ -945,7 +1143,9 @@ fn claude_api_model_rows_differing_only_by_1m_suffix_are_listed_once() {
 #[test]
 fn antigravity_model_visibility_defaults_and_permission_preferences_are_instance_scoped() {
     let directory = tempfile::tempdir().unwrap();
-    crate::storage::test_write(directory.path(), crate::storage::Domain::InstancePreferences,
+    crate::storage::test_write(
+        directory.path(),
+        crate::storage::Domain::InstancePreferences,
         serde_json::to_string(&json!({
             "instances": {
                 "antigravity:local": {
@@ -993,12 +1193,9 @@ fn antigravity_model_visibility_defaults_and_permission_preferences_are_instance
     assert_eq!(local["data"][1]["hiddenByInstance"], false);
     assert_eq!(local["data"][2]["hiddenByInstance"], true);
 
-    let other = decorate_antigravity_model_visibility(
-        directory.path(),
-        "antigravity:wsl:other",
-        catalog,
-    )
-    .unwrap();
+    let other =
+        decorate_antigravity_model_visibility(directory.path(), "antigravity:wsl:other", catalog)
+            .unwrap();
     assert_eq!(other["defaultModel"], "gemini-4-neon");
     assert_eq!(other["data"][2]["hiddenByInstance"], false);
 
@@ -1020,19 +1217,40 @@ fn antigravity_model_visibility_defaults_and_permission_preferences_are_instance
 fn unified_auto_compact_percent_rules_cover_codex_claude_and_antigravity() {
     // 1. 通用校验：三端统一范围 50～98%。
     assert!(validate_auto_compact_percent("codex", &json!(49)).is_err());
-    assert_eq!(validate_auto_compact_percent("codex", &json!(50)).unwrap(), Some(50));
-    assert_eq!(validate_auto_compact_percent("codex", &json!(98)).unwrap(), Some(98));
+    assert_eq!(
+        validate_auto_compact_percent("codex", &json!(50)).unwrap(),
+        Some(50)
+    );
+    assert_eq!(
+        validate_auto_compact_percent("codex", &json!(98)).unwrap(),
+        Some(98)
+    );
     assert!(validate_auto_compact_percent("codex", &json!(99)).is_err());
-    assert_eq!(validate_auto_compact_percent("codex", &Value::Null).unwrap(), None);
+    assert_eq!(
+        validate_auto_compact_percent("codex", &Value::Null).unwrap(),
+        None
+    );
 
     assert!(validate_auto_compact_percent("claude", &json!(49)).is_err());
-    assert_eq!(validate_auto_compact_percent("claude", &json!(50)).unwrap(), Some(50));
-    assert_eq!(validate_auto_compact_percent("claude", &json!(98)).unwrap(), Some(98));
+    assert_eq!(
+        validate_auto_compact_percent("claude", &json!(50)).unwrap(),
+        Some(50)
+    );
+    assert_eq!(
+        validate_auto_compact_percent("claude", &json!(98)).unwrap(),
+        Some(98)
+    );
     assert!(validate_auto_compact_percent("claude", &json!(99)).is_err());
 
     assert!(validate_auto_compact_percent("antigravity", &json!(49)).is_err());
-    assert_eq!(validate_auto_compact_percent("antigravity", &json!(50)).unwrap(), Some(50));
-    assert_eq!(validate_auto_compact_percent("antigravity", &json!(98)).unwrap(), Some(98));
+    assert_eq!(
+        validate_auto_compact_percent("antigravity", &json!(50)).unwrap(),
+        Some(50)
+    );
+    assert_eq!(
+        validate_auto_compact_percent("antigravity", &json!(98)).unwrap(),
+        Some(98)
+    );
     assert!(validate_auto_compact_percent("antigravity", &json!(99)).is_err());
 
     // 2. Codex：按实例模型目录动态换算 model_auto_compact_token_limit，不写死 1M。
@@ -1050,7 +1268,9 @@ fn unified_auto_compact_percent_rules_cover_codex_claude_and_antigravity() {
         .unwrap(),
     )
     .unwrap();
-    crate::storage::test_write(dir.path(), crate::storage::Domain::InstancePreferences,
+    crate::storage::test_write(
+        dir.path(),
+        crate::storage::Domain::InstancePreferences,
         serde_json::to_string(&json!({
             "instances": {
                 "codex:local": { "autoCompactPercent": 85 },
@@ -1070,7 +1290,10 @@ fn unified_auto_compact_percent_rules_cover_codex_claude_and_antigravity() {
         Some("gpt-6.1-sol"),
         &mut params_sol,
     );
-    assert_eq!(params_sol["config"]["model_auto_compact_token_limit"], 510_000);
+    assert_eq!(
+        params_sol["config"]["model_auto_compact_token_limit"],
+        510_000
+    );
     let mut params_luna = json!({"model": "gpt-6-luna"});
     apply_codex_auto_compact(
         dir.path(),
@@ -1080,7 +1303,10 @@ fn unified_auto_compact_percent_rules_cover_codex_claude_and_antigravity() {
         Some("gpt-6-luna"),
         &mut params_luna,
     );
-    assert_eq!(params_luna["config"]["model_auto_compact_token_limit"], 316_200);
+    assert_eq!(
+        params_luna["config"]["model_auto_compact_token_limit"],
+        316_200
+    );
 
     // Codex 读取视图：自动压缩阈值输入框左侧不显示预览信息。
     let (v_set, row_set) = codex_auto_compact_row(&json!(85), false).unwrap();
@@ -1101,7 +1327,10 @@ fn unified_auto_compact_percent_rules_cover_codex_claude_and_antigravity() {
         Some("gpt-6.1-sol"),
         &mut params_default,
     );
-    assert_eq!(params_default["config"]["model_auto_compact_token_limit"], 570_000);
+    assert_eq!(
+        params_default["config"]["model_auto_compact_token_limit"],
+        570_000
+    );
     // 未设置偏好但 config.toml 手写静态值时，尊重原生静态值不覆盖。
     let codex_static_doc = json!({"model_catalog_json": "custom-catalog.json", "model": "gpt-6.1-sol", "model_auto_compact_token_limit": 420_000});
     let mut params_static = json!({"model": "gpt-6.1-sol"});
@@ -1121,7 +1350,9 @@ fn unified_auto_compact_percent_rules_cover_codex_claude_and_antigravity() {
     )
     .unwrap();
     assert!(cleaned.contains("# 注释"));
-    assert!(native_document("codex", &cleaned).unwrap()["model_auto_compact_token_limit"].is_null());
+    assert!(
+        native_document("codex", &cleaned).unwrap()["model_auto_compact_token_limit"].is_null()
+    );
 
     // 3. Claude：直接读写 settings.json 的 env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE，保留其他 env 键；未填默认 95%。
     let claude_before = "{\n  \"env\": {\n    \"ANTHROPIC_BASE_URL\": \"https://fixture.invalid\",\n    \"CLAUDE_CODE_MAX_CONTEXT_TOKENS\": \"600000\"\n  }\n}\n";
@@ -1134,14 +1365,19 @@ fn unified_auto_compact_percent_rules_cover_codex_claude_and_antigravity() {
     .unwrap();
     let claude_doc = native_document("claude", &claude_saved).unwrap();
     assert_eq!(claude_doc["env"]["CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"], "85");
-    assert_eq!(claude_doc["env"]["ANTHROPIC_BASE_URL"], "https://fixture.invalid");
+    assert_eq!(
+        claude_doc["env"]["ANTHROPIC_BASE_URL"],
+        "https://fixture.invalid"
+    );
     let (c_val, c_row) = claude_auto_compact_row(&claude_doc);
     assert_eq!(c_val, 85);
     assert_eq!(c_row["cliPreview"], "");
-    let (_, c_low_row) = claude_auto_compact_row(&json!({"env":{"CLAUDE_AUTOCOMPACT_PCT_OVERRIDE":"40"}}));
+    let (_, c_low_row) =
+        claude_auto_compact_row(&json!({"env":{"CLAUDE_AUTOCOMPACT_PCT_OVERRIDE":"40"}}));
     assert_eq!(c_low_row["cliPreview"], "");
     assert_eq!(c_low_row["defaultLabel"], "40%");
-    let (_, c_high_row) = claude_auto_compact_row(&json!({"env":{"CLAUDE_AUTOCOMPACT_PCT_OVERRIDE":"99"}}));
+    let (_, c_high_row) =
+        claude_auto_compact_row(&json!({"env":{"CLAUDE_AUTOCOMPACT_PCT_OVERRIDE":"99"}}));
     assert_eq!(c_high_row["cliPreview"], "");
     assert_eq!(c_high_row["defaultLabel"], "99%");
     let claude_cleared = updated_native(
@@ -1153,22 +1389,40 @@ fn unified_auto_compact_percent_rules_cover_codex_claude_and_antigravity() {
     .unwrap();
     let claude_cleared_doc = native_document("claude", &claude_cleared).unwrap();
     assert!(claude_cleared_doc["env"]["CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"].is_null());
-    assert_eq!(claude_cleared_doc["env"]["ANTHROPIC_BASE_URL"], "https://fixture.invalid");
+    assert_eq!(
+        claude_cleared_doc["env"]["ANTHROPIC_BASE_URL"],
+        "https://fixture.invalid"
+    );
     let (c_def_val, c_def_row) = claude_auto_compact_row(&claude_cleared_doc);
     assert!(c_def_val.is_null());
     assert_eq!(c_def_row["cliPreview"], "");
     assert_eq!(c_def_row["defaultLabel"], "95%");
     assert!(
-        updated_native("claude", "general", claude_before, &json!({"autoCompactPercent": 49}))
-            .is_err()
+        updated_native(
+            "claude",
+            "general",
+            claude_before,
+            &json!({"autoCompactPercent": 49})
+        )
+        .is_err()
     );
     assert!(
-        updated_native("claude", "general", claude_before, &json!({"autoCompactPercent": 99}))
-            .is_err()
+        updated_native(
+            "claude",
+            "general",
+            claude_before,
+            &json!({"autoCompactPercent": 99})
+        )
+        .is_err()
     );
     assert!(
-        updated_native("claude", "general", claude_before, &json!({"autoCompactWindow": 600000}))
-            .is_err()
+        updated_native(
+            "claude",
+            "general",
+            claude_before,
+            &json!({"autoCompactWindow": 600000})
+        )
+        .is_err()
     );
 
     // 4. Antigravity：版本 >= 1.5.15 可写，低于 1.5.15 只读；
@@ -1183,7 +1437,9 @@ fn unified_auto_compact_percent_rules_cover_codex_claude_and_antigravity() {
         antigravity_auto_compact_override(dir.path(), "antigravity:unset").unwrap(),
         Some("95%".into())
     );
-    crate::storage::test_write(dir.path(), crate::storage::Domain::InstancePreferences,
+    crate::storage::test_write(
+        dir.path(),
+        crate::storage::Domain::InstancePreferences,
         serde_json::to_string(&json!({
             "instances": {
                 "antigravity:with-ctx-default": { "contextWindow": 600_000 },
@@ -1210,8 +1466,7 @@ fn unified_auto_compact_percent_rules_cover_codex_claude_and_antigravity() {
         antigravity_context_window(dir.path(), "antigravity:with-ctx-pct").unwrap(),
         Some(600_000)
     );
-    let (a_val, a_row) =
-        antigravity_auto_compact_row(&json!(88), &Ok((1, 5, 18))).unwrap();
+    let (a_val, a_row) = antigravity_auto_compact_row(&json!(88), &Ok((1, 5, 18))).unwrap();
     assert_eq!(a_val, 88);
     assert_eq!(a_row["readOnly"], false);
     assert_eq!(a_row["cliPreview"], "");
@@ -1220,8 +1475,7 @@ fn unified_auto_compact_percent_rules_cover_codex_claude_and_antigravity() {
         antigravity_auto_compact_row(&Value::Null, &Ok((1, 5, 18))).unwrap();
     assert!(a_def_val.is_null());
     assert_eq!(a_def_row["cliPreview"], "");
-    let (_, a_old) =
-        antigravity_auto_compact_row(&Value::Null, &Ok((1, 5, 14))).unwrap();
+    let (_, a_old) = antigravity_auto_compact_row(&Value::Null, &Ok((1, 5, 14))).unwrap();
     assert_eq!(a_old["readOnly"], true);
     assert!(a_old["readOnlyReason"].as_str().unwrap().contains("1.5.15"));
     assert_eq!(a_old["cliPreview"], "原生默认（随模型）");
@@ -1259,9 +1513,15 @@ fn unified_auto_compact_percent_rules_cover_codex_claude_and_antigravity() {
     assert_eq!(model_row["modeValue"], "always");
     assert_eq!(model_row["modeOptions"].as_array().unwrap().len(), 2);
     assert_eq!(model_row["modeOptions"][0]["value"], "always");
-    assert_eq!(model_row["modeOptions"][0]["description"], "手动压缩时始终切换");
+    assert_eq!(
+        model_row["modeOptions"][0]["description"],
+        "手动压缩时始终切换"
+    );
     assert_eq!(model_row["modeOptions"][1]["value"], "cache_expired");
-    assert_eq!(model_row["modeOptions"][1]["description"], "无有效缓存时切换");
+    assert_eq!(
+        model_row["modeOptions"][1]["description"],
+        "无有效缓存时切换"
+    );
     assert_eq!(model_row["options"].as_array().unwrap().len(), 3);
 
     // 压缩模型开关与策略解析：关闭时绝不切换；开启后缓存失效使用仅在 cache_valid == false 时切换；默认使用始终切换；同模型不切换。
@@ -1270,18 +1530,27 @@ fn unified_auto_compact_percent_rules_cover_codex_claude_and_antigravity() {
         model: Some("gpt-6.1-sol".into()),
         mode: CompactionModelMode::Always,
     };
-    assert_eq!(resolve_manual_compaction_model(&pref_disabled, "gpt-6.1-terra", false), None);
+    assert_eq!(
+        resolve_manual_compaction_model(&pref_disabled, "gpt-6.1-terra", false),
+        None
+    );
     let pref_expired = CompactionModelPreference {
         enabled: true,
         model: Some("gpt-6.1-sol".into()),
         mode: CompactionModelMode::CacheExpired,
     };
-    assert_eq!(resolve_manual_compaction_model(&pref_expired, "gpt-6.1-terra", true), None);
+    assert_eq!(
+        resolve_manual_compaction_model(&pref_expired, "gpt-6.1-terra", true),
+        None
+    );
     assert_eq!(
         resolve_manual_compaction_model(&pref_expired, "gpt-6.1-terra", false).as_deref(),
         Some("gpt-6.1-sol")
     );
-    assert_eq!(resolve_manual_compaction_model(&pref_expired, "gpt-6.1-sol", false), None);
+    assert_eq!(
+        resolve_manual_compaction_model(&pref_expired, "gpt-6.1-sol", false),
+        None
+    );
     let pref_always = CompactionModelPreference {
         enabled: true,
         model: Some("gpt-6.1-sol".into()),
@@ -1296,7 +1565,9 @@ fn unified_auto_compact_percent_rules_cover_codex_claude_and_antigravity() {
         Some("gpt-6.1-sol")
     );
     // 已有策略在模型切回「跟随会话模型」或关闭开关后仍独立保留，不被重置。
-    crate::storage::test_write(dir.path(), crate::storage::Domain::InstancePreferences,
+    crate::storage::test_write(
+        dir.path(),
+        crate::storage::Domain::InstancePreferences,
         serde_json::to_string(&json!({
             "instances": {
                 "codex:saved": {
@@ -1327,8 +1598,22 @@ fn unified_auto_compact_percent_rules_cover_codex_claude_and_antigravity() {
 fn context_window_and_prompt_cache_ttl_cover_codex_claude_and_antigravity() {
     // 1. Codex 上下文大小读写 config.toml 的 model_context_window，缓存时间标为不支持。
     let before_codex = "\u{feff}# 保留注释\r\nmodel = \"gpt-6.1-sol\"\r\n";
-    assert!(updated_native("codex", "general", before_codex, &json!({"contextWindow": 10_000})).is_err());
-    let codex_saved = updated_native("codex", "general", before_codex, &json!({"contextWindow": 600_000})).unwrap();
+    assert!(
+        updated_native(
+            "codex",
+            "general",
+            before_codex,
+            &json!({"contextWindow": 10_000})
+        )
+        .is_err()
+    );
+    let codex_saved = updated_native(
+        "codex",
+        "general",
+        before_codex,
+        &json!({"contextWindow": 600_000}),
+    )
+    .unwrap();
     assert!(codex_saved.starts_with('\u{feff}'));
     assert!(codex_saved.contains("# 保留注释\r\n"));
     let codex_doc = native_document("codex", &codex_saved).unwrap();
@@ -1338,7 +1623,13 @@ fn context_window_and_prompt_cache_ttl_cover_codex_claude_and_antigravity() {
     assert_eq!(crow["cliPreview"], "600,000");
     assert_eq!(crow["unit"], "TK");
     assert_eq!(crow["readOnly"], false);
-    let codex_cleared = updated_native("codex", "general", &codex_saved, &json!({"contextWindow": null})).unwrap();
+    let codex_cleared = updated_native(
+        "codex",
+        "general",
+        &codex_saved,
+        &json!({"contextWindow": null}),
+    )
+    .unwrap();
     let codex_cleared_doc = native_document("codex", &codex_cleared).unwrap();
     assert!(codex_cleared_doc["model_context_window"].is_null());
     // Codex 上下文大小设置页只读 config.toml，不再从模型目录猜值；未配置时与 Claude/AGY 统一展示「原生默认（随模型）」且不填默认输入。
@@ -1346,47 +1637,109 @@ fn context_window_and_prompt_cache_ttl_cover_codex_claude_and_antigravity() {
     assert!(cv_def.is_null());
     assert_eq!(crow_def["cliPreview"], "原生默认（随模型）");
     assert!(crow_def.get("defaultInputValue").is_none());
-    assert!(updated_native("codex", "general", before_codex, &json!({"promptCacheTtl": "1h"})).is_err());
+    assert!(
+        updated_native(
+            "codex",
+            "general",
+            before_codex,
+            &json!({"promptCacheTtl": "1h"})
+        )
+        .is_err()
+    );
 
     // 2. Claude 上下文大小读写 env.CLAUDE_CODE_AUTO_COMPACT_WINDOW，缓存时间读写 env.CLAUDE_CODE_PROMPT_CACHE_TTL。
     let before_claude = "{\n  \"promptCacheTtl\": \"5m\",\n  \"env\": {\n    \"ANTHROPIC_BASE_URL\": \"https://fixture.invalid\"\n  }\n}\n";
-    let (cl_def_v, cl_def_row) = claude_context_window_row(&native_document("claude", before_claude).unwrap());
+    let (cl_def_v, cl_def_row) =
+        claude_context_window_row(&native_document("claude", before_claude).unwrap());
     assert!(cl_def_v.is_null());
     assert_eq!(cl_def_row["cliPreview"], "原生默认（随模型）");
     assert!(cl_def_row.get("defaultInputValue").is_none());
-    assert!(updated_native("claude", "general", before_claude, &json!({"contextWindow": 99_999})).is_err());
-    let claude_ctx_saved = updated_native("claude", "general", before_claude, &json!({"contextWindow": 500_000})).unwrap();
+    assert!(
+        updated_native(
+            "claude",
+            "general",
+            before_claude,
+            &json!({"contextWindow": 99_999})
+        )
+        .is_err()
+    );
+    let claude_ctx_saved = updated_native(
+        "claude",
+        "general",
+        before_claude,
+        &json!({"contextWindow": 500_000}),
+    )
+    .unwrap();
     let claude_ctx_doc = native_document("claude", &claude_ctx_saved).unwrap();
-    assert_eq!(claude_ctx_doc["env"]["CLAUDE_CODE_AUTO_COMPACT_WINDOW"], "500000");
-    assert_eq!(claude_ctx_doc["env"]["ANTHROPIC_BASE_URL"], "https://fixture.invalid");
+    assert_eq!(
+        claude_ctx_doc["env"]["CLAUDE_CODE_AUTO_COMPACT_WINDOW"],
+        "500000"
+    );
+    assert_eq!(
+        claude_ctx_doc["env"]["ANTHROPIC_BASE_URL"],
+        "https://fixture.invalid"
+    );
     let (cl_v, cl_row) = claude_context_window_row(&claude_ctx_doc);
     assert_eq!(cl_v, 500_000);
     assert_eq!(cl_row["cliPreview"], "500,000");
     assert!(cl_row.get("defaultInputValue").is_none());
     assert_eq!(cl_row["unit"], "TK");
-    let (_, cl_low_row) = claude_context_window_row(&json!({"env":{"CLAUDE_CODE_AUTO_COMPACT_WINDOW":"50000"}}));
+    let (_, cl_low_row) =
+        claude_context_window_row(&json!({"env":{"CLAUDE_CODE_AUTO_COMPACT_WINDOW":"50000"}}));
     assert_eq!(cl_low_row["cliPreview"], "原生配置：50,000（低于 100,000）");
-    let (_, cl_bad_row) = claude_context_window_row(&json!({"env":{"CLAUDE_CODE_AUTO_COMPACT_WINDOW":"bad"}}));
+    let (_, cl_bad_row) =
+        claude_context_window_row(&json!({"env":{"CLAUDE_CODE_AUTO_COMPACT_WINDOW":"bad"}}));
     assert_eq!(cl_bad_row["valueInvalid"], true);
-    let (_, suffix_row) = claude_context_window_row(&json!({"env":{"CLAUDE_CODE_AUTO_COMPACT_WINDOW":"600k"}}));
+    let (_, suffix_row) =
+        claude_context_window_row(&json!({"env":{"CLAUDE_CODE_AUTO_COMPACT_WINDOW":"600k"}}));
     assert_eq!(suffix_row["value"], 600_000);
     assert_eq!(parse_claude_token_count(&json!("1m")), Some(1_000_000));
-    let claude_ctx_cleared = updated_native("claude", "general", &claude_ctx_saved, &json!({"contextWindow": null})).unwrap();
+    let claude_ctx_cleared = updated_native(
+        "claude",
+        "general",
+        &claude_ctx_saved,
+        &json!({"contextWindow": null}),
+    )
+    .unwrap();
     assert!(native_document("claude", &claude_ctx_cleared).unwrap()["env"]["CLAUDE_CODE_AUTO_COMPACT_WINDOW"].is_null());
 
-    let claude_ttl_saved = updated_native("claude", "general", before_claude, &json!({"promptCacheTtl": "1h"})).unwrap();
+    let claude_ttl_saved = updated_native(
+        "claude",
+        "general",
+        before_claude,
+        &json!({"promptCacheTtl": "1h"}),
+    )
+    .unwrap();
     let claude_ttl_doc = native_document("claude", &claude_ttl_saved).unwrap();
     assert_eq!(claude_ttl_doc["env"]["CLAUDE_CODE_PROMPT_CACHE_TTL"], "1h");
-    assert!(claude_ttl_doc["promptCacheTtl"].is_null(), "写入 env 时须清理顶层旧 promptCacheTtl");
+    assert!(
+        claude_ttl_doc["promptCacheTtl"].is_null(),
+        "写入 env 时须清理顶层旧 promptCacheTtl"
+    );
     let (ttl_v, ttl_row) = claude_prompt_cache_ttl_row(&claude_ttl_doc);
     assert_eq!(ttl_v, "1h");
     assert_eq!(ttl_row["readOnly"], false);
-    let claude_ttl_cleared = updated_native("claude", "general", &claude_ttl_saved, &json!({"promptCacheTtl": null})).unwrap();
+    let claude_ttl_cleared = updated_native(
+        "claude",
+        "general",
+        &claude_ttl_saved,
+        &json!({"promptCacheTtl": null}),
+    )
+    .unwrap();
     let claude_ttl_cleared_doc = native_document("claude", &claude_ttl_cleared).unwrap();
     assert!(claude_ttl_cleared_doc["env"]["CLAUDE_CODE_PROMPT_CACHE_TTL"].is_null());
     assert!(claude_ttl_cleared_doc["promptCacheTtl"].is_null());
-    assert!(updated_native("claude", "general", before_claude, &json!({"promptCacheTtl": "2h"})).is_err());
-    let (bad_ttl_v, bad_ttl_row) = claude_prompt_cache_ttl_row(&json!({"env":{"CLAUDE_CODE_PROMPT_CACHE_TTL":"2h"}}));
+    assert!(
+        updated_native(
+            "claude",
+            "general",
+            before_claude,
+            &json!({"promptCacheTtl": "2h"})
+        )
+        .is_err()
+    );
+    let (bad_ttl_v, bad_ttl_row) =
+        claude_prompt_cache_ttl_row(&json!({"env":{"CLAUDE_CODE_PROMPT_CACHE_TTL":"2h"}}));
     assert!(bad_ttl_v.is_null());
     assert_eq!(bad_ttl_row["readOnly"], true);
     assert_eq!(bad_ttl_row["valueInvalid"], true);
@@ -1413,10 +1766,14 @@ fn context_window_and_prompt_cache_ttl_cover_codex_claude_and_antigravity() {
     assert!(agy_ctx_def_v.is_null());
     assert_eq!(agy_ctx_def["cliPreview"], "原生默认（随模型）");
     assert!(agy_ctx_def.get("defaultInputValue").is_none());
-    let (_, agy_ctx_old) =
-        antigravity_context_window_row(&Value::Null, &Ok((1, 5, 14))).unwrap();
+    let (_, agy_ctx_old) = antigravity_context_window_row(&Value::Null, &Ok((1, 5, 14))).unwrap();
     assert_eq!(agy_ctx_old["readOnly"], true);
-    assert!(agy_ctx_old["readOnlyReason"].as_str().unwrap().contains("1.5.15"));
+    assert!(
+        agy_ctx_old["readOnlyReason"]
+            .as_str()
+            .unwrap()
+            .contains("1.5.15")
+    );
     let agy_ttl = unsupported_prompt_cache_ttl_row("");
     assert_eq!(agy_ttl["id"], "promptCacheTtl");
     assert_eq!(agy_ttl["readOnly"], true);
@@ -1429,7 +1786,10 @@ fn disable_auto_update_persists_per_backend_without_corrupting_other_keys() {
     // 1. Codex 读写原生 config.toml 的 check_for_update_on_startup（保留注释与其他配置）
     let codex_initial = "# 用户自定义注释\nmodel = \"gpt-5.4\"\n";
     let codex_doc0 = native_document("codex", codex_initial).unwrap();
-    assert_eq!(general_view("codex", &codex_doc0).unwrap()["disableAutoUpdate"], false);
+    assert_eq!(
+        general_view("codex", &codex_doc0).unwrap()["disableAutoUpdate"],
+        false
+    );
 
     let codex_disabled = updated_native(
         "codex",
@@ -1441,7 +1801,10 @@ fn disable_auto_update_persists_per_backend_without_corrupting_other_keys() {
     assert!(codex_disabled.contains("# 用户自定义注释"));
     assert!(codex_disabled.contains("check_for_update_on_startup = false"));
     let codex_doc1 = native_document("codex", &codex_disabled).unwrap();
-    assert_eq!(general_view("codex", &codex_doc1).unwrap()["disableAutoUpdate"], true);
+    assert_eq!(
+        general_view("codex", &codex_doc1).unwrap()["disableAutoUpdate"],
+        true
+    );
 
     let codex_enabled = updated_native(
         "codex",
@@ -1453,13 +1816,19 @@ fn disable_auto_update_persists_per_backend_without_corrupting_other_keys() {
     assert!(codex_enabled.contains("# 用户自定义注释"));
     assert!(!codex_enabled.contains("check_for_update_on_startup"));
     let codex_doc2 = native_document("codex", &codex_enabled).unwrap();
-    assert_eq!(general_view("codex", &codex_doc2).unwrap()["disableAutoUpdate"], false);
+    assert_eq!(
+        general_view("codex", &codex_doc2).unwrap()["disableAutoUpdate"],
+        false
+    );
 
     // 2. Claude 读写原生 settings.json 的 env.DISABLE_AUTOUPDATER = "1"（保留其他 env 并在清空时移除空 env）
     let claude_initial = "{\n  \"env\": {\n    \"FOO\": \"bar\"\n  }\n}\n";
     assert_eq!(
-        general_view("claude", &native_document("claude", claude_initial).unwrap()).unwrap()
-            ["disableAutoUpdate"],
+        general_view(
+            "claude",
+            &native_document("claude", claude_initial).unwrap()
+        )
+        .unwrap()["disableAutoUpdate"],
         false
     );
     let claude_disabled = updated_native(
@@ -1472,7 +1841,10 @@ fn disable_auto_update_persists_per_backend_without_corrupting_other_keys() {
     let claude_doc1 = native_document("claude", &claude_disabled).unwrap();
     assert_eq!(claude_doc1["env"]["DISABLE_AUTOUPDATER"], "1");
     assert_eq!(claude_doc1["env"]["FOO"], "bar");
-    assert_eq!(general_view("claude", &claude_doc1).unwrap()["disableAutoUpdate"], true);
+    assert_eq!(
+        general_view("claude", &claude_doc1).unwrap()["disableAutoUpdate"],
+        true
+    );
 
     let claude_enabled = updated_native(
         "claude",
@@ -1484,7 +1856,10 @@ fn disable_auto_update_persists_per_backend_without_corrupting_other_keys() {
     let claude_doc2 = native_document("claude", &claude_enabled).unwrap();
     assert!(claude_doc2["env"]["DISABLE_AUTOUPDATER"].is_null());
     assert_eq!(claude_doc2["env"]["FOO"], "bar");
-    assert_eq!(general_view("claude", &claude_doc2).unwrap()["disableAutoUpdate"], false);
+    assert_eq!(
+        general_view("claude", &claude_doc2).unwrap()["disableAutoUpdate"],
+        false
+    );
 
     let claude_only_flag = "{\n  \"env\": {\n    \"DISABLE_AUTOUPDATER\": \"1\"\n  }\n}\n";
     let claude_cleaned = updated_native(
@@ -1496,8 +1871,13 @@ fn disable_auto_update_persists_per_backend_without_corrupting_other_keys() {
     .unwrap();
     assert!(native_document("claude", &claude_cleaned).unwrap()["env"].is_null());
     assert!(
-        updated_native("claude", "general", claude_initial, &json!({"disableAutoUpdate": "1"}))
-            .is_err()
+        updated_native(
+            "claude",
+            "general",
+            claude_initial,
+            &json!({"disableAutoUpdate": "1"})
+        )
+        .is_err()
     );
 
     // 3. Antigravity 禁用自动升级持久化在 InstancePreferences，并供后台调度跳过查询

@@ -577,10 +577,7 @@ fn field(key: &str, value: &Value) -> Option<Value> {
             .as_u64()
             .filter(|value| *value <= 10_000)
             .map(Value::from),
-        "sensorCount" => value
-            .as_u64()
-            .filter(|value| *value <= 64)
-            .map(Value::from),
+        "sensorCount" => value.as_u64().filter(|value| *value <= 64).map(Value::from),
         "timezoneOffsetMinutes" => value
             .as_i64()
             .filter(|value| (-840..=840).contains(value))
@@ -826,7 +823,9 @@ impl HarnessController {
         }
         if mode == "harnessSnapshot" {
             // 仅供本机回环 /admin/diagnostics（Bearer Token 鉴权、拒收 Origin）调用，不开放给远程网页或 Android。
-            if !payload["threadId"].is_null() && notification_thread_id(&payload["threadId"]).is_none() {
+            if !payload["threadId"].is_null()
+                && notification_thread_id(&payload["threadId"]).is_none()
+            {
                 return Err(ApiError::new(400, "待检查的 threadId 格式无效").into());
             }
             let authorization = self.local_admin_read_authorization().await?;
@@ -869,11 +868,9 @@ impl HarnessController {
             let thread_id = notification_thread_id(&payload["threadId"])
                 .ok_or_else(|| ApiError::new(400, "待重载的 threadId 缺失或格式无效"))?;
             if crate::antigravity::Antigravity::is_subagent_id(thread_id) {
-                return Err(ApiError::new(
-                    400,
-                    "子智能体为只读派生视图，不支持在线磁盘重载",
-                )
-                .into());
+                return Err(
+                    ApiError::new(400, "子智能体为只读派生视图，不支持在线磁盘重载").into(),
+                );
             }
             if !crate::antigravity::Antigravity::owns_id(thread_id) {
                 return Err(ApiError::new(400, "在线磁盘重载目前仅支持 Antigravity 会话").into());
@@ -891,11 +888,9 @@ impl HarnessController {
             let thread_id = notification_thread_id(&payload["threadId"])
                 .ok_or_else(|| ApiError::new(400, "待重绑的 threadId 缺失或格式无效"))?;
             if crate::antigravity::Antigravity::is_subagent_id(thread_id) {
-                return Err(ApiError::new(
-                    400,
-                    "子智能体为只读派生视图，不支持重绑 nativeId",
-                )
-                .into());
+                return Err(
+                    ApiError::new(400, "子智能体为只读派生视图，不支持重绑 nativeId").into(),
+                );
             }
             if !crate::antigravity::Antigravity::owns_id(thread_id) {
                 return Err(ApiError::new(400, "仅支持重绑 Antigravity 会话的 nativeId").into());
@@ -1491,7 +1486,7 @@ mod tests {
         assert_eq!(sanitize_bundle(&clean).unwrap(), clean);
         let mut invalid = bundle();
         invalid["events"][0]["name"] = json!("bad event");
-        assert_eq!(sanitize_bundle(&invalid).unwrap_err().code, 400);
+        assert_eq!(sanitize_bundle(&invalid).unwrap_err().status_code(), 400);
         invalid = bundle();
         let mut small_event = invalid["events"][0].clone();
         small_event["fields"] = json!({});
@@ -1504,10 +1499,10 @@ mod tests {
             }
         }
         invalid["events"] = json!(vec![small_event; MAX_EVENTS + 1]);
-        assert_eq!(sanitize_bundle(&invalid).unwrap_err().code, 400);
+        assert_eq!(sanitize_bundle(&invalid).unwrap_err().status_code(), 400);
         invalid = bundle();
         invalid["unknown"] = json!("x".repeat(MAX_BUNDLE_BYTES));
-        assert_eq!(sanitize_bundle(&invalid).unwrap_err().code, 413);
+        assert_eq!(sanitize_bundle(&invalid).unwrap_err().status_code(), 413);
         invalid = bundle();
         invalid["events"][0]["fields"]["reason"] = json!("raw_error_with_secret");
         invalid["events"][0]["fields"]["errorType"] = json!("IOException: password=secret");
@@ -1732,7 +1727,7 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert_eq!(rate.code, 429);
+        assert_eq!(rate.status_code(), 429);
         let requested_a = controller
             .admin(
                 "diagnostics",
@@ -1824,7 +1819,7 @@ mod tests {
             )
             .await
             .unwrap_err()
-            .code,
+            .status_code(),
             401
         );
         assert!(
@@ -1969,7 +1964,7 @@ mod tests {
             )
             .await
             .unwrap_err();
-        assert_eq!(err.downcast_ref::<ApiError>().unwrap().code, 400);
+        assert_eq!(err.downcast_ref::<ApiError>().unwrap().status_code(), 400);
 
         // 2) inspectThread / reloadThreadFromDisk / rebindAntigravityNativeId 拒绝非法 ID 与子智能体 ID
         let subagent_id = "antigravity-agent-parent1__child1";
@@ -1989,7 +1984,7 @@ mod tests {
                 .await
                 .unwrap_err();
             assert_eq!(
-                err.downcast_ref::<ApiError>().unwrap().code,
+                err.downcast_ref::<ApiError>().unwrap().status_code(),
                 400,
                 "应以 400 拒绝无效维护请求：{payload}"
             );

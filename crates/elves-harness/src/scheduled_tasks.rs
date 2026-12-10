@@ -179,10 +179,7 @@ impl ScheduledTasks {
     /// 编辑态传入可选 taskId 时按既有任务锚点与启用态校验，保证预览与 updateScheduledTask 校验一致。
     pub(crate) async fn preview_schedule(&self, payload: &Value) -> Result<Value, ApiError> {
         let schedule_value = payload.get("schedule").unwrap_or(payload).clone();
-        let count = payload["count"]
-            .as_u64()
-            .unwrap_or(3)
-            .clamp(1, 5) as usize;
+        let count = payload["count"].as_u64().unwrap_or(3).clamp(1, 5) as usize;
         let requested_task_id = payload
             .get("taskId")
             .and_then(Value::as_str)
@@ -277,10 +274,11 @@ impl ScheduledTasks {
                         .cloned()
                         .ok_or_else(|| ApiError::new(404, "定时任务不存在"))?;
                     if existing.status == "running" {
-                        return Err(
-                            ApiError::new(409, "定时任务正在执行，请等待本次运行结束后再编辑")
-                                .into(),
-                        );
+                        return Err(ApiError::new(
+                            409,
+                            "定时任务正在执行，请等待本次运行结束后再编辑",
+                        )
+                        .into());
                     }
                     let expected = existing.updated_at_ms;
                     let candidate = task_from_payload(task_payload, Some(&existing), now)?;
@@ -332,10 +330,8 @@ impl ScheduledTasks {
                     .await
                 {
                     Ok(result) => {
-                        let unknown = result
-                            .get("outcomeUnknown")
-                            .and_then(Value::as_bool)
-                            == Some(true);
+                        let unknown =
+                            result.get("outcomeUnknown").and_then(Value::as_bool) == Some(true);
                         controller.publish_event(json!({
                             "method":"remote/scheduledTasksChanged",
                             "params":{"taskId":task_id,"reason": if unknown { "failed" } else { "run" }}
@@ -401,14 +397,17 @@ impl ScheduledTasks {
                 };
                 let authorization = controller.authorization(device, Some("runScheduledTask"));
                 let reason = match service
-                    .run_one(&controller, task.clone(), run_id, &authorization, "scheduled")
+                    .run_one(
+                        &controller,
+                        task.clone(),
+                        run_id,
+                        &authorization,
+                        "scheduled",
+                    )
                     .await
                 {
                     Ok(result)
-                        if result
-                            .get("outcomeUnknown")
-                            .and_then(Value::as_bool)
-                            != Some(true) =>
+                        if result.get("outcomeUnknown").and_then(Value::as_bool) != Some(true) =>
                     {
                         "completed"
                     }
@@ -721,10 +720,7 @@ impl ScheduledTasks {
         // 严格核验首轮发送回执 ok === true 且非 outcomeUnknown；
         // 会话已建但首轮结果待核对时必须按失败落库并保留已建会话 ID，同时向上透出 outcomeUnknown 避免误标 notSent。
         let ok = result.get("ok").and_then(Value::as_bool) == Some(true);
-        let outcome_unknown = result
-            .get("outcomeUnknown")
-            .and_then(Value::as_bool)
-            == Some(true);
+        let outcome_unknown = result.get("outcomeUnknown").and_then(Value::as_bool) == Some(true);
         if !ok || outcome_unknown {
             let message = result["message"]
                 .as_str()
@@ -804,14 +800,13 @@ impl ScheduledTasks {
                 updated.next_run_at_ms = updated.schedule.start_at_ms;
             } else if source == "manual" && !updated.enabled {
                 let expired = updated.schedule.start_at_ms.is_none_or(|at| at <= now);
-                updated.status = if prior_status == "completed"
-                    || (prior_status == "error" && expired)
-                {
-                    "completed"
-                } else {
-                    "paused"
-                }
-                .into();
+                updated.status =
+                    if prior_status == "completed" || (prior_status == "error" && expired) {
+                        "completed"
+                    } else {
+                        "paused"
+                    }
+                    .into();
                 updated.next_run_at_ms = None;
             } else {
                 updated.enabled = false;
@@ -1531,7 +1526,11 @@ fn parse_cron_field(
         } else {
             let single = base.parse::<u32>()?;
             if part.contains('/') {
-                let step_max = if map_seven_to_zero { 6.max(single) } else { max };
+                let step_max = if map_seven_to_zero {
+                    6.max(single)
+                } else {
+                    max
+                };
                 (single, step_max)
             } else {
                 (single, single)
@@ -1649,7 +1648,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.status_code(), 409);
         let remove_conflict = service.remove(&inserted.id).await.unwrap_err();
-        assert_eq!(remove_conflict.code, 409);
+        assert_eq!(remove_conflict.status_code(), 409);
     }
 
     #[tokio::test]
@@ -1697,17 +1696,11 @@ mod tests {
         let snapshot = service.snapshot().await.unwrap();
         assert_eq!(snapshot["revision"].as_u64(), Some(4));
         let tasks = snapshot["tasks"].as_array().unwrap();
-        let recovered_periodic = tasks
-            .iter()
-            .find(|item| item["id"] == periodic.id)
-            .unwrap();
+        let recovered_periodic = tasks.iter().find(|item| item["id"] == periodic.id).unwrap();
         assert_eq!(recovered_periodic["status"], "error");
         assert_eq!(recovered_periodic["enabled"], true);
         assert!(recovered_periodic["nextRunAtMs"].as_u64().is_some());
-        assert_eq!(
-            recovered_periodic["recentRuns"][0]["source"],
-            "recovery"
-        );
+        assert_eq!(recovered_periodic["recentRuns"][0]["source"], "recovery");
         assert_eq!(recovered_periodic["recentRuns"][0]["status"], "failed");
 
         let recovered_once = tasks
@@ -1766,10 +1759,14 @@ mod tests {
             "schedule":{"kind":"interval","startAtMs":past_anchor,"intervalMinutes":30}
         });
         let stale_err = service
-            .replace_checked(&inserted.id, &update_payload, inserted.updated_at_ms.saturating_sub(1))
+            .replace_checked(
+                &inserted.id,
+                &update_payload,
+                inserted.updated_at_ms.saturating_sub(1),
+            )
             .await
             .unwrap_err();
-        assert_eq!(stale_err.code, 409);
+        assert_eq!(stale_err.status_code(), 409);
 
         let updated = service
             .replace_checked(&inserted.id, &update_payload, inserted.updated_at_ms)
@@ -1783,11 +1780,14 @@ mod tests {
             .replace_checked(&updated.id, &update_payload, updated.updated_at_ms)
             .await
             .unwrap_err();
-        assert_eq!(conflict.code, 409);
-        let toggle_conflict = service.toggle(&updated.id, false, now + 2).await.unwrap_err();
-        assert_eq!(toggle_conflict.code, 409);
+        assert_eq!(conflict.status_code(), 409);
+        let toggle_conflict = service
+            .toggle(&updated.id, false, now + 2)
+            .await
+            .unwrap_err();
+        assert_eq!(toggle_conflict.status_code(), 409);
         let delete_conflict = service.remove(&updated.id).await.unwrap_err();
-        assert_eq!(delete_conflict.code, 409);
+        assert_eq!(delete_conflict.status_code(), 409);
 
         // 错误结束后重新启用应清理 last_error。
         service
@@ -1855,22 +1855,40 @@ mod tests {
         assert_eq!(failed["status"], "error");
 
         // 对过期一次性失败任务手动重试再失败 -> 仍保持 status=error（不退化为 paused）。
-        let (retry1, run_id1) = service.begin_manual(&inserted.id, future + 20).await.unwrap();
+        let (retry1, run_id1) = service
+            .begin_manual(&inserted.id, future + 20)
+            .await
+            .unwrap();
         service
             .finish_error_with_thread(&retry1.id, run_id1, "再次超时", None, "manual")
             .await;
-        assert_eq!(service.snapshot().await.unwrap()["tasks"][0]["status"], "error");
+        assert_eq!(
+            service.snapshot().await.unwrap()["tasks"][0]["status"],
+            "error"
+        );
 
         // 陈旧 run_id 不能干扰新的运行。
-        let (retry2, run_id2) = service.begin_manual(&inserted.id, future + 30).await.unwrap();
+        let (retry2, run_id2) = service
+            .begin_manual(&inserted.id, future + 30)
+            .await
+            .unwrap();
         service
             .finish_error_with_thread(&retry2.id, run_id1, "陈旧令牌误杀", None, "manual")
             .await;
-        assert_eq!(service.snapshot().await.unwrap()["tasks"][0]["status"], "running");
+        assert_eq!(
+            service.snapshot().await.unwrap()["tasks"][0]["status"],
+            "running"
+        );
 
         // 手动重试成功 -> 转为 completed 并保持停用。
         service
-            .finish_success(&retry2, run_id2, future + 40, Some("thread-retry-ok".into()), "manual")
+            .finish_success(
+                &retry2,
+                run_id2,
+                future + 40,
+                Some("thread-retry-ok".into()),
+                "manual",
+            )
             .await;
         let completed = &service.snapshot().await.unwrap()["tasks"][0];
         assert_eq!(completed["enabled"], false);
@@ -1882,7 +1900,7 @@ mod tests {
             .toggle(&inserted.id, true, future + 5_000)
             .await
             .unwrap_err();
-        assert_eq!(toggle_err.code, 400);
+        assert_eq!(toggle_err.status_code(), 400);
     }
 
     #[test]
@@ -1898,10 +1916,16 @@ mod tests {
             .single()
             .unwrap()
             .timestamp_millis() as u64;
-        assert_eq!(next_cron_after("0 9 */2 * *", Some("UTC"), nov1), Some(nov3));
+        assert_eq!(
+            next_cron_after("0 9 */2 * *", Some("UTC"), nov1),
+            Some(nov3)
+        );
 
         // 0 9 * * */2 在 2026-11-01(周日) 10:00 后应命中 2026-11-03(周二) 09:00，而不是周一 11-02。
-        assert_eq!(next_cron_after("0 9 * * */2", Some("UTC"), nov1), Some(nov3));
+        assert_eq!(
+            next_cron_after("0 9 * * */2", Some("UTC"), nov1),
+            Some(nov3)
+        );
 
         // L1: 星期 7 归一为周日 0
         let nov8 = Utc
@@ -1926,13 +1950,15 @@ mod tests {
             .single()
             .unwrap()
             .timestamp_millis() as u64;
-        let first_dst = next_cron_after("30 1 * * *", Some("America/New_York"), before_fallback).unwrap();
+        let first_dst =
+            next_cron_after("30 1 * * *", Some("America/New_York"), before_fallback).unwrap();
         let expected_first = Utc
             .with_ymd_and_hms(2026, 11, 1, 5, 30, 0)
             .single()
             .unwrap()
             .timestamp_millis() as u64;
-        let second_dst = next_cron_after("30 1 * * *", Some("America/New_York"), first_dst).unwrap();
+        let second_dst =
+            next_cron_after("30 1 * * *", Some("America/New_York"), first_dst).unwrap();
         let expected_second = Utc
             .with_ymd_and_hms(2026, 11, 2, 6, 30, 0)
             .single()
@@ -1950,7 +1976,7 @@ mod tests {
             3,
         )
         .unwrap_err();
-        assert_eq!(tz_err.code, 400);
+        assert_eq!(tz_err.status_code(), 400);
         let cap_err = preview_schedule_runs(
             &json!({"kind":"once","startAtMs":u64::MAX,"timezone":"UTC"}),
             None,
@@ -1959,7 +1985,7 @@ mod tests {
             3,
         )
         .unwrap_err();
-        assert_eq!(cap_err.code, 400);
+        assert_eq!(cap_err.status_code(), 400);
     }
 
     #[test]
@@ -2005,7 +2031,13 @@ mod tests {
     #[test]
     fn antigravity_scheduled_task_rejects_unsupported_goal_controls() {
         let now = 1_800_000_000_000;
-        for bad in ["/goal", "  /goal clear", "/goal PAUSE", "/goal resume", "/goal edit"] {
+        for bad in [
+            "/goal",
+            "  /goal clear",
+            "/goal PAUSE",
+            "/goal resume",
+            "/goal edit",
+        ] {
             let err = task_from_payload(
                 &json!({
                     "name": "AGY 定时检查",

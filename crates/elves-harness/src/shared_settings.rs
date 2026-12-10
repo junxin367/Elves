@@ -28,7 +28,10 @@ struct Document {
 impl Default for Document {
     fn default() -> Self {
         // 空库和缺字段的反序列化采用同一个有效默认值，不能把共享设置初始化为 null。
-        Self { revision: 0, values: empty_object() }
+        Self {
+            revision: 0,
+            values: empty_object(),
+        }
     }
 }
 
@@ -269,7 +272,9 @@ fn effective(values: &Value) -> Result<Value, ApiError> {
         super::conversation_naming::PREVIOUS_LOW_FREQ_PROMPT,
         super::conversation_naming::PREVIOUS_BOUNDARY_PROMPT,
     ]
-        .iter().any(|prompt| result["conversationNaming"]["systemPrompt"] == *prompt) {
+    .iter()
+    .any(|prompt| result["conversationNaming"]["systemPrompt"] == *prompt)
+    {
         result["conversationNaming"]["systemPrompt"] =
             json!(super::conversation_naming::DEFAULT_PROMPT);
     }
@@ -305,10 +310,16 @@ impl SharedSettings {
     }
 
     fn read(&self) -> Result<(Document, String), ApiError> {
-        let database = crate::storage::Database::open(&self.directory).map_err(super::authorization_error)?;
-        let value = database.read(crate::storage::Domain::SharedSettings).map_err(super::authorization_error)?;
-        let file_revision = crate::storage::revision(value.as_ref()).map_err(super::authorization_error)?;
-        let document: Document = value.map(serde_json::from_value).transpose()
+        let database =
+            crate::storage::Database::open(&self.directory).map_err(super::authorization_error)?;
+        let value = database
+            .read(crate::storage::Domain::SharedSettings)
+            .map_err(super::authorization_error)?;
+        let file_revision =
+            crate::storage::revision(value.as_ref()).map_err(super::authorization_error)?;
+        let document: Document = value
+            .map(serde_json::from_value)
+            .transpose()
             .map_err(|_| ApiError::new(422, "共享设置格式无效，未覆盖数据库"))?
             .unwrap_or_default();
         if document.revision > MAX_REVISION {
@@ -367,8 +378,7 @@ impl SharedSettings {
             .into_iter()
             .flat_map(|entries| entries.iter())
             .filter_map(|(id, enabled)| {
-                (id.starts_with("claude:") && enabled.as_bool() == Some(true))
-                    .then(|| id.clone())
+                (id.starts_with("claude:") && enabled.as_bool() == Some(true)).then(|| id.clone())
             })
             .collect();
         ids.sort();
@@ -433,8 +443,17 @@ impl SharedSettings {
             "apiSettings",
             "instanceApiSettings",
         ]);
-        let skills = changed(&["skill", "syncClaudeAiSkills", "syncClaudeAiPlugins", "disableBundledSkills"]);
-        self.publish_instance_change(controller, instance, Some((models, skills, changes.get("instructions").is_some())));
+        let skills = changed(&[
+            "skill",
+            "syncClaudeAiSkills",
+            "syncClaudeAiPlugins",
+            "disableBundledSkills",
+        ]);
+        self.publish_instance_change(
+            controller,
+            instance,
+            Some((models, skills, changes.get("instructions").is_some())),
+        );
     }
 
     fn publish_instance_change(
@@ -466,11 +485,20 @@ impl SharedSettings {
             .await
             .map_err(super::authorization_error)?;
         let patch = &payload["patch"];
-        if patch["conversationNaming"].get("refreshEveryTurns").is_some()
-            || patch["conversationNaming"].get("refreshEveryMessages").is_some()
-            || patch["conversationNaming"].get("refreshAfterChars").is_some()
+        if patch["conversationNaming"]
+            .get("refreshEveryTurns")
+            .is_some()
+            || patch["conversationNaming"]
+                .get("refreshEveryMessages")
+                .is_some()
+            || patch["conversationNaming"]
+                .get("refreshAfterChars")
+                .is_some()
         {
-            return Err(ApiError::new(409, "命名更新触发方式已升级，请刷新设置页后重新保存"));
+            return Err(ApiError::new(
+                409,
+                "命名更新触发方式已升级，请刷新设置页后重新保存",
+            ));
         }
         if !patch.as_object().is_some_and(|object| !object.is_empty())
             || serde_json::to_vec(patch).unwrap().len() > MAX_BYTES
@@ -548,9 +576,12 @@ impl SharedSettings {
                 })
         });
         let prompt_opt_target_conflict = prompt_opt_target_patch
-            && ["instanceId", "model", "reasoningEffort"].iter().any(|key| {
-                payload["base"]["promptOptimization"][*key] != current["promptOptimization"][*key]
-            });
+            && ["instanceId", "model", "reasoningEffort"]
+                .iter()
+                .any(|key| {
+                    payload["base"]["promptOptimization"][*key]
+                        != current["promptOptimization"][*key]
+                });
         // 多端仅提交显式修改的叶子字段；旧版本可合并不冲突字段，同一字段被其他端修改时返回冲突，不自动覆盖。
         if expected > document.revision
             || !initialize
@@ -638,8 +669,13 @@ impl SharedSettings {
                 .await
                 .map_err(super::authorization_error)?;
             permit
-                .commit(|| crate::storage::Database::open(&self.directory)?.write_checked(
-                    crate::storage::Domain::SharedSettings, serde_json::to_value(&document)?, Some(file_revision)))
+                .commit(|| {
+                    crate::storage::Database::open(&self.directory)?.write_checked(
+                        crate::storage::Domain::SharedSettings,
+                        serde_json::to_value(&document)?,
+                        Some(file_revision),
+                    )
+                })
                 .map_err(super::authorization_error)?;
             authorization
                 .controller
@@ -707,12 +743,17 @@ mod shared_settings_development {
             "enabled":true,"instanceId":"codex:local","model":"fixture",
             "refreshEveryTurns":50,"refreshEveryMessages":30,"refreshAfterChars":8000,
             "systemPrompt":"自定义提示词"
-        }})).unwrap();
+        }}))
+        .unwrap();
         assert_eq!(old["conversationNaming"]["enabled"], true);
         assert_eq!(old["conversationNaming"]["refreshEnabled"], true);
         assert_eq!(old["conversationNaming"]["systemPrompt"], "自定义提示词");
         assert!(old["conversationNaming"].get("refreshEveryTurns").is_none());
-        assert!(old["conversationNaming"].get("refreshEveryMessages").is_none());
+        assert!(
+            old["conversationNaming"]
+                .get("refreshEveryMessages")
+                .is_none()
+        );
         assert!(old["conversationNaming"].get("refreshAfterChars").is_none());
         for previous_default in [
             crate::conversation_naming::PREVIOUS_LOW_FREQ_PROMPT,
@@ -720,7 +761,8 @@ mod shared_settings_development {
         ] {
             let upgraded_prompt = effective(&json!({"conversationNaming":{
                 "systemPrompt": previous_default
-            }})).unwrap();
+            }}))
+            .unwrap();
             assert_eq!(
                 upgraded_prompt["conversationNaming"]["systemPrompt"],
                 crate::conversation_naming::DEFAULT_PROMPT
@@ -831,7 +873,7 @@ mod shared_settings_development {
             )
             .await
             .unwrap_err();
-        assert_eq!(conflict.code, 409);
+        assert_eq!(conflict.status_code(), 409);
         let moved = settings
             .update(
                 &json!({"operation":"save","expectedRevision":second["revision"],
@@ -842,7 +884,7 @@ mod shared_settings_development {
             .unwrap();
         let stale_model = settings.update(&json!({"operation":"save","expectedRevision":second["revision"],
             "base":second["settings"],"patch":{"conversationNaming":{"model":"model-from-old-instance"}}}),&auth).await.unwrap_err();
-        assert_eq!(stale_model.code, 409);
+        assert_eq!(stale_model.status_code(), 409);
         let reopened = SharedSettings::new(directory.path())
             .snapshot()
             .await
@@ -1050,7 +1092,7 @@ mod shared_settings_development {
             )
             .await
             .unwrap_err();
-        assert_eq!(empty_model.code, 400);
+        assert_eq!(empty_model.status_code(), 400);
 
         let agy_rejected = settings
             .update(
@@ -1064,7 +1106,7 @@ mod shared_settings_development {
             )
             .await
             .unwrap_err();
-        assert_eq!(agy_rejected.code, 400);
+        assert_eq!(agy_rejected.status_code(), 400);
 
         // 2) 合法 Codex 配置可保存，且无关字段可基于旧修订合并，目标组(instanceId/model/reasoningEffort)冲突返回 409
         let first = settings
@@ -1125,7 +1167,7 @@ mod shared_settings_development {
             )
             .await
             .unwrap_err();
-        assert_eq!(conflict.code, 409);
+        assert_eq!(conflict.status_code(), 409);
 
         // 3) 3 份各 10,000 中文字符（约 90 KiB UTF-8，超过旧 64 KiB 上限）应可在 256 KiB 新上限内正常保存
         let long_cn = "优".repeat(10_000);
@@ -1194,7 +1236,7 @@ mod shared_settings_development {
             )
             .await
             .unwrap_err();
-        assert_eq!(agy_naming_err.code, 400);
+        assert_eq!(agy_naming_err.status_code(), 400);
         // 用户切回 codex:local 可正常自救保存
         let fixed_naming = settings
             .update(
@@ -1266,7 +1308,13 @@ mod shared_settings_development {
         assert_eq!(back["settings"]["sidebar"]["prioritySort"], "default");
 
         // 4) 非法取值必须被拒绝且不推进 revision
-        for bad in [json!("active"), json!(""), json!(null), json!(true), json!(1)] {
+        for bad in [
+            json!("active"),
+            json!(""),
+            json!(null),
+            json!(true),
+            json!(1),
+        ] {
             let err = settings
                 .update(
                     &json!({
@@ -1362,7 +1410,7 @@ mod shared_settings_development {
             )
             .await
             .unwrap_err();
-        assert_eq!(conflict.code, 409);
+        assert_eq!(conflict.status_code(), 409);
 
         // 4) 非法枚举值必须返回 400 且不推进 revision
         for (field, bad) in [

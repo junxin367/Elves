@@ -36,14 +36,7 @@ fn agy_subagent_ids_bind_parent_and_reject_traversal_or_overlong() {
     assert!(!Antigravity::is_subagent_id(&parent_tid));
     assert_eq!(parse_id(&cid), Some((parent_tid.clone(), child_uuid)));
 
-    for bad in [
-        "../other",
-        "a/b",
-        "a__b",
-        "",
-        parent_uuid,
-        &"x".repeat(49),
-    ] {
+    for bad in ["../other", "a/b", "a__b", "", parent_uuid, &"x".repeat(49)] {
         assert!(child_id(&parent_tid, bad).is_none(), "should reject {bad}");
     }
     assert!(parse_id("antigravity-agent-a__b__c").is_none());
@@ -313,6 +306,7 @@ async fn related_detail_and_history_project_parent_children_grandchild_and_rejec
             compaction_model_restore: None,
             superseded_native_ids: Vec::new(),
             rewound_transcript_len: None,
+            last_turn_outcome: Value::Null,
             turns: Vec::new().into(),
         };
         saved.conversations.insert(parent_tid.clone(), conv);
@@ -385,12 +379,18 @@ async fn related_detail_and_history_project_parent_children_grandchild_and_rejec
     assert_eq!(data.len(), 1);
     let items = data[0]["items"].as_array().unwrap();
     assert_eq!(items[0]["type"], "userMessage");
-    assert_eq!(items[0]["content"][0]["text"], "Audit every cross-crate usage");
+    assert_eq!(
+        items[0]["content"][0]["text"],
+        "Audit every cross-crate usage"
+    );
     assert_eq!(items[0]["messageMetadata"]["editable"], false);
     assert!(items.iter().any(|it| it["type"] == "collabAgentToolCall"
         && it["agentThreadId"] == child_id(&parent_tid, grandchild).unwrap()));
-    assert!(items.iter().any(|it| it["type"] == "agentMessage"
-        && it["text"] == "已通过 send_message 发送报告。"));
+    assert!(
+        items.iter().any(
+            |it| it["type"] == "agentMessage" && it["text"] == "已通过 send_message 发送报告。"
+        )
+    );
 
     // 验证越权伪造的无关会话 ID 被严格拒绝（404）
     let forged = child_id(&parent_tid, unrelated).unwrap();
@@ -398,10 +398,13 @@ async fn related_detail_and_history_project_parent_children_grandchild_and_rejec
         .subagent_detail_impl(&forged, Some(gemini_root.clone()))
         .await
         .unwrap_err();
-    assert_eq!(err.downcast_ref::<ApiError>().unwrap().code, 404);
+    assert_eq!(err.downcast_ref::<ApiError>().unwrap().status_code(), 404);
 
     // 验证打开子智能体页时的额度接口解包归属主会话配置（不返回 404）
-    let account_usage = service.session_account_usage(&done_tid, false).await.unwrap();
+    let account_usage = service
+        .session_account_usage(&done_tid, false)
+        .await
+        .unwrap();
     assert_eq!(account_usage["ok"], true);
     let sub_usage = service
         .session_subscription_usage_for(&done_tid, false, false, false, None)
@@ -577,7 +580,10 @@ fn same_second_send_message_reactivation_does_not_falsely_complete_from_turn1() 
     let resolved = finalize_scanned_subagents(scanned.entries, true, &BTreeMap::new());
     assert_eq!(resolved.len(), 1);
     assert_eq!(resolved[0].status, "active");
-    assert_eq!(resolved[0].outcome, None, "同秒续发不能被 Turn 1 旧终态误判已完成");
+    assert_eq!(
+        resolved[0].outcome, None,
+        "同秒续发不能被 Turn 1 旧终态误判已完成"
+    );
 
     // 补齐子转录 Turn 2 的 SYSTEM_MESSAGE 与终态后，即使仍在同一秒也应准确判为 completed
     write_jsonl(
@@ -736,6 +742,7 @@ async fn related_threads_reports_incomplete_on_corrupt_transcript_and_preserves_
                 compaction_model_restore: None,
                 superseded_native_ids: Vec::new(),
                 rewound_transcript_len: None,
+                last_turn_outcome: Value::Null,
                 turns: vec![json!({
                     "id": "agy-turn-live",
                     "turnStartedAtMs": 2000,
@@ -747,7 +754,8 @@ async fn related_threads_reports_incomplete_on_corrupt_transcript_and_preserves_
                         "status": "inProgress",
                         "_agySubagentNativeId": mem_child,
                     }]
-                })].into(),
+                })]
+                .into(),
             },
         );
     }
@@ -757,7 +765,11 @@ async fn related_threads_reports_incomplete_on_corrupt_transcript_and_preserves_
         .await
         .unwrap();
     assert_eq!(related["subagentsComplete"], false);
-    assert!(related["subagentsError"].as_str().is_some_and(|s| !s.is_empty()));
+    assert!(
+        related["subagentsError"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+    );
     assert_eq!(related["subagents"].as_array().unwrap().len(), 1);
     assert_eq!(related["subagents"][0]["nativeId"], mem_child);
 }
@@ -772,10 +784,16 @@ fn truncated_prompt_prefix_decoding_and_matching_handles_escapes_and_rejects_mis
     // 模拟 AGY 紧凑转录截断双层 JSON 字符串，并在转义序列或 UTF-8 边界处截断
     let cut = encoded.find("Antigravity").unwrap();
     let truncated = format!("{}\n<truncated 128 bytes>", &encoded[..cut]);
-    assert_eq!(prompt_match_kind(saved, &truncated), PromptMatch::TruncatedPrefix);
+    assert_eq!(
+        prompt_match_kind(saved, &truncated),
+        PromptMatch::TruncatedPrefix
+    );
 
     let cut_mid_escape = format!("{}\\\n<truncated 99 bytes>", &encoded[..cut]);
-    assert_eq!(prompt_match_kind(saved, &cut_mid_escape), PromptMatch::TruncatedPrefix);
+    assert_eq!(
+        prompt_match_kind(saved, &cut_mid_escape),
+        PromptMatch::TruncatedPrefix
+    );
 
     let other = "完全不同的子代理任务提示词内容，长度足够长用于校验不误匹配";
     assert_eq!(prompt_match_kind(other, &truncated), PromptMatch::Mismatch);
@@ -938,8 +956,18 @@ fn sync_local_turns_backfills_managed_subagent_cards_with_truncation_duplicates_
         &[],
         None,
     ));
-    assert!(saved_turns[0]["items"][1].get("_agySubagentNativeId").is_none(), "继承轮次不得误绑");
-    assert!(saved_turns[1]["items"][1].get("_agySubagentNativeId").is_none(), "失败卡片不得绑定");
+    assert!(
+        saved_turns[0]["items"][1]
+            .get("_agySubagentNativeId")
+            .is_none(),
+        "继承轮次不得误绑"
+    );
+    assert!(
+        saved_turns[1]["items"][1]
+            .get("_agySubagentNativeId")
+            .is_none(),
+        "失败卡片不得绑定"
+    );
     assert_eq!(saved_turns[1]["items"][2]["_agySubagentNativeId"], child_2);
     assert_eq!(saved_turns[1]["items"][2]["status"], "inProgress");
     assert!(saved_turns[1]["items"][2].get("completedAtMs").is_none());
@@ -1049,6 +1077,7 @@ async fn live_acp_without_raw_output_backfills_from_transcript_and_syncs_status_
                 compaction_model_restore: None,
                 superseded_native_ids: Vec::new(),
                 rewound_transcript_len: None,
+                last_turn_outcome: Value::Null,
                 turns: vec![json!({
                     "id": "agy-turn-live",
                     "status": "inProgress",
@@ -1059,7 +1088,8 @@ async fn live_acp_without_raw_output_backfills_from_transcript_and_syncs_status_
                         "sentAtMs": base_ms,
                         "content": [{ "type": "text", "text": "帮我检查子代理" }]
                     }]
-                })].into(),
+                })]
+                .into(),
             },
         );
     }
@@ -1105,10 +1135,21 @@ async fn live_acp_without_raw_output_backfills_from_transcript_and_syncs_status_
         }
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
-    let bound_item = &bound_event.as_ref().expect("实时回填应立即推送携带 agentThreadId 的 item/updated")["params"]["item"];
-    assert!(bound_item.get("completedAtMs").is_none(), "活跃子代理卡片不应暴露 completedAtMs");
-    assert!(bound_item.get("_agySpawnAccepted").is_none(), "内部字段不得泄露给前端");
-    assert!(bound_item.get("_agySpawnCompletedAtMs").is_none(), "内部字段不得泄露给前端");
+    let bound_item = &bound_event
+        .as_ref()
+        .expect("实时回填应立即推送携带 agentThreadId 的 item/updated")["params"]["item"];
+    assert!(
+        bound_item.get("completedAtMs").is_none(),
+        "活跃子代理卡片不应暴露 completedAtMs"
+    );
+    assert!(
+        bound_item.get("_agySpawnAccepted").is_none(),
+        "内部字段不得泄露给前端"
+    );
+    assert!(
+        bound_item.get("_agySpawnCompletedAtMs").is_none(),
+        "内部字段不得泄露给前端"
+    );
     assert!(
         service
             .published_events
@@ -1174,7 +1215,10 @@ async fn live_acp_without_raw_output_backfills_from_transcript_and_syncs_status_
                 && ev["params"]["item"]["status"] == "completed"
         })
         .cloned();
-    assert!(done_event.is_some(), "会话菜单核对出子代理终态后应同步推送正文卡片 completed 状态");
+    assert!(
+        done_event.is_some(),
+        "会话菜单核对出子代理终态后应同步推送正文卡片 completed 状态"
+    );
     assert!(done_event.unwrap()["params"]["item"]["completedAtMs"].is_u64());
 }
 
@@ -1318,7 +1362,10 @@ async fn reconcile_subagent_cards_persists_completed_timestamp_without_redundant
     let ts_only = reconcile_turn_subagent_cards_with_changes(&mut only_timestamp, &resolved);
     assert!(ts_only.persisted_any);
     assert!(ts_only.visible_changes.is_empty());
-    assert_eq!(only_timestamp[0]["items"][0]["completedAtMs"].as_u64(), Some(done_ts_ms));
+    assert_eq!(
+        only_timestamp[0]["items"][0]["completedAtMs"].as_u64(),
+        Some(done_ts_ms)
+    );
 }
 
 #[tokio::test]
@@ -1379,8 +1426,16 @@ async fn rewind_watermark_blocks_binding_and_scan_excludes_rewound_branch() {
 
     let scanned = scan_parent_subagents(&parent_tid, parent_native, &[], Some(&gemini_root), false);
     assert!(scanned.complete);
-    let found_ids: Vec<&str> = scanned.entries.iter().map(|e| e.rec.native_id.as_str()).collect();
-    assert_eq!(found_ids, vec![active_child], "倒带废弃分支的子代理不得出现在扫描结果中");
+    let found_ids: Vec<&str> = scanned
+        .entries
+        .iter()
+        .map(|e| e.rec.native_id.as_str())
+        .collect();
+    assert_eq!(
+        found_ids,
+        vec![active_child],
+        "倒带废弃分支的子代理不得出现在扫描结果中"
+    );
 
     // 设置 rewound_transcript_len >= 文件长度时，backfill_unbound_subagents_from_transcript 必须拦截旧内容回填
     let transcript_len = std::fs::metadata(
@@ -1439,6 +1494,7 @@ async fn rewind_watermark_blocks_binding_and_scan_excludes_rewound_branch() {
                 compaction_model_restore: None,
                 superseded_native_ids: Vec::new(),
                 rewound_transcript_len: Some(transcript_len),
+                last_turn_outcome: Value::Null,
                 turns: vec![json!({
                     "id": "agy-turn-after-rewind",
                     "status": "completed",
@@ -1454,7 +1510,8 @@ async fn rewind_watermark_blocks_binding_and_scan_excludes_rewound_branch() {
                         "_agySpawnAccepted": true,
                         "arguments": { "Role": "Active Auditor", "Prompt": prompt }
                     }]
-                })].into(),
+                })]
+                .into(),
             },
         );
     }
@@ -1634,6 +1691,7 @@ async fn interrupted_card_excluded_and_incomplete_discovery_blocks_status_writeb
                 compaction_model_restore: None,
                 superseded_native_ids: Vec::new(),
                 rewound_transcript_len: None,
+                last_turn_outcome: Value::Null,
                 turns: vec![json!({
                     "id": "agy-turn-1",
                     "status": "completed",
@@ -1645,7 +1703,8 @@ async fn interrupted_card_excluded_and_incomplete_discovery_blocks_status_writeb
                         "status": "inProgress",
                         "_agySubagentNativeId": child_native
                     }]
-                })].into(),
+                })]
+                .into(),
             },
         );
     }
@@ -1684,10 +1743,7 @@ fn prompt_matching_handles_crlf_too_short_literal_marker_and_time_conflict() {
         "CRLF 截断尾标应正确解码前缀并命中 TruncatedPrefix"
     );
 
-    assert_eq!(
-        prompt_match_kind("short", "\"short\""),
-        PromptMatch::Exact
-    );
+    assert_eq!(prompt_match_kind("short", "\"short\""), PromptMatch::Exact);
     assert_eq!(
         prompt_match_kind("short", "\"sh\n<truncated 10 bytes>"),
         PromptMatch::TooShort,
@@ -1748,11 +1804,19 @@ fn prompt_matching_handles_crlf_too_short_literal_marker_and_time_conflict() {
 #[test]
 #[ignore = "需通过 ELVES_AGY_REAL_PARENT_ID 指定本机真实 AGY 会话 ID，仅只读核对"]
 fn reads_real_local_antigravity_parent_subagents_read_only() {
-    let parent_native = std::env::var("ELVES_AGY_REAL_PARENT_ID").expect("ELVES_AGY_REAL_PARENT_ID");
-    let root = directories::BaseDirs::new().unwrap().home_dir().join(".gemini");
+    let parent_native =
+        std::env::var("ELVES_AGY_REAL_PARENT_ID").expect("ELVES_AGY_REAL_PARENT_ID");
+    let root = directories::BaseDirs::new()
+        .unwrap()
+        .home_dir()
+        .join(".gemini");
     let parent_tid = format!("antigravity-{parent_native}");
     let scanned = scan_parent_subagents(&parent_tid, &parent_native, &[], Some(&root), false);
-    assert!(scanned.complete, "真实父会话转录扫描应完整: {:?}", scanned.error);
+    assert!(
+        scanned.complete,
+        "真实父会话转录扫描应完整: {:?}",
+        scanned.error
+    );
     let need_ids: Vec<String> = scanned
         .entries
         .iter()
@@ -1765,10 +1829,20 @@ fn reads_real_local_antigravity_parent_subagents_read_only() {
     for item in &resolved {
         eprintln!(
             "real subagent: id={} name={:?} model={:?} effort={:?} status={} outcome={:?} elapsed={}ms",
-            item.native_id, item.name, item.model, item.effort, item.status, item.outcome, item.elapsed_ms
+            item.native_id,
+            item.name,
+            item.model,
+            item.effort,
+            item.status,
+            item.outcome,
+            item.elapsed_ms
         );
-        let parsed = local_store::read_subagent_local_transcript(&root, &item.native_id, &item.parent_native_id)
-            .expect("子智能体转录应可解析");
+        let parsed = local_store::read_subagent_local_transcript(
+            &root,
+            &item.native_id,
+            &item.parent_native_id,
+        )
+        .expect("子智能体转录应可解析");
         assert!(!parsed.turns.is_empty());
         assert_eq!(parsed.turns[0]["items"][0]["type"], "userMessage");
     }
@@ -1814,7 +1888,11 @@ fn discovers_run_workflow_children_from_summary_db_while_excluding_rewound_subag
     .map(ToString::to_string)
     .collect::<Vec<_>>()
     .join("\n");
-    std::fs::write(parent_logs.join("transcript_full.jsonl"), format!("{parent_jsonl}\n")).unwrap();
+    std::fs::write(
+        parent_logs.join("transcript_full.jsonl"),
+        format!("{parent_jsonl}\n"),
+    )
+    .unwrap();
     // 真实时序：子转录 01:05:02 开始、01:05:05.100 完成，摘要库晚 400ms 写为 01:05:05.500；
     // finalize 后必须正确识别为 completed 且耗时 ~3.1s（绝非 interrupted / active 或 0ms）。
     std::fs::write(
@@ -1843,22 +1921,42 @@ fn discovers_run_workflow_children_from_summary_db_while_excluding_rewound_subag
     .unwrap();
     conn.execute(
         "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, '', ?4, 'antigravity-cli')",
-        rusqlite::params![workflow_child, parent_native, "Workflow 检查节点", "2026-12-06T01:05:05.500Z"],
+        rusqlite::params![
+            workflow_child,
+            parent_native,
+            "Workflow 检查节点",
+            "2026-12-06T01:05:05.500Z"
+        ],
     )
     .unwrap();
     conn.execute(
         "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, '', ?4, 'antigravity-cli')",
-        rusqlite::params![rewound_child, parent_native, "被回退的子代理", "2026-12-06T01:00:03Z"],
+        rusqlite::params![
+            rewound_child,
+            parent_native,
+            "被回退的子代理",
+            "2026-12-06T01:00:03Z"
+        ],
     )
     .unwrap();
     conn.execute(
         "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, '', ?4, 'antigravity-cli')",
-        rusqlite::params![rewound_wf_child, parent_native, "被回退的 Workflow", "2026-12-06T01:00:05Z"],
+        rusqlite::params![
+            rewound_wf_child,
+            parent_native,
+            "被回退的 Workflow",
+            "2026-12-06T01:00:05Z"
+        ],
     )
     .unwrap();
     conn.execute(
         "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, '', ?4, 'antigravity-cli')",
-        rusqlite::params![ghost_wf_child, parent_native, "无盘文件幽灵节点", "2026-12-06T01:05:06Z"],
+        rusqlite::params![
+            ghost_wf_child,
+            parent_native,
+            "无盘文件幽灵节点",
+            "2026-12-06T01:05:06Z"
+        ],
     )
     .unwrap();
     drop(conn);
@@ -1882,8 +1980,15 @@ fn discovers_run_workflow_children_from_summary_db_while_excluding_rewound_subag
     let resolved = finalize_scanned_subagents(scanned.entries, false, &BTreeMap::new());
     assert_eq!(resolved.len(), 1);
     assert_eq!(resolved[0].status, "idle");
-    assert_eq!(resolved[0].outcome, Some("completed"), "摘要库晚于末步落盘不得误判为 interrupted");
-    assert_eq!(resolved[0].elapsed_ms, 3100, "workflow 子代理耗时应按首末步差计算，不得恒为 0ms");
+    assert_eq!(
+        resolved[0].outcome,
+        Some("completed"),
+        "摘要库晚于末步落盘不得误判为 interrupted"
+    );
+    assert_eq!(
+        resolved[0].elapsed_ms, 3100,
+        "workflow 子代理耗时应按首末步差计算，不得恒为 0ms"
+    );
 
     // turns_subagent_signature 必须覆盖 run_workflow 状态变更。
     let sig_empty = turns_subagent_signature(&[]);
@@ -1892,7 +1997,10 @@ fn discovers_run_workflow_children_from_summary_db_while_excluding_rewound_subag
         "turnStartedAtMs": 1000,
         "items": [{ "id": "wf-1", "type": "dynamicToolCall", "tool": "run_workflow", "status": "completed" }]
     })]);
-    assert_ne!(sig_empty, sig_wf, "turns_subagent_signature 必须感知 run_workflow");
+    assert_ne!(
+        sig_empty, sig_wf,
+        "turns_subagent_signature 必须感知 run_workflow"
+    );
 
     // 非本地（WSL）扫描不得直开 9P SQLite，须标记 needs_wsl_workflow_discovery 交由异步 WSL 只读查询处理。
     let wsl_scan = scan_parent_subagents_with_options(
@@ -1977,11 +2085,23 @@ fn discovers_run_workflow_children_from_summary_db_while_excluding_rewound_subag
         &mut turns,
     );
     assert_eq!(turns[0]["items"][0]["status"], "failed");
-    assert_eq!(obs.spawns.len(), 1, "同 step RUNNING+ERROR 不得重复 push spawns");
+    assert_eq!(
+        obs.spawns.len(),
+        1,
+        "同 step RUNNING+ERROR 不得重复 push spawns"
+    );
     assert_eq!(obs.spawns[0].display_status, "failed");
     let discovered = obs.into_discovered();
-    assert_eq!(discovered.len(), 2, "应同时保留同 step 升级项与 Overflow 兜底项");
-    assert!(discovered.iter().any(|r| r.native_id == child_dup && r.spawn_failed));
+    assert_eq!(
+        discovered.len(),
+        2,
+        "应同时保留同 step 升级项与 Overflow 兜底项"
+    );
+    assert!(
+        discovered
+            .iter()
+            .any(|r| r.native_id == child_dup && r.spawn_failed)
+    );
     assert!(discovered.iter().any(|r| r.native_id == child_orphan));
 
     // 回归：卡片回写 status="failed" 的 collect_from_turns 记录经 merge_from 合并到权威 spawn_failed=false 时，

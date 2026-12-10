@@ -222,7 +222,14 @@ mod tests {
         drop(remote_lock);
         let mut remote = state.clone();
         remote.desktop = false;
-        assert_eq!(authorized(&remote, &headers).await.err().unwrap().code, 503);
+        assert_eq!(
+            authorized(&remote, &headers)
+                .await
+                .err()
+                .unwrap()
+                .status_code(),
+            503
+        );
     }
 
     #[tokio::test]
@@ -269,7 +276,7 @@ mod tests {
                 )
                 .await
                 .unwrap_err()
-                .code,
+                .status_code(),
             409
         );
     }
@@ -375,7 +382,7 @@ mod tests {
                 &payload
             )
             .unwrap_err()
-            .code,
+            .status_code(),
             403
         );
         assert!(
@@ -397,7 +404,7 @@ mod tests {
                 &payload
             )
             .unwrap_err()
-            .code,
+            .status_code(),
             401
         );
     }
@@ -422,7 +429,14 @@ mod tests {
         let mut headers = login(&state).await;
         for host in ["public.example", "localhost:45223", "127.0.0.1:45222"] {
             headers.insert(header::HOST, HeaderValue::from_str(host).unwrap());
-            assert_eq!(authorized(&state, &headers).await.err().unwrap().code, 403);
+            assert_eq!(
+                authorized(&state, &headers)
+                    .await
+                    .err()
+                    .unwrap()
+                    .status_code(),
+                403
+            );
         }
     }
 
@@ -534,7 +548,12 @@ mod tests {
             cfg!(windows)
         );
         #[cfg(windows)]
-        assert!(local_session["openInExplorerIcon"].as_str().unwrap().starts_with("data:image/png;base64,"));
+        assert!(
+            local_session["openInExplorerIcon"]
+                .as_str()
+                .unwrap()
+                .starts_with("data:image/png;base64,")
+        );
         let remote_session: Value = client
             .get(format!("{remote_url}/api/session"))
             .header("Cookie", &remote_cookie)
@@ -789,7 +808,9 @@ mod tests {
         assert_eq!(credentials["status"], "ok");
         assert_eq!(credentials["accessKeyConfigured"], true);
         let saved: Value = client
-            .post(format!("{local_url}/api/desktop/remote-access/saveSettings"))
+            .post(format!(
+                "{local_url}/api/desktop/remote-access/saveSettings"
+            ))
             .header("Origin", &local_url)
             .header("Cookie", &local_cookie)
             .json(&json!({
@@ -832,7 +853,9 @@ mod tests {
             crate::settings::DEFAULT_DESKTOP_PORT,
         ] {
             let rejected: Value = client
-                .post(format!("{local_url}/api/desktop/remote-access/saveSettings"))
+                .post(format!(
+                    "{local_url}/api/desktop/remote-access/saveSettings"
+                ))
                 .header("Origin", &local_url)
                 .header("Cookie", &local_cookie)
                 .json(&json!({
@@ -877,14 +900,18 @@ mod tests {
                 .as_array()
                 .unwrap()
                 .iter()
-                .any(|file| file["path"].as_str().is_some_and(|path| path.starts_with("/management")))
+                .any(|file| file["path"]
+                    .as_str()
+                    .is_some_and(|path| path.starts_with("/management")))
         );
         assert!(
             !local_manifest["files"]
                 .as_array()
                 .unwrap()
                 .iter()
-                .any(|file| file["path"].as_str().is_some_and(|path| path.starts_with("/management")))
+                .any(|file| file["path"]
+                    .as_str()
+                    .is_some_and(|path| path.starts_with("/management")))
         );
         assert_ne!(local_manifest["version"], remote_manifest["version"]);
         local_server.abort();

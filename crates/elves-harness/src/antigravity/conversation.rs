@@ -83,12 +83,7 @@ impl SavedGuard<'_> {
     /// 在释放 `saved` 写锁前主动将当前内存态发布给只读快照（尊重 `suppress_drop_publish` 且清除 `dirty` 避免 Drop 重复克隆），
     /// 以便随后的同步 SSE 广播与 `saved` 提交顺序完全一致且读者立即看到最新状态。
     pub(super) fn publish_now(&mut self) {
-        if self.dirty
-            && !self
-                .slot
-                .suppress_drop_publish
-                .load(Ordering::Acquire)
-        {
+        if self.dirty && !self.slot.suppress_drop_publish.load(Ordering::Acquire) {
             self.slot.publish(&self.guard);
             self.dirty = false;
         }
@@ -372,6 +367,12 @@ impl SharedTurns {
         }
     }
 
+    /// 仅供单元测试核验写时复制（COW）底层 `Arc` 指针共享与分离，避免直接暴露内部字段。
+    #[cfg(test)]
+    pub(super) fn items_arc(&self) -> &Arc<Vec<Value>> {
+        &self.items
+    }
+
     fn materialize(&mut self) {
         let _ = self.try_materialize();
     }
@@ -458,7 +459,10 @@ pub(super) struct InflightMapGuard<'a, K: Eq + std::hash::Hash, V> {
 impl<K: Eq + std::hash::Hash, V> Drop for InflightMapGuard<'_, K, V> {
     fn drop(&mut self) {
         if let Some(key) = self.key.take() {
-            self.map.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+            self.map
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&key);
         }
     }
 }
@@ -582,10 +586,8 @@ impl PassiveWakeupState {
         local_transcript_mtime_ms: u64,
         local_transcript_len: u64,
     ) -> Option<local_store::TranscriptTailCursor> {
-        let canonical = self.effective_canonical_watermark(
-            local_transcript_mtime_ms,
-            local_transcript_len,
-        );
+        let canonical =
+            self.effective_canonical_watermark(local_transcript_mtime_ms, local_transcript_len);
         self.last_known_tail.or_else(|| {
             (!self.dirty_since_sync)
                 .then_some(canonical)
@@ -633,22 +635,14 @@ impl PassiveWakeupState {
         // 一旦进入脏态绝不再拿旧水位复活 `pre_dirty_baseline` 或 `last_canonical_watermark`。
         let canonical = (!was_dirty)
             .then(|| {
-                self.effective_canonical_watermark(
-                    local_transcript_mtime_ms,
-                    local_transcript_len,
-                )
+                self.effective_canonical_watermark(local_transcript_mtime_ms, local_transcript_len)
             })
             .flatten();
-        let prev = self
-            .last_known_tail
-            .or(fresh_pre_dirty)
-            .or_else(|| {
-                canonical.map(|(mtime_ms, file_len)| {
-                    local_store::TranscriptTailCursor::from_canonical_watermark(
-                        mtime_ms, file_len,
-                    )
-                })
-            });
+        let prev = self.last_known_tail.or(fresh_pre_dirty).or_else(|| {
+            canonical.map(|(mtime_ms, file_len)| {
+                local_store::TranscriptTailCursor::from_canonical_watermark(mtime_ms, file_len)
+            })
+        });
         let allow_unbaselined = prev.is_none() && (was_confirmed_absent || was_fresh_unbaselined);
         self.reset_all();
         self.dirty_since_sync = true;
@@ -661,7 +655,10 @@ impl PassiveWakeupState {
         self.last_canonical_watermark = canonical;
     }
 
-    pub(super) fn can_capture_idle_tail(&self, tail_snap: &local_store::TranscriptTailSnapshot) -> bool {
+    pub(super) fn can_capture_idle_tail(
+        &self,
+        tail_snap: &local_store::TranscriptTailSnapshot,
+    ) -> bool {
         if tail_snap.state != local_store::TranscriptTailState::IdleYielded
             || tail_snap.file_len == 0
         {
@@ -776,7 +773,11 @@ pub(super) fn turn_ended_with_acp_error_key(turn: &Value, fallback_index: usize)
 
 /// 收尾被动唤醒末轮中残留的进行中条目（排除独立生命周期的 `collabAgentToolCall` 与用户消息），
 /// 返回状态发生变更的条目快照列表，供 `settle_passive_active` 广播与 `Antigravity::new` 启动自愈共用。
-pub(super) fn finalize_lingering_passive_items(turn: &mut Value, now: u64, session: &str) -> Vec<Value> {
+pub(super) fn finalize_lingering_passive_items(
+    turn: &mut Value,
+    now: u64,
+    session: &str,
+) -> Vec<Value> {
     let mut updated = Vec::new();
     let Some(items) = turn["items"].as_array_mut() else {
         return updated;
@@ -795,13 +796,23 @@ pub(super) fn finalize_lingering_passive_items(turn: &mut Value, now: u64, sessi
             updated.push(item.clone());
         } else if !matches!(
             item["type"].as_str(),
-            Some("agentMessage" | "reasoning" | "collabAgentToolCall" | "userMessage" | "steeringUserMessage")
-        ) && matches!(item["status"].as_str(), Some("inProgress" | "running" | "pending"))
-        {
+            Some(
+                "agentMessage"
+                    | "reasoning"
+                    | "collabAgentToolCall"
+                    | "userMessage"
+                    | "steeringUserMessage"
+            )
+        ) && matches!(
+            item["status"].as_str(),
+            Some("inProgress" | "running" | "pending")
+        ) {
             // 工具已把执行交给原生后台任务：父轮空闲不代表命令被中断，后台终态仍要等同任务回执。
             if task_notices::background_handoff(item, session) {
                 item["status"] = json!("completed");
-                if item["backgroundStatus"].is_null() { item["backgroundStatus"] = json!("unknown"); }
+                if item["backgroundStatus"].is_null() {
+                    item["backgroundStatus"] = json!("unknown");
+                }
             } else {
                 item["status"] = json!("interrupted");
             }
@@ -896,17 +907,22 @@ impl Conversation {
         else {
             return false;
         };
-        turn["items"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .any(|item| {
-                !matches!(
-                    item["type"].as_str(),
-                    Some("agentMessage" | "reasoning" | "collabAgentToolCall" | "userMessage" | "steeringUserMessage")
-                ) && !task_notices::background_handoff(item, &self.native_id)
-                    && matches!(item["status"].as_str(), Some("inProgress" | "running" | "pending"))
-            })
+        turn["items"].as_array().into_iter().flatten().any(|item| {
+            !matches!(
+                item["type"].as_str(),
+                Some(
+                    "agentMessage"
+                        | "reasoning"
+                        | "collabAgentToolCall"
+                        | "userMessage"
+                        | "steeringUserMessage"
+                )
+            ) && !task_notices::background_handoff(item, &self.native_id)
+                && matches!(
+                    item["status"].as_str(),
+                    Some("inProgress" | "running" | "pending")
+                )
+        })
     }
 
     pub(super) fn compacting(&self) -> bool {
@@ -954,12 +970,24 @@ impl Conversation {
     }
 
     /// None 表示无变化，空列表表示只读外部会话尚无可定位的轮次，必须补读。
-    pub(super) fn observe_checkpoints(&mut self, events: &[checkpoints::Checkpoint]) -> Option<Vec<Value>> {
+    pub(super) fn observe_checkpoints(
+        &mut self,
+        events: &[checkpoints::Checkpoint],
+    ) -> Option<Vec<Value>> {
         let latest = events.last()?;
-        if self.discovered && !self.turns.iter().any(|t| t["id"].as_str().is_some_and(|id| id.starts_with("agy-turn-"))) {
+        if self.discovered
+            && !self.turns.iter().any(|t| {
+                t["id"]
+                    .as_str()
+                    .is_some_and(|id| id.starts_with("agy-turn-"))
+            })
+        {
             // 原版 App 正在写入的只读会话可能刚开始新轮，旧页面还没有锚点；每个新边界只唤起一次所属历史读取。
             let signature = latest.signature();
-            if self.observed_checkpoint_step.is_none_or(|previous| previous < signature) {
+            if self
+                .observed_checkpoint_step
+                .is_none_or(|previous| previous < signature)
+            {
                 self.observed_checkpoint_step = Some(signature);
                 return Some(vec![]);
             }
@@ -974,7 +1002,10 @@ impl Conversation {
         self.turns.iter().rev().any(|turn| {
             turn["status"] == "inProgress"
                 && turn["_stopRequested"] == true
-                && self.active_turn_id.as_deref().is_none_or(|id| turn["id"] == id)
+                && self
+                    .active_turn_id
+                    .as_deref()
+                    .is_none_or(|id| turn["id"] == id)
         })
     }
 
@@ -1279,15 +1310,19 @@ impl Conversation {
 
         let Some(tail_start) = find_external_tail_start(&self.turns[..protected_len], &turns)
         else {
-            return SyncLocalTurnsOutcome { task_view_changed, ..Default::default() };
+            return SyncLocalTurnsOutcome {
+                task_view_changed,
+                ..Default::default()
+            };
         };
         let new_tail = &turns[tail_start..];
         let existing_tail = &self.turns[protected_len..];
-        if new_tail.is_empty()
-            || new_tail.len() < existing_tail.len()
-            || existing_tail == new_tail
+        if new_tail.is_empty() || new_tail.len() < existing_tail.len() || existing_tail == new_tail
         {
-            return SyncLocalTurnsOutcome { task_view_changed, ..Default::default() };
+            return SyncLocalTurnsOutcome {
+                task_view_changed,
+                ..Default::default()
+            };
         }
         let tail_ids_changed = existing_tail.len() != new_tail.len()
             || existing_tail
@@ -1342,11 +1377,8 @@ impl Conversation {
         catalog_supports_side: Option<bool>,
     ) -> Value {
         let instance_id = self.config.instance_id();
-        let instance_label = crate::instances::label(
-            "antigravity",
-            &self.config.distribution,
-            &self.config.user,
-        );
+        let instance_label =
+            crate::instances::label("antigravity", &self.config.distribution, &self.config.user);
         // 用户确认方案 A（2026-12-01）：Antigravity 目标能力须由 ACP available_commands_update 动态探测确认，
         // 且原生 agy acp 仅支持单轮 `/goal <objective>`，不支持暂停、恢复、编辑或清除，不能在宿主侧伪造。
         let known_goal_support = self.supports_native_goal.or(catalog_supports_goal);
@@ -1355,7 +1387,8 @@ impl Conversation {
         // `agy >= 1.5.28` 通过 `_meta.jetbrains.air.fork.messageId` 进一步解锁历史任意轮次分叉（`forkHistory: true`）；
         // 实时实例级目录探测结果优先于单会话历史落盘值，确保升级 CLI 后立即生效。
         let known_fork_support = catalog_supports_fork.or(self.supports_native_fork);
-        let supports_native_fork = known_fork_support.unwrap_or(false) && !self.native_id.is_empty();
+        let supports_native_fork =
+            known_fork_support.unwrap_or(false) && !self.native_id.is_empty();
         let known_fork_history_support =
             catalog_supports_fork_history.or(self.supports_native_fork_history);
         let supports_native_fork_history =
@@ -1437,10 +1470,7 @@ impl Conversation {
             "error": failed,
         });
         // 单轮运行态目标仅在当前轮次执行中展示；空闲或历史旧脏状态统一投影为 null。
-        let active_goal = if active
-            && !self.goal.is_null()
-            && self.goal["status"] == "active"
-        {
+        let active_goal = if active && !self.goal.is_null() && self.goal["status"] == "active" {
             turn_sync::normalize_active_antigravity_goal(&self.goal)
         } else {
             Value::Null

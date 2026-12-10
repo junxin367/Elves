@@ -1,0 +1,15 @@
+//! Harness 集成与路由单元测试模块入口。
+//! 按主题拆分测试子模块，并保持 crate 内其他模块对 `crate::tests::*` 夹具路径的兼容。
+
+mod auth_and_transport;
+mod deletion;
+mod diagnostics_and_instances;
+mod helpers;
+mod history_and_permissions;
+mod queue_and_compaction;
+mod remote_api_and_media;
+mod service_side_lifecycle;
+mod service_side_queue;
+
+// 供 crate 内其他模块单元测试复用的既有夹具入口，保持原 `crate::tests::*` 路径与 `pub(crate)` 可见性不变。
+pub(crate) use helpers::{desktop_authorization, harness_fixture, service_dispatch_fixture};

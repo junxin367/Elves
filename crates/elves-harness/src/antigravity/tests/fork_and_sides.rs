@@ -1,0 +1,2396 @@
+//! Antigravity ACP 会话分叉（Fork）与 Side 支线会话全链路/边界回归测试。
+
+use super::super::*;
+use super::helpers::*;
+
+#[tokio::test]
+async fn fork_thread_supports_acp_session_fork_and_enforces_latest_turn_and_inheritance() {
+    // 1) 校验 ACP initialize 能力判定（支持 camelCase 与 snake_case，拒绝未宣告或 false）。
+    assert!(projection::supports_session_fork(&json!({
+        "agentCapabilities": { "sessionCapabilities": { "fork": {} } }
+    })));
+    assert!(projection::supports_session_fork(&json!({
+        "agentCapabilities": { "session_capabilities": { "fork": {} } }
+    })));
+    assert!(!projection::supports_session_fork(&json!({
+        "agentCapabilities": { "sessionCapabilities": { "load": {} } }
+    })));
+    assert!(!projection::supports_session_fork(&json!({
+        "agentCapabilities": { "sessionCapabilities": { "fork": false } }
+    })));
+    assert!(projection::supports_session_fork_at_turn(&json!({
+        "agentInfo": { "version": "1.5.28" },
+        "agentCapabilities": { "sessionCapabilities": { "fork": {} } }
+    })));
+    assert!(!projection::supports_session_fork_at_turn(&json!({
+        "agentInfo": { "version": "1.5.27" },
+        "agentCapabilities": { "sessionCapabilities": { "fork": {} } }
+    })));
+    assert!(!projection::supports_session_fork_at_turn(&json!({
+        "agentInfo": { "version": "1.5.28" },
+        "agentCapabilities": { "sessionCapabilities": { "load": {} } }
+    })));
+
+    let (_dir, ag, auth, _rt) = audit_fixture(AUDIT_ACCEPT, false, true).await;
+    let tid = "antigravity-audit";
+    let fake_gemini = tempfile::tempdir().unwrap();
+    *ag.test_gemini_root.lock().unwrap() = Some(fake_gemini.path().to_path_buf());
+    let calls_log = fake_gemini.path().join("acp-calls.jsonl");
+    let mode_file = fake_gemini.path().join("acp-mode.txt");
+    std::fs::write(&mode_file, "ok").unwrap();
+    let fake_acp_js = fake_gemini.path().join("fake-fork-acp.js");
+    std::fs::write(
+        &fake_acp_js,
+        format!(
+            r#"
+const fs = require('fs');
+const readline = require('readline');
+const callsPath = {calls_path};
+const modePath = {mode_path};
+const statePath = {state_path};
+function nextCounter() {{
+  let n = 0;
+  try {{ n = parseInt(fs.readFileSync(statePath, 'utf8'), 10) || 0; }} catch {{}}
+  n += 1;
+  fs.writeFileSync(statePath, String(n));
+  return n;
+}}
+readline.createInterface({{ input: process.stdin }}).on('line', line => {{
+  let q;
+  try {{ q = JSON.parse(line); }} catch {{ return; }}
+  if (q.id === undefined) return;
+  fs.appendFileSync(callsPath, JSON.stringify({{ method: q.method, params: q.params }}) + '\n');
+  const mode = fs.readFileSync(modePath, 'utf8').trim();
+  if (q.method === 'initialize') {{
+    const sessionCapabilities = mode === 'unsupported'
+      ? {{ resume: {{}}, close: {{}}, load: {{}}, list: {{}} }}
+      : {{ resume: {{}}, close: {{}}, load: {{}}, list: {{}}, fork: {{}} }};
+    console.log(JSON.stringify({{
+      jsonrpc: '2.0', id: q.id,
+      result: {{
+        protocolVersion: 1,
+        agentCapabilities: {{ sessionCapabilities }},
+        agentInfo: {{ name: 'Antigravity ACP Server', version: '1.5.25' }}
+      }}
+    }}));
+    return;
+  }}
+  if (q.method === 'authenticate') {{
+    console.log(JSON.stringify({{ jsonrpc: '2.0', id: q.id, result: {{}} }}));
+    return;
+  }}
+  if (q.method === 'session/fork') {{
+    if (mode === 'disconnect-on-fork') {{
+      process.exit(0);
+    }}
+    if (mode === 'rpc-error-on-fork') {{
+      console.log(JSON.stringify({{ jsonrpc: '2.0', id: q.id, error: {{ code: -32602, message: 'session fork rejected' }} }}));
+      return;
+    }}
+    const n = nextCounter();
+    console.log(JSON.stringify({{
+      jsonrpc: '2.0', id: q.id,
+      result: {{
+        sessionId: 'forked-native-' + n,
+        models: {{ currentModelId: 'gemini-4-neon-high', availableModels: [] }},
+        modes: {{ currentModeId: 'default', availableModes: [{{ id: 'default' }}, {{ id: 'accept-edits' }}, {{ id: 'auto' }}] }},
+        configOptions: [
+          {{ id: 'model', category: 'model', type: 'select', currentValue: 'gemini-4-neon', options: [{{ value: 'gemini-4-neon', name: 'Gemini 4 Neon' }}, {{ value: 'gemini-4-carbon', name: 'Gemini 4 Carbon' }}] }},
+          {{ id: 'thought_level', category: 'thought_level', type: 'select', currentValue: 'high', options: [{{ value: 'low', name: 'Low' }}, {{ value: 'high', name: 'High' }}] }},
+          {{ id: 'mode', category: 'mode', type: 'select', currentValue: 'default', options: [{{ value: 'default' }}, {{ value: 'accept-edits' }}, {{ value: 'auto' }}] }}
+        ]
+      }}
+    }}));
+    return;
+  }}
+  if (q.method === 'session/set_config_option') {{
+    if (mode === 'fail-option') {{
+      console.log(JSON.stringify({{ jsonrpc: '2.0', id: q.id, error: {{ code: -32602, message: 'option rejected' }} }}));
+      return;
+    }}
+    console.log(JSON.stringify({{
+      jsonrpc: '2.0', id: q.id,
+      result: {{
+        configOptions: [
+          {{ id: 'model', category: 'model', currentValue: q.params.configId === 'model' ? q.params.value : 'gemini-4-carbon' }},
+          {{ id: 'thought_level', category: 'thought_level', currentValue: q.params.configId === 'thought_level' ? q.params.value : 'low' }}
+        ]
+      }}
+    }}));
+    return;
+  }}
+  if (q.method === 'session/set_mode') {{
+    console.log(JSON.stringify({{ jsonrpc: '2.0', id: q.id, result: {{}} }}));
+    return;
+  }}
+  console.log(JSON.stringify({{ jsonrpc: '2.0', id: q.id, result: {{}} }}));
+}});
+"#,
+            calls_path = serde_json::to_string(&calls_log.to_string_lossy().into_owned()).unwrap(),
+            mode_path = serde_json::to_string(&mode_file.to_string_lossy().into_owned()).unwrap(),
+            state_path = serde_json::to_string(&fake_gemini.path().join("fork-counter.txt").to_string_lossy().into_owned()).unwrap(),
+        ),
+    )
+    .unwrap();
+    #[cfg(windows)]
+    let fake_exe = {
+        let cmd = fake_gemini.path().join("fake-fork-agy.cmd");
+        std::fs::write(
+            &cmd,
+            format!("@echo off\r\nnode \"{}\"\r\n", fake_acp_js.display()),
+        )
+        .unwrap();
+        cmd
+    };
+    #[cfg(not(windows))]
+    let fake_exe = {
+        use std::os::unix::fs::PermissionsExt;
+        let sh = fake_gemini.path().join("fake-fork-agy.sh");
+        std::fs::write(
+            &sh,
+            format!("#!/bin/sh\nexec node \"{}\"\n", fake_acp_js.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&sh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        sh
+    };
+
+    // 准备含 2 轮已完成历史的源会话，设置非默认模型/思考深度/权限模式与上下文用量。
+    {
+        let mut saved = ag.saved.lock().await;
+        let c = saved.conversations.get_mut(tid).unwrap();
+        c.config.executable = fake_exe.to_string_lossy().into_owned();
+        c.model = "gemini-4-carbon".into();
+        c.effort = "low".into();
+        c.permission_mode = Some("accept-edits".into());
+        c.supports_native_fork = Some(true);
+        c.token_usage = json!({ "total": { "totalTokens": 20000 }, "modelContextWindow": 1000000 });
+        c.turns = vec![
+            json!({
+                "id": "turn-1",
+                "status": "completed",
+                "turnStartedAtMs": 1_700_000_001_000u64,
+                "turnCompletedAtMs": 1_700_000_002_000u64,
+                "items": [
+                    { "id": "u1", "type": "userMessage", "sentAtMs": 1_700_000_001_000u64, "content": [{ "type": "text", "text": "第一轮问题" }] },
+                    { "id": "a1", "type": "agentMessage", "status": "completed", "text": "第一轮回复" }
+                ]
+            }),
+            json!({
+                "id": "turn-2",
+                "status": "completed",
+                "turnStartedAtMs": 1_700_000_010_000u64,
+                "turnCompletedAtMs": 1_700_000_012_000u64,
+                "items": [
+                    { "id": "u2", "type": "userMessage", "sentAtMs": 1_700_000_010_000u64, "content": [{ "type": "text", "text": "第二轮问题" }] },
+                    { "id": "a2", "type": "agentMessage", "status": "completed", "text": "第二轮回复" }
+                ]
+            }),
+        ]
+        .into();
+    }
+
+    // 2) 参数边界：拒绝 worktree / cwd 等目的地字段（400），拒绝较早轮次 turn-1（409），拒绝未知轮次（409）。
+    for bad_payload in [
+        json!({ "threadId": tid, "cwd": "C:\\other" }),
+        json!({ "threadId": tid, "worktree": true }),
+        json!({ "threadId": tid, "beforeTurnId": "turn-2" }),
+        json!({ "threadId": tid, "turnId": "" }),
+    ] {
+        let err = ag
+            .command("forkThread", &bad_payload, &auth)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<ApiError>().map(|e| e.status_code()),
+            Some(400),
+            "非法载荷应返回 400: {bad_payload}"
+        );
+    }
+    let early_err = ag
+        .command(
+            "forkThread",
+            &json!({ "threadId": tid, "turnId": "turn-1" }),
+            &auth,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        early_err
+            .downcast_ref::<ApiError>()
+            .map(|e| e.status_code()),
+        Some(409)
+    );
+    assert!(early_err.to_string().contains("仅支持从最新进度分支"));
+
+    let missing_err = ag
+        .command(
+            "forkThread",
+            &json!({ "threadId": tid, "turnId": "turn-missing" }),
+            &auth,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        missing_err
+            .downcast_ref::<ApiError>()
+            .map(|e| e.status_code()),
+        Some(409)
+    );
+
+    // 3) 运行中与压缩中必须返回 409 拒绝分支。
+    {
+        let mut saved = ag.saved.lock().await;
+        saved.conversations.get_mut(tid).unwrap().active_turn_id = Some("turn-2".into());
+    }
+    let active_err = ag
+        .command("forkThread", &json!({ "threadId": tid }), &auth)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        active_err
+            .downcast_ref::<ApiError>()
+            .map(|e| e.status_code()),
+        Some(409)
+    );
+    {
+        let mut saved = ag.saved.lock().await;
+        let c = saved.conversations.get_mut(tid).unwrap();
+        c.active_turn_id = None;
+        c.compaction = json!({ "state": "running" });
+    }
+    let compact_err = ag
+        .command("forkThread", &json!({ "threadId": tid }), &auth)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        compact_err
+            .downcast_ref::<ApiError>()
+            .map(|e| e.status_code()),
+        Some(409)
+    );
+    {
+        let mut saved = ag.saved.lock().await;
+        saved.conversations.get_mut(tid).unwrap().compaction = json!({ "state": "idle" });
+    }
+
+    // 4) 从最后一条已结束回复（turn-2）分支成功：继承历史、模型、思考深度、权限模式、上下文占用并设置递增标题与 forkedFrom。
+    let forked1 = ag
+        .command(
+            "forkThread",
+            &json!({ "threadId": tid, "turnId": "turn-2" }),
+            &auth,
+        )
+        .await
+        .unwrap();
+    assert_eq!(forked1["ok"], true);
+    assert_eq!(forked1["status"], "created");
+    assert_eq!(forked1["sourceThreadId"], tid);
+    let fork1_id = forked1["threadId"].as_str().unwrap().to_owned();
+    assert_eq!(fork1_id, "antigravity-forked-native-1");
+    assert_eq!(forked1["conversationId"], fork1_id);
+    assert_eq!(forked1["forkedFrom"]["threadId"], tid);
+    assert_eq!(forked1["forkedFrom"]["baseTitle"], "隔离协议验证");
+    assert_eq!(forked1["forkedFrom"]["turnId"], "turn-2");
+    assert_eq!(forked1["warning"], "");
+
+    let fork1_conv = ag.conversation(&fork1_id).await.unwrap();
+    assert_eq!(fork1_conv.title, "隔离协议验证 (2)");
+    assert_eq!(fork1_conv.model, "gemini-4-carbon");
+    assert_eq!(fork1_conv.effort, "low");
+    assert_eq!(fork1_conv.permission_mode.as_deref(), Some("accept-edits"));
+    assert_eq!(fork1_conv.turns.len(), 2);
+    assert!(
+        fork1_conv.turns.iter().all(is_inherited_turn),
+        "分支继承历史必须全部标为 _agyInheritedHistory"
+    );
+    assert!(
+        fork1_conv.editable_last_message().is_none(),
+        "刚分支未发新消息前，继承末轮不得开放 /rewind 编辑"
+    );
+    let fork1_view =
+        fork1_conv.view_with_capabilities(false, "audit", None, None, None, None, None);
+    assert_eq!(fork1_view["capabilities"]["forkThread"], true);
+    assert_eq!(fork1_view["capabilities"]["forkHistory"], false);
+    assert_eq!(fork1_view["forkedFrom"]["threadId"], tid);
+
+    // 验证发给 ACP 的请求包含 session/fork 及继承选项设置。
+    let logged: Vec<Value> = std::fs::read_to_string(&calls_log)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert!(
+        logged
+            .iter()
+            .any(|c| c["method"] == "session/fork" && c["params"]["sessionId"] == "audit")
+    );
+    assert!(
+        logged
+            .iter()
+            .any(|c| c["method"] == "session/set_config_option"
+                && c["params"]["configId"] == "model"
+                && c["params"]["value"] == "gemini-4-carbon")
+    );
+    assert!(
+        logged
+            .iter()
+            .any(|c| c["method"] == "session/set_config_option"
+                && c["params"]["configId"] == "thought_level"
+                && c["params"]["value"] == "low")
+    );
+    assert!(
+        logged
+            .iter()
+            .any(|c| c["method"] == "session/set_mode" && c["params"]["modeId"] == "accept-edits")
+    );
+
+    // 5) 在新分支上继续二次分支（不传 turnId，等价 /fork）：标题递增为 (3) 且保留原 baseTitle，不产生 (2) (2)。
+    let forked2 = ag
+        .command("forkThread", &json!({ "threadId": fork1_id }), &auth)
+        .await
+        .unwrap();
+    assert_eq!(forked2["ok"], true);
+    let fork2_id = forked2["threadId"].as_str().unwrap().to_owned();
+    let fork2_conv = ag.conversation(&fork2_id).await.unwrap();
+    assert_eq!(fork2_conv.title, "隔离协议验证 (3)");
+    assert_eq!(
+        fork2_conv.forked_from.as_ref().unwrap()["threadId"],
+        fork1_id
+    );
+    assert_eq!(
+        fork2_conv.forked_from.as_ref().unwrap()["baseTitle"],
+        "隔离协议验证"
+    );
+
+    // 6) 新分支后续产生仅包含分支点后新步骤的独立 transcript.jsonl 时，merge_local_turns 必须保留 2 轮继承历史并追加新轮次。
+    let mut fork1_sync = fork1_conv.clone();
+    let new_branch_turns = vec![json!({
+        "id": "agy-local-turn-4",
+        "status": "completed",
+        "turnStartedAtMs": 1_700_000_099_000u64,
+        "turnCompletedAtMs": 1_700_000_100_000u64,
+        "items": [
+            { "id": "u-new", "type": "userMessage", "sentAtMs": 1_700_000_099_000u64, "content": [{ "type": "text", "text": "分支后的新消息" }] },
+            { "id": "a-new", "type": "agentMessage", "status": "completed", "text": "分支后的新回复" }
+        ]
+    })];
+    let sync_outcome = fork1_sync.merge_local_turns(new_branch_turns, &[], &[]);
+    assert!(sync_outcome.tail_changed);
+    assert_eq!(
+        fork1_sync.turns.len(),
+        3,
+        "必须完整保留 2 轮继承历史并追加新分支轮次"
+    );
+    assert_eq!(fork1_sync.turns[0]["id"], "turn-1");
+    assert_eq!(fork1_sync.turns[1]["id"], "turn-2");
+    assert_eq!(fork1_sync.turns[2]["id"], "agy-local-turn-4");
+
+    // 7) 创建成功但模型同步失败：不得报整次失败诱发重复创建，应返回 ok:true + warning 且不挂载坏热连接。
+    std::fs::write(&mode_file, "fail-option").unwrap();
+    let forked_warn = ag
+        .command("forkThread", &json!({ "threadId": tid }), &auth)
+        .await
+        .unwrap();
+    assert_eq!(forked_warn["ok"], true);
+    let warn_id = forked_warn["threadId"].as_str().unwrap();
+    assert!(
+        forked_warn["warning"]
+            .as_str()
+            .unwrap()
+            .contains("模型或权限同步未确认")
+    );
+    assert!(
+        !ag.runtimes.lock().await.contains_key(warn_id),
+        "选项同步失败时应关闭热连接待下次发送重连"
+    );
+
+    // 8) 源会话 model/effort 为空且 permissionMode 为 default（与 setup 默认一致）时，不得多发 session/set_config_option / set_mode RPC。
+    std::fs::write(&mode_file, "ok").unwrap();
+    let before_empty_model_calls = std::fs::read_to_string(&calls_log).unwrap().lines().count();
+    {
+        let mut saved = ag.saved.lock().await;
+        let c = saved.conversations.get_mut(tid).unwrap();
+        c.model.clear();
+        c.effort.clear();
+        c.permission_mode = Some("default".into());
+    }
+    let forked_default = ag
+        .command("forkThread", &json!({ "threadId": tid }), &auth)
+        .await
+        .unwrap();
+    assert_eq!(forked_default["ok"], true);
+    let default_fork_id = forked_default["threadId"].as_str().unwrap().to_owned();
+    let default_fork_conv = ag.conversation(&default_fork_id).await.unwrap();
+    assert_eq!(
+        default_fork_conv.model, "gemini-4-neon",
+        "空模型源会话分支后应回填 setup 默认模型"
+    );
+    assert_eq!(default_fork_conv.effort, "high");
+    assert_eq!(
+        default_fork_conv.permission_mode.as_deref(),
+        Some("default")
+    );
+    let added_calls: Vec<Value> = std::fs::read_to_string(&calls_log)
+        .unwrap()
+        .lines()
+        .skip(before_empty_model_calls)
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert!(
+        !added_calls.iter().any(|c| matches!(
+            c["method"].as_str(),
+            Some("session/set_config_option" | "session/set_mode")
+        )),
+        "空模型且默认权限源会话分支不应多发 set_config_option / set_mode: {added_calls:?}"
+    );
+
+    // 9) 源会话为 bypassPermissions 时正确继承无限制模式，且热连接以 dangerously_skip_permissions=true 启动。
+    {
+        let mut saved = ag.saved.lock().await;
+        let c = saved.conversations.get_mut(tid).unwrap();
+        c.permission_mode = Some("bypassPermissions".into());
+    }
+    let forked_bypass = ag
+        .command("forkThread", &json!({ "threadId": tid }), &auth)
+        .await
+        .unwrap();
+    assert_eq!(forked_bypass["ok"], true);
+    let bypass_id = forked_bypass["threadId"].as_str().unwrap().to_owned();
+    assert_eq!(
+        ag.conversation(&bypass_id)
+            .await
+            .unwrap()
+            .permission_mode
+            .as_deref(),
+        Some("bypassPermissions")
+    );
+    assert_eq!(
+        ag.runtimes
+            .lock()
+            .await
+            .get(&bypass_id)
+            .map(|rt| rt.dangerously_skip_permissions),
+        Some(true)
+    );
+
+    // 10) 旧版 CLI 未宣告 sessionCapabilities.fork：返回 409 并自动将源会话 supports_native_fork 更新为 Some(false)；
+    //     随后实时实例级 catalog_supports_fork 变为 Some(true)（如用户手动升级 CLI）时，视图必须优先采用新探测结果。
+    //     共享进程池模式下先关停步骤 9 留下的新版共享宿主，模拟真实切换至旧版 CLI 进程。
+    ag.acp_pool.shutdown_all(Duration::from_secs(2)).await;
+    std::fs::write(&mode_file, "unsupported").unwrap();
+    let unsup_err = ag
+        .command("forkThread", &json!({ "threadId": tid }), &auth)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        unsup_err
+            .downcast_ref::<ApiError>()
+            .map(|e| e.status_code()),
+        Some(409)
+    );
+    let downgraded = ag.conversation(tid).await.unwrap();
+    assert_eq!(downgraded.supports_native_fork, Some(false));
+    assert_eq!(
+        downgraded.view_with_capabilities(false, "audit", None, None, Some(true), None, None)["capabilities"]
+            ["forkThread"],
+        true,
+        "实时实例级 catalog_supports_fork=true 必须优先于会话历史落盘的 Some(false)"
+    );
+
+    // 11) account_usage 实例汇总跳过 _agyInheritedHistory 继承轮次与尚未产生自有轮次的分支会话：
+    //     既不重复计入源会话历史 Token，也不被空自有轮的新分支污染为 totalIncomplete。
+    let cfg_for_usage = ag.conversation(tid).await.unwrap().config;
+    let inst_id_for_usage = cfg_for_usage.instance_id();
+    {
+        let mut saved = ag.saved.lock().await;
+        for conv_id in [tid, fork1_id.as_str()] {
+            if let Some(c) = saved.conversations.get_mut(conv_id) {
+                c.turns[0]["_acpUsage"] = json!({
+                    "inputTokens": 1000, "outputTokens": 100, "cachedReadTokens": 0, "thoughtTokens": 0, "totalTokens": 1100
+                });
+                c.turns[1]["_acpUsage"] = json!({
+                    "inputTokens": 500, "outputTokens": 50, "cachedReadTokens": 0, "thoughtTokens": 0, "totalTokens": 550
+                });
+            }
+        }
+        // fork1 新增一条自有轮次（200 in + 20 out = 220），其余新分支保持 0 条自有轮次。
+        if let Some(c) = saved.conversations.get_mut(fork1_id.as_str()) {
+            c.turns.push(json!({
+                "id": "fork1-own-turn-3",
+                "status": "completed",
+                "_acpUsage": {
+                    "inputTokens": 200, "outputTokens": 20, "cachedReadTokens": 0, "thoughtTokens": 0, "totalTokens": 220
+                },
+                "items": [
+                    { "id": "u3", "type": "userMessage", "content": [{ "type": "text", "text": "分支新问题" }] },
+                    { "id": "a3", "type": "agentMessage", "status": "completed", "text": "分支新答复" }
+                ]
+            }));
+        }
+    }
+    ag.usage_cache.lock().await.insert(
+        inst_id_for_usage.clone(),
+        CachedUsage {
+            at: Instant::now(),
+            response: json!({
+                "ok": true,
+                "backend": "antigravity",
+                "instanceId": inst_id_for_usage,
+                "usage": { "source": "antigravity-acp" }
+            }),
+        },
+    );
+    let usage_res = ag.account_usage(cfg_for_usage, false).await.unwrap();
+    assert_eq!(usage_res["ok"], true);
+    assert_eq!(
+        usage_res["usage"]["acpSessionTokens"]["totalIncomplete"], false,
+        "仅有继承历史的空自有轮分支会话不得把实例汇总污染为 totalIncomplete"
+    );
+    assert_eq!(
+        usage_res["usage"]["acpSessionTokens"]["sessions"], 2,
+        "仅统计存在自有轮次的源会话 tid 与 fork1，跳过无自有轮次的其余分支"
+    );
+    assert_eq!(
+        usage_res["usage"]["acpSessionTokens"]["totalTokens"], 1870,
+        "实例总 Token 应仅计入 tid(1650) + fork1自有轮(220)，不重复计入继承历史"
+    );
+
+    // 12) R2 回归：`session/fork` 写出后子进程断开连接（503）必须标记 outcome_unknown=true，防止幂等回执被判未发送而放行重复分支。
+    std::fs::write(&mode_file, "disconnect-on-fork").unwrap();
+    let disc_err = ag
+        .command("forkThread", &json!({ "threadId": tid }), &auth)
+        .await
+        .unwrap_err();
+    let disc_api = disc_err
+        .downcast_ref::<ApiError>()
+        .expect("应返回 ApiError");
+    assert_eq!(disc_api.status_code(), 503);
+    assert!(
+        disc_api.outcome_unknown,
+        "session/fork 写出后断连必须标记 outcome_unknown=true，阻止重复创建"
+    );
+
+    // 13) R2 回归：`session/fork` 收到明确原生 JSON-RPC 拒绝时必须保持 outcome_unknown=false（确认未创建，允许修复后重试）。
+    std::fs::write(&mode_file, "rpc-error-on-fork").unwrap();
+    let rpc_err = ag
+        .command("forkThread", &json!({ "threadId": tid }), &auth)
+        .await
+        .unwrap_err();
+    let rpc_api = rpc_err.downcast_ref::<ApiError>().expect("应返回 ApiError");
+    assert!(
+        !rpc_api.outcome_unknown,
+        "明确的原生 JSON-RPC 错误拒绝不得误标为 outcome_unknown"
+    );
+
+    // 清理新创建的测试热连接。
+    for rt in ag.runtimes.lock().await.drain().map(|(_, rt)| rt) {
+        rt.client.close().await;
+    }
+}
+
+#[test]
+fn side_threads_end_to_end_lifecycle_meta_reinject_reclaim_and_deletion() {
+    // 该端到端用例覆盖 11 段完整侧边生命周期，Windows 调试构建下未优化的单一 async 状态机帧
+    // 容易逼近默认 2 MiB 测试线程栈上限；显式分配 8 MiB 线程栈确保默认 `cargo test` 稳定执行。
+    let handle = std::thread::Builder::new()
+        .name("side-threads-e2e".into())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(
+                    side_threads_end_to_end_lifecycle_meta_reinject_reclaim_and_deletion_impl(),
+                )
+        })
+        .unwrap();
+    if let Err(payload) = handle.join() {
+        std::panic::resume_unwind(payload);
+    }
+}
+
+async fn side_threads_end_to_end_lifecycle_meta_reinject_reclaim_and_deletion_impl() {
+    // 1) 双能力门禁判定：必须同时宣告 sessionCapabilities.fork 与 _meta.antigravity.systemPrompt.append == true。
+    assert!(projection::supports_side_threads(&json!({
+        "agentCapabilities": {
+            "sessionCapabilities": { "fork": {} },
+            "_meta": { "antigravity": { "systemPrompt": { "append": true } } }
+        }
+    })));
+    assert!(!projection::supports_side_threads(&json!({
+        "agentCapabilities": {
+            "sessionCapabilities": { "fork": {} },
+            "_meta": { "antigravity": { "systemPrompt": { "append": false } } }
+        }
+    })));
+    assert!(!projection::supports_side_threads(&json!({
+        "agentCapabilities": {
+            "sessionCapabilities": { "fork": {} }
+        }
+    })));
+    assert!(!projection::supports_side_threads(&json!({
+        "agentCapabilities": {
+            "sessionCapabilities": { "load": {} },
+            "_meta": { "antigravity": { "systemPrompt": { "append": true } } }
+        }
+    })));
+
+    let (dir, ag, auth, _rt) = audit_fixture(AUDIT_ACCEPT, false, true).await;
+    let tid = "antigravity-audit";
+    let fake_gemini = tempfile::tempdir().unwrap();
+    *ag.test_gemini_root.lock().unwrap() = Some(fake_gemini.path().to_path_buf());
+    let calls_log = fake_gemini.path().join("side-acp-calls.jsonl");
+    let mode_file = fake_gemini.path().join("side-acp-mode.txt");
+    std::fs::write(&mode_file, "ok").unwrap();
+    let fake_acp_js = fake_gemini.path().join("fake-side-acp.js");
+    std::fs::write(
+        &fake_acp_js,
+        format!(
+            r#"
+const fs = require('fs');
+const readline = require('readline');
+const callsPath = {calls_path};
+const modePath = {mode_path};
+const statePath = {state_path};
+function nextCounter() {{
+  let n = 0;
+  try {{ n = parseInt(fs.readFileSync(statePath, 'utf8'), 10) || 0; }} catch {{}}
+  n += 1;
+  fs.writeFileSync(statePath, String(n));
+  return n;
+}}
+readline.createInterface({{ input: process.stdin }}).on('line', line => {{
+  let q;
+  try {{ q = JSON.parse(line); }} catch {{ return; }}
+  if (q.id === undefined) return;
+  fs.appendFileSync(callsPath, JSON.stringify({{ method: q.method, params: q.params }}) + '\n');
+  const mode = fs.readFileSync(modePath, 'utf8').trim();
+  if (q.method === 'initialize') {{
+    const caps = mode === 'no-append'
+      ? {{ sessionCapabilities: {{ resume: {{}}, close: {{}}, load: {{}}, list: {{}}, fork: {{}} }} }}
+      : {{
+          sessionCapabilities: {{ resume: {{}}, close: {{}}, load: {{}}, list: {{}}, fork: {{}} }},
+          _meta: {{ antigravity: {{ systemPrompt: {{ append: true }} }} }}
+        }};
+    console.log(JSON.stringify({{
+      jsonrpc: '2.0', id: q.id,
+      result: {{
+        protocolVersion: 1,
+        agentCapabilities: caps,
+        agentInfo: {{ name: 'Antigravity ACP Server', version: '1.5.25' }}
+      }}
+    }}));
+    return;
+  }}
+  if (q.method === 'authenticate') {{
+    console.log(JSON.stringify({{ jsonrpc: '2.0', id: q.id, result: {{}} }}));
+    return;
+  }}
+  if (q.method === 'session/fork') {{
+    const n = nextCounter();
+    const sid = '00000000-0000-4000-8000-' + String(n).padStart(12, '0');
+    console.log(JSON.stringify({{
+      jsonrpc: '2.0', id: q.id,
+      result: {{
+        sessionId: sid,
+        models: {{ currentModelId: 'gemini-4-neon-high', availableModels: [] }},
+        modes: {{ currentModeId: 'default', availableModes: [{{ id: 'default' }}, {{ id: 'accept-edits' }}, {{ id: 'auto' }}] }},
+        configOptions: [
+          {{ id: 'model', category: 'model', type: 'select', currentValue: 'gemini-4-neon', options: [{{ value: 'gemini-4-neon', name: 'Gemini 4 Neon' }}, {{ value: 'gemini-4-carbon', name: 'Gemini 4 Carbon' }}] }},
+          {{ id: 'thought_level', category: 'thought_level', type: 'select', currentValue: 'high', options: [{{ value: 'low', name: 'Low' }}, {{ value: 'high', name: 'High' }}] }}
+        ]
+      }}
+    }}));
+    return;
+  }}
+  if (q.method === 'session/resume' || q.method === 'session/load') {{
+    console.log(JSON.stringify({{
+      jsonrpc: '2.0', id: q.id,
+      result: {{
+        sessionId: q.params.sessionId,
+        models: {{ currentModelId: 'gemini-4-neon-high', availableModels: [] }},
+        modes: {{ currentModeId: 'default', availableModes: [{{ id: 'default' }}, {{ id: 'accept-edits' }}, {{ id: 'auto' }}] }}
+      }}
+    }}));
+    return;
+  }}
+  if (q.method === 'session/prompt') {{
+    console.log(JSON.stringify({{
+      jsonrpc: '2.0', method: 'session/update',
+      params: {{ sessionId: q.params.sessionId, update: {{ sessionUpdate: 'agent_message_chunk', content: {{ type: 'text', text: '侧边回复确认' }} }} }}
+    }}));
+    console.log(JSON.stringify({{ jsonrpc: '2.0', id: q.id, result: {{ stopReason: 'end_turn' }} }}));
+    return;
+  }}
+  console.log(JSON.stringify({{ jsonrpc: '2.0', id: q.id, result: {{}} }}));
+}});
+"#,
+            calls_path = serde_json::to_string(&calls_log.to_string_lossy().into_owned()).unwrap(),
+            mode_path = serde_json::to_string(&mode_file.to_string_lossy().into_owned()).unwrap(),
+            state_path = serde_json::to_string(&fake_gemini.path().join("side-counter.txt").to_string_lossy().into_owned()).unwrap(),
+        ),
+    )
+    .unwrap();
+    #[cfg(windows)]
+    let fake_exe = {
+        let cmd = fake_gemini.path().join("fake-side-agy.cmd");
+        std::fs::write(
+            &cmd,
+            format!("@echo off\r\nnode \"{}\"\r\n", fake_acp_js.display()),
+        )
+        .unwrap();
+        cmd
+    };
+    #[cfg(not(windows))]
+    let fake_exe = {
+        use std::os::unix::fs::PermissionsExt;
+        let sh = fake_gemini.path().join("fake-side-agy.sh");
+        std::fs::write(
+            &sh,
+            format!("#!/bin/sh\nexec node \"{}\"\n", fake_acp_js.display()),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&sh).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&sh, perms).unwrap();
+        sh
+    };
+
+    // 构造带 2 轮历史且正在执行中的父会话（验证允许父会话执行中并发创建侧边）。
+    let parent_inst_id = {
+        let mut saved = ag.saved.lock().await;
+        let c = saved.conversations.get_mut(tid).unwrap();
+        c.native_id = "00000000-0000-4000-8000-000000000099".into();
+        c.config.executable = fake_exe.to_string_lossy().into_owned();
+        c.model = "gemini-4-carbon".into();
+        c.effort = "low".into();
+        c.permission_mode = Some("accept-edits".into());
+        c.supports_native_fork = Some(true);
+        c.supports_native_side = Some(true);
+        c.active_turn_id = Some("parent-live-turn".into());
+        c.turns = vec![
+            json!({
+                "id": "p-turn-1",
+                "status": "completed",
+                "turnStartedAtMs": 1_700_000_001_000u64,
+                "items": [
+                    { "id": "pu1", "type": "userMessage", "sentAtMs": 1_700_000_001_000u64, "content": [{ "type": "text", "text": "父消息 1" }] },
+                    { "id": "pa1", "type": "agentMessage", "status": "completed", "text": "父回复 1" }
+                ]
+            }),
+            json!({
+                "id": "p-turn-2",
+                "status": "inProgress",
+                "turnStartedAtMs": 1_700_000_002_000u64,
+                "items": [
+                    { "id": "pu2", "type": "userMessage", "sentAtMs": 1_700_000_002_000u64, "content": [{ "type": "text", "text": "父消息 2" }] }
+                ]
+            }),
+        ]
+        .into();
+        let inst = c.config.instance_id();
+        ag.persist_locked(&mut saved, Some(tid)).await.unwrap();
+        inst
+    };
+
+    // 2) 仅支持 fork 但缺少 systemPrompt.append 时必须 fail-closed 拒绝创建，绝不降级成普通 fork。
+    std::fs::write(&mode_file, "no-append").unwrap();
+    let no_append_err = ag
+        .command("createSideThread", &json!({ "threadId": tid }), &auth)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        no_append_err
+            .downcast_ref::<ApiError>()
+            .map(|e| e.status_code()),
+        Some(409)
+    );
+
+    // 3) 恢复双能力支持，在父会话执行中并发创建临时侧边（默认 persistentSideThreads=false）。
+    std::fs::write(&mode_file, "ok").unwrap();
+    let created = ag
+        .command(
+            "createSideThread",
+            &json!({ "threadId": tid, "model": "gemini-4-carbon", "reasoningEffort": "low" }),
+            &auth,
+        )
+        .await
+        .unwrap();
+    assert_eq!(created["ok"], true);
+    let temp_side_id = created["threadId"].as_str().unwrap().to_owned();
+    assert_eq!(created["parentThreadId"], tid);
+    assert_eq!(created["thread"]["viewKind"], "side");
+    assert_eq!(created["thread"]["serviceSide"], true);
+    assert_eq!(created["thread"]["ephemeral"], true);
+    assert_eq!(created["thread"]["sideHistoryVersion"], 1);
+    assert_eq!(created["thread"]["title"], "侧边聊天");
+    assert_eq!(created["thread"]["permissionMode"], "accept-edits");
+    assert_eq!(
+        created["thread"]["capabilities"]["sessionPermissions"],
+        false
+    );
+    assert_eq!(created["thread"]["capabilities"]["forkThread"], false);
+    assert_eq!(created["thread"]["capabilities"]["messageEdit"], false);
+    assert_eq!(created["thread"]["capabilities"]["sideThreads"], false);
+    assert_eq!(created["thread"]["capabilities"]["goalComposer"], false);
+
+    // 验证 session/fork 携带了 _meta.antigravity.systemPrompt.append（含持久隔离规则、真实父原生 ID 与压缩恢复分支，无旧版轮次锚点/wait for one）。
+    let calls: Vec<Value> = std::fs::read_to_string(&calls_log)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let fork_call = calls
+        .iter()
+        .rfind(|c| c["method"] == "session/fork")
+        .expect("应调用 session/fork");
+    let append_prompt = fork_call["params"]["_meta"]["antigravity"]["systemPrompt"]["append"]
+        .as_str()
+        .expect("session/fork 必须携带 _meta.antigravity.systemPrompt.append");
+    assert!(append_prompt.contains("You are in a side conversation"));
+    assert!(append_prompt.contains("read-only reference context"));
+    assert!(append_prompt.contains("Do not continue, execute, or complete"));
+    assert!(
+        append_prompt.contains(
+            "unless the user explicitly requests that mutation in this side conversation"
+        )
+    );
+    assert!(append_prompt.contains("Parent session ID: 00000000-0000-4000-8000-000000000099."));
+    assert!(append_prompt.contains("00000000-0000-4000-8000-000000000099/"));
+    assert!(append_prompt.contains("<side_conversation_boundary>"));
+    assert!(append_prompt.contains("# Resuming from a compaction"));
+    assert!(!append_prompt.contains("wait for one"));
+    assert!(!append_prompt.contains("first 2 user turns"));
+
+    // 4) 侧边正文隔离：创建后 history 为空；防御性过滤剥离早于分叉点的父步骤、保留侧边新步骤。
+    let side_hist = ag
+        .history_authorized(&json!({ "threadId": temp_side_id }), Some(&auth))
+        .await
+        .unwrap();
+    assert_eq!(side_hist["data"].as_array().unwrap().len(), 0);
+    assert_eq!(side_hist["ephemeral"], true);
+    assert_eq!(side_hist["sideHistoryVersion"], 1);
+    {
+        let mut conv = ag.conversation(&temp_side_id).await.unwrap();
+        let mixed = vec![
+            json!({
+                "id": "agy-local-turn-0",
+                "status": "completed",
+                "turnStartedAtMs": 1_700_000_001_000u64,
+                "items": [{ "id": "old", "type": "userMessage", "sentAtMs": 1_700_000_001_000u64, "content": [{ "type": "text", "text": "旧父消息" }] }]
+            }),
+            json!({
+                "id": "agy-local-turn-1",
+                "status": "completed",
+                "turnStartedAtMs": now_ms().saturating_add(1_000),
+                "items": [{ "id": "new", "type": "userMessage", "sentAtMs": now_ms().saturating_add(1_000), "content": [{ "type": "text", "text": "侧边新消息" }] }]
+            }),
+        ];
+        let outcome = conv.merge_local_turns(mixed, &[], &[]);
+        assert!(outcome.tail_changed);
+        assert_eq!(conv.turns.len(), 1);
+        assert_eq!(conv.turns[0]["id"], "agy-local-turn-1");
+    }
+
+    // 5) 侧边写保护：禁止改权限、分支、编辑历史、置顶、嵌套侧边及临时侧边目标模式。
+    for (action, extra) in [
+        ("setPermissions", json!({ "permissionMode": "auto" })),
+        ("forkThread", json!({})),
+        ("editMessage", json!({ "prompt": "edited" })),
+        ("pinThread", json!({ "pinned": true })),
+        ("createSideThread", json!({})),
+        ("setGoal", json!({ "objective": "test" })),
+    ] {
+        let mut body = extra;
+        body["threadId"] = json!(temp_side_id);
+        let err = ag.command(action, &body, &auth).await.unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<ApiError>().map(|e| e.status_code()),
+            Some(409),
+            "侧边会话应拒绝 {action}: {err}"
+        );
+    }
+
+    // 6) 发送首条侧边消息：忽略载荷中的 permissionMode 覆盖，首条非斜杠消息前注入一次性物理分界标记，
+    //    并保持前端历史与自动生成的 15 字符默认名干净无边界标签。
+    let before_temp_send_calls = std::fs::read_to_string(&calls_log).unwrap().lines().count();
+    let sent = ag
+        .command(
+            "send",
+            &json!({
+                "threadId": temp_side_id,
+                "prompt": "帮我检查这个模块的边界逻辑是否完整无遗漏",
+                "permissionMode": "bypassPermissions"
+            }),
+            &auth,
+        )
+        .await
+        .unwrap();
+    assert_eq!(sent["ok"], true);
+    let after_send = ag.conversation(&temp_side_id).await.unwrap();
+    assert_eq!(
+        after_send.permission_mode.as_deref(),
+        Some("accept-edits"),
+        "侧边 send 不得覆盖继承权限"
+    );
+    assert_eq!(after_send.title, "帮我检查这个模块的边界逻辑是否");
+    Box::pin(assert_temp_side_first_prompt_boundary(
+        &ag,
+        &auth,
+        &temp_side_id,
+        &after_send,
+        &calls_log,
+        before_temp_send_calls,
+    ))
+    .await;
+    // R2 回归：侧边 editable_last_message 恒为 None；naming_context(initial=false) 为手动重生标题提供非空消息上下文。
+    assert!(
+        after_send.editable_last_message().is_none(),
+        "侧边会话 editable_last_message 必须恒为 None"
+    );
+    let side_refresh_ctx = ag.naming_context(&temp_side_id, false).await.unwrap();
+    assert!(
+        side_refresh_ctx["messages"]
+            .as_array()
+            .is_some_and(|arr| !arr.is_empty()),
+        "侧边会话手动重新生成标题（initial=false）必须返回近期消息上下文"
+    );
+
+    // 7) 侧栏聚合隔离：侧边不进 recent/projects，进入顶层 sideThreadIds/sideThreadParents 并聚合到父行 sideThreadAttention。
+    {
+        let mut saved = ag.saved.lock().await;
+        let side_conv = saved.conversations.get_mut(&temp_side_id).unwrap();
+        side_conv.active_turn_id = None;
+        side_conv.unread = true;
+        ag.persist_locked(&mut saved, None).await.unwrap();
+    }
+    let mut sidebar = json!({
+        "recent": [],
+        "pinnedThreads": [],
+        "projects": [],
+        "sideThreadIds": [],
+        "sideThreadParents": {},
+        "unreadSideThreads": []
+    });
+    ag.merge_sidebar_instances(&mut sidebar, None).await;
+    assert!(
+        sidebar["recent"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["id"] != temp_side_id),
+        "侧边会话绝不得进入主列表 recent"
+    );
+    assert!(
+        sidebar["sideThreadIds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == &temp_side_id)
+    );
+    assert_eq!(sidebar["sideThreadParents"][&temp_side_id], tid);
+    let parent_row = sidebar["recent"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == tid)
+        .unwrap();
+    assert_eq!(parent_row["sideThreadAttention"]["unread"], true);
+
+    // 8) sidePresence 查看租约保护临时侧边不被提前退订；租约取消且超过闲置阈值后退订并保留只读正文。
+    // R1 回归：同步验证临时侧边 nativeCapabilities.goal == false、editQueued 拦 /goal、current_mode_update 不篡改权限、
+    // 退订同步置 sideThreadExpired == true、退订后 rename 返回 409 但 markRead 放行、幽灵摘要回写不阻塞关闭或删父会话、
+    // 重复 closeSideThread 幂等、单删持久侧边按父会话 ID 广播及 admin_rebind_native_id 拒绝侧边。
+    assert_eq!(
+        ag.detail_authorized(&temp_side_id, Some(&auth))
+            .await
+            .unwrap()["thread"]["nativeCapabilities"]["goal"],
+        false,
+        "临时侧边 nativeCapabilities.goal 必须恒为 false"
+    );
+    ag.record_available_commands(&temp_side_id, vec![json!({ "name": "goal" })], true)
+        .await;
+    assert_eq!(
+        ag.detail_authorized(&temp_side_id, Some(&auth))
+            .await
+            .unwrap()["thread"]["capabilities"]["goalComposer"],
+        false,
+        "available_commands_update 不得将临时侧边 goalComposer 改写为 true"
+    );
+    // 模拟运行中原生推送 current_mode_update 试图改写权限：侧边必须保持继承权限 accept-edits。
+    ag.handle_session_update(
+        &temp_side_id,
+        &json!({ "sessionUpdate": "current_mode_update", "currentModeId": "auto" }),
+    )
+    .await;
+    assert_eq!(
+        ag.conversation(&temp_side_id)
+            .await
+            .unwrap()
+            .permission_mode
+            .as_deref(),
+        Some("accept-edits"),
+        "current_mode_update 不得覆写侧边锁定权限"
+    );
+    // 模拟临时侧边执行中入队携带 permissionMode 与 editQueued 注入 /goal：前者剥离权限，后者报 409。
+    {
+        let mut saved = ag.saved.lock().await;
+        saved
+            .conversations
+            .get_mut(&temp_side_id)
+            .unwrap()
+            .active_turn_id = Some("turn-active-queue-check".into());
+    }
+    let queued_res = ag
+        .command(
+            "send",
+            &json!({
+                "threadId": temp_side_id,
+                "prompt": "排队消息",
+                "permissionMode": "bypassPermissions"
+            }),
+            &auth,
+        )
+        .await
+        .unwrap();
+    assert_eq!(queued_res["queued"], true);
+    let qmsg_id = queued_res["queuedMessage"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let qmsg_created_at = queued_res["queuedMessage"]["createdAt"].clone();
+    let qmsg_client_id = queued_res["queuedMessage"]["clientUserMessageId"].clone();
+    {
+        let conv = ag.conversation(&temp_side_id).await.unwrap();
+        let stored = conv
+            .remote_queue
+            .messages
+            .iter()
+            .find(|m| m.id == qmsg_id)
+            .unwrap();
+        assert!(
+            stored.payload.get("permissionMode").is_none(),
+            "侧边入队载荷必须剥离 permissionMode"
+        );
+    }
+    let _ = ag
+        .command(
+            "beginQueuedEdit",
+            &json!({
+                "threadId": temp_side_id,
+                "messageId": qmsg_id,
+                "editId": "edit-goal-bypass",
+                "originalText": "排队消息",
+                "clientUserMessageId": qmsg_client_id,
+                "createdAt": qmsg_created_at
+            }),
+            &auth,
+        )
+        .await
+        .unwrap();
+    let edit_goal_err = ag
+        .command(
+            "editQueued",
+            &json!({ "threadId": temp_side_id, "editId": "edit-goal-bypass", "prompt": "/goal 绕过测试" }),
+            &auth,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        edit_goal_err
+            .downcast_ref::<ApiError>()
+            .map(|e| e.status_code()),
+        Some(409),
+        "临时侧边 editQueued 必须拦截 /goal 目标命令"
+    );
+    let _ = ag
+        .command(
+            "cancelQueuedEdit",
+            &json!({ "threadId": temp_side_id, "editId": "edit-goal-bypass" }),
+            &auth,
+        )
+        .await
+        .unwrap();
+    let _ = ag
+        .command(
+            "removeQueued",
+            &json!({ "threadId": temp_side_id, "messageId": qmsg_id }),
+            &auth,
+        )
+        .await
+        .unwrap();
+    {
+        let mut saved = ag.saved.lock().await;
+        saved
+            .conversations
+            .get_mut(&temp_side_id)
+            .unwrap()
+            .active_turn_id = None;
+    }
+    // 在盘上准备临时侧边的 .db 与摘要库，验证退订清盘后置 native_cleaned=true，且幽灵摘要回写不阻塞关闭。
+    let temp_side_native = ag.conversation(&temp_side_id).await.unwrap().native_id;
+    let pre_cli_dir = fake_gemini.path().join("antigravity-cli");
+    std::fs::create_dir_all(pre_cli_dir.join("conversations")).unwrap();
+    std::fs::write(
+        pre_cli_dir
+            .join("conversations")
+            .join(format!("{temp_side_native}.db")),
+        b"temp-db",
+    )
+    .unwrap();
+    {
+        let conn =
+            rusqlite::Connection::open(pre_cli_dir.join("conversation_summaries.db")).unwrap();
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS conversation_summaries (conversation_id TEXT PRIMARY KEY, parent_conversation_id TEXT, not_fully_idle INTEGER, status TEXT, step_count INTEGER, nesting_depth INTEGER, app_data_dir TEXT)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO conversation_summaries (conversation_id, parent_conversation_id, not_fully_idle, status, step_count, nesting_depth, app_data_dir) VALUES (?1, '', 0, 'CASCADE_RUN_STATUS_IDLE', 1, 0, 'antigravity-cli')",
+            [temp_side_native.as_str()],
+        )
+        .unwrap();
+    }
+    let pres = ag
+        .side_presence(
+            &json!({ "threadId": temp_side_id, "viewId": "pane-1", "sequence": 1, "visible": true }),
+            &auth,
+        )
+        .await
+        .unwrap();
+    assert_eq!(pres["known"], true);
+    assert_eq!(
+        ag.reclaim_idle_ephemeral_sides(Duration::from_millis(0))
+            .await,
+        0,
+        "有效查看租约内不得退订临时侧边"
+    );
+    let _ = ag
+        .side_presence(
+            &json!({ "threadId": temp_side_id, "viewId": "pane-1", "sequence": 2, "visible": false }),
+            &auth,
+        )
+        .await
+        .unwrap();
+    // R2 回归：刚切离（visible=false）时 last_viewed_ms 已刷新为当前时刻，非零闲置阈值下不得瞬间误退订。
+    assert_eq!(
+        ag.reclaim_idle_ephemeral_sides(Duration::from_secs(60))
+            .await,
+        0,
+        "刚结束查看未满闲置阈值时不得立即退订临时侧边"
+    );
+    assert_eq!(
+        ag.reclaim_idle_ephemeral_sides(Duration::from_millis(0))
+            .await,
+        1,
+        "无查看且超时后应执行临时侧边闲置退订"
+    );
+    let released_detail = ag
+        .detail_authorized(&temp_side_id, Some(&auth))
+        .await
+        .unwrap();
+    assert_eq!(released_detail["thread"]["sideIdleReleased"], true);
+    assert_eq!(
+        released_detail["thread"]["sideThreadExpired"], true,
+        "临时侧边闲置退订必须同步置 sideThreadExpired=true"
+    );
+    assert_eq!(released_detail["thread"]["readOnly"], true);
+    // R2 回归：只读/退订侧边调用 naming_context 必须直接返回 409，避免白耗推理。
+    let readonly_naming_err = ag.naming_context(&temp_side_id, false).await.unwrap_err();
+    assert_eq!(
+        readonly_naming_err
+            .downcast_ref::<ApiError>()
+            .map(|e| e.status_code()),
+        Some(409)
+    );
+    assert!(
+        ag.conversation(&temp_side_id)
+            .await
+            .unwrap()
+            .side
+            .unwrap()
+            .native_cleaned,
+        "临时侧边闲置退订清盘后必须持久化 native_cleaned=true"
+    );
+    // 退订态拒绝 rename，但放行 markRead 以便消除未读蓝点。
+    let rename_readonly_err = ag
+        .command(
+            "rename",
+            &json!({ "threadId": temp_side_id, "title": "不应改名" }),
+            &auth,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        rename_readonly_err
+            .downcast_ref::<ApiError>()
+            .map(|e| e.status_code()),
+        Some(409)
+    );
+    let mark_read_ok = ag
+        .command("markRead", &json!({ "threadId": temp_side_id }), &auth)
+        .await
+        .unwrap();
+    assert_eq!(mark_read_ok["ok"], true);
+    // 模拟同实例其他活跃 agy 回写幽灵摘要行（此时 .db 已不存在），随后关闭临时侧边且再次重放关闭必须幂等成功。
+    {
+        let conn =
+            rusqlite::Connection::open(pre_cli_dir.join("conversation_summaries.db")).unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO conversation_summaries (conversation_id, parent_conversation_id, not_fully_idle, status, step_count, nesting_depth, app_data_dir) VALUES (?1, '', 0, 'CASCADE_RUN_STATUS_IDLE', 1, 0, 'antigravity-cli')",
+            [temp_side_native.as_str()],
+        )
+        .unwrap();
+    }
+    let blocked_send = ag
+        .command(
+            "send",
+            &json!({ "threadId": temp_side_id, "prompt": "再发" }),
+            &auth,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        blocked_send
+            .downcast_ref::<ApiError>()
+            .map(|e| e.status_code()),
+        Some(409)
+    );
+
+    // 9) 关闭临时侧边：隐藏条目、验证重复关闭幂等（不报 404），并防止 merge_discovered_session 将其复活进主列表。
+    let closed_temp = ag
+        .command(
+            "closeSideThread",
+            &json!({ "threadId": temp_side_id, "parentThreadId": tid }),
+            &auth,
+        )
+        .await
+        .unwrap();
+    assert_eq!(closed_temp["ok"], true);
+    assert_eq!(closed_temp["closed"], true);
+    let closed_temp_replay = ag
+        .command(
+            "closeSideThread",
+            &json!({ "threadId": temp_side_id, "parentThreadId": tid }),
+            &auth,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        closed_temp_replay["ok"], true,
+        "临时侧边重复关闭必须保持幂等"
+    );
+    assert_eq!(closed_temp_replay["closed"], true);
+    // 额外验证 admin_rebind_native_id 拒绝侧边会话。
+    {
+        let mut saved = ag.saved.lock().await;
+        let temp_native = saved
+            .conversations
+            .get(&temp_side_id)
+            .unwrap()
+            .native_id
+            .clone();
+        let cfg = saved
+            .conversations
+            .get(&temp_side_id)
+            .unwrap()
+            .config
+            .clone();
+        let resurrected = Antigravity::merge_discovered_session(
+            &mut saved,
+            &cfg,
+            &json!({ "projects": [] }),
+            &json!({ "sessionId": temp_native, "cwd": "/tmp", "title": "不应复活" }),
+        );
+        assert!(!resurrected, "已关闭的临时侧边墓碑不得被后台发现复活");
+    }
+
+    // 10) 开启实例持久侧边开关后创建持久侧边；关闭标签返回 historyRetained: true；再建一个临时侧边验证重启清理。
+    let pref_db = crate::storage::Database::open(dir.path()).unwrap();
+    pref_db
+        .write(
+            crate::storage::Domain::InstancePreferences,
+            &json!({ "instances": { &parent_inst_id: { "persistentSideThreads": true } } }),
+        )
+        .unwrap();
+    let persistent_res = ag
+        .command("createSideThread", &json!({ "threadId": tid }), &auth)
+        .await
+        .unwrap();
+    let persistent_side_id = persistent_res["threadId"].as_str().unwrap().to_owned();
+    assert_eq!(persistent_res["thread"]["ephemeral"], false);
+    assert_eq!(persistent_res["thread"]["attachedToThreadId"], tid);
+    let close_persistent = ag
+        .command(
+            "closeSideThread",
+            &json!({ "threadId": persistent_side_id, "parentThreadId": tid }),
+            &auth,
+        )
+        .await
+        .unwrap();
+    assert_eq!(close_persistent["historyRetained"], true);
+    assert_eq!(close_persistent["ephemeral"], false);
+    // R1 回归：admin_rebind_native_id 拒绝侧边会话；session_deletion::agy 清理仅有幽灵摘要行无 .db 的会话。
+    let rebind_side_err = ag
+        .admin_rebind_native_id(
+            &persistent_side_id,
+            "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+            Some("regression"),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        rebind_side_err
+            .downcast_ref::<ApiError>()
+            .map(|e| e.status_code()),
+        Some(409),
+        "admin_rebind_native_id 必须拒绝侧边会话"
+    );
+    // R2 回归：仅残存 .db-wal 而无 .db 时，幽灵摘要分支必须 Fail-Closed 拒绝；清除 .db-wal 后方可按幽灵摘要删除。
+    let wal_path = pre_cli_dir
+        .join("conversations")
+        .join(format!("{temp_side_native}.db-wal"));
+    std::fs::write(&wal_path, b"wal-residue").unwrap();
+    assert!(
+        crate::session_deletion::checked(crate::session_deletion::agy::call(
+            fake_gemini.path(),
+            json!({
+                "backend": "antigravity",
+                "action": "prepare",
+                "nativeId": temp_side_native,
+            }),
+        ))
+        .is_err(),
+        "残存 .db-wal 时不得按纯幽灵摘要静默放行"
+    );
+    let _ = std::fs::remove_file(&wal_path);
+    let ghost_plan = crate::session_deletion::checked(crate::session_deletion::agy::call(
+        fake_gemini.path(),
+        json!({
+            "backend": "antigravity",
+            "action": "prepare",
+            "nativeId": temp_side_native,
+        }),
+    ))
+    .expect("仅有幽灵摘要行且无 .db/.db-wal 文件时，prepare 应按孤儿摘要放行而非报无法唯一定位");
+    let _ = crate::session_deletion::checked(crate::session_deletion::agy::call(
+        fake_gemini.path(),
+        json!({
+            "backend": "antigravity",
+            "action": "delete",
+            "plan": ghost_plan,
+            "deferTrashCleanup": true,
+        }),
+    ))
+    .expect("幽灵摘要行应能被 delete 正常清除");
+
+    // 再建一条临时侧边留在盘上，模拟服务重启。
+    pref_db
+        .write(
+            crate::storage::Domain::InstancePreferences,
+            &json!({ "instances": { &parent_inst_id: { "persistentSideThreads": false } } }),
+        )
+        .unwrap();
+    let leftover_temp_id = ag
+        .command("createSideThread", &json!({ "threadId": tid }), &auth)
+        .await
+        .unwrap()["threadId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // 释放当前实例所有热连接，从同一目录重建 Antigravity 模拟完整服务重启！
+    for rt in ag.runtimes.lock().await.drain().map(|(_, rt)| rt) {
+        rt.client.close().await;
+    }
+    let ag_restarted = Antigravity::new(dir.path()).unwrap();
+    *ag_restarted.test_gemini_root.lock().unwrap() = Some(fake_gemini.path().to_path_buf());
+    let rel_after_restart = ag_restarted.related_threads(tid).await.unwrap();
+    let side_ids_after: Vec<&str> = rel_after_restart["sideThreads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item["id"].as_str())
+        .collect();
+    assert!(
+        side_ids_after.contains(&persistent_side_id.as_str()),
+        "持久侧边重启后必须保留"
+    );
+    assert!(
+        !side_ids_after.contains(&leftover_temp_id.as_str()),
+        "遗留临时侧边重启后必须隐藏失效"
+    );
+
+    // 重启后向持久侧边发消息：session/resume 必须重注入持久提示词（含跨重启保留的真实父原生 ID），
+    // 且首条普通消息精确注入 1 次 `<side_conversation_boundary>`，第二条追问不得重复注入。
+    // 使用 Box::pin 独立异步辅助函数避免巨型端到端测试在 Windows 调试构建下超出默认线程栈上限。
+    Box::pin(assert_resumed_persistent_side_boundary(
+        &ag_restarted,
+        &auth,
+        &persistent_side_id,
+        &calls_log,
+    ))
+    .await;
+
+    // 11) 主会话删除联动：关联侧边执行中时拒绝删除（提示“侧边会话执行中，无法删除”）；全部空闲后一并删除主会话与持久侧边。
+    {
+        let mut saved = ag_restarted.saved.lock().await;
+        saved.conversations.get_mut(tid).unwrap().active_turn_id = None;
+        saved
+            .conversations
+            .get_mut(&persistent_side_id)
+            .unwrap()
+            .active_turn_id = Some("side-still-running".into());
+    }
+    let parent_busy_side_err = ag_restarted
+        .command(
+            "deleteThread",
+            &json!({ "threadId": tid, "permanent": true }),
+            &auth,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        parent_busy_side_err
+            .downcast_ref::<ApiError>()
+            .map(|e| e.status_code()),
+        Some(409)
+    );
+    assert!(
+        parent_busy_side_err.to_string().contains("侧边会话执行中"),
+        "侧边运行中必须拒绝删除主会话: {parent_busy_side_err}"
+    );
+
+    // 释放全部空闲运行态并构造本地摘要库使原生删除核对通过，验证主会话 + 持久侧边一并永久删除。
+    {
+        let mut saved = ag_restarted.saved.lock().await;
+        saved
+            .conversations
+            .get_mut(&persistent_side_id)
+            .unwrap()
+            .active_turn_id = None;
+    }
+    for rt in ag_restarted.runtimes.lock().await.drain().map(|(_, rt)| rt) {
+        rt.client.close().await;
+    }
+    let cli_dir = fake_gemini.path().join("antigravity-cli");
+    let conv_dir = cli_dir.join("conversations");
+    let brain_dir = cli_dir.join("brain");
+    std::fs::create_dir_all(&conv_dir).unwrap();
+    std::fs::create_dir_all(&brain_dir).unwrap();
+    let parent_native = ag_restarted.conversation(tid).await.unwrap().native_id;
+    let persistent_side_native = ag_restarted
+        .conversation(&persistent_side_id)
+        .await
+        .unwrap()
+        .native_id;
+    for nid in [&parent_native, &persistent_side_native] {
+        std::fs::write(conv_dir.join(format!("{nid}.db")), b"fake-db").unwrap();
+        let bdir = brain_dir.join(nid);
+        std::fs::create_dir_all(&bdir).unwrap();
+        std::fs::write(bdir.join("note.txt"), b"ok").unwrap();
+    }
+    let db_path = cli_dir.join("conversation_summaries.db");
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS conversation_summaries (conversation_id TEXT PRIMARY KEY, parent_conversation_id TEXT, not_fully_idle INTEGER, status TEXT, step_count INTEGER, nesting_depth INTEGER, app_data_dir TEXT)",
+        [],
+    )
+    .unwrap();
+    for nid in [&parent_native, &persistent_side_native] {
+        conn.execute(
+            "INSERT OR REPLACE INTO conversation_summaries (conversation_id, parent_conversation_id, not_fully_idle, status, step_count, nesting_depth, app_data_dir) VALUES (?1, '', 0, 'CASCADE_RUN_STATUS_IDLE', 2, 0, 'antigravity-cli')",
+            [nid.as_str()],
+        )
+        .unwrap();
+    }
+    drop(conn);
+    let deleted_res = ag_restarted
+        .command(
+            "deleteThread",
+            &json!({ "threadId": tid, "permanent": true }),
+            &auth,
+        )
+        .await
+        .unwrap();
+    assert_eq!(deleted_res["ok"], true);
+    assert_eq!(deleted_res["deleted"], true);
+    assert!(
+        !conv_dir.join(format!("{parent_native}.db")).exists(),
+        "主会话原生 .db 应被永久删除"
+    );
+    assert!(
+        !conv_dir
+            .join(format!("{persistent_side_native}.db"))
+            .exists(),
+        "关联持久侧边原生 .db 应经 extraNativeIds 一并永久删除"
+    );
+    assert!(
+        !brain_dir.join(&persistent_side_native).exists(),
+        "关联持久侧边 brain 目录应一并删除"
+    );
+    assert!(
+        ag_restarted
+            .saved
+            .read_snapshot()
+            .conversations
+            .get(tid)
+            .unwrap()
+            .deleted
+    );
+    assert!(
+        ag_restarted
+            .saved
+            .read_snapshot()
+            .conversations
+            .get(&persistent_side_id)
+            .unwrap()
+            .deleted,
+        "删除主会话后必须同步将关联持久侧边标记为已删除"
+    );
+}
+
+#[tokio::test]
+async fn closed_ephemeral_side_atomically_finalizes_turns_and_blocks_steering_writes() {
+    let (dir, ag, auth, rt_fixture) = audit_fixture(AUDIT_ACCEPT, false, true).await;
+    let parent_id = "antigravity-audit";
+    let parent_native_uuid = "00000000-1111-4222-8333-444444444444";
+    let side_id = "antigravity-temp-side-running";
+    let side_native = "11111111-2222-4333-8444-555555555555";
+    let fake_gemini = tempfile::tempdir().unwrap();
+    *ag.test_gemini_root.lock().unwrap() = Some(fake_gemini.path().to_path_buf());
+
+    // 构造一条正在执行（turns.last.status == "inProgress" 且含运行中条目与排队消息）的临时侧边，
+    // 且盘上无对应原生文件，模拟共享 ACP 宿主或占用导致 cleanup_ephemeral_side_native 暂缓删盘的场景。
+    let (parent_inst_id, queued_msg) = {
+        let mut saved = ag.saved.lock().await;
+        // 将父会话 native_id 设为合法 UUID，确保第 4 步 deleteThread 走完整原生删除校验路径。
+        if let Some(p) = saved.conversations.get_mut(parent_id) {
+            p.native_id = parent_native_uuid.to_owned();
+            p.active_turn_id = None;
+            for turn in &mut p.turns {
+                if turn["status"] == "inProgress" {
+                    turn["status"] = json!("completed");
+                }
+            }
+        }
+        let parent = saved.conversations.get(parent_id).unwrap().clone();
+        let inst_id = parent.config.instance_id();
+        let mut side_conv = parent.clone();
+        side_conv.id = side_id.to_owned();
+        side_conv.native_id = side_native.to_owned();
+        side_conv.title = sides::SIDE_DEFAULT_TITLE.to_owned();
+        side_conv.side = Some(sides::SideConversationState {
+            parent_id: parent_id.to_owned(),
+            ephemeral: true,
+            forked_at_ms: now_ms(),
+            ..Default::default()
+        });
+        side_conv.active_turn_id = Some("side-turn-running".to_owned());
+        side_conv.turns = vec![json!({
+            "id": "side-turn-running",
+            "status": "inProgress",
+            "_pendingPrompts": 1,
+            "_pendingUserItem": { "id": "pending-u1", "type": "userMessage" },
+            "items": [
+                { "id": "m1", "type": "agentMessage", "status": "inProgress", "text": "部分回复" },
+                { "id": "t1", "type": "commandExecution", "status": "inProgress", "command": "sleep 10" }
+            ]
+        })].into();
+        let queued = queue::QueuedMessage {
+            id: "steer-msg-1".to_owned(),
+            payload: json!({ "prompt": "迟到的引导消息" }),
+            compact: false,
+            direct: false,
+            created_at: now_ms(),
+            state: "delivering".to_owned(),
+            reason: String::new(),
+            manual_paused: false,
+        };
+        side_conv.remote_queue.messages.push(queued.clone());
+        saved.conversations.insert(side_id.to_owned(), side_conv);
+        ag.persist_locked(&mut saved, Some(parent_id))
+            .await
+            .unwrap();
+        ag.persist_locked(&mut saved, Some(side_id)).await.unwrap();
+        (inst_id, queued)
+    };
+    for rt in ag.runtimes.lock().await.drain().map(|(_, rt)| rt) {
+        rt.client.close().await;
+    }
+
+    // 1) 关闭运行中的临时侧边：即使原生清理返回 false（deleted 仍为 false），状态机也必须原子收敛为非活跃终态。
+    let closed = ag
+        .command(
+            "closeSideThread",
+            &json!({ "threadId": side_id, "parentThreadId": parent_id }),
+            &auth,
+        )
+        .await
+        .unwrap();
+    assert_eq!(closed["ok"], true);
+    assert_eq!(closed["threadId"], side_id);
+    assert_eq!(closed["parentThreadId"], parent_id);
+
+    let snap_after_close = ag
+        .saved
+        .read_snapshot()
+        .conversations
+        .get(side_id)
+        .unwrap()
+        .clone();
+    assert!(
+        snap_after_close.is_closed_side(),
+        "临时侧边应立即标为 closed"
+    );
+    assert!(
+        !snap_after_close.can_accept_runtime_write(),
+        "已关闭临时侧边必须拒绝后续运行态写入"
+    );
+    assert!(
+        !snap_after_close.active(),
+        "已关闭临时侧边即使未删盘也绝不能继续返回 active() == true"
+    );
+    assert_eq!(
+        snap_after_close.turns.last().unwrap()["status"],
+        "interrupted",
+        "残留 inProgress 轮次必须在 closeSideThread 中原子收敛为 interrupted"
+    );
+    assert!(
+        snap_after_close
+            .turns
+            .last()
+            .unwrap()
+            .get("_pendingUserItem")
+            .is_none(),
+        "收尾时必须清除 _pendingUserItem 避免残留待确认项"
+    );
+    assert!(snap_after_close.remote_queue.messages.is_empty());
+
+    // 2) 验证收敛后的 turns 已落盘（重新打开 storage 读取仍为 interrupted）且 active_session_count 不再被阻塞。
+    let reloaded = Antigravity::new(dir.path()).unwrap();
+    let persisted_side = reloaded
+        .saved
+        .read_snapshot()
+        .conversations
+        .get(side_id)
+        .unwrap()
+        .clone();
+    assert_eq!(
+        persisted_side.turns.last().unwrap()["status"],
+        "interrupted",
+        "closeSideThread 必须持久化已收尾的 turns"
+    );
+    assert_eq!(
+        ag.active_session_count(&parent_inst_id).await,
+        0,
+        "已关闭但暂缓删盘的临时侧边不得阻塞 active_session_count / 升级检测"
+    );
+
+    // 3) 迟到的 steering 确认、失败回写与审批请求必须被 can_accept_runtime_write() 真正拦截，绝不污染状态或广播事件。
+    let steer_err = ag
+        .confirm_steering_message(
+            side_id,
+            side_native,
+            "side-turn-running",
+            &queued_msg,
+            steering::SteeringConfirmMode::Direct {
+                require_active: false,
+                confirm_by: "test",
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        steer_err.to_string().contains("已变化"),
+        "已关闭临时侧边必须拒绝 confirm_steering_message 回写: {steer_err}"
+    );
+    // 放入一条残留队列项用于验证 steering_delivery_failed 是因 can_accept_runtime_write() 主动跳过，而非空表 no-op。
+    {
+        let mut saved = ag.saved.lock().await;
+        saved
+            .conversations
+            .get_mut(side_id)
+            .unwrap()
+            .remote_queue
+            .messages
+            .push(queued_msg.clone());
+    }
+    ag.published_events.lock().unwrap().clear();
+    ag.steering_delivery_failed(side_id, &queued_msg.id, &anyhow::anyhow!("late timeout"))
+        .await;
+    let after_steering = ag
+        .saved
+        .read_snapshot()
+        .conversations
+        .get(side_id)
+        .unwrap()
+        .clone();
+    assert_eq!(
+        after_steering.remote_queue.messages[0].state, "delivering",
+        "已关闭临时侧边上的 steering_delivery_failed 必须被 can_accept_runtime_write() 拦截，不得改写队列状态"
+    );
+    assert!(
+        after_steering.turns.last().unwrap()["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item["clientId"] != queued_msg.id),
+        "已关闭临时侧边不得插入迟到的引导消息条目"
+    );
+    // 清理测试注入的模拟消息后验证迟到入站审批请求同样不会写入 self.requests，且全过程未发出 queue/requests 广播。
+    {
+        let mut saved = ag.saved.lock().await;
+        saved
+            .conversations
+            .get_mut(side_id)
+            .unwrap()
+            .remote_queue
+            .messages
+            .clear();
+    }
+    ag.handle_incoming_request(
+        side_id,
+        &rt_fixture,
+        acp::AcpIncomingRequest {
+            id: json!(9001),
+            method: "session/request_permission".to_owned(),
+            params: json!({
+                "sessionId": side_native,
+                "toolCall": { "title": "late tool" },
+                "options": [{ "optionId": "allow", "name": "允许", "kind": "allow_once" }]
+            }),
+        },
+    )
+    .await;
+    assert!(
+        ag.requests
+            .lock()
+            .await
+            .get(side_id)
+            .is_none_or(|m| m.is_empty()),
+        "已关闭临时侧边不得再被迟到审批请求写入 self.requests"
+    );
+    for ev in ag.published_events.lock().unwrap().iter() {
+        assert_ne!(
+            ev["method"], "thread/queue/changed",
+            "已关闭临时侧边不得广播 thread/queue/changed: {ev}"
+        );
+        assert_ne!(
+            ev["method"], "remote/requestsChanged",
+            "已关闭临时侧边不得广播 remote/requestsChanged: {ev}"
+        );
+    }
+
+    // 4) 删除父会话不得被该已关闭但未删盘的临时侧边误拦“侧边会话执行中”。
+    let parent_native = ag.conversation(parent_id).await.unwrap().native_id;
+    assert_eq!(parent_native, parent_native_uuid);
+    let cli_dir = fake_gemini.path().join("antigravity-cli");
+    let conv_dir = cli_dir.join("conversations");
+    std::fs::create_dir_all(&conv_dir).unwrap();
+    std::fs::write(
+        conv_dir.join(format!("{parent_native}.db")),
+        b"fake-parent-db",
+    )
+    .unwrap();
+    let db_path = cli_dir.join("conversation_summaries.db");
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS conversation_summaries (conversation_id TEXT PRIMARY KEY, parent_conversation_id TEXT, not_fully_idle INTEGER, status TEXT, step_count INTEGER, nesting_depth INTEGER, app_data_dir TEXT)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT OR REPLACE INTO conversation_summaries (conversation_id, parent_conversation_id, not_fully_idle, status, step_count, nesting_depth, app_data_dir) VALUES (?1, '', 0, 'CASCADE_RUN_STATUS_IDLE', 1, 0, 'antigravity-cli')",
+        [parent_native.as_str()],
+    )
+    .unwrap();
+    drop(conn);
+    let parent_del = ag
+        .command(
+            "deleteThread",
+            &json!({ "threadId": parent_id, "permanent": true }),
+            &auth,
+        )
+        .await
+        .unwrap();
+    assert_eq!(parent_del["ok"], true);
+    assert_eq!(parent_del["deleted"], true);
+}
+
+async fn assert_temp_side_first_prompt_boundary(
+    ag: &Arc<Antigravity>,
+    auth: &HarnessAuthorization,
+    temp_side_id: &str,
+    after_send: &Conversation,
+    calls_log: &std::path::Path,
+    before_temp_send_calls: usize,
+) {
+    let temp_side_meta = after_send.side.as_ref().expect("侧边状态必须存在");
+    assert_eq!(
+        temp_side_meta.parent_native_id.as_deref(),
+        Some("00000000-0000-4000-8000-000000000099"),
+        "创建侧边时必须持久化父会话真实 native_id"
+    );
+    assert!(
+        temp_side_meta.boundary_injected,
+        "首条普通消息确认后必须置位 boundary_injected"
+    );
+    let temp_send_prompts: Vec<Value> = std::fs::read_to_string(calls_log)
+        .unwrap()
+        .lines()
+        .skip(before_temp_send_calls)
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .filter(|c| c["method"] == "session/prompt")
+        .collect();
+    assert_eq!(temp_send_prompts.len(), 1);
+    let first_prompt_text = temp_send_prompts[0]["params"]["prompt"][0]["text"]
+        .as_str()
+        .expect("首条 session/prompt 应含文本块");
+    assert!(first_prompt_text.starts_with("<side_conversation_boundary>\n"));
+    assert!(first_prompt_text.contains("00000000-0000-4000-8000-000000000099"));
+    assert!(first_prompt_text.contains(
+        "Only the user request below and subsequent messages in this side conversation are active instructions."
+    ));
+    assert!(first_prompt_text.ends_with("帮我检查这个模块的边界逻辑是否完整无遗漏"));
+    let temp_hist_after_send = ag
+        .history_authorized(&json!({ "threadId": temp_side_id }), Some(auth))
+        .await
+        .unwrap();
+    assert!(
+        !temp_hist_after_send
+            .to_string()
+            .contains("<side_conversation_boundary>"),
+        "前端展示的历史正文中绝不得泄漏物理分界标记"
+    );
+}
+
+async fn assert_resumed_persistent_side_boundary(
+    ag_restarted: &Arc<Antigravity>,
+    auth: &HarnessAuthorization,
+    persistent_side_id: &str,
+    calls_log: &std::path::Path,
+) {
+    let before_resume_calls = std::fs::read_to_string(calls_log).unwrap().lines().count();
+    let resumed_send = ag_restarted
+        .command(
+            "send",
+            &json!({ "threadId": persistent_side_id, "prompt": "重启后继续提问" }),
+            auth,
+        )
+        .await
+        .unwrap();
+    assert_eq!(resumed_send["ok"], true);
+    tokio::time::timeout(AUDIT_ACTION_TIMEOUT, async {
+        while ag_restarted
+            .conversation(persistent_side_id)
+            .await
+            .unwrap()
+            .active_turn_id
+            .is_some()
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("持久侧边首条追问应在超时内收敛为空闲");
+    let second_resumed_send = ag_restarted
+        .command(
+            "send",
+            &json!({ "threadId": persistent_side_id, "prompt": "第二条普通追问" }),
+            auth,
+        )
+        .await
+        .unwrap();
+    assert_eq!(second_resumed_send["ok"], true);
+    let resume_calls: Vec<Value> = std::fs::read_to_string(calls_log)
+        .unwrap()
+        .lines()
+        .skip(before_resume_calls)
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let resume_call = resume_calls
+        .iter()
+        .find(|c| c["method"] == "session/resume")
+        .expect("重启恢复持久侧边应调用 session/resume");
+    let resume_append = resume_call["params"]["_meta"]["antigravity"]["systemPrompt"]["append"]
+        .as_str()
+        .expect("持久侧边重启 session/resume 必须重注入 _meta.antigravity.systemPrompt.append");
+    assert!(resume_append.contains("You are in a side conversation"));
+    assert!(resume_append.contains("read-only reference context"));
+    assert!(resume_append.contains("Do not continue, execute, or complete"));
+    assert!(resume_append.contains("Parent session ID: 00000000-0000-4000-8000-000000000099."));
+    assert!(resume_append.contains("00000000-0000-4000-8000-000000000099/"));
+    assert!(resume_append.contains("<side_conversation_boundary>"));
+    assert!(resume_append.contains("# Resuming from a compaction"));
+    assert!(!resume_append.contains("wait for one"));
+    assert!(!resume_append.contains("first 2 user turns"));
+    let persistent_prompts: Vec<&str> = resume_calls
+        .iter()
+        .filter(|c| c["method"] == "session/prompt")
+        .filter_map(|c| c["params"]["prompt"][0]["text"].as_str())
+        .collect();
+    assert_eq!(
+        persistent_prompts.len(),
+        2,
+        "持久侧边两次发送应产生 2 条 session/prompt"
+    );
+    assert!(
+        persistent_prompts[0].starts_with("<side_conversation_boundary>\n")
+            && persistent_prompts[0].contains("00000000-0000-4000-8000-000000000099")
+            && persistent_prompts[0].ends_with("重启后继续提问"),
+        "持久侧边重启后首条普通消息应携带一次物理分界与真实父原生 ID"
+    );
+    assert_eq!(
+        persistent_prompts[1], "第二条普通追问",
+        "持久侧边第二条消息绝不得重复注入物理分界"
+    );
+}
+
+#[tokio::test]
+async fn side_slash_first_turn_concurrent_steering_and_rewound_parent_boundary_regression() {
+    let (dir, ag, auth, old_rt) = audit_fixture(AUDIT_ACCEPT, false, false).await;
+    old_rt.client.close().await;
+    let tid = "antigravity-audit";
+    let fake_gemini = tempfile::tempdir().unwrap();
+    *ag.test_gemini_root.lock().unwrap() = Some(fake_gemini.path().to_path_buf());
+    let calls_log = fake_gemini.path().join("steer-boundary-calls.jsonl");
+    std::fs::write(&calls_log, "").unwrap();
+    let state_path = fake_gemini.path().join("steer-boundary-counter.txt");
+    let fake_acp_js = fake_gemini.path().join("fake-side-steer-agy.js");
+    std::fs::write(
+        &fake_acp_js,
+        format!(
+            r#"
+const fs = require('fs');
+const readline = require('readline');
+const callsPath = {calls_path};
+const statePath = {state_path};
+const pendingBySession = new Map();
+function nextCounter() {{
+  let n = 0;
+  try {{ n = parseInt(fs.readFileSync(statePath, 'utf8'), 10) || 0; }} catch {{}}
+  n += 1;
+  fs.writeFileSync(statePath, String(n));
+  return n;
+}}
+readline.createInterface({{ input: process.stdin }}).on('line', line => {{
+  let q;
+  try {{ q = JSON.parse(line); }} catch {{ return; }}
+  if (q.id === undefined) return;
+  if (!String(q.method || '').startsWith('fixture/')) {{
+    fs.appendFileSync(callsPath, JSON.stringify({{ method: q.method, params: q.params }}) + '\n');
+  }}
+  if (q.method === 'initialize') {{
+    console.log(JSON.stringify({{
+      jsonrpc: '2.0', id: q.id,
+      result: {{
+        protocolVersion: 1,
+        agentCapabilities: {{
+          sessionCapabilities: {{ resume: {{}}, close: {{}}, load: {{}}, list: {{}}, fork: {{}} }},
+          _meta: {{ antigravity: {{ systemPrompt: {{ append: true }} }} }}
+        }},
+        agentInfo: {{ name: 'Antigravity ACP Server', version: '1.5.25' }}
+      }}
+    }}));
+    return;
+  }}
+  if (q.method === 'authenticate') {{
+    console.log(JSON.stringify({{ jsonrpc: '2.0', id: q.id, result: {{}} }}));
+    return;
+  }}
+  if (q.method === 'session/fork') {{
+    const n = nextCounter();
+    const sid = '00000000-0000-4000-8000-00000000c00' + String(n);
+    console.log(JSON.stringify({{
+      jsonrpc: '2.0', id: q.id,
+      result: {{
+        sessionId: sid,
+        models: {{ currentModelId: 'gemini-4-neon-high', availableModels: [] }},
+        modes: {{ currentModeId: 'default', availableModes: [{{ id: 'default' }}, {{ id: 'accept-edits' }}] }}
+      }}
+    }}));
+    return;
+  }}
+  if (q.method === 'session/prompt') {{
+    const sid = q.params.sessionId;
+    const list = pendingBySession.get(sid) || [];
+    list.push(q);
+    pendingBySession.set(sid, list);
+    const firstText = (q.params.prompt && q.params.prompt[0] && q.params.prompt[0].text) || '';
+    // 首条斜杠命令先发一条流式更新让首轮 send 立即确认用户气泡，但保持 session/prompt 在途等待引导。
+    if (firstText.trimStart().startsWith('/')) {{
+      console.log(JSON.stringify({{
+        jsonrpc: '2.0', method: 'session/update',
+        params: {{ sessionId: sid, update: {{ sessionUpdate: 'agent_thought_chunk', content: {{ type: 'text', text: '正在执行目标' }} }} }}
+      }}));
+    }}
+    return;
+  }}
+  if (q.method === 'fixture/status') {{
+    const list = pendingBySession.get(q.params.sessionId) || [];
+    console.log(JSON.stringify({{ jsonrpc: '2.0', id: q.id, result: {{ pending: list.length }} }}));
+    return;
+  }}
+  if (q.method === 'fixture/resolve') {{
+    const list = pendingBySession.get(q.params.sessionId) || [];
+    const idx = typeof q.params.index === 'number' ? q.params.index : 0;
+    const [target] = list.splice(idx, 1);
+    pendingBySession.set(q.params.sessionId, list);
+    if (target) {{
+      if (q.params.error) {{
+        console.log(JSON.stringify({{ jsonrpc: '2.0', id: target.id, error: {{ code: -32603, message: q.params.error }} }}));
+      }} else {{
+        console.log(JSON.stringify({{ jsonrpc: '2.0', id: target.id, result: {{ stopReason: 'end_turn' }} }}));
+      }}
+    }}
+    console.log(JSON.stringify({{ jsonrpc: '2.0', id: q.id, result: {{ ok: !!target, remaining: list.length }} }}));
+    return;
+  }}
+  console.log(JSON.stringify({{ jsonrpc: '2.0', id: q.id, result: {{}} }}));
+}});
+"#,
+            calls_path = serde_json::to_string(&calls_log.to_string_lossy().into_owned()).unwrap(),
+            state_path = serde_json::to_string(&state_path.to_string_lossy().into_owned()).unwrap(),
+        ),
+    )
+    .unwrap();
+    #[cfg(windows)]
+    let fake_exe = {
+        let cmd = fake_gemini.path().join("fake-side-steer-agy.cmd");
+        std::fs::write(
+            &cmd,
+            format!("@echo off\r\nnode \"{}\"\r\n", fake_acp_js.display()),
+        )
+        .unwrap();
+        cmd
+    };
+    #[cfg(not(windows))]
+    let fake_exe = {
+        use std::os::unix::fs::PermissionsExt;
+        let sh = fake_gemini.path().join("fake-side-steer-agy.sh");
+        std::fs::write(
+            &sh,
+            format!("#!/bin/sh\nexec node \"{}\"\n", fake_acp_js.display()),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&sh).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&sh, perms).unwrap();
+        sh
+    };
+
+    // 模拟父会话经过 /rewind 重建：Elves ID 仍为 `antigravity-audit`，但真实原生 ID 已变为全新 UUID。
+    let rewound_parent_native = "00000000-0000-4000-8000-00000000beef";
+    let parent_inst_id = {
+        let mut saved = ag.saved.lock().await;
+        let c = saved.conversations.get_mut(tid).unwrap();
+        c.native_id = rewound_parent_native.into();
+        c.config.executable = fake_exe.to_string_lossy().into_owned();
+        c.supports_native_fork = Some(true);
+        c.supports_native_side = Some(true);
+        c.supports_native_goal = Some(true);
+        let inst = c.config.instance_id();
+        ag.persist_locked(&mut saved, Some(tid)).await.unwrap();
+        inst
+    };
+    // 开启持久侧边开关，允许在侧边首轮提交 `/goal` 斜杠命令。
+    let pref_db = crate::storage::Database::open(dir.path()).unwrap();
+    pref_db
+        .write(
+            crate::storage::Domain::InstancePreferences,
+            &json!({ "instances": { &parent_inst_id: { "persistentSideThreads": true } } }),
+        )
+        .unwrap();
+
+    async fn wait_pending(rt: &ActiveRuntime, session_id: &str, expected: usize) {
+        tokio::time::timeout(AUDIT_ACTION_TIMEOUT, async {
+            loop {
+                let res = rt
+                    .client
+                    .request_with_timeout(
+                        "fixture/status",
+                        json!({ "sessionId": session_id }),
+                        Some(AUDIT_ACTION_TIMEOUT),
+                    )
+                    .await
+                    .unwrap();
+                if res["pending"].as_u64() == Some(expected as u64) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("应在超时内观察到目标在途 session/prompt 数");
+    }
+
+    // 场景 A：首轮为 `/goal 修复 A`，在第一条引导尚未收到回执前并发引导第二条，
+    // 验证全过程仅第一条引导携带 `<side_conversation_boundary>`，且包含真实父原生 ID 与前置斜杠保留语义。
+    let side_a = ag
+        .command("createSideThread", &json!({ "threadId": tid }), &auth)
+        .await
+        .unwrap()["threadId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let side_a_native = ag.conversation(&side_a).await.unwrap().native_id;
+    let side_a_rt = ag.runtimes.lock().await.get(&side_a).unwrap().clone();
+    assert!(
+        side_a_rt.supports_steering,
+        "模拟 1.5.25 ACP 必须开启 supports_steering"
+    );
+
+    let goal_send = ag
+        .command(
+            "send",
+            &json!({ "threadId": side_a, "prompt": "/goal 修复 A" }),
+            &auth,
+        )
+        .await
+        .unwrap();
+    assert_eq!(goal_send["ok"], true);
+    wait_pending(&side_a_rt, &side_a_native, 1).await;
+    assert!(
+        !ag.conversation(&side_a)
+            .await
+            .unwrap()
+            .side
+            .unwrap()
+            .boundary_injected,
+        "首条斜杠命令必须跳过物理分界注入"
+    );
+
+    // 将两条引导消息放入队列并按并发在途顺序先后触发 steerQueued。
+    {
+        let mut saved = ag.saved.lock().await;
+        let conv = saved.conversations.get_mut(&side_a).unwrap();
+        conv.remote_queue.enqueue(
+            json!({ "clientUserMessageId": "s1", "prompt": "继续刚才的目标" }),
+            now_ms(),
+        );
+        conv.remote_queue.enqueue(
+            json!({ "clientUserMessageId": "s2", "prompt": "顺便检查边界测试" }),
+            now_ms() + 1,
+        );
+        ag.persist_locked(&mut saved, Some(&side_a)).await.unwrap();
+    }
+    let ag1 = ag.clone();
+    let auth1 = auth.clone();
+    let side_a1 = side_a.clone();
+    let steer1_task = tokio::spawn(async move {
+        ag1.command(
+            "steerQueued",
+            &json!({ "threadId": side_a1, "messageId": "s1" }),
+            &auth1,
+        )
+        .await
+    });
+    // 等待第一条引导进入 ACP（尚未收到回执），此时 `_sideBoundarySteeringId` 已在锁内登记。
+    wait_pending(&side_a_rt, &side_a_native, 2).await;
+    assert_eq!(
+        ag.conversation(&side_a).await.unwrap().turns[0]["_sideBoundarySteeringId"],
+        "s1",
+        "第一条在途分界引导必须在释放会话锁前登记 _sideBoundarySteeringId"
+    );
+
+    let ag2 = ag.clone();
+    let auth2 = auth.clone();
+    let side_a2 = side_a.clone();
+    let steer2_task = tokio::spawn(async move {
+        ag2.command(
+            "steerQueued",
+            &json!({ "threadId": side_a2, "messageId": "s2" }),
+            &auth2,
+        )
+        .await
+    });
+    // 等待第二条引导也到达 ACP，两条引导同时处于在途未回执状态。
+    wait_pending(&side_a_rt, &side_a_native, 3).await;
+
+    let side_a_prompts: Vec<String> = std::fs::read_to_string(&calls_log)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .filter(|c| c["method"] == "session/prompt" && c["params"]["sessionId"] == side_a_native)
+        .map(|c| {
+            c["params"]["prompt"][0]["text"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(side_a_prompts.len(), 3);
+    assert!(
+        !side_a_prompts[0].contains("<side_conversation_boundary>"),
+        "首条斜杠命令不带分界"
+    );
+    assert!(
+        side_a_prompts[1].starts_with("<side_conversation_boundary>\n")
+            && side_a_prompts[1].contains(rewound_parent_native)
+            && !side_a_prompts[1].contains("audit/task-*")
+            && side_a_prompts[1]
+                .contains("the preceding 1 side-conversation slash-command message")
+            && side_a_prompts[1].contains("The preceding 1 slash-command message(s)")
+            && !side_a_prompts[1]
+                .contains("Everything before this message is inherited parent-thread history")
+            && side_a_prompts[1].ends_with("继续刚才的目标"),
+        "首条在途引导必须写入唯一分界、保留前置斜杠任务并引用真实父原生 ID，实际: {}",
+        side_a_prompts[1]
+    );
+    assert_eq!(
+        side_a_prompts[2], "顺便检查边界测试",
+        "第二条并发在途引导绝不得重复写入物理分界"
+    );
+
+    // 依次完成两条引导与首轮斜杠 prompt，验证回执确认后 boundary_injected=true 且占位已释放。
+    for idx in [1, 1, 0] {
+        side_a_rt
+            .client
+            .request_with_timeout(
+                "fixture/resolve",
+                json!({ "sessionId": side_a_native, "index": idx }),
+                Some(AUDIT_ACTION_TIMEOUT),
+            )
+            .await
+            .unwrap();
+    }
+    assert_eq!(steer1_task.await.unwrap().unwrap()["ok"], true);
+    assert_eq!(steer2_task.await.unwrap().unwrap()["ok"], true);
+    let side_a_after = ag.conversation(&side_a).await.unwrap();
+    assert!(side_a_after.side.as_ref().unwrap().boundary_injected);
+    assert!(
+        side_a_after.turns[0]
+            .get("_sideBoundarySteeringId")
+            .is_none()
+    );
+
+    // 场景 B：首条在途分界引导收到明确失败（非 outcome_unknown）后必须释放占位，
+    // 使得后续重试引导能够正常且唯一补发 `<side_conversation_boundary>`。
+    let side_b = ag
+        .command("createSideThread", &json!({ "threadId": tid }), &auth)
+        .await
+        .unwrap()["threadId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let side_b_native = ag.conversation(&side_b).await.unwrap().native_id;
+    let side_b_rt = ag.runtimes.lock().await.get(&side_b).unwrap().clone();
+    ag.command(
+        "send",
+        &json!({ "threadId": side_b, "prompt": "/goal 修复 B" }),
+        &auth,
+    )
+    .await
+    .unwrap();
+    wait_pending(&side_b_rt, &side_b_native, 1).await;
+    {
+        let mut saved = ag.saved.lock().await;
+        let conv = saved.conversations.get_mut(&side_b).unwrap();
+        conv.remote_queue.enqueue(
+            json!({ "clientUserMessageId": "f1", "prompt": "会被拒绝的首引导" }),
+            now_ms(),
+        );
+        conv.remote_queue.enqueue(
+            json!({ "clientUserMessageId": "f2", "prompt": "补发分界的引导" }),
+            now_ms() + 1,
+        );
+        ag.persist_locked(&mut saved, Some(&side_b)).await.unwrap();
+    }
+    let ag_f1 = ag.clone();
+    let auth_f1 = auth.clone();
+    let side_b1 = side_b.clone();
+    let fail_task = tokio::spawn(async move {
+        ag_f1
+            .command(
+                "steerQueued",
+                &json!({ "threadId": side_b1, "messageId": "f1" }),
+                &auth_f1,
+            )
+            .await
+    });
+    wait_pending(&side_b_rt, &side_b_native, 2).await;
+    side_b_rt
+        .client
+        .request_with_timeout(
+            "fixture/resolve",
+            json!({ "sessionId": side_b_native, "index": 1, "error": "explicit steer rejected" }),
+            Some(AUDIT_ACTION_TIMEOUT),
+        )
+        .await
+        .unwrap();
+    assert!(fail_task.await.unwrap().is_err(), "被拒绝的引导应返回错误");
+    let side_b_mid = ag.conversation(&side_b).await.unwrap();
+    assert!(
+        !side_b_mid.side.as_ref().unwrap().boundary_injected,
+        "明确失败后 boundary_injected 必须保持 false"
+    );
+    assert!(
+        side_b_mid.turns[0].get("_sideBoundarySteeringId").is_none(),
+        "明确失败后必须释放 _sideBoundarySteeringId 占位"
+    );
+
+    let ag_f2 = ag.clone();
+    let auth_f2 = auth.clone();
+    let side_b2 = side_b.clone();
+    let retry_task = tokio::spawn(async move {
+        ag_f2
+            .command(
+                "steerQueued",
+                &json!({ "threadId": side_b2, "messageId": "f2" }),
+                &auth_f2,
+            )
+            .await
+    });
+    wait_pending(&side_b_rt, &side_b_native, 2).await;
+    for idx in [1, 0] {
+        side_b_rt
+            .client
+            .request_with_timeout(
+                "fixture/resolve",
+                json!({ "sessionId": side_b_native, "index": idx }),
+                Some(AUDIT_ACTION_TIMEOUT),
+            )
+            .await
+            .unwrap();
+    }
+    assert_eq!(retry_task.await.unwrap().unwrap()["ok"], true);
+    let side_b_prompts: Vec<String> = std::fs::read_to_string(&calls_log)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .filter(|c| c["method"] == "session/prompt" && c["params"]["sessionId"] == side_b_native)
+        .map(|c| {
+            c["params"]["prompt"][0]["text"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(side_b_prompts.len(), 3);
+    assert!(
+        side_b_prompts[2].starts_with("<side_conversation_boundary>\n")
+            && side_b_prompts[2].contains(rewound_parent_native)
+            && side_b_prompts[2]
+                .contains("the preceding 1 side-conversation slash-command message")
+            && side_b_prompts[2].contains("The preceding 1 slash-command message(s)")
+            && side_b_prompts[2].ends_with("补发分界的引导"),
+        "首条分界引导明确失败后，后续引导必须成功补发物理分界，实际: {}",
+        side_b_prompts[2]
+    );
+    assert!(
+        ag.conversation(&side_b)
+            .await
+            .unwrap()
+            .side
+            .unwrap()
+            .boundary_injected
+    );
+
+    for rt in ag.runtimes.lock().await.drain().map(|(_, rt)| rt) {
+        rt.client.close().await;
+    }
+}

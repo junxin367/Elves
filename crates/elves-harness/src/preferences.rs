@@ -129,7 +129,9 @@ impl Drop for EnvRefreshGuard {
     fn drop(&mut self) {
         if let Some(inflight) = ENV_REFRESH_INFLIGHT.get()
             && let Ok(mut guard) = inflight.lock()
-            && guard.get(&self.directory).is_some_and(|entry| entry.seq == self.seq)
+            && guard
+                .get(&self.directory)
+                .is_some_and(|entry| entry.seq == self.seq)
         {
             guard.remove(&self.directory);
         }
@@ -237,8 +239,7 @@ fn native_environment() -> Environment {
                 })
                 .find(|path| {
                     path.is_file()
-                        && (kind.id != "codex"
-                            || !crate::cli_wrapper::is_desktop_codex_path(path))
+                        && (kind.id != "codex" || !crate::cli_wrapper::is_desktop_codex_path(path))
                 });
             executable.map(|path| (kind.id.to_owned(), path.to_string_lossy().into_owned()))
         })
@@ -396,7 +397,8 @@ pub(super) async fn running_wsl_distributions() -> Vec<String> {
                 drop(guard);
                 tokio::spawn(async move {
                     let _guard = RunningWslInflightGuard;
-                    let shared = update_running_wsl_cache(query_running_wsl_distributions_raw().await);
+                    let shared =
+                        update_running_wsl_cache(query_running_wsl_distributions_raw().await);
                     let _ = tx.send(Some(shared));
                 });
                 rx
@@ -539,7 +541,11 @@ async fn probe_wsl(distribution: String, configured: &Value) -> Environment {
 }
 
 // 额度读取只复用已经确认的 WSL Home，不为读账号配置触发全机发行版或 CLI 探测。
-pub(super) async fn cached_user_home(directory: &Path, distribution: &str, user: &str) -> Option<String> {
+pub(super) async fn cached_user_home(
+    directory: &Path,
+    distribution: &str,
+    user: &str,
+) -> Option<String> {
     let snap = ENVIRONMENTS
         .get()?
         .read()
@@ -549,9 +555,7 @@ pub(super) async fn cached_user_home(directory: &Path, distribution: &str, user:
     snap.values
         .iter()
         .find(|e| {
-            e.error.is_none()
-                && e.distribution.eq_ignore_ascii_case(distribution)
-                && e.user == user
+            e.error.is_none() && e.distribution.eq_ignore_ascii_case(distribution) && e.user == user
         })
         .map(|e| e.home.clone())
         .filter(|s| s.starts_with('/'))
@@ -708,16 +712,13 @@ fn decide_wsl_probe(
     let best_valid = matching_record
         .and_then(|r| r.last_valid.as_ref())
         .or_else(|| {
-            persisted.filter(|entry| {
-                persisted_entry_matches_configured(entry, distribution, configured)
-            })
+            persisted
+                .filter(|entry| persisted_entry_matches_configured(entry, distribution, configured))
         })
         .filter(|entry| is_valid_wsl_env_cache_entry(&entry.env));
-    let failed_reuse = |rec: &WslProbeRecord| {
-        PersistedWslEnvironment {
-            env: normalize_reused_wsl_environment(rec.latest.clone(), distribution, configured),
-            probed_user_mode: Some(probed_user_mode_for_target(expected_user)),
-        }
+    let failed_reuse = |rec: &WslProbeRecord| PersistedWslEnvironment {
+        env: normalize_reused_wsl_environment(rec.latest.clone(), distribution, configured),
+        probed_user_mode: Some(probed_user_mode_for_target(expected_user)),
     };
     if !distribution_in_running_list(distribution, running) {
         if let Some(entry) = best_valid {
@@ -1021,9 +1022,7 @@ pub(super) async fn detect(directory: &Path, force: bool) -> Vec<Environment> {
         .unwrap_or_else(|e| e.into_inner())
         .get(directory)
         .cloned();
-    if !force
-        && let Some(snap) = cached
-    {
+    if !force && let Some(snap) = cached {
         let ttl = if snap.degraded {
             ENV_CACHE_DEGRADED_TTL
         } else {
@@ -1059,7 +1058,11 @@ pub(super) async fn detect(directory: &Path, force: bool) -> Vec<Environment> {
                     // 目标用户配置已变化，绝不能返回旧用户环境缓存导致跨用户串用。
                     return None;
                 }
-                entries.push(normalize_reused_wsl_environment(entry.env, &dist, &configured));
+                entries.push(normalize_reused_wsl_environment(
+                    entry.env,
+                    &dist,
+                    &configured,
+                ));
             }
             entries.sort_by(|a, b| {
                 a.distribution
@@ -1150,8 +1153,10 @@ pub(super) async fn environments_value(
         .check()
         .await
         .map_err(super::authorization_error)?;
-    Ok(json!({"ok":true,"environments":values,"types":super::instances::TYPES,"instances":instances,
-        "claudeRecapDefaults":recap_defaults}))
+    Ok(
+        json!({"ok":true,"environments":values,"types":super::instances::TYPES,"instances":instances,
+        "claudeRecapDefaults":recap_defaults}),
+    )
 }
 
 pub(super) async fn environments(
@@ -1421,10 +1426,7 @@ fn save_instruction(path: &Path, content: &str, expected: &str) -> anyhow::Resul
         return Err(ApiError::new(403, "指令文件为只读，未修改文件权限").into());
     }
     // 用户要求直接保存原生文件；不能借用固定 AGENTS.md.tmp / CLAUDE.md.tmp，避免覆盖编辑器的临时文件或链接。
-    let temporary = parent.join(format!(
-        ".elves-instructions-{}.tmp",
-        uuid::Uuid::new_v4()
-    ));
+    let temporary = parent.join(format!(".elves-instructions-{}.tmp", uuid::Uuid::new_v4()));
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -1518,9 +1520,11 @@ async fn instructions_inner(
         .await
         .map_err(super::authorization_error)?;
     let (settings_epoch, instance_revision) = state.controller.shared_settings.instance_version();
-    Ok(json!({"ok":true,"instanceId":payload["instanceId"],"path":display,
+    Ok(
+        json!({"ok":true,"instanceId":payload["instanceId"],"path":display,
         "content":text,"exists":exists,"revision":revision,
-        "settingsEpoch":settings_epoch,"instanceRevision":instance_revision}))
+        "settingsEpoch":settings_epoch,"instanceRevision":instance_revision}),
+    )
 }
 
 pub(super) async fn instructions_read_value(
@@ -1649,10 +1653,17 @@ mod tests {
         let empty_local = environment("", &[], false);
         let default_three = super::super::instances::catalog(&[empty_local]);
         assert_eq!(
-            default_three.iter().map(|v| v.id.as_str()).collect::<Vec<_>>(),
+            default_three
+                .iter()
+                .map(|v| v.id.as_str())
+                .collect::<Vec<_>>(),
             vec!["codex:local", "claude:local", "antigravity:local"]
         );
-        assert!(default_three.iter().all(|v| !v.installed && !v.ready && !v.legacy_default && v.status == "未安装"));
+        assert!(
+            default_three
+                .iter()
+                .all(|v| !v.installed && !v.ready && !v.legacy_default && v.status == "未安装")
+        );
         let id = super::super::instances::id;
         assert_eq!(id("claude", "WSL1", "user"), id("claude", "wsl1", "user"));
         assert_ne!(id("claude", "WSL1", "other"), id("claude", "WSL1", "user"));
@@ -1670,10 +1681,7 @@ mod tests {
     fn environment_detection_uses_the_same_rules_for_all_distribution_names() {
         let names = "Ubuntu\r\nclaude-us\r\nwsl-elves-us\r\n";
         let bytes: Vec<_> = names.encode_utf16().flat_map(u16::to_le_bytes).collect();
-        assert_eq!(
-            wsl_names(&bytes),
-            ["Ubuntu", "claude-us", "wsl-elves-us"]
-        );
+        assert_eq!(wsl_names(&bytes), ["Ubuntu", "claude-us", "wsl-elves-us"]);
         for name in ["Ubuntu", "claude-us", "CLAUDE-US", "work.profile_2"] {
             assert!(valid_distribution_name(name));
             assert!(wsl_path(name, "/home/fixture/file").is_ok());
@@ -1791,7 +1799,7 @@ mod tests {
         assert_eq!(
             instruction_target(&[uninstalled_local], &json!({"instanceId":"codex:local"}))
                 .unwrap_err()
-                .code,
+                .status_code(),
             404
         );
         for payload in [
@@ -1802,7 +1810,7 @@ mod tests {
             assert_eq!(
                 instruction_target(&environments, &payload)
                     .unwrap_err()
-                    .code,
+                    .status_code(),
                 400
             );
         }
@@ -1810,15 +1818,16 @@ mod tests {
             assert_eq!(
                 instruction_target(&environments, &json!({"instanceId":id}))
                     .unwrap_err()
-                    .code,
+                    .status_code(),
                 404
             );
         }
         // 本机检测到 Claude 可执行文件时，应解析本机 claude_home 下的 CLAUDE.md 且与 WSL 隔离。
         let mut local_with_claude = local.clone();
-        local_with_claude
-            .executables
-            .insert("claude".into(), "C:\\Users\\fixture\\.local\\bin\\claude.exe".into());
+        local_with_claude.executables.insert(
+            "claude".into(),
+            "C:\\Users\\fixture\\.local\\bin\\claude.exe".into(),
+        );
         let local_claude_target = instruction_target(
             &[local_with_claude.clone(), wsl.clone()],
             &json!({"instanceId":"claude:local"}),
@@ -1839,11 +1848,16 @@ mod tests {
             error: Some("模拟不可用".into()),
             ..local
         };
-        assert_eq!(harness_roots(&unavailable, "codex").unwrap_err().code, 503);
+        assert_eq!(
+            harness_roots(&unavailable, "codex")
+                .unwrap_err()
+                .status_code(),
+            503
+        );
         assert_eq!(
             instruction_target(&[unavailable], &json!({"instanceId":"codex:local"}))
                 .unwrap_err()
-                .code,
+                .status_code(),
             404
         );
     }
@@ -1857,7 +1871,13 @@ mod tests {
             json!({"backend":"claude","wslDistribution":"../Other","wslUser":"fixture"}),
             json!({"backend":"claude","wslDistribution":"Other"}),
         ] {
-            assert_eq!(harness_file_roots(&context).await.unwrap_err().code, 403);
+            assert_eq!(
+                harness_file_roots(&context)
+                    .await
+                    .unwrap_err()
+                    .status_code(),
+                403
+            );
         }
     }
 
@@ -1885,7 +1905,7 @@ mod tests {
         assert_eq!(saved.0, "原生中文指令\n");
         std::fs::write(&path, "原生程序修改\n").unwrap();
         let error = save_instruction(&path, "旧网页草稿", &saved.2).unwrap_err();
-        assert_eq!(error.downcast_ref::<ApiError>().unwrap().code, 409);
+        assert_eq!(error.downcast_ref::<ApiError>().unwrap().status_code(), 409);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "原生程序修改\n");
     }
 
@@ -1930,7 +1950,10 @@ mod tests {
             claude_executable: "/home/elves-test/.local/bin/claude".into(),
             executables: BTreeMap::from([
                 ("claude".into(), "/home/elves-test/.local/bin/claude".into()),
-                ("antigravity".into(), "/home/elves-test/.local/bin/agy".into()),
+                (
+                    "antigravity".into(),
+                    "/home/elves-test/.local/bin/agy".into(),
+                ),
             ]),
             configured: false,
             error: None,
@@ -2011,7 +2034,9 @@ mod tests {
                         Some("/home/elves-test/.local/bin/agy")
                     );
                 }
-                other => panic!("已停止发行版（force={force}）命中正缓存必须复用而非唤醒：{other:?}"),
+                other => {
+                    panic!("已停止发行版（force={force}）命中正缓存必须复用而非唤醒：{other:?}")
+                }
             }
             assert!(
                 matches!(
@@ -2090,7 +2115,15 @@ mod tests {
         // 3) 已停止但尚未建档（升级首启 / 新导入 / 改名后的新发行版）：允许执行 1 次建档探测。
         for force in [false, true] {
             assert!(matches!(
-                decide_wsl_probe("wsl-brand-new", &running, None, None, &json!({}), force, now),
+                decide_wsl_probe(
+                    "wsl-brand-new",
+                    &running,
+                    None,
+                    None,
+                    &json!({}),
+                    force,
+                    now
+                ),
                 WslProbeDecision::ProbeNow
             ));
         }
@@ -2153,7 +2186,15 @@ mod tests {
             next_retry_at: None,
         };
         assert!(matches!(
-            decide_wsl_probe("wsl-cc-us", &running, Some(&fresh_rec), None, &json!({}), false, now),
+            decide_wsl_probe(
+                "wsl-cc-us",
+                &running,
+                Some(&fresh_rec),
+                None,
+                &json!({}),
+                false,
+                now
+            ),
             WslProbeDecision::Reuse(_)
         ));
         assert!(matches!(
@@ -2169,7 +2210,15 @@ mod tests {
             WslProbeDecision::ProbeNow
         ));
         assert!(matches!(
-            decide_wsl_probe("wsl-cc-us", &running, Some(&fresh_rec), None, &json!({}), true, now),
+            decide_wsl_probe(
+                "wsl-cc-us",
+                &running,
+                Some(&fresh_rec),
+                None,
+                &json!({}),
+                true,
+                now
+            ),
             WslProbeDecision::ProbeNow
         ));
         let backed_off = WslProbeRecord {
@@ -2192,7 +2241,10 @@ mod tests {
             false,
             now,
         ) {
-            WslProbeDecision::Reuse(entry) => assert!(entry.env.error.is_none(), "单发行版退避期间应平滑回退上次有效缓存"),
+            WslProbeDecision::Reuse(entry) => assert!(
+                entry.env.error.is_none(),
+                "单发行版退避期间应平滑回退上次有效缓存"
+            ),
             other => panic!("退避期内不得立即重探：{other:?}"),
         }
         assert_eq!(wsl_probe_backoff(1), Duration::from_secs(30));
@@ -2211,9 +2263,10 @@ mod tests {
             user: "elves-test".into(),
             home: "/home/elves-test".into(),
             claude_executable: "/home/elves-test/.local/bin/claude".into(),
-            executables: BTreeMap::from([
-                ("claude".into(), "/home/elves-test/.local/bin/claude".into()),
-            ]),
+            executables: BTreeMap::from([(
+                "claude".into(),
+                "/home/elves-test/.local/bin/claude".into(),
+            )]),
             configured: true,
             error: None,
             codex_home: "/home/elves-test/.codex".into(),
@@ -2237,7 +2290,10 @@ mod tests {
             .insert(dir.clone(), newer_snap);
 
         let returned = probe_all_environments(dir.clone(), 5, false).await;
-        assert_eq!(returned.seq, 10, "旧 seq 任务拿到目录锁后必须直接返回最新快照，不得执行过期探测");
+        assert_eq!(
+            returned.seq, 10,
+            "旧 seq 任务拿到目录锁后必须直接返回最新快照，不得执行过期探测"
+        );
         assert_eq!(returned.values.len(), 1);
         assert_eq!(returned.values[0].distribution, "wsl-elves-us");
         let persisted = load_persisted_wsl_environments(&dir);

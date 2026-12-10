@@ -157,7 +157,7 @@ fn local_unrestricted_target_reads_outside_files_but_keeps_path_safety_rules() {
         assert_eq!(
             local_unrestricted_target(&project_root, "/etc/hosts")
                 .unwrap_err()
-                .code,
+                .status_code(),
             403
         );
     }
@@ -167,7 +167,7 @@ fn local_unrestricted_target_reads_outside_files_but_keeps_path_safety_rules() {
             &display_project_path(&outside_root.join("missing/none.md"))
         )
         .unwrap_err()
-        .code,
+        .status_code(),
         404
     );
 }
@@ -190,7 +190,7 @@ async fn outside_project_files_are_readable_only_by_the_local_desktop_client() {
     )
     .await
     .unwrap_err();
-    assert_eq!(remote.code, 403);
+    assert_eq!(remote.status_code(), 403);
     assert_eq!(remote.message, "只能查看当前会话项目或所属引擎目录内的文件");
     // 本机 Elves 客户端不再受此限制。
     let desktop = super::super::tests::desktop_authorization(repo.authorization.clone()).await;
@@ -235,7 +235,7 @@ async fn outside_project_files_are_readable_only_by_the_local_desktop_client() {
     )
     .await
     .unwrap_err();
-    assert_eq!(listing.code, 403);
+    assert_eq!(listing.status_code(), 403);
 }
 
 #[test]
@@ -419,12 +419,7 @@ async fn workspace_preview_owned_wsl_project_reads_real_file() {
     .await;
     assert_eq!(result["kind"], "textWindow");
     assert_eq!(result["end"], 256 * 1024);
-    assert!(
-        result["root"]
-            .as_str()
-            .unwrap()
-            .contains(distribution)
-    );
+    assert!(result["root"].as_str().unwrap().contains(distribution));
 }
 
 #[tokio::test]
@@ -490,7 +485,7 @@ async fn workspace_preview_windows_read_head_tail_bom_and_replace() {
         read("wide.json", json!({"version":ver,"direction":"tail"}))
             .await
             .unwrap_err()
-            .code,
+            .status_code(),
         409
     );
     let mut utf = vec![0xff, 0xfe];
@@ -551,7 +546,7 @@ async fn workspace_preview_expiry_rotation_and_in_place_change_stop_existing_str
         a.devices[0].expires_at_ms = crate::now_ms() - 1;
     }
     assert!(stream.next().await.unwrap().is_err());
-    assert_eq!(get().await.unwrap_err().code, 401);
+    assert_eq!(get().await.unwrap_err().status_code(), 401);
     drop(stream);
     {
         let mut a = s.controller.auth.lock().await;
@@ -566,7 +561,7 @@ async fn workspace_preview_expiry_rotation_and_in_place_change_stop_existing_str
         .set_len(512 * 1024)
         .unwrap();
     assert!(stream.next().await.unwrap().is_err());
-    assert_eq!(get().await.unwrap_err().code, 409);
+    assert_eq!(get().await.unwrap_err().status_code(), 409);
     drop(stream);
     let info = fixture_response_json(open().await.unwrap()).await;
     let id = info["resource"]
@@ -588,7 +583,7 @@ async fn workspace_preview_expiry_rotation_and_in_place_change_stop_existing_str
     assert!(stream.next().await.unwrap().is_ok());
     crate::configure_access_key(keys.path(), "rotated-only-for-this-isolated-fixture").unwrap();
     // 新请求实际刷新密钥及设备清单；旧响应也必须随之失效。
-    assert_eq!(open().await.unwrap_err().code, 401);
+    assert_eq!(open().await.unwrap_err().status_code(), 401);
     assert!(stream.next().await.unwrap().is_err());
 }
 
@@ -764,7 +759,7 @@ async fn workspace_preview_remote_http_scope_ranges_and_revocation() {
     };
     let mut first = get_stream().await.unwrap().into_body().into_data_stream();
     let second = get_stream().await.unwrap();
-    assert_eq!(get_stream().await.unwrap_err().code, 429);
+    assert_eq!(get_stream().await.unwrap_err().status_code(), 429);
     assert_eq!(first.next().await.unwrap().unwrap().len(), 64 * 1024);
     drop(second);
     let third = get_stream().await.unwrap();
@@ -799,7 +794,7 @@ async fn workspace_preview_remote_http_scope_ranges_and_revocation() {
         )
         .await
         .unwrap_err()
-        .code,
+        .status_code(),
         404
     );
     let local_info = fixture_response_json(
@@ -882,7 +877,7 @@ async fn workspace_preview_remote_http_scope_ranges_and_revocation() {
         )
         .await
         .unwrap_err()
-        .code,
+        .status_code(),
         409
     );
     server.abort();
@@ -1015,7 +1010,7 @@ async fn workspace_branch_context_tracks_unborn_switch_detached_and_authorizatio
         context(State(state.clone()), HeaderMap::new(), Json(request))
             .await
             .unwrap_err()
-            .code,
+            .status_code(),
         401
     );
     assert_eq!(
@@ -1026,7 +1021,7 @@ async fn workspace_branch_context_tracks_unborn_switch_detached_and_authorizatio
         )
         .await
         .unwrap_err()
-        .code,
+        .status_code(),
         400
     );
 }
@@ -1159,7 +1154,7 @@ async fn workspace_multirepo_routes_include_ignored_children_and_scope_same_name
         changes(State(state), headers, Json(request))
             .await
             .unwrap_err()
-            .code,
+            .status_code(),
         401
     );
 }
@@ -1373,7 +1368,7 @@ async fn workspace_multirepo_details_reject_external_and_non_repository_paths() 
             )
             .await
             .unwrap_err()
-            .code,
+            .status_code(),
             400
         );
     }
@@ -1388,7 +1383,7 @@ async fn workspace_multirepo_details_reject_external_and_non_repository_paths() 
         )
         .await
         .unwrap_err()
-        .code,
+        .status_code(),
         409
     );
     assert_eq!(
@@ -1399,7 +1394,7 @@ async fn workspace_multirepo_details_reject_external_and_non_repository_paths() 
         )
         .await
         .unwrap_err()
-        .code,
+        .status_code(),
         400
     );
     let snapshot = parse_status(b"?? child-repository/\0?? normal.txt\0", false).unwrap();
@@ -1704,7 +1699,7 @@ fn project_file_browser_native_target_uses_original_file_url() {
     assert_eq!(
         local_browser_file_url(&root, "missing.html")
             .unwrap_err()
-            .code,
+            .status_code(),
         404
     );
 }
@@ -1723,7 +1718,9 @@ fn open_in_file_paths_keep_preview_boundaries_and_reject_non_files() {
         assert!(open_in_file_path(&root, invalid).is_err(), "{invalid}");
     }
     assert_eq!(
-        open_in_file_path(&root, "src/missing.ts").unwrap_err().code,
+        open_in_file_path(&root, "src/missing.ts")
+            .unwrap_err()
+            .status_code(),
         404
     );
 }
@@ -1741,14 +1738,14 @@ async fn project_file_browser_native_open_preserves_device_and_read_only_policy(
         )
         .await
         .unwrap_err()
-        .code,
+        .status_code(),
         401
     );
     assert_eq!(
         open_browser(State(state), headers, Json(request))
             .await
             .unwrap_err()
-            .code,
+            .status_code(),
         403
     );
 }
@@ -1794,7 +1791,10 @@ async fn project_file_browser_view_serves_sandboxed_html() {
         "text/html; charset=utf-8"
     );
     assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
-    assert_eq!(response.headers()[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+    assert_eq!(
+        response.headers()[header::X_CONTENT_TYPE_OPTIONS],
+        "nosniff"
+    );
     assert_eq!(response.headers()[header::X_FRAME_OPTIONS], "DENY");
     assert_eq!(
         response
@@ -1966,7 +1966,7 @@ async fn project_files_reject_outside_paths_and_revoked_devices() {
         )
         .await
         .unwrap_err()
-        .code,
+        .status_code(),
         401
     );
     assert_eq!(
@@ -1977,7 +1977,7 @@ async fn project_files_reject_outside_paths_and_revoked_devices() {
         )
         .await
         .unwrap_err()
-        .code,
+        .status_code(),
         404
     );
     state.controller.auth.lock().await.devices.clear();
@@ -1989,7 +1989,7 @@ async fn project_files_reject_outside_paths_and_revoked_devices() {
         )
         .await
         .unwrap_err()
-        .code,
+        .status_code(),
         401
     );
 }
@@ -2081,7 +2081,8 @@ fn project_files_office_spreadsheet_reads_sheets_values_dates_and_sparse_rows() 
 #[test]
 fn project_files_office_merged_layout_keeps_blank_rows_widths_and_rejects_overlap() {
     use super::super::document_preview::preview;
-    let workbook = r#"<workbook xmlns:r="urn:r"><sheets><sheet name="合并表" r:id="r1"/></sheets></workbook>"#;
+    let workbook =
+        r#"<workbook xmlns:r="urn:r"><sheets><sheet name="合并表" r:id="r1"/></sheets></workbook>"#;
     let worksheet = r#"<worksheet><sheetFormatPr defaultRowHeight="18"/><cols><col min="1" max="1" width="7"/><col min="2" max="2" width="18"/></cols><sheetData><row r="1" ht="30"><c r="A1" s="1" t="inlineStr"><is><t>横向标题</t></is></c></row><row r="2" ht="24"/><row r="4"><c r="A4" t="inlineStr"><is><t>纵向内容</t></is></c><c r="B4"><v>26</v></c></row><row r="6" ht="15"/></sheetData><mergeCells><mergeCell ref="A1:B1"/><mergeCell ref="A4:A6"/></mergeCells></worksheet>"#;
     let make = |source: &str| {
         office_fixture(&[
@@ -2322,8 +2323,7 @@ async fn workspace_preview_remote_document_archive_and_image_limits() {
     crc.update(&oversized[12..29]);
     oversized[29..33].copy_from_slice(&crc.sum().to_be_bytes());
     std::fs::write(repo.root.join("oversize.png"), oversized).unwrap();
-    let large_image =
-        fixture_response_json(get("oversize.png", json!({})).await.unwrap()).await;
+    let large_image = fixture_response_json(get("oversize.png", json!({})).await.unwrap()).await;
     assert_eq!(large_image["kind"], "unsupported");
     assert!(large_image.get("resource").is_none());
     let rows = (0..1101).map(|i| format!("{i},data\n")).collect::<String>();
@@ -2621,7 +2621,7 @@ async fn project_files_office_keep_authorization_revisions_and_safe_failures() {
         )
         .await
         .unwrap_err()
-        .code,
+        .status_code(),
         401
     );
     for name in ["broken.xlsx", "broken.docx", "broken.pdf", "old.doc"] {
@@ -3044,16 +3044,10 @@ async fn workspace_global_ignore_fixture_child() {
     let asset = root.join("font.asset");
     std::fs::write(&asset, "font header\r\nfont payload\r\n").unwrap();
     assert!(
-        git_process_with_config_sources(
-            &root,
-            &["add", "--", "font.asset"],
-            16 * 1024,
-            &[],
-            true,
-        )
-        .await
-        .unwrap()
-        .success
+        git_process_with_config_sources(&root, &["add", "--", "font.asset"], 16 * 1024, &[], true,)
+            .await
+            .unwrap()
+            .success
     );
     let original_index = std::fs::read(root.join(".git/index")).unwrap();
     let files = compare_status(&root).await;
@@ -3082,9 +3076,11 @@ async fn workspace_global_ignore_fixture_child() {
     // 保留 binary 规则不能漏报真实内容变化。
     std::fs::write(&asset, "changed font header\r\nfont payload\r\n").unwrap();
     let files = compare_status(&root).await;
-    assert!(files.iter().any(|file| file.path == "font.asset"
-        && file.section == "unstaged"
-        && file.status == "M"));
+    assert!(
+        files.iter().any(|file| file.path == "font.asset"
+            && file.section == "unstaged"
+            && file.status == "M")
+    );
 
     // 仓库配置优先于全局属性文件；取消显式配置后继续保留 Git 的 XDG 默认规则。
     let local_attributes = fixture.join("repository.attributes");
@@ -3323,7 +3319,7 @@ fn workspace_if_revision_requires_lowercase_sha256() {
         assert_eq!(
             requested_revision(&json!({"ifRevision": invalid}))
                 .unwrap_err()
-                .code,
+                .status_code(),
             400
         );
     }
@@ -3400,9 +3396,7 @@ fn workspace_raster_mime_and_svg_preview_are_restricted() {
         )
         .is_some()
     );
-    assert!(
-        svg_preview_bytes("unsafe.svg", br#"<svg><script>alert(1)</script></svg>"#).is_none()
-    );
+    assert!(svg_preview_bytes("unsafe.svg", br#"<svg><script>alert(1)</script></svg>"#).is_none());
     assert!(
         svg_preview_bytes(
             "unsafe.svg",
@@ -3427,7 +3421,10 @@ fn workspace_ico_preview_supports_png_and_dib_frames_and_rejects_corrupt_files()
     .unwrap();
     std::fs::write(root.join("app.ico"), &app_ico).unwrap();
     assert_eq!(raster_mime(&app_ico), Some("image/x-icon"));
-    assert_eq!(browser_file_mime("app.ico", &app_ico), ("image/x-icon", false));
+    assert_eq!(
+        browser_file_mime("app.ico", &app_ico),
+        ("image/x-icon", false)
+    );
     let mut f = File::open(root.join("app.ico")).unwrap();
     let caps = preview::probe_disk_file(&mut f, "app.ico").unwrap();
     assert!(caps.can_preview);
@@ -3481,15 +3478,26 @@ fn workspace_ico_preview_supports_png_and_dib_frames_and_rejects_corrupt_files()
 
     // 4. 拒绝损坏/伪造 ICO 与 .cur 光标头
     std::fs::write(root.join("fake.ico"), b"not an icon").unwrap();
-    assert_eq!(browser_file_mime("fake.ico", b"not an icon"), ("application/octet-stream", false));
+    assert_eq!(
+        browser_file_mime("fake.ico", b"not an icon"),
+        ("application/octet-stream", false)
+    );
     let mut ff = File::open(root.join("fake.ico")).unwrap();
-    assert!(!preview::probe_disk_file(&mut ff, "fake.ico").unwrap().can_preview);
+    assert!(
+        !preview::probe_disk_file(&mut ff, "fake.ico")
+            .unwrap()
+            .can_preview
+    );
 
     let mut oob_ico = dib_ico.clone();
     oob_ico[14..18].copy_from_slice(&9999u32.to_le_bytes());
     std::fs::write(root.join("oob.ico"), &oob_ico).unwrap();
     let mut of = File::open(root.join("oob.ico")).unwrap();
-    assert!(!preview::probe_disk_file(&mut of, "oob.ico").unwrap().can_preview);
+    assert!(
+        !preview::probe_disk_file(&mut of, "oob.ico")
+            .unwrap()
+            .can_preview
+    );
 
     let mut cur = dib_ico.clone();
     cur[2] = 2; // CUR
@@ -3598,14 +3606,16 @@ async fn workspace_git_empty_head_index_and_literal_paths() {
     assert!(output.success);
     let snapshot = parse_status(&output.bytes, output.truncated).unwrap();
     assert!(
-        snapshot.files.iter().any(|entry| entry.path == name
-            && entry.section == "staged"
-            && entry.status == "A")
+        snapshot
+            .files
+            .iter()
+            .any(|entry| entry.path == name && entry.section == "staged" && entry.status == "A")
     );
     assert!(
-        snapshot.files.iter().any(|entry| entry.path == name
-            && entry.section == "unstaged"
-            && entry.status == "M")
+        snapshot
+            .files
+            .iter()
+            .any(|entry| entry.path == name && entry.section == "unstaged" && entry.status == "M")
     );
     let output = git_unchecked(
         &root,
@@ -3637,9 +3647,10 @@ async fn workspace_git_empty_head_index_and_literal_paths() {
     .unwrap();
     let snapshot = parse_status(&output.bytes, output.truncated).unwrap();
     assert!(
-        snapshot.files.iter().any(|entry| entry.path == name
-            && entry.section == "unstaged"
-            && entry.status == "D")
+        snapshot
+            .files
+            .iter()
+            .any(|entry| entry.path == name && entry.section == "unstaged" && entry.status == "D")
     );
 }
 
@@ -3855,7 +3866,11 @@ fn workspace_symlinks_and_directory_preview_follow_allowed_targets_and_block_uns
     assert_eq!(dir_preview["kind"], "directory");
     assert_eq!(dir_preview["format"], "目录");
     assert_eq!(dir_preview["count"], 2);
-    assert!(dir_preview["fileVersion"].as_str().is_some_and(|v| v.len() == 64));
+    assert!(
+        dir_preview["fileVersion"]
+            .as_str()
+            .is_some_and(|v| v.len() == 64)
+    );
     let legacy_dir = project_file_content(&root, "docs").unwrap();
     assert_eq!(legacy_dir["kind"], "directory");
     assert_eq!(legacy_dir["count"], 2);
@@ -3872,7 +3887,11 @@ fn workspace_symlinks_and_directory_preview_follow_allowed_targets_and_block_uns
         symlink(external.join("shared-dir"), root.join("link-dir")).unwrap();
         symlink(root.join("docs"), root.join("link-loop-dir")).unwrap();
         symlink(root.join(".git/config"), root.join("link-git-config")).unwrap();
-        symlink(external.join("does-not-exist.txt"), root.join("link-broken.txt")).unwrap();
+        symlink(
+            external.join("does-not-exist.txt"),
+            root.join("link-broken.txt"),
+        )
+        .unwrap();
         // 在外部共享目录内构造指向项目根的循环链接，验证 project_search 防环不死循环。
         symlink(&root, external.join("shared-dir/back-to-root")).unwrap();
 
@@ -3959,10 +3978,7 @@ fn workspace_symlinks_and_directory_preview_follow_allowed_targets_and_block_uns
         assert!(harness_file_target(&[logical_harness_root], &drill_target).is_ok());
 
         // 6. 指向 .git 的符号链接仍严格 403，断链返回 404。
-        assert_eq!(
-            open_local(&root, "link-git-config").unwrap_err().code,
-            403
-        );
+        assert_eq!(open_local(&root, "link-git-config").unwrap_err().code, 403);
         assert_eq!(
             preview::inspect_default_for_test(&root, "link-git-config", true)
                 .unwrap_err()
@@ -4026,8 +4042,7 @@ fn workspace_symlinks_and_directory_preview_follow_allowed_targets_and_block_uns
             assert_eq!(linked_dir_preview["kind"], "directory");
 
             let linked_child =
-                preview::inspect_default_for_test(&root, "link-dir/inner/deep.txt", true)
-                    .unwrap();
+                preview::inspect_default_for_test(&root, "link-dir/inner/deep.txt", true).unwrap();
             assert_eq!(linked_child["kind"], "text");
             assert_eq!(linked_child["text"], "deep text");
             assert!(open_in_file_path(&root, "link-dir/inner/deep.txt").is_ok());
@@ -4083,7 +4098,9 @@ fn workspace_symlinks_and_directory_preview_follow_allowed_targets_and_block_uns
                 .expect("missing link-git-dir");
             assert_eq!(git_entry["kind"], "unsupported");
             assert_eq!(
-                open_local(&root, "link-git-dir/config").unwrap_err().code,
+                open_local(&root, "link-git-dir/config")
+                    .unwrap_err()
+                    .status_code(),
                 403
             );
             let _ = std::fs::remove_dir(&link_git);
@@ -4097,7 +4114,11 @@ fn workspace_symlinks_and_directory_preview_follow_allowed_targets_and_block_uns
     assert_eq!(resolved_doc.relative(), "docs/readme.md");
     assert_eq!(
         resolved_doc.physical_path(),
-        Some(std::fs::canonicalize(root.join("docs/readme.md")).unwrap().as_path())
+        Some(
+            std::fs::canonicalize(root.join("docs/readme.md"))
+                .unwrap()
+                .as_path()
+        )
     );
     assert_eq!(
         resolve_branch_dir(&root, "docs/readme.md", false),
@@ -4256,7 +4277,7 @@ async fn workspace_live_reads_keep_content_versions_and_recheck_authorization() 
         )
         .await
         .unwrap_err()
-        .code,
+        .status_code(),
         409
     );
     let moved = fixture_response_json(
@@ -4271,7 +4292,7 @@ async fn workspace_live_reads_keep_content_versions_and_recheck_authorization() 
         change(State(state), headers, Json(detail_query))
             .await
             .unwrap_err()
-            .code,
+            .status_code(),
         401
     );
 }
@@ -4544,7 +4565,7 @@ async fn workspace_conditional_handlers_still_validate_resource_and_authorizatio
             changes(State(state.clone()), headers.clone(), Json(request))
                 .await
                 .unwrap_err()
-                .code,
+                .status_code(),
             400
         );
         let mut request = conditional_detail.clone();
@@ -4553,7 +4574,7 @@ async fn workspace_conditional_handlers_still_validate_resource_and_authorizatio
             change(State(state.clone()), headers.clone(), Json(request))
                 .await
                 .unwrap_err()
-                .code,
+                .status_code(),
             400
         );
     }
@@ -4563,7 +4584,7 @@ async fn workspace_conditional_handlers_still_validate_resource_and_authorizatio
         change(State(state.clone()), headers.clone(), Json(injected))
             .await
             .unwrap_err()
-            .code,
+            .status_code(),
         400
     );
     std::fs::remove_file(repo.root.join("notes.txt")).unwrap();
@@ -4575,7 +4596,7 @@ async fn workspace_conditional_handlers_still_validate_resource_and_authorizatio
         )
         .await
         .unwrap_err()
-        .code,
+        .status_code(),
         409
     );
     fixture.close().unwrap();
@@ -4587,7 +4608,7 @@ async fn workspace_conditional_handlers_still_validate_resource_and_authorizatio
         )
         .await
         .unwrap_err()
-        .code,
+        .status_code(),
         404
     );
     state.controller.auth.lock().await.devices.clear();
@@ -4599,14 +4620,14 @@ async fn workspace_conditional_handlers_still_validate_resource_and_authorizatio
         )
         .await
         .unwrap_err()
-        .code,
+        .status_code(),
         401
     );
     assert_eq!(
         change(State(state), headers, Json(conditional_detail))
             .await
             .unwrap_err()
-            .code,
+            .status_code(),
         401
     );
 }
@@ -4681,8 +4702,7 @@ fn dubious_ownership_detection_distinguishes_ownership_from_non_git() {
 
     let non_git = GitOutput {
         bytes: Vec::new(),
-        stderr: b"fatal: not a git repository (or any of the parent directories): .git\n"
-            .to_vec(),
+        stderr: b"fatal: not a git repository (or any of the parent directories): .git\n".to_vec(),
         success: false,
         exit_code: Some(128),
         truncated: false,
@@ -4934,14 +4954,11 @@ fn ui005_probe_disk_capabilities_distinguishes_formats_sizes_and_content() {
     let root = std::fs::canonicalize(dir.path()).unwrap();
     // 最小合法 1×1 PNG
     let valid_png: &[u8] = &[
-        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A,
-        0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D', b'R',
-        0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
-        0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53, 0xDE,
-        0x00, 0x00, 0x00, 0x0C, b'I', b'D', b'A', b'T',
-        0x08, 0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00,
-        0x18, 0xDD, 0x8D, 0xB4,
-        0x00, 0x00, 0x00, 0x00, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82,
+        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D',
+        b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90,
+        0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, b'I', b'D', b'A', b'T', 0x08, 0xD7, 0x63, 0xF8,
+        0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D, 0xB4, 0x00, 0x00, 0x00,
+        0x00, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82,
     ];
     let valid_zip = office_fixture(&[("hello.txt", "world")]);
     let valid_xlsx = office_fixture(&[
@@ -5030,7 +5047,11 @@ fn ui005_probe_disk_capabilities_distinguishes_formats_sizes_and_content() {
     std::fs::write(root.join("huge.docx"), &huge_docx).unwrap();
     std::fs::write(root.join("bundle.zip"), &valid_zip).unwrap();
     std::fs::write(root.join("bad.zip"), b"broken zip").unwrap();
-    std::fs::write(root.join("demo.mp4"), b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00").unwrap();
+    std::fs::write(
+        root.join("demo.mp4"),
+        b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00",
+    )
+    .unwrap();
     std::fs::write(root.join("utf8.csv"), "a,b\n1,2\n").unwrap();
     let mut gbk_csv = vec![b'a'; 4100];
     gbk_csv.extend_from_slice(&[0xD6, 0xD0, 0xCE, 0xC4]); // 4 KiB 之后出现非法 UTF-8 (GBK)
@@ -5053,11 +5074,20 @@ fn ui005_probe_disk_capabilities_distinguishes_formats_sizes_and_content() {
 
     let ansi_log = probe("build.log");
     assert_eq!(ansi_log["canPreview"], true, "含 ANSI ESC 的 .log 应可预览");
-    assert_eq!(ansi_log["openInCategory"], "text", "含 ANSI ESC 的 .log 应归为文本类");
+    assert_eq!(
+        ansi_log["openInCategory"], "text",
+        "含 ANSI ESC 的 .log 应归为文本类"
+    );
 
     let big_log = probe("big_ansi.log");
-    assert_eq!(big_log["canPreview"], true, "> 4 MiB 含 ANSI ESC 的 .log 应与小日志一致可预览");
-    assert_eq!(big_log["openInCategory"], "text", "> 4 MiB 含 ANSI ESC 的 .log 应归为文本类");
+    assert_eq!(
+        big_log["canPreview"], true,
+        "> 4 MiB 含 ANSI ESC 的 .log 应与小日志一致可预览"
+    );
+    assert_eq!(
+        big_log["openInCategory"], "text",
+        "> 4 MiB 含 ANSI ESC 的 .log 应归为文本类"
+    );
 
     let html = probe("index.html");
     assert_eq!(html["canPreview"], true);
@@ -5066,20 +5096,52 @@ fn ui005_probe_disk_capabilities_distinguishes_formats_sizes_and_content() {
     assert_eq!(html["openInCategory"], "text");
 
     let u16_html = probe("utf16.html");
-    assert_eq!(u16_html["canPreview"], false, "<= 4 MiB UTF-16 HTML 暂不在线源码预览，与 file_content_from_side 一致");
-    assert_eq!(u16_html["canOpenBrowserDesktop"], true, "UTF-16 BOM HTML 允许浏览器打开");
-    assert_eq!(u16_html["openInCategory"], "text", "UTF-16 BOM HTML 归为文本编辑器类");
+    assert_eq!(
+        u16_html["canPreview"], false,
+        "<= 4 MiB UTF-16 HTML 暂不在线源码预览，与 file_content_from_side 一致"
+    );
+    assert_eq!(
+        u16_html["canOpenBrowserDesktop"], true,
+        "UTF-16 BOM HTML 允许浏览器打开"
+    );
+    assert_eq!(
+        u16_html["openInCategory"], "text",
+        "UTF-16 BOM HTML 归为文本编辑器类"
+    );
 
     let ext_webp_caps = probe("photo_exif.webp");
-    assert_eq!(ext_webp_caps["canPreview"], true, "> 256 KiB 含 EXIF 的 Extended WebP 应可预览");
+    assert_eq!(
+        ext_webp_caps["canPreview"], true,
+        "> 256 KiB 含 EXIF 的 Extended WebP 应可预览"
+    );
     assert_eq!(ext_webp_caps["canOpenBrowserDesktop"], true);
     assert_eq!(ext_webp_caps["canOpenBrowserAndroid"], true);
-    assert_eq!(probe("bad_vp8l_size.webp")["canPreview"], false, "chunk_size=0 的畸形 VP8L 须拒判");
-    assert_eq!(probe("bad_vp8l_ver.webp")["canPreview"], false, "version_number!=0 的畸形 VP8L 须拒判");
+    assert_eq!(
+        probe("bad_vp8l_size.webp")["canPreview"],
+        false,
+        "chunk_size=0 的畸形 VP8L 须拒判"
+    );
+    assert_eq!(
+        probe("bad_vp8l_ver.webp")["canPreview"],
+        false,
+        "version_number!=0 的畸形 VP8L 须拒判"
+    );
 
-    assert_eq!(probe("nul.csv")["canPreview"], false, "含 NUL 的 CSV 不可预览");
-    assert_eq!(probe("nul.csv")["openInCategory"], "nonText", "含 NUL 的 CSV 不归为文本类");
-    assert_eq!(probe("nul.svg")["canPreview"], false, "含 NUL 的 SVG 不可预览");
+    assert_eq!(
+        probe("nul.csv")["canPreview"],
+        false,
+        "含 NUL 的 CSV 不可预览"
+    );
+    assert_eq!(
+        probe("nul.csv")["openInCategory"],
+        "nonText",
+        "含 NUL 的 CSV 不归为文本类"
+    );
+    assert_eq!(
+        probe("nul.svg")["canPreview"],
+        false,
+        "含 NUL 的 SVG 不可预览"
+    );
     assert_eq!(probe("nul.svg")["canOpenBrowserDesktop"], false);
 
     let ok_png = probe("ok.png");
@@ -5095,25 +5157,46 @@ fn ui005_probe_disk_capabilities_distinguishes_formats_sizes_and_content() {
 
     let camera_png = probe("camera.png");
     assert_eq!(camera_png["canPreview"], false, "超 16MP 图片内置解码受限");
-    assert_eq!(camera_png["canOpenBrowserDesktop"], true, "超 16MP 真图仍允许桌面浏览器打开");
-    assert_eq!(camera_png["canOpenBrowserAndroid"], true, "超 16MP 但 <= 4 MiB 真图仍允许 Android 浏览器打开");
+    assert_eq!(
+        camera_png["canOpenBrowserDesktop"], true,
+        "超 16MP 真图仍允许桌面浏览器打开"
+    );
+    assert_eq!(
+        camera_png["canOpenBrowserAndroid"], true,
+        "超 16MP 但 <= 4 MiB 真图仍允许 Android 浏览器打开"
+    );
 
     let png_txt = probe("png_as_txt.txt");
     assert_eq!(png_txt["canPreview"], true);
-    assert_eq!(png_txt["canOpenBrowserDesktop"], false, "非图片后缀桌面 file:// 不误开放浏览器打开");
-    assert_eq!(png_txt["canOpenBrowserAndroid"], true, "Android 按签名下发 image/png");
+    assert_eq!(
+        png_txt["canOpenBrowserDesktop"], false,
+        "非图片后缀桌面 file:// 不误开放浏览器打开"
+    );
+    assert_eq!(
+        png_txt["canOpenBrowserAndroid"], true,
+        "Android 按签名下发 image/png"
+    );
 
     let png_svg = probe("png_as_svg.svg");
-    assert_eq!(png_svg["canPreview"], true, "PNG 内容 + .svg 后缀与 inspect() 顺序对齐");
+    assert_eq!(
+        png_svg["canPreview"], true,
+        "PNG 内容 + .svg 后缀与 inspect() 顺序对齐"
+    );
 
     let png_mp4 = probe("png_as_mp4.mp4");
-    assert_eq!(png_mp4["canPreview"], false, "媒体扩展名优先于位图签名，与 inspect() 顺序对齐");
+    assert_eq!(
+        png_mp4["canPreview"], false,
+        "媒体扩展名优先于位图签名，与 inspect() 顺序对齐"
+    );
     assert_eq!(png_mp4["canOpenBrowserDesktop"], false);
 
     let over_png = probe("big.png");
     assert_eq!(over_png["canPreview"], true);
     assert_eq!(over_png["canOpenBrowserDesktop"], true);
-    assert_eq!(over_png["canOpenBrowserAndroid"], false, "Android 超过 4 MiB 隐藏浏览器打开");
+    assert_eq!(
+        over_png["canOpenBrowserAndroid"], false,
+        "Android 超过 4 MiB 隐藏浏览器打开"
+    );
 
     let safe_svg = probe("safe.svg");
     assert_eq!(safe_svg["canPreview"], true);
@@ -5130,7 +5213,10 @@ fn ui005_probe_disk_capabilities_distinguishes_formats_sizes_and_content() {
     let pdf = probe("spec.pdf");
     assert_eq!(pdf["canPreview"], true);
     assert_eq!(pdf["canOpenBrowserDesktop"], true);
-    assert_eq!(pdf["canOpenBrowserAndroid"], false, "Android WebView 不支持内联 PDF");
+    assert_eq!(
+        pdf["canOpenBrowserAndroid"], false,
+        "Android WebView 不支持内联 PDF"
+    );
     assert_eq!(pdf["openInCategory"], "nonText");
 
     let bad_pdf = probe("bad.pdf");
@@ -5143,14 +5229,29 @@ fn ui005_probe_disk_capabilities_distinguishes_formats_sizes_and_content() {
     assert_eq!(xlsx["openInCategory"], "nonText");
 
     let fake_xlsx_caps = probe("fake.xlsx");
-    assert_eq!(fake_xlsx_caps["canPreview"], false, "缺少 _rels/.rels 的伪装 xlsx 应隐藏预览");
-    assert_eq!(probe("huge.docx")["canPreview"], false, "单成员解压超 16 MiB 的 docx 应隐藏预览");
+    assert_eq!(
+        fake_xlsx_caps["canPreview"], false,
+        "缺少 _rels/.rels 的伪装 xlsx 应隐藏预览"
+    );
+    assert_eq!(
+        probe("huge.docx")["canPreview"],
+        false,
+        "单成员解压超 16 MiB 的 docx 应隐藏预览"
+    );
 
     let utf8_csv = probe("utf8.csv");
     assert_eq!(utf8_csv["canPreview"], true);
     assert_eq!(utf8_csv["openInCategory"], "text");
-    assert_eq!(probe("gbk.csv")["canPreview"], false, "4 KiB 后出现非 UTF-8 的 GBK CSV 应隐藏预览");
-    assert_eq!(probe("bad_utf16.csv")["canPreview"], false, "奇数长度坏 UTF-16 CSV 应隐藏预览");
+    assert_eq!(
+        probe("gbk.csv")["canPreview"],
+        false,
+        "4 KiB 后出现非 UTF-8 的 GBK CSV 应隐藏预览"
+    );
+    assert_eq!(
+        probe("bad_utf16.csv")["canPreview"],
+        false,
+        "奇数长度坏 UTF-16 CSV 应隐藏预览"
+    );
 
     let zip = probe("bundle.zip");
     assert_eq!(zip["canPreview"], true);
@@ -5194,14 +5295,11 @@ async fn ui005_change_can_preview_separates_git_diff_from_disk_presence() {
     let (_fixture, _state, repo) = fixture_repo().await;
     let root = &repo.root;
     let valid_png: &[u8] = &[
-        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A,
-        0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D', b'R',
-        0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
-        0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53, 0xDE,
-        0x00, 0x00, 0x00, 0x0C, b'I', b'D', b'A', b'T',
-        0x08, 0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00,
-        0x18, 0xDD, 0x8D, 0xB4,
-        0x00, 0x00, 0x00, 0x00, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82,
+        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D',
+        b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90,
+        0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, b'I', b'D', b'A', b'T', 0x08, 0xD7, 0x63, 0xF8,
+        0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D, 0xB4, 0x00, 0x00, 0x00,
+        0x00, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82,
     ];
     let valid_xlsx = office_fixture(&[
         ("_rels/.rels", "<Relationships/>"),
@@ -5253,14 +5351,23 @@ async fn ui005_change_can_preview_separates_git_diff_from_disk_presence() {
     std::fs::remove_file(root.join("removed.ts")).unwrap();
     std::fs::remove_file(root.join("removed.bin")).unwrap();
 
-    assert_eq!(repo.change_can_preview("code.ts", "unstaged").await.unwrap(), true);
     assert_eq!(
-        repo.change_can_preview("icon.svg", "unstaged").await.unwrap(),
+        repo.change_can_preview("code.ts", "unstaged")
+            .await
+            .unwrap(),
+        true
+    );
+    assert_eq!(
+        repo.change_can_preview("icon.svg", "unstaged")
+            .await
+            .unwrap(),
         false,
         "SVG 一侧超过 4 MiB 时变更差异预览应返回 false"
     );
     assert_eq!(
-        repo.change_can_preview("sheet.xlsx", "untracked").await.unwrap(),
+        repo.change_can_preview("sheet.xlsx", "untracked")
+            .await
+            .unwrap(),
         false,
         "变更列表对 Office 二进制不提供差异预览"
     );
@@ -5270,7 +5377,9 @@ async fn ui005_change_can_preview_separates_git_diff_from_disk_presence() {
         "同一 Office 文件在文件列表中仍可预览"
     );
     assert_eq!(
-        repo.change_can_preview("removed.ts", "unstaged").await.unwrap(),
+        repo.change_can_preview("removed.ts", "unstaged")
+            .await
+            .unwrap(),
         true,
         "已删除文本变更仍可预览 Git 旧侧差异"
     );
@@ -5280,7 +5389,9 @@ async fn ui005_change_can_preview_separates_git_diff_from_disk_presence() {
         "已删除文本变更磁盘原件不存在，隐藏 Explorer 与打开方式"
     );
     assert_eq!(
-        repo.change_can_preview("removed.bin", "unstaged").await.unwrap(),
+        repo.change_can_preview("removed.bin", "unstaged")
+            .await
+            .unwrap(),
         false,
         "已删除二进制变更不可预览"
     );
@@ -5300,7 +5411,10 @@ async fn ui005_change_can_preview_separates_git_diff_from_disk_presence() {
         )
         .await
         .unwrap();
-        assert_eq!(res["ok"], true, "{bad_path} 应返回 200 空能力避免前端兜底亮出菜单");
+        assert_eq!(
+            res["ok"], true,
+            "{bad_path} 应返回 200 空能力避免前端兜底亮出菜单"
+        );
         assert_eq!(res["exists"], false, "{bad_path}");
         assert_eq!(res["canPreview"], false, "{bad_path}");
         assert_eq!(res["canOpenBrowserDesktop"], false, "{bad_path}");
@@ -5323,8 +5437,7 @@ async fn ui005_change_can_preview_separates_git_diff_from_disk_presence() {
     .unwrap();
     assert_eq!(project_html["canOpenBrowserDesktop"], true);
     assert_eq!(
-        project_html["canOpenBrowserAndroid"],
-        false,
+        project_html["canOpenBrowserAndroid"], false,
         "新建页无 threadId 必须声明 canOpenBrowserAndroid=false"
     );
     let bad_param = file_capabilities_value(
@@ -5334,7 +5447,11 @@ async fn ui005_change_can_preview_separates_git_diff_from_disk_presence() {
     )
     .await
     .unwrap_err();
-    assert_eq!(bad_param.code, 400, "kind=file 不应接受 section 参数");
+    assert_eq!(
+        bad_param.status_code(),
+        400,
+        "kind=file 不应接受 section 参数"
+    );
     let missing_identity = file_capabilities_value(
         &web_state,
         device.clone(),
@@ -5342,7 +5459,11 @@ async fn ui005_change_can_preview_separates_git_diff_from_disk_presence() {
     )
     .await
     .unwrap_err();
-    assert_eq!(missing_identity.code, 400, "缺失 threadId/projectId 时须先于路径校验返回 400");
+    assert_eq!(
+        missing_identity.status_code(),
+        400,
+        "缺失 threadId/projectId 时须先于路径校验返回 400"
+    );
 
     // 核验 pathBase="cwd"：支持 file-capabilities 以会话 cwd 为基准解析相对路径，拒绝非法值与 kind="change" 混用
     let sub_dir = root.join("packages").join("app");
@@ -5370,7 +5491,11 @@ async fn ui005_change_can_preview_separates_git_diff_from_disk_presence() {
     )
     .await
     .unwrap_err();
-    assert_eq!(escaped.code, 400, "pathBase=cwd 仍须拒绝 .. 路径穿越");
+    assert_eq!(
+        escaped.status_code(),
+        400,
+        "pathBase=cwd 仍须拒绝 .. 路径穿越"
+    );
     let cwd_caps = file_capabilities_value(
         &web_state,
         device.clone(),
@@ -5397,7 +5522,7 @@ async fn ui005_change_can_preview_separates_git_diff_from_disk_presence() {
     )
     .await
     .unwrap_err();
-    assert_eq!(bad_base.code, 400, "未知 pathBase 须返回 400");
+    assert_eq!(bad_base.status_code(), 400, "未知 pathBase 须返回 400");
     let change_with_base = file_capabilities_value(
         &web_state,
         device,
@@ -5405,7 +5530,11 @@ async fn ui005_change_can_preview_separates_git_diff_from_disk_presence() {
     )
     .await
     .unwrap_err();
-    assert_eq!(change_with_base.code, 400, "kind=change 不应接受 pathBase");
+    assert_eq!(
+        change_with_base.status_code(),
+        400,
+        "kind=change 不应接受 pathBase"
+    );
 }
 
 #[test]
@@ -5413,14 +5542,11 @@ fn ui005_probe_and_inspect_agree_across_disk_formats() {
     let dir = fixture_dir();
     let root = std::fs::canonicalize(dir.path()).unwrap();
     let valid_png: &[u8] = &[
-        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A,
-        0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D', b'R',
-        0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
-        0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53, 0xDE,
-        0x00, 0x00, 0x00, 0x0C, b'I', b'D', b'A', b'T',
-        0x08, 0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00,
-        0x18, 0xDD, 0x8D, 0xB4,
-        0x00, 0x00, 0x00, 0x00, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82,
+        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D',
+        b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90,
+        0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, b'I', b'D', b'A', b'T', 0x08, 0xD7, 0x63, 0xF8,
+        0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D, 0xB4, 0x00, 0x00, 0x00,
+        0x00, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82,
     ];
     let mut highres_png = valid_png.to_vec();
     highres_png[16..20].copy_from_slice(&5000u32.to_be_bytes());
@@ -5467,9 +5593,18 @@ fn ui005_probe_and_inspect_agree_across_disk_formats() {
         ("png_as_txt.txt", valid_png),
         ("png_as_svg.svg", valid_png),
         ("png_as_mp4.mp4", valid_png),
-        ("safe.svg", br#"<svg xmlns="http://www.w3.org/2000/svg"><rect width="1" height="1"/></svg>"#),
-        ("xss.svg", br#"<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>"#),
-        ("nul.svg", b"<svg xmlns=\"http://www.w3.org/2000/svg\">\x00</svg>"),
+        (
+            "safe.svg",
+            br#"<svg xmlns="http://www.w3.org/2000/svg"><rect width="1" height="1"/></svg>"#,
+        ),
+        (
+            "xss.svg",
+            br#"<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>"#,
+        ),
+        (
+            "nul.svg",
+            b"<svg xmlns=\"http://www.w3.org/2000/svg\">\x00</svg>",
+        ),
         ("bad.pdf", b"not a pdf"),
         ("bundle.zip", &valid_zip),
         ("bad.zip", b"broken zip"),
@@ -5492,8 +5627,7 @@ fn ui005_probe_and_inspect_agree_across_disk_formats() {
         let inspect_can_preview = match inspected {
             Ok(value) => {
                 let kind = value["kind"].as_str().unwrap_or("unsupported");
-                !matches!(kind, "unsupported" | "binary")
-                    || value["tableTextAvailable"] == true
+                !matches!(kind, "unsupported" | "binary") || value["tableTextAvailable"] == true
             }
             Err(_) => false,
         };
@@ -5558,9 +5692,14 @@ async fn ui005_p0_svg_xml_sandbox_csp_media_path_base_and_root_paths() {
         r#"<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>"#,
     )
     .unwrap();
-    assert!(local_browser_file_url(root, "safe.svg").is_ok(), "安全 SVG 允许桌面浏览器打开");
+    assert!(
+        local_browser_file_url(root, "safe.svg").is_ok(),
+        "安全 SVG 允许桌面浏览器打开"
+    );
     assert_eq!(
-        local_browser_file_url(root, "unsafe.svg").unwrap_err().code,
+        local_browser_file_url(root, "unsafe.svg")
+            .unwrap_err()
+            .status_code(),
         422,
         "local_browser_file_url 须在服务端二次拦截含脚本的不安全 SVG"
     );
@@ -5569,7 +5708,10 @@ async fn ui005_p0_svg_xml_sandbox_csp_media_path_base_and_root_paths() {
         r#"<html xmlns="http://www.w3.org/1999/xhtml"><script src="pwn.js"/></html>"#,
     )
     .unwrap();
-    for (file, expected_mime) in [("safe.svg", "image/svg+xml"), ("doc.xml", "application/xml; charset=utf-8")] {
+    for (file, expected_mime) in [
+        ("safe.svg", "image/svg+xml"),
+        ("doc.xml", "application/xml; charset=utf-8"),
+    ] {
         let resp = view(
             State(state.clone()),
             headers.clone(),
@@ -5582,22 +5724,28 @@ async fn ui005_p0_svg_xml_sandbox_csp_media_path_base_and_root_paths() {
         let csp = resp.headers()[header::CONTENT_SECURITY_POLICY]
             .to_str()
             .unwrap();
-        assert!(csp.starts_with("sandbox;"), "{file} 必须返回 sandbox CSP: {csp}");
-        assert!(!csp.contains("allow-scripts"), "{file} 严禁 allow-scripts: {csp}");
-        assert!(!csp.contains("allow-same-origin"), "{file} 严禁 allow-same-origin: {csp}");
+        assert!(
+            csp.starts_with("sandbox;"),
+            "{file} 必须返回 sandbox CSP: {csp}"
+        );
+        assert!(
+            !csp.contains("allow-scripts"),
+            "{file} 严禁 allow-scripts: {csp}"
+        );
+        assert!(
+            !csp.contains("allow-same-origin"),
+            "{file} 严禁 allow-same-origin: {csp}"
+        );
         assert!(!csp.contains("script-src"), "{file} 严禁 script-src: {csp}");
     }
 
     // 3. P1：带 pathBase="cwd" 预览光栅图并回查注册的 media 资源不返 400/409
     let valid_png: &[u8] = &[
-        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A,
-        0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D', b'R',
-        0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
-        0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53, 0xDE,
-        0x00, 0x00, 0x00, 0x0C, b'I', b'D', b'A', b'T',
-        0x08, 0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00,
-        0x18, 0xDD, 0x8D, 0xB4,
-        0x00, 0x00, 0x00, 0x00, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82,
+        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D',
+        b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90,
+        0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, b'I', b'D', b'A', b'T', 0x08, 0xD7, 0x63, 0xF8,
+        0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D, 0xB4, 0x00, 0x00, 0x00,
+        0x00, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82,
     ];
     std::fs::write(root.join("shot.png"), valid_png).unwrap();
     let preview_png = preview::read_value(
@@ -5610,7 +5758,10 @@ async fn ui005_p0_svg_xml_sandbox_csp_media_path_base_and_root_paths() {
     assert_eq!(preview_png["ok"], true);
     assert_eq!(preview_png["kind"], "picture");
     let resource = preview_png["resource"].as_str().unwrap();
-    let media_id = resource.strip_prefix("/api/workspace/media/").unwrap().to_owned();
+    let media_id = resource
+        .strip_prefix("/api/workspace/media/")
+        .unwrap()
+        .to_owned();
     let media_resp = preview::media::content(
         State(state.clone()),
         AxumPath(media_id),
@@ -5626,7 +5777,10 @@ async fn ui005_p0_svg_xml_sandbox_csp_media_path_base_and_root_paths() {
     {
         let drive_root = Path::new(r"\\?\E:\");
         let eff = resolve_relative_against_cwd(drive_root, "src/app.ts");
-        assert_eq!(project_relative_path(drive_root, &eff, false).unwrap(), "src/app.ts");
+        assert_eq!(
+            project_relative_path(drive_root, &eff, false).unwrap(),
+            "src/app.ts"
+        );
         let wsl_dollar_root = Path::new(r"\\wsl$\Ubuntu\home\alice\repo");
         let eff_wsl = resolve_relative_against_cwd(wsl_dollar_root, "src/main.rs");
         assert_eq!(
@@ -5643,7 +5797,10 @@ async fn ui005_p0_svg_xml_sandbox_csp_media_path_base_and_root_paths() {
     {
         let unix_root = Path::new("/");
         let eff = resolve_relative_against_cwd(unix_root, "src/app.ts");
-        assert_eq!(project_relative_path(unix_root, &eff, false).unwrap(), "src/app.ts");
+        assert_eq!(
+            project_relative_path(unix_root, &eff, false).unwrap(),
+            "src/app.ts"
+        );
     }
 }
 
@@ -5655,7 +5812,11 @@ async fn paths_exist_batch_checks_regular_files_and_rejects_escape_and_invalid_i
     std::fs::create_dir_all(root.join("packages").join("app")).unwrap();
     std::fs::write(root.join("src").join("app.ts"), "export const x = 1;\n").unwrap();
     std::fs::write(root.join("README.md"), "# readme\n").unwrap();
-    std::fs::write(root.join("packages").join("app").join("page.md"), "# page\n").unwrap();
+    std::fs::write(
+        root.join("packages").join("app").join("page.md"),
+        "# page\n",
+    )
+    .unwrap();
 
     let web_state = WebState {
         desktop: false,
@@ -5702,13 +5863,32 @@ async fn paths_exist_batch_checks_regular_files_and_rejects_escape_and_invalid_i
     assert_eq!(results["src/app.ts"], json!(true));
     assert_eq!(results["./README.md"], json!(true));
     assert_eq!(results[&abs_existing], json!(true));
-    assert_eq!(results[&outside_abs], json!(false), "工作区外真实存在的文件必须返回 false 不泄露存在性");
-    assert_eq!(results["../outside-secret-check.md"], json!(false), ".. 穿越到工作区外真实文件必须返回 false");
-    assert_eq!(results["antigravity.google/docs/changelog.md"], json!(false));
+    assert_eq!(
+        results[&outside_abs],
+        json!(false),
+        "工作区外真实存在的文件必须返回 false 不泄露存在性"
+    );
+    assert_eq!(
+        results["../outside-secret-check.md"],
+        json!(false),
+        ".. 穿越到工作区外真实文件必须返回 false"
+    );
+    assert_eq!(
+        results["antigravity.google/docs/changelog.md"],
+        json!(false)
+    );
     assert_eq!(results["path/to/missing.md"], json!(false));
     assert_eq!(results["src"], json!(false), "目录不应被当作可读文件");
-    assert_eq!(results[".git/config"], json!(false), ".git 内部路径必须返回 false");
-    assert_eq!(results["../outside.md"], json!(false), "越界路径在批量探测中返回 false 且不中断其他项");
+    assert_eq!(
+        results[".git/config"],
+        json!(false),
+        ".git 内部路径必须返回 false"
+    );
+    assert_eq!(
+        results["../outside.md"],
+        json!(false),
+        "越界路径在批量探测中返回 false 且不中断其他项"
+    );
 
     // projectId 身份与默认 pathBase="workspace" 查询
     let project_res = paths_exist_value(
@@ -5758,7 +5938,11 @@ async fn paths_exist_batch_checks_regular_files_and_rejects_escape_and_invalid_i
     assert!(cwd_needs, "含引擎绝对路径时须按需加载 harness_roots");
     assert_eq!(cwd_map["./page.md"], json!(true));
     assert_eq!(cwd_map["./README.md"], json!(false));
-    assert_eq!(cwd_map[&harness_abs], json!(true), "所属引擎目录内的绝对路径在工作区有效时应正常识别");
+    assert_eq!(
+        cwd_map[&harness_abs],
+        json!(true),
+        "所属引擎目录内的绝对路径在工作区有效时应正常识别"
+    );
     assert_eq!(cwd_map["1:foo/bar.md"], json!(false));
     assert_eq!(cwd_map["a:b/c.md"], json!(false));
     assert_eq!(cwd_map["C:config.toml"], json!(false));
@@ -5772,7 +5956,11 @@ async fn paths_exist_batch_checks_regular_files_and_rejects_escape_and_invalid_i
     assert!(is_absolute_workspace_path("/home/u/a.md"));
     let (_, colon_only_needs) = eval_batch(
         &sub_cwd,
-        vec!["1:foo/bar.md".into(), "a:b/c.md".into(), "C:config.toml".into()],
+        vec![
+            "1:foo/bar.md".into(),
+            "a:b/c.md".into(),
+            "C:config.toml".into(),
+        ],
         PathBase::WorkspaceRoot,
         vec![harness_dir.clone()],
     );
@@ -5786,7 +5974,11 @@ async fn paths_exist_batch_checks_regular_files_and_rejects_escape_and_invalid_i
     );
     assert!(!ws_needs);
     assert_eq!(ws_map["README.md"], json!(true));
-    assert_eq!(ws_map["config.toml"], json!(false), "相对路径绝不能越过工作区落入引擎目录");
+    assert_eq!(
+        ws_map["config.toml"],
+        json!(false),
+        "相对路径绝不能越过工作区落入引擎目录"
+    );
 
     // 引擎目录为符号链接/目录联接时，验证逻辑 raw_root 与 canonical_root 双向对齐 harness_file_target（不反向泄露 canonical 路径）
     #[cfg(unix)]
@@ -5801,7 +5993,11 @@ async fn paths_exist_batch_checks_regular_files_and_rejects_escape_and_invalid_i
                 vec![link_root.clone()],
             );
             assert_eq!(sym_map[&logical_file], json!(true), "逻辑引擎根路径须命中");
-            assert_eq!(sym_map[&harness_abs], json!(false), "绕过逻辑根的 canonical 目标路径须拒绝，与 harness_file_target 一致");
+            assert_eq!(
+                sym_map[&harness_abs],
+                json!(false),
+                "绕过逻辑根的 canonical 目标路径须拒绝，与 harness_file_target 一致"
+            );
             let _ = std::fs::remove_file(&link_root);
         }
     }
@@ -5967,7 +6163,12 @@ async fn mention_search_supports_empty_query_fuzzy_scoring_ignores_and_symlink_e
     .unwrap();
 
     // 提交初始文件后单独修改 src/main.rs，验证 Git 变更项在空查询优先排在最前
-    assert!(git_unchecked(root, &["add", "."], 16 * 1024).await.unwrap().success);
+    assert!(
+        git_unchecked(root, &["add", "."], 16 * 1024)
+            .await
+            .unwrap()
+            .success
+    );
     assert!(
         git_unchecked(
             root,
@@ -5986,8 +6187,11 @@ async fn mention_search_supports_empty_query_fuzzy_scoring_ignores_and_symlink_e
         .unwrap()
         .success
     );
-    std::fs::write(root.join("src").join("main.rs"), "fn main() { println!(\"changed\"); }\n")
-        .unwrap();
+    std::fs::write(
+        root.join("src").join("main.rs"),
+        "fn main() { println!(\"changed\"); }\n",
+    )
+    .unwrap();
 
     // 工作区外文件与指向工作区外的软链接不得出现在检索结果中
     let outside_file = root.parent().unwrap().join("mention-outside-secret.txt");
@@ -6031,7 +6235,9 @@ async fn mention_search_supports_empty_query_fuzzy_scoring_ignores_and_symlink_e
         "结果绝不能包含 .git / node_modules / 越界软链接: {items:?}"
     );
     // 顶层目录与文件应在未变更深层文件之前出现
-    let src_dir_idx = items.iter().position(|it| it["path"] == "src" && it["kind"] == "directory");
+    let src_dir_idx = items
+        .iter()
+        .position(|it| it["path"] == "src" && it["kind"] == "directory");
     let deep_file_idx = items
         .iter()
         .position(|it| it["path"] == "src/features/mention_picker.js");
@@ -6071,7 +6277,11 @@ async fn mention_search_supports_empty_query_fuzzy_scoring_ignores_and_symlink_e
     std::fs::create_dir_all(non_git.path().join("node_modules").join("a")).unwrap();
     std::fs::create_dir_all(non_git.path().join(".venv").join("lib")).unwrap();
     std::fs::write(non_git.path().join("src").join("app.rs"), "fn a() {}\n").unwrap();
-    std::fs::write(non_git.path().join("node_modules").join("a").join("x.js"), "").unwrap();
+    std::fs::write(
+        non_git.path().join("node_modules").join("a").join("x.js"),
+        "",
+    )
+    .unwrap();
     std::fs::write(non_git.path().join(".venv").join("lib").join("y.py"), "").unwrap();
     let cancelled = AtomicBool::new(false);
     let bfs_build = index_from_bfs_scan(
@@ -6084,7 +6294,11 @@ async fn mention_search_supports_empty_query_fuzzy_scoring_ignores_and_symlink_e
     let bfs_paths: Vec<&str> = bfs_build.entries.iter().map(|e| e.path.as_str()).collect();
     assert!(bfs_paths.contains(&"src"));
     assert!(bfs_paths.contains(&"src/app.rs"));
-    assert!(!bfs_paths.iter().any(|p| p.contains("node_modules") || p.contains(".venv")));
+    assert!(
+        !bfs_paths
+            .iter()
+            .any(|p| p.contains("node_modules") || p.contains(".venv"))
+    );
 
     // 4) resolve_strict_workspace_targets_batch 单次解析文件与目录并静默跳过不存在/越界项
     let mut batch_inputs = vec![
@@ -6097,13 +6311,10 @@ async fn mention_search_supports_empty_query_fuzzy_scoring_ignores_and_symlink_e
     if symlink_created {
         batch_inputs.push(("escape_link.txt".to_owned(), None));
     }
-    let batch_resolved = resolve_strict_workspace_targets_batch(
-        root.clone(),
-        batch_inputs,
-        &repo.authorization,
-    )
-    .await
-    .unwrap();
+    let batch_resolved =
+        resolve_strict_workspace_targets_batch(root.clone(), batch_inputs, &repo.authorization)
+            .await
+            .unwrap();
     let resolved_rels: Vec<&str> = batch_resolved.iter().map(|(r, _)| r.as_str()).collect();
     assert_eq!(resolved_rels, vec!["src/main.rs", "src/features"]);
 

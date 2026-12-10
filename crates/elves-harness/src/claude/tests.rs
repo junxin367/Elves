@@ -13,8 +13,12 @@ fn background_task_view_uses_server_time_and_keeps_missing_time_unknown() {
     assert_eq!(items[1]["elapsedMs"], 3500);
     assert!(items[2]["elapsedMs"].is_null());
     assert!(items[3]["elapsedMs"].is_null());
-    assert!(background_task_items(&json!({"sessionAlive":false}), 5000)
-        .as_array().unwrap().is_empty());
+    assert!(
+        background_task_items(&json!({"sessionAlive":false}), 5000)
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
     assert!(background_task_items(&json!({"sessionAlive":true}), 5000).is_null());
 }
 
@@ -532,8 +536,7 @@ async fn release_external_holders_reports_stubborn_processes_to_remote_and_local
     // 进程不肯退出：不报告成功，说明还剩几个，网页保留占用提示；远程设备和本机客户端得到同样的结果，
     // 读取器都收到了请求（不再按设备类型拒绝）。desktop_authorization 会清空设备表使远程授权失效，
     // 所以先用远程授权，再创建本机授权。
-    *service.test_holders.lock().unwrap() =
-        vec![json!({"pid":4242,"mine":false,"stubborn":true})];
+    *service.test_holders.lock().unwrap() = vec![json!({"pid":4242,"mine":false,"stubborn":true})];
     let failure = service
         .command("releaseExternalHolders", &json!({"threadId":c.id}), &remote)
         .await
@@ -581,13 +584,15 @@ async fn release_for_terminal_stops_only_an_idle_cli_and_waits_for_the_registrat
     )
     .await;
     let failure = service.release_for_terminal(&c.id).await.unwrap_err();
-    assert_eq!(failure.downcast_ref::<ApiError>().unwrap().code, 409);
+    assert_eq!(
+        failure.downcast_ref::<ApiError>().unwrap().status_code(),
+        409
+    );
     assert!(failure.to_string().contains("无法关闭占用"));
     assert_eq!(busy.lock().await.len(), 1);
 
     // 别的应用持有：不抢占，也不停止 Elves 自己的进程。
-    let idle =
-        scripted_process(&service, &c.id, json!({"shared_shutdown":{"stopped":true}})).await;
+    let idle = scripted_process(&service, &c.id, json!({"shared_shutdown":{"stopped":true}})).await;
     *service.test_holders.lock().unwrap() = vec![json!({"pid":4242,"mine":false})];
     let failure = service.release_for_terminal(&c.id).await.unwrap_err();
     assert_eq!(
@@ -672,8 +677,10 @@ async fn discovery_fixture_response(
                         .filter(|holder| !(own && holder["mine"] == true))
                         .collect();
                     if let Some(ids) = request["native_ids"].as_array() {
-                        Ok(json!({"externalWriters":ids.iter().filter_map(Value::as_str)
-                            .map(|id| (id.to_owned(), json!(!holders.is_empty()))).collect::<serde_json::Map<_, _>>()}))
+                        Ok(
+                            json!({"externalWriters":ids.iter().filter_map(Value::as_str)
+                            .map(|id| (id.to_owned(), json!(!holders.is_empty()))).collect::<serde_json::Map<_, _>>()}),
+                        )
                     } else {
                         Ok(json!({"holders":holders}))
                     }
@@ -682,10 +689,9 @@ async fn discovery_fixture_response(
                     // 假读取器的“关闭其他占用”：结束所有不属于本程序的持有者；标记 stubborn 的不肯退出，留在 remaining 里。
                     let service = weak.upgrade().unwrap();
                     let mut holders = service.test_holders.lock().unwrap();
-                    let (kept, released): (Vec<Value>, Vec<Value>) =
-                        holders.drain(..).partition(|holder| {
-                            holder["mine"] == true || holder["stubborn"] == true
-                        });
+                    let (kept, released): (Vec<Value>, Vec<Value>) = holders
+                        .drain(..)
+                        .partition(|holder| holder["mine"] == true || holder["stubborn"] == true);
                     let remaining: Vec<Value> = kept
                         .iter()
                         .filter(|holder| holder["mine"] != true)
@@ -755,8 +761,7 @@ async fn missing_native_history_clears_only_its_unread_and_preserves_the_read_fa
                 .await
                 .unwrap();
             let calls =
-                discovery_fixture_response(&service, json!([]), Err((code, message.into())))
-                    .await;
+                discovery_fixture_response(&service, json!([]), Err((code, message.into()))).await;
             let failure = match action {
                 "thread" => service.detail(&c.id).await.unwrap_err(),
                 _ => service
@@ -880,8 +885,11 @@ async fn missing_native_history_does_not_acknowledge_newer_replies_or_other_inst
 #[tokio::test]
 async fn native_discovery_from_empty_saved_state_reuses_projects_ids_and_deleted_tombstones() {
     let (directory, service, _) = fixture();
-    assert!(crate::storage::read_only(directory.path(), crate::storage::Domain::Claude)
-        .unwrap().is_none());
+    assert!(
+        crate::storage::read_only(directory.path(), crate::storage::Domain::Claude)
+            .unwrap()
+            .is_none()
+    );
     let config = WslConfig::default();
     let native = "38515c78-cbe6-4961-b5b0-6ee76e81876c";
     let cli = "00000000-0000-4000-8000-000000000001";
@@ -1319,23 +1327,41 @@ async fn claude_sidebar_projects_external_ownership_and_release_without_opening_
     let (_directory, service, mut c) = fixture();
     c.resumed = true;
     c.pinned = true;
-    service.saved.lock().await.conversations.insert(c.id.clone(), c.clone());
+    service
+        .saved
+        .lock()
+        .await
+        .conversations
+        .insert(c.id.clone(), c.clone());
     let calls = discovery_fixture(&service, json!([]), json!({})).await;
     for (holders, expected) in [
         (vec![json!({"pid":7,"mine":true})], false),
-        (vec![json!({"pid":7,"mine":true}), json!({"pid":4242,"mine":false})], true),
+        (
+            vec![
+                json!({"pid":7,"mine":true}),
+                json!({"pid":4242,"mine":false}),
+            ],
+            true,
+        ),
         (vec![], false),
     ] {
         *service.test_holders.lock().unwrap() = holders;
         let mut sidebar = json!({"recent":[],"pinnedThreads":[],
             "projects":[{"id":c.project_id,"threads":[]}]});
         service.merge_sidebar(&mut sidebar).await;
-        for row in [&sidebar["recent"][0], &sidebar["pinnedThreads"][0], &sidebar["projects"][0]["threads"][0]] {
+        for row in [
+            &sidebar["recent"][0],
+            &sidebar["pinnedThreads"][0],
+            &sidebar["projects"][0]["threads"][0],
+        ] {
             assert_eq!(row["externalWriter"], expected);
             assert_eq!(row["id"], c.id);
         }
     }
-    assert!(calls.lock().await.is_empty(), "列表占用检查不读历史、不启动或控制 CLI");
+    assert!(
+        calls.lock().await.is_empty(),
+        "列表占用检查不读历史、不启动或控制 CLI"
+    );
 }
 
 #[test]
@@ -1477,8 +1503,7 @@ fn absorbed_guidance_keeps_the_native_position_and_its_web_identity() {
 fn native_block_identity_keeps_distinct_text_and_reasoning_with_equal_prefixes() {
     for (kind, field) in [("text", "text"), ("thinking", "thinking")] {
         let mut turn = json!({"items":[]});
-        for (index, text) in [(0, "已完成"), (1, "已完成更多内容"), (2, "已完成")]
-        {
+        for (index, text) in [(0, "已完成"), (1, "已完成更多内容"), (2, "已完成")] {
             project_frame(
                 &mut turn,
                 &json!({"type":"assistant","apiBlockIndex":index,
@@ -1525,11 +1550,26 @@ fn claude_new_session_defaults_respect_explicit_effort_model_and_capabilities() 
     let catalog = json!({"defaultModel":"sol","defaultReasoningEffort":"max","data":[
         {"model":"sol","resolvedModel":"gpt-6.1-sol","supportedReasoningEfforts":[{"reasoningEffort":"high"},{"reasoningEffort":"max"}]},
         {"model":"other","supportedReasoningEfforts":[{"reasoningEffort":"high"}]}]});
-    assert_eq!(new_session_model_defaults(&json!({"prompt":"test"}), &catalog)["reasoningEffort"], "max");
-    assert_eq!(new_session_model_defaults(&json!({"model":"gpt-6.1-sol"}), &catalog)["reasoningEffort"], "max");
-    assert_eq!(new_session_model_defaults(&json!({"reasoningEffort":"high"}), &catalog)["reasoningEffort"], "high");
-    assert_eq!(new_session_model_defaults(&json!({"reasoningEffort":""}), &catalog)["reasoningEffort"], "");
-    assert!(new_session_model_defaults(&json!({"model":"other"}), &catalog)["reasoningEffort"].is_null());
+    assert_eq!(
+        new_session_model_defaults(&json!({"prompt":"test"}), &catalog)["reasoningEffort"],
+        "max"
+    );
+    assert_eq!(
+        new_session_model_defaults(&json!({"model":"gpt-6.1-sol"}), &catalog)["reasoningEffort"],
+        "max"
+    );
+    assert_eq!(
+        new_session_model_defaults(&json!({"reasoningEffort":"high"}), &catalog)["reasoningEffort"],
+        "high"
+    );
+    assert_eq!(
+        new_session_model_defaults(&json!({"reasoningEffort":""}), &catalog)["reasoningEffort"],
+        ""
+    );
+    assert!(
+        new_session_model_defaults(&json!({"model":"other"}), &catalog)["reasoningEffort"]
+            .is_null()
+    );
     let mut unsupported = catalog.clone();
     unsupported["defaultReasoningEffort"] = json!("ultra");
     assert!(new_session_model_defaults(&json!({}), &unsupported)["reasoningEffort"].is_null());
@@ -1537,7 +1577,10 @@ fn claude_new_session_defaults_respect_explicit_effort_model_and_capabilities() 
     c.model.clear();
     c.effort.clear();
     let initial = new_session_model_defaults(&json!({}), &catalog);
-    assert_eq!(model_selection(&c, &initial, &catalog).unwrap(), ("sol", "max"));
+    assert_eq!(
+        model_selection(&c, &initial, &catalog).unwrap(),
+        ("sol", "max")
+    );
 }
 
 #[test]
@@ -1637,8 +1680,7 @@ fn claude_native_dialogs_preserve_waiting_and_require_explicit_decisions() {
     let (_, _, mut c) = fixture();
     c.shared = true;
     c.model = "sonnet".into();
-    c.native_status =
-        json!({"tempo":"blocked","sessionStatus":"waiting","needs":"dialog open"});
+    c.native_status = json!({"tempo":"blocked","sessionStatus":"waiting","needs":"dialog open"});
     c.apply_native_settings(&json!({"model":"sonnet","changes":{"model":{
         "id":"change","requested":"opus","previous":"sonnet","state":"confirmation"
     }}}));
@@ -1683,8 +1725,7 @@ fn claude_native_dialogs_preserve_waiting_and_require_explicit_decisions() {
 fn claude_live_questions_share_question_cards_and_keep_all_questions() {
     let (_directory, _service, mut c) = fixture();
     c.shared = true;
-    c.native_status =
-        json!({"tempo":"blocked","sessionStatus":"waiting","needs":"input needed"});
+    c.native_status = json!({"tempo":"blocked","sessionStatus":"waiting","needs":"input needed"});
     assert_eq!(
         c.view()["status"],
         json!({"type":"waiting","activeFlags":["waitingOnUserInput"]})
@@ -1946,31 +1987,57 @@ async fn shared_unread_background_state_changes_remain_read_after_restart() {
         restored.conversation(&c.id).await.unwrap().unread,
         "新的后台任务完成通知仍须提示未读"
     );
-    restored.command("markRead", &json!({"threadId":c.id}), &auth).await.unwrap();
-    restored.change(|saved| {
-        let c = saved.conversations.get_mut(&c.id).unwrap();
-        for item in c.turns.iter_mut().flat_map(|turn| turn["items"].as_array_mut().into_iter().flatten()) {
-            for field in ["statusOnly", "ambient", "backgroundSummary"] {
-                item.as_object_mut().unwrap().remove(field);
+    restored
+        .command("markRead", &json!({"threadId":c.id}), &auth)
+        .await
+        .unwrap();
+    restored
+        .change(|saved| {
+            let c = saved.conversations.get_mut(&c.id).unwrap();
+            for item in c
+                .turns
+                .iter_mut()
+                .flat_map(|turn| turn["items"].as_array_mut().into_iter().flatten())
+            {
+                for field in ["statusOnly", "ambient", "backgroundSummary"] {
+                    item.as_object_mut().unwrap().remove(field);
+                }
             }
-        }
-        Ok(())
-    }).await.unwrap();
+            Ok(())
+        })
+        .await
+        .unwrap();
     let upgraded = Claude::new(directory.path()).unwrap();
-    upgraded.apply_shared_snapshot(&c.id, "upgraded", &frame, json!({}), true).await.unwrap();
+    upgraded
+        .apply_shared_snapshot(&c.id, "upgraded", &frame, json!({}), true)
+        .await
+        .unwrap();
     let read = upgraded.conversation(&c.id).await.unwrap();
-    assert!(!read.unread, "升级补齐已读任务通知的展示字段与原命令摘要不能回弹未读");
+    assert!(
+        !read.unread,
+        "升级补齐已读任务通知的展示字段与原命令摘要不能回弹未读"
+    );
     let mut continuation = read.turns.to_vec();
-    for item in continuation.iter_mut().flat_map(|turn| turn["items"].as_array_mut().into_iter().flatten())
-        .filter(|item| item["type"] == "claudeTaskNotification") {
+    for item in continuation
+        .iter_mut()
+        .flat_map(|turn| turn["items"].as_array_mut().into_iter().flatten())
+        .filter(|item| item["type"] == "claudeTaskNotification")
+    {
         item["type"] = json!("backgroundTaskContinuation");
     }
-    assert!(!shared_history_has_new_content(&read.turns, &continuation),
-        "同一已读通知改为续跑行不能变成新消息");
-    continuation.iter_mut().flat_map(|turn| turn["items"].as_array_mut().into_iter().flatten())
-        .find(|item| item["type"] == "backgroundTaskContinuation").unwrap()["summary"] = json!("新的后台结果");
-    assert!(shared_history_has_new_content(&read.turns, &continuation),
-        "真实新增摘要仍须提示未读");
+    assert!(
+        !shared_history_has_new_content(&read.turns, &continuation),
+        "同一已读通知改为续跑行不能变成新消息"
+    );
+    continuation
+        .iter_mut()
+        .flat_map(|turn| turn["items"].as_array_mut().into_iter().flatten())
+        .find(|item| item["type"] == "backgroundTaskContinuation")
+        .unwrap()["summary"] = json!("新的后台结果");
+    assert!(
+        shared_history_has_new_content(&read.turns, &continuation),
+        "真实新增摘要仍须提示未读"
+    );
 }
 
 #[tokio::test]
@@ -2081,7 +2148,11 @@ async fn shared_preview_survives_metadata_snapshots_without_persisting_or_revivi
         .push(json!({"id":"native-live-native-user",
             "type":"agentMessage","text":"legacy terminal fragment"}));
     let directory = tempfile::tempdir().unwrap();
-    std::fs::write(directory.path().join("remote-claude-sessions.json"), serde_json::to_vec(&legacy).unwrap()).unwrap();
+    std::fs::write(
+        directory.path().join("remote-claude-sessions.json"),
+        serde_json::to_vec(&legacy).unwrap(),
+    )
+    .unwrap();
     crate::storage_upgrade::migrate_fixture(directory.path()).unwrap();
     let reopened = Claude::new(directory.path())
         .unwrap()
@@ -2166,35 +2237,58 @@ async fn compaction_start_reaches_the_client_without_the_large_history_or_a_pend
     let mut rx = auth.controller.events.subscribe();
     c.shared = true;
     c.turns.clear();
-    service.saved.lock().await.conversations.insert(c.id.clone(), c.clone());
+    service
+        .saved
+        .lock()
+        .await
+        .conversations
+        .insert(c.id.clone(), c.clone());
     scripted_process(&service, &c.id, json!({})).await;
     let generation = "scripted-process";
     let mut rows = vec![];
     for i in 0..20 {
         rows.push(json!({"type":"user","uuid":format!("u{i}"),"message":{"content":"问"}}));
-        rows.push(json!({"type":"assistant","uuid":format!("a{i}"),"message":{"id":format!("m{i}"),
-            "content":[{"type":"text","text":"x".repeat(84_000)}]}}));
+        rows.push(
+            json!({"type":"assistant","uuid":format!("a{i}"),"message":{"id":format!("m{i}"),
+            "content":[{"type":"text","text":"x".repeat(84_000)}]}}),
+        );
         rows.push(json!({"type":"system","subtype":"turn_duration","uuid":format!("done{i}")}));
     }
     let mut frame = json!({"type":"shared_snapshot","native_id":c.native_id,"native_status":{"tempo":"idle"},
         "messages":rows,"compaction_anchor":"done19","clients":{},"pending":[],"requests":{},
         "native_control":{"compaction":{"state":"idle"},"commands":[],"compactionEvents":[]}});
-    let drain = |receiver: &mut tokio::sync::broadcast::Receiver<Value>|
-        std::iter::from_fn(|| receiver.try_recv().ok()).collect::<Vec<_>>();
-    service.ingest_shared(&c.id, generation, &frame).await.unwrap();
-    let initial = drain(&mut rx).into_iter().find(|f| f["method"] == "claude/history/updated").unwrap();
+    let drain = |receiver: &mut tokio::sync::broadcast::Receiver<Value>| {
+        std::iter::from_fn(|| receiver.try_recv().ok()).collect::<Vec<_>>()
+    };
+    service
+        .ingest_shared(&c.id, generation, &frame)
+        .await
+        .unwrap();
+    let initial = drain(&mut rx)
+        .into_iter()
+        .find(|f| f["method"] == "claude/history/updated")
+        .unwrap();
     let history_bytes = serde_json::to_vec(&initial).unwrap().len();
     assert!(history_bytes > 1_600_000);
     frame["native_control"] = json!({"compaction":{"state":"pending","itemId":"cmd"},"commands":[
         {"id":"cmd","name":"compact","state":"pending"}],"compactionEvents":[]});
-    service.ingest_shared(&c.id, generation, &frame).await.unwrap();
-    let pending = drain(&mut rx).into_iter().find(|f| f["method"] == "claude/history/updated").unwrap();
+    service
+        .ingest_shared(&c.id, generation, &frame)
+        .await
+        .unwrap();
+    let pending = drain(&mut rx)
+        .into_iter()
+        .find(|f| f["method"] == "claude/history/updated")
+        .unwrap();
     assert_eq!(pending["params"]["metadataOnly"], true);
     assert_eq!(pending["params"]["turns"], json!([]));
     assert!(pending["params"]["turnIds"].is_null());
     let start = json!({"type":"shared_compaction_started","native_id":c.native_id,"event":{
         "id":"cmd","source":"manual","afterUuid":"done19","status":"inProgress","startedAtMs":123456}});
-    service.ingest(&c.id, "obsolete", start.clone()).await.unwrap();
+    service
+        .ingest(&c.id, "obsolete", start.clone())
+        .await
+        .unwrap();
     let mut other = start.clone();
     other["event"]["id"] = json!("other-command");
     service.ingest(&c.id, generation, other).await.unwrap();
@@ -2202,30 +2296,69 @@ async fn compaction_start_reaches_the_client_without_the_large_history_or_a_pend
     missing["event"]["afterUuid"] = json!("not-in-projection");
     service.ingest(&c.id, generation, missing).await.unwrap();
     assert!(drain(&mut rx).is_empty());
-    service.ingest(&c.id, generation, start.clone()).await.unwrap();
-    service.ingest(&c.id, generation, start.clone()).await.unwrap();
+    service
+        .ingest(&c.id, generation, start.clone())
+        .await
+        .unwrap();
+    service
+        .ingest(&c.id, generation, start.clone())
+        .await
+        .unwrap();
     let frames = drain(&mut rx);
     assert_eq!(frames.len(), 1);
     assert_eq!(frames[0]["method"], "item/started");
     assert_eq!(frames[0]["params"]["turnId"], "u19");
     let start_anchor = frames[0]["params"]["item"]["compactionAnchor"].clone();
     assert_eq!(start_anchor["afterTurn"], true);
-    assert_eq!(start_anchor["afterItemId"], frames[0]["params"]["afterItemId"]);
+    assert_eq!(
+        start_anchor["afterItemId"],
+        frames[0]["params"]["afterItemId"]
+    );
     let start_bytes = serde_json::to_vec(&frames[0]).unwrap().len();
     assert!(start_bytes < 1024);
     eprintln!("compaction frame bytes: history={history_bytes}, start={start_bytes}");
-    assert!(native_controls::accept_live_start(&mut frame["native_control"], &start["event"]));
-    service.ingest_shared(&c.id, generation, &frame).await.unwrap();
-    assert!(drain(&mut rx).iter().all(|f| f["params"]["turns"].as_array().is_none_or(Vec::is_empty)));
+    assert!(native_controls::accept_live_start(
+        &mut frame["native_control"],
+        &start["event"]
+    ));
+    service
+        .ingest_shared(&c.id, generation, &frame)
+        .await
+        .unwrap();
+    assert!(
+        drain(&mut rx)
+            .iter()
+            .all(|f| f["params"]["turns"].as_array().is_none_or(Vec::is_empty))
+    );
     let history = service.history(&json!({"threadId":c.id})).await.unwrap();
-    assert_eq!(history["data"][0]["items"].as_array().unwrap().last().unwrap()["id"],"cmd");
+    assert_eq!(
+        history["data"][0]["items"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()["id"],
+        "cmd"
+    );
     frame["native_control"]["commands"][0]["state"] = json!("completed");
     frame["native_control"]["compactionEvents"][0]["status"] = json!("completed");
     frame["native_control"]["compaction"]["state"] = json!("idle");
-    service.ingest_shared(&c.id, generation, &frame).await.unwrap();
-    let end = drain(&mut rx).into_iter().find(|f| f["method"] == "claude/history/updated").unwrap();
-    assert_eq!(end["params"]["turns"].as_array().unwrap().len(),1);
-    assert_eq!(end["params"]["turns"][0]["items"].as_array().unwrap().last().unwrap()["compactionAnchor"], start_anchor);
+    service
+        .ingest_shared(&c.id, generation, &frame)
+        .await
+        .unwrap();
+    let end = drain(&mut rx)
+        .into_iter()
+        .find(|f| f["method"] == "claude/history/updated")
+        .unwrap();
+    assert_eq!(end["params"]["turns"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        end["params"]["turns"][0]["items"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()["compactionAnchor"],
+        start_anchor
+    );
     service.ingest(&c.id, generation, start).await.unwrap();
     assert!(drain(&mut rx).is_empty());
 }
@@ -2466,8 +2599,7 @@ fn context_capacity_prefers_model_reports_then_the_configured_compaction_window(
         initialization["contextConfiguration"]["compaction"]["windowTokens"] = invalid;
         assert!(native_token_usage(&messages, &initialization)["modelContextWindow"].is_null());
     }
-    initialization["contextConfiguration"] =
-        json!({"autoCompactWindow":600000,"percentage":95});
+    initialization["contextConfiguration"] = json!({"autoCompactWindow":600000,"percentage":95});
     assert!(native_token_usage(&messages, &initialization)["modelContextWindow"].is_null());
 }
 
@@ -2503,8 +2635,7 @@ fn native_usage_uses_the_last_request_cache_and_iteration_without_inventing_capa
         native_token_usage(&messages, &json!({}))["last"]["totalTokens"],
         330
     );
-    messages
-        .push(json!({"type":"user","isCompactSummary":true,"message":{"content":"内部摘要"}}));
+    messages.push(json!({"type":"user","isCompactSummary":true,"message":{"content":"内部摘要"}}));
     assert_eq!(
         native_token_usage(&messages, &json!({}))["last"]["totalTokens"],
         330
@@ -2649,7 +2780,10 @@ async fn project_trust_confirmation_requires_authorization_before_any_side_effec
         )
         .await
         .unwrap_err();
-    assert_eq!(failure.downcast_ref::<ApiError>().unwrap().code, 403);
+    assert_eq!(
+        failure.downcast_ref::<ApiError>().unwrap().status_code(),
+        403
+    );
     assert!(!directory.path().join("claude-project-trust.py").exists());
     assert!(service.saved.lock().await.conversations.is_empty());
 }
@@ -2671,7 +2805,10 @@ async fn project_trust_invalid_create_confirmation_does_not_spawn_or_register_a_
             .create_in(WslConfig::default(), &payload, "unused", &auth)
             .await
             .unwrap_err();
-        assert_eq!(failure.downcast_ref::<ApiError>().unwrap().code, 400);
+        assert_eq!(
+            failure.downcast_ref::<ApiError>().unwrap().status_code(),
+            400
+        );
     }
     assert!(!directory.path().join("claude-project-trust.py").exists());
     assert!(service.processes.lock().await.is_empty());
@@ -2782,8 +2919,7 @@ fn native_controls_validate_goal_limits_and_preserve_native_state_across_seriali
     c.native_control = json!({"goal":{"objective":"目标","status":"active","createdAt":100},
         "capabilities":{"goal":true,"compact":true},"compaction":{"state":"unknown","itemId":"operation"},
         "commands":[{"id":"operation","name":"compact","state":"unknown"}]});
-    let reopened: Conversation =
-        serde_json::from_value(serde_json::to_value(&c).unwrap()).unwrap();
+    let reopened: Conversation = serde_json::from_value(serde_json::to_value(&c).unwrap()).unwrap();
     assert_eq!(reopened.view()["goal"], c.view()["goal"]);
     assert_eq!(reopened.view()["compaction"]["state"], "unknown");
     assert_eq!(reopened.view()["capabilities"]["goalComposer"], true);
@@ -2815,9 +2951,12 @@ fn native_controls_compaction_lifecycle_reuses_one_row_at_the_original_position(
     assert!(!shared_history_has_new_content(&running, &stopped));
     frame["native_control"]["compactionEvents"][0] = json!({
         "id":"operation","status":"completed","nativeId":"boundary","afterUuid":"turn-end","startedAtMs":1000});
-    frame["messages"].as_array_mut().unwrap().insert(3, json!({
+    frame["messages"].as_array_mut().unwrap().insert(
+        3,
+        json!({
         "type":"system","uuid":"boundary","subtype":"compact_boundary","timestampMs":2000,
-        "compactMetadata":{"trigger":"auto","preTokens":2000,"postTokens":500,"durationMs":1000}}));
+        "compactMetadata":{"trigger":"auto","preTokens":2000,"postTokens":500,"durationMs":1000}}),
+    );
     let completed = project_shared_history(&frame, "completed");
     let items = completed[0]["items"].as_array().unwrap();
     assert_eq!(
@@ -2875,13 +3014,22 @@ fn manual_compaction_boundary_before_summary_stays_after_the_completed_reply() {
         reply < compact,
         "手动压缩状态行必须在已完成回复之后：{items:?}"
     );
-    assert_eq!(items[compact]["compactionAnchor"], json!({"afterItemId":items[reply]["id"],"afterTurn":true}));
+    assert_eq!(
+        items[compact]["compactionAnchor"],
+        json!({"afterItemId":items[reply]["id"],"afterTurn":true})
+    );
     let mut historical = frame.clone();
     historical["native_control"] = json!({});
     let restored = project_shared_history(&historical, "history-without-start");
     let restored = restored[0]["items"].as_array().unwrap();
-    assert_eq!(restored.iter().find(|item| item["type"] == "contextCompaction").unwrap()["compactionAnchor"],
-        items[compact]["compactionAnchor"], "没有开始记录仍按边界前的原生结束标记定位");
+    assert_eq!(
+        restored
+            .iter()
+            .find(|item| item["type"] == "contextCompaction")
+            .unwrap()["compactionAnchor"],
+        items[compact]["compactionAnchor"],
+        "没有开始记录仍按边界前的原生结束标记定位"
+    );
 }
 
 #[test]
@@ -2901,7 +3049,7 @@ fn compaction_completed_boundary_keeps_the_start_anchor_across_later_messages_an
     frame["messages"].as_array_mut().unwrap().extend([
         json!({"type":"user","uuid":"next","message":{"content":"下一轮"}}),
         json!({"type":"system","uuid":"boundary","subtype":"compact_boundary","timestampMs":2000,
-            "compactMetadata":{"trigger":"manual","preTokens":1000,"postTokens":100}})
+            "compactMetadata":{"trigger":"manual","preTokens":1000,"postTokens":100}}),
     ]);
     let finished = project_shared_history(&frame, "reconnected");
     assert_eq!(finished.len(), 2);
@@ -2924,7 +3072,10 @@ fn compaction_history_without_a_start_keeps_manual_and_automatic_boundaries_befo
         ]});
         let restored = project_shared_history(&frame, "history-only");
         assert_eq!(restored[0]["items"][1]["type"], "contextCompaction");
-        assert_eq!(restored[0]["items"][1]["compactionAnchor"], json!({"afterItemId":"question","afterTurn":false}));
+        assert_eq!(
+            restored[0]["items"][1]["compactionAnchor"],
+            json!({"afterItemId":"question","afterTurn":false})
+        );
         assert_eq!(restored[0]["items"][2]["text"], "压缩后回复");
     }
 }
@@ -3453,39 +3604,61 @@ async fn background_task_notice_requires_success_and_related_native_output() {
             json!({"uuid":"u","type":"user","message":{"content":"test"}}),
             json!({"uuid":"a","type":"assistant","message":{"content":[
                 {"type":"tool_use","id":"tool","name":"Bash","input":{"command":"test"}}]}}),
-            notice
+            notice,
         ];
         rows.extend(after);
-        project_shared_history(&json!({"messages":rows}), "test").iter()
-            .map(|t| c.displayed_turn(t)).collect::<Vec<_>>()
+        project_shared_history(&json!({"messages":rows}), "test")
+            .iter()
+            .map(|t| c.displayed_turn(t))
+            .collect::<Vec<_>>()
     };
     assert_eq!(project(receipt.clone(), vec![])[1]["items"], json!([]));
-    for status in ["completed","failed","stopped","killed","cancelled"] {
+    for status in ["completed", "failed", "stopped", "killed", "cancelled"] {
         let mut notice = receipt.clone();
         notice["nativeTaskNotification"]["status"] = json!(status);
         let result = project(notice, vec![reply.clone()]);
         let items = result[1]["items"].as_array().unwrap();
         assert_eq!(items.last().unwrap()["text"], "原生回复");
-        assert_eq!(items.iter().filter(|i| i["type"] == "backgroundTaskContinuation").count(),
-                   usize::from(status == "completed"));
+        assert_eq!(
+            items
+                .iter()
+                .filter(|i| i["type"] == "backgroundTaskContinuation")
+                .count(),
+            usize::from(status == "completed")
+        );
         assert_eq!(result[0]["items"][1]["backgroundStatus"], status);
         assert_eq!(result[0]["items"][1]["backgroundSummary"], "原生结果");
     }
     let mut unrelated = reply.clone();
     unrelated["parentUuid"] = json!("u");
-    assert_eq!(project(receipt.clone(), vec![unrelated])[1]["items"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        project(receipt.clone(), vec![unrelated])[1]["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
     let mut synthetic = reply.clone();
     synthetic["isApiErrorMessage"] = json!(true);
     synthetic["message"]["model"] = json!("<synthetic>");
     synthetic["message"]["content"][0]["text"] = json!("  API Error\r\n原因  ");
     let error_turn = &project(receipt.clone(), vec![synthetic])[1];
     assert_eq!(error_turn["status"], "failed");
-    assert!(error_turn["items"].as_array().unwrap().is_empty(), "API 错误行不再投影为普通 agentMessage");
+    assert!(
+        error_turn["items"].as_array().unwrap().is_empty(),
+        "API 错误行不再投影为普通 agentMessage"
+    );
     assert_eq!(error_turn["error"]["source"], "claude");
     assert_eq!(error_turn["error"]["message"], "  API Error\r\n原因  ");
     let mut silent = receipt;
     silent["nativeTaskNotification"]["statusOnly"] = json!(true);
-    assert_eq!(project(silent, vec![reply])[1]["items"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        project(silent, vec![reply])[1]["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
 }
 
 #[test]
@@ -3501,7 +3674,12 @@ fn api_error_projects_to_turn_error_and_api_retry_updates_in_place() {
     });
     let turns = project_shared_history(&retrying_frame, "conn");
     assert_eq!(turns[0]["status"], "inProgress");
-    let retry_item = turns[0]["items"].as_array().unwrap().iter().find(|i| i["id"] == "native-retry-c1").unwrap();
+    let retry_item = turns[0]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["id"] == "native-retry-c1")
+        .unwrap();
     assert_eq!(retry_item["type"], "error");
     assert_eq!(retry_item["message"], "Reconnecting 2/5");
     assert_eq!(retry_item["statusCode"], 529);
@@ -3524,7 +3702,11 @@ fn api_error_projects_to_turn_error_and_api_retry_updates_in_place() {
     assert_eq!(failed_turns[0]["error"]["statusCode"], 529);
     assert_eq!(failed_turns[0]["error"]["errorCode"], "overloaded_error");
     assert!(
-        failed_turns[0]["items"].as_array().unwrap().iter().all(|i| i["type"] == "userMessage"),
+        failed_turns[0]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|i| i["type"] == "userMessage"),
         "错误行不得冒充正常 agentMessage 或残留重连条"
     );
 
@@ -3541,7 +3723,10 @@ fn api_error_projects_to_turn_error_and_api_retry_updates_in_place() {
     });
     let safe_turns = project_shared_history(&completed_with_orphan_err, "conn");
     assert_eq!(safe_turns[0]["status"], "completed");
-    assert!(safe_turns[0]["error"].is_null(), "缺少归属的 sdk_turn_error 不得污染已完成旧轮次");
+    assert!(
+        safe_turns[0]["error"].is_null(),
+        "缺少归属的 sdk_turn_error 不得污染已完成旧轮次"
+    );
 
     // 4) 流式已恢复（sdk_api_retry_cleared）时，不得把 JSONL 里的旧 api_retry 重新投影回前台
     let recovered_frame = json!({
@@ -3555,7 +3740,11 @@ fn api_error_projects_to_turn_error_and_api_retry_updates_in_place() {
     });
     let recovered_turns = project_shared_history(&recovered_frame, "conn");
     assert!(
-        recovered_turns[0]["items"].as_array().unwrap().iter().all(|i| i["id"] != "native-retry-c1"),
+        recovered_turns[0]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|i| i["id"] != "native-retry-c1"),
         "流式恢复后不应再闪现旧重连条"
     );
 
@@ -3936,8 +4125,7 @@ async fn durable_change_does_not_rewrite_other_conversations_turns() {
         .await
         .unwrap();
     let stored: Vec<Value> =
-        serde_json::from_slice(&std::fs::read(turns_file(directory.path(), &a)).unwrap())
-            .unwrap();
+        serde_json::from_slice(&std::fs::read(turns_file(directory.path(), &a)).unwrap()).unwrap();
     assert_eq!(stored[0]["status"], "failed", "正文有变才重写该会话的正文");
     assert!(!turns_file(directory.path(), &b).exists());
 }
@@ -4035,8 +4223,7 @@ async fn lazy_changes_wait_for_flush_and_flush_is_idempotent() {
         .await
         .unwrap();
     let on_disk = || -> Vec<Value> {
-        serde_json::from_slice(&std::fs::read(turns_file(directory.path(), &a)).unwrap())
-            .unwrap()
+        serde_json::from_slice(&std::fs::read(turns_file(directory.path(), &a)).unwrap()).unwrap()
     };
     assert_eq!(
         on_disk()[0]["status"],
@@ -4080,8 +4267,7 @@ async fn lazy_changes_are_written_by_the_background_flush() {
     }
     tokio::time::sleep(LAZY_FLUSH_MIN + Duration::from_millis(100)).await;
     let read = || -> Vec<Value> {
-        serde_json::from_slice(&std::fs::read(turns_file(directory.path(), &a)).unwrap())
-            .unwrap()
+        serde_json::from_slice(&std::fs::read(turns_file(directory.path(), &a)).unwrap()).unwrap()
     };
     // 写入在阻塞线程里完成：让出调度直到后台落盘任务写出文件。
     for _ in 0..500 {
@@ -4166,7 +4352,11 @@ async fn unchanged_discovery_does_not_rewrite_the_archive_but_new_sessions_persi
         .await
         .unwrap();
     service.flush().await.unwrap();
-    assert_eq!(crate::storage::test_changes(directory.path()), initial, "没有变化不更新数据库记录");
+    assert_eq!(
+        crate::storage::test_changes(directory.path()),
+        initial,
+        "没有变化不更新数据库记录"
+    );
 
     let mut changed = rows.clone();
     changed[0]["nativeStatus"] = json!({"tempo":"active"});
@@ -4174,7 +4364,11 @@ async fn unchanged_discovery_does_not_rewrite_the_archive_but_new_sessions_persi
         .register_native_sessions(&config, &changed, &sidebar)
         .await
         .unwrap();
-    assert_eq!(crate::storage::test_changes(directory.path()), initial, "状态更新先合并，不立即写");
+    assert_eq!(
+        crate::storage::test_changes(directory.path()),
+        initial,
+        "状态更新先合并，不立即写"
+    );
     service.flush().await.unwrap();
     assert!(crate::storage::test_changes(directory.path()) > initial);
 }
@@ -4294,7 +4488,10 @@ async fn metadata_actions_keep_their_error_semantics_without_the_session_lock() 
         )
         .await
         .unwrap_err();
-    assert_eq!(missing.downcast_ref::<ApiError>().unwrap().code, 404);
+    assert_eq!(
+        missing.downcast_ref::<ApiError>().unwrap().status_code(),
+        404
+    );
     let wrong_backend = service
         .command(
             "markRead",
@@ -4303,7 +4500,13 @@ async fn metadata_actions_keep_their_error_semantics_without_the_session_lock() 
         )
         .await
         .unwrap_err();
-    assert_eq!(wrong_backend.downcast_ref::<ApiError>().unwrap().code, 409);
+    assert_eq!(
+        wrong_backend
+            .downcast_ref::<ApiError>()
+            .unwrap()
+            .status_code(),
+        409
+    );
     let stale_name = service
         .command(
             "rename",
@@ -4312,13 +4515,16 @@ async fn metadata_actions_keep_their_error_semantics_without_the_session_lock() 
         )
         .await
         .unwrap_err();
-    assert_eq!(stale_name.downcast_ref::<ApiError>().unwrap().code, 409);
+    assert_eq!(
+        stale_name.downcast_ref::<ApiError>().unwrap().status_code(),
+        409
+    );
     assert_eq!(service.conversation(&a.id).await.unwrap().title, a.title);
     let empty = service
         .command("rename", &json!({"threadId":a.id,"title":"  "}), &auth)
         .await
         .unwrap_err();
-    assert_eq!(empty.downcast_ref::<ApiError>().unwrap().code, 400);
+    assert_eq!(empty.downcast_ref::<ApiError>().unwrap().status_code(), 400);
 }
 
 #[test]
@@ -4559,20 +4765,18 @@ async fn warming_does_not_take_over_a_session_held_by_another_application() {
 async fn history_turn_items_scope_returns_single_turn_and_validates_cursor() {
     let (_directory, service, mut c) = fixture();
     c.discovered = false;
-    c.turns = vec![
-        json!({
-            "id": "claude-turn-1",
-            "status": "completed",
-            "items": [{
-                "id": "u1",
-                "type": "userMessage",
-                "content": [
-                    {"type": "text", "text": "截图问题"},
-                    {"type": "image", "url": "data:image/png;base64,iVBORw0KGgo="}
-                ]
-            }]
-        }),
-    ]
+    c.turns = vec![json!({
+        "id": "claude-turn-1",
+        "status": "completed",
+        "items": [{
+            "id": "u1",
+            "type": "userMessage",
+            "content": [
+                {"type": "text", "text": "截图问题"},
+                {"type": "image", "url": "data:image/png;base64,iVBORw0KGgo="}
+            ]
+        }]
+    })]
     .into();
     service
         .change(|saved| {
@@ -4646,7 +4850,10 @@ async fn claude_sidebar_projects_persistent_error_rate_limit_and_waiting_flags()
     service.merge_sidebar(&mut waiting_sidebar).await;
     let waiting_row = &waiting_sidebar["recent"][0];
     assert_eq!(waiting_row["status"]["type"], "waiting");
-    assert_eq!(waiting_row["status"]["activeFlags"], json!(["waitingOnUserInput"]));
+    assert_eq!(
+        waiting_row["status"]["activeFlags"],
+        json!(["waitingOnUserInput"])
+    );
     assert_eq!(waiting_row["priority"]["attentionState"], "waiting");
     service.requests.lock().await.remove(&c.id);
 
@@ -4654,7 +4861,8 @@ async fn claude_sidebar_projects_persistent_error_rate_limit_and_waiting_flags()
     service
         .change(|saved| {
             let conv = saved.conversations.get_mut(&c.id).unwrap();
-            conv.turns.push(json!({ "id": "claude-turn-live", "status": "inProgress" }));
+            conv.turns
+                .push(json!({ "id": "claude-turn-live", "status": "inProgress" }));
             Ok(())
         })
         .await
@@ -4671,7 +4879,8 @@ async fn claude_sidebar_projects_persistent_error_rate_limit_and_waiting_flags()
     unknown_waiting.shared = true;
     unknown_waiting.native_status = json!({ "sessionStatus": "waiting", "needs": "mystery" });
     assert_eq!(unknown_waiting.view()["status"]["activeFlags"], json!([]));
-    unknown_waiting.native_status = json!({ "sessionStatus": "waiting", "needs": "permission prompt" });
+    unknown_waiting.native_status =
+        json!({ "sessionStatus": "waiting", "needs": "permission prompt" });
     assert_eq!(
         unknown_waiting.view()["status"]["activeFlags"],
         json!(["waitingOnApproval"])
@@ -4704,7 +4913,10 @@ async fn mark_read_short_circuits_when_already_read_without_disk_write() {
         "已读会话重复 markRead 不得触发 SQLite 写盘"
     );
     assert!(
-        matches!(events.try_recv(), Err(tokio::sync::broadcast::error::TryRecvError::Empty)),
+        matches!(
+            events.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ),
         "已读会话重复 markRead 不得广播 remote/sidebarChanged"
     );
 

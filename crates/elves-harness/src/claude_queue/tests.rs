@@ -99,8 +99,7 @@ async fn fixture() -> (
                         .change(|saved| {
                             let c = saved.conversations.get_mut(&id).unwrap();
                             let active = matches!(state, Reply::SyncActive);
-                            c.native_status =
-                                json!({"tempo":if active {"active"} else {"idle"}});
+                            c.native_status = json!({"tempo":if active {"active"} else {"idle"}});
                             c.turns.last_mut().unwrap()["status"] =
                                 json!(if active { "inProgress" } else { "completed" });
                             Ok(())
@@ -361,7 +360,7 @@ async fn compaction_boundary_retry_rejects_old_attempt_completion() {
 
 #[tokio::test]
 async fn compaction_boundary_native_completion_precedes_unknown_reply_and_wrong_reply_is_rejected()
- {
+{
     for reply in [Reply::CompletedUnknown, Reply::WrongCommand] {
         let (_directory, _auth_directory, service, c, auth, calls, replies) = fixture().await;
         let compact = service
@@ -812,11 +811,26 @@ fn queue_image_edit_preserves_selected_original_and_rejects_foreign_sources() {
         queue.messages[0].payload["images"],
         json!([images[1], images[2]])
     );
-    assert_eq!(queue.messages[0].payload["files"].as_array().unwrap().len(), 1);
-    assert!(!queue.messages[0].payload["prompt"].as_str().unwrap().contains("old.txt"));
+    assert_eq!(
+        queue.messages[0].payload["files"].as_array().unwrap().len(),
+        1
+    );
+    assert!(
+        !queue.messages[0].payload["prompt"]
+            .as_str()
+            .unwrap()
+            .contains("old.txt")
+    );
     assert_eq!(queue.messages[0].view(false)["text"], "修改");
-    assert!(queue.edit("editQueued", &json!({"editId":"edit-images","prompt":"修改","skills":[],"files":[]})).is_err(),
-        "终态回执不能忽略附件差异");
+    assert!(
+        queue
+            .edit(
+                "editQueued",
+                &json!({"editId":"edit-images","prompt":"修改","skills":[],"files":[]})
+            )
+            .is_err(),
+        "终态回执不能忽略附件差异"
+    );
 }
 
 #[test]
@@ -866,7 +880,10 @@ fn editing_queue_validates_combined_retained_and_new_image_size_without_losing_o
         "images":[image.clone()]}),
         )
         .unwrap_err();
-    assert_eq!(failure.downcast_ref::<ApiError>().unwrap().code, 413);
+    assert_eq!(
+        failure.downcast_ref::<ApiError>().unwrap().status_code(),
+        413
+    );
     assert_eq!(queue.messages[0].payload, payload);
     assert_eq!(queue.messages[0].state, "editing");
     queue
@@ -905,7 +922,11 @@ fn remote_queue_allows_multiple_concurrent_edits_and_preserves_positions_on_comm
         native_edit: None,
     };
     let mut queue = RemoteQueue {
-        messages: vec![make("m1", "第一条", 1), make("m2", "第二条", 2), make("m3", "第三条", 3)],
+        messages: vec![
+            make("m1", "第一条", 1),
+            make("m2", "第二条", 2),
+            make("m3", "第三条", 3),
+        ],
         ..Default::default()
     };
     // 连续取回第一条和第二条，不互相阻塞且不影响第三条可执行
@@ -928,8 +949,14 @@ fn remote_queue_allows_multiple_concurrent_edits_and_preserves_positions_on_comm
         .unwrap();
     assert_eq!(queue.edits().len(), 0);
     let after = queue.messages(&[]);
-    let ids: Vec<_> = after.iter().map(|m| m["id"].as_str().unwrap().to_owned()).collect();
-    let texts: Vec<_> = after.iter().map(|m| m["text"].as_str().unwrap().to_owned()).collect();
+    let ids: Vec<_> = after
+        .iter()
+        .map(|m| m["id"].as_str().unwrap().to_owned())
+        .collect();
+    let texts: Vec<_> = after
+        .iter()
+        .map(|m| m["text"].as_str().unwrap().to_owned())
+        .collect();
     assert_eq!(ids, vec!["m1", "m2", "m3"]);
     assert_eq!(texts, vec!["第一条", "第二条修改", "第三条"]);
 
@@ -951,13 +978,25 @@ fn remote_queue_allows_multiple_concurrent_edits_and_preserves_positions_on_comm
     paused_q
         .edit("cancelQueuedEdit", &json!({"editId":"ea"}))
         .unwrap();
-    assert_eq!(paused_q.messages[0].state, "paused", "撤销 A 须保留原暂停态");
-    assert_eq!(paused_q.messages[1].state, "queued", "提交的 B 应恢复 queued");
-    assert_eq!(paused_q.messages[2].state, "paused", "未授权的 C 仍为 paused");
+    assert_eq!(
+        paused_q.messages[0].state, "paused",
+        "撤销 A 须保留原暂停态"
+    );
+    assert_eq!(
+        paused_q.messages[1].state, "queued",
+        "提交的 B 应恢复 queued"
+    );
+    assert_eq!(
+        paused_q.messages[2].state, "paused",
+        "未授权的 C 仍为 paused"
+    );
 
     // dismissQueuedEdit 对服务端已 missing 的 editId 幂等成功
     let dismissed = paused_q
-        .edit("dismissQueuedEdit", &json!({"editId":"non-existent","confirmed":true}))
+        .edit(
+            "dismissQueuedEdit",
+            &json!({"editId":"non-existent","confirmed":true}),
+        )
         .unwrap();
     assert_eq!(dismissed["editState"], "missing");
 }
@@ -965,13 +1004,20 @@ fn remote_queue_allows_multiple_concurrent_edits_and_preserves_positions_on_comm
 #[tokio::test]
 async fn steer_queued_timing_counts_selected_claude_message() {
     let (directory, _auth_directory, service, c, auth, _calls, _) = fixture().await;
-    service.command("send", &payload(&c, "sibling"), &auth).await.unwrap();
+    service
+        .command("send", &payload(&c, "sibling"), &auth)
+        .await
+        .unwrap();
     let file = directory.path().join("timing-attachment.txt");
     std::fs::write(&file, b"fixture").unwrap();
     let mut png = std::io::Cursor::new(Vec::new());
-    image::DynamicImage::new_rgba8(1, 1).write_to(&mut png, image::ImageFormat::Png).unwrap();
-    let data_url = format!("data:image/png;base64,{}",
-        base64::Engine::encode(&base64::engine::general_purpose::STANDARD, png.into_inner()));
+    image::DynamicImage::new_rgba8(1, 1)
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    let data_url = format!(
+        "data:image/png;base64,{}",
+        base64::Engine::encode(&base64::engine::general_purpose::STANDARD, png.into_inner())
+    );
     let input = json!({"threadId":c.id,"prompt":"引导🙂A","clientUserMessageId":"selected",
         "images":[{"dataUrl":data_url},{"dataUrl":data_url}],
         "files":[{"kind":"file","name":"fixture","path":file,"size":7}]});
@@ -979,14 +1025,33 @@ async fn steer_queued_timing_counts_selected_claude_message() {
     service.command("send", &input, &auth).await.unwrap();
     let path = directory.path().join("claude-steer-timing.jsonl");
     let _guard = crate::diagnostic_log::test_log_guard(path.clone());
-    let timing = crate::send_timing::Collector::new("claude-selected".into(), "steerQueued".into(),
-        "test-device".into(), true, &json!({"threadId":c.id,"messageId":"selected"}), Instant::now());
-    crate::send_timing::scope(timing.clone(), service.command("steerQueued",
-        &json!({"threadId":c.id,"messageId":"selected"}), &auth)).await.unwrap();
+    let timing = crate::send_timing::Collector::new(
+        "claude-selected".into(),
+        "steerQueued".into(),
+        "test-device".into(),
+        true,
+        &json!({"threadId":c.id,"messageId":"selected"}),
+        Instant::now(),
+    );
+    crate::send_timing::scope(
+        timing.clone(),
+        service.command(
+            "steerQueued",
+            &json!({"threadId":c.id,"messageId":"selected"}),
+            &auth,
+        ),
+    )
+    .await
+    .unwrap();
     timing.emit();
     let raw = std::fs::read_to_string(path).unwrap();
-    let row = raw.lines().filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .find(|row| row["event"] == "send_timing.backend" && row["detail"]["requestId"] == "claude-selected").unwrap();
+    let row = raw
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|row| {
+            row["event"] == "send_timing.backend" && row["detail"]["requestId"] == "claude-selected"
+        })
+        .unwrap();
     assert_eq!(row["detail"]["promptChars"], 4);
     assert_eq!(row["detail"]["imageCount"], 2);
     assert_eq!(row["detail"]["fileCount"], 1);
@@ -1317,7 +1382,10 @@ fn failed_latest_turn_pauses_queue_even_without_awaiting_turn_and_blocks_auto_se
         .unwrap();
     editing_queue.observe_turns(&failed_turns, &json!({"tempo": "idle"}));
     assert!(editing_queue.paused);
-    assert_eq!(editing_queue.paused_error_turn_id.as_deref(), Some("turn-err"));
+    assert_eq!(
+        editing_queue.paused_error_turn_id.as_deref(),
+        Some("turn-err")
+    );
     editing_queue
         .edit("cancelQueuedEdit", &json!({"editId": "edit-1"}))
         .unwrap();
@@ -1964,9 +2032,9 @@ async fn remote_queue_edit_draft_does_not_block_and_resend_preserves_position() 
             current.native_status = json!({"tempo":"idle"});
             current.queued_messages.clear();
             if let Some(client) = current.remote_queue.awaiting_turn.clone() {
-                current.turns.push(
-                    json!({"id":client,"status":"completed","_nativeDone":true,"items":[]}),
-                );
+                current
+                    .turns
+                    .push(json!({"id":client,"status":"completed","_nativeDone":true,"items":[]}));
             } else {
                 current.turns.last_mut().unwrap()["status"] = json!("completed");
             }
@@ -2296,7 +2364,8 @@ fn receipt_recovery_preserves_unknown_messages_regardless_of_age() {
         ..Default::default()
     };
     queue.recover();
-    let restored: RemoteQueue = serde_json::from_value(serde_json::to_value(&queue).unwrap()).unwrap();
+    let restored: RemoteQueue =
+        serde_json::from_value(serde_json::to_value(&queue).unwrap()).unwrap();
     assert_eq!(restored.messages.len(), 4);
     assert_eq!(restored.messages[0].state, "unknown");
     assert_eq!(restored.messages[1].state, "unknown");
@@ -2309,11 +2378,23 @@ fn receipt_recovery_preserves_unknown_messages_regardless_of_age() {
 #[tokio::test]
 async fn receipt_from_legacy_timeout_is_not_proof_of_non_delivery() {
     let (_directory, _auth_directory, service, c, _auth, _calls, _replies) = fixture().await;
-    service.change(|saved| {
-        saved.conversations.get_mut(&c.id).unwrap().remote_queue.abandoned.insert("old".into(), 1);
-        Ok(())
-    }).await.unwrap();
-    let state = service.queue_send_state(&json!({"threadId":c.id,"clientUserMessageId":"old"})).await.unwrap();
+    service
+        .change(|saved| {
+            saved
+                .conversations
+                .get_mut(&c.id)
+                .unwrap()
+                .remote_queue
+                .abandoned
+                .insert("old".into(), 1);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let state = service
+        .queue_send_state(&json!({"threadId":c.id,"clientUserMessageId":"old"}))
+        .await
+        .unwrap();
     assert_eq!(state["deliveryState"], "unknown");
     assert_eq!(state["confirmed"], false);
 }
@@ -2371,15 +2452,14 @@ async fn an_idle_unknown_message_keeps_its_receipt_and_does_not_allow_resend() {
     let current = service.conversation(&c.id).await.unwrap();
     assert_eq!(current.remote_queue.messages.len(), 1);
     assert!(current.remote_queue.abandoned.is_empty());
-    assert!(
-        calls.lock().await.is_empty(),
-        "读取不能重发旧消息"
-    );
+    assert!(calls.lock().await.is_empty(), "读取不能重发旧消息");
 
-    assert!(service
-        .command("send", &payload(&c, "new"), &auth)
-        .await
-        .is_err());
+    assert!(
+        service
+            .command("send", &payload(&c, "new"), &auth)
+            .await
+            .is_err()
+    );
     assert!(calls.lock().await.is_empty());
 }
 
@@ -2510,7 +2590,11 @@ fn claude_single_message_pause_and_resume_keeps_siblings_normal_and_respects_fif
     assert_eq!(compact_resumed["messageId"], "c1");
     assert_eq!(queue.messages[2].state, "queued");
     assert!(!queue.messages[2].manual_paused);
-    assert!(queue.edit_with_auth("pauseQueued", &json!({"messageId": "d1"}), None).is_err());
+    assert!(
+        queue
+            .edit_with_auth("pauseQueued", &json!({"messageId": "d1"}), None)
+            .is_err()
+    );
 
     // 3) 恢复单条手动暂停项仅恢复本条，绝不清除整队 paused 或冻结其他项；对已 queued 项重复恢复幂等。
     let (_, m1_paused) = queue
@@ -2523,7 +2607,10 @@ fn claude_single_message_pause_and_resume_keeps_siblings_normal_and_respects_fif
         .unwrap();
     assert!(resumed_changed);
     assert_eq!(resume_res["messageId"], "m1");
-    assert!(queue.paused, "单条 resumeQueued 绝不得越权清除整队系统 paused");
+    assert!(
+        queue.paused,
+        "单条 resumeQueued 绝不得越权清除整队系统 paused"
+    );
     assert_eq!(queue.messages[0].state, "queued");
     assert!(!queue.messages[0].manual_paused);
     assert_eq!(queue.messages[1].state, "paused");
@@ -2557,7 +2644,8 @@ fn claude_single_message_pause_and_resume_keeps_siblings_normal_and_respects_fif
         messages: vec![make("v1", "待编辑", 10, false, false)],
         ..Default::default()
     };
-    vq.edit_with_auth("pauseQueued", &json!({"messageId": "v1"}), None).unwrap();
+    vq.edit_with_auth("pauseQueued", &json!({"messageId": "v1"}), None)
+        .unwrap();
     vq.edit_with_auth(
         "beginQueuedEdit",
         &json!({"messageId":"v1","editId":"ev1","originalText":"待编辑","clientUserMessageId":"v1","createdAt":10}),
@@ -2567,11 +2655,18 @@ fn claude_single_message_pause_and_resume_keeps_siblings_normal_and_respects_fif
     vq.pause_for_version_recovery("native_draft");
     assert!(vq.paused);
     assert!(!vq.edits["ev1"].original.manual_paused);
-    assert_eq!(vq.edits["ev1"].original.reason, "Claude 终端有未发送草稿，请先处理后重试");
-    vq.edit_with_auth("cancelQueuedEdit", &json!({"editId": "ev1"}), None).unwrap();
+    assert_eq!(
+        vq.edits["ev1"].original.reason,
+        "Claude 终端有未发送草稿，请先处理后重试"
+    );
+    vq.edit_with_auth("cancelQueuedEdit", &json!({"editId": "ev1"}), None)
+        .unwrap();
     assert_eq!(vq.messages[0].state, "paused");
     assert!(!vq.messages[0].manual_paused);
-    assert_eq!(vq.messages[0].reason, "Claude 终端有未发送草稿，请先处理后重试");
+    assert_eq!(
+        vq.messages[0].reason,
+        "Claude 终端有未发送草稿，请先处理后重试"
+    );
 
     // 6) 整队 self.paused == true 下：view 显式 paused:true、pauseQueued 不降级为 manual_paused、
     // freeze_other_queued_if_paused 与 recover() 同步归一化剩余 queued 与 manual_paused 为系统暂停。
@@ -2590,8 +2685,13 @@ fn claude_single_message_pause_and_resume_keeps_siblings_normal_and_respects_fif
         ..Default::default()
     };
     assert_eq!(pq.messages(&[])[0]["paused"], true);
-    let (_, downgraded) = pq.edit_with_auth("pauseQueued", &json!({"messageId": "p1"}), None).unwrap();
-    assert!(!downgraded, "整队系统暂停期不得把 queued 项降级为 manual_paused");
+    let (_, downgraded) = pq
+        .edit_with_auth("pauseQueued", &json!({"messageId": "p1"}), None)
+        .unwrap();
+    assert!(
+        !downgraded,
+        "整队系统暂停期不得把 queued 项降级为 manual_paused"
+    );
     assert!(!pq.messages[0].manual_paused);
     pq.freeze_other_queued_if_paused("other");
     assert!(!pq.messages[1].manual_paused);
@@ -2605,14 +2705,20 @@ fn claude_single_message_pause_and_resume_keeps_siblings_normal_and_respects_fif
     rq.recover();
     assert_eq!(rq.messages[0].state, "paused");
     assert!(!rq.messages[0].manual_paused);
-    assert_eq!(rq.messages[0].reason, "服务曾重启，队列已暂停，请核对后手动重试");
+    assert_eq!(
+        rq.messages[0].reason,
+        "服务曾重启，队列已暂停，请核对后手动重试"
+    );
 }
 
 #[tokio::test]
 async fn send_mode_steer_dispatches_directly_skips_model_change_and_falls_back_when_compacting() {
     let (_directory, _auth_directory, service, c, auth, calls, _) = fixture().await;
     // 1) 先放入一条普通排队消息并设原队列处于 paused + awaiting_turn，核对直发引导绝不篡改原队列状态
-    let queued = service.command("send", &payload(&c, "Q1"), &auth).await.unwrap();
+    let queued = service
+        .command("send", &payload(&c, "Q1"), &auth)
+        .await
+        .unwrap();
     assert_eq!(queued["deliveryState"], "queued");
     {
         let mut saved = service.saved.lock().await;
@@ -2630,22 +2736,35 @@ async fn send_mode_steer_dispatches_directly_skips_model_change_and_falls_back_w
         "model": "test-model",
         "reasoningEffort": "max"
     });
-    let steered = service.command("send", &steer_payload, &auth).await.unwrap();
+    let steered = service
+        .command("send", &steer_payload, &auth)
+        .await
+        .unwrap();
     assert_eq!(steered["deliveryState"], "accepted");
     assert_eq!(steered["steered"], true);
     let sent = calls.lock().await.clone();
-    assert_eq!(sent.len(), 1, "执行中引导只发 shared_send，不得额外调用 set_model/set_permission_mode");
+    assert_eq!(
+        sent.len(),
+        1,
+        "执行中引导只发 shared_send，不得额外调用 set_model/set_permission_mode"
+    );
     assert_eq!(sent[0]["subtype"], "shared_send");
     assert_eq!(sent[0]["client_id"], "S1");
     assert_eq!(sent[0]["steer"], true);
     let current = service.conversation(&c.id).await.unwrap();
-    assert!(current.remote_queue.paused, "执行中直发引导不得清零原队列 paused");
+    assert!(
+        current.remote_queue.paused,
+        "执行中直发引导不得清零原队列 paused"
+    );
     assert_eq!(
         current.remote_queue.awaiting_turn.as_deref(),
         Some("prev-turn-anchor"),
         "执行中直发引导不得覆写或销毁原队列 awaiting_turn"
     );
-    assert_eq!(current.remote_queue.messages[0].state, "queued", "不得篡改原排队项状态");
+    assert_eq!(
+        current.remote_queue.messages[0].state, "queued",
+        "不得篡改原排队项状态"
+    );
     assert_eq!(
         current
             .remote_queue
@@ -2666,11 +2785,8 @@ async fn send_mode_steer_dispatches_directly_skips_model_change_and_falls_back_w
     // 3) 压缩态下带 sendMode: "steer" 静默降级入队并附 steeringFallback
     {
         let mut saved = service.saved.lock().await;
-        saved
-            .conversations
-            .get_mut(&c.id)
-            .unwrap()
-            .native_control["compaction"] = json!({"state": "running"});
+        saved.conversations.get_mut(&c.id).unwrap().native_control["compaction"] =
+            json!({"state": "running"});
     }
     let fallback = service
         .command(
@@ -2687,8 +2803,17 @@ async fn send_mode_steer_dispatches_directly_skips_model_change_and_falls_back_w
         .unwrap();
     assert_eq!(fallback["deliveryState"], "queued");
     assert_eq!(fallback["steeringFallback"], true);
-    assert!(fallback["steeringFallbackReason"].as_str().unwrap_or("").contains("压缩"));
-    assert_eq!(calls.lock().await.len(), 1, "压缩期降级入队不得立即调用 shared_send");
+    assert!(
+        fallback["steeringFallbackReason"]
+            .as_str()
+            .unwrap_or("")
+            .contains("压缩")
+    );
+    assert_eq!(
+        calls.lock().await.len(),
+        1,
+        "压缩期降级入队不得立即调用 shared_send"
+    );
 
     // 4) R3-1 回归：tempo != "blocked" 但 native_status["needs"] 为字符串（"input needed"）时，
     // steerQueued 预检必须识别等待交互并返回 409，不进入 mark_steer / dispatch_remote。
@@ -2697,18 +2822,31 @@ async fn send_mode_steer_dispatches_directly_skips_model_change_and_falls_back_w
         let conv = saved.conversations.get_mut(&c.id).unwrap();
         conv.native_control["compaction"] = json!({"state": "idle"});
         conv.native_status = json!({"tempo": "active", "state": "active", "needs": "input needed"});
-        assert!(conv.is_waiting_interaction(), "字符串 needs='input needed' 必须判定为等待交互");
+        assert!(
+            conv.is_waiting_interaction(),
+            "字符串 needs='input needed' 必须判定为等待交互"
+        );
     }
     let steer_err = service
-        .command("steerQueued", &json!({"threadId": c.id, "messageId": "Q1"}), &auth)
+        .command(
+            "steerQueued",
+            &json!({"threadId": c.id, "messageId": "Q1"}),
+            &auth,
+        )
         .await
         .unwrap_err();
     assert_eq!(
-        steer_err.downcast_ref::<ApiError>().map(|e| e.status_code()),
+        steer_err
+            .downcast_ref::<ApiError>()
+            .map(|e| e.status_code()),
         Some(409),
         "needs 为字符串时 steerQueued 必须直接返回 409 拒绝"
     );
-    assert_eq!(calls.lock().await.len(), 1, "409 预检拒绝不得发起 shared_send");
+    assert_eq!(
+        calls.lock().await.len(),
+        1,
+        "409 预检拒绝不得发起 shared_send"
+    );
 }
 
 #[test]
@@ -2736,9 +2874,15 @@ fn restricted_steer_rollback_restores_siblings_reason_and_editing_originals() {
         native_edit: None,
         native_command_id: None,
     };
-    queue.messages.push(make_msg("M-target", "queued", false, ""));
-    queue.messages.push(make_msg("M-manual", "paused", true, ""));
-    queue.messages.push(make_msg("M-queued", "queued", false, ""));
+    queue
+        .messages
+        .push(make_msg("M-target", "queued", false, ""));
+    queue
+        .messages
+        .push(make_msg("M-manual", "paused", true, ""));
+    queue
+        .messages
+        .push(make_msg("M-queued", "queued", false, ""));
     queue.edits.insert(
         "edit-1".into(),
         Edit {
@@ -2748,7 +2892,9 @@ fn restricted_steer_rollback_restores_siblings_reason_and_editing_originals() {
             fingerprint: None,
         },
     );
-    let mut rollback = queue.snapshot_for_steer_rollback("M-target", Some(false)).unwrap();
+    let mut rollback = queue
+        .snapshot_for_steer_rollback("M-target", Some(false))
+        .unwrap();
     // 模拟 dispatch_remote 准入修改 + freeze_other_queued_if_paused 冻结兄弟项与编辑草稿
     queue.messages[0].state = "sending".into();
     queue.messages[0].steer = true;
@@ -2759,7 +2905,10 @@ fn restricted_steer_rollback_restores_siblings_reason_and_editing_originals() {
     queue.awaiting_turn = Some("M-target".into());
     queue.awaiting_started = false;
     assert_eq!(queue.messages[1].reason, "原队列已暂停，请手动重试");
-    assert_eq!(queue.edits["edit-1"].original.reason, "原队列已暂停，请手动重试");
+    assert_eq!(
+        queue.edits["edit-1"].original.reason,
+        "原队列已暂停，请手动重试"
+    );
     assert!(!queue.edits["edit-1"].original.manual_paused);
 
     // 1) 正常 409 受限拒发：完整无损事务回滚
@@ -2771,12 +2920,21 @@ fn restricted_steer_rollback_restores_siblings_reason_and_editing_originals() {
     assert!(!queue.messages[0].steer);
     assert_eq!(queue.messages[1].state, "paused");
     assert!(queue.messages[1].manual_paused);
-    assert_eq!(queue.messages[1].reason, "", "兄弟项 reason 不得残留系统冻结脏文案");
+    assert_eq!(
+        queue.messages[1].reason, "",
+        "兄弟项 reason 不得残留系统冻结脏文案"
+    );
     assert_eq!(queue.messages[2].state, "queued");
     assert_eq!(queue.messages[2].reason, "");
     assert_eq!(queue.edits["edit-1"].original.state, "paused");
-    assert!(queue.edits["edit-1"].original.manual_paused, "编辑中草稿 original 必须恢复手动暂停标记");
-    assert_eq!(queue.edits["edit-1"].original.reason, "", "编辑中草稿 original.reason 必须清零恢复");
+    assert!(
+        queue.edits["edit-1"].original.manual_paused,
+        "编辑中草稿 original 必须恢复手动暂停标记"
+    );
+    assert_eq!(
+        queue.edits["edit-1"].original.reason, "",
+        "编辑中草稿 original.reason 必须清零恢复"
+    );
 
     // 2) 并发边界：.await 期间后台快照已结算清空 awaiting_turn 且触发真实轮次报错暂停时，
     // rollback 不得解封新系统暂停、不得清空新错误原因、也不得复活旧 awaiting_turn。
@@ -2795,11 +2953,26 @@ fn restricted_steer_rollback_restores_siblings_reason_and_editing_originals() {
     queue.pause_with_reason("上一轮执行失败，已暂停队列");
     queue.awaiting_turn = None;
     queue.rollback_restricted_steer(&rb2);
-    assert!(queue.paused, "不得把 .await 期间新触发的系统暂停覆盖回 false");
-    assert!(queue.awaiting_turn.is_none(), "不得复活 .await 期间已被结算清空的旧 awaiting_turn");
-    assert_eq!(queue.messages[0].state, "paused", "新系统暂停下未发出目标项应随队保持 paused");
-    assert!(queue.messages[0].steer, "原已带有 deferred steer 标记的项不得被误清零");
-    assert_eq!(queue.messages[2].state, "paused", "不得解冻 .await 期间因轮次失败暂停的兄弟项");
+    assert!(
+        queue.paused,
+        "不得把 .await 期间新触发的系统暂停覆盖回 false"
+    );
+    assert!(
+        queue.awaiting_turn.is_none(),
+        "不得复活 .await 期间已被结算清空的旧 awaiting_turn"
+    );
+    assert_eq!(
+        queue.messages[0].state, "paused",
+        "新系统暂停下未发出目标项应随队保持 paused"
+    );
+    assert!(
+        queue.messages[0].steer,
+        "原已带有 deferred steer 标记的项不得被误清零"
+    );
+    assert_eq!(
+        queue.messages[2].state, "paused",
+        "不得解冻 .await 期间因轮次失败暂停的兄弟项"
+    );
     assert_eq!(queue.messages[2].reason, "上一轮执行失败，已暂停队列");
 
     // 3) 并发边界：.await 期间未触发暂停，但原轮次已完成结算清空 awaiting_turn，rollback 不得复活旧锚点
@@ -2810,7 +2983,9 @@ fn restricted_steer_rollback_restores_siblings_reason_and_editing_originals() {
         ..Default::default()
     };
     q3.messages.push(make_msg("M-only", "queued", false, ""));
-    let rb3 = q3.snapshot_for_steer_rollback("M-only", Some(false)).unwrap();
+    let rb3 = q3
+        .snapshot_for_steer_rollback("M-only", Some(false))
+        .unwrap();
     q3.messages[0].state = "sending".into();
     q3.messages[0].steer = true;
     q3.awaiting_turn = Some("M-only".into());
@@ -2818,7 +2993,10 @@ fn restricted_steer_rollback_restores_siblings_reason_and_editing_originals() {
     // .await 期间后台结算清空 awaiting_turn
     q3.awaiting_turn = None;
     q3.rollback_restricted_steer(&rb3);
-    assert!(q3.awaiting_turn.is_none(), "已结算清空的 awaiting_turn 不得被 rollback 复活");
+    assert!(
+        q3.awaiting_turn.is_none(),
+        "已结算清空的 awaiting_turn 不得被 rollback 复活"
+    );
     assert_eq!(q3.messages[0].state, "queued");
     assert!(!q3.messages[0].steer);
 }

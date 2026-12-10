@@ -520,7 +520,9 @@ impl ScheduledMessages {
             .as_ref()
             .is_some_and(|summary| summary["readOnly"] == true)
         {
-            return Err(ApiError::new(409, "此侧边会话已结束或仅支持只读查看，无法创建定时消息").into());
+            return Err(
+                ApiError::new(409, "此侧边会话已结束或仅支持只读查看，无法创建定时消息").into(),
+            );
         }
         let detail = controller.harness.known_side(&thread_id).await || agy_side_summary.is_some();
         let response = controller
@@ -602,7 +604,8 @@ impl ScheduledMessages {
         payload: &Value,
         authorization: &HarnessAuthorization,
     ) -> Result<ScheduledMessage, ApiError> {
-        self.update_with_controller(None, payload, authorization).await
+        self.update_with_controller(None, payload, authorization)
+            .await
     }
 
     async fn update_with_controller(
@@ -632,11 +635,13 @@ impl ScheduledMessages {
         }
         // OPT-011 + 跨项目单草稿：含引用或结构化行内提及（fileMentions / inlineQuotes / skills）的定时消息
         // 必须走新版完整撤回编辑（withdrawScheduledMessage），禁止旧版原位只改 prompt 导致与旧 composerDraft 撕裂。
-        let has_structured_draft = ["fileMentions", "inlineQuotes", "skills"].iter().any(|key| {
-            message.payload["composerDraft"][key]
-                .as_array()
-                .is_some_and(|items| !items.is_empty())
-        });
+        let has_structured_draft = ["fileMentions", "inlineQuotes", "skills"]
+            .iter()
+            .any(|key| {
+                message.payload["composerDraft"][key]
+                    .as_array()
+                    .is_some_and(|items| !items.is_empty())
+            });
         if super::quote_refs::has_quotes(&message.payload) || has_structured_draft {
             return Err(ApiError::new(
                 409,
@@ -1132,9 +1137,11 @@ mod tests {
             Err(("error", "会话繁忙".into()))
         );
         assert_eq!(
-            send_outcome(Err(ApiError::device_unauthorized("授权失效").after_admission()))
-                .unwrap_err()
-                .0,
+            send_outcome(Err(
+                ApiError::device_unauthorized("授权失效").after_admission()
+            ))
+            .unwrap_err()
+            .0,
             "unknown",
             "已受理后授权失效：结果无法确认"
         );
@@ -1314,7 +1321,7 @@ mod tests {
             "同一会话上一条还在发送时不并发认领下一条，其他会话不受影响"
         );
         let refused = store.remove("thread-a", &id(1)).await.unwrap_err();
-        assert_eq!(refused.code, 409, "正在发送的消息不能假装取消");
+        assert_eq!(refused.status_code(), 409, "正在发送的消息不能假装取消");
         store.finish_error(&id(1), "unknown", "结果待确认").await;
         assert_eq!(ids(&store.claim_due(250).await), vec![id(2)]);
         store.remove("thread-a", &id(1)).await.unwrap();
@@ -1363,7 +1370,7 @@ mod tests {
                 .update(&request, &authorization)
                 .await
                 .unwrap_err()
-                .code,
+                .status_code(),
             409,
             "旧页面不能覆盖新修改"
         );
@@ -1375,7 +1382,7 @@ mod tests {
                 .update(&invalid, &authorization)
                 .await
                 .unwrap_err()
-                .code,
+                .status_code(),
             400
         );
         invalid["sendAtMs"] = json!(1);
@@ -1384,7 +1391,7 @@ mod tests {
                 .update(&invalid, &authorization)
                 .await
                 .unwrap_err()
-                .code,
+                .status_code(),
             400
         );
         invalid["sendAtMs"] = changed.send_at_ms.into();
@@ -1394,7 +1401,7 @@ mod tests {
                 .update(&invalid, &authorization)
                 .await
                 .unwrap_err()
-                .code,
+                .status_code(),
             404
         );
         assert!(
@@ -1417,7 +1424,7 @@ mod tests {
                 .update(&request, &authorization)
                 .await
                 .unwrap_err()
-                .code,
+                .status_code(),
             409
         );
         store
@@ -1428,7 +1435,7 @@ mod tests {
                 .update(&request, &authorization)
                 .await
                 .unwrap_err()
-                .code,
+                .status_code(),
             409
         );
     }
@@ -1470,7 +1477,7 @@ mod tests {
                 .withdraw(&stale, &authorization)
                 .await
                 .unwrap_err()
-                .code,
+                .status_code(),
             409
         );
         stale["expectedUpdatedAtMs"] = json!(1);
@@ -1480,7 +1487,7 @@ mod tests {
                 .withdraw(&stale, &authorization)
                 .await
                 .unwrap_err()
-                .code,
+                .status_code(),
             404
         );
         let taken = store.withdraw(&request, &authorization).await.unwrap();
@@ -1506,7 +1513,7 @@ mod tests {
                 .withdraw(&request, &authorization)
                 .await
                 .unwrap_err()
-                .code,
+                .status_code(),
             404
         );
 
@@ -1517,7 +1524,7 @@ mod tests {
                 .withdraw(&request, &authorization)
                 .await
                 .unwrap_err()
-                .code,
+                .status_code(),
             409,
             "认领已经开始的消息不能通过编辑撤回"
         );
@@ -1529,7 +1536,7 @@ mod tests {
                 .withdraw(&request, &authorization)
                 .await
                 .unwrap_err()
-                .code,
+                .status_code(),
             409
         );
         store
@@ -1806,7 +1813,7 @@ mod tests {
             Ok(())
         })
         .unwrap_err();
-        assert_eq!(refused.code, 409, "总量超限时拒绝新增");
+        assert_eq!(refused.status_code(), 409, "总量超限时拒绝新增");
         assert_eq!(state.stored.messages.len(), 2, "被拒绝的新增不留痕");
         assert!(
             std::fs::read(&path).unwrap().len() <= limit,
@@ -1817,7 +1824,11 @@ mod tests {
             Ok(())
         })
         .unwrap_err();
-        assert_eq!(refused_edit.code, 409, "编辑不能通过保持条数绕过存储上限");
+        assert_eq!(
+            refused_edit.status_code(),
+            409,
+            "编辑不能通过保持条数绕过存储上限"
+        );
         assert_eq!(
             state.stored.messages[0].payload["prompt"]
                 .as_str()
@@ -1957,7 +1968,7 @@ mod tests {
             )
             .await
             .unwrap_err();
-        assert_eq!(read_err.code, 403);
+        assert_eq!(read_err.status_code(), 403);
         let update_err = store
             .update(
                 &json!({
@@ -1971,7 +1982,7 @@ mod tests {
             )
             .await
             .unwrap_err();
-        assert_eq!(update_err.code, 403);
+        assert_eq!(update_err.status_code(), 403);
         let withdraw_err = store
             .withdraw(
                 &json!({ "threadId": msg.thread_id, "messageId": msg.id, "expectedUpdatedAtMs": msg.updated_at_ms }),
@@ -1979,7 +1990,7 @@ mod tests {
             )
             .await
             .unwrap_err();
-        assert_eq!(withdraw_err.code, 403);
+        assert_eq!(withdraw_err.status_code(), 403);
 
         // 原创建设备 A 可以读取草稿、修改时间正文并撤回。
         let draft = store
@@ -1989,7 +2000,10 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(draft["draft"]["images"][0]["staged"]["id"], "00000000-0000-4000-8000-0000000000aa");
+        assert_eq!(
+            draft["draft"]["images"][0]["staged"]["id"],
+            "00000000-0000-4000-8000-0000000000aa"
+        );
         let updated = store
             .update(
                 &json!({
