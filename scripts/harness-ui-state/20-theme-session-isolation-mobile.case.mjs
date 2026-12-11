@@ -1,21 +1,695 @@
-import test from "node:test";
+import test, { afterEach } from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
-import rawVm from "node:vm";
+import { resolve } from "node:path";
 import { loadHarnessCss } from "../harness-css-helper.mjs";
-import { loadHarnessAppSource } from "../harness-source.mjs";
-import {
-  currentModelCatalogCacheVersion,
-  deferred,
-  eventsClient,
-  platform,
-  remoteSource,
-  sourceSection,
-  vm,
-} from "./shared-core.mjs";
-import {
-  connectionDiagnosticsHarness,
-} from "./shared-harnesses.mjs";
+import { createHarnessModuleLoader as rawCreateHarnessModuleLoader } from "../harness-esm-loader.mjs";
+
+// ---- 公共基础设施（零 VM，纯 Node 22 原生 ESM Loader 夹具底座） ----
+
+const HARNESS_ASSET_ROOT = resolve(import.meta.dirname, "../../assets/harness");
+const ELVES_WEB_ROOT = resolve(import.meta.dirname, "../../apps/elves/web");
+const noop = () => {};
+const asyncNoop = async () => {};
+
+const activeCleanups = [];
+function registerCleanup(fn) {
+  if (typeof fn === "function") activeCleanups.push(fn);
+  return fn;
+}
+
+afterEach(async () => {
+  while (activeCleanups.length) {
+    const fn = activeCleanups.pop();
+    try { await fn(); } catch {}
+  }
+});
+
+async function readHarnessAsset(relPath) {
+  return readFile(resolve(HARNESS_ASSET_ROOT, relPath), "utf8");
+}
+
+function deferred() {
+  let resolvePromise, rejectPromise;
+  const promise = new Promise((res, rej) => {
+    resolvePromise = res;
+    rejectPromise = rej;
+  });
+  return { promise, resolve: resolvePromise, reject: rejectPromise };
+}
+
+function settle() {
+  return new Promise(resolvePromise => setImmediate(resolvePromise));
+}
+
+function createMemoryStorage(initial = {}) {
+  const records = new Map(Object.entries(initial));
+  return {
+    records,
+    get length() { return records.size; },
+    key(index) { return [...records.keys()][index] ?? null; },
+    getItem(key) { return records.has(String(key)) ? records.get(String(key)) : null; },
+    setItem(key, value) { records.set(String(key), String(value)); },
+    removeItem(key) { records.delete(String(key)); },
+    clear() { records.clear(); },
+  };
+}
+
+function createFakeClock(startMs = 1000) {
+  let current = startMs;
+  const RealDate = Date;
+  class FakeDate extends RealDate {
+    constructor(...args) {
+      if (args.length === 0) super(current);
+      else super(...args);
+    }
+    static now() { return current; }
+  }
+  return {
+    Date: FakeDate,
+    performance: { now: () => current },
+    now: () => current,
+    advance(ms) { current += ms; },
+  };
+}
+
+function createFakeTimers() {
+  let nextId = 1;
+  const timers = new Map();
+  const schedule = (fn, delay = 0, interval = false) => {
+    const id = nextId++;
+    timers.set(id, { callback: fn, delay: Number(delay) || 0, interval });
+    return id;
+  };
+  const cancel = id => { timers.delete(id); };
+  return {
+    timers,
+    setTimeout: (fn, delay = 0) => schedule(fn, delay, false),
+    setInterval: (fn, delay = 0) => schedule(fn, delay, true),
+    clearTimeout: cancel,
+    clearInterval: cancel,
+  };
+}
+
+// 仅在测试显式 mock 外部边界模块时自动补全其剩余具名导出，避免被测真实模块链接期因未用到的导出报 SyntaxError；
+// 未出现在 mocks 里的生产模块一律按真实 ESM 源码原样加载，绝不 self-mocking。
+const moduleExportMetaCache = new Map();
+
+function readModuleExportMeta(spec) {
+  const rel = String(spec || "").replace(/^\/+/, "");
+  if (moduleExportMetaCache.has(rel)) return moduleExportMetaCache.get(rel);
+  const meta = new Map();
+  if (/\.js$/i.test(rel)) {
+    try {
+      const src = readFileSync(resolve(HARNESS_ASSET_ROOT, rel), "utf8");
+      for (const m of src.matchAll(/^export\s+(?:async\s+)?function\s+([A-Za-z_$][\w$]*)/gm)) {
+        meta.set(m[1], "function");
+      }
+      for (const m of src.matchAll(/^export\s+class\s+([A-Za-z_$][\w$]*)/gm)) {
+        meta.set(m[1], "class");
+      }
+      for (const m of src.matchAll(/^export\s+(?:const|let|var)\s+\{([^}]+)\}/gm)) {
+        for (const item of m[1].split(",")) {
+          const clean = item.trim().split(/[\s=:]/).filter(Boolean).at(-1);
+          if (clean && /^[A-Za-z_$][\w$]*$/.test(clean) && !meta.has(clean)) meta.set(clean, "value");
+        }
+      }
+      for (const m of src.matchAll(/^export\s+(?:const|let|var)\s+([A-Za-z_$][\w$]*[^\n;]*)/gm)) {
+        const line = m[1];
+        let depth = 0;
+        let seg = "";
+        const flush = segment => {
+          const eqIdx = segment.indexOf("=");
+          const name = (eqIdx >= 0 ? segment.slice(0, eqIdx) : segment).trim().split(/\s+/)[0];
+          const rhs = eqIdx >= 0 ? segment.slice(eqIdx + 1).trim() : "";
+          if (!name || !/^[A-Za-z_$][\w$]*$/.test(name) || meta.has(name)) return;
+          if (/^new\s+Map\b/.test(rhs)) meta.set(name, "map");
+          else if (/^new\s+Set\b/.test(rhs)) meta.set(name, "set");
+          else if (/^new\s+WeakMap\b/.test(rhs)) meta.set(name, "weakmap");
+          else if (/^(?:async\s+)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>/.test(rhs)) meta.set(name, "function");
+          else meta.set(name, "value");
+        };
+        for (let i = 0; i < line.length; i++) {
+          const ch = line[i];
+          if (ch === "(" || ch === "[" || ch === "{") depth++;
+          else if ((ch === ")" || ch === "]" || ch === "}") && depth > 0) depth--;
+          if (ch === "," && depth === 0) {
+            flush(seg);
+            seg = "";
+          } else {
+            seg += ch;
+          }
+        }
+        flush(seg);
+      }
+      for (const m of src.matchAll(/^export\s+\{([^}]+)\}/gm)) {
+        for (const item of m[1].split(",")) {
+          const parts = item.trim().split(/\s+as\s+/);
+          const exported = (parts[1] || parts[0] || "").trim();
+          if (exported && /^[A-Za-z_$][\w$]*$/.test(exported) && !meta.has(exported)) {
+            meta.set(exported, "function");
+          }
+        }
+      }
+    } catch {}
+  }
+  moduleExportMetaCache.set(rel, meta);
+  return meta;
+}
+
+function defaultExportValueForKind(kind) {
+  switch (kind) {
+    case "function": return noop;
+    case "class": return class {};
+    case "map": return new Map();
+    case "set": return new Set();
+    case "weakmap": return new WeakMap();
+    default: return undefined;
+  }
+}
+
+function padExplicitBoundaryMock(spec, override) {
+  const padded = {};
+  const meta = readModuleExportMeta(spec);
+  for (const [name, kind] of meta.entries()) {
+    padded[name] = defaultExportValueForKind(kind);
+  }
+  if (override && typeof override === "object") {
+    for (const key of Object.getOwnPropertyNames(override)) {
+      Object.defineProperty(padded, key, Object.getOwnPropertyDescriptor(override, key));
+    }
+  }
+  return padded;
+}
+
+function createHarnessModuleLoader({ mocks = {}, globals = {}, assetRoot = HARNESS_ASSET_ROOT } = {}) {
+  const paddedMocks = {};
+  for (const [spec, value] of Object.entries(mocks || {})) {
+    paddedMocks[spec] = assetRoot === HARNESS_ASSET_ROOT ? padExplicitBoundaryMock(spec, value) : value;
+  }
+  const trackedTimeouts = new Set();
+  const trackedIntervals = new Set();
+  const nativeSetTimeout = globalThis.setTimeout;
+  const nativeClearTimeout = globalThis.clearTimeout;
+  const nativeSetInterval = globalThis.setInterval;
+  const nativeClearInterval = globalThis.clearInterval;
+  const mergedGlobals = { ...(globals || {}) };
+  if (!Object.hasOwn(mergedGlobals, "setTimeout")) {
+    mergedGlobals.setTimeout = (fn, delay, ...args) => {
+      const id = nativeSetTimeout((...cbArgs) => {
+        trackedTimeouts.delete(id);
+        return fn(...cbArgs);
+      }, delay, ...args);
+      trackedTimeouts.add(id);
+      return id;
+    };
+  }
+  if (!Object.hasOwn(mergedGlobals, "clearTimeout")) {
+    mergedGlobals.clearTimeout = id => {
+      trackedTimeouts.delete(id);
+      return nativeClearTimeout(id);
+    };
+  }
+  if (!Object.hasOwn(mergedGlobals, "setInterval")) {
+    mergedGlobals.setInterval = (fn, delay, ...args) => {
+      const id = nativeSetInterval(fn, delay, ...args);
+      trackedIntervals.add(id);
+      return id;
+    };
+  }
+  if (!Object.hasOwn(mergedGlobals, "clearInterval")) {
+    mergedGlobals.clearInterval = id => {
+      trackedIntervals.delete(id);
+      return nativeClearInterval(id);
+    };
+  }
+  const loader = rawCreateHarnessModuleLoader({ mocks: paddedMocks, globals: mergedGlobals, assetRoot });
+  const rawDispose = loader.dispose.bind(loader);
+  loader.dispose = () => {
+    for (const id of trackedTimeouts) nativeClearTimeout(id);
+    trackedTimeouts.clear();
+    for (const id of trackedIntervals) nativeClearInterval(id);
+    trackedIntervals.clear();
+    rawDispose();
+  };
+  registerCleanup(() => loader.dispose());
+  return loader;
+}
+
+class FakeNode {
+  constructor(tag = "div", className = "", text = "", ownerDoc = null) {
+    this.tag = String(tag || "div").toLowerCase();
+    this.tagName = this.tag.toUpperCase();
+    this.className = className ? String(className) : "";
+    this.children = [];
+    this.childNodes = this.children;
+    this.parentNode = null;
+    this.parentElement = null;
+    this._ownerDoc = ownerDoc;
+    this.attributes = new Map();
+    this.dataset = {};
+    this.style = {
+      setProperty(k, v) { this[k] = String(v); },
+      removeProperty(k) { delete this[k]; },
+      getPropertyValue(k) { return this[k] || ""; },
+    };
+    this.hidden = false;
+    this.disabled = false;
+    this.inert = false;
+    this.checked = false;
+    this.open = false;
+    this.value = "";
+    this.title = "";
+    this.placeholder = "";
+    this.id = "";
+    this.type = "";
+    this.isConnected = true;
+    this.scrollTop = 0;
+    this.scrollHeight = 0;
+    this.clientHeight = 0;
+    this.offsetWidth = 240;
+    this.clientWidth = 240;
+    this.selectionStart = 0;
+    this.selectionEnd = 0;
+    this.listeners = new Map();
+    this._text = text == null ? "" : String(text);
+  }
+  get textContent() {
+    if (this.children.length === 0) return this._text;
+    return this._text + this.children.map(c => c?.textContent || "").join("");
+  }
+  set textContent(v) {
+    for (const c of this.children) {
+      if (c && typeof c === "object") { c.parentNode = null; c.parentElement = null; }
+    }
+    this.children.length = 0;
+    this._text = v == null ? "" : String(v);
+  }
+  get firstElementChild() { return this.children[0] || null; }
+  get childElementCount() { return this.children.length; }
+  get ownerDocument() { return this._ownerDoc || globalThis.document || null; }
+  get classList() {
+    const node = this;
+    const tokens = () => String(node.className || "").split(/\s+/).filter(Boolean);
+    return {
+      add(...names) {
+        const set = new Set(tokens());
+        for (const n of names) if (n) set.add(String(n));
+        node.className = [...set].join(" ");
+      },
+      remove(...names) {
+        const set = new Set(tokens());
+        for (const n of names) set.delete(String(n));
+        node.className = [...set].join(" ");
+      },
+      toggle(name, force) {
+        const set = new Set(tokens());
+        const next = force === undefined ? !set.has(name) : Boolean(force);
+        if (next) set.add(name);
+        else set.delete(name);
+        node.className = [...set].join(" ");
+        return next;
+      },
+      contains(name) { return tokens().includes(name); },
+    };
+  }
+  append(...items) {
+    for (const item of items) {
+      if (item == null || item === false) continue;
+      const node = typeof item === "string" || typeof item === "number"
+        ? { nodeType: 3, textContent: String(item) }
+        : item;
+      if (node.parentNode && Array.isArray(node.parentNode.children)) {
+        const idx = node.parentNode.children.indexOf(node);
+        if (idx >= 0) node.parentNode.children.splice(idx, 1);
+      }
+      node.parentNode = this;
+      node.parentElement = this;
+      if (typeof node.isConnected === "boolean") node.isConnected = true;
+      this.children.push(node);
+    }
+  }
+  prepend(...items) {
+    for (const item of [...items].reverse()) {
+      if (item == null || item === false) continue;
+      const node = typeof item === "string" || typeof item === "number"
+        ? { nodeType: 3, textContent: String(item) }
+        : item;
+      if (node.parentNode && Array.isArray(node.parentNode.children)) {
+        const idx = node.parentNode.children.indexOf(node);
+        if (idx >= 0) node.parentNode.children.splice(idx, 1);
+      }
+      node.parentNode = this;
+      node.parentElement = this;
+      if (typeof node.isConnected === "boolean") node.isConnected = true;
+      this.children.unshift(node);
+    }
+  }
+  insertBefore(child, ref) {
+    if (!child) return child;
+    if (child.parentNode && Array.isArray(child.parentNode.children)) {
+      const oldIdx = child.parentNode.children.indexOf(child);
+      if (oldIdx >= 0) child.parentNode.children.splice(oldIdx, 1);
+    }
+    child.parentNode = this;
+    child.parentElement = this;
+    if (typeof child.isConnected === "boolean") child.isConnected = true;
+    const idx = ref ? this.children.indexOf(ref) : -1;
+    if (idx >= 0) this.children.splice(idx, 0, child);
+    else this.children.push(child);
+    return child;
+  }
+  removeChild(child) {
+    const idx = this.children.indexOf(child);
+    if (idx >= 0) {
+      this.children.splice(idx, 1);
+      if (child && typeof child === "object") {
+        child.parentNode = null;
+        child.parentElement = null;
+      }
+    }
+    return child;
+  }
+  replaceChildren(...items) {
+    for (const old of [...this.children]) {
+      if (old && typeof old === "object") {
+        old.parentNode = null;
+        old.parentElement = null;
+      }
+    }
+    this.children.length = 0;
+    this._text = "";
+    this.append(...items);
+  }
+  before(...items) {
+    const parent = this.parentNode;
+    if (!parent || !Array.isArray(parent.children)) return;
+    let idx = parent.children.indexOf(this);
+    if (idx < 0) return;
+    for (const item of items) {
+      if (item == null || item === false) continue;
+      const node = typeof item === "string" || typeof item === "number"
+        ? { nodeType: 3, textContent: String(item) }
+        : item;
+      node.parentNode = parent;
+      node.parentElement = parent;
+      parent.children.splice(idx++, 0, node);
+    }
+  }
+  after(...items) {
+    const parent = this.parentNode;
+    if (!parent || !Array.isArray(parent.children)) return;
+    let idx = parent.children.indexOf(this);
+    if (idx < 0) return;
+    for (const item of items) {
+      if (item == null || item === false) continue;
+      const node = typeof item === "string" || typeof item === "number"
+        ? { nodeType: 3, textContent: String(item) }
+        : item;
+      node.parentNode = parent;
+      node.parentElement = parent;
+      parent.children.splice(++idx, 0, node);
+    }
+  }
+  remove() {
+    if (this.parentNode && Array.isArray(this.parentNode.children)) {
+      const idx = this.parentNode.children.indexOf(this);
+      if (idx >= 0) this.parentNode.children.splice(idx, 1);
+    }
+    this.parentNode = null;
+    this.parentElement = null;
+    this.isConnected = false;
+  }
+  setAttribute(k, v) {
+    this.attributes.set(k, String(v));
+    if (k === "id") this.id = String(v);
+  }
+  getAttribute(k) { return this.attributes.has(k) ? this.attributes.get(k) : null; }
+  removeAttribute(k) { this.attributes.delete(k); }
+  hasAttribute(k) { return this.attributes.has(k); }
+  addEventListener(type, fn) {
+    if (!this.listeners.has(type)) this.listeners.set(type, new Set());
+    this.listeners.get(type).add(fn);
+  }
+  removeEventListener(type, fn) { this.listeners.get(type)?.delete(fn); }
+  dispatchEvent(event) {
+    const ev = typeof event === "string" ? { type: event, target: this } : event;
+    for (const fn of [...(this.listeners.get(ev?.type) || [])]) fn.call(this, ev);
+    return true;
+  }
+  dispatch(type, event) {
+    for (const fn of [...(this.listeners.get(type) || [])]) fn.call(this, event);
+  }
+  focus() {
+    const doc = this.ownerDocument;
+    if (doc) doc.activeElement = this;
+    this.onfocus?.();
+  }
+  blur() { this.onblur?.(); }
+  setSelectionRange(start, end) { this.selectionStart = start; this.selectionEnd = end; }
+  scrollIntoView() {}
+  hasPointerCapture() { return false; }
+  releasePointerCapture() {}
+  click() {
+    if (this.disabled) return;
+    const ev = { target: this, currentTarget: this, preventDefault: noop, stopPropagation: noop };
+    this.onclick?.(ev);
+    for (const fn of [...(this.listeners.get("click") || [])]) fn.call(this, ev);
+  }
+  getBoundingClientRect() { return { left: 100, top: 100, right: 300, bottom: 136, width: 200, height: 36 }; }
+  contains(target) {
+    if (target === this) return true;
+    return this.children.some(c => c && typeof c.contains === "function" && c.contains(target));
+  }
+  _matchesSimple(part) {
+    let rest = String(part || "").trim();
+    if (!rest) return false;
+    if (rest.includes(":not(:disabled)")) {
+      if (this.disabled) return false;
+      rest = rest.replace(/:not\(:disabled\)/g, "");
+    }
+    const attrMatches = [...rest.matchAll(/\[([^\]=]+)(?:=["']?([^\]"']*)["']?)?\]/g)];
+    for (const [, attr, expected] of attrMatches) {
+      if (attr === "hidden" && expected === undefined) {
+        if (!this.hidden && !this.hasAttribute("hidden")) return false;
+      } else if (attr === "inert" && expected === undefined) {
+        if (!this.inert && !this.hasAttribute("inert")) return false;
+      } else if (expected === undefined) {
+        if (!this.hasAttribute(attr)) return false;
+      } else if (String(this.getAttribute(attr) ?? "") !== expected) {
+        return false;
+      }
+    }
+    rest = rest.replace(/\[[^\]]+\]/g, "");
+    const idMatch = rest.match(/#([A-Za-z0-9_-]+)/);
+    if (idMatch && this.id !== idMatch[1]) return false;
+    rest = rest.replace(/#[A-Za-z0-9_-]+/g, "");
+    const tagMatch = rest.match(/^([A-Za-z][A-Za-z0-9-]*)/);
+    if (tagMatch && this.tag !== tagMatch[1].toLowerCase()) return false;
+    const clsMatches = [...rest.matchAll(/\.([a-zA-Z0-9_-]+)/g)];
+    for (const m of clsMatches) {
+      if (!this.classList.contains(m[1])) return false;
+    }
+    return true;
+  }
+  _matchesSelector(selector) {
+    return String(selector || "").split(",").some(group => {
+      const parts = group.trim().split(/\s+/).filter(Boolean);
+      if (parts.length === 0) return false;
+      if (!this._matchesSimple(parts[parts.length - 1])) return false;
+      let parent = this.parentElement;
+      for (let i = parts.length - 2; i >= 0; i--) {
+        while (parent && (!parent._matchesSimple || !parent._matchesSimple(parts[i]))) {
+          parent = parent.parentElement;
+        }
+        if (!parent) return false;
+        parent = parent.parentElement;
+      }
+      return true;
+    });
+  }
+  closest(selector) {
+    let cur = this;
+    while (cur) {
+      if (typeof cur._matchesSelector === "function" && cur._matchesSelector(selector)) return cur;
+      cur = cur.parentElement;
+    }
+    return null;
+  }
+  querySelectorAll(selector) {
+    const result = [];
+    const visit = node => {
+      for (const child of node.children || []) {
+        if (child && typeof child._matchesSelector === "function") {
+          if (child._matchesSelector(selector)) result.push(child);
+          visit(child);
+        }
+      }
+    };
+    visit(this);
+    return result;
+  }
+  querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
+}
+
+function makeEl(tag = "div", className = "", text = "", ownerDoc = null) {
+  return new FakeNode(tag, className, text, ownerDoc);
+}
+
+function makeBtn(text = "", label = "", onclick = noop, className = "", ownerDoc = null) {
+  const node = makeEl("button", className, text, ownerDoc);
+  node.type = "button";
+  if (label) node.setAttribute("aria-label", label);
+  if (typeof onclick === "function") node.onclick = onclick;
+  return node;
+}
+
+function createBaseDomGlobals(overrides = {}) {
+  const body = makeEl("body");
+  const documentElement = makeEl("html");
+  const doc = {
+    hidden: false,
+    visibilityState: "visible",
+    readyState: "complete",
+    body,
+    documentElement,
+    activeElement: null,
+    createElement: tag => makeEl(tag, "", "", doc),
+    createTextNode: text => ({ nodeType: 3, textContent: String(text) }),
+    getElementById: id => body.querySelector(`#${id}`),
+    querySelector: sel => body.querySelector(sel),
+    querySelectorAll: sel => body.querySelectorAll(sel),
+    addEventListener: noop,
+    removeEventListener: noop,
+    ...(overrides.document || {}),
+  };
+  body._ownerDoc = doc;
+  documentElement._ownerDoc = doc;
+  const win = {
+    innerWidth: 1280,
+    innerHeight: 800,
+    addEventListener: noop,
+    removeEventListener: noop,
+    dispatchEvent: noop,
+    matchMedia: () => ({ matches: false, addEventListener: noop, removeEventListener: noop }),
+    requestAnimationFrame: fn => { fn(); return 1; },
+    cancelAnimationFrame: noop,
+    ...(overrides.window || {}),
+  };
+  const loc = {
+    origin: "http://127.0.0.1:45222",
+    href: "http://127.0.0.1:45222/",
+    pathname: "/",
+    search: "",
+    hash: "",
+    ...(overrides.location || {}),
+  };
+  return {
+    document: doc,
+    window: win,
+    location: loc,
+    navigator: { onLine: true, ...(overrides.navigator || {}) },
+    sessionStorage: overrides.sessionStorage || createMemoryStorage(),
+    localStorage: overrides.localStorage || createMemoryStorage(),
+    matchMedia: overrides.matchMedia || win.matchMedia,
+    requestAnimationFrame: overrides.requestAnimationFrame || win.requestAnimationFrame,
+    cancelAnimationFrame: overrides.cancelAnimationFrame || win.cancelAnimationFrame,
+    ResizeObserver: overrides.ResizeObserver || class { observe() {} disconnect() {} },
+    EventSource: overrides.EventSource || { OPEN: 1, CONNECTING: 0, CLOSED: 2 },
+    ...(overrides.extra || {}),
+  };
+}
+
+async function connectionDiagnosticsHarness({
+  android = true,
+  extraGlobals = {},
+  extraMocks = {},
+} = {}) {
+  const logs = [];
+  const documentListeners = new Map();
+  const windowListeners = new Map();
+  const bridgeMessages = [];
+  const bridgeListeners = new Map();
+  const clock = createFakeClock(1000);
+  const fakeTimers = createFakeTimers();
+
+  const docObj = {
+    hidden: false,
+    cookie: "",
+    documentElement: {
+      dataset: {},
+      classList: { add: noop, remove: noop },
+      style: { setProperty: noop, getPropertyValue: () => "" },
+      getAnimations: () => [],
+    },
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    addEventListener: (type, cb) => documentListeners.set(type, cb),
+    removeEventListener: type => documentListeners.delete(type),
+  };
+
+  const winObj = {
+    location: new URL("https://diagnostics.example/"),
+    addEventListener: (type, cb) => windowListeners.set(type, cb),
+    removeEventListener: type => windowListeners.delete(type),
+  };
+
+  const loader = createHarnessModuleLoader({
+    globals: {
+      Date: clock.Date,
+      performance: clock.performance,
+      location: winObj.location,
+      window: winObj,
+      navigator: { onLine: true },
+      document: docObj,
+      addEventListener: winObj.addEventListener,
+      removeEventListener: winObj.removeEventListener,
+      setTimeout: fakeTimers.setTimeout,
+      setInterval: fakeTimers.setInterval,
+      clearTimeout: fakeTimers.clearTimeout,
+      clearInterval: fakeTimers.clearInterval,
+      ElvesAndroid: {
+        addEventListener: (type, cb) => bridgeListeners.set(type, cb),
+        postMessage: text => {
+          const message = JSON.parse(text);
+          if (message.type === "diagnostics-log") logs.push(message.event);
+          else bridgeMessages.push(message);
+        },
+      },
+      ...extraGlobals,
+    },
+    mocks: {
+      "platform.js": {
+        isAndroidContainer: () => android,
+        getAndroidAppInfo: async () => ({ diagnosticsVersion: 1, requestRoutingVersion: 2 }),
+        subscribeAndroidAmbientLight: noop,
+        syncAndroidSystemBars: noop,
+      },
+      ...extraMocks,
+    },
+  });
+
+  const diagMod = await loader.importModule("diagnostics.js");
+  await Promise.resolve();
+  await Promise.resolve();
+
+  return {
+    loader,
+    diagMod,
+    document: docObj,
+    logs,
+    timers: fakeTimers.timers,
+    documentListeners,
+    windowListeners,
+    bridgeMessages,
+    bridgeListeners,
+    advance: ms => clock.advance(ms),
+    now: () => clock.now(),
+  };
+}
+
+// ---- 测试用例（共 17 项，标题与顺序与 HEAD 100% 逐字一致） ----
 
 test("架构重构验收（A1-A4）：统一目录资源内核、单一真相源、权威上下文解析与显式斜杠菜单状态机", async () => {
   const {
@@ -152,80 +826,119 @@ test("架构重构验收（A1-A4）：统一目录资源内核、单一真相源
   const agyCalls = [];
   let releaseDiskAgy;
   const agySession = { device: { id: "dev-agy-disk", createdAtMs: 1700000000000 }, readOnly: false };
-  const agyScope = "antigravity:antigravity:local:project:proj-agy-disk";
   const agyDiskKey = '["antigravity","antigravity:local","cwd:e:/agy-disk"]';
   agyDiskStore.set(`skills:${agyDiskKey}`, {
     cwd: "E:/agy-disk", loadedAt: Date.now(), epoch: "", backend: "antigravity", instanceId: "antigravity:local",
     globalPaths: [], nativeCapabilities: { goal: true },
     data: [{ name: "disk-cmd", command: "disk-cmd", path: "antigravity-skill:disk-cmd", backend: "antigravity", scope: "native" }],
   });
-  const agyCtx = rawVm.createContext({
-    Date, Map, Set, Object, Array, JSON, Promise, Math, Number, String, Boolean, RegExp, Error, Symbol, AbortController,
-    setTimeout: () => 1, clearTimeout() {}, queueMicrotask,
-    document: { hidden: false }, navigator: { onLine: true }, pageLeaving: false,
-    connected: true, session: agySession,
-    sidebar: { recent: [], pinnedThreads: [], projects: [{ id: "proj-agy-disk", roots: ["E:/agy-disk"], threads: [] }] },
-    selectedId: null, creating: true, creationProject: "proj-agy-disk",
-    creationBackend: "antigravity", creationInstanceId: "antigravity:local",
-    activeBackend: () => "antigravity", activeInstanceId: () => "antigravity:local",
-    isClaude: () => false, isAntigravity: () => true,
-    backendCapability: () => true, sessionInstanceEnabled: () => true, threadInstanceConfirmed: () => true, threadReadOnly: () => false,
-    privateInputScope: s => s ? JSON.stringify([s.device.id, s.device.createdAtMs]) : null,
-    readMainSessionState: () => ({ selectedId: null, thread: null, creating: true, selectionVersion: 1 }),
-    getMainConversationPane: () => ({ state: { threadMissing: false, threadMissingChecking: false } }),
-    getMainPaneRef: name => name === "projectSelect" ? { value: "proj-agy-disk" } : null,
-    getMainPaneComposer: () => ({ state: { selectedSkills: [] } }),
-    getConversationPanesForThread: () => [],
-    notifyAllPanesSkillsUpdated() {}, notifySidePanesSkillsUpdated() {},
-    loadModels: async () => [], scheduleMessages() {}, updateComposer() {},
-    syncAntigravityForkCapability: () => false, promoteReadPriority() {},
-    randomId: () => "ep-agy",
-    element: () => ({ classList: { add() {} }, setAttribute() {}, innerHTML: "" }),
-    icon: () => ({ classList: { add() {} } }), promptOptimizationIcon: () => ({ classList: { add() {} } }),
-    SLASH_COMMAND_ALIASES: { compact: ["compact"], promptOptimize: ["optimize"] }, scoreSlashCandidate: () => 1,
-    modelContextKey: () => "antigravity:local", modelDefaults: { model: "", reasoningEffort: "" },
-    modelsLoadedAt: 0, modelsPromise: null, modelsRetryAt: 0, modelsScope: "", setModelDefaults(v) { return v; },
-    readScope: JSON.stringify([agySession.device.id, agySession.device.createdAtMs]),
-    readCache: {
-      async get(_o, kind, id) {
-        if (kind === "skills" && id === agyDiskKey) {
-          return await new Promise(r => { releaseDiskAgy = () => r(agyDiskStore.get(`${kind}:${id}`)); });
-        }
-        return null;
-      },
-      async put(_o, kind, id, val) { agyDiskStore.set(`${kind}:${id}`, val); return true; },
+  const agyReadScope = JSON.stringify([agySession.device.id, agySession.device.createdAtMs]);
+  const agyLoader = createHarnessModuleLoader({
+    globals: {
+      document: { hidden: false },
+      navigator: { onLine: true },
+      setTimeout: () => 1,
+      clearTimeout: noop,
     },
-    optionalCachedRead: p => p,
-    cacheDisplayData: (kind, id, val) => { agyDiskStore.set(`${kind}:${id}`, val); },
-    api: async (_p, payload, _id, _sig, opts) => {
-      agyCalls.push({ payload: { ...payload }, opts: opts || null });
-      return {
-        ok: true, backend: "antigravity", instanceId: "antigravity:local", cwd: "E:/agy-disk",
-        data: [{ name: "disk-cmd", command: "disk-cmd", path: "antigravity-skill:disk-cmd", backend: "antigravity", scope: "native" }],
-        nativeCapabilities: { goal: true, fork: true },
-      };
+    mocks: {
+      "ui/dom.js": {
+        $: () => null,
+        element: () => ({ classList: { add: noop }, setAttribute: noop, innerHTML: "" }),
+      },
+      "ui/icons.js": {
+        icon: () => ({ classList: { add: noop } }),
+        promptOptimizationIcon: () => ({ classList: { add: noop } }),
+      },
+      "core/actions.js": {
+        loadModels: async () => [],
+        scheduleMessages: noop,
+        updateComposer: noop,
+      },
+      "core/pane-registry.js": {
+        readMainSessionState: () => ({ selectedId: null, thread: null, creating: true, selectionVersion: 1 }),
+        getMainConversationPane: () => ({ state: { threadMissing: false, threadMissingChecking: false } }),
+        getMainPaneRef: name => (name === "projectSelect" ? { value: "proj-agy-disk" } : null),
+        getMainPaneComposer: () => ({ state: { selectedSkills: [] } }),
+        getConversationPanesForThread: () => [],
+        notifyAllPanesSkillsUpdated: noop,
+        notifySidePanesSkillsUpdated: noop,
+      },
+      "core/stores.js": {
+        readCache: {
+          async get(_o, kind, id) {
+            if (kind === "skills" && id === agyDiskKey) {
+              return await new Promise(r => { releaseDiskAgy = () => r(agyDiskStore.get(`${kind}:${id}`)); });
+            }
+            return null;
+          },
+          async put(_o, kind, id, val) { agyDiskStore.set(`${kind}:${id}`, val); return true; },
+        },
+      },
+      "core/util.js": { randomId: () => "ep-agy" },
+      "features/api.js": {
+        promoteReadPriority: noop,
+        api: async (_p, payload, _id, _sig, opts) => {
+          agyCalls.push({ payload: { ...payload }, opts: opts || null });
+          return {
+            ok: true, backend: "antigravity", instanceId: "antigravity:local", cwd: "E:/agy-disk",
+            data: [{ name: "disk-cmd", command: "disk-cmd", path: "antigravity-skill:disk-cmd", backend: "antigravity", scope: "native" }],
+            nativeCapabilities: { goal: true, fork: true },
+          };
+        },
+      },
+      "features/composer/model-catalog.js": {
+        modelContextKey: () => "antigravity:local",
+      },
+      "features/session/capabilities.js": {
+        activeBackend: () => "antigravity",
+        backendConnected: () => true,
+        isClaude: () => false,
+        isAntigravity: () => true,
+        backendCapability: () => true,
+        threadReadOnly: () => false,
+        privateInputScope: s => (s ? JSON.stringify([s.device.id, s.device.createdAtMs]) : null),
+        syncAntigravityForkCapability: () => false,
+        syncAntigravityGoalCapability: () => false,
+        syncAntigravitySideCapability: () => false,
+      },
+      "features/session/instances.js": {
+        activeInstanceId: () => "antigravity:local",
+        sessionInstanceEnabled: () => true,
+        threadInstanceConfirmed: () => true,
+      },
+      "features/session/thread-cache.js": {
+        readScope: agyReadScope,
+        optionalCachedRead: p => p,
+        cacheDisplayData: (kind, id, val) => { agyDiskStore.set(`${kind}:${id}`, val); },
+      },
     },
   });
-  rawVm.runInContext(remoteSource.section("function resolveSessionSkillContext(", "function resolveSessionSkillList("), agyCtx);
-  for (const mod of [
-    "features/composer/catalog-resource.js", "features/composer/skill-catalog.js",
-    "features/composer/skill-context.js", "features/composer/skills.js"
-  ]) {
-    rawVm.runInContext(remoteSource.moduleText(mod), agyCtx, { filename: mod });
-  }
+  const agyCoreState = await agyLoader.importModule("core/state.js");
+  const agyCreationState = await agyLoader.importModule("features/composer/creation-state.js");
+  const agySkills = await agyLoader.importModule("features/composer/skills.js");
+  agyCoreState.setConnected(true);
+  agyCoreState.setPageLeaving(false);
+  agyCoreState.setSession(agySession);
+  agyCoreState.setSidebar({ recent: [], pinnedThreads: [], projects: [{ id: "proj-agy-disk", roots: ["E:/agy-disk"], threads: [] }] });
+  agyCreationState.setCreationProject("proj-agy-disk");
+  agyCreationState.assignCreationBackend("antigravity");
+  agyCreationState.setCreationInstanceId("antigravity:local");
+
   // 模拟 syncBackendSkills 先发起读盘，期间 ensureAntigravityCommandCatalog 并发到来
-  agyCtx.syncBackendSkills({ syncFromComposer: true });
-  await new Promise(setImmediate);
-  agyCtx.ensureAntigravityCommandCatalog({ interactive: true });
+  agySkills.syncBackendSkills({ syncFromComposer: true });
+  await settle();
+  agySkills.ensureAntigravityCommandCatalog({ interactive: true });
   releaseDiskAgy();
-  await new Promise(r => setTimeout(r, 20));
+  await new Promise(r => setImmediate(() => setImmediate(r)));
+  await settle();
   assert.equal(agyCalls.length, 1, "并发读盘命中缺 fork 的旧磁盘缓存后必须自动补发一次 fork 探测");
   assert.equal(agyCalls[0].payload.forceReload, true);
   assert.equal(agyCalls[0].opts, null, "interactive:true 合并到读盘在途后补探须以前台优先级发出");
+  agyLoader.dispose();
 
   // 6c) userMessageSkillOptions 对 Claude/Antigravity 历史消息及无 threadId 空态隔离：
   // 仅从各自隔离作用域读取（globalSkillChoices: []），无 threadId 直接返回 {}，绝不构造 thread:null 回退读 Codex 全局目录
-  const ucSrc = remoteSource.moduleText("features/messages/user-content.js");
+  const ucSrc = await readHarnessAsset("features/messages/user-content.js");
   assert.match(ucSrc, /if \(backend === "claude" \|\| backend === "antigravity"\) \{\s*if \(!threadId\) return \{\};/);
   assert.match(ucSrc, /globalSkillChoices:\s*\[\]/);
   assert.match(ucSrc, /const scope = threadId \? `thread:\$\{threadId\}` : "";/);
@@ -234,215 +947,399 @@ test("架构重构验收（A1-A4）：统一目录资源内核、单一真相源
   // 7a) 活跃实例被禁用时，scheduleCatalogRefresh 不得调度 0ms 定时器造成无限死循环
   let scheduledTimers = 0;
   let disabledInst = true;
-  const loopCtx = rawVm.createContext({
-    Date, Map, Set, Object, Array, JSON, Promise, Math, Number, String, Boolean, RegExp, Error, Symbol, AbortController,
-    setTimeout: () => { scheduledTimers += 1; return 1; }, clearTimeout() {}, queueMicrotask,
-    document: { hidden: false }, navigator: { onLine: true }, pageLeaving: false,
-    connected: true, session: agySession,
-    sidebar: { recent: [{ id: "codex-dis-1", backend: "codex", cwd: "E:/repo-dis" }], pinnedThreads: [], projects: [] },
-    selectedId: "codex-dis-1", creating: false, creationProject: "",
-    activeBackend: () => "codex", activeInstanceId: () => "codex:local",
-    isClaude: () => false, isAntigravity: () => false,
-    backendCapability: () => true, sessionInstanceEnabled: () => !disabledInst, threadInstanceConfirmed: () => true, threadReadOnly: () => false,
-    privateInputScope: s => s ? JSON.stringify([s.device.id, s.device.createdAtMs]) : null,
-    readMainSessionState: () => ({ selectedId: "codex-dis-1", thread: { id: "codex-dis-1", cwd: "E:/repo-dis" }, creating: false, selectionVersion: 1 }),
-    getMainConversationPane: () => ({ state: { threadMissing: false, threadMissingChecking: false } }),
-    getMainPaneRef: () => null, getMainPaneComposer: () => ({ state: { selectedSkills: [] } }),
-    getConversationPanesForThread: () => [],
-    notifyAllPanesSkillsUpdated() {}, notifySidePanesSkillsUpdated() {},
-    loadModels: async () => [], scheduleMessages() {}, updateComposer() {},
-    syncAntigravityForkCapability: () => false, promoteReadPriority() {},
-    randomId: () => "ep-loop",
-    element: () => ({ classList: { add() {} }, setAttribute() {}, innerHTML: "" }),
-    icon: () => ({ classList: { add() {} } }), promptOptimizationIcon: () => ({ classList: { add() {} } }),
-    SLASH_COMMAND_ALIASES: { compact: ["compact"], promptOptimize: ["optimize"] }, scoreSlashCandidate: () => 1,
-    modelContextKey: () => "codex", modelDefaults: { model: "", reasoningEffort: "", fastModeAvailability: { available: null } },
-    modelsLoadedAt: Date.now() - 120 * 60 * 1000, modelsPromise: null, modelsRetryAt: 0, modelsScope: "codex", setModelDefaults(v) { return v; },
-    readScope: JSON.stringify([agySession.device.id, agySession.device.createdAtMs]),
-    readCache: { async get() { return null; }, async put() { return true; }, async remove() {}, async clear() {} },
-    optionalCachedRead: p => p, cacheDisplayData() {}, api: async () => ({ ok: true, data: [] }),
-    $: () => null, normalizeRelatedView: () => null, relatedSessionView: null,
-    relatedThreadViews: new Map(), threadSubagentCapabilities: new Map(), recentHistoryPage: null, visibleMessageAnchor: () => null,
-    modelCatalogCacheVersion: currentModelCatalogCacheVersion,
-    setModels() {}, setModelsLoadedAt() {}, setModelsPromise() {}, setModelsRetryAt() {}, setModelLoadError() {}, setModelsScope() {},
+  let curActiveInstanceId = () => "codex:local";
+  let curSessionInstanceEnabled = () => !disabledInst;
+  let curMainSessionState = () => ({ selectedId: "codex-dis-1", thread: { id: "codex-dis-1", cwd: "E:/repo-dis" }, creating: false, selectionVersion: 1 });
+  let curApi = async () => ({ ok: true, data: [] });
+
+  const loopLoader = createHarnessModuleLoader({
+    globals: {
+      document: { hidden: false },
+      navigator: { onLine: true },
+      setTimeout: () => { scheduledTimers += 1; return 1; },
+      clearTimeout: noop,
+    },
+    mocks: {
+      "ui/dom.js": {
+        $: () => null,
+        element: () => ({ classList: { add: noop }, setAttribute: noop, innerHTML: "" }),
+      },
+      "ui/icons.js": {
+        icon: () => ({ classList: { add: noop } }),
+        promptOptimizationIcon: () => ({ classList: { add: noop } }),
+      },
+      "core/actions.js": {
+        loadModels: async () => [],
+        scheduleMessages: noop,
+        updateComposer: noop,
+      },
+      "core/pane-registry.js": {
+        readMainSessionState: () => curMainSessionState(),
+        getMainConversationPane: () => ({ state: { threadMissing: false, threadMissingChecking: false } }),
+        getMainPaneRef: () => null,
+        getMainPaneComposer: () => ({ state: { selectedSkills: [] } }),
+        getConversationPanesForThread: () => [],
+        notifyAllPanesSkillsUpdated: noop,
+        notifySidePanesSkillsUpdated: noop,
+        notifySidePanesModelsUpdated: noop,
+      },
+      "core/stores.js": {
+        readCache: {
+          async get() { return null; },
+          async put() { return true; },
+          async remove() {},
+          async clear() {},
+        },
+      },
+      "core/util.js": { randomId: () => "ep-loop" },
+      "features/api.js": {
+        promoteReadPriority: noop,
+        api: (...args) => curApi(...args),
+      },
+      "features/composer/model-catalog.js": {
+        modelContextKey: () => "codex",
+      },
+      "features/conversation/history-state.js": {
+        recentHistoryPage: null,
+        visibleMessageAnchor: () => null,
+      },
+      "features/session/capabilities.js": {
+        activeBackend: () => "codex",
+        backendConnected: () => loopCoreState.connected,
+        isClaude: () => false,
+        isAntigravity: () => false,
+        backendCapability: () => true,
+        threadReadOnly: () => false,
+        privateInputScope: s => (s ? JSON.stringify([s.device.id, s.device.createdAtMs]) : null),
+        syncAntigravityForkCapability: () => false,
+        syncAntigravityGoalCapability: () => false,
+        syncAntigravitySideCapability: () => false,
+      },
+      "features/session/instances.js": {
+        activeInstanceId: (...args) => curActiveInstanceId(...args),
+        sessionInstanceEnabled: (...args) => curSessionInstanceEnabled(...args),
+        threadInstanceConfirmed: () => true,
+      },
+      "features/session/related-state.js": {
+        normalizeRelatedView: () => null,
+        relatedSessionView: null,
+        relatedThreadViews: new Map(),
+        threadSubagentCapabilities: new Map(),
+      },
+    },
   });
-  rawVm.runInContext(remoteSource.section("function resolveSessionSkillContext(", "function resolveSessionSkillList("), loopCtx);
-  for (const mod of [
-    "features/composer/catalog-resource.js", "features/composer/skill-catalog.js",
-    "features/composer/skill-context.js", "features/composer/skills.js", "features/session/thread-cache.js"
-  ]) {
-    rawVm.runInContext(remoteSource.moduleText(mod), loopCtx, { filename: mod });
-  }
-  rawVm.runInContext(`setGlobalSkillsLoadedAt(${Date.now() - 120 * 60 * 1000});`, loopCtx);
-  loopCtx.scheduleCatalogRefresh();
+  const loopCoreState = await loopLoader.importModule("core/state.js");
+  const loopCreationState = await loopLoader.importModule("features/composer/creation-state.js");
+  const loopOptionsState = await loopLoader.importModule("features/composer/options-state.js");
+  const loopSkillCatalog = await loopLoader.importModule("features/composer/skill-catalog.js");
+  const loopSkills = await loopLoader.importModule("features/composer/skills.js");
+  const loopThreadCache = await loopLoader.importModule("features/session/thread-cache.js");
+
+  loopCoreState.setConnected(true);
+  loopCoreState.setPageLeaving(false);
+  loopCoreState.setSession(agySession);
+  loopCoreState.setSidebar({
+    recent: [{ id: "codex-dis-1", backend: "codex", cwd: "E:/repo-dis" }],
+    pinnedThreads: [],
+    projects: [],
+  });
+  loopCreationState.setCreationProject("");
+  loopOptionsState.setModelsLoadedAt(Date.now() - 120 * 60 * 1000);
+  loopOptionsState.setModelsPromise(null);
+  loopOptionsState.setModelsRetryAt(0);
+  loopOptionsState.setModelsScope("codex");
+  loopOptionsState.setModelDefaults({ model: "", reasoningEffort: "", fastModeAvailability: { available: null } });
+  loopThreadCache.setReadScope(agyReadScope);
+
+  loopSkillCatalog.setGlobalSkillsLoadedAt(Date.now() - 120 * 60 * 1000);
+  loopSkills.scheduleCatalogRefresh();
   assert.equal(scheduledTimers, 0, "活跃实例已禁用时，scheduleCatalogRefresh 不得调度 0ms 定时刷新避免死循环");
   disabledInst = false;
-  loopCtx.scheduleCatalogRefresh();
+  loopSkills.scheduleCatalogRefresh();
   assert.equal(scheduledTimers, 1, "活跃实例启用时应正常调度目录刷新");
 
   // 7b) clearReadViews() 换授权时必须同步重置 skillChoices / skillScope / skillLoading / messageSkillLoadScope 与 pendingPromotions
-  rawVm.runInContext(`
-    setSkillChoices([{ name: "auth-a-skill", path: "/a/SKILL.md" }]);
-    setSkillScope("thread:codex-dis-1");
-    setSkillLoading({ scope: "thread:codex-dis-1", promise: Promise.resolve(null) });
-    setMessageSkillLoadScope("thread:codex-dis-1");
-    skillCatalogPendingPromotions.add("cwd:e:/repo-dis");
-  `, loopCtx);
-  await loopCtx.clearReadViews();
-  assert.deepEqual(Array.from(rawVm.runInContext("skillChoices", loopCtx)), [], "clearReadViews 后必须清空主面板 skillChoices 镜像防跨授权串味");
-  assert.equal(rawVm.runInContext("skillScope", loopCtx), "", "clearReadViews 后必须清空 skillScope");
-  assert.equal(rawVm.runInContext("skillLoading", loopCtx), null, "clearReadViews 后必须清空 skillLoading 防旧 Promise 复用");
-  assert.equal(rawVm.runInContext("messageSkillLoadScope", loopCtx), "", "clearReadViews 后必须清空 messageSkillLoadScope");
-  assert.equal(rawVm.runInContext("skillCatalogPendingPromotions.size", loopCtx), 0, "clearReadViews 后必须清空 skillCatalogPendingPromotions");
+  loopSkillCatalog.setSkillChoices([{ name: "auth-a-skill", path: "/a/SKILL.md" }]);
+  loopSkillCatalog.setSkillScope("thread:codex-dis-1");
+  loopSkillCatalog.setSkillLoading({ scope: "thread:codex-dis-1", promise: Promise.resolve(null) });
+  loopSkillCatalog.setMessageSkillLoadScope("thread:codex-dis-1");
+  loopSkillCatalog.skillCatalogPendingPromotions.add("cwd:e:/repo-dis");
+  await loopThreadCache.clearReadViews();
+  assert.deepEqual(Array.from(loopSkillCatalog.skillChoices), [], "clearReadViews 后必须清空主面板 skillChoices 镜像防跨授权串味");
+  assert.equal(loopSkillCatalog.skillScope, "", "clearReadViews 后必须清空 skillScope");
+  assert.equal(loopSkillCatalog.skillLoading, null, "clearReadViews 后必须清空 skillLoading 防旧 Promise 复用");
+  assert.equal(loopSkillCatalog.messageSkillLoadScope, "", "clearReadViews 后必须清空 messageSkillLoadScope");
+  assert.equal(loopSkillCatalog.skillCatalogPendingPromotions.size, 0, "clearReadViews 后必须清空 skillCatalogPendingPromotions");
 
   // 8) R3 审查 P1/P2 回归验证：
   // 8a) activeInstanceId() 为空串且 sessionInstanceEnabled("") 返回 false 时，scheduleCatalogRefresh 不得放行导致 0ms 死循环
   scheduledTimers = 0;
-  loopCtx.activeInstanceId = () => "";
-  loopCtx.sessionInstanceEnabled = id => Boolean(id);
-  loopCtx.scheduleCatalogRefresh();
+  curActiveInstanceId = () => "";
+  curSessionInstanceEnabled = id => Boolean(id);
+  loopSkills.scheduleCatalogRefresh();
   assert.equal(scheduledTimers, 0, "activeInstanceId() 为空串时必须被实例启用守卫拦截，不得调度 0ms 死循环");
   // 断连态（connected === false）即使模型过期也不得调度刷新
-  loopCtx.activeInstanceId = () => "codex:local";
-  loopCtx.connected = false;
-  loopCtx.scheduleCatalogRefresh();
+  curActiveInstanceId = () => "codex:local";
+  loopCoreState.setConnected(false);
+  loopSkills.scheduleCatalogRefresh();
   assert.equal(scheduledTimers, 0, "connected === false 时不得调度过期模型或 Skill 刷新");
 
   // 8b) 跨项目侧边面板异步加载目录必须递增 skillRenderVersion，且 conversation-pane.js 按 skillScopeKey 等价匹配触发重绘
-  loopCtx.connected = true;
-  loopCtx.sidebar = {
+  loopCoreState.setConnected(true);
+  loopCoreState.setSidebar({
     recent: [
       { id: "codex-main-a", backend: "codex", cwd: "E:/repo-a" },
       { id: "codex-side-b", backend: "codex", cwd: "E:/repo-b" },
     ],
     pinnedThreads: [],
     projects: [],
-  };
-  loopCtx.selectedId = "codex-main-a";
-  loopCtx.readMainSessionState = () => ({ selectedId: "codex-main-a", thread: { id: "codex-main-a", cwd: "E:/repo-a" }, creating: false, selectionVersion: 1 });
-  loopCtx.api = async () => ({
+  });
+  curMainSessionState = () => ({ selectedId: "codex-main-a", thread: { id: "codex-main-a", cwd: "E:/repo-a" }, creating: false, selectionVersion: 1 });
+  curApi = async () => ({
     ok: true, cwd: "E:/repo-b",
     data: [{ name: "side-skill", path: "E:/repo-b/.codex/skills/side-skill/SKILL.md", scope: "repo" }]
   });
-  const verBeforeSide = rawVm.runInContext("skillRenderVersion", loopCtx);
-  await loopCtx.loadPaneSkillChoices("thread:codex-side-b", { threadId: "codex-side-b" });
-  const verAfterSide = rawVm.runInContext("skillRenderVersion", loopCtx);
+  const verBeforeSide = loopSkillCatalog.skillRenderVersion;
+  await loopSkills.loadPaneSkillChoices("thread:codex-side-b", { threadId: "codex-side-b" });
+  const verAfterSide = loopSkillCatalog.skillRenderVersion;
   assert.ok(verAfterSide > verBeforeSide, "跨项目侧边面板加载目录后必须递增 skillRenderVersion 驱动历史消息重绘");
   assert.match(
-    remoteSource.moduleText("features/conversation/conversation-pane.js"),
+    await readHarnessAsset("features/conversation/conversation-pane.js"),
     /skillScopeKey\(scope\) === skillScopeKey\(`thread:\$\{id\}`\)/
   );
 });
 
 
 test("新建会话顶部创建说明按所选实例的本机/WSL 环境动态切换", async () => {
-  const selector = { value: "codex:local" };
+  const selector = { value: "codex:local", disabled: false, selectOptions: [] };
   const titleNode = { textContent: "" };
   const pathNode = { textContent: "" };
-  const context = vm.createContext({
-    nativeConnectionVersion: 1,
-    creating: true,
-    creationBackend: "codex",
-    creationInstanceId: "codex:local",
-    creationProject: "",
-    selectionVersion: 1,
-    session: { readOnly: false, device: { id: "dev-1" } },
-    connected: true,
-    relatedSessionView: null,
-    sessionInstances: [
-      { id: "codex:local", backend: "codex", label: "Codex", environmentId: "local", distribution: "", ready: true, legacyDefault: true },
-      { id: "claude:local", backend: "claude", label: "Claude", environmentId: "local", distribution: "", ready: true, legacyDefault: false },
-      { id: "claude:wsl:ubuntu", backend: "claude", label: "Claude · Ubuntu", environmentId: "wsl:Ubuntu", distribution: "Ubuntu", ready: true, legacyDefault: true },
-      { id: "antigravity:wsl:debian", backend: "antigravity", label: "Antigravity · Debian", environmentId: "wsl:Debian", distribution: "Debian", ready: true, legacyDefault: false },
-    ],
-    appearance: {
-      sessionInstances: {
-        "codex:local": true,
-        "claude:local": true,
-        "claude:wsl:ubuntu": true,
-        "antigravity:wsl:debian": true,
+  let mainSelectedId = null;
+  let mainCreating = true;
+  let mainSelectionVersion = 1;
+
+  const appearanceObj = {
+    sessionInstances: {
+      "codex:local": true,
+      "claude:local": true,
+      "claude:wsl:ubuntu": true,
+      "antigravity:wsl:debian": true,
+    },
+  };
+
+  const loader = createHarnessModuleLoader({
+    globals: createBaseDomGlobals(),
+    mocks: {
+      "ui/dom.js": {
+        $: id => (id === "#new-chat-backend" ? selector : id === "#thread-title" ? titleNode : id === "#thread-path" ? pathNode : null),
+      },
+      "ui/notice.js": { notice: noop },
+      "ui/popup.js": { closePopup: noop },
+      "ui/select.js": {
+        setSelectOptions: (node, options, value) => { node.value = value; node.selectOptions = options; },
+        setSelectValue: (node, value) => { node.value = value; },
+      },
+      "core/actions.js": {
+        closeComposerMenus: noop,
+        loadModels: async () => [],
+        loadSidebar: asyncNoop,
+        renderApprovals: noop,
+        renderMessages: noop,
+        renderSidebar: noop,
+        updateComposer: noop,
+      },
+      "core/pane-registry.js": {
+        readMainSessionState: () => ({ selectedId: mainSelectedId, creating: mainCreating, selectionVersion: mainSelectionVersion }),
+        readMainComposerState: () => ({}),
+        getMainConversationPane: () => ({
+          rebind({ threadId, creating }) { mainSelectedId = threadId; mainCreating = creating === true; },
+          bumpBinding() { mainSelectionVersion += 1; },
+        }),
+        getMainPaneRef: key => (key === "backendSelect" ? selector : null),
+        canMainPaneTakeFocus: () => false,
+      },
+      "core/stores.js": { readCache: null, transcriptCache: null },
+      "core/util.js": { randomId: () => "sel-wsl-path" },
+      "markdown.js": { warmMarkdownRenderer: noop },
+      "features/appearance/theme.js": { appearance: appearanceObj },
+      "features/composer/draft-restore.js": { restoreDraft: noop, restoreQueuedMessageEdit: noop },
+      "features/composer/draft-state.js": {
+        deleteDraft: noop,
+        inputDraftEmpty: () => true,
+        storeDraft: noop,
+      },
+      "features/composer/drafts.js": {
+        draftKey: () => "$new",
+        rememberDraft: noop,
+        snapshotDraft: () => ({ text: "", attachments: [], skills: [], goalMode: null }),
+      },
+      "features/composer/new-chat-settings.js": { refreshNewChatBranch: asyncNoop },
+      "features/composer/prompt-editor.js": {
+        focusPromptEnd: noop,
+        getPromptPmView: () => null,
+        requestPromptEndFocus: noop,
+        syncRequestedPromptEndFocus: noop,
+      },
+      "features/composer/selected-skills.js": { renderSelectedSkills: noop },
+      "features/composer/skill-catalog.js": {
+        globalSkillChoices: [],
+        setSelectedSkills: noop,
+        skillChoices: [],
+      },
+      "features/composer/scheduled-state.js": { setSelectedScheduledAt: noop },
+      "features/composer/scheduled-message.js": { reloadScheduledMessages: asyncNoop },
+      "features/composer/skills.js": {
+        ensureAntigravityCommandCatalog: noop,
+        scheduleCatalogRefresh: noop,
+        syncBackendSkills: noop,
+      },
+      "features/composer/model-catalog.js": {
+        modelContextKey: () => "codex:local",
+        reconcileRemoteFastPreference: noop,
+        readModelCatalogForInstance: () => ({ models: [{ id: "m1" }], loadedAt: 1, catalogComplete: true }),
+      },
+      "features/conversation/history-state.js": { clearThreadInlineError: noop },
+      "features/conversation/receipt-registry.js": { syncReceiptSelection: noop },
+      "features/conversation/messages.js": {
+        messagesWidthAnchor: { invalidate: noop },
+      },
+      "features/conversation/transcript.js": {
+        rememberTranscript: noop,
+        resetMessages: noop,
+      },
+      "features/conversation/transcript-cache.js": { rememberTranscript: noop },
+      "features/goal/state.js": {
+        setSelectedGoal: noop,
+        stopGoalLiveTimer: noop,
+        stopGoalLiveTimerFor: noop,
+      },
+      "features/messages/message-edit.js": { cancelMessageEdit: noop },
+      "features/messages/user-content.js": { markVisibleThreadRead: asyncNoop },
+      "features/queue/queue.js": { applyQueueRead: noop },
+      "features/queue/sent-display.js": { settleSentMessageDisplays: noop },
+      "features/queue/state.js": { setEditingQueuedMessage: noop, setPendingSteer: noop },
+      "features/quotes/render.js": { closeQuotePreviewPopover: noop },
+      "features/quotes/toolbar.js": { dismissQuoteSelectionOverlays: noop },
+      "features/session/capabilities.js": {
+        anyBackendConnected: () => true,
+        backendAvailable: () => true,
+        conversationBackend: () => "codex",
+      },
+      "features/session/connection-state.js": { stream: null, streamBackoff: 0, streamRetry: null },
+      "features/session/connection.js": {
+        setConnection: noop,
+        syncConnectionForActiveBackend: noop,
+      },
+      "features/session/navigation.js": {
+        setSuppressAutomaticNewChat: noop,
+        syncNewChatHash: noop,
+      },
+      "features/session/related-state.js": {
+        relatedSessionView: null,
+        setRelatedReturnTranscript: noop,
+        setRelatedSessionView: noop,
+      },
+      "features/session/related.js": { syncRelatedSessionLayout: noop },
+      "features/session/thread-cache.js": {
+        currentThreadDisplay: () => null,
+        rememberReadingPosition: noop,
+        selectedThreadProjectId: () => "",
+      },
+      "features/shell-state.js": {
+        closeMobileSidebar: noop,
+        sessionMenu: null,
+        sessionTools: null,
       },
     },
-    $: id => id === "#new-chat-backend" ? selector : id === "#thread-title" ? titleNode : id === "#thread-path" ? pathNode : null,
-    readMainSessionState: () => ({ selectedId: context.selectedId, creating: context.creating, selectionVersion: context.selectionVersion }),
-    getMainConversationPane: () => ({
-      rebind({ threadId, creating }) { context.selectedId = threadId; context.creating = creating === true; },
-      bumpBinding() { context.selectionVersion += 1; },
-    }),
-    getMainPaneRef: key => key === "backendSelect" ? selector : null,
-    setCreationInstanceId(v) { context.creationInstanceId = v; },
-    assignCreationBackend(v) { context.creationBackend = v; },
-    snapshotDraft: () => ({ text: "", attachments: [], skills: [], goalMode: null }),
-    rememberDraft() {}, storeDraft() {}, restoreDraft() {},
-    resetComposerOptions() {}, closePopup() {}, closeComposerMenus() {},
-    renderMessages() {}, updateComposer() {}, renderApprovals() {},
-    setSelectOptions: (node, options, value) => { node.value = value; node.selectOptions = options; },
-    setSelectValue: (node, value) => { node.value = value; },
-    randomId: () => "sel-wsl-path",
-    setSuppressAutomaticNewChat() {}, cancelMessageEdit() {}, closeMobileSidebar() {},
-    selectedThreadProjectId: () => "", rememberTranscript() {}, clearThreadInlineError() {},
-    resetMessages() {}, setEditingQueuedMessage() {},
-    setRelatedSessionView() {}, setRelatedReturnTranscript() {}, sessionMenu: null, syncRelatedSessionLayout() {},
-    setCreationProject() {}, syncReceiptSelection() {}, syncConnectionForActiveBackend() {},
-    syncNewChatHash() {}, sessionTools: null, draftKey: () => "$new",
-    renderSidebar() {}, rememberReadingPosition() {},
-    modelsLoadedAt: 1, modelsPromise: null, setModelLoadError() {}, setModelsPromise() {}, setModelsRetryAt() {},
-    canMainPaneTakeFocus: () => false, focusPromptEnd() {},
   });
-  vm.runInContext(sourceSection("function changeCreationB", "function res"), context);
-  vm.runInContext(sourceSection("async function startNewChat(", "function canSelectRelatedView("), context);
+
+  const coreStateMod = await loader.importModule("core/state.js");
+  const creationStateMod = await loader.importModule("features/composer/creation-state.js");
+  const optionsStateMod = await loader.importModule("features/composer/options-state.js");
+  const instancesMod = await loader.importModule("features/session/instances.js");
+  const newChatMod = await loader.importModule("features/composer/new-chat.js");
+  const selectionMod = await loader.importModule("features/conversation/selection.js");
+
+  coreStateMod.setNativeConnectionVersion(1);
+  coreStateMod.setSession({ readOnly: false, device: { id: "dev-1" } });
+  coreStateMod.setConnected(true);
+  creationStateMod.assignCreationBackend("codex");
+  creationStateMod.setCreationInstanceId("codex:local");
+  creationStateMod.setCreationProject("");
+  optionsStateMod.setModelsLoadedAt(1);
+  optionsStateMod.setModelsPromise(null);
+  instancesMod.setSessionInstances([
+    { id: "codex:local", backend: "codex", label: "Codex", environmentId: "local", distribution: "", ready: true, legacyDefault: true },
+    { id: "claude:local", backend: "claude", label: "Claude", environmentId: "local", distribution: "", ready: true, legacyDefault: false },
+    { id: "claude:wsl:ubuntu", backend: "claude", label: "Claude · Ubuntu", environmentId: "wsl:Ubuntu", distribution: "Ubuntu", ready: true, legacyDefault: true },
+    { id: "antigravity:wsl:debian", backend: "antigravity", label: "Antigravity · Debian", environmentId: "wsl:Debian", distribution: "Debian", ready: true, legacyDefault: false },
+  ]);
 
   // 1) creationLocationText 区分本机与各 WSL 发行版
-  assert.equal(context.creationLocationText("codex:local"), "在本机创建会话");
-  assert.equal(context.creationLocationText("claude:local"), "在本机创建会话");
-  assert.equal(context.creationLocationText("claude:wsl:ubuntu"), "在 WSL（Ubuntu）创建会话");
-  assert.equal(context.creationLocationText("antigravity:wsl:debian"), "在 WSL（Debian）创建会话");
+  assert.equal(instancesMod.creationLocationText("codex:local"), "在本机创建会话");
+  assert.equal(instancesMod.creationLocationText("claude:local"), "在本机创建会话");
+  assert.equal(instancesMod.creationLocationText("claude:wsl:ubuntu"), "在 WSL（Ubuntu）创建会话");
+  assert.equal(instancesMod.creationLocationText("antigravity:wsl:debian"), "在 WSL（Debian）创建会话");
 
   // 2) startNewChat 按当前实例初始化顶部副标题，setCreationBackend 切换时即时同步
-  await context.startNewChat("", { focus: false });
+  await selectionMod.startNewChat("", { focus: false });
   assert.equal(titleNode.textContent, "新建会话");
   assert.equal(pathNode.textContent, "在本机创建会话");
 
-  context.setCreationBackend("claude:wsl:ubuntu");
+  newChatMod.setCreationBackend("claude:wsl:ubuntu");
   assert.equal(pathNode.textContent, "在 WSL（Ubuntu）创建会话");
 
-  context.setCreationBackend("antigravity:wsl:debian");
+  newChatMod.setCreationBackend("antigravity:wsl:debian");
   assert.equal(pathNode.textContent, "在 WSL（Debian）创建会话");
 
-  context.setCreationBackend("claude:local");
+  newChatMod.setCreationBackend("claude:local");
   assert.equal(pathNode.textContent, "在本机创建会话");
 
   // 3) 若进入新建会话时已选 WSL 实例，startNewChat 直接显示对应 WSL 文案
-  context.creationInstanceId = "claude:wsl:ubuntu";
-  await context.startNewChat("", { focus: false });
+  creationStateMod.setCreationInstanceId("claude:wsl:ubuntu");
+  await selectionMod.startNewChat("", { focus: false });
   assert.equal(pathNode.textContent, "在 WSL（Ubuntu）创建会话");
+  loader.dispose();
 
   // 4) 冷启动尚未加载 /api/settings/environments 时：有 session.claudeWslDistribution 显示发行版，未知发行版回退“在 WSL 创建会话”
-  const fallbackCtx = vm.createContext({
-    nativeConnectionVersion: 1,
-    sessionInstances: [],
-    session: { claudeInstanceId: "claude:wsl:default", claudeWslDistribution: "Ubuntu-24.04" },
-    appearance: {
-      sessionInstances: {
-        "codex:local": true,
-        "claude:wsl:default": true,
-        "antigravity:wsl:unknown": true,
-        "antigravity:local": true,
+  const fallbackLoader = createHarnessModuleLoader({
+    globals: createBaseDomGlobals(),
+    mocks: {
+      "ui/dom.js": { $: () => null },
+      "ui/notice.js": { notice: noop },
+      "core/pane-registry.js": { readMainSessionState: () => ({ selectedId: null, creating: true }) },
+      "features/appearance/theme.js": {
+        appearance: {
+          sessionInstances: {
+            "codex:local": true,
+            "claude:wsl:default": true,
+            "antigravity:wsl:unknown": true,
+            "antigravity:local": true,
+          },
+        },
       },
+      "features/session/capabilities.js": { conversationBackend: () => "codex" },
+      "features/session/thread-cache.js": { currentThreadDisplay: () => null },
     },
   });
-  assert.equal(fallbackCtx.creationLocationText("codex:local"), "在本机创建会话");
-  assert.equal(fallbackCtx.creationLocationText("antigravity:local"), "在本机创建会话");
-  assert.equal(fallbackCtx.creationLocationText("claude:wsl:default"), "在 WSL（Ubuntu-24.04）创建会话");
-  assert.equal(fallbackCtx.creationLocationText("antigravity:wsl:unknown"), "在 WSL 创建会话");
+  const fbCoreState = await fallbackLoader.importModule("core/state.js");
+  const fbInstances = await fallbackLoader.importModule("features/session/instances.js");
+  fbCoreState.setNativeConnectionVersion(1);
+  fbCoreState.setSession({ claudeInstanceId: "claude:wsl:default", claudeWslDistribution: "Ubuntu-24.04" });
+  fbInstances.setSessionInstances([]);
+
+  assert.equal(fbInstances.creationLocationText("codex:local"), "在本机创建会话");
+  assert.equal(fbInstances.creationLocationText("antigravity:local"), "在本机创建会话");
+  assert.equal(fbInstances.creationLocationText("claude:wsl:default"), "在 WSL（Ubuntu-24.04）创建会话");
+  assert.equal(fbInstances.creationLocationText("antigravity:wsl:unknown"), "在 WSL 创建会话");
 
   // 5) shell.js onBeforeComposerUpdate 在新建会话态持续同步 #thread-path（覆盖异步加载实例目录补齐发行版名）
-  const shellSource = remoteSource.moduleText("features/shell.js");
+  const shellSource = await readHarnessAsset("features/shell.js");
   assert.match(shellSource, /if\s*\(mainPane\?\.creating\)\s*\{[\s\S]*?creationLocationText\(creationInstanceId\)/);
 });
 
 
-test("browserAppearance 传入 Android 内置浏览器时按背景色预乘合成 rgba 主题色", () => {
+test("browserAppearance 传入 Android 内置浏览器时按背景色预乘合成 rgba 主题色", async () => {
   const vars = {
     "--bg": "#222222",
     "--text": "#d4d4d4",
@@ -451,18 +1348,57 @@ test("browserAppearance 传入 Android 内置浏览器时按背景色预乘合�
     "--side": "#1d1d1d",
     "--accent": "#0078d4",
   };
-  const context = vm.createContext({
-    document: { body: {} },
-    getComputedStyle: () => ({
-      fontSize: "14px",
-      getPropertyValue: name => vars[name] || "",
-    }),
-    window: {},
-    navigator: {},
-    location: { origin: "https://example.test", href: "https://example.test/" },
+  const bridgeListeners = new Set();
+  let lastBrowserOpenMessage = null;
+  const loader = createHarnessModuleLoader({
+    globals: {
+      document: { body: {} },
+      getComputedStyle: () => ({
+        fontSize: "14px",
+        getPropertyValue: name => vars[name] || "",
+      }),
+      window: {},
+      navigator: {},
+      location: { origin: "https://example.test", href: "https://example.test/" },
+      ElvesAndroid: {
+        addEventListener(type, fn) { if (type === "message") bridgeListeners.add(fn); },
+        removeEventListener(type, fn) { if (type === "message") bridgeListeners.delete(fn); },
+        postMessage(raw) {
+          const msg = JSON.parse(raw);
+          if (msg.type === "app-info") {
+            queueMicrotask(() => {
+              const payload = JSON.stringify({
+                type: "app-info",
+                versionName: "1.0.0",
+                versionCode: 100,
+                updateSupported: true,
+                browserVersion: 1,
+              });
+              for (const fn of [...bridgeListeners]) fn({ data: payload });
+            });
+            return true;
+          }
+          if (msg.type === "browser-open") {
+            lastBrowserOpenMessage = msg;
+            queueMicrotask(() => {
+              const payload = JSON.stringify({ type: "browser-open-result", requestId: msg.requestId, ok: true });
+              for (const fn of [...bridgeListeners]) fn({ data: payload });
+            });
+            return true;
+          }
+          return true;
+        },
+      },
+    },
   });
-  vm.runInContext(platform.replace(/^export /gm, ""), context);
-  const dark = context.browserAppearance();
+  const platformMod = await loader.importModule("platform.js");
+  const readBrowserAppearance = async () => {
+    lastBrowserOpenMessage = null;
+    await platformMod.openAndroidBrowser("");
+    return { colors: lastBrowserOpenMessage.colors, fontSize: lastBrowserOpenMessage.fontSize };
+  };
+
+  const dark = await readBrowserAppearance();
   assert.equal(dark.colors.background, "#222222");
   assert.equal(dark.colors.foreground, "#d4d4d4");
   assert.equal(dark.colors.muted, "#9a9a9a");
@@ -477,18 +1413,34 @@ test("browserAppearance 传入 Android 内置浏览器时按背景色预乘合�
     "--line": "rgba(26, 28, 31, 0.078)",
     "--side": "#f6f6f6",
   });
-  const light = context.browserAppearance();
+  const light = await readBrowserAppearance();
   assert.equal(light.colors.muted, "#717274");
   assert.equal(light.colors.line, "#ededee");
 
   // 扩展色值格式（#rgba / #rrggbbaa / transparent / 百分比 RGB / 科学计数法）与畸形色值降级
-  assert.equal(context.browserHexColor("#fff8", "#202020"), "#979797");
-  assert.equal(context.browserHexColor("#ffffff80", "#202020"), "#909090");
-  assert.equal(context.browserHexColor("transparent", "#222222"), "#222222");
-  assert.equal(context.browserHexColor("rgb(100% 0% 0% / 50%)", "#202020"), "#901010");
-  assert.equal(context.browserHexColor("rgba(255, 255, 255, 5e-1)", "#202020"), "#909090");
-  assert.equal(context.browserHexColor("rgba(., 0, 0, 0.5)", "#202020"), "");
-  assert.equal(context.browserHexColor("rgba(255, 255, 255, 0.5)", ""), "");
+  Object.assign(vars, {
+    "--bg": "#202020",
+    "--text": "#fff8",
+    "--muted": "#ffffff80",
+    "--line": "rgb(100% 0% 0% / 50%)",
+    "--side": "rgba(255, 255, 255, 5e-1)",
+    "--accent": "rgba(., 0, 0, 0.5)",
+  });
+  const extended = await readBrowserAppearance();
+  assert.equal(extended.colors.foreground, "#979797");
+  assert.equal(extended.colors.muted, "#909090");
+  assert.equal(extended.colors.line, "#901010");
+  assert.equal(extended.colors.surface, "#909090");
+  assert.equal(extended.colors.accent, "#4da3ff", "畸形色值 rgba(., 0, 0, 0.5) 应回退深色默认色");
+
+  Object.assign(vars, { "--bg": "#222222", "--muted": "transparent" });
+  const transparentCheck = await readBrowserAppearance();
+  assert.equal(transparentCheck.colors.muted, "#222222");
+
+  // 无底色预乘时半透明 --bg 不合法（browserHexColor("rgba(255, 255, 255, 0.5)", "") === ""），回退浅色默认底色 #ffffff
+  Object.assign(vars, { "--bg": "rgba(255, 255, 255, 0.5)" });
+  const translucentBg = await readBrowserAppearance();
+  assert.equal(translucentBg.colors.background, "#ffffff");
 
   // 深色底色下 CSS 变量缺失或为不支持色域时，降级采用深色默认色而非浅色黑字
   Object.assign(vars, {
@@ -499,7 +1451,7 @@ test("browserAppearance 传入 Android 内置浏览器时按背景色预乘合�
     "--side": "",
     "--accent": "",
   });
-  const darkFallback = context.browserAppearance();
+  const darkFallback = await readBrowserAppearance();
   assert.equal(darkFallback.colors.background, "#1e1e1e");
   assert.equal(darkFallback.colors.foreground, "#e5e5e5");
   assert.equal(darkFallback.colors.muted, "#9a9a9a");
@@ -510,21 +1462,106 @@ test("browserAppearance 传入 Android 内置浏览器时按背景色预乘合�
 
 
 test("定时任务项目菜单与新建会话项目菜单对齐：顶部固定“不在项目中工作”、不计入搜索门槛、搜索回车选中首个命中项且单行省略不换行", async () => {
-  const scheduledSrc = remoteSource.moduleText("features/scheduled-tasks.js");
+  const scheduledSrc = await readHarnessAsset("features/scheduled-tasks.js");
 
-  // 1) scheduledProjectOptions 与触发器契约
+  // 1) scheduledProjectOptions 与触发器契约（通过真实 mountScheduledTasksPage 打开任务编辑器触发 renderProjectOptions("p-missing")）
   const projects = [
     { id: "p-dup-1", name: "同名项目", roots: ["E:/repo/one"] },
     { id: "p-dup-2", name: "同名项目", roots: ["E:/repo/two"] },
     { id: "p-long", name: "超长项目名称用于验证菜单单行超出隐藏不要换行展示效果", roots: ["E:/repo/long"] },
     { id: "p-syn", name: "合成目录", roots: ["E:/tmp"], synthetic: true },
   ];
-  const optCtx = vm.createContext({ sidebar: { projects } });
-  vm.runInContext(
-    sourceSection("function scheduledWorkspaceProjects(", "function scheduledParseWeekdayList("),
-    optCtx
-  );
-  const options = optCtx.scheduledProjectOptions("p-missing");
+  const schGlobals = createBaseDomGlobals();
+  const doc1 = schGlobals.document;
+  const el1 = (tag, cls = "", text = "") => makeEl(tag, cls, text, doc1);
+  const btn1 = (text, label, onclick, cls = "") => makeBtn(text, label, onclick, cls, doc1);
+  const selectOptionsByNode = new Map();
+  let capturedProjectSelect = null;
+
+  const schLoader = createHarnessModuleLoader({
+    globals: schGlobals,
+    mocks: {
+      "ui/datetime.js": {
+        createDateTimePicker: ({ id = "" } = {}) => { const n = el1("input"); if (id) n.id = id; return n; },
+        setDateTimeValue: (node, value) => { node.value = value; },
+        setDateTimeInvalid: noop,
+        setDateTimePresets: noop,
+        closeDateTimePicker: noop,
+      },
+      "ui/dialog.js": { confirmAction: async () => true },
+      "ui/dom.js": { element: el1, button: btn1, $: (sel, r = doc1.body) => r?.querySelector?.(sel) ?? null },
+      "ui/icons.js": { icon: name => el1("span", "ui-icon", name) },
+      "ui/notice.js": { notice: noop },
+      "ui/select.js": {
+        selectControl: (id = "", label = "", options = [], value = "", className = "") => {
+          const node = el1("button", className);
+          if (id) node.id = id;
+          if (label) node.setAttribute("aria-label", label);
+          node.selectOptions = options;
+          node.value = value;
+          if (id === "scheduled-project") capturedProjectSelect = node;
+          return node;
+        },
+        setSelectOptions: (node, options, value) => {
+          node.selectOptions = options;
+          node.value = value;
+          selectOptionsByNode.set(node, options);
+        },
+        setSelectValue: (node, value) => { node.value = value; },
+      },
+      "core/actions.js": { selectThread: noop },
+      "format.js": {
+        formatDateTime: ts => String(ts || ""),
+        formatDateTimeLocalInput: ts => String(ts || ""),
+      },
+      "platform.js": { isAndroidContainer: () => false },
+      "features/main-navigation.js": { isElvesClient: () => true, showConversationPage: () => true },
+      "features/session/instances.js": {
+        sessionInstanceEnabled: () => true,
+        availableSessionInstances: () => [{ id: "codex:local", backend: "codex", label: "Codex", ready: true }],
+      },
+      "features/session/instance-catalog.js": { loadSessionInstances: asyncNoop },
+      "features/session/thread-cache.js": { readCachedInstanceModels: () => null },
+      "features/api.js": {
+        api: async path => {
+          if (path === "/api/read/scheduledTasks") {
+            return {
+              ok: true,
+              tasks: [{
+                id: "task-missing-proj",
+                name: "验证项目选项",
+                prompt: "hello",
+                enabled: true,
+                status: "active",
+                instanceId: "codex:local",
+                backend: "codex",
+                projectId: "p-missing",
+                schedule: { kind: "interval", everyMinutes: 60 },
+              }],
+            };
+          }
+          if (path === "/api/read/models") return { data: [] };
+          return { ok: true };
+        },
+      },
+    },
+  });
+  const schCoreState = await schLoader.importModule("core/state.js");
+  schCoreState.setSidebar({ projects });
+  const { mountScheduledTasksPage } = await schLoader.importModule("features/scheduled-tasks.js");
+  const schRoot = el1("div");
+  doc1.body.append(schRoot);
+  const disposeSch = mountScheduledTasksPage(schRoot);
+  registerCleanup(() => disposeSch());
+  await settle();
+  await settle();
+  const editBtn = schRoot.querySelector('button[aria-label="编辑任务"]');
+  assert.ok(editBtn, "应渲染任务编辑按钮以触发 scheduledProjectOptions");
+  editBtn.click();
+  await settle();
+  assert.ok(capturedProjectSelect, "编辑器应挂载定时任务项目选择器");
+  const options = selectOptionsByNode.get(capturedProjectSelect);
+  assert.ok(Array.isArray(options) && options.length > 0);
   assert.equal(options[0].value, "");
   assert.equal(options[0].label, "不在项目中工作");
   assert.equal(options[0].icon, "close");
@@ -539,6 +1576,8 @@ test("定时任务项目菜单与新建会话项目菜单对齐：顶部固定�
   assert.equal(options[3].title, "超长项目名称用于验证菜单单行超出隐藏不要换行展示效果");
   assert.ok(options.slice(1).every(o => o.searchText === undefined && o.searchLabelOnly === true),
     "定时任务项目选项不得注入路径 searchText，且须仅按项目名搜索");
+  disposeSch();
+  schLoader.dispose();
 
   assert.match(scheduledSrc, /projectSelect\.popupClassName\s*=\s*"project-picker-popup"/);
   assert.match(scheduledSrc, /projectSelect\.popupWidth\s*=\s*400/);
@@ -548,156 +1587,25 @@ test("定时任务项目菜单与新建会话项目菜单对齐：顶部固定�
   assert.doesNotMatch(scheduledSrc, /projectSelect\.selectSearchPlaceholder\s*=\s*"搜索项目"/);
 
   // 2) ui/popup.js 运行时：header: true 固定在 .popup-options 之前、不计入 9 项搜索门槛、搜索后回车提交首个命中项目
-  class MiniNode {
-    constructor(tag, className = "", text = "") {
-      this.tag = tag;
-      this.tagName = tag.toUpperCase();
-      this.className = className;
-      this.textContent = text;
-      this.children = [];
-      this.parentElement = null;
-      this.isConnected = true;
-      this.disabled = false;
-      this.hidden = false;
-      this.value = "";
-      this.title = "";
-      this.scrollTop = 0;
-      this.style = {};
-      this.dataset = {};
-      this.attributes = new Map();
-      this.classList = {
-        add: (...names) => {
-          const set = new Set(this.className.split(/\s+/).filter(Boolean));
-          names.forEach(n => set.add(n));
-          this.className = [...set].join(" ");
-        },
-        remove: (...names) => {
-          const set = new Set(this.className.split(/\s+/).filter(Boolean));
-          names.forEach(n => set.delete(n));
-          this.className = [...set].join(" ");
-        },
-        toggle: (name, force) => {
-          const has = this.classList.contains(name);
-          const next = force === undefined ? !has : Boolean(force);
-          if (next) this.classList.add(name);
-          else this.classList.remove(name);
-          return next;
-        },
-        contains: name => this.className.split(/\s+/).includes(name),
-      };
-    }
-    append(...nodes) {
-      for (const n of nodes) {
-        if (!n) continue;
-        n.parentElement = this;
-        n.isConnected = true;
-        this.children.push(n);
-      }
-    }
-    insertBefore(child, ref) {
-      if (!child) return;
-      child.parentElement = this;
-      child.isConnected = true;
-      const idx = ref ? this.children.indexOf(ref) : -1;
-      if (idx >= 0) this.children.splice(idx, 0, child);
-      else this.children.push(child);
-    }
-    replaceChildren(...nodes) {
-      this.children.forEach(c => { c.parentElement = null; });
-      this.children = [];
-      this.append(...nodes);
-    }
-    remove() {
-      if (this.parentElement) {
-        this.parentElement.children = this.parentElement.children.filter(c => c !== this);
-        this.parentElement = null;
-      }
-      this.isConnected = false;
-    }
-    contains(target) {
-      if (target === this) return true;
-      return this.children.some(c => c.contains?.(target));
-    }
-    setAttribute(k, v) { this.attributes.set(k, String(v)); }
-    getAttribute(k) { return this.attributes.get(k) ?? null; }
-    removeAttribute(k) { this.attributes.delete(k); }
-    hasAttribute(k) { return this.attributes.has(k); }
-    closest() { return null; }
-    focus() { doc.activeElement = this; this.onfocus?.(); }
-    setSelectionRange() {}
-    click() { if (!this.disabled) this.onclick?.({}); }
-    scrollIntoView() {}
-    getBoundingClientRect() { return { left: 100, top: 100, right: 300, bottom: 136, width: 200, height: 36 }; }
-    querySelectorAll(selector) {
-      const result = [];
-      const visit = node => {
-        for (const child of node.children) {
-          if (matches(child, selector)) result.push(child);
-          visit(child);
-        }
-      };
-      const matchesSimple = (node, part) => {
-        let rest = part.trim();
-        if (rest.startsWith("button")) {
-          if (node.tag !== "button") return false;
-          rest = rest.slice("button".length);
-        }
-        if (rest.includes(":not(:disabled)")) {
-          if (node.disabled) return false;
-          rest = rest.replace(":not(:disabled)", "");
-        }
-        const clsMatches = [...rest.matchAll(/\.([a-zA-Z0-9_-]+)/g)];
-        for (const m of clsMatches) {
-          if (!node.classList.contains(m[1])) return false;
-        }
-        const attrMatch = rest.match(/\[(aria-selected|aria-checked)="true"\]/);
-        if (attrMatch && node.getAttribute(attrMatch[1]) !== "true") return false;
-        return true;
-      };
-      const matches = (node, sel) => sel.split(",").some(group => {
-        const parts = group.trim().split(/\s+/);
-        if (parts.length === 1) return matchesSimple(node, parts[0]);
-        if (!matchesSimple(node, parts[parts.length - 1])) return false;
-        let p = node.parentElement;
-        for (let i = parts.length - 2; i >= 0; i--) {
-          while (p && !matchesSimple(p, parts[i])) p = p.parentElement;
-          if (!p) return false;
-          p = p.parentElement;
-        }
-        return true;
-      });
-      visit(this);
-      return result;
-    }
-    querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
-  }
-
-  const el = (tag, className, text) => new MiniNode(tag, className, text);
-  const btn = (text, label, action, className) => {
-    const node = el("button", className, text);
-    node.setAttribute("aria-label", label);
-    node.onclick = action;
-    return node;
-  };
-  const doc = { activeElement: null, body: el("body"), documentElement: { dataset: {} }, querySelector: () => null };
+  const doc = { activeElement: null, body: null, documentElement: { dataset: {} }, querySelector: () => null };
+  const el = (tag, className, text) => makeEl(tag, className, text, doc);
+  doc.body = el("body");
+  const btn = (text, label, action, className) => makeBtn(text, label, action, className, doc);
   const committed = [];
-  const popupCtx = vm.createContext({
-    AbortController, setTimeout, clearTimeout,
-    window: { innerWidth: 1280, innerHeight: 800 },
-    document: doc,
-    element: el,
-    button: btn,
-    icon: name => el("span", "ui-icon", name),
-    menuHorizontalLeft: () => 100,
+
+  const popupLoader = createHarnessModuleLoader({
+    globals: {
+      window: { innerWidth: 1280, innerHeight: 800 },
+      document: doc,
+    },
+    mocks: {
+      "ui/dom.js": { element: el, button: btn, $: () => null },
+      "ui/icons.js": { icon: name => el("span", "ui-icon", name) },
+      "ui/position.js": { menuHorizontalLeft: () => 100 },
+    },
   });
-  vm.runInContext(
-    remoteSource.moduleText("ui/menu-parts.js").replace(/^import .*$/gm, "").replace(/^export /gm, "")
-    + "\n"
-    + remoteSource.moduleText("ui/popup.js").replace(/^import .*$/gm, "").replace(/^export /gm, "")
-    + "\nglobalThis.getActivePopup = () => activePopup;",
-    popupCtx
-  );
-  popupCtx.registerSelectCommitter((_trigger, value) => {
+  const popupMod = await popupLoader.importModule("ui/popup.js");
+  popupMod.registerSelectCommitter((_trigger, value) => {
     committed.push(value);
     _trigger.value = value;
     return true;
@@ -712,15 +1620,15 @@ test("定时任务项目菜单与新建会话项目菜单对齐：顶部固定�
     { value: "", label: "不在项目中工作", icon: "close", header: true },
     ...Array.from({ length: 8 }, (_, i) => ({ value: `p-${i}`, label: `Project-${i}`, title: `Project-${i}`, icon: "folder" })),
   ];
-  popupCtx.openPopup(trigger8);
-  const popup8 = popupCtx.getActivePopup();
+  popupMod.openPopup(trigger8);
+  const popup8 = popupMod.activePopup;
   assert.equal(popup8.input, null, "顶部固定项不得计入自动搜索 9 项门槛");
   assert.equal(popup8.list.classList.contains("has-header"), true);
   assert.equal(popup8.list.children[0].classList.contains("popup-option-header"), true, "顶部固定项须位于滚动容器之前");
   assert.equal(popup8.list.children[1].classList.contains("popup-options"), true);
   assert.equal(popup8.list.children[0].dataset.value, "");
   assert.equal(popup8.list.children[0].getAttribute("aria-selected"), "true");
-  popupCtx.closePopup(false, { immediate: true });
+  popupMod.closePopup(false, { immediate: true });
 
   // 9 个项目 + 1 个顶部固定项：显示搜索框，搜索后顶部固定项仍保留，按 Enter 优先选中首个命中项目
   const trigger9 = el("button", "scheduled-select");
@@ -732,8 +1640,8 @@ test("定时任务项目菜单与新建会话项目菜单对齐：顶部固定�
     { value: "", label: "不在项目中工作", icon: "close", header: true },
     ...Array.from({ length: 9 }, (_, i) => ({ value: `p-${i}`, label: `Project-${i}`, title: `Project-${i}`, icon: "folder" })),
   ];
-  popupCtx.openPopup(trigger9);
-  const popup9 = popupCtx.getActivePopup();
+  popupMod.openPopup(trigger9);
+  const popup9 = popupMod.activePopup;
   const searchInput = popup9.input;
   assert.ok(searchInput, "9 个项目应自动显示搜索框");
   assert.equal(searchInput.placeholder, "搜索项目名称");
@@ -756,7 +1664,7 @@ test("定时任务项目菜单与新建会话项目菜单对齐：顶部固定�
   assert.deepEqual(committed, ["p-7"], "搜索后在输入框直接回车应提交首个命中的项目而非顶部固定项");
 
   // 2.1) 仅按项目名搜索：不匹配 roots/cwd 及同名项目用于展示区分的路径 description
-  popupCtx.closePopup(false, { immediate: true });
+  popupMod.closePopup(false, { immediate: true });
   const triggerNameOnly = el("button", "scheduled-select");
   triggerNameOnly.searchMode = "on";
   triggerNameOnly.popupClassName = "project-picker-popup";
@@ -768,8 +1676,8 @@ test("定时任务项目菜单与新建会话项目菜单对齐：顶部固定�
     { value: "p-dup-d", label: "sc_code", title: "sc_code", description: "D:\\code\\sc\\sc_code", searchLabelOnly: true, icon: "folder" },
     { value: "p-gitnest", label: "GitNest", title: "GitNest", description: "", searchLabelOnly: true, icon: "folder" },
   ];
-  popupCtx.openPopup(triggerNameOnly);
-  const nameOnlyPopup = popupCtx.getActivePopup();
+  popupMod.openPopup(triggerNameOnly);
+  const nameOnlyPopup = popupMod.activePopup;
   nameOnlyPopup.input.value = "git";
   nameOnlyPopup.input.oninput({ isComposing: false });
   assert.deepEqual(
@@ -777,6 +1685,7 @@ test("定时任务项目菜单与新建会话项目菜单对齐：顶部固定�
     ["p-gitnest"],
     "搜索 git 时不得命中路径或同名项目 description 中含 github 的其他项目"
   );
+  popupMod.closePopup(false, { immediate: true });
 
   // 3) 样式契约：顶部固定分隔线 + 单行超出隐藏不换行
   const sheet = loadHarnessCss();
@@ -803,20 +1712,28 @@ test("定时任务项目菜单与新建会话项目菜单对齐：顶部固定�
 
 
 test("SharedWorker 启动无响应时不受 15s 轮询 resume-open 影响，10s 内自动降级到直连通道", async () => {
-  const h = await connectionDiagnosticsHarness();
   let fallbacks = 0;
-  h.context.SharedWorker = class {
-    constructor() {
-      this.port = { postMessage() {}, start() {}, close() {} };
-    }
-  };
-  h.context.observeChannelConfiguration = () => () => {};
-  h.context.createChannelEventStream = () => {
-    fallbacks++;
-    return { readyState: 1, close() {} };
-  };
-  h.load(eventsClient);
-  const stream = h.context.createRemoteEventStream();
+  const h = await connectionDiagnosticsHarness({
+    extraGlobals: {
+      SharedWorker: class {
+        constructor() {
+          this.port = { postMessage() {}, start() {}, close() {} };
+        }
+      },
+    },
+    extraMocks: {
+      "channels.js": {
+        observeChannelConfiguration: () => () => {},
+        setReadOverWsBridge: () => noop,
+        createChannelEventStream: () => {
+          fallbacks++;
+          return { readyState: 1, close() {} };
+        },
+      },
+    },
+  });
+  const { createRemoteEventStream } = await h.loader.importModule("events-client.js");
+  const stream = createRemoteEventStream();
   h.advance(5000);
   stream.noteNetworkChange({ reason: "resume-open", online: true });
   let watcher = [...h.timers.entries()].find(([, timer]) => timer.delay === 5000);
@@ -837,49 +1754,56 @@ test("SharedWorker 启动无响应时不受 15s 轮询 resume-open 影响，10s 
 
 
 test("工作区与独立文件预览页统一禁用普通 F5 及其他 F5 组合，仅放行纯 Ctrl+F5", async () => {
-  const globalInputSrc = await readFile(new URL("../../assets/harness/features/global-input.js", import.meta.url), "utf8");
   const workspacePreviewSrc = await readFile(new URL("../../assets/harness/workspace-preview.js", import.meta.url), "utf8");
   const desktopRsSrc = await readFile(new URL("../../apps/elves/src-tauri/src/desktop.rs", import.meta.url), "utf8");
 
   // 1) 工作区 global-input.js：在 window 捕获阶段测试各种 F5 组合
   const winCaptureListeners = new Map();
   const docListeners = new Map();
-  const context = vm.createContext({
-    document: {
-      documentElement: { dataset: { inputModality: "pointer" } },
-      querySelector: () => null,
-      addEventListener(type, fn, opts) {
-        const key = `${type}:${opts === true || opts?.capture ? "capture" : "bubble"}`;
-        if (!docListeners.has(key)) docListeners.set(key, []);
-        docListeners.get(key).push(fn);
+  const loader = createHarnessModuleLoader({
+    globals: {
+      document: {
+        documentElement: { dataset: { inputModality: "pointer" } },
+        querySelector: () => null,
+        addEventListener(type, fn, opts) {
+          const key = `${type}:${opts === true || opts?.capture ? "capture" : "bubble"}`;
+          if (!docListeners.has(key)) docListeners.set(key, []);
+          docListeners.get(key).push(fn);
+        },
+        removeEventListener: noop,
+      },
+      window: {
+        addEventListener(type, fn, opts) {
+          const key = `${type}:${opts === true || opts?.capture ? "capture" : "bubble"}`;
+          if (!winCaptureListeners.has(key)) winCaptureListeners.set(key, []);
+          winCaptureListeners.get(key).push(fn);
+        },
+        removeEventListener: noop,
       },
     },
-    window: {
-      addEventListener(type, fn, opts) {
-        const key = `${type}:${opts === true || opts?.capture ? "capture" : "bubble"}`;
-        if (!winCaptureListeners.has(key)) winCaptureListeners.set(key, []);
-        winCaptureListeners.get(key).push(fn);
+    mocks: {
+      "ui/datetime.js": { activeDateTimePicker: null, closeDateTimePicker: noop },
+      "ui/dom.js": { $: () => null },
+      "ui/notice.js": { notice: noop },
+      "ui/popup.js": { activePopup: null, closePopup: noop, hasPendingPopup: () => false },
+      "core/overlay-coordinator.js": {
+        dismissOverlaysOutside: noop,
+        dismissUnfocusedOverlays: noop,
+        eventPathNodes: () => [],
+        handleOverlayEscape: () => false,
+        pathMatchesSelector: () => false,
       },
+      "core/pane-registry.js": { resolvePaneFromEvent: () => null },
+      "features/queue/queue.js": { finishQueueDrag: noop },
+      "features/queue/state.js": { queueDrag: null },
+      "features/session/capabilities.js": { isComputerUseActive: () => false },
+      "features/session/related-state.js": { relatedSessionView: null, sideCreationView: null },
+      "features/session/related.js": { handleSideThreadShortcut: () => false },
+      "features/shell-state.js": { closeMobileSidebar: noop },
     },
-    queueMicrotask,
-    checkModelMenuFocus() {},
-    $: () => null,
-    dismissOverlaysOutside() {},
-    dismissUnfocusedOverlays() {},
-    eventPathNodes: () => [],
-    handleOverlayEscape: () => false,
-    pathMatchesSelector: () => false,
-    resolvePaneFromEvent: () => null,
-    handleSideThreadShortcut: () => false,
-    isComputerUseActive: () => false,
-    queueDrag: null,
-    relatedSessionView: null,
-    sideCreationView: null,
   });
-  const bodyStart = globalInputSrc.indexOf("export function installGlobalInputHandlers()");
-  const bodyEnd = globalInputSrc.indexOf("function checkModelMenuFocus()");
-  vm.runInContext(globalInputSrc.slice(bodyStart, bodyEnd).replace(/^export /, ""), context);
-  context.installGlobalInputHandlers();
+  const globalInputMod = await loader.importModule("features/global-input.js");
+  globalInputMod.installGlobalInputHandlers();
 
   const dispatchKey = (props) => {
     let prevented = 0;
@@ -919,55 +1843,17 @@ test("工作区与独立文件预览页统一禁用普通 F5 及其他 F5 组合
 
 
 test("会话实例页已有目录时进入页面后台静默强扫、15 秒内防抖，点击重新读取立即强扫并更新 WSL 列表", async () => {
-  const [badgeCode, buttonCode, switchCode, stateBlockCode, menuPartsCode, positionCode, popupCode, selectCode, cacheCode, pageCode] = await Promise.all([
-    readFile(new URL("../../assets/harness/ui/badge.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/ui/button.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/ui/switch.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/ui/state-block.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/ui/menu-parts.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/ui/position.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/ui/popup.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/ui/select.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/features/settings/instance-settings-cache.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/features/settings/instance-settings.js", import.meta.url), "utf8"),
-  ]);
-  const stripModule = source => source
-    .replace(/^import\s+[\s\S]*?from\s+["'][^"']+["'];?\s*$/gm, "")
-    .replace(/^export\s+(?=(?:async\s+)?(?:function|const|let|var|class)\b)/gm, "");
-
-  const element = (tag, className = "", textContent = "") => {
-    const classes = new Set(String(className || "").split(/\s+/).filter(Boolean));
-    const node = {
-      tag: String(tag).toLowerCase(), tagName: String(tag).toUpperCase(),
-      className: [...classes].join(" "), textContent, children: [], attrs: {}, dataset: {},
-      style: {}, hidden: false, disabled: false, checked: false, value: "", isConnected: true,
-      parentElement: null,
-      classList: {
-        add(...names) { for (const n of names) classes.add(n); node.className = [...classes].join(" "); },
-        remove(...names) { for (const n of names) classes.delete(n); node.className = [...classes].join(" "); },
-        toggle(n, force) { const next = force === undefined ? !classes.has(n) : Boolean(force); next ? classes.add(n) : classes.delete(n); node.className = [...classes].join(" "); return next; },
-        contains(n) { return classes.has(n); },
-      },
-      append(...items) { for (const c of items) if (c != null) { if (typeof c === "object") c.parentElement = this; this.children.push(c); } },
-      replaceChildren(...items) { this.children = []; this.append(...items); },
-      setAttribute(k, v) { this.attrs[k] = String(v); },
-      getAttribute(k) { return this.attrs[k] ?? null; },
-      removeAttribute(k) { delete this.attrs[k]; },
-      hasAttribute(k) { return Object.hasOwn(this.attrs, k); },
-      addEventListener() {}, removeEventListener() {}, focus() {}, blur() {},
-      remove() { this.isConnected = false; },
-      closest() { return null; },
-      querySelectorAll() { return []; },
-      getBoundingClientRect() { return { left: 0, top: 0, right: 120, bottom: 32, width: 120, height: 32 }; },
-    };
-    return node;
+  const doc = {
+    body: null,
+    documentElement: { dataset: {} },
+    activeElement: null,
+    createTextNode: text => ({ textContent: String(text) }),
+    querySelector: () => null,
   };
-  const button = (text, label, onclick, className = "") => {
-    const node = element("button", className, text);
-    node.onclick = onclick;
-    node.setAttribute("aria-label", label);
-    return node;
-  };
+  const element = (tag, className = "", textContent = "") => makeEl(tag, className, textContent, doc);
+  const button = (text, label, onclick, className = "") => makeBtn(text, label, onclick, className, doc);
+  const body = element("body");
+  doc.body = body;
 
   let instances = [
     { id: "codex:local", backend: "codex", label: "Codex", environmentId: "local", distribution: "", user: "", home: "C:\\u", executable: "codex.exe", installed: true, ready: true },
@@ -994,47 +1880,80 @@ test("会话实例页已有目录时进入页面后台静默强扫、15 秒内�
       runtime: { installed: true, updating: false },
     };
   };
-  const storage = new Map();
-  const body = element("body");
-  const context = rawVm.createContext({
-    Set, Map, JSON, String, Number, Object, Array, Promise, Error, DOMException, Boolean, Math, Date,
-    AbortController, setTimeout, clearTimeout,
-    localStorage: { getItem: k => storage.get(k) ?? null, setItem: (k, v) => storage.set(k, String(v)), removeItem: k => storage.delete(k) },
-    window: { innerWidth: 1200, innerHeight: 800, addEventListener() {}, removeEventListener() {} },
-    document: { body, documentElement: { dataset: {} }, activeElement: null, createTextNode: text => ({ textContent: String(text) }), querySelector: () => null },
-    element, button, icon: name => element("span", `ui-icon ${name}`),
-    confirmAction: async () => true, openSettingsPrompt() {}, createModalDialog() {}, copyText: async () => true,
-    session: { scope: "local", transport: "desktop", readOnly: false, device: { id: "d1" }, capabilities: {} },
-    connected: true, nativeConnectionVersion: 1, readCache: null,
-    loadModels: async () => [], refreshSkillCatalog: async () => {}, updateComposer() {},
-    privateInputScope: s => s?.scope || "", activeInstanceId: () => "codex:local",
-    availableSessionInstances: () => instances,
-    get sessionInstances() { return instances; },
-    sessionInstanceEnabled: () => true,
-    loadSessionInstances: async force => {
-      loadCalls.push(force);
-      if (nextCatalogs.length) instances = nextCatalogs.shift();
-      return { instances };
+
+  const loader = createHarnessModuleLoader({
+    globals: {
+      localStorage: createMemoryStorage(),
+      window: { innerWidth: 1200, innerHeight: 800, addEventListener: noop, removeEventListener: noop },
+      document: doc,
     },
-    setInstanceDisplay: async () => {}, invalidateModelSettings() {},
-    readMainComposerState: () => ({ selectedEffort: "" }), setSelectedEffort() {},
-    effortLabels: { low: "低", medium: "中", high: "高", xhigh: "极高", ultra: "Ultra" },
-    sharedSettingsWritable: () => true,
-    sharedSettingsState: { epoch: "e1", instanceRevision: 1, settings: {} },
-    subscribeSharedSettings: () => () => {},
-    notice() {},
-    api: async (path, payload) => {
-      if (path === "/api/settings/instance") return makeRecord(payload.instanceId);
-      throw new Error(`unexpected api ${path}`);
+    mocks: {
+      "ui/dom.js": { element, button, $: () => null },
+      "ui/icons.js": { icon: name => element("span", `ui-icon ${name}`) },
+      "ui/dialog.js": { confirmAction: async () => true, createModalDialog: noop, openSettingsPrompt: noop },
+      "ui/clipboard.js": { copyText: async () => true },
+      "ui/notice.js": { notice: noop },
+      "core/stores.js": { readCache: null },
+      "core/actions.js": {
+        loadModels: async () => [],
+        refreshSkillCatalog: asyncNoop,
+        updateComposer: noop,
+      },
+      "core/pane-registry.js": {
+        readMainComposerState: () => ({ selectedEffort: "" }),
+      },
+      "display-labels.js": {
+        effortLabels: { low: "低", medium: "中", high: "高", xhigh: "极高", ultra: "Ultra" },
+      },
+      "features/composer/options-state.js": {
+        invalidateModelSettings: noop,
+        setSelectedEffort: noop,
+      },
+      "features/session/capabilities.js": {
+        privateInputScope: s => s?.scope || "",
+      },
+      "features/session/instance-catalog.js": {
+        loadSessionInstances: async force => {
+          loadCalls.push(force);
+          if (nextCatalogs.length) {
+            instances = nextCatalogs.shift();
+            instancesMod.setSessionInstances(instances);
+          }
+          return { instances };
+        },
+        setInstanceDisplay: asyncNoop,
+      },
+      "features/settings/shared-state.js": {
+        sharedSettingsWritable: () => true,
+        sharedSettingsState: { epoch: "e1", instanceRevision: 1, settings: {} },
+        subscribeSharedSettings: () => noop,
+      },
+      "features/appearance/theme.js": {
+        appearance: { sessionInstances: null },
+      },
+      "features/session/thread-cache.js": { currentThreadDisplay: () => null },
+      "features/api.js": {
+        api: async (path, payload) => {
+          if (path === "/api/settings/instance") return makeRecord(payload.instanceId);
+          throw new Error(`unexpected api ${path}`);
+        },
+      },
     },
   });
-  rawVm.runInContext(
-    [badgeCode, buttonCode, switchCode, stateBlockCode, menuPartsCode, positionCode, popupCode, selectCode, cacheCode, pageCode].map(stripModule).join("\n"),
-    context
-  );
+
+  const coreStateMod = await loader.importModule("core/state.js");
+  const instancesMod = await loader.importModule("features/session/instances.js");
+  const pageMod = await loader.importModule("features/settings/instance-settings.js");
+
+  coreStateMod.setSession({ scope: "local", transport: "desktop", readOnly: false, device: { id: "d1" }, capabilities: {} });
+  coreStateMod.setConnected(true);
+  coreStateMod.setNativeConnectionVersion(1);
+  instancesMod.setSessionInstances(instances);
+
   const page = element("div", "appearance-settings-page");
   body.append(page);
-  const mounted = context.mountInstanceSettingsPage({ page, section: "general" });
+  const mounted = pageMod.mountInstanceSettingsPage({ page, section: "general" });
+  registerCleanup(() => mounted.dispose());
   const findById = id => {
     const stack = [page];
     while (stack.length) {
@@ -1056,21 +1975,21 @@ test("会话实例页已有目录时进入页面后台静默强扫、15 秒内�
 
   // 1) 已有 sessionInstances 时进入「会话实例」页，后台静默强扫并自动同步新 WSL、移除旧 WSL
   await mounted.show(false);
-  await new Promise(resolve => setImmediate(resolve));
+  await settle();
   assert.deepEqual(loadCalls, [true], "已有目录进入会话实例页须后台触发一次 force=true 强扫");
   const selectNode = findById("settings-general-instance");
   assert.deepEqual(selectNode.selectOptions.map(o => o.value), ["codex:local", "claude:wsl:new1"]);
 
   // 2) 15 秒内再次切回会话实例页命中静默防抖，不重复拉起 wsl.exe
   await mounted.show(false);
-  await new Promise(resolve => setImmediate(resolve));
+  await settle();
   assert.deepEqual(loadCalls, [true], "15 秒冷却内重复进入会话实例页不应重复强扫");
 
   // 3) 点击底部「重新读取」绕过冷却立即强扫目录并同步最新新增 WSL
   const reloadBtn = findReloadButton();
   assert.ok(reloadBtn);
   reloadBtn.onclick();
-  await new Promise(resolve => setImmediate(resolve));
+  await settle();
   assert.deepEqual(loadCalls, [true, true], "点击重新读取必须立即触发 force=true 目录重扫");
   assert.deepEqual(selectNode.selectOptions.map(o => o.value), ["codex:local", "claude:wsl:new1", "antigravity:wsl:new2"]);
   mounted.dispose();
@@ -1078,11 +1997,10 @@ test("会话实例页已有目录时进入页面后台静默强扫、15 秒内�
 
 
 test("独立桌面客户端自动主题优先跟随 Windows 原生系统主题且不污染共享 Profile，与 Android 光感/时间逻辑彻底隔离", async () => {
-  const [desktopRs, bridgeJs, themeJs, applyJs] = await Promise.all([
+  const [desktopRs, bridgeJs, applyJs] = await Promise.all([
     readFile(new URL("../../apps/elves/src-tauri/src/desktop.rs", import.meta.url), "utf8"),
     readFile(new URL("../../apps/elves/web/theme-bridge.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/features/appearance/theme.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/features/appearance/apply.js", import.meta.url), "utf8"),
+    readHarnessAsset("features/appearance/apply.js"),
   ]);
 
   // 1) 桌面壳不再通过 window.set_theme 污染共享 WebView2 Profile，并在 ThemeChanged 后主线程恢复 AUTO + 推送系统主题
@@ -1095,7 +2013,8 @@ test("独立桌面客户端自动主题优先跟随 Windows 原生系统主题�
 
   // 2) 验证三端行为隔离：独立桌面端 / 普通网页 / Android App
   const listeners = new Map();
-  let isAndroid = false, mediaDark = false;
+  let isAndroid = false;
+  let mediaDark = false;
   const root = { dataset: {}, style: { setProperty() {} }, classList: { add() {}, remove() {} }, addEventListener() {} };
   const win = {
     top: null,
@@ -1113,44 +2032,40 @@ test("独立桌面客户端自动主题优先跟随 Windows 原生系统主题�
     getComputedStyle: () => ({ colorScheme: "", getPropertyValue: () => "", backgroundColor: "", color: "" }),
   };
   win.top = win;
-  const bridgeCtx = rawVm.createContext({
-    window: win,
-    document: { readyState: "complete", visibilityState: "visible", documentElement: root, addEventListener() {} },
-    MutationObserver: class { observe() {} },
-    CustomEvent: class { constructor(type, init) { this.type = type; this.detail = init?.detail; } },
-    matchMedia: win.matchMedia,
-    requestAnimationFrame: win.requestAnimationFrame,
-    getComputedStyle: win.getComputedStyle,
-    Object, Set, JSON, String, Number, Math, Array,
+
+  const bridgeLoader = createHarnessModuleLoader({
+    assetRoot: ELVES_WEB_ROOT,
+    globals: {
+      window: win,
+      document: { readyState: "complete", visibilityState: "visible", documentElement: root, addEventListener() {} },
+      MutationObserver: class { observe() {} },
+      CustomEvent: class { constructor(type, init) { this.type = type; this.detail = init?.detail; } },
+      matchMedia: win.matchMedia,
+      requestAnimationFrame: win.requestAnimationFrame,
+      getComputedStyle: win.getComputedStyle,
+    },
   });
-  rawVm.runInContext(bridgeJs, bridgeCtx);
+  await bridgeLoader.importModule("theme-bridge.js");
   assert.equal(win.__ELVES_CLIENT__.getSystemTheme(), "dark", "桌面桥应暴露初始 Windows 深色系统主题");
 
-  // 用最小上下文运行 theme.js 的 systemAppearanceTheme 与 automaticAppearanceTheme
-  const sysFn = themeJs.slice(
-    themeJs.indexOf("export function systemAppearanceTheme("),
-    themeJs.indexOf("export function defaultAppearance(")
-  ).replace(/^export /, "");
-  const autoFn = themeJs.slice(
-    themeJs.indexOf("export function automaticAppearanceTheme("),
-    themeJs.indexOf("export function mixColor(")
-  ).replace(/^export /, "");
-  const themeCtx = rawVm.createContext({
-    globalThis: win,
-    matchMedia: () => ({ matches: mediaDark }),
-    isAndroidContainer: () => isAndroid,
-    appearance: { theme: "light" },
-    automaticThemeAtNight: date => date.getHours() < 8 || date.getHours() >= 21,
-    ambientLightStatus: { supported: false, lux: null },
-    automaticThemeThresholds: () => ({ lightLux: 20, darkLux: 10 }),
-    automaticThemeLuxShift: 0,
-    automaticThemeLightDrop: 0,
+  // 用原生 ESM Loader 加载真实 features/appearance/theme.js 验证 systemAppearanceTheme 与 automaticAppearanceTheme
+  const desktopThemeLoader = createHarnessModuleLoader({
+    globals: {
+      __ELVES_CLIENT__: win.__ELVES_CLIENT__,
+      matchMedia: () => ({ matches: mediaDark }),
+      localStorage: createMemoryStorage(),
+      document: { documentElement: root },
+    },
+    mocks: {
+      "diagnostics.js": { recordDiagnostic: noop },
+      "platform.js": { isAndroidContainer: () => isAndroid },
+    },
   });
-  rawVm.runInContext(`${sysFn}\n${autoFn}`, themeCtx);
+  const desktopThemeMod = await desktopThemeLoader.importModule("features/appearance/theme.js");
 
   // 独立桌面客户端：即便 matchMedia 被旧缓存污染返回 false，仍必须严格跟随 Windows 原生深色
   mediaDark = false;
-  assert.equal(themeCtx.automaticAppearanceTheme(new Date("2026-12-08T12:00:00")), "dark",
+  assert.equal(desktopThemeMod.automaticAppearanceTheme(new Date("2026-12-08T12:00:00")), "dark",
     "独立桌面端自动主题在白天且 matchMedia=false 时仍须按原生 Windows 深色返回 dark");
 
   // Windows 系统实时切回浅色时，桥更新并派发 elves-system-theme-change
@@ -1158,28 +2073,36 @@ test("独立桌面客户端自动主题优先跟随 Windows 原生系统主题�
   win.addEventListener("elves-system-theme-change", () => { eventCount++; });
   win.__ELVES_SET_SYSTEM_THEME__("light");
   assert.equal(eventCount, 1);
-  assert.equal(themeCtx.automaticAppearanceTheme(new Date("2026-12-08T23:00:00")), "light",
+  assert.equal(desktopThemeMod.automaticAppearanceTheme(new Date("2026-12-08T23:00:00")), "light",
     "独立桌面端在夜间若 Windows 系统为浅色，仍须跟随系统返回 light");
 
   // Android App：彻底隔离，白天返回 light、夜间无光感返回 dark，不受桌面桥干扰
   isAndroid = true;
   win.__ELVES_SET_SYSTEM_THEME__("dark");
-  assert.equal(themeCtx.automaticAppearanceTheme(new Date("2026-12-08T12:00:00")), "light",
+  assert.equal(desktopThemeMod.automaticAppearanceTheme(new Date("2026-12-08T12:00:00")), "light",
     "Android App 白天必须保持原有时间逻辑返回 light，不受桌面桥影响");
   win.__ELVES_SET_SYSTEM_THEME__("light");
-  assert.equal(themeCtx.automaticAppearanceTheme(new Date("2026-12-08T22:00:00")), "dark",
+  assert.equal(desktopThemeMod.automaticAppearanceTheme(new Date("2026-12-08T22:00:00")), "dark",
     "Android App 21:00 后必须保持原有夜间逻辑返回 dark，不受桌面桥影响");
+  desktopThemeLoader.dispose();
+  bridgeLoader.dispose();
 
   // 普通网页 / PWA（无 __ELVES_CLIENT__）：回退浏览器 matchMedia
   isAndroid = false;
-  const webCtx = rawVm.createContext({
-    globalThis: {},
-    matchMedia: () => ({ matches: true }),
-    isAndroidContainer: () => false,
-    appearance: { theme: "light" },
+  const webThemeLoader = createHarnessModuleLoader({
+    globals: {
+      __ELVES_CLIENT__: undefined,
+      matchMedia: () => ({ matches: true }),
+      localStorage: createMemoryStorage(),
+      document: { documentElement: root },
+    },
+    mocks: {
+      "diagnostics.js": { recordDiagnostic: noop },
+      "platform.js": { isAndroidContainer: () => false },
+    },
   });
-  rawVm.runInContext(`${sysFn}\n${autoFn}`, webCtx);
-  assert.equal(webCtx.automaticAppearanceTheme(new Date("2026-12-08T12:00:00")), "dark",
+  const webThemeMod = await webThemeLoader.importModule("features/appearance/theme.js");
+  assert.equal(webThemeMod.automaticAppearanceTheme(new Date("2026-12-08T12:00:00")), "dark",
     "普通网页无桌面桥时继续按浏览器 matchMedia 跟随系统");
   assert.match(applyJs, /addEventListener\("elves-system-theme-change"/);
 });
@@ -1188,38 +2111,38 @@ test("独立桌面客户端自动主题优先跟随 Windows 原生系统主题�
 test("Android 主程序系统栏 v2 协议支持背景图与透明度顶底亮度采样、旧 APK 降级及安全区 CSS 契约", async () => {
   // 1. platform.js：旧版 APK（无 __ELVES_ANDROID_SYSTEM_BARS_V2__）仍仅发送 2 字段，确保旧版 validSystemBars 不拒收
   const legacyPosted = [];
-  const legacyCtx = vm.createContext({
-    ElvesAndroid: { postMessage: message => { legacyPosted.push(JSON.parse(message)); } }
+  const legacyLoader = createHarnessModuleLoader({
+    globals: {
+      __ELVES_ANDROID_SYSTEM_BARS_V2__: undefined,
+      ElvesAndroid: { postMessage: message => { legacyPosted.push(JSON.parse(message)); } },
+    },
   });
-  legacyCtx.globalThis = legacyCtx;
-  vm.runInContext(platform.replace(/^export /gm, ""), legacyCtx);
-  assert.equal(legacyCtx.syncAndroidSystemBars("#171717", { statusBarLight: true, navigationBarLight: false }), true);
+  const legacyPlatform = await legacyLoader.importModule("platform.js");
+  assert.equal(legacyPlatform.syncAndroidSystemBars("#171717", { statusBarLight: true, navigationBarLight: false }), true);
   assert.deepEqual(legacyPosted, [{ type: "system-bars", background: "#171717" }],
     "旧版 APK 不应附带 statusBarLight/navigationBarLight 避免被旧版长度校验拦截");
+  legacyLoader.dispose();
 
   // 2. platform.js：新版 APK（__ELVES_ANDROID_SYSTEM_BARS_V2__ = true）发送顶/底独立明暗并按完整签名去重
   const v2Posted = [];
-  const v2Ctx = vm.createContext({
-    __ELVES_ANDROID_SYSTEM_BARS_V2__: true,
-    ElvesAndroid: { postMessage: message => { v2Posted.push(JSON.parse(message)); } }
+  const v2Loader = createHarnessModuleLoader({
+    globals: {
+      __ELVES_ANDROID_SYSTEM_BARS_V2__: true,
+      ElvesAndroid: { postMessage: message => { v2Posted.push(JSON.parse(message)); } },
+    },
   });
-  v2Ctx.globalThis = v2Ctx;
-  vm.runInContext(platform.replace(/^export /gm, ""), v2Ctx);
-  assert.equal(v2Ctx.syncAndroidSystemBars("#171717", { statusBarLight: false, navigationBarLight: false }), true);
-  assert.equal(v2Ctx.syncAndroidSystemBars("#171717", { statusBarLight: false, navigationBarLight: false }), true);
-  assert.equal(v2Ctx.syncAndroidSystemBars("#171717", { statusBarLight: true, navigationBarLight: false }), true,
+  const v2Platform = await v2Loader.importModule("platform.js");
+  assert.equal(v2Platform.syncAndroidSystemBars("#171717", { statusBarLight: false, navigationBarLight: false }), true);
+  assert.equal(v2Platform.syncAndroidSystemBars("#171717", { statusBarLight: false, navigationBarLight: false }), true);
+  assert.equal(v2Platform.syncAndroidSystemBars("#171717", { statusBarLight: true, navigationBarLight: false }), true,
     "底色不变但背景图/透明度使顶部变亮时必须重新发送 system-bars");
   assert.deepEqual(v2Posted, [
     { type: "system-bars", background: "#171717", statusBarLight: false, navigationBarLight: false },
     { type: "system-bars", background: "#171717", statusBarLight: true, navigationBarLight: false },
   ]);
+  v2Loader.dispose();
 
   // 3. apply.js：computeAndroidSystemBarLights 按底色、背景图、铺法与透明度计算顶/底明暗
-  const applyJs = await readFile(new URL("../../assets/harness/features/appearance/apply.js", import.meta.url), "utf8");
-  const start = applyJs.indexOf("function isLightHexColor(");
-  const end = applyJs.indexOf("function syncCurrentAndroidSystemBars(");
-  const sampleCode = applyJs.slice(start, end).replace(/^export /gm, "");
-
   // 构造最小离屏画布模拟：支持 fillRect + alpha 混合 drawImage + getImageData
   const makeMockCanvasDoc = pixelAt => ({
     documentElement: { style: { getPropertyValue: () => "" } },
@@ -1278,31 +2201,50 @@ test("Android 主程序系统栏 v2 协议支持背景图与透明度顶底亮�
 
   // 上半纯白、下半纯黑的背景图
   const splitImage = { complete: true, naturalWidth: 400, naturalHeight: 800 };
-  const sampleCtx = vm.createContext({
-    document: makeMockCanvasDoc((_u, v) => (v < 0.5 ? [255, 255, 255] : [0, 0, 0])),
-    remoteBackground: { dataUrl: "data:image/png;base64,AA==" },
-    appearance: { backgroundOpacity: 5, backgroundFit: "cover" },
-    $: () => splitImage,
-    innerWidth: 400,
-    innerHeight: 800,
+  const sampleAppearance = { backgroundOpacity: 5, backgroundFit: "cover" };
+  const sampleLoader = createHarnessModuleLoader({
+    globals: {
+      document: makeMockCanvasDoc((_u, v) => (v < 0.5 ? [255, 255, 255] : [0, 0, 0])),
+      innerWidth: 400,
+      innerHeight: 800,
+    },
+    mocks: {
+      "platform.js": { isAndroidContainer: () => true, subscribeAndroidAmbientLight: noop, syncAndroidSystemBars: noop },
+      "ui/dom.js": { $: () => splitImage, element: makeEl },
+      "ui/icons.js": { syncProductLogos: noop },
+      "ui/notice.js": { notice: noop },
+      "features/appearance/theme.js": {
+        appearance: sampleAppearance,
+        remoteBackground: { dataUrl: "data:image/png;base64,AA==" },
+      },
+      "features/appearance/theme-files.js": { hydrateCachedBuiltinThemes: noop },
+      "features/composer/composer-menus.js": { refitComposerMenus: noop },
+      "features/composer/prompt-editor.js": {
+        invalidateEditorHeightCache: noop,
+        resizeComposerInput: noop,
+        resizeEditorInput: noop,
+      },
+      "features/messages/media-state.js": { scheduleMermaidBlocks: noop },
+      "features/messages/message-edit.js": { editingMessage: null },
+      "core/pane-registry.js": { notifySidePanesThemeOrLayoutChanged: noop },
+    },
   });
-  sampleCtx.globalThis = sampleCtx;
-  vm.runInContext(sampleCode, sampleCtx);
+  const applyMod = await sampleLoader.importModule("features/appearance/apply.js");
 
-  assert.deepEqual({ ...sampleCtx.computeAndroidSystemBarLights("#171717", splitImage) },
+  assert.deepEqual({ ...applyMod.computeAndroidSystemBarLights("#171717", splitImage) },
     { statusBarLight: false, navigationBarLight: false },
     "深色主题叠加 5% 透明度白顶图时仍偏暗，顶/底均保持浅色系统图标");
 
-  sampleCtx.appearance.backgroundOpacity = 80;
-  assert.deepEqual({ ...sampleCtx.computeAndroidSystemBarLights("#171717", splitImage) },
+  sampleAppearance.backgroundOpacity = 80;
+  assert.deepEqual({ ...applyMod.computeAndroidSystemBarLights("#171717", splitImage) },
     { statusBarLight: true, navigationBarLight: false },
     "深色主题叠加 80% 透明度上白下黑图时，顶部切深色图标、底部保持浅色图标");
 
   // 横图在 contain 模式下上下留黑边（纯主题底色），即使 100% 透明度也不应误判上下为白
   const wideImage = { complete: true, naturalWidth: 1600, naturalHeight: 400 };
-  sampleCtx.appearance.backgroundOpacity = 100;
-  sampleCtx.appearance.backgroundFit = "contain";
-  assert.deepEqual({ ...sampleCtx.computeAndroidSystemBarLights("#171717", wideImage) },
+  sampleAppearance.backgroundOpacity = 100;
+  sampleAppearance.backgroundFit = "contain";
+  assert.deepEqual({ ...applyMod.computeAndroidSystemBarLights("#171717", wideImage) },
     { statusBarLight: false, navigationBarLight: false },
     "contain 模式上下留边区显示深色底色时，顶/底必须按真实底色保持浅色图标");
 
@@ -1399,45 +2341,6 @@ test("Harness 品牌 Logo 固定使用深色主版 elves-logo.svg，不随主题
 
 
 test("A 会话发送中时切换到其他已有会话或新建会话不串显示发送中且可正常使用，切回原会话恢复发送中保护", async () => {
-  const source = await loadHarnessAppSource();
-  const makeNode = (tag = "div") => {
-    const classes = new Set();
-    const attrs = new Map();
-    return {
-      tagName: tag.toUpperCase(),
-      hidden: false,
-      disabled: false,
-      value: "",
-      textContent: "",
-      title: "",
-      placeholder: "",
-      dataset: {},
-      style: {},
-      children: [],
-      isConnected: true,
-      classList: {
-        add: (...names) => names.forEach(n => classes.add(n)),
-        remove: (...names) => names.forEach(n => classes.delete(n)),
-        toggle: (n, force) => (force === undefined ? (classes.has(n) ? (classes.delete(n), false) : (classes.add(n), true)) : (force ? (classes.add(n), true) : (classes.delete(n), false))),
-        contains: n => classes.has(n),
-      },
-      setAttribute: (k, v) => attrs.set(k, String(v)),
-      getAttribute: k => (attrs.has(k) ? attrs.get(k) : null),
-      removeAttribute: k => attrs.delete(k),
-      replaceChildren(...nodes) { this.children = nodes; },
-      append(...nodes) { this.children.push(...nodes); },
-      closest: () => null,
-      contains: () => false,
-      querySelector: () => null,
-    };
-  };
-
-  const deferred = () => {
-    let resolve, reject;
-    const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
-    return { promise, resolve, reject };
-  };
-
   const sessionObj = {
     device: { id: "dev-1", createdAtMs: 1 },
     readOnly: false,
@@ -1452,53 +2355,16 @@ test("A 会话发送中时切换到其他已有会话或新建会话不串显示
     },
   };
 
-  const form = makeNode("form");
-  const prompt = makeNode("div");
-  const sendBtn = makeNode("button");
-  const sendStatus = makeNode("span");
-  const optimizeBtn = makeNode("button");
-  const fastBtn = makeNode("button");
-  const modelBtn = makeNode("button");
-  const addBtn = makeNode("button");
-  const contextInfoBtn = makeNode("button");
-  const ownershipBanner = makeNode("div");
-  const ownershipRetryBtn = makeNode("button");
-  const ownershipReleaseBtn = makeNode("button");
-  const expiredBanner = makeNode("div");
-  const expiredTitle = makeNode("strong");
-  const expiredDesc = makeNode("span");
-  const pendingArea = makeNode("div");
-  const approvalArea = makeNode("div");
-  const attachmentNote = makeNode("small");
-  const quotesBar = makeNode("div");
-  const skillMenu = makeNode("div");
-  skillMenu.hidden = true;
-  const projectSelect = makeNode("button");
-  const backendSelect = makeNode("button");
-
   const draftsMap = new Map();
   const submittedDrafts = new WeakMap();
   const mutatedCalls = [];
   const notices = [];
   let seq = 0;
+  let receiptForPayloadFn = () => null;
+  let selectCreatedThreadFn = asyncNoop;
+  const promptOptimizationHosts = new Set();
 
-  const composerState = {
-    selectedSkills: [],
-    quotedReferences: [],
-    selectedGoal: null,
-    selectedScheduledAt: null,
-    blockedBy: "empty",
-    quoteConflictReason: "",
-    selectedModel: "",
-    selectedEffort: "",
-    modelChoiceVersion: 0,
-    sending: false,
-    sendingPayload: null,
-    sendingSubmission: null,
-    stopping: false,
-    compactingSubmit: false,
-  };
-
+  const paneRoot = makeEl("div", "conversation");
   const paneState = {
     threadId: "thread-a",
     bindingEpoch: 1,
@@ -1517,6 +2383,7 @@ test("A 会话发送中时切换到其他已有会话或新建会话不串显示
     mode: "main",
     primaryMain: true,
     visible: true,
+    root: paneRoot,
     capabilities: { allowCreating: true, fixedThread: false, writable: true, allowEdit: false, queuedEdit: false },
     state: paneState,
     callbacks: {},
@@ -1525,18 +2392,18 @@ test("A 会话发送中时切换到其他已有会话或新建会话不串显示
     get bindingToken() { return paneState.bindingToken; },
     get creating() { return paneState.creating; },
     isActiveThread: () => false,
-    reloadThread: async () => {},
-    scheduleMessages: () => {},
-    syncTabState: () => {},
-    updateScrollControl: () => {},
+    reloadThread: asyncNoop,
+    scheduleMessages: noop,
+    syncTabState: noop,
+    updateScrollControl: noop,
   };
 
-  const attachmentsDisabledLog = [];
   let attachmentsDisabled = false;
-  const attachments = {
+  const attachmentsDisabledLog = [];
+  const fakeAttachments = {
     snapshot: () => [],
-    clear: () => {},
-    setAttachments: () => {},
+    clear: noop,
+    setAttachments: noop,
     isLoading: () => false,
     hasAttachments: () => false,
     localInputsPayload: () => [],
@@ -1544,346 +2411,454 @@ test("A 会话发送中时切换到其他已有会话或新建会话不串显示
     isConvertingStagedImages: () => false,
     stagedImageConversionNote: () => "",
     canInlineStagedImages: () => false,
-    inlineStagedImages: async () => {},
+    inlineStagedImages: asyncNoop,
     setDisabled: value => { attachmentsDisabled = Boolean(value); attachmentsDisabledLog.push(attachmentsDisabled); },
+    dispose: noop,
   };
 
-  const ctx = rawVm.createContext({
-    console,
-    Date,
-    Math,
-    JSON,
-    Map,
-    Set,
-    WeakMap,
-    WeakSet,
-    Promise,
-    Array,
-    Object,
-    Boolean,
-    Number,
-    String,
-    RegExp,
-    Error,
-    setTimeout,
-    clearTimeout,
-    matchMedia: () => ({ matches: false }),
-    document: {
-      hidden: false,
-      activeElement: null,
-      createTextNode: text => ({ nodeType: 3, textContent: String(text) }),
+  const domGlobals = createBaseDomGlobals();
+  const el = (tag, cls = "", text = "") => makeEl(tag, cls, text, domGlobals.document);
+  const btn = (text, label, action, cls = "") => makeBtn(text, label, action, cls, domGlobals.document);
+
+  const composerLoader = createHarnessModuleLoader({
+    globals: domGlobals,
+    mocks: {
+      "attachments.js": {
+        LONG_PASTE_TEXT_THRESHOLD: 16 * 1024,
+        createComposerAttachmentsController: () => fakeAttachments,
+      },
+      "background-tasks.js": { normalizeBackgroundTasks: () => [] },
+      "channels.js": {
+        prepareRemoteTunnelAccess: noop,
+        validateRemoteReceipt: r => r,
+      },
+      "diagnostics.js": { recordDiagnostic: noop },
+      "display-labels.js": { formatReasoningEffortLabel: v => v || "" },
+      "permissions.js": {
+        permissionModeKnown: () => false,
+        permissionOptions: () => [],
+      },
+      "platform.js": { isAndroidContainer: () => false },
+      "session-files.js": { createWorkspaceBranch: () => el("div") },
+      "skill-path.js": { isCommandSkillPath: () => false },
+      "ui/button.js": { createButton: ({ label = "", className = "", onClick = noop } = {}) => btn(label, label, onClick, className) },
+      "ui/clipboard.js": { copyRichContent: async () => true, copyText: async () => true },
+      "ui/dom.js": { element: el, button: btn, $: () => null },
+      "ui/icons.js": {
+        icon: name => el(`icon-${name}`),
+        promptOptimizationIcon: () => el("icon-opt"),
+      },
+      "ui/dialog.js": { confirmAction: async () => true },
+      "ui/notice.js": {
+        notice: (msg, isError) => notices.push({ msg, isError: Boolean(isError) }),
+        syncNoticeOwner: noop,
+      },
+      "ui/popup.js": { activePopup: null, closePopup: noop },
+      "ui/select.js": {
+        selectControl: (id = "", label = "", options = [], value = "", className = "") => {
+          const n = el("button", className);
+          if (id) n.id = id;
+          if (label) n.setAttribute("aria-label", label);
+          n.selectOptions = options;
+          n.value = value;
+          return n;
+        },
+        setSelectValue: (n, v) => { n.value = v; },
+      },
+      "ui/tooltip.js": {
+        composerTooltips: { update: noop, reposition: noop },
+        installComposerTooltips: noop,
+        setComposerTooltips: noop,
+      },
+      "core/actions.js": {
+        applyQueuedSendResult: () => false,
+        loadModels: async () => [],
+        loadSidebar: asyncNoop,
+        mutate: (action, payload) => {
+          const d = deferred();
+          mutatedCalls.push({ action, payload, deferred: d });
+          return d.promise;
+        },
+        resolvePending: asyncNoop,
+        selectThread: asyncNoop,
+      },
+      "core/lazy-page.js": { loadDeferredModule: async () => ({ openPromptOptimizationSettings: asyncNoop }) },
+      "core/overlay-coordinator.js": { registerOverlay: () => noop },
+      "core/pane-registry.js": {
+        canPaneTakeFocus: () => false,
+        setFocusedConversationPane: noop,
+        readMainSessionState: () => ({
+          selectedId: paneState.threadId || null,
+          creating: paneState.creating,
+          selectionToken: paneState.bindingToken,
+          selectionVersion: paneState.bindingEpoch,
+          thread: paneState.thread,
+          turns: paneState.turns,
+        }),
+        getConversationPanesForThread: () => [],
+        getMainConversationPane: () => pane,
+        notifySidePanesReceiptChanged: noop,
+      },
+      "core/stores.js": { recoveryStore: { remove: asyncNoop } },
+      "core/util.js": { randomId: () => `id-${++seq}` },
+      "features/api.js": { api: async () => ({}) },
+      "features/approval-deck.js": {
+        cancelQuestionAutoAdvance: noop,
+        closeApprovalDeckOverlays: noop,
+        getApprovalPanelMode: () => "card",
+        hasActiveApprovalRequests: () => false,
+        resetApprovalPanelState: noop,
+        setApprovalPanelMode: noop,
+      },
+      "features/main-navigation.js": { isElvesClient: () => false },
+      "features/conversation/compaction.js": {
+        compactContextForThread: asyncNoop,
+        compactionInProgress: () => false,
+        compactionLocked: () => false,
+        compactionModelChoice: () => null,
+        compactionQueueSendReason: () => "",
+        currentCompaction: () => null,
+      },
+      "features/conversation/history-state.js": {
+        clearThreadInlineError: noop,
+        setThreadInlineError: noop,
+      },
+      "features/conversation/pending-state.js": {
+        pending: null,
+        setPending: noop,
+      },
+      "features/conversation/receipt-registry.js": {
+        receiptById: () => null,
+        receiptForPayload: query => receiptForPayloadFn(query),
+        retryReceipt: noop,
+      },
+      "features/conversation/selection.js": {
+        selectCreatedThread: nextId => selectCreatedThreadFn(nextId),
+      },
+      "features/conversation/session-model.js": {
+        isSessionMissing: () => false,
+        isVersionedQueueSnapshot: () => false,
+        resolveSessionComposerMode: () => "form",
+      },
+      "features/conversation/stream-pacer.js": { flushStreamPacer: noop },
+      "features/conversation/turn-error.js": { isRetryableTurnError: () => false },
+      "features/goal/composer.js": {
+        antigravityUnsupportedGoalControl: () => "",
+        goalComposerReason: () => "",
+      },
+      "features/goal/composer-submission.js": { applyGoalComposerReceipt: async () => "completed" },
+      "features/goal/state.js": {
+        antigravityUnsupportedGoalControl: () => "",
+        goalComposerPlaceholder: "目标…",
+        goalComposerRecoveries: new Map(),
+      },
+      "features/messages/media-state.js": { openImagePreview: noop },
+      "features/messages/message-edit.js": { editingMessage: null, queuedEditSubmittingAction: () => "" },
+      "features/messages/user-content.js": { messageCopyText: () => "" },
+      "features/queue/queue.js": { isQueuedSendResult: () => false },
+      "features/queue/queued-edit.js": {
+        maybeEditLastQueuedMessageFromKeydown: () => false,
+        submitQueuedMessageEdit: async () => false,
+        undoQueuedMessageEdit: noop,
+      },
+      "features/queue/sent-display.js": {
+        confirmSendDisplay: noop,
+        finishSendDisplay: noop,
+        rememberSendDisplay: () => null,
+      },
+      "features/queue/state.js": {
+        editingQueuedMessage: null,
+        getPaneEditingQueuedMessage: () => null,
+        queuedEdits: new Map(),
+        setPaneEditingQueuedMessage: noop,
+      },
+      "features/quotes/model.js": {
+        MAX_INLINE_QUOTES: 10,
+        isGoalSlashPrompt: () => false,
+        normalizeInlineQuoteEntry: v => v,
+        normalizeQuoteInput: v => v,
+        sameInlineQuotesList: () => true,
+        sameQuotesList: () => true,
+      },
+      "features/session/action-capabilities.js": {
+        antigravityCommandSupported: () => false,
+        claudeCommandSupported: () => false,
+      },
+      "features/session/capabilities.js": {
+        activeBackend: () => "codex",
+        backendCapability: () => true,
+        backendConnected: () => true,
+        claudeNativeQueue: () => false,
+        conversationBackend: t => t?.backend || "codex",
+        privateInputScope: s => (s?.device?.id ? `scope:${s.device.id}` : ""),
+        queueCapability: () => false,
+        threadReadOnly: () => false,
+        threadReadOnlyMessage: () => "",
+      },
+      "features/session/connection-state.js": { recordRuntimeDiagnostic: noop, stream: null },
+      "features/session/instances.js": {
+        activeInstanceId: () => "codex:local",
+        conversationInstanceId: () => "codex:local",
+        newChatBackendOptions: () => [{ value: "codex:local", label: "Codex", backend: "codex" }],
+        sessionInstanceEnabled: () => true,
+        threadInstanceConfirmed: () => true,
+      },
+      "features/session/related-state.js": { relatedSessionView: null },
+      "features/session/related.js": { sideThreadExpired: () => false },
+      "features/session/thread-cache.js": { currentThreadDisplay: () => null },
+      "features/session/thread-display.js": { rememberThreadDisplay: noop },
+      "features/settings/shared-state.js": {
+        sharedSettingsState: { settings: { sendShortcut: "enter", sessionSendMode: "queue" } },
+        subscribeSharedSettings: () => noop,
+      },
+      "features/shell-state.js": { sessionMenu: null, sessionTools: null },
+      "features/sidebar/deletion-state.js": {
+        threadDeleted: () => false,
+        threadDeletionLocked: () => false,
+      },
+      "features/composer/claude-usage.js": { mountClaudeUsage: () => ({ update: noop, dispose: noop }) },
+      "features/composer/composer.js": {
+        mountComposerScroll: () => ({ update: noop, dispose: noop }),
+        syncComposerMetrics: noop,
+      },
+      "features/composer/composer-rules.js": {
+        classifyInlineSendFailure: () => ({ inline: false, message: "发送失败" }),
+        evaluateFastModePolicy: () => ({ modelSupported: false, supported: false, canDisable: false, enabled: false, reason: "" }),
+        externalHolderLabelFor: () => "",
+        formatSendShortcutLabels: () => ({ sendKey: "Enter", sidePlaceholder: "", touchSidePlaceholder: "" }),
+        isAppleTouchShortcutPlatform: () => false,
+        isFastModelSupported: () => false,
+        isOpenableSkillPath: () => false,
+        isSideThreadExpired: () => false,
+        isThreadOwnedElsewhere: () => false,
+        isThreadReleasableElsewhere: () => false,
+        isTouchOnlyShortcutEnvironment: () => false,
+        maxScheduledAtMs: () => Date.now() + 86_400_000,
+        normalizeSendShortcut: v => v || "enter",
+        normalizeSkillFilePath: v => v,
+        parsePastedCodexSkills: () => [],
+        parsePastedInlineMentionsFromHtml: () => [],
+        resolveEffectiveSessionSendMode: () => ({ preferred: "queue", effective: "idle", restricted: false, restrictedReason: "" }),
+        resolveSendShortcutAction: () => null,
+        resolveTypedGoalPrefix: () => null,
+        sessionHasUnfinishedGoal: () => false,
+        shouldResetComposerModelChoice: () => false,
+        supportsSessionGoalComposer: () => false,
+      },
+      "features/composer/draft-state.js": {
+        deleteDraft: key => draftsMap.delete(key),
+        failedInputRecoveries: new Map(),
+        inputDraftEmpty: d => !d?.text,
+        matchingDraft: (a, b) => (a?.text || "") === (b?.prompt || ""),
+        persistQueuedEditDraft: asyncNoop,
+        persistQueuedEdits: noop,
+        persistSmallInputRecoveries: noop,
+        recoveryGeneration: 1,
+        rememberQueuedMessageEdit: noop,
+        scheduledMessageDrafts: new Map(),
+        storeDraft: (key, draft) => draftsMap.set(key, draft),
+        storedDraft: key => draftsMap.get(key) || { text: "", skills: [], attachments: [], quotes: [], goalMode: null, scheduledAtMs: null },
+        submittedDrafts,
+      },
+      "features/composer/drafts.js": {
+        newDraftKey: (proj, backend, inst) => `$new:${backend}:${inst}:${proj || ""}`,
+      },
+      "features/composer/input-content.js": {
+        composerInputContent: draft => ({ prompt: (draft.text || "").trim(), images: [], files: [], quotes: [], composerDraft: {} }),
+      },
+      "features/composer/file-mentions.js": {
+        normalizeFileMentionEntry: v => v,
+        sameFileMentionsList: () => true,
+      },
+      "features/composer/metrics.js": {
+        mountContextUsageFor: () => noop,
+        resetComposerMetrics: noop,
+        tokenCount: n => String(n),
+        updateContextUsageFor: noop,
+      },
+      "features/composer/model-catalog.js": {
+        claudePendingSetting: () => null,
+        modelContext: () => ({ backend: "codex", instanceId: "codex:local" }),
+        modelForId: () => ({ model: "gpt-5", displayName: "GPT-5" }),
+        readModelCatalogForInstance: () => ({ models: [{ model: "gpt-5", displayName: "GPT-5" }], defaults: {}, loadedAt: Date.now(), error: "", promise: null }),
+        rememberRemoteFastPreference: noop,
+      },
+      "features/composer/model-choice.js": {
+        currentEffort: () => "medium",
+        currentModelId: () => "gpt-5",
+      },
+      "features/composer/new-chat.js": {
+        changeCreationBackend: noop,
+        changeCreationProject: noop,
+      },
+      "features/composer/new-chat-settings.js": {
+        codexCreationDefaultsKey: () => "codex:local",
+        loadCodexCreationDefaults: async () => ({}),
+        newAntigravityPermissionMode: () => "default",
+        newChatPreferenceScope: () => "scope",
+        newClaudePermissionMode: () => "configured",
+        newCodexPermissionMode: () => "configured",
+        rememberedNewChatModel: () => null,
+        rememberedNewChatSettings: () => null,
+        selectCreatedThread: nextId => selectCreatedThreadFn(nextId),
+      },
+      "features/composer/options-state.js": {
+        draftPermissionChoices: new Map(),
+        instancePermissionCatalogs: new Map(),
+        modelDefaults: {},
+        modelLoadError: "",
+        modelSettingsVersion: 1,
+        models: [],
+        modelsLoadedAt: Date.now(),
+        modelsPromise: null,
+        remoteFastWrites: new Map(),
+        remoteFastWriting: null,
+        selectedDraftFast: false,
+        setRemoteFastState: noop,
+        setRemoteFastWriting: noop,
+        setSelectedDraftFast: noop,
+      },
+      "features/composer/permissions.js": {
+        changeComposerPermissions: noop,
+        loadInstancePermissionCatalog: asyncNoop,
+      },
+      "features/composer/prompt-edit-history.js": { configurePromptEditor: noop },
+      "features/composer/prompt-editor.js": {
+        composerPrompt: text => String(text || "").trim(),
+        focusPromptEditor: () => true,
+        getPromptPmView: () => null,
+        promptPlainText: node => String(node?.value || ""),
+        resizeEditorInput: noop,
+        sameSkills: () => true,
+        syncSelectedSkillsFromPrompt: noop,
+        writePromptContent: (node, text) => { node.value = String(text || ""); },
+      },
+      "features/composer/prompt-optimization.js": {
+        cancelPromptOptimizationForScope: noop,
+        clampPromptOptimizationSkills: (_t, s) => s || [],
+        normalizePromptOptimizationText: t => t,
+        promptOptimizationHosts,
+        promptOptimizationScopeKey: (scope, key) => `${scope}:${key}`,
+        promptOptimizationSignature: text => String(text || ""),
+        promptOptimizations: new Map(),
+        prunePromptOptimizations: noop,
+        registerPromptOptimizationHost: host => { promptOptimizationHosts.add(host); return () => promptOptimizationHosts.delete(host); },
+      },
+      "features/composer/scheduled-message.js": {
+        reloadScheduledMessages: asyncNoop,
+        submitScheduledMessage: async () => ({}),
+      },
+      "features/composer/scheduled-state.js": { scheduledTimeLabel: () => "" },
+      "features/composer/send-timing.js": { beginSendTiming: () => null },
+      "features/composer/skill-catalog.js": {
+        catalogNeedsRefresh: () => false,
+        catalogUsable: () => true,
+        globalSkillChoices: [],
+        skillCatalogs: new Map(),
+        skillChoices: [],
+      },
+      "features/composer/warm.js": { warmSessionOnInput: noop },
+      "features/composer/session-menu-controller.js": {
+        createSessionMenuController: () => ({
+          syncAddMenuOptions: noop,
+          renderSkillMenu: noop,
+          closeMenus: noop,
+          closeModelMenu: noop,
+          closeSkillMenu: noop,
+          closeFileMentionMenu: noop,
+          closeOwnedOverlays: noop,
+          refitMenus: noop,
+          resetAtSuppression: noop,
+          resetSlashSuppression: noop,
+          onModelsUpdated: noop,
+          onSkillsUpdated: noop,
+          dispose: noop,
+        }),
+      },
+      "features/composer/session-aux-controller.js": {
+        createSessionAuxController: () => ({
+          renderGoalStatus: noop,
+          renderQueueArea: noop,
+          renderScheduledArea: noop,
+          renderPendingArea: noop,
+          renderApprovals: noop,
+          syncMetricsPolling: noop,
+          fitApprovalArea: noop,
+          invalidateApprovalSignature: noop,
+          isScheduledLoaded: () => true,
+          loadScheduledMessages: asyncNoop,
+          onRebind: noop,
+          onQueueSnapshotApplied: () => null,
+          dispose: noop,
+        }),
+      },
     },
-    session: sessionObj,
-    connected: true,
-    busy: false,
-    stopping: false,
-    pageLeaving: false,
-    nativeConnectionVersion: 1,
-    pending: null,
-    creationBackend: "codex",
-    creationInstanceId: "codex:local",
-    creationProject: "proj-1",
-    setBusy: v => (ctx.busy = v),
-    setStopping: v => (ctx.stopping = v),
-    setPending: v => (ctx.pending = v),
-    privateInputScope: s => (s?.device?.id ? `scope:${s.device.id}` : ""),
-    readMainSessionState: () => ({
-      selectedId: paneState.threadId || null,
-      creating: paneState.creating,
-      selectionToken: paneState.bindingToken,
-      selectionVersion: paneState.bindingEpoch,
-      thread: paneState.thread,
-      turns: paneState.turns,
-    }),
-    getConversationPanesForThread: () => [],
-    getMainConversationPane: () => pane,
-    notifySidePanesReceiptChanged: () => {},
-    notice: (msg, isError) => notices.push({ msg, isError: Boolean(isError) }),
-    syncNoticeOwner: () => {},
-    randomId: () => `id-${++seq}`,
-    isAndroidContainer: () => false,
-    isTouchOnlyShortcutEnvironment: () => false,
-    isAppleTouchShortcutPlatform: () => false,
-    icon: name => makeNode(`icon-${name}`),
-    element: (tag, cls, text) => { const n = makeNode(tag); if (cls) n.classList.add(cls); if (text) n.textContent = text; return n; },
-    composerTooltips: { update: () => {} },
-    confirmAction: async () => true,
-    api: async () => ({}),
-    validateRemoteReceipt: r => r,
-    isCommandSkillPath: () => false,
-    recordDiagnostic: () => {},
-    permissionModeKnown: () => false,
-    applyQueuedSendResult: () => false,
-    loadModels: async () => [],
-    loadSidebar: async () => {},
-    mutate: (action, payload) => {
-      const d = deferred();
-      mutatedCalls.push({ action, payload, deferred: d });
-      return d.promise;
-    },
-    resolvePending: async () => {},
-    selectThread: async () => {},
-    selectCreatedThread: async () => {},
-    recoveryStore: { remove: async () => {} },
-    compactContextForThread: async () => {},
-    compactionInProgress: () => false,
-    compactionLocked: () => false,
-    compactionModelChoice: () => null,
-    compactionQueueSendReason: () => "",
-    currentCompaction: () => null,
-    clearThreadInlineError: () => {},
-    setThreadInlineError: () => {},
-    receiptById: () => null,
-    receiptForPayload: () => null,
-    retryReceipt: () => {},
-    isVersionedQueueSnapshot: () => false,
-    flushStreamPacer: () => {},
-    isRetryableTurnError: () => false,
-    antigravityUnsupportedGoalControl: () => "",
-    mainGoalComposerReason: () => "",
-    applyGoalComposerReceipt: async () => "completed",
-    goalComposerRecoveries: new Map(),
-    editingMessage: null,
-    messageCopyText: () => "",
-    isQueuedSendResult: () => false,
-    submitQueuedMessageEdit: async () => false,
-    confirmSendDisplay: () => {},
-    finishSendDisplay: () => {},
-    rememberSendDisplay: () => null,
-    editingQueuedMessage: null,
-    getPaneEditingQueuedMessage: () => null,
-    queuedEdits: new Map(),
-    queuedEditSubmittingAction: () => "",
-    isGoalSlashPrompt: () => false,
-    normalizeQuoteInput: v => v,
-    sameQuotesList: () => true,
-    antigravityCommandSupported: () => false,
-    claudeCommandSupported: () => false,
-    backendCapability: () => true,
-    claudeNativeQueue: () => false,
-    threadReadOnly: () => false,
-    threadReadOnlyMessage: () => "",
-    conversationInstanceId: () => "codex:local",
-    sessionInstanceEnabled: () => true,
-    currentThreadDisplay: () => null,
-    rememberThreadDisplay: () => {},
-    sharedSettingsState: { settings: { sendShortcut: "enter", sessionSendMode: "queue" } },
-    threadDeleted: () => false,
-    threadDeletionLocked: () => false,
-    classifyInlineSendFailure: () => ({ inline: false, message: "发送失败" }),
-    evaluateFastModePolicy: () => ({ modelSupported: false, supported: false, canDisable: false, enabled: false, reason: "" }),
-    externalHolderLabelFor: () => "",
-    isFastModelSupported: () => false,
-    isThreadOwnedElsewhere: () => false,
-    isThreadReleasableElsewhere: () => false,
-    maxScheduledAtMs: () => Date.now() + 86_400_000,
-    resolveTypedGoalPrefix: () => null,
-    sessionHasUnfinishedGoal: () => false,
-    shouldResetComposerModelChoice: () => false,
-    supportsSessionGoalComposer: () => false,
-    formatSendShortcutLabels: () => ({ sendKey: "Enter", sidePlaceholder: "", touchSidePlaceholder: "" }),
-    normalizeSendShortcut: v => v || "enter",
-    resolveEffectiveSessionSendMode: () => ({ preferred: "queue", effective: "idle", restricted: false, restrictedReason: "" }),
-    isSideThreadExpired: () => false,
-    codexCreationDefaultsState: null,
-    deleteDraft: key => draftsMap.delete(key),
-    failedInputRecoveries: new Map(),
-    inputDraftEmpty: d => !d?.text,
-    matchingDraft: (a, b) => (a?.text || "") === (b?.prompt || ""),
-    newDraftKey: (proj, backend, inst) => `$new:${backend}:${inst}:${proj || ""}`,
-    persistQueuedEditDraft: async () => {},
-    persistQueuedEdits: () => {},
-    persistSmallInputRecoveries: () => {},
-    recoveryGeneration: 1,
-    rememberQueuedMessageEdit: () => {},
-    scheduledMessageDrafts: new Map(),
-    storeDraft: (key, draft) => draftsMap.set(key, draft),
-    storedDraft: key => draftsMap.get(key) || { text: "", skills: [], attachments: [], quotes: [], goalMode: null, scheduledAtMs: null },
-    submittedDrafts,
-    composerInputContent: draft => ({ prompt: (draft.text || "").trim(), images: [], files: [], quotes: [], composerDraft: {} }),
-    tokenCount: n => String(n),
-    modelContext: () => ({ backend: "codex", instanceId: "codex:local" }),
-    modelForId: () => ({ model: "gpt-5", displayName: "GPT-5" }),
-    rememberRemoteFastPreference: () => {},
-    codexCreationDefaultsKey: () => "codex:local",
-    loadCodexCreationDefaults: async () => ({}),
-    newAntigravityPermissionMode: () => "default",
-    newChatPreferenceScope: () => "scope",
-    newClaudePermissionMode: () => "configured",
-    newCodexPermissionMode: () => "configured",
-    rememberedNewChatModel: () => null,
-    rememberedNewChatSettings: () => null,
-    draftPermissionChoices: new Map(),
-    instancePermissionCatalogs: new Map(),
-    modelDefaults: {},
-    modelLoadError: "",
-    modelSettingsVersion: 1,
-    models: [],
-    modelsLoadedAt: Date.now(),
-    modelsPromise: null,
-    remoteFastWrites: new Map(),
-    remoteFastWriting: null,
-    selectedDraftFast: false,
-    setRemoteFastState: () => {},
-    setRemoteFastWriting: () => {},
-    setSelectedDraftFast: () => {},
-    catalogUsable: () => true,
-    loadInstancePermissionCatalog: async () => {},
-    composerPrompt: text => String(text || "").trim(),
-    focusPromptEditor: () => true,
-    promptPlainText: el => String(el?.value || ""),
-    resizeEditorInput: () => {},
-    sameSkills: () => true,
-    syncSelectedSkillsFromPrompt: () => {},
-    writePromptContent: (el, text) => { el.value = String(text || ""); },
-    openPromptOptimizationSettings: async () => {},
-    cancelPromptOptimizationForScope: () => {},
-    clampPromptOptimizationSkills: (_t, s) => s || [],
-    normalizePromptOptimizationText: t => t,
-    promptOptimizationHosts: new Set(),
-    promptOptimizationScopeKey: (scope, key) => `${scope}:${key}`,
-    promptOptimizationSignature: text => String(text || ""),
-    promptOptimizations: new Map(),
-    prunePromptOptimizations: () => {},
-    registerPromptOptimizationHost: host => { ctx.promptOptimizationHosts.add(host); return () => ctx.promptOptimizationHosts.delete(host); },
-    reloadScheduledMessages: async () => {},
-    submitScheduledMessage: async () => ({}),
-    scheduledTimeLabel: () => "",
-    beginSendTiming: () => null,
-    relatedSessionView: null,
-    sideThreadExpired: () => false,
-    resolveSessionComposerMode: () => "form",
-    hasActiveApprovalRequests: () => false,
-    formatReasoningEffortLabel: v => v || "",
-    claudePendingSetting: () => null,
-    updateContextUsageFor: () => {},
-    getPromptPmView: () => null,
-    goalComposerPlaceholder: "目标…",
-    queueCapability: () => false,
   });
-  ctx.globalThis = ctx;
 
-  // 载入真实 receipt-context.js、send-state.js、session-send-controller.js 及 session-composer.js 的核心渲染段
-  rawVm.runInContext(source.moduleText("features/composer/send-state.js"), ctx);
-  rawVm.runInContext(source.moduleText("features/conversation/receipt-context.js"), ctx);
-  rawVm.runInContext(source.moduleText("features/composer/session-send-controller.js"), ctx);
+  const coreStateMod = await composerLoader.importModule("core/state.js");
+  const creationStateMod = await composerLoader.importModule("features/composer/creation-state.js");
+  const receiptContextMod = await composerLoader.importModule("features/conversation/receipt-context.js");
+  const sendCtrlMod = await composerLoader.importModule("features/composer/session-send-controller.js");
+  const sessionComposerMod = await composerLoader.importModule("features/composer/session-composer.js");
 
-  const composerPassCode = source.section("  function runUpdateSessionComposerPassBody({ followEnd = false } = {}) {", "  function handleSessionPromptInput(event) {");
-  rawVm.runInContext(`
-    const pane = _pane;
-    const capabilities = pane.capabilities;
-    const state = _state;
-    const attachments = _attachments;
-    const fixedThread = false;
-    const disposed = false;
-    const form = _dom.form;
-    const refs = _dom;
-    const prompt = _dom.prompt;
-    const sendBtn = _dom.sendBtn;
-    const sendStatus = _dom.sendStatus;
-    const optimizeBtn = _dom.optimizeBtn;
-    const fastBtn = _dom.fastBtn;
-    const modelBtn = _dom.modelBtn;
-    const addBtn = _dom.addBtn;
-    const contextInfoBtn = _dom.contextInfoBtn;
-    const ownershipBanner = _dom.ownershipBanner;
-    const ownershipRetryBtn = _dom.ownershipRetryBtn;
-    const ownershipReleaseBtn = _dom.ownershipReleaseBtn;
-    const expiredBanner = _dom.expiredBanner;
-    const expiredTitle = _dom.expiredTitle;
-    const expiredDesc = _dom.expiredDesc;
-    const pendingArea = _dom.pendingArea;
-    const approvalArea = _dom.approvalArea;
-    const attachmentNote = _dom.attachmentNote;
-    const quotesBar = _dom.quotesBar;
-    const skillMenu = _dom.skillMenu;
-    const projectSelect = _dom.projectSelect;
-    const backendSelect = _dom.backendSelect;
-    const permissionsBtn = null;
-    const getThreadId = () => pane.threadId || "";
-    const isCreating = () => capabilities.allowCreating === true && pane.creating === true;
-    const getOwnerScope = () => privateInputScope(session);
-    const getDraftKey = () => isCreating() ? newDraftKey(creationProject, activePaneBackend(), activePaneInstanceId()) : (getThreadId() || "");
-    const isDisposed = () => false;
-    const isScopeValid = () => true;
-    const isMissing = () => false;
-    const isPromptReadOnly = () => false;
-    const isReadOnly = () => !connected || isPromptReadOnly();
-    const activeThread = () => (getThreadId() && pane.state.thread?.id === getThreadId() ? pane.state.thread : null);
-    const activePaneBackend = () => (isCreating() ? creationBackend : (activeThread()?.backend || "codex"));
-    const activePaneInstanceId = () => (isCreating() ? creationInstanceId : (activeThread()?.instanceId || "codex:local"));
-    const effectiveModelId = () => "gpt-5";
-    const effectiveEffort = () => "medium";
-    const canTakeFocus = () => false;
-    const hasBackgroundTasksNow = () => false;
-    const withBackgroundTaskPlaceholder = text => text;
-    const activeEditingQueued = () => null;
-    const currentSendShortcutMode = () => "enter";
-    const currentSessionSendMode = () => "queue";
-    const syncQuotesBar = () => {};
-    const syncApprovalDockState = () => {};
-    const tryTransferFocus = () => {};
-    const menuController = {
-      syncAddMenuOptions: () => {},
-      renderSkillMenu: () => {},
-      closeOwnedOverlays: () => {},
-      refitMenus: () => {},
-    };
-    const auxController = {
-      renderGoalStatus: () => {},
-      renderQueueArea: () => {},
-      renderScheduledArea: () => {},
-      renderPendingArea: () => {},
-      renderApprovals: () => {},
-      syncMetricsPolling: () => {},
-    };
-    let sendController = null;
-    function updateComposer() { runUpdateSessionComposerPassBody(); }
-    sendController = createSessionSendController({
-      pane,
-      capabilities,
-      getThreadId,
-      isCreating,
-      getOwnerScope,
-      getDraftKey,
-      dom: { prompt, optimizeBtn, fastBtn, ownershipRetryBtn, ownershipReleaseBtn, permissionsBtn, projectSelect },
-      state,
-      attachments,
-      isDisposed,
-      isScopeValid,
-      isReadOnly,
-      activeThread,
-      activePaneBackend,
-      activePaneInstanceId,
-      effectiveModelId,
-      effectiveEffort,
-      canTakeFocus,
-      updateComposer,
-      renderPendingArea: () => {},
-      loadScheduledMessages: () => {},
-    });
-    ${composerPassCode}
-    globalThis.__harness = { sendController, updateComposer };
-  `, Object.assign(ctx, {
-    _pane: pane,
-    _state: composerState,
-    _attachments: attachments,
-    _dom: {
-      form, prompt, sendBtn, sendStatus, optimizeBtn, fastBtn, modelBtn, addBtn, contextInfoBtn,
-      ownershipBanner, ownershipRetryBtn, ownershipReleaseBtn, expiredBanner, expiredTitle, expiredDesc,
-      pendingArea, approvalArea, attachmentNote, quotesBar, skillMenu, projectSelect, backendSelect,
+  coreStateMod.setSession(sessionObj);
+  coreStateMod.setConnected(true);
+  coreStateMod.setBusy(false);
+  coreStateMod.setStopping(false);
+  coreStateMod.setPageLeaving(false);
+  coreStateMod.setNativeConnectionVersion(1);
+  creationStateMod.assignCreationBackend("codex");
+  creationStateMod.setCreationInstanceId("codex:local");
+  creationStateMod.setCreationProject("proj-1");
+
+  const composer = sessionComposerMod.createSessionComposer(pane, pane.capabilities, { deferInitialUpdate: true });
+  registerCleanup(() => composer.dispose());
+
+  // 另建一个绑定到同一 pane / refs 的真实 sendController 用于直接核对 isReceiptSending(false) 返回值
+  const probeSendController = sendCtrlMod.createSessionSendController({
+    pane,
+    capabilities: pane.capabilities,
+    getThreadId: () => pane.threadId || "",
+    isCreating: () => pane.capabilities.allowCreating === true && pane.creating === true,
+    getOwnerScope: () => `scope:${sessionObj.device.id}`,
+    getDraftKey: () => (pane.creating ? `$new:${creationStateMod.creationBackend}:${creationStateMod.creationInstanceId}:${creationStateMod.creationProject}` : (pane.threadId || "")),
+    dom: {
+      prompt: composer.refs.prompt,
+      optimizeBtn: composer.refs.optimizeBtn,
+      fastBtn: composer.refs.fastBtn,
+      ownershipRetryBtn: composer.refs.ownershipRetryBtn,
+      ownershipReleaseBtn: composer.refs.ownershipReleaseBtn,
+      permissionsBtn: null,
+      projectSelect: composer.refs.projectSelect,
     },
-  }));
+    state: composer.state,
+    attachments: fakeAttachments,
+    isDisposed: () => false,
+    isScopeValid: () => true,
+    isReadOnly: () => !coreStateMod.connected,
+    activeThread: () => (pane.threadId && pane.state.thread?.id === pane.threadId ? pane.state.thread : null),
+    activePaneBackend: () => (pane.creating ? creationStateMod.creationBackend : (pane.state.thread?.backend || "codex")),
+    activePaneInstanceId: () => (pane.creating ? creationStateMod.creationInstanceId : (pane.state.thread?.instanceId || "codex:local")),
+    effectiveModelId: () => "gpt-5",
+    effectiveEffort: () => "medium",
+    canTakeFocus: () => false,
+    updateComposer: () => composer.updateComposer(),
+    renderPendingArea: noop,
+    loadScheduledMessages: noop,
+  });
 
-  const { sendController, updateComposer } = ctx.__harness;
+  const { prompt, sendBtn, sendStatus, projectSelect, backendSelect } = composer.refs;
+  const composerState = composer.state;
+  const updateComposer = () => composer.updateComposer();
+
   const switchToThread = threadId => {
     paneState.threadId = threadId;
     paneState.creating = false;
     paneState.bindingEpoch += 1;
     paneState.bindingToken = `tok-${paneState.bindingEpoch}`;
     paneState.thread = { id: threadId, backend: "codex", instanceId: "codex:local", status: { type: "idle" } };
-    sendController.onRebind({ expectDraftRestore: true });
-    ctx.syncReceiptActivity();
+    composer.onRebind({ expectDraftRestore: true });
+    receiptContextMod.syncReceiptActivity();
     updateComposer();
   };
   const switchToNewChat = (projectId, { instanceId = "codex:local", backend = "codex" } = {}) => {
@@ -1892,12 +2867,12 @@ test("A 会话发送中时切换到其他已有会话或新建会话不串显示
     paneState.bindingEpoch += 1;
     paneState.bindingToken = `tok-${paneState.bindingEpoch}`;
     paneState.thread = null;
-    ctx.creationProject = projectId;
-    ctx.creationInstanceId = instanceId;
-    ctx.creationBackend = backend;
+    creationStateMod.setCreationProject(projectId);
+    creationStateMod.setCreationInstanceId(instanceId);
+    creationStateMod.assignCreationBackend(backend);
     projectSelect.value = projectId;
-    sendController.onRebind({ expectDraftRestore: true });
-    ctx.syncReceiptActivity();
+    composer.onRebind({ expectDraftRestore: true });
+    receiptContextMod.syncReceiptActivity();
     updateComposer();
   };
 
@@ -1905,8 +2880,8 @@ test("A 会话发送中时切换到其他已有会话或新建会话不串显示
   prompt.value = "会话 A 的消息";
   updateComposer();
   assert.equal(sendBtn.disabled, false);
-  const sendAPromise = sendController.sendMessage();
-  await new Promise(resolve => setImmediate(resolve));
+  const sendAPromise = composer.sendMessage();
+  await settle();
   assert.equal(mutatedCalls.length, 1);
   assert.equal(mutatedCalls[0].action, "send");
   assert.equal(mutatedCalls[0].payload.threadId, "thread-a");
@@ -1925,8 +2900,8 @@ test("A 会话发送中时切换到其他已有会话或新建会话不串显示
   updateComposer();
   assert.equal(sendBtn.disabled, false, "已有会话 B 有输入时发送按钮必须可用");
   assert.equal(composerState.blockedBy, "ready");
-  const sendBPromise = sendController.sendMessage();
-  await new Promise(resolve => setImmediate(resolve));
+  const sendBPromise = composer.sendMessage();
+  await settle();
   assert.equal(mutatedCalls.length, 2, "已有会话 B 必须能并发发起独立发送");
   assert.equal(mutatedCalls[1].payload.threadId, "thread-b");
   assert.equal(sendStatus.textContent, "发送中…");
@@ -1941,8 +2916,8 @@ test("A 会话发送中时切换到其他已有会话或新建会话不串显示
   updateComposer();
   assert.equal(sendBtn.disabled, false, "新建会话必须可正常发送");
   assert.equal(composerState.blockedBy, "ready");
-  const sendNew1Promise = sendController.sendMessage();
-  await new Promise(resolve => setImmediate(resolve));
+  const sendNew1Promise = composer.sendMessage();
+  await settle();
   assert.equal(mutatedCalls.length, 3, "新建会话 proj-1 必须能独立发起创建请求");
   assert.equal(mutatedCalls[2].action, "create");
   assert.equal(mutatedCalls[2].payload.projectId, "proj-1");
@@ -1965,7 +2940,7 @@ test("A 会话发送中时切换到其他已有会话或新建会话不串显示
   assert.equal(sendBtn.disabled, true);
   assert.equal(composerState.blockedBy, "busy");
   prompt.value = "重复点击测试";
-  await sendController.sendMessage();
+  await composer.sendMessage();
   assert.equal(mutatedCalls.length, 3, "切回仍在发送中的同一新建会话不得重复发送");
 
   // 6) 切回仍在发送中的已有会话 A：由 receiptActivityForThread 恢复“发送中…”且拦截重复提交
@@ -1975,7 +2950,7 @@ test("A 会话发送中时切换到其他已有会话或新建会话不串显示
   assert.equal(sendBtn.disabled, true);
   assert.equal(composerState.blockedBy, "busy");
   prompt.value = "A 重复提交测试";
-  await sendController.sendMessage();
+  await composer.sendMessage();
   assert.equal(mutatedCalls.length, 3, "切回仍在发送中的会话 A 不得重复提交");
 
   // 7) 仅结束会话 A：A 立即恢复可用，切到会话 B 仍正确显示“发送中…”，直到 B 结束才释放
@@ -2011,28 +2986,28 @@ test("A 会话发送中时切换到其他已有会话或新建会话不串显示
     selectionToken: "tok-old-stale",
     payload: { backend: "codex", instanceId: "codex:local", projectId: "proj-1", prompt: "慢创建" },
   };
-  ctx.receiptForPayload = query => (
-    ctx.receiptOwnerKey(query) === ctx.receiptOwnerKey(slowCreateReceipt.payload) ? slowCreateReceipt : null
+  receiptForPayloadFn = query => (
+    receiptContextMod.receiptOwnerKey(query) === receiptContextMod.receiptOwnerKey(slowCreateReceipt.payload) ? slowCreateReceipt : null
   );
   switchToNewChat("proj-1");
-  assert.equal(sendController.isReceiptSending(false), true, "切回同一新建页后慢回执应仍由归属键识别为发送中");
+  assert.equal(probeSendController.isReceiptSending(false), true, "切回同一新建页后慢回执应仍由归属键识别为发送中");
   assert.equal(sendStatus.textContent, "发送中…");
   assert.equal(sendBtn.dataset.action, "sending");
   assert.equal(sendBtn.disabled, true);
   switchToNewChat("proj-2");
-  assert.equal(sendController.isReceiptSending(false), false, "其他项目新建页不得命中 proj-1 的慢回执");
+  assert.equal(probeSendController.isReceiptSending(false), false, "其他项目新建页不得命中 proj-1 的慢回执");
   assert.equal(sendStatus.textContent, "");
   assert.equal(sendBtn.dataset.action, "send");
-  ctx.receiptForPayload = () => null;
+  receiptForPayloadFn = () => null;
 
   // 9) 切走后再切回同一新建页 P1 等待完成，创建成功后仍自动调用 selectCreatedThread 跳入新线程；停在别处则不强切
   const selectedCreated = [];
-  ctx.selectCreatedThread = async nextId => { selectedCreated.push(nextId); };
+  selectCreatedThreadFn = async nextId => { selectedCreated.push(nextId); };
   switchToNewChat("proj-1");
   prompt.value = "切走切回后等待跳转";
   updateComposer();
-  const returnCreatePromise = sendController.sendMessage();
-  await new Promise(resolve => setImmediate(resolve));
+  const returnCreatePromise = composer.sendMessage();
+  await settle();
   const createCallIdx = mutatedCalls.length - 1;
   switchToThread("thread-b");
   switchToNewChat("proj-1");
@@ -2045,7 +3020,7 @@ test("A 会话发送中时切换到其他已有会话或新建会话不串显示
   pane.handleReceiptChanged = () => { mainReceiptNotifyCount += 1; };
   switchToThread("thread-a");
   const prevNotify = mainReceiptNotifyCount;
-  const finishSideActivity = ctx.beginReceiptActivity({ threadId: "thread-a" }, "send", {
+  const finishSideActivity = receiptContextMod.beginReceiptActivity({ threadId: "thread-a" }, "send", {
     payload: { threadId: "thread-a" },
     phase: "syncing",
     threadId: "thread-a",
@@ -2054,26 +3029,28 @@ test("A 会话发送中时切换到其他已有会话或新建会话不串显示
   });
   assert.ok(mainReceiptNotifyCount > prevNotify, "共享线程新增活动时应通知主面板刷新输入区");
   let busySeenInBeforeHook = null;
-  pane.callbacks.onBeforeComposerUpdate = () => { busySeenInBeforeHook = ctx.busy; };
+  pane.callbacks.onBeforeComposerUpdate = () => { busySeenInBeforeHook = coreStateMod.busy; };
   paneState.turns.set("t-sync", { id: "t-sync", status: "inProgress", items: [{ id: "r1", type: "reasoning", summary: ["思考"] }] });
   updateComposer();
   assert.equal(busySeenInBeforeHook, false, "sendSyncSatisfied 应在 onBeforeComposerUpdate 前先释放活动锁，保证当帧全部控件解锁一致");
   pane.callbacks.onBeforeComposerUpdate = null;
 
   // 11) 静态与模块契约：new-chat 切目标同步回执、hasQueuedActionBusyForThread 按线程隔离、releaseSending 先清局部态再注销活动、removeReceipt 清除时通知主面板
-  const newChatText = source.moduleText("features/composer/new-chat.js");
+  const newChatText = await readHarnessAsset("features/composer/new-chat.js");
   assert.match(newChatText, /changeCreationProject[\s\S]*?bumpBinding\?\.\(\);[\s\S]*?syncReceiptSelection\(\);/);
   assert.match(newChatText, /setCreationBackend[\s\S]*?bumpBinding\?\.\(\);[\s\S]*?syncReceiptSelection\(\);/);
-  const queueBusyCtx = rawVm.createContext({ Set });
-  const { queuedActionBusy, hasQueuedActionBusyForThread } = rawVm.runInContext(
-    `(() => {\n${source.section("const queuedActionBusy = new Set();", "const sameQueueOrder =")}\nreturn { queuedActionBusy, hasQueuedActionBusyForThread };\n})()`,
-    queueBusyCtx
-  );
+  const queueBusyLoader = createHarnessModuleLoader({
+    mocks: {
+      "core/pane-registry.js": { readMainSessionState: () => ({ selectedId: null }) },
+    },
+  });
+  const { queuedActionBusy, hasQueuedActionBusyForThread } = await queueBusyLoader.importModule("features/queue/state.js");
   queuedActionBusy.add("thread-a:msg-1");
   assert.equal(hasQueuedActionBusyForThread("thread-a"), true);
   assert.equal(hasQueuedActionBusyForThread("thread-b"), false);
   queuedActionBusy.clear();
   assert.equal(hasQueuedActionBusyForThread("thread-a"), false);
+  queueBusyLoader.dispose();
 
   // 12) releaseSending 先清 state.sending 再 finishActivity：主面板在 handleReceiptChanged 同步回调中不再看到半更新态
   switchToThread("thread-a");
@@ -2084,43 +3061,51 @@ test("A 会话发送中时切换到其他已有会话或新建会话不串显示
   };
   prompt.value = "检验释放顺序";
   updateComposer();
-  const orderCheckPromise = sendController.sendMessage();
-  await new Promise(resolve => setImmediate(resolve));
+  const orderCheckPromise = composer.sendMessage();
+  await settle();
   const orderIdx = mutatedCalls.length - 1;
   assert.equal(sendingInsideNotify, true, "发起发送通知主面板时 state.sending 应已同步为 true");
   mutatedCalls[orderIdx].deferred.resolve({ ok: true, threadId: "thread-a", deliveryState: "accepted" });
   await orderCheckPromise;
   assert.equal(sendingInsideNotify, false, "释放发送通知主面板时 state.sending 必须已先清为 false");
   assert.equal(sendStatus.textContent, "");
+  composer.dispose();
+  composerLoader.dispose();
 
   // 13) removeReceipt 清除待确认回执时同步通知主面板 handleReceiptChanged（避免双开时主面板卡在 pending-receipt）
   let removeNotifyCount = 0;
-  const regCtx = rawVm.createContext({
-    Map, Set, JSON, setTimeout, clearTimeout,
-    session: sessionObj,
-    pending: null,
-    setPending: v => { regCtx.pending = v; },
-    privateInputScope: s => (s?.device?.id ? `scope:${s.device.id}` : ""),
-    receiptInView: r => r?.payload?.threadId === "thread-a",
-    receiptOwnerKey: p => (p?.threadId ? `t:${p.threadId}` : null),
-    syncReceiptActivity: () => {},
-    getMainConversationPane: () => ({
-      threadId: "thread-a",
-      state: { historyInitialized: true, creating: false },
-      scheduleMessages: () => {},
-      handleReceiptChanged: () => { removeNotifyCount += 1; },
-    }),
-    notifySidePanesReceiptChanged: () => {},
+  const regLoader = createHarnessModuleLoader({
+    globals: createBaseDomGlobals(),
+    mocks: {
+      "ui/dom.js": { $: () => null },
+      "core/pane-registry.js": {
+        getMainConversationPane: () => ({
+          threadId: "thread-a",
+          state: { historyInitialized: true, creating: false },
+          scheduleMessages: noop,
+          handleReceiptChanged: () => { removeNotifyCount += 1; },
+        }),
+        notifySidePanesReceiptChanged: noop,
+      },
+      "features/session/capabilities.js": {
+        privateInputScope: s => (s?.device?.id ? `scope:${s.device.id}` : ""),
+      },
+      "features/conversation/receipt-context.js": {
+        receiptInView: r => r?.payload?.threadId === "thread-a",
+        receiptOwnerKey: p => (p?.threadId ? `t:${p.threadId}` : null),
+        syncReceiptActivity: noop,
+      },
+    },
   });
-  const reg = rawVm.runInContext(
-    `(() => {\n${source.moduleText("features/conversation/receipt-registry.js")}\nreturn { installReceipt, removeReceipt };\n})()`,
-    regCtx
-  );
+  const regCoreState = await regLoader.importModule("core/state.js");
+  regCoreState.setSession(sessionObj);
+  const regMod = await regLoader.importModule("features/conversation/receipt-registry.js");
   const mockRec = { id: "rec-clear-1", deviceId: "dev-1", operationScope: "scope:dev-1", payload: { threadId: "thread-a" } };
-  reg.installReceipt(mockRec);
+  regMod.installReceipt(mockRec);
   const notifyBeforeRemove = removeNotifyCount;
-  reg.removeReceipt(mockRec);
+  regMod.removeReceipt(mockRec);
   assert.equal(removeNotifyCount, notifyBeforeRemove + 1, "removeReceipt 清空 pending 后必须通知主面板刷新输入区");
+  regLoader.dispose();
 
   // 14) 方案 B：goalEditPendings / goalEditDrafts 按 threadId Map 隔离，A 保留目标编辑草稿且 B 存在在途目标回执时双方完全独立无死按钮
   const goalStorage = new Map();
@@ -2136,73 +3121,140 @@ test("A 会话发送中时切换到其他已有会话或新建会话不串显示
   let activeGoalThreadId = "thread-a";
   const goalApiCalls = [];
   const goalNotices = [];
-  const goalCtx = rawVm.createContext({
-    Map, Set, Array, Object, Boolean, Number, String, JSON, Date, Math, RegExp, Error, Promise, TextEncoder,
-    setTimeout, clearTimeout, setInterval, clearInterval, queueMicrotask,
-    window: { innerWidth: 1280, innerHeight: 800 },
-    document: { hidden: false },
-    sessionStorage: goalSessionStorage,
-    session: sessionObj,
-    connected: true,
-    pageLeaving: false,
-    $: () => null,
-    notice: (msg, err) => goalNotices.push({ msg, err: Boolean(err) }),
-    receiptNotice: (_rec, msg, err) => goalNotices.push({ msg, err: Boolean(err) }),
-    confirmAction: async () => true,
-    reloadThread: async () => {},
-    canMainPaneTakeFocus: () => false,
-    getMainPaneRef: () => null,
-    getConversationPanesForThread: () => [],
-    readMainSessionState: () => ({ selectedId: activeGoalThreadId, thread: goalThreads[activeGoalThreadId] || null }),
-    currentThreadDisplay: () => goalThreads[activeGoalThreadId] || null,
-    isAntigravity: () => false,
-    isClaude: () => false,
-    threadReadOnly: () => false,
-    randomId: () => `goal-req-${goalApiCalls.length + 1}`,
-    pendingFeedbackReady: rec => rec?.state === "unknown",
-    operationErrorState: () => "unknown",
-    receiptResultState: r => r?.state || "unknown",
-    formatDuration: () => "1s",
-    formatExactTokenCount: () => "0",
-    formatTokenCount: () => "0",
-    SLASH_COMMAND_ALIASES: {},
-    scoreSlashCandidate: () => 0,
-    createButton: () => makeNode("button"),
-    createModalDialog: () => ({ dialog: makeNode("dialog"), title: makeNode("h2"), body: makeNode("div"), foot: makeNode("div"), open: () => {} }),
-    createTextarea: () => makeNode("textarea"),
-    button: () => makeNode("button"),
-    element: (tag, cls, text) => { const n = makeNode(tag); if (cls) n.classList.add(cls); if (text) n.textContent = text; return n; },
-    icon: name => makeNode(`icon-${name}`),
-    api: (path, payload, id) => {
-      const d = deferred();
-      goalApiCalls.push({ path, payload, id, deferred: d });
-      return d.promise;
+
+  let activeGoalDialog = null;
+  const goalRoot = makeEl("div", "goal-area");
+  const goalLoader = createHarnessModuleLoader({
+    globals: createBaseDomGlobals({
+      window: { innerWidth: 1280, innerHeight: 800 },
+      document: { hidden: false },
+      sessionStorage: goalSessionStorage,
+    }),
+    mocks: {
+      "ui/button.js": {
+        createButton: ({ label = "", accessibleLabel = "", onClick = noop, className = "" } = {}) =>
+          makeBtn(label, accessibleLabel || label, onClick, className),
+      },
+      "ui/dialog.js": {
+        confirmAction: async () => true,
+        createModalDialog: ({ className = "" } = {}) => {
+          const dialog = makeEl("dialog", className);
+          const title = makeEl("h2");
+          const body = makeEl("div");
+          const foot = makeEl("div");
+          dialog.append(title, body, foot);
+          dialog.close = () => { dialog.open = false; activeGoalDialog = null; };
+          return {
+            dialog,
+            title,
+            body,
+            foot,
+            open: () => { dialog.open = true; activeGoalDialog = dialog; },
+            close: () => { dialog.close(); },
+          };
+        },
+      },
+      "ui/dom.js": {
+        $: sel => (sel === "#goal-edit-dialog" || sel === ".goal-edit-dialog" || sel === "dialog.goal-edit-dialog" ? activeGoalDialog : null),
+        button: (text, label, action, cls = "") => makeBtn(text, label, action, cls),
+        element: (tag, cls = "", text = "") => makeEl(tag, cls, text),
+      },
+      "ui/icons.js": { icon: name => makeEl(`icon-${name}`) },
+      "ui/input.js": {
+        createTextarea: ({ value = "", className = "" } = {}) => {
+          const ta = makeEl("textarea", className);
+          ta.value = value;
+          return ta;
+        },
+      },
+      "ui/notice.js": { notice: (msg, err) => goalNotices.push({ msg, err: Boolean(err) }) },
+      "core/actions.js": { reloadThread: asyncNoop },
+      "core/pane-registry.js": {
+        canMainPaneTakeFocus: () => false,
+        getMainPaneRef: name => (name === "goalArea" ? goalRoot : null),
+        getConversationPanesForThread: () => [],
+        readMainSessionState: () => ({ selectedId: activeGoalThreadId, thread: goalThreads[activeGoalThreadId] || null }),
+      },
+      "core/util.js": { randomId: () => `goal-req-${goalApiCalls.length + 1}` },
+      "format.js": {
+        formatDuration: () => "1s",
+        formatExactTokenCount: () => "0",
+        formatTokenCount: () => "0",
+      },
+      "features/api.js": {
+        api: (path, payload, id) => {
+          const d = deferred();
+          goalApiCalls.push({ path, payload, id, deferred: d });
+          return d.promise;
+        },
+        operationErrorState: () => "unknown",
+        receiptResultState: r => r?.state || "unknown",
+      },
+      "features/composer/composer-rules.js": {
+        SLASH_COMMAND_ALIASES: {},
+        scoreSlashCandidate: () => 0,
+      },
+      "features/composer/send-state.js": {
+        pendingFeedbackReady: rec => rec?.state === "unknown",
+      },
+      "features/conversation/receipt-context.js": {
+        receiptNotice: (_rec, msg, err) => goalNotices.push({ msg, err: Boolean(err) }),
+      },
+      "features/session/capabilities.js": {
+        backendConnected: () => true,
+        isAntigravity: () => false,
+        isClaude: () => false,
+        threadReadOnly: () => false,
+      },
+      "features/session/thread-cache.js": {
+        currentThreadDisplay: () => goalThreads[activeGoalThreadId] || null,
+      },
     },
   });
-  rawVm.runInContext(source.moduleText("features/goal/state.js"), goalCtx);
-  rawVm.runInContext(source.moduleText("features/goal/status.js"), goalCtx);
+
+  const goalCoreState = await goalLoader.importModule("core/state.js");
+  goalCoreState.setSession(sessionObj);
+  goalCoreState.setConnected(true);
+  goalCoreState.setPageLeaving(false);
+  const goalStateMod = await goalLoader.importModule("features/goal/state.js");
+  const goalStatusMod = await goalLoader.importModule("features/goal/status.js");
+  const goalCtrl = goalStatusMod.createGoalStatusController({
+    root: goalRoot,
+    capabilities: { fullGoalControls: true },
+  });
+  registerCleanup(() => goalCtrl.dispose());
 
   // 会话 A 打开编辑保留草稿 -> 切到会话 B 发起暂停（在途 pending）-> 切回会话 A 独立提交编辑并互不覆盖
-  goalCtx.setGoalEditDraftFor("thread-a", {
+  goalStateMod.setGoalEditDraftFor("thread-a", {
     threadId: "thread-a",
     baseline: { objective: "目标 A 原文", status: "active", createdAt: 100 },
     objective: "目标 A 修改后",
   });
   activeGoalThreadId = "thread-b";
-  const pauseBPromise = goalCtx.changeGoalState("pause", goalThreads["thread-b"].goal);
-  await new Promise(resolve => setImmediate(resolve));
+  goalCtrl.render();
+  const pauseBBtn = goalRoot.querySelector('button[aria-label="暂停目标"]');
+  assert.ok(pauseBBtn, "会话 B 目标卡应渲染暂停目标按钮");
+  pauseBBtn.click();
+  await settle();
   assert.equal(goalApiCalls.length, 1, "会话 A 保留未提交草稿不得阻塞会话 B 发起暂停目标");
   assert.equal(goalApiCalls[0].payload.threadId, "thread-b");
-  assert.ok(goalCtx.goalEditPendingFor("thread-b"), "会话 B 应拥有独立 goalEditPending");
-  assert.equal(goalCtx.goalEditPendingFor("thread-a"), null, "会话 B 的目标操作不得污染会话 A");
+  assert.ok(goalStateMod.goalEditPendingFor("thread-b"), "会话 B 应拥有独立 goalEditPending");
+  assert.equal(goalStateMod.goalEditPendingFor("thread-a"), null, "会话 B 的目标操作不得污染会话 A");
 
   activeGoalThreadId = "thread-a";
-  const saveAPromise = goalCtx.submitGoalEdit();
-  await new Promise(resolve => setImmediate(resolve));
+  goalCtrl.render();
+  const editABtn = goalRoot.querySelector('button[aria-label="继续编辑目标"]');
+  assert.ok(editABtn, "会话 A 目标卡应渲染继续编辑目标按钮");
+  editABtn.click();
+  assert.ok(activeGoalDialog, "点击继续编辑目标应打开编辑模态框");
+  const saveABtn = activeGoalDialog.querySelector('button[aria-label="保存目标内容"]');
+  assert.ok(saveABtn, "编辑模态框应包含保存按钮");
+  saveABtn.click();
+  await settle();
   assert.equal(goalApiCalls.length, 2, "会话 B 存在在途 goalEditPending 时，会话 A 仍应独立提交目标编辑而非静默失效");
   assert.equal(goalApiCalls[1].payload.threadId, "thread-a");
   assert.equal(goalApiCalls[1].payload.objective, "目标 A 修改后");
-  assert.ok(goalCtx.goalEditPendingFor("thread-a") && goalCtx.goalEditPendingFor("thread-b"),
+  assert.ok(goalStateMod.goalEditPendingFor("thread-a") && goalStateMod.goalEditPendingFor("thread-b"),
     "两个会话的待确认目标回执应同时持久化共存，互不覆盖");
   const persistedGoalPendings = JSON.parse(goalStorage.get("elves-goal-edit-pending") || "[]");
   assert.equal(persistedGoalPendings.length, 2, "sessionStorage 应持久化两条按线程隔离的目标回执");
@@ -2213,10 +3265,11 @@ test("A 会话发送中时切换到其他已有会话或新建会话不串显示
     state: "completed",
     result: { threadId: "thread-a", goal: { objective: "目标 A 修改后", status: "active", createdAt: 100 } },
   });
-  await saveAPromise;
-  assert.equal(goalCtx.goalEditPendingFor("thread-a"), null);
-  assert.equal(goalCtx.goalEditDraftFor("thread-a"), null);
-  assert.ok(goalCtx.goalEditPendingFor("thread-b"), "会话 A 结案不得误清会话 B 的在途目标回执");
+  await settle();
+  await settle();
+  assert.equal(goalStateMod.goalEditPendingFor("thread-a"), null);
+  assert.equal(goalStateMod.goalEditDraftFor("thread-a"), null);
+  assert.ok(goalStateMod.goalEditPendingFor("thread-b"), "会话 A 结案不得误清会话 B 的在途目标回执");
 
   // 会话 B 结案
   goalApiCalls[0].deferred.resolve({
@@ -2224,8 +3277,9 @@ test("A 会话发送中时切换到其他已有会话或新建会话不串显示
     state: "completed",
     result: { threadId: "thread-b", goal: { objective: "目标 B 原文", status: "paused", createdAt: 200 } },
   });
-  await pauseBPromise;
-  assert.equal(goalCtx.goalEditPendingFor("thread-b"), null);
+  await settle();
+  await settle();
+  assert.equal(goalStateMod.goalEditPendingFor("thread-b"), null);
   assert.equal(goalStorage.has("elves-goal-edit-pending"), false);
 
   // 15) 查回执在途 -> 解锁 -> 立即新提交进入 pending：新回执查询不得被旧在途查回执短路劫持
@@ -2242,16 +3296,27 @@ test("A 会话发送中时切换到其他已有会话或新建会话不串显示
       expectedStatus: "active",
     },
   };
-  goalCtx.setGoalEditPendingFor("thread-a", rec1);
-  const oldPollPromise = goalCtx.resolveGoalEditReceipt("thread-a");
+  goalStateMod.setGoalEditPendingFor("thread-a", rec1);
+  activeGoalThreadId = "thread-a";
+  activeGoalDialog?.close();
+  goalCtrl.render();
+  const inspectBtn = goalRoot.querySelector('button[aria-label="核对目标操作回执"]');
+  assert.ok(inspectBtn, "待核对目标卡应渲染核对按钮");
+  inspectBtn.click();
+  goalCtrl.render();
+  assert.ok(activeGoalDialog, "点击核对按钮应打开回执核对模态框");
+  const checkBtn = activeGoalDialog.querySelector('button[aria-label="只查询目标操作回执，不会重复提交"]');
+  assert.ok(checkBtn, "模态框应包含查回执按钮");
+  checkBtn.click();
   const oldPollIdx = goalApiCalls.length - 1;
   assert.equal(goalApiCalls[oldPollIdx].path, "/api/receipts/goal-old-1");
   // 在旧查回执尚在途时解锁并立即写入新 pending 记录
-  goalCtx.setGoalEditPendingFor("thread-a", null);
-  assert.equal(goalCtx.goalEditReceiptRequestFor("thread-a"), null, "清空 pending 时须同步清理作废的在途查回执请求");
+  goalStateMod.setGoalEditPendingFor("thread-a", null);
+  assert.equal(goalStateMod.goalEditReceiptRequestFor("thread-a"), null, "清空 pending 时须同步清理作废的在途查回执请求");
   const rec2 = { ...rec1, id: "goal-new-2", state: "pending" };
-  goalCtx.setGoalEditPendingFor("thread-a", rec2);
-  const newPollPromise = goalCtx.resolveGoalEditReceipt("thread-a");
+  goalStateMod.setGoalEditPendingFor("thread-a", rec2);
+  goalStatusMod.resumePendingGoalEditReceipts();
+  await settle();
   const newPollIdx = goalApiCalls.length - 1;
   assert.equal(goalApiCalls[newPollIdx].path, "/api/receipts/goal-new-2", "新回执必须发出自身查询而非复用已作废的旧查回执 Promise");
   goalApiCalls[oldPollIdx].deferred.resolve({ requestId: "goal-old-1", state: "completed", result: {} });
@@ -2260,18 +3325,14 @@ test("A 会话发送中时切换到其他已有会话或新建会话不串显示
     state: "completed",
     result: { threadId: "thread-a", goal: { objective: "目标 A 修改后", status: "paused", createdAt: 100 } },
   });
-  await Promise.all([oldPollPromise, newPollPromise]);
-  assert.equal(goalCtx.goalEditPendingFor("thread-a"), null);
+  await settle();
+  await settle();
+  assert.equal(goalStateMod.goalEditPendingFor("thread-a"), null);
+  goalCtrl.dispose();
 });
 
 
 test("跨会话慢回执切回自动进入新建会话、队列重排/拖拽面板隔离与压缩失败提示归属隔离", async () => {
-  const source = await loadHarnessAppSource();
-  const deferred = () => {
-    let resolve, reject;
-    const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
-    return { promise, resolve, reject };
-  };
   const sessionObj = { device: { id: "dev-r1" }, capabilities: {} };
 
   // 1) 新建会话慢回执查回执期间切走再切回原新建页（selectionVersion 自增）仍自动切入新会话
@@ -2284,75 +3345,159 @@ test("跨会话慢回执切回自动进入新建会话、队列重排/拖拽面�
     selectionVersion: 1,
     goalVersion: 1,
   };
-  let curProject = "proj-1";
-  let curBackend = "codex";
-  let curInstanceId = "codex:local";
-  const pendingCtx = rawVm.createContext({
-    Map, Set, WeakMap, WeakSet, Array, Object, JSON, Promise, Error, Date, Number, RegExp, Math,
-    console, setTimeout, clearTimeout, queueMicrotask,
-    session: sessionObj,
-    connected: true,
-    recoveryGeneration: 1,
-    get creationProject() { return curProject; },
-    get creationBackend() { return curBackend; },
-    get creationInstanceId() { return curInstanceId; },
-    readMainSessionState: () => mainState,
-    privateInputScope: () => "scope-r1",
-    receiptSurface: "main",
-    receiptSurfaceForLocation: () => "main",
-    receiptBelongsHere: () => true,
-    receiptOwnerKey: payload => {
-      if (payload?.threadId) return JSON.stringify(["thread", payload.threadId]);
-      if (!payload || !("projectId" in payload || "backend" in payload)) return null;
-      return JSON.stringify(["new", payload.backend || "codex", payload.instanceId || "codex:local", payload.projectId || ""]);
-    },
-    receiptInView: rec => {
-      const target = mainState.selectedId
-        ? { threadId: mainState.selectedId }
-        : (mainState.creating ? { backend: curBackend, instanceId: curInstanceId, projectId: curProject } : null);
-      return pendingCtx.receiptOwnerKey(rec?.payload) === pendingCtx.receiptOwnerKey(target);
-    },
-    captureReceiptOwner: payload => ({ payload, deviceId: sessionObj.device.id, operationScope: "scope-r1", receiptSurface: "main" }),
-    receiptNotice: () => {},
-    beginReceiptActivity: () => { const f = () => {}; f.rebind = () => {}; return f; },
-    threadActionReadOnly: () => false,
-    goalComposerAction: () => false,
-    queuedEditActions: new Set(),
-    antigravityThreadId: () => false,
-    claudeThreadId: () => false,
-    randomId: () => "req-create-1",
-    receiptResultState: r => r?.state || "unknown",
-    operationErrorState: () => "failed",
-    reserveReceipt: () => () => {},
-    receiptById: id => (activePendingRec?.id === id ? activePendingRec : null),
-    savePending: (rec) => { activePendingRec = rec || null; },
-    retryReceipt: () => {},
-    submittedDrafts: new WeakMap(),
-    snapshotDraft: () => ({ text: "hello", skills: [], attachments: [], quotes: [], goalMode: null }),
-    clearSubmittedDraft: () => {},
-    recoverFailedInput: async () => {},
-    restorePrivateInputs: async () => {},
-    recoveryStorageMessage: e => e?.message || "err",
-    smallInputStorageRecord: () => true,
-    recoveryStore: { activate: async () => {}, put: async () => {} },
-    setRecoveryScope: () => {},
-    confirmPendingSend: async () => null,
-    selectCreatedThread: async id => { selectedCreated.push(id); },
-    updateComposer: () => {},
-    scheduleMessages: () => {},
-    reloadThread: async () => {},
-    applyQueuedSendResult: () => {},
-    selectThread: async () => {},
-    getSubscribedConversationPanes: () => [],
-    dispatchToSubscribedPanes: () => {},
-    api: (path, payload, id) => {
-      const d = deferred();
-      pendingApiCalls.push({ path, payload, id, deferred: d });
-      return d.promise;
+  let activePendingRec = null;
+
+  const receiptOwnerKey = payload => {
+    if (payload?.threadId) return JSON.stringify(["thread", payload.threadId]);
+    if (!payload || !("projectId" in payload || "backend" in payload)) return null;
+    return JSON.stringify(["new", payload.backend || "codex", payload.instanceId || "codex:local", payload.projectId || ""]);
+  };
+
+  const pendingLoader = createHarnessModuleLoader({
+    globals: createBaseDomGlobals(),
+    mocks: {
+      "recovery-store.js": {
+        recoveryStorageMessage: e => e?.message || "err",
+      },
+      "core/actions.js": {
+        applyQueuedSendResult: noop,
+        reloadThread: asyncNoop,
+        scheduleMessages: noop,
+        selectThread: asyncNoop,
+        updateComposer: noop,
+      },
+      "core/pane-registry.js": {
+        readMainSessionState: () => mainState,
+        getSubscribedConversationPanes: () => [],
+        dispatchToSubscribedPanes: noop,
+        reportPaneHandlerError: noop,
+      },
+      "core/stores.js": {
+        recoveryStore: { activate: asyncNoop, put: asyncNoop },
+      },
+      "core/util.js": { randomId: () => "req-create-1" },
+      "features/api.js": {
+        api: (path, payload, id) => {
+          const d = deferred();
+          pendingApiCalls.push({ path, payload, id, deferred: d });
+          return d.promise;
+        },
+        operationErrorState: () => "failed",
+        receiptResultState: r => r?.state || "unknown",
+      },
+      "features/composer/draft-restore.js": {
+        clearSubmittedDraft: noop,
+        recoverFailedInput: asyncNoop,
+        restorePrivateInputs: asyncNoop,
+      },
+      "features/composer/drafts.js": {
+        recoveryGeneration: 1,
+        setRecoveryScope: noop,
+        smallInputStorageRecord: () => true,
+        snapshotDraft: () => ({ text: "hello", skills: [], attachments: [], quotes: [], goalMode: null }),
+        submittedDrafts: new WeakMap(),
+      },
+      "features/composer/new-chat-settings.js": {
+        selectCreatedThread: async id => { selectedCreated.push(id); },
+      },
+      "features/composer/scheduled-message.js": {
+        applyScheduledMessageWithdrawal: asyncNoop,
+        reloadScheduledMessages: asyncNoop,
+      },
+      "features/conversation/fork.js": {
+        openForkResult: asyncNoop,
+        validForkResult: () => true,
+      },
+      "features/conversation/pending-state.js": {
+        confirmPendingSend: async () => null,
+        pending: null,
+        sendNotDelivered: async () => false,
+      },
+      "features/conversation/pending-store.js": {
+        savePending: rec => { activePendingRec = rec || null; },
+      },
+      "features/conversation/receipt-context.js": {
+        receiptSurface: "main",
+        receiptSurfaceForLocation: () => "main",
+        receiptBelongsHere: () => true,
+        receiptOwnerKey,
+        receiptInView: rec => {
+          const target = mainState.selectedId
+            ? { threadId: mainState.selectedId }
+            : (mainState.creating
+              ? {
+                backend: pendingCreationState.creationBackend,
+                instanceId: pendingCreationState.creationInstanceId,
+                projectId: pendingCreationState.creationProject,
+              }
+              : null);
+          return receiptOwnerKey(rec?.payload) === receiptOwnerKey(target);
+        },
+        captureReceiptOwner: payload => ({ payload, deviceId: sessionObj.device.id, operationScope: "scope-r1", receiptSurface: "main" }),
+        receiptNotice: noop,
+        beginReceiptActivity: () => { const f = () => {}; f.rebind = () => {}; return f; },
+      },
+      "features/conversation/receipt-registry.js": {
+        receiptById: id => (activePendingRec?.id === id ? activePendingRec : null),
+        reserveReceipt: () => noop,
+        retryReceipt: noop,
+      },
+      "features/goal/composer-submission.js": {
+        applyGoalComposerReceipt: async () => "completed",
+        updateGoalComposerPending: noop,
+      },
+      "features/goal/state.js": {
+        goalComposerAction: () => false,
+        goalReceiptOutcome: () => null,
+        goalSubmissionState: () => null,
+      },
+      "features/messages/message-edit.js": {
+        applyAcceptedMessageEdit: () => null,
+        applyAgyOnboardingFailure: noop,
+        cancelMessageEdit: noop,
+        editingMessage: null,
+        noteLocalMessageEditFailed: () => false,
+      },
+      "features/queue/queue.js": {
+        applyQueueReorderResult: noop,
+        confirmQueuedSteerDisplay: noop,
+        reloadQueue: asyncNoop,
+      },
+      "features/queue/queued-edit-recovery.js": { checkQueuedMessageEdit: async () => null },
+      "features/queue/queued-edit.js": {
+        applyWithdrawnQueuedMessageDraft: noop,
+        completeQueuedEditAction: noop,
+        finishQueuedMessageEdit: noop,
+      },
+      "features/queue/sent-display.js": {
+        clearSentMessageDisplays: noop,
+        confirmSendDisplay: noop,
+      },
+      "features/queue/state.js": {
+        pendingSteer: null,
+        queuedEditActions: new Set(),
+        queuedEditById: () => null,
+        queuedEdits: new Map(),
+        setPendingSteer: noop,
+      },
+      "features/session/capabilities.js": {
+        antigravityThreadId: () => false,
+        claudeThreadId: () => false,
+        privateInputScope: () => "scope-r1",
+        threadActionReadOnly: () => false,
+      },
     },
   });
-  let activePendingRec = null;
-  rawVm.runInContext(source.moduleText("features/conversation/pending.js"), pendingCtx);
+
+  const pendingCoreState = await pendingLoader.importModule("core/state.js");
+  const pendingCreationState = await pendingLoader.importModule("features/composer/creation-state.js");
+  const pendingMod = await pendingLoader.importModule("features/conversation/pending.js");
+
+  pendingCoreState.setSession(sessionObj);
+  pendingCoreState.setConnected(true);
+  pendingCreationState.setCreationProject("proj-1");
+  pendingCreationState.assignCreationBackend("codex");
+  pendingCreationState.setCreationInstanceId("codex:local");
 
   const createRec = {
     id: "slow-create-1",
@@ -2364,7 +3509,7 @@ test("跨会话慢回执切回自动进入新建会话、队列重排/拖拽面�
     payload: { projectId: "proj-1", backend: "codex", instanceId: "codex:local", prompt: "hi" },
   };
   activePendingRec = createRec;
-  const pollPromise = pendingCtx.resolvePending(createRec);
+  const pollPromise = pendingMod.resolvePending(createRec);
   assert.equal(pendingApiCalls.length, 1);
   // 查回执在途时切到会话 B 再切回原新建页：selectionToken 与 selectionVersion 均改变
   mainState = { ...mainState, selectedId: "thread-b", creating: false, selectionToken: "tok-2", selectionVersion: 2 };
@@ -2379,7 +3524,7 @@ test("跨会话慢回执切回自动进入新建会话、队列重排/拖拽面�
     "慢回执查回执在途期间切走再切回原新建页时，仍应自动切入新建会话而非滞留空白新建页");
 
   // 兄弟路径：mutate("create") 失败但已建出 threadId，在途切走再切回原新建页仍切入；停留在其他项目则不误切
-  const mutatePromise1 = pendingCtx.mutate("create", { projectId: "proj-1", backend: "codex", instanceId: "codex:local", prompt: "hi" });
+  const mutatePromise1 = pendingMod.mutate("create", { projectId: "proj-1", backend: "codex", instanceId: "codex:local", prompt: "hi" });
   mainState = { ...mainState, selectedId: "thread-b", creating: false, selectionToken: "tok-4", selectionVersion: 4 };
   mainState = { ...mainState, selectedId: null, creating: true, selectionToken: "tok-5", selectionVersion: 5 };
   pendingApiCalls[1].deferred.resolve({
@@ -2391,8 +3536,8 @@ test("跨会话慢回执切回自动进入新建会话、队列重排/拖拽面�
   assert.deepEqual(selectedCreated, ["created-thread-1", "created-on-fail-1"],
     "mutate(create) 在途切走再切回原新建页时，失败但已建出 threadId 仍应切入");
 
-  const mutatePromise2 = pendingCtx.mutate("create", { projectId: "proj-1", backend: "codex", instanceId: "codex:local", prompt: "hi" });
-  curProject = "proj-2";
+  const mutatePromise2 = pendingMod.mutate("create", { projectId: "proj-1", backend: "codex", instanceId: "codex:local", prompt: "hi" });
+  pendingCreationState.setCreationProject("proj-2");
   mainState = { ...mainState, selectedId: null, creating: true, selectionToken: "tok-6", selectionVersion: 6 };
   pendingApiCalls[2].deferred.resolve({
     requestId: pendingApiCalls[2].id,
@@ -2402,25 +3547,9 @@ test("跨会话慢回执切回自动进入新建会话、队列重排/拖拽面�
   await assert.rejects(mutatePromise2, /首轮失败2/);
   assert.deepEqual(selectedCreated, ["created-thread-1", "created-on-fail-1"],
     "切去其他项目的新建页时不得误强切入原项目新建的会话");
+  pendingLoader.dispose();
 
   // 2) 队列重排预览按 threadId 隔离 + 3) 主面板重绘不打断侧边面板队列拖拽
-  const makeEl = (tag = "div") => ({
-    tagName: tag.toUpperCase(),
-    dataset: {},
-    style: {},
-    children: [],
-    classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
-    setAttribute() {},
-    removeAttribute() {},
-    append(...nodes) { this.children.push(...nodes); },
-    replaceChildren(...nodes) { this.children = nodes; },
-    querySelector: () => null,
-    querySelectorAll: () => [],
-    addEventListener() {},
-    removeEventListener() {},
-    hasPointerCapture: () => false,
-    releasePointerCapture() {},
-  });
   const mainQueuedArea = makeEl("div");
   const sideQueuedArea = makeEl("div");
   const mainPaneObj = { id: "main", primaryMain: true, threadId: "thread-a", state: { thread: { id: "thread-a", queuedMessages: [{ id: "a1" }, { id: "a2" }] } } };
@@ -2434,57 +3563,68 @@ test("跨会话慢回执切回自动进入新建会话、队列重排/拖拽面�
     isActiveThread: () => true,
   };
   let dragFinishedCount = 0;
-  const queueCtx = rawVm.createContext({
-    Map, Set, Array, Object, JSON, Promise, Date, Number, Math,
-    document: { removeEventListener() {} },
-    clearTimeout, cancelAnimationFrame: () => {},
-    session: sessionObj,
-    connected: true,
-    busy: false,
-    stopping: false,
-    pending: null,
-    editingMessage: null,
-    readMainSessionState: () => ({ selectedId: "thread-a", thread: mainPaneObj.state.thread, queueVersion: 1 }),
-    getMainPaneRef: name => (name === "queuedArea" ? mainQueuedArea : null),
-    currentThreadDisplay: () => mainPaneObj.state.thread,
-    isActiveThread: () => true,
-    threadReadOnly: () => false,
-    compactionLocked: () => false,
-    receiptForPayload: () => null,
-    receiptActivityForThread: () => ({ busy: false, stopping: false, sending: null }),
-    confirmedSendDisplayFor: () => false,
-    hiddenQueuedEditingIds: () => null,
-    element: (tag) => makeEl(tag),
-    button: () => makeEl("button"),
-    icon: () => makeEl("svg"),
-    notice: () => {},
-    renderQueuedMessageAttachments: () => null,
-    renderQueuedEditRecoveryControls: () => {},
-    observeSendTimingQueue: () => {},
+
+  const queueLoader = createHarnessModuleLoader({
+    globals: createBaseDomGlobals({
+      document: { removeEventListener: noop },
+    }),
+    mocks: {
+      "attachments.js": { renderQueuedMessageAttachments: () => null },
+      "ui/dom.js": { element: tag => makeEl(tag), button: () => makeEl("button") },
+      "ui/icons.js": { icon: () => makeEl("svg") },
+      "ui/notice.js": { notice: noop },
+      "core/pane-registry.js": {
+        readMainSessionState: () => ({ selectedId: "thread-a", thread: mainPaneObj.state.thread, queueVersion: 1 }),
+        getMainPaneRef: name => (name === "queuedArea" ? mainQueuedArea : null),
+      },
+      "features/composer/send-timing.js": { observeSendTimingQueue: noop },
+      "features/conversation/compaction.js": { compactionLocked: () => false },
+      "features/conversation/pending-state.js": { pending: null },
+      "features/conversation/receipt-context.js": {
+        receiptActivityForThread: () => ({ busy: false, stopping: false, sending: null }),
+      },
+      "features/conversation/receipt-registry.js": { receiptForPayload: () => null },
+      "features/messages/message-edit.js": { editingMessage: null },
+      "features/queue/queued-edit.js": {
+        hiddenQueuedEditingIds: () => null,
+        renderQueuedEditRecoveryControls: noop,
+      },
+      "features/queue/sent-display.js": { confirmedSendDisplayFor: () => false },
+      "features/session/capabilities.js": {
+        isActiveThread: () => true,
+        threadReadOnly: () => false,
+      },
+      "features/session/thread-cache.js": { currentThreadDisplay: () => mainPaneObj.state.thread },
+    },
   });
-  rawVm.runInContext(source.moduleText("features/queue/state.js"), queueCtx);
-  rawVm.runInContext(source.moduleText("features/queue/queue.js"), queueCtx);
+  const queueCoreState = await queueLoader.importModule("core/state.js");
+  queueCoreState.setSession(sessionObj);
+  queueCoreState.setConnected(true);
+  queueCoreState.setBusy(false);
+  queueCoreState.setStopping(false);
+  const queueStateMod = await queueLoader.importModule("features/queue/state.js");
+  const queueMod = await queueLoader.importModule("features/queue/queue.js");
 
   // 并发设置会话 A 与会话 B 的重排预览：互不覆盖
-  queueCtx.setQueueReorderFor("thread-a", {
+  queueStateMod.setQueueReorderFor("thread-a", {
     threadId: "thread-a",
     deviceId: sessionObj.device.id,
     expectedMessageIds: ["a1", "a2"],
     messageIds: ["a2", "a1"],
   });
-  queueCtx.setQueueReorderFor("thread-b", {
+  queueStateMod.setQueueReorderFor("thread-b", {
     threadId: "thread-b",
     deviceId: sessionObj.device.id,
     expectedMessageIds: ["b1", "b2"],
     messageIds: ["b2", "b1"],
   });
   assert.deepEqual(
-    queueCtx.queueDisplayMessages([{ id: "a1" }, { id: "a2" }], mainPaneObj).map(m => m.id),
+    queueMod.queueDisplayMessages([{ id: "a1" }, { id: "a2" }], mainPaneObj).map(m => m.id),
     ["a2", "a1"],
     "侧边会话 B 写入重排预览后，主面板会话 A 的重排预览顺序不得回弹"
   );
   assert.deepEqual(
-    queueCtx.queueDisplayMessages([{ id: "b1" }, { id: "b2" }], sidePaneObj).map(m => m.id),
+    queueMod.queueDisplayMessages([{ id: "b1" }, { id: "b2" }], sidePaneObj).map(m => m.id),
     ["b2", "b1"],
     "侧边会话 B 的重排预览顺序应独立生效"
   );
@@ -2505,76 +3645,87 @@ test("跨会话慢回执切回自动进入新建会话、队列重排/拖拽面�
     up() {},
     cancel() {},
   };
-  queueCtx.setQueueDrag(sideDrag);
-  queueCtx.renderQueueArea(mainQueuedArea, mainPaneObj);
-  assert.equal(rawVm.runInContext("queueDrag", queueCtx), sideDrag, "主面板重绘会话 A 队列区不得强行中断侧边面板会话 B 的队列拖拽");
+  queueStateMod.setQueueDrag(sideDrag);
+  queueMod.renderQueueArea(mainQueuedArea, mainPaneObj);
+  assert.equal(queueStateMod.queueDrag, sideDrag, "主面板重绘会话 A 队列区不得强行中断侧边面板会话 B 的队列拖拽");
   // 侧边面板 B 自身重绘才会正常终止拖拽
-  queueCtx.renderQueueArea(sideQueuedArea, sidePaneObj);
-  assert.equal(rawVm.runInContext("queueDrag", queueCtx), null, "拖拽所属侧边面板 B 自身队列重绘时应正常取消拖拽");
+  queueMod.renderQueueArea(sideQueuedArea, sidePaneObj);
+  assert.equal(queueStateMod.queueDrag, null, "拖拽所属侧边面板 B 自身队列重绘时应正常取消拖拽");
   assert.equal(dragFinishedCount, 0);
+  queueLoader.dispose();
 
   // 4) 会话 A 压缩失败期间切到会话 B：错误提示不串显到 B，切回 A 后由 receiptNotice 补显
   const shownNotices = [];
   let activeCompactionThread = "thread-a";
-  const compStorage = new Map();
-  let compBusy = false, compStopping = false, compSending = null;
+  const compStorage = createMemoryStorage();
   const compApiCalls = [];
-  const compCtx = rawVm.createContext({
-    Map, Set, Array, Object, JSON, Promise, Error, Date, Number, RegExp, Math,
-    setTimeout, clearTimeout,
-    document: { hidden: false, querySelector: () => ({ hidden: false }) },
-    sessionStorage: {
-      getItem: k => (compStorage.has(k) ? compStorage.get(k) : null),
-      setItem: (k, v) => compStorage.set(k, String(v)),
-      removeItem: k => compStorage.delete(k),
-      get length() { return compStorage.size; },
-      key: i => [...compStorage.keys()][i] ?? null,
+
+  const compLoader = createHarnessModuleLoader({
+    globals: {
+      document: { hidden: false, querySelector: () => ({ hidden: false }) },
+      sessionStorage: compStorage,
+      location: { pathname: "/", search: "", hash: "" },
     },
-    session: sessionObj,
-    connected: true,
-    get busy() { return compBusy; },
-    setBusy: v => { compBusy = v; },
-    get stopping() { return compStopping; },
-    setStopping: v => { compStopping = v; },
-    get sending() { return compSending; },
-    setSending: v => { compSending = v; },
-    creationBackend: "codex",
-    creationInstanceId: "codex:local",
-    creationProject: "",
-    readMainSessionState: () => ({ selectedId: activeCompactionThread, creating: false, selectionVersion: 1 }),
-    readMainComposerState: () => ({}),
-    getMainConversationPane: () => null,
-    getConversationPanesForThread: () => [],
-    notifySidePanesReceiptChanged: () => {},
-    notifySidePanesCompactionChanged: () => {},
-    privateInputScope: () => "scope-r1",
-    threadReadOnly: () => false,
-    isClaude: () => false,
-    isAntigravity: () => false,
-    claudeNativeQueue: () => false,
-    claudeThreadId: () => false,
-    currentThreadDisplay: () => null,
-    modelIdentityMatches: () => true,
-    pendingFeedbackReady: () => false,
-    randomId: () => "compact-r1",
-    receiptResultState: r => r?.state || "unknown",
-    operationErrorState: () => "failed",
-    updateComposer: () => {},
-    reloadThread: async () => {},
-    scheduleMessages: () => {},
-    applyQueuedSendResult: () => {},
-    syncNoticeOwner: () => {},
-    notice: (msg, err, ownerFn) => { shownNotices.push({ msg, err, ownerFn, atThread: activeCompactionThread }); },
-    api: (path, payload, id) => {
-      const d = deferred();
-      compApiCalls.push({ path, payload, id, deferred: d });
-      return d.promise;
+    mocks: {
+      "ui/button.js": { createButton: () => makeEl("button") },
+      "ui/dialog.js": { confirmAction: async () => true },
+      "ui/dom.js": { element: tag => makeEl(tag), $: () => null },
+      "ui/notice.js": {
+        notice: (msg, err, ownerFn) => { shownNotices.push({ msg, err, ownerFn, atThread: activeCompactionThread }); },
+        syncNoticeOwner: noop,
+      },
+      "core/actions.js": {
+        applyQueuedSendResult: noop,
+        reloadThread: asyncNoop,
+        scheduleMessages: noop,
+        updateComposer: noop,
+      },
+      "core/pane-registry.js": {
+        readMainSessionState: () => ({ selectedId: activeCompactionThread, creating: false, selectionVersion: 1 }),
+        readMainComposerState: () => ({}),
+        getMainConversationPane: () => null,
+        getConversationPanesForThread: () => [],
+        notifySidePanesReceiptChanged: noop,
+        notifySidePanesCompactionChanged: noop,
+      },
+      "core/util.js": { randomId: () => "compact-r1" },
+      "features/api.js": {
+        api: (path, payload, id) => {
+          const d = deferred();
+          compApiCalls.push({ path, payload, id, deferred: d });
+          return d.promise;
+        },
+        operationErrorState: () => "failed",
+        receiptResultState: r => r?.state || "unknown",
+      },
+      "features/composer/model-identity.js": { modelIdentityMatches: () => true },
+      "features/composer/send-state.js": { pendingFeedbackReady: () => false },
+      "features/session/capabilities.js": {
+        backendConnected: () => true,
+        claudeNativeQueue: () => false,
+        claudeThreadId: () => false,
+        isAntigravity: () => false,
+        isClaude: () => false,
+        privateInputScope: () => "scope-r1",
+        threadReadOnly: () => false,
+      },
+      "features/session/thread-cache.js": { currentThreadDisplay: () => null },
     },
   });
-  rawVm.runInContext(source.moduleText("features/conversation/receipt-context.js"), compCtx);
-  rawVm.runInContext(source.moduleText("features/conversation/compaction.js"), compCtx);
+  const compCoreState = await compLoader.importModule("core/state.js");
+  const compCreationState = await compLoader.importModule("features/composer/creation-state.js");
+  const compReceiptCtx = await compLoader.importModule("features/conversation/receipt-context.js");
+  const compMod = await compLoader.importModule("features/conversation/compaction.js");
 
-  const compPromise = compCtx.compactContextForThread("thread-a", { id: "thread-a", compaction: null });
+  compCoreState.setSession(sessionObj);
+  compCoreState.setConnected(true);
+  compCoreState.setBusy(false);
+  compCoreState.setStopping(false);
+  compCreationState.assignCreationBackend("codex");
+  compCreationState.setCreationInstanceId("codex:local");
+  compCreationState.setCreationProject("");
+
+  const compPromise = compMod.compactContextForThread("thread-a", { id: "thread-a", compaction: null });
   // 压缩请求在途时切到会话 B
   activeCompactionThread = "thread-b";
   compApiCalls[0].deferred.reject(new Error("会话 A 压缩超时失败"));
@@ -2582,7 +3733,7 @@ test("跨会话慢回执切回自动进入新建会话、队列重排/拖拽面�
   assert.equal(shownNotices.length, 0, "切到会话 B 后不得弹出原会话 A 的压缩失败提示");
   // 切回会话 A 后由 syncReceiptNotices 补显
   activeCompactionThread = "thread-a";
-  compCtx.syncReceiptNotices();
+  compReceiptCtx.syncReceiptNotices();
   assert.equal(shownNotices.length, 1, "切回会话 A 后应补显延迟的压缩失败提示");
   assert.equal(shownNotices[0].msg, "会话 A 压缩超时失败");
   assert.equal(shownNotices[0].atThread, "thread-a");
@@ -2590,7 +3741,6 @@ test("跨会话慢回执切回自动进入新建会话、队列重排/拖拽面�
 
 
 test("第 2 轮跨会话隔离回归：销毁面板禁拖拽提交、recoverCompaction/reloadQueue 防串显与 approvalsAllowed 跨后端隔离", async () => {
-  const source = await loadHarnessAppSource();
   const sessionObj = {
     device: { id: "dev-r2" },
     allowApprovals: false,
@@ -2600,50 +3750,42 @@ test("第 2 轮跨会话隔离回归：销毁面板禁拖拽提交、recoverComp
   };
 
   // 1) approvalsAllowed(target) 按目标会话后端独立判定，不随主面板 Codex 状态误禁侧边 AGY/Claude 审批
-  const capCtx = rawVm.createContext({
-    Map, Set, Array, Object, JSON, RegExp,
-    session: sessionObj,
-    creationBackend: "codex",
-    readMainSessionState: () => ({ creating: false, selectedId: "codex-main", thread: { id: "codex-main", backend: "codex" } }),
-    getConversationPanesForThread: () => [],
-    getSubscribedConversationPanes: () => [],
-    relatedNavigationOwner: null,
-    relatedSessionView: null,
-    relatedThreadViews: new Map(),
-    syncRelatedMenuCapabilities: () => {},
-    threadSideCapabilities: new Map(),
-    threadSubagentCapabilities: new Map(),
+  const capLoader = createHarnessModuleLoader({
+    mocks: {
+      "ui/dom.js": { $: () => null },
+      "core/pane-registry.js": {
+        readMainSessionState: () => ({ creating: false, selectedId: "codex-main", thread: { id: "codex-main", backend: "codex" } }),
+        getConversationPanesForThread: () => [],
+        getSubscribedConversationPanes: () => [],
+      },
+      "features/session/related-state.js": {
+        relatedNavigationOwner: null,
+        relatedSessionView: null,
+        relatedThreadViews: new Map(),
+        threadSideCapabilities: new Map(),
+        threadSubagentCapabilities: new Map(),
+      },
+      "features/session/related.js": { syncRelatedMenuCapabilities: noop },
+    },
   });
-  rawVm.runInContext(source.moduleText("features/session/capabilities.js"), capCtx);
-  assert.equal(capCtx.approvalsAllowed(), false, "无参调用保持主面板 Codex 判定结果");
-  assert.equal(capCtx.approvalsAllowed({ id: "antigravity-side-1", backend: "antigravity" }), true,
+  const capCoreState = await capLoader.importModule("core/state.js");
+  const capCreationState = await capLoader.importModule("features/composer/creation-state.js");
+  const capMod = await capLoader.importModule("features/session/capabilities.js");
+  capCoreState.setSession(sessionObj);
+  capCreationState.assignCreationBackend("codex");
+
+  assert.equal(capMod.approvalsAllowed(), false, "无参调用保持主面板 Codex 判定结果");
+  assert.equal(capMod.approvalsAllowed({ id: "antigravity-side-1", backend: "antigravity" }), true,
     "主面板在 Codex 时，侧边 Antigravity 会话仍应独立读取 antigravityAllowApprovals");
-  assert.equal(capCtx.approvalsAllowed("antigravity-side-1"), true, "仅传 threadId 时也能识别 Antigravity 审批权限");
-  assert.equal(capCtx.approvalsAllowed({ id: "claude-00000000-0000-0000-0000-000000000001", backend: "claude" }), true,
+  assert.equal(capMod.approvalsAllowed("antigravity-side-1"), true, "仅传 threadId 时也能识别 Antigravity 审批权限");
+  assert.equal(capMod.approvalsAllowed({ id: "claude-00000000-0000-0000-0000-000000000001", backend: "claude" }), true,
     "主面板在 Codex 时，侧边 Claude 会话应独立读取 claudeAllowApprovals");
+  capLoader.dispose();
 
   // 2) queueReorderAvailable 与 finishQueueDrag 拒绝已销毁/隐藏面板，且 reloadQueue 失败按归属隔离并忽略 AbortError
-  const makeEl = (tag = "div") => ({
-    tagName: tag.toUpperCase(),
-    dataset: {},
-    style: {},
-    children: [],
-    classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
-    setAttribute() {},
-    removeAttribute() {},
-    append(...nodes) { this.children.push(...nodes); },
-    replaceChildren(...nodes) { this.children = nodes; },
-    querySelector: () => null,
-    querySelectorAll: () => [],
-    addEventListener() {},
-    removeEventListener() {},
-    hasPointerCapture: () => false,
-    releasePointerCapture() {},
-  });
   const queueNotices = [];
   const queueMutates = [];
   let mainThreadSelected = "thread-b";
-  let qBusy = false, qStopping = false, qSending = null;
   const disposedSidePane = {
     id: "side-a",
     primaryMain: false,
@@ -2651,6 +3793,7 @@ test("第 2 轮跨会话隔离回归：销毁面板禁拖拽提交、recoverComp
     disposed: true,
     visible: false,
     state: { thread: { id: "thread-a", queuedMessages: [{ id: "m1" }, { id: "m2" }] }, queueVersion: 1 },
+    isActiveThread: () => true,
     reloadQueue: () => Promise.reject(Object.assign(new Error("切换会话"), { name: "AbortError" })),
   };
   const liveHiddenSidePane = {
@@ -2660,50 +3803,85 @@ test("第 2 轮跨会话隔离回归：销毁面板禁拖拽提交、recoverComp
     disposed: false,
     visible: false,
     state: { threadId: "thread-a", thread: { id: "thread-a", queuedMessages: [{ id: "m1" }, { id: "m2" }] }, queueVersion: 2 },
+    isActiveThread: () => true,
     isVisible: () => false,
     reloadQueue: () => Promise.reject(new Error("网络抖动")),
     applyQueueSnapshot: () => ({ needsReload: true }),
   };
-  const qCtx = rawVm.createContext({
-    Map, Set, Array, Object, JSON, Promise, Error, Date, Number, Math,
-    document: { hidden: false, querySelector: () => ({ hidden: false }), removeEventListener() {} },
-    clearTimeout, cancelAnimationFrame: () => {},
-    session: sessionObj,
-    connected: true,
-    get busy() { return qBusy; },
-    setBusy: v => { qBusy = v; },
-    get stopping() { return qStopping; },
-    setStopping: v => { qStopping = v; },
-    get sending() { return qSending; },
-    setSending: v => { qSending = v; },
-    creationBackend: "codex",
-    creationInstanceId: "codex:local",
-    creationProject: "",
-    pending: null,
-    editingMessage: null,
-    readMainSessionState: () => ({ selectedId: mainThreadSelected, creating: false, thread: { id: mainThreadSelected, queuedMessages: [] }, queueVersion: 1 }),
-    getMainConversationPane: () => null,
-    getMainPaneRef: () => null,
-    getConversationPanesForThread: id => (id === "thread-a" ? [liveHiddenSidePane] : []),
-    notifySidePanesReceiptChanged: () => {},
-    privateInputScope: () => "scope-r2",
-    threadReadOnly: () => false,
-    compactionLocked: () => false,
-    receiptForPayload: () => null,
-    confirmedSendDisplayFor: () => false,
-    hiddenQueuedEditingIds: () => null,
-    applySidebarThreadQueue: () => false,
-    syncNoticeOwner: () => {},
-    notice: (msg, err) => { queueNotices.push({ msg, err, at: mainThreadSelected }); },
-    mutate: (...args) => { queueMutates.push(args); return Promise.resolve({}); },
-  });
-  rawVm.runInContext(source.moduleText("features/conversation/receipt-context.js"), qCtx);
-  rawVm.runInContext(source.moduleText("features/queue/state.js"), qCtx);
-  rawVm.runInContext(source.moduleText("features/queue/queue.js"), qCtx);
 
-  assert.equal(qCtx.queueReorderAvailable(disposedSidePane), false, "已销毁侧边面板必须禁用队列排序");
-  assert.equal(qCtx.queueReorderAvailable(liveHiddenSidePane), false, "隐藏态侧边面板必须禁用队列排序");
-  qCtx.setQueueDrag({
+  const qLoader = createHarnessModuleLoader({
+    globals: createBaseDomGlobals({
+      document: {
+        hidden: false,
+        querySelector: sel => (sel === "#app > .initial-loading" ? null : { hidden: false }),
+        removeEventListener: noop,
+      },
+      location: { pathname: "/", search: "", hash: "" },
+    }),
+    mocks: {
+      "attachments.js": { renderQueuedMessageAttachments: () => null },
+      "ui/dom.js": {
+        $: () => null,
+        element: (tag, cls, text) => makeEl(tag, cls, text),
+        button: (text, label, action, cls) => makeBtn(text, label, action, cls),
+      },
+      "ui/icons.js": { icon: () => makeEl("svg") },
+      "ui/notice.js": {
+        notice: (msg, err) => { queueNotices.push({ msg, err, at: mainThreadSelected }); },
+        syncNoticeOwner: noop,
+      },
+      "core/actions.js": {
+        mutate: (...args) => { queueMutates.push(args); return Promise.resolve({}); },
+      },
+      "core/pane-registry.js": {
+        readMainSessionState: () => ({ selectedId: mainThreadSelected, creating: false, thread: { id: mainThreadSelected, queuedMessages: [] }, queueVersion: 1 }),
+        getMainConversationPane: () => null,
+        getMainPaneRef: () => null,
+        getConversationPanesForThread: id => (id === "thread-a" ? [liveHiddenSidePane] : []),
+        notifySidePanesReceiptChanged: noop,
+      },
+      "features/composer/send-timing.js": { observeSendTimingQueue: noop },
+      "features/conversation/compaction.js": { compactionLocked: () => false },
+      "features/conversation/pending-state.js": { pending: null },
+      "features/conversation/receipt-registry.js": { receiptForPayload: () => null },
+      "features/messages/message-edit.js": { editingMessage: null },
+      "features/queue/queued-edit.js": {
+        hiddenQueuedEditingIds: () => null,
+        renderQueuedEditRecoveryControls: noop,
+      },
+      "features/queue/sent-display.js": { confirmedSendDisplayFor: () => false },
+      "features/session/capabilities.js": {
+        backendConnected: () => true,
+        isActiveThread: () => true,
+        privateInputScope: () => "scope-r2",
+        threadReadOnly: () => false,
+      },
+      "features/sidebar/sidebar.js": { applySidebarThreadQueue: () => false },
+    },
+  });
+  const qCoreState = await qLoader.importModule("core/state.js");
+  const qCreationState = await qLoader.importModule("features/composer/creation-state.js");
+  const qReceiptCtx = await qLoader.importModule("features/conversation/receipt-context.js");
+  const qStateMod = await qLoader.importModule("features/queue/state.js");
+  const qMod = await qLoader.importModule("features/queue/queue.js");
+
+  qCoreState.setSession(sessionObj);
+  qCoreState.setConnected(true);
+  qCoreState.setBusy(false);
+  qCoreState.setStopping(false);
+  qCreationState.assignCreationBackend("codex");
+  qCreationState.setCreationInstanceId("codex:local");
+  qCreationState.setCreationProject("");
+
+  const disposedQueueArea = makeEl("div");
+  qMod.renderQueueArea(disposedQueueArea, disposedSidePane);
+  const disposedDragBtn = disposedQueueArea.querySelector(".queued-drag-handle");
+  assert.equal(disposedDragBtn?.disabled, true, "已销毁侧边面板必须禁用队列排序");
+  const hiddenQueueArea = makeEl("div");
+  qMod.renderQueueArea(hiddenQueueArea, liveHiddenSidePane);
+  const hiddenDragBtn = hiddenQueueArea.querySelector(".queued-drag-handle");
+  assert.equal(hiddenDragBtn?.disabled, true, "隐藏态侧边面板必须禁用队列排序");
+  qStateMod.setQueueDrag({
     pane: disposedSidePane,
     threadId: "thread-a",
     ids: ["m1", "m2"],
@@ -2718,341 +3896,553 @@ test("第 2 轮跨会话隔离回归：销毁面板禁拖拽提交、recoverComp
     up() {},
     cancel() {},
   });
-  qCtx.finishQueueDrag({ commit: true, render: true });
+  qMod.finishQueueDrag({ commit: true, render: true });
   assert.equal(queueMutates.length, 0, "已销毁面板结束拖拽时不得提交 reorderQueued 写请求");
-  assert.equal(rawVm.runInContext("queueDrag", qCtx), null, "finishQueueDrag 应清理全局 queueDrag");
+  assert.equal(qStateMod.queueDrag, null, "finishQueueDrag 应清理全局 queueDrag");
+  qStateMod.setQueueDrag({
+    pane: liveHiddenSidePane,
+    threadId: "thread-a",
+    ids: ["m1", "m2"],
+    order: ["m2", "m1"],
+    active: true,
+    row: makeEl("div"),
+    queue: makeEl("div"),
+    pointerId: 1,
+    timer: null,
+    frame: null,
+    move() {},
+    up() {},
+    cancel() {},
+  });
+  qMod.finishQueueDrag({ commit: true, render: true });
+  assert.equal(queueMutates.length, 0, "隐藏态面板结束拖拽时也不得提交 reorderQueued 写请求");
 
   // 隐藏侧边面板 A 回退 reloadQueue 失败时不得在主面板 B 弹出红字，切回 A 后补显
-  qCtx.applyQueueReorderResult("thread-a", { queuedMessages: [{ id: "m1" }, { id: "m2" }] }, -1, liveHiddenSidePane);
-  await new Promise(resolve => setImmediate(resolve));
+  qMod.applyQueueReorderResult("thread-a", { queuedMessages: [{ id: "m1" }, { id: "m2" }] }, -1, liveHiddenSidePane);
+  await settle();
   assert.equal(queueNotices.length, 0, "隐藏侧边面板 A 的 reloadQueue 失败不得串显到当前会话 B");
   mainThreadSelected = "thread-a";
-  qCtx.syncReceiptNotices();
+  qReceiptCtx.syncReceiptNotices();
   assert.equal(queueNotices.length, 1, "切回会话 A 后应补显延迟的队列同步失败提示");
   assert.match(queueNotices[0].msg, /队列顺序同步失败：网络抖动/);
 
   // AbortError 中止错误静默忽略不弹提示
   queueNotices.length = 0;
   const abortPane = { ...liveHiddenSidePane, reloadQueue: () => Promise.reject(Object.assign(new Error("切换会话"), { name: "AbortError" })) };
-  qCtx.applyQueueRead("thread-a", { queuedMessages: [{ id: "m1" }] }, 999, abortPane);
-  await new Promise(resolve => setImmediate(resolve));
+  qMod.applyQueueRead("thread-a", { queuedMessages: [{ id: "m1" }] }, 999, abortPane);
+  await settle();
   assert.equal(queueNotices.length, 0, "切会话中止 reloadQueue 产生的 AbortError 不得弹出错误提示");
+  qLoader.dispose();
 
   // 3) recoverCompaction 在 reloadThread 期间切会话后不得把原会话状态提示串显到新会话
   const compNotices = [];
   let compSelected = "thread-a";
   let resolveReload;
-  const compCtx = rawVm.createContext({
-    Map, Set, Array, Object, JSON, Promise, Error, Date, Number, Math,
-    document: { hidden: false, querySelector: () => ({ hidden: false }) },
-    sessionStorage: { getItem: () => null, setItem() {}, removeItem() {}, length: 0, key: () => null },
-    session: sessionObj,
-    connected: true,
-    busy: false, stopping: false, sending: null,
-    setBusy() {}, setStopping() {}, setSending() {},
-    creationBackend: "codex", creationInstanceId: "codex:local", creationProject: "",
-    readMainSessionState: () => ({ selectedId: compSelected, creating: false, selectionVersion: 1 }),
-    readMainComposerState: () => ({}),
-    getMainConversationPane: () => null,
-    getConversationPanesForThread: () => [],
-    notifySidePanesReceiptChanged: () => {},
-    notifySidePanesCompactionChanged: () => {},
-    privateInputScope: () => "scope-r2",
-    threadReadOnly: () => false,
-    isClaude: () => false, isAntigravity: () => false, claudeNativeQueue: () => false, claudeThreadId: () => false,
-    currentThreadDisplay: () => null, modelIdentityMatches: () => true, pendingFeedbackReady: () => false,
-    randomId: () => "c-r2", receiptResultState: r => r?.state || "unknown", operationErrorState: () => "failed",
-    updateComposer: () => {}, scheduleMessages: () => {}, applyQueuedSendResult: () => {}, syncNoticeOwner: () => {},
-    reloadThread: () => new Promise(res => { resolveReload = res; }),
-    notice: (msg, err) => { compNotices.push({ msg, err, at: compSelected }); },
-    api: async () => ({}),
+  let reloadCalled = 0;
+  const compLoader = createHarnessModuleLoader({
+    globals: {
+      document: { hidden: false, querySelector: () => ({ hidden: false }) },
+      sessionStorage: createMemoryStorage(),
+      location: { pathname: "/", search: "", hash: "" },
+    },
+    mocks: {
+      "ui/button.js": {
+        createButton: ({ label = "", accessibleLabel = "", onClick = noop, className = "" } = {}) => {
+          const b = makeBtn(label, accessibleLabel || label, onClick, className);
+          return b;
+        },
+      },
+      "ui/dialog.js": { confirmAction: async () => true },
+      "ui/dom.js": { element: (tag, cls, text) => makeEl(tag, cls, text), $: () => null },
+      "ui/notice.js": {
+        notice: (msg, err) => { compNotices.push({ msg, err, at: compSelected }); },
+        syncNoticeOwner: noop,
+      },
+      "core/actions.js": {
+        applyQueuedSendResult: noop,
+        reloadThread: () => { reloadCalled += 1; return new Promise(res => { resolveReload = res; }); },
+        scheduleMessages: noop,
+        updateComposer: noop,
+      },
+      "core/pane-registry.js": {
+        readMainSessionState: () => ({ selectedId: compSelected, creating: false, selectionVersion: 1 }),
+        readMainComposerState: () => ({}),
+        getMainConversationPane: () => null,
+        getConversationPanesForThread: () => [],
+        notifySidePanesReceiptChanged: noop,
+        notifySidePanesCompactionChanged: noop,
+      },
+      "core/util.js": { randomId: () => "c-r2" },
+      "features/api.js": {
+        api: async () => ({}),
+        operationErrorState: () => "failed",
+        receiptResultState: r => r?.state || "unknown",
+      },
+      "features/composer/model-identity.js": { modelIdentityMatches: () => true },
+      "features/composer/send-state.js": { pendingFeedbackReady: () => true },
+      "features/session/capabilities.js": {
+        backendConnected: () => true,
+        claudeNativeQueue: () => false,
+        claudeThreadId: () => false,
+        isAntigravity: () => false,
+        isClaude: () => false,
+        privateInputScope: () => "scope-r2",
+        threadReadOnly: () => false,
+      },
+      "features/session/thread-cache.js": { currentThreadDisplay: () => null },
+    },
   });
-  rawVm.runInContext(source.moduleText("features/conversation/receipt-context.js"), compCtx);
-  rawVm.runInContext(source.moduleText("features/conversation/compaction.js"), compCtx);
-  const recoverPromise = compCtx.recoverCompaction("thread-a");
+  const compCoreState = await compLoader.importModule("core/state.js");
+  const compCreationState = await compLoader.importModule("features/composer/creation-state.js");
+  await compLoader.importModule("features/conversation/receipt-context.js");
+  const compMod = await compLoader.importModule("features/conversation/compaction.js");
+
+  compCoreState.setSession(sessionObj);
+  compCoreState.setConnected(true);
+  compCoreState.setBusy(false);
+  compCoreState.setStopping(false);
+  compCreationState.assignCreationBackend("codex");
+  compCreationState.setCreationInstanceId("codex:local");
+  compCreationState.setCreationProject("");
+
+  const bannerRoot = makeEl("div");
+  const recoverCompRecord = { threadId: "thread-a", state: "unknown", receiptId: "r-recover-a", deviceId: sessionObj.device.id };
+  compMod.compactions.set("thread-a", recoverCompRecord);
+  compMod.renderCompactionBanner(bannerRoot, "thread-a", recoverCompRecord);
+  const reloadCompBtn = bannerRoot.querySelectorAll("button").find(b => b.textContent === "重新读取");
+  assert.ok(reloadCompBtn, "renderCompactionBanner 应渲染触发 recoverCompaction 的重新读取按钮");
+  reloadCompBtn.click();
+  assert.equal(reloadCalled, 1, "点击重新读取按钮应调用 reloadThread");
   compSelected = "thread-b";
   resolveReload();
-  await recoverPromise;
+  await settle();
+  await settle();
   assert.equal(compNotices.length, 0, "recoverCompaction 等待 reloadThread 期间切去会话 B，不得在 B 弹出 A 的压缩状态提示");
 });
 
 
 test("架构清零回归：transportConnected 按后端解耦在线态、按实例隔离模型目录注册表与 Fast 归属", async () => {
-  const source = await loadHarnessAppSource();
-
   // 1) 传输在线但 Codex 离线、AGY/Claude 在线：主面板切去 Codex 时 connected=false，但 AGY/Claude 侧边面板与全局新建保持在线；反向亦然
   const sess = {
     device: { id: "dev-arch" },
     serviceConnected: false,
     capabilities: { claudeSessions: true, antigravitySessions: true },
   };
-  let mainBackend = "codex";
-  let curConnected = false;
-  let curTransport = true;
-  const capCtx = rawVm.createContext({
-    Map, Set, Array, Object, JSON, RegExp,
-    get session() { return sess; },
-    get connected() { return curConnected; },
-    get transportConnected() { return curTransport; },
-    get creationBackend() { return mainBackend; },
-    readMainSessionState: () => ({ creating: true, selectedId: null, thread: null }),
-    getConversationPanesForThread: () => [],
-    getSubscribedConversationPanes: () => [],
-    relatedNavigationOwner: null,
-    relatedSessionView: null,
-    relatedThreadViews: new Map(),
-    syncRelatedMenuCapabilities: () => {},
-    threadSideCapabilities: new Map(),
-    threadSubagentCapabilities: new Map(),
+  const capLoader = createHarnessModuleLoader({
+    mocks: {
+      "ui/dom.js": { $: () => null },
+      "core/pane-registry.js": {
+        readMainSessionState: () => ({ creating: true, selectedId: null, thread: null }),
+        getConversationPanesForThread: () => [],
+        getSubscribedConversationPanes: () => [],
+      },
+      "features/session/related-state.js": {
+        relatedNavigationOwner: null,
+        relatedSessionView: null,
+        relatedThreadViews: new Map(),
+        threadSideCapabilities: new Map(),
+        threadSubagentCapabilities: new Map(),
+      },
+      "features/session/related.js": { syncRelatedMenuCapabilities: noop },
+    },
   });
-  rawVm.runInContext(source.moduleText("features/session/capabilities.js"), capCtx);
-  assert.equal(capCtx.backendConnected("codex"), false, "Codex 离线时 codex 面板应为离线");
-  assert.equal(capCtx.backendConnected({ id: "antigravity-side-1", backend: "antigravity" }), true,
+  const capCoreState = await capLoader.importModule("core/state.js");
+  const capCreationState = await capLoader.importModule("features/composer/creation-state.js");
+  const capMod = await capLoader.importModule("features/session/capabilities.js");
+
+  capCoreState.setSession(sess);
+  capCoreState.setConnected(false);
+  capCoreState.setTransportConnected(true);
+  capCreationState.assignCreationBackend("codex");
+
+  assert.equal(capMod.backendConnected("codex"), false, "Codex 离线时 codex 面板应为离线");
+  assert.equal(capMod.backendConnected({ id: "antigravity-side-1", backend: "antigravity" }), true,
     "主面板切去离线 Codex 时，在线 Antigravity 侧边面板不得被全局 connected=false 锁死");
-  assert.equal(capCtx.backendConnected("claude-00000000-0000-0000-0000-000000000001"), true,
+  assert.equal(capMod.backendConnected("claude-00000000-0000-0000-0000-000000000001"), true,
     "主面板切去离线 Codex 时，在线 Claude 侧边面板不得被锁死");
-  assert.equal(capCtx.anyBackendConnected(), true, "任一后端在线时全局新建与侧栏仍保持可用");
+  assert.equal(capMod.anyBackendConnected(), true, "任一后端在线时全局新建与侧栏仍保持可用");
 
   // 反向：主面板切到在线 Antigravity（connected=true），离线 Codex 侧边面板仍严格保持离线
-  mainBackend = "antigravity";
-  curConnected = true;
-  assert.equal(capCtx.backendConnected({ id: "codex-side-1", backend: "codex" }), false,
+  capCreationState.assignCreationBackend("antigravity");
+  capCoreState.setConnected(true);
+  assert.equal(capMod.backendConnected({ id: "codex-side-1", backend: "codex" }), false,
     "主面板切回在线 Antigravity 时，离线 Codex 侧边面板不得错误解锁");
 
   // 传输层断开时全部后端一律离线
-  curTransport = false;
-  assert.equal(capCtx.backendConnected("antigravity"), false, "传输层断线时所有后端必须离线");
-  assert.equal(capCtx.anyBackendConnected(), false, "传输层断线时全局在线态必须为 false");
+  capCoreState.setTransportConnected(false);
+  assert.equal(capMod.backendConnected("antigravity"), false, "传输层断线时所有后端必须离线");
+  assert.equal(capMod.anyBackendConnected(), false, "传输层断线时全局在线态必须为 false");
+  capLoader.dispose();
 
   // 2) 按实例隔离模型目录：主面板切到 Claude 加载 Claude 模型，侧边 Codex 面板独立加载 Codex 模型互不覆写，且 modelForId 按列表精准匹配
   const apiModelCalls = [];
   let mainInst = "claude:wsl-us";
   let mainBack = "claude";
-  const modelCtx = rawVm.createContext({
-    Map, Set, Array, Object, JSON, Promise, Date, Number, RegExp, Error,
-    session: { device: { id: "dev-arch", createdAtMs: 1 }, capabilities: { fastMode: true, serviceFastMode: true } },
-    nativeConnectionVersion: 7,
-    creationProject: "",
-    readMainSessionState: () => ({ selectedId: "claude-main", creating: false }),
-    readMainComposerState: () => ({ selectedEffort: "" }),
-    getMainPaneComposer: () => null,
-    getConversationPanesForThread: () => [],
-    getAllRegisteredConversationPanes: () => [],
-    notifyAllPanesModelsUpdated: () => {},
-    notifySidePanesModelsUpdated: () => {},
-    updateComposer: () => {},
-    scheduleMessages: () => {},
-    scheduleCatalogRefresh: () => {},
-    privateInputScope: () => "scope-arch",
-    activeBackend: () => mainBack,
-    activeInstanceId: () => mainInst,
-    isClaude: () => mainBack === "claude",
-    sessionInstanceEnabled: () => true,
-    validRelatedThreadId: () => true,
-    claudeThreadId: id => String(id || "").startsWith("claude-"),
-    antigravityThreadId: id => String(id || "").startsWith("antigravity-"),
-    permissionModeKnown: () => true,
-    catalogFallbackMs: 600_000,
-    catalogRetryMs: 10_000,
-    catalogUsable: v => Boolean(v?.loadedAt > 0),
-    catalogNeedsRefresh: () => false,
-    cacheDisplayData: () => {},
-    threadDisplayKey: id => id,
-    threadDisplays: new Map(),
-    rememberThreadDisplay: () => {},
-    currentThreadDisplay: () => null,
-    threadDeleted: () => false,
-    awaitCatalogReplacement: async p => p,
-    api: async (path, payload) => {
-      apiModelCalls.push({ path, payload });
-      if (payload.backend === "codex") {
-        return {
-          data: [{ model: "gpt-5.4", displayName: "GPT 5.4", supportedReasoningEfforts: [{ reasoningEffort: "high" }] }],
-          defaultModel: "gpt-5.4",
-          defaultReasoningEffort: "high",
-          fastModeAvailability: { available: true },
-          fastModelAliases: ["gpt-5.4"],
-        };
-      }
-      return {
-        data: [{ model: "claude-sonnet-4-6", resolvedModel: "claude-sonnet-4-6-2026", displayName: "Sonnet 4.6", supportedReasoningEfforts: [{ reasoningEffort: "max" }] }],
-        defaultModel: "claude-sonnet-4-6",
-        defaultReasoningEffort: "max",
-      };
+  let needsRefresh = false;
+
+  const modelLoader = createHarnessModuleLoader({
+    mocks: {
+      "ui/dom.js": { $: () => null },
+      "permissions.js": { permissionModeKnown: () => true },
+      "core/actions.js": {
+        loadModels: async () => [],
+        scheduleMessages: noop,
+        updateComposer: noop,
+      },
+      "core/pane-registry.js": {
+        readMainSessionState: () => ({ selectedId: "claude-main", creating: false }),
+        readMainComposerState: () => ({ selectedEffort: "" }),
+        getMainPaneComposer: () => null,
+        getConversationPanesForThread: () => [],
+        getAllRegisteredConversationPanes: () => [],
+        notifyAllPanesModelsUpdated: noop,
+        notifySidePanesModelsUpdated: noop,
+      },
+      "features/api.js": {
+        api: async (path, payload) => {
+          apiModelCalls.push({ path, payload });
+          if (payload.backend === "codex") {
+            return {
+              data: [{ model: "gpt-5.4", displayName: "GPT 5.4", supportedReasoningEfforts: [{ reasoningEffort: "high" }] }],
+              defaultModel: "gpt-5.4",
+              defaultReasoningEffort: "high",
+              fastModeAvailability: { available: true },
+              fastModelAliases: ["gpt-5.4"],
+            };
+          }
+          return {
+            data: [{ model: "claude-sonnet-4-6", resolvedModel: "claude-sonnet-4-6-2026", displayName: "Sonnet 4.6", supportedReasoningEfforts: [{ reasoningEffort: "max" }] }],
+            defaultModel: "claude-sonnet-4-6",
+            defaultReasoningEffort: "max",
+          };
+        },
+      },
+      "features/composer/catalog-resource.js": {
+        awaitCatalogReplacement: async p => p,
+      },
+      "features/composer/skill-catalog.js": {
+        catalogFallbackMs: 600_000,
+        catalogRetryMs: 10_000,
+        catalogUsable: v => Boolean(v?.loadedAt > 0),
+        catalogNeedsRefresh: () => needsRefresh,
+      },
+      "features/composer/skills.js": { scheduleCatalogRefresh: noop },
+      "features/session/capabilities.js": {
+        activeBackend: () => mainBack,
+        antigravityThreadId: id => String(id || "").startsWith("antigravity-"),
+        claudeThreadId: id => String(id || "").startsWith("claude-"),
+        isClaude: () => mainBack === "claude",
+        privateInputScope: () => "scope-arch",
+        validRelatedThreadId: () => true,
+      },
+      "features/session/instances.js": {
+        activeInstanceId: () => mainInst,
+        sessionInstanceEnabled: () => true,
+      },
+      "features/session/thread-cache.js": {
+        cacheDisplayData: noop,
+        currentThreadDisplay: () => null,
+        threadDisplayKey: id => id,
+        threadDisplays: new Map(),
+      },
+      "features/session/thread-display.js": { rememberThreadDisplay: noop },
+      "features/sidebar/deletion-state.js": { threadDeleted: () => false },
     },
   });
-  rawVm.runInContext(source.moduleText("features/composer/options-state.js"), modelCtx);
-  rawVm.runInContext(source.moduleText("features/composer/model-identity.js"), modelCtx);
-  rawVm.runInContext(source.moduleText("features/composer/model-catalog.js"), modelCtx);
-  rawVm.runInContext(source.moduleText("features/composer/models.js"), modelCtx);
 
-  modelCtx.setModelsScope("claude:wsl-us");
-  await modelCtx.loadModels(true);
+  const modelCoreState = await modelLoader.importModule("core/state.js");
+  const modelCreationState = await modelLoader.importModule("features/composer/creation-state.js");
+  const optionsStateMod = await modelLoader.importModule("features/composer/options-state.js");
+  const modelCatalogMod = await modelLoader.importModule("features/composer/model-catalog.js");
+  const modelsMod = await modelLoader.importModule("features/composer/models.js");
+
+  modelCoreState.setSession({ device: { id: "dev-arch", createdAtMs: 1 }, capabilities: { fastMode: true, serviceFastMode: true } });
+  modelCoreState.setNativeConnectionVersion(7);
+  modelCreationState.setCreationProject("");
+
+  optionsStateMod.setModelsScope("claude:wsl-us");
+  await modelsMod.loadModels(true);
   // 主面板在 Claude，侧边 Codex 面板独立加载 codex:local
-  await modelCtx.loadModels(true, { context: { backend: "codex", instanceId: "codex:local", threadId: "codex-side-1" } });
+  await modelsMod.loadModels(true, { context: { backend: "codex", instanceId: "codex:local", threadId: "codex-side-1" } });
 
-  const mainCatalog = modelCtx.readModelCatalogForInstance("claude:wsl-us");
-  const sideCodexCatalog = modelCtx.readModelCatalogForInstance("codex:local");
+  const mainCatalog = modelCatalogMod.readModelCatalogForInstance("claude:wsl-us");
+  const sideCodexCatalog = modelCatalogMod.readModelCatalogForInstance("codex:local");
   assert.equal(mainCatalog.models[0]?.model, "claude-sonnet-4-6", "侧边 Codex 加载不得覆写主面板 Claude 模型目录");
   assert.equal(sideCodexCatalog.models[0]?.model, "gpt-5.4", "侧边 Codex 面板应拥有独立的 Codex 模型目录");
   assert.equal(sideCodexCatalog.defaults.fastModeOwner, JSON.stringify(["scope-arch", "codex:local", 7]),
     "侧边 Codex 面板应写入归属自身实例的 fastModeOwner，不再被主面板 Claude 实例导致 Fast 永久 loading");
   assert.equal(
-    modelCtx.modelForId("gpt-5.4", { backend: "codex", modelsList: sideCodexCatalog.models })?.displayName,
+    modelCatalogMod.modelForId("gpt-5.4", { backend: "codex", modelsList: sideCodexCatalog.models })?.displayName,
     "GPT 5.4",
     "modelForId 显式传入 backend 与 modelsList 后不串用主面板全局 models"
   );
   assert.equal(
-    modelCtx.modelForId("claude-sonnet-4-6-2026", { backend: "claude", modelsList: mainCatalog.models })?.model,
+    modelCatalogMod.modelForId("claude-sonnet-4-6-2026", { backend: "claude", modelsList: mainCatalog.models })?.model,
     "claude-sonnet-4-6",
     "Claude 别名解析在显式传入 backend='claude' 与 modelsList 时正常工作"
   );
 
   // 3) 回归 P0 #1 与 P1 #8：主面板加载 Claude 后切去 Codex，再由侧边面板对 Claude 发起 includeAvailable:true（即使目录需要刷新），
   //    syncMainModelCatalogMirror 不得把旧 modelsPromise 写入 entry.promise 引发死循环；切回 Claude 时 syncBackendModels 从注册表即时恢复不清空。
-  let needsRefresh = true;
-  modelCtx.catalogNeedsRefresh = () => needsRefresh;
-  const claudeEntryBefore = rawVm.runInContext('modelCatalogByKey.get("claude:wsl-us")', modelCtx);
+  needsRefresh = true;
+  const claudeEntryBefore = optionsStateMod.modelCatalogByKey.get("claude:wsl-us");
   assert.equal(claudeEntryBefore.promise, null, "syncMainModelCatalogMirror 绝不能把主面板 modelsPromise 写入 entry.promise");
   mainBack = "codex";
   mainInst = "codex:local";
-  modelCtx.syncBackendModels();
-  assert.equal(modelCtx.readModelCatalogForInstance("codex:local").models[0]?.model, "gpt-5.4",
+  modelCatalogMod.syncBackendModels();
+  assert.equal(modelCatalogMod.readModelCatalogForInstance("codex:local").models[0]?.model, "gpt-5.4",
     "主面板切入 codex:local 时应直接从 modelCatalogByKey 恢复已有目录而非清空");
   const callsBeforeSideInclude = apiModelCalls.length;
-  const sideClaudeRefresh = await modelCtx.loadModels(false, {
+  const sideClaudeRefresh = await modelsMod.loadModels(false, {
     includeAvailable: true,
     context: { backend: "claude", instanceId: "claude:wsl-us", threadId: "claude-side-2" }
   });
   assert.equal(sideClaudeRefresh[0]?.model, "claude-sonnet-4-6",
     "主面板切走后，侧边面板带 includeAvailable:true 刷新原主面板实例必须正常返回而非死循环");
   assert.equal(apiModelCalls.length, callsBeforeSideInclude + 1, "应只发出一次 /api/read/models 请求");
-  assert.equal(rawVm.runInContext('modelCatalogByKey.get("claude:wsl-us").promise', modelCtx), null, "侧边请求结束后 entry.promise 必须清零");
+  assert.equal(optionsStateMod.modelCatalogByKey.get("claude:wsl-us").promise, null, "侧边请求结束后 entry.promise 必须清零");
   needsRefresh = false;
+  modelLoader.dispose();
 
   // 4) 回归 P0 #3：主面板 Codex 离线（connected=false, transportConnected=true）时，在线 AGY 侧边面板租约不得被提前释放
   const presenceCalls = [];
-  let presenceConnected = false;
-  let presenceTransport = true;
   const presenceSession = {
     device: { id: "dev-presence" },
     serviceConnected: false,
     capabilities: { sideIdleRelease: true, antigravitySessions: true, claudeSessions: false }
   };
-  const spCtx = rawVm.createContext({
-    Map, Set, Array, Object, JSON, Date, Math, setTimeout, clearTimeout,
-    document: { hidden: false },
-    get connected() { return presenceConnected; },
-    get transportConnected() { return presenceTransport; },
-    pageLeaving: false,
-    get session() { return presenceSession; },
-    creationBackend: "codex",
-    readMainSessionState: () => ({ selectedId: "codex-main", creating: false, thread: { id: "codex-main", backend: "codex" } }),
-    getConversationPanesForThread: () => [],
-    getSubscribedConversationPanes: () => [],
-    relatedNavigationOwner: null, relatedSessionView: null, relatedThreadViews: new Map(),
-    syncRelatedMenuCapabilities: () => {}, threadSideCapabilities: new Map(), threadSubagentCapabilities: new Map(),
-    canMainPaneTakeFocus: () => false, getMainPaneRef: () => null, syncAllSidePanePresences: () => {},
-    randomId: () => "view-1", desktopWindowBridge: () => null,
-    focusPromptEditor: () => {}, focusPromptEnd: () => false,
-    api: async (path, body) => { presenceCalls.push({ path, body }); return {}; },
+  const spLoader = createHarnessModuleLoader({
+    globals: {
+      document: { hidden: false },
+    },
+    mocks: {
+      "ui/dom.js": { $: () => null },
+      "platform.js": { desktopWindowBridge: () => null },
+      "core/pane-registry.js": {
+        canMainPaneTakeFocus: () => false,
+        getConversationPanesForThread: () => [],
+        getMainPaneRef: () => null,
+        getSubscribedConversationPanes: () => [],
+        readMainSessionState: () => ({ selectedId: "codex-main", creating: false, thread: { id: "codex-main", backend: "codex" } }),
+        syncAllSidePanePresences: noop,
+      },
+      "core/util.js": { randomId: () => "view-1" },
+      "features/api.js": {
+        api: async (path, body) => { presenceCalls.push({ path, body }); return {}; },
+      },
+      "features/composer/prompt-editor.js": {
+        focusPromptEditor: noop,
+        focusPromptEnd: () => false,
+      },
+      "features/session/related-state.js": {
+        relatedNavigationOwner: null,
+        relatedSessionView: null,
+        relatedThreadViews: new Map(),
+        threadSideCapabilities: new Map(),
+        threadSubagentCapabilities: new Map(),
+      },
+      "features/session/related.js": { syncRelatedMenuCapabilities: noop },
+    },
   });
-  rawVm.runInContext(source.moduleText("features/session/capabilities.js"), spCtx);
-  rawVm.runInContext(source.moduleText("features/session/side-panel.js"), spCtx);
+  const spCoreState = await spLoader.importModule("core/state.js");
+  const spCreationState = await spLoader.importModule("features/composer/creation-state.js");
+  const sidePanelMod = await spLoader.importModule("features/session/side-panel.js");
+
+  spCoreState.setSession(presenceSession);
+  spCoreState.setConnected(false);
+  spCoreState.setTransportConnected(true);
+  spCoreState.setPageLeaving(false);
+  spCreationState.assignCreationBackend("codex");
+
   const agySideThread = { id: "antigravity-side-9", backend: "antigravity", serviceSide: true };
-  spCtx.syncPaneSidePresence("pane-agy-1", { threadId: "antigravity-side-9", thread: agySideThread, visible: true });
+  sidePanelMod.syncPaneSidePresence("pane-agy-1", { threadId: "antigravity-side-9", thread: agySideThread, visible: true });
   assert.equal(presenceCalls.length, 1, "主面板 Codex 离线但传输与 AGY 在线时，AGY 侧边面板必须正常续租");
   assert.equal(presenceCalls[0].body.visible, true);
-  presenceTransport = false;
-  spCtx.syncPaneSidePresence("pane-agy-1", { threadId: "antigravity-side-9", thread: agySideThread, visible: true });
+  spCoreState.setTransportConnected(false);
+  sidePanelMod.syncPaneSidePresence("pane-agy-1", { threadId: "antigravity-side-9", thread: agySideThread, visible: true });
   assert.equal(presenceCalls.length, 2, "传输层真正断线时，AGY 侧边面板应立即释放租约");
   assert.equal(presenceCalls[1].body.visible, false);
+  spLoader.dispose();
 
   // 5) 回归 P1 #9 & #10：transportConnected=false 时即使 stream.readyState===OPEN，#new-chat 也保持禁用；
   //    主面板 Codex 离线但 AGY 在线时，侧栏 pin/rename/delete/receipt 核对仍正常放行。
   const sideActionMutates = [];
-  let actConnected = false;
-  let actTransport = true;
   const actSession = {
     device: { id: "dev-act" },
     readOnly: false,
     serviceConnected: false,
     capabilities: { antigravitySessions: true, nativePermanentDeletion: true }
   };
-  const actCtx = rawVm.createContext({
-    Map, Set, Array, Object, JSON, Promise, RegExp, Date, Error,
-    document: { activeElement: null, body: {}, getElementById: () => null },
-    $: () => ({ contains: () => false, querySelectorAll: () => [] }),
-    button: () => ({}), element: () => ({}), icon: () => ({}),
-    createButton: () => ({}), createModalDialog: () => ({}), createTextInput: () => ({}),
-    copyText: () => {}, notice: () => {}, closePopup: () => {}, openPopup: () => {}, togglePopup: () => {},
-    desktopWindowBridge: () => null, isAndroidContainer: () => false,
-    normalizeWorkspacePreview: () => null, openWorkspacePreviewWindow: () => {},
-    closeComposerMenus: () => {}, loadSidebar: async () => {}, reloadThread: async () => {},
-    renderSidebar: () => {}, saveSharedSettings: async () => {},
-    mutate: async (action, payload) => { sideActionMutates.push({ action, payload }); return { ok: true }; },
-    readMainSessionState: () => ({ selectedId: "codex-main", creating: false, thread: { id: "codex-main", backend: "codex" } }),
-    getConversationPanesForThread: () => [], getSubscribedConversationPanes: () => [],
-    relatedNavigationOwner: null, relatedSessionView: null, relatedThreadViews: new Map(),
-    syncRelatedMenuCapabilities: () => {}, threadSideCapabilities: new Map(), threadSubagentCapabilities: new Map(),
-    buildFileContextMenuOptions: () => [], openLocalFileInBrowser: () => {}, openPopupWithFileCapabilities: () => {},
-    resolveFileCopyPaths: () => [], recoveryGeneration: 1, fileOpenInMenu: () => [],
-    resolveTargetWritablePane: () => null, threadDeleted: () => false, threadDeletionLocked: () => false,
-    sharedSettingsState: { settings: {} }, subscribeSharedSettings: () => {},
-    creationBackend: "codex",
-    get connected() { return actConnected; },
-    get transportConnected() { return actTransport; },
-    get session() { return actSession; },
-    sidebar: {},
+  const actLoader = createHarnessModuleLoader({
+    globals: createBaseDomGlobals({
+      document: { activeElement: null, getElementById: () => null },
+    }),
+    mocks: {
+      "platform.js": { desktopWindowBridge: () => null, isAndroidContainer: () => false },
+      "workspace-preview-link.js": {
+        normalizeWorkspacePreview: () => null,
+        openWorkspacePreviewWindow: noop,
+      },
+      "ui/button.js": { createButton: () => ({}) },
+      "ui/clipboard.js": { copyText: noop },
+      "ui/dialog.js": { createModalDialog: () => ({}) },
+      "ui/dom.js": {
+        $: () => ({ contains: () => false, querySelectorAll: () => [] }),
+        button: () => ({}),
+        element: () => ({}),
+      },
+      "ui/icons.js": { icon: () => ({}) },
+      "ui/input.js": { createTextInput: () => ({}) },
+      "ui/notice.js": { notice: noop },
+      "ui/popup.js": { closePopup: noop, openPopup: noop, togglePopup: noop },
+      "core/actions.js": {
+        closeComposerMenus: noop,
+        loadSidebar: asyncNoop,
+        mutate: async (action, payload) => { sideActionMutates.push({ action, payload }); return { ok: true }; },
+        reloadThread: asyncNoop,
+        renderSidebar: noop,
+      },
+      "core/pane-registry.js": {
+        readMainSessionState: () => ({ selectedId: "codex-main", creating: false, thread: { id: "codex-main", backend: "codex" } }),
+        getConversationPanesForThread: () => [],
+        getSubscribedConversationPanes: () => [],
+      },
+      "features/composer/draft-state.js": { recoveryGeneration: 1 },
+      "features/files/file-actions.js": {
+        buildFileContextMenuOptions: () => [],
+        fileOpenInMenu: () => [],
+        openLocalFileInBrowser: noop,
+        openPopupWithFileCapabilities: noop,
+        resolveFileCopyPaths: () => [],
+      },
+      "features/quotes/actions.js": { resolveTargetWritablePane: () => null },
+      "features/session/related-state.js": {
+        relatedNavigationOwner: null,
+        relatedSessionView: null,
+        relatedThreadViews: new Map(),
+        threadSideCapabilities: new Map(),
+        threadSubagentCapabilities: new Map(),
+      },
+      "features/session/related.js": { syncRelatedMenuCapabilities: noop },
+      "features/settings/shared-state.js": {
+        saveSharedSettings: asyncNoop,
+        sharedSettingsState: { settings: {} },
+        subscribeSharedSettings: noop,
+      },
+      "features/sidebar/deletion-state.js": {
+        threadDeleted: () => false,
+        threadDeletionLocked: () => false,
+      },
+    },
   });
-  rawVm.runInContext(source.moduleText("features/session/capabilities.js"), actCtx);
-  rawVm.runInContext(source.moduleText("features/sidebar/actions.js"), actCtx);
-  await actCtx.changeSidebar({ threadId: "antigravity-side-9", pinned: true });
+  const actCoreState = await actLoader.importModule("core/state.js");
+  const actCreationState = await actLoader.importModule("features/composer/creation-state.js");
+  const sidebarActionsMod = await actLoader.importModule("features/sidebar/actions.js");
+
+  actCoreState.setSession(actSession);
+  actCoreState.setSidebar({});
+  actCoreState.setConnected(false);
+  actCoreState.setTransportConnected(true);
+  actCreationState.assignCreationBackend("codex");
+
+  await sidebarActionsMod.changeSidebar({ threadId: "antigravity-side-9", pinned: true });
   assert.equal(sideActionMutates.length, 1, "主面板 Codex 离线但 AGY 在线时，侧栏置顶操作必须正常执行");
   assert.equal(sideActionMutates[0].action, "pinThread");
-  actTransport = false;
-  await actCtx.changeSidebar({ threadId: "antigravity-side-9", pinned: false });
+  actCoreState.setTransportConnected(false);
+  await sidebarActionsMod.changeSidebar({ threadId: "antigravity-side-9", pinned: false });
   assert.equal(sideActionMutates.length, 1, "传输层离线时侧栏置顶操作必须被拦截");
+  actLoader.dispose();
 
   // 契约核对：shell.js 不得绕过 anyBackendConnected()/isTransportConnected() 用裸 stream.readyState===OPEN 放行 #new-chat
-  const shellSrc = await readFile(new URL("../../assets/harness/features/shell.js", import.meta.url), "utf8");
+  const shellSrc = await readHarnessAsset("features/shell.js");
   assert.match(shellSrc, /const newChatOnline = typeof anyBackendConnected === "function"\s*\?\s*globalOnline/);
 
   // 6) 回归新增 P1/P2：主面板 Codex 离线但传输与 AGY 在线时，侧边 AGY 面板已读上报与 Skill 预热不被主面板 connected=false 拦截
   const readMutates = [];
-  const ucCtx = rawVm.createContext({
-    Map, Set, Array, Object, JSON, Promise, RegExp, Date, Error, setTimeout,
-    document: { hidden: false },
-    session: actSession,
-    connected: false,
-    transportConnected: true,
-    creationBackend: "codex",
-    readMainSessionState: () => ({ selectedId: "codex-main", creating: false, thread: { id: "codex-main", backend: "codex" } }),
-    getMainConversationPane: () => null,
-    getConversationPanesForThread: () => [],
-    getSubscribedConversationPanes: () => [],
-    relatedNavigationOwner: null, relatedSessionView: null, relatedThreadViews: new Map(),
-    syncRelatedMenuCapabilities: () => {}, threadSideCapabilities: new Map(), threadSubagentCapabilities: new Map(),
-    COMMAND_SKILL_NAME_RE: /[a-z]/, canonicalSkillPathKey: s => s, resolveMessageSkillPath: () => null,
-    loadPaneSkillChoices: async () => {}, loadSkillChoices: async () => {},
-    renderSidebar: () => {}, resolveSessionSkillList: () => [], skillVisibleName: s => s,
-    globalSkillChoices: [], messageSkillLoadScope: "", setMessageSkillLoadScope: () => {},
-    skillCatalogUsable: () => false, skillCatalogs: new Map(), skillChoices: [], skillScope: "", skillScopeKey: s => s,
-    resolveSkillTargetContext: () => null, extractEditableQuotesFromItem: () => [], formatQuotesForCopy: () => "",
-    syncSideThreadUnread: () => {}, sessionMenu: { markSideThreadRead() {} },
-    threadDeleted: () => false, threadDeletionLocked: () => false,
-    markSidebarThreadReadLocally: () => true, sidebarReadRefreshSuppressions: new Set(),
-    mutate: async (action, payload) => { readMutates.push({ action, payload }); return { ok: true }; },
+  const ucLoader = createHarnessModuleLoader({
+    globals: createBaseDomGlobals({
+      document: { hidden: false },
+    }),
+    mocks: {
+      "ui/dom.js": { $: () => null },
+      "skill-path.js": {
+        COMMAND_SKILL_NAME_RE: /[a-z]/,
+        canonicalSkillPathKey: s => s,
+        resolveMessageSkillPath: () => null,
+      },
+      "core/actions.js": {
+        mutate: async (action, payload) => { readMutates.push({ action, payload }); return { ok: true }; },
+        renderSidebar: noop,
+      },
+      "core/pane-registry.js": {
+        readMainSessionState: () => ({ selectedId: "codex-main", creating: false, thread: { id: "codex-main", backend: "codex" } }),
+        getMainConversationPane: () => null,
+        getConversationPanesForThread: () => [],
+        getSubscribedConversationPanes: () => [],
+      },
+      "features/composer/composer-rules.js": {
+        resolveSessionSkillList: () => [],
+        skillVisibleName: s => s,
+      },
+      "features/composer/skill-catalog.js": {
+        globalSkillChoices: [],
+        messageSkillLoadScope: "",
+        setMessageSkillLoadScope: noop,
+        skillCatalogUsable: () => false,
+        skillCatalogs: new Map(),
+        skillChoices: [],
+        skillScope: "",
+        skillScopeKey: s => s,
+      },
+      "features/composer/skill-context.js": { resolveSkillTargetContext: () => null },
+      "features/composer/skills.js": {
+        loadPaneSkillChoices: asyncNoop,
+        loadSkillChoices: asyncNoop,
+      },
+      "features/quotes/model.js": {
+        extractEditableQuotesFromItem: () => [],
+        formatQuotesForCopy: () => "",
+      },
+      "features/session/related-state.js": {
+        relatedNavigationOwner: null,
+        relatedSessionView: null,
+        relatedThreadViews: new Map(),
+        threadSideCapabilities: new Map(),
+        threadSubagentCapabilities: new Map(),
+      },
+      "features/session/related.js": {
+        syncRelatedMenuCapabilities: noop,
+        syncSideThreadUnread: noop,
+      },
+      "features/shell-state.js": {
+        sessionMenu: { markSideThreadRead() {} },
+      },
+      "features/sidebar/deletion-state.js": {
+        threadDeleted: () => false,
+        threadDeletionLocked: () => false,
+      },
+      "features/sidebar/sidebar.js": {
+        markSidebarThreadReadLocally: () => true,
+        sidebarReadRefreshSuppressions: new Set(),
+      },
+    },
   });
-  rawVm.runInContext(source.moduleText("features/session/capabilities.js"), ucCtx);
-  rawVm.runInContext(source.moduleText("features/messages/user-content.js"), ucCtx);
+  const ucCoreState = await ucLoader.importModule("core/state.js");
+  const ucCreationState = await ucLoader.importModule("features/composer/creation-state.js");
+  const userContentMod = await ucLoader.importModule("features/messages/user-content.js");
+
+  ucCoreState.setSession(actSession);
+  ucCoreState.setConnected(false);
+  ucCoreState.setTransportConnected(true);
+  ucCreationState.assignCreationBackend("codex");
+
   const agyPane = {
     primaryMain: false, disposed: false, visible: true, threadId: "antigravity-side-9",
     state: { thread: { id: "antigravity-side-9", backend: "antigravity" }, historyInitialized: true, historyError: false, transcriptChecking: false, followMessages: true, messageVersion: 1 },
     markThreadReadLocally: () => true,
     callbacks: {},
   };
-  await ucCtx.markVisibleThreadRead("antigravity-side-9", { opened: true, pane: agyPane });
+  await userContentMod.markVisibleThreadRead("antigravity-side-9", { opened: true, pane: agyPane });
   assert.equal(readMutates.length, 1, "主面板 Codex 离线但传输与 AGY 在线时，侧边 AGY 面板应正常上报 markRead 消除未读蓝点");
   assert.equal(readMutates[0].action, "markRead");
   assert.equal(readMutates[0].payload.threadId, "antigravity-side-9");
@@ -3060,67 +4450,80 @@ test("架构清零回归：transportConnected 按后端解耦在线态、按实�
 
 
 test("已发送用户消息按「图片 → 文件 → 引用 → 会话」四层独立渲染，文件胶囊不被图片撑高", async () => {
-  const source = await loadHarnessAppSource();
-  const makeNode = (tag, className = "", text = null) => {
-    const classes = new Set(String(className || "").split(/\s+/).filter(Boolean));
-    const node = {
-      tagName: tag.toUpperCase(),
-      children: [],
-      dataset: {},
-      textContent: text ?? "",
-      get className() { return [...classes].join(" "); },
-      set className(v) { classes.clear(); for (const c of String(v || "").split(/\s+/).filter(Boolean)) classes.add(c); },
-      classList: {
-        add: (...xs) => xs.forEach(x => classes.add(x)),
-        remove: (...xs) => xs.forEach(x => classes.delete(x)),
-        contains: x => classes.has(x),
+  const makeNode = (tag, className = "", text = null) => makeEl(tag, className, text);
+  const itemsLoader = createHarnessModuleLoader({
+    mocks: {
+      "attachments.js": {
+        bindMessageVideos: noop,
+        renderMessageFileAttachment: content => makeNode("span", "message-file-attachment", content.name || content.path || ""),
+        videoPreviewMarkup: () => "",
       },
-      replaceChildren(...items) { this.children = items; },
-      querySelector(sel) {
-        const cls = sel.startsWith(".") ? sel.slice(1) : "";
-        for (const child of this.children) {
-          if (cls && child.classList?.contains(cls)) return child;
-          const nested = child.querySelector?.(sel);
-          if (nested) return nested;
-        }
-        return null;
+      "channels.js": { prepareRemoteTunnelAccess: noop },
+      "markdown.js": { stripGoalSentinelForDisplay: t => t },
+      "ui/dom.js": {
+        element: (tag, className = "", text = null) => makeNode(tag, className, text),
+        $: (sel, root) => root?.querySelector?.(sel) || null,
       },
-      contains(target) { return target === this || this.children.some(c => c.contains?.(target)); },
-    };
-    return node;
-  };
-  const ctx = rawVm.createContext({
-    Set, Map, JSON, String, Number, Object, Array, Boolean,
-    element: (tag, className = "", text = null) => makeNode(tag, className, text),
-    $: (sel, root) => root?.querySelector?.(sel) || null,
-    icon: name => makeNode("span", `ui-icon icon-${name}`),
-    readMainSessionState: () => ({ selectedId: "t-4layer", thread: { cwd: "" } }),
-    editingMessage: null,
-    reconcileChildren(parent, children) { parent.replaceChildren(...children); },
-    messageImage: (asset, alt, src) => makeNode("button", "message-image-link", `${alt}:${src}`),
-    renderMessageFileAttachment: content => makeNode("span", "message-file-attachment", content.name || content.path || ""),
-    renderMessageQuotesBar: () => makeNode("div", "message-quotes-bar"),
-    setMarkdown(node, text) { node.textContent = text; },
-    syncStreamText: (_k, t) => ({ text: t, streaming: false }),
-    appendLinkedText() {}, bindMessageVideos() {}, videoPreviewMarkup: () => "",
-    prepareRemoteTunnelAccess() {}, messageEditor: () => null,
-    transcriptEventTypes: new Set(), renderTranscriptEvent: () => makeNode("div"),
-    renderActivityErrorItem: () => makeNode("div"), renderImageViewItem: () => makeNode("div"),
-    renderSkillReadItem: () => makeNode("div"), skillReadInfo: () => null,
-    isSubagentItem: () => false, renderSubagentItem: () => makeNode("div"),
-    genericToolPresentation: () => ({ icon: "tools", description: "工具" }),
-    commandText: () => "", renderToolOutput() {}, textContent: item => item?.text || "",
-    userMessageSkillOptions: () => ({}),
-    userDisplayContent: item => ({ text: item.displayText ?? "", questionReplies: null }),
-    claudeQuestionReplies: () => null, renderClaudeQuestionReply: () => makeNode("div"),
-    renderQuestionReplyPairs() {},
-    isMentionOwnedByWorkspaceQuotes: () => false,
-    isMentionOwnedByInlineFileMentions: () => false,
+      "ui/icons.js": { icon: name => makeNode("span", `ui-icon icon-${name}`) },
+      "core/actions.js": { messageEditor: () => null },
+      "core/pane-registry.js": {
+        readMainSessionState: () => ({ selectedId: "t-4layer", thread: { cwd: "" } }),
+      },
+      "features/conversation/stream-pacer.js": {
+        syncStreamText: (_k, t) => ({ text: t, streaming: false }),
+      },
+      "features/conversation/transcript-events.js": { transcriptEventTypes: new Set() },
+      "features/conversation/turn-error.js": {
+        appendLinkedText: noop,
+        renderActivityErrorItem: () => makeNode("div"),
+      },
+      "features/messages/item-presentation.js": {
+        genericToolPresentation: () => ({ icon: "tools", description: "工具" }),
+        reconcileChildren(parent, children) { parent.replaceChildren(...children); },
+        renderTranscriptEvent: () => makeNode("div"),
+      },
+      "features/messages/media.js": {
+        messageImage: (asset, alt, src) => makeNode("button", "message-image-link", `${alt}:${src}`),
+        renderImageViewItem: () => makeNode("div"),
+        setMarkdown(node, text) { node.textContent = text; },
+      },
+      "features/messages/message-edit.js": { editingMessage: null },
+      "features/messages/question-reply.js": {
+        claudeQuestionReplies: () => null,
+        renderClaudeQuestionReply: () => makeNode("div"),
+        renderQuestionReplyPairs: noop,
+      },
+      "features/composer/file-mentions.js": {
+        isMentionOwnedByInlineFileMentions: () => false,
+      },
+      "features/quotes/model.js": {
+        isMentionOwnedByWorkspaceQuotes: () => false,
+        splitQuotesByPlacement: quotes => ({ topQuotes: quotes || [], inlineQuotes: [] }),
+      },
+      "features/quotes/render.js": {
+        renderMessageQuotesBar: () => makeNode("div", "message-quotes-bar"),
+      },
+      "features/messages/subagents.js": {
+        isSubagentItem: () => false,
+        renderSubagentItem: () => makeNode("div"),
+      },
+      "features/messages/tool-info.js": {
+        commandText: () => "",
+        renderSkillReadItem: () => makeNode("div"),
+        skillReadInfo: () => null,
+      },
+      "features/messages/tool-output.js": { renderToolOutput: noop },
+      "features/messages/user-content.js": {
+        textContent: item => item?.text || "",
+        userDisplayContent: item => ({ text: item.displayText ?? "", questionReplies: null }),
+        userMessageSkillOptions: () => ({}),
+      },
+    },
   });
-  rawVm.runInContext(source.moduleText("features/messages/items.js"), ctx);
+  const itemsMod = await itemsLoader.importModule("features/messages/items.js");
 
   // 1) 四层齐全：图片 → 文件 → 引用 → 会话
-  const fullNode = ctx.renderItem({
+  const fullNode = itemsMod.renderItem({
     id: "u-1",
     type: "userMessage",
     displayText: "核对四层结构",
@@ -3149,7 +4552,7 @@ test("已发送用户消息按「图片 → 文件 → 引用 → 会话」四�
   assert.ok(fullNode.children[1].children.every(c => c.className === "message-file-attachment"));
 
   // 2) 空层省略：仅文件 + 会话时不渲染空的 .user-attachments
-  const fileOnlyNode = ctx.renderItem({
+  const fileOnlyNode = itemsMod.renderItem({
     id: "u-2",
     type: "userMessage",
     displayText: "仅文件消息",
@@ -3161,6 +4564,7 @@ test("已发送用户消息按「图片 → 文件 → 引用 → 会话」四�
     ["user-file-attachments", "user-bubble markdown"],
     "无图片时应省略图片层，仅保留文件层与会话气泡"
   );
+  itemsLoader.dispose();
 
   // 3) CSS 契约：.user-file-attachments 独立单行横向滚动，.message-file-attachment 桌面 200px / 手机 168px 允许窄屏省略收缩，且不覆写彩色格式图标
   const sheet = loadHarnessCss();
@@ -3186,47 +4590,36 @@ test("已发送用户消息按「图片 → 文件 → 引用 → 会话」四�
   assert.equal(sheet.hasDeclaration(".message-file-attachment", "max-width", /^min\(100%,\s*168px\)$/, { media: "max-width: 760px" }), true);
 
   // 4) 文件与文件夹附件图标按格式对齐 ui/file-icons.js（.mp4 / .wav / .xlsx / 文件夹）
-  const attachmentsMod = await import("../../assets/harness/attachments.js");
-  const origDoc = globalThis.document;
-  globalThis.document = {
-    createElement: tag => {
-      const attrs = new Map();
-      const props = new Map();
-      const el = makeNode(tag, "");
-      el.setAttribute = (k, v) => attrs.set(k, String(v));
-      el.getAttribute = k => attrs.get(k) ?? null;
-      el.style = { setProperty: (k, v) => props.set(k, String(v)), getPropertyValue: k => props.get(k) ?? "" };
-      el.append = (...xs) => { el.children.push(...xs); };
-      return el;
+  const attLoader = createHarnessModuleLoader({
+    globals: {
+      document: {
+        createElement: tag => makeEl(tag, ""),
+      },
     },
-  };
-  try {
-    const mp4Chip = attachmentsMod.renderMessageFileAttachment({ type: "mention", kind: "file", name: "下载.mp4" });
-    const wavChip = attachmentsMod.renderMessageFileAttachment({ type: "mention", kind: "file", name: "audio.wav" });
-    const xlsxChip = attachmentsMod.renderMessageFileAttachment({ type: "mention", kind: "file", name: "月度汇报.xlsx" });
-    const folderChip = attachmentsMod.renderMessageFileAttachment({ type: "mention", kind: "folder", name: "logs-archive" });
-    assert.equal(mp4Chip.children[0].getAttribute("data-file-icon"), "video");
-    assert.equal(wavChip.children[0].getAttribute("data-file-icon"), "audio");
-    assert.equal(xlsxChip.children[0].getAttribute("data-file-icon"), "spreadsheet");
-    assert.equal(folderChip.children[0].getAttribute("data-file-icon"), "folder");
-    assert.ok(xlsxChip.children[0].classList.contains("workspace-file-icon"));
-    const queued = attachmentsMod.renderQueuedMessageAttachments({
-      context: { fileAttachments: [{ kind: "file", name: "月度汇报.xlsx" }] },
-    });
-    assert.equal(queued.children[0].children[0].getAttribute("data-file-icon"), "spreadsheet");
-  } finally {
-    globalThis.document = origDoc;
-  }
+  });
+  const attachmentsMod = await attLoader.importModule("attachments.js");
+  const mp4Chip = attachmentsMod.renderMessageFileAttachment({ type: "mention", kind: "file", name: "下载.mp4" });
+  const wavChip = attachmentsMod.renderMessageFileAttachment({ type: "mention", kind: "file", name: "audio.wav" });
+  const xlsxChip = attachmentsMod.renderMessageFileAttachment({ type: "mention", kind: "file", name: "月度汇报.xlsx" });
+  const folderChip = attachmentsMod.renderMessageFileAttachment({ type: "mention", kind: "folder", name: "logs-archive" });
+  assert.equal(mp4Chip.children[0].getAttribute("data-file-icon"), "video");
+  assert.equal(wavChip.children[0].getAttribute("data-file-icon"), "audio");
+  assert.equal(xlsxChip.children[0].getAttribute("data-file-icon"), "spreadsheet");
+  assert.equal(folderChip.children[0].getAttribute("data-file-icon"), "folder");
+  assert.ok(xlsxChip.children[0].classList.contains("workspace-file-icon"));
+  const queued = attachmentsMod.renderQueuedMessageAttachments({
+    context: { fileAttachments: [{ kind: "file", name: "月度汇报.xlsx" }] },
+  });
+  assert.equal(queued.children[0].children[0].getAttribute("data-file-icon"), "spreadsheet");
 });
 
 
 test("手机端进入设置页与返回过渡期间底层原页面保持可见、叠层顺序正确且背景图不透字", async () => {
   const sheet = loadHarnessCss();
-  const [applySrc, dialogSrc, loginSrc, source] = await Promise.all([
-    readFile(new URL("../../assets/harness/features/appearance/apply.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/features/appearance/dialog.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/features/session/login.js", import.meta.url), "utf8"),
-    loadHarnessAppSource(),
+  const [applySrc, dialogSrc, loginSrc] = await Promise.all([
+    readHarnessAsset("features/appearance/apply.js"),
+    readHarnessAsset("features/appearance/dialog.js"),
+    readHarnessAsset("features/session/login.js"),
   ]);
 
   // 1) CSS 网格叠放、层级高于侧栏且低于浮层菜单、背景图不透明阻隔与镜像层契约
@@ -3251,72 +4644,6 @@ test("手机端进入设置页与返回过渡期间底层原页面保持可见�
 
   // 2) 运行时状态机：手机端进设置页滑入期间 workspace 保持可见（inert），animationend 后再隐藏；
   //    返回开始（onBeforeBack）立即复显 workspace 并广播一次 onConversationVisibility(true)，onBack 结束后解锁且不重复广播。
-  const makeEl = (tag, className = "") => {
-    const attrs = new Map();
-    const listeners = new Map();
-    const el = {
-      tagName: tag.toUpperCase(),
-      className,
-      children: [],
-      dataset: {},
-      hidden: false,
-      inert: false,
-      parentNode: null,
-      classList: {
-        toggle(name, force) {
-          const set = new Set(el.className.split(/\s+/).filter(Boolean));
-          const next = force === undefined ? !set.has(name) : Boolean(force);
-          if (next) set.add(name); else set.delete(name);
-          el.className = [...set].join(" ");
-        },
-        add(name) { el.classList.toggle(name, true); },
-      },
-      setAttribute(k, v) { attrs.set(k, String(v)); },
-      removeAttribute(k) { attrs.delete(k); },
-      getAttribute(k) { return attrs.get(k); },
-      append(...nodes) {
-        for (const n of nodes) {
-          if (!n) continue;
-          if (n.parentNode) n.parentNode.children = n.parentNode.children.filter(c => c !== n);
-          n.parentNode = el;
-          el.children.push(n);
-        }
-      },
-      prepend(...nodes) {
-        for (const n of nodes.reverse()) {
-          if (!n) continue;
-          if (n.parentNode) n.parentNode.children = n.parentNode.children.filter(c => c !== n);
-          n.parentNode = el;
-          el.children.unshift(n);
-        }
-      },
-      replaceChildren(...nodes) {
-        for (const c of el.children) c.parentNode = null;
-        el.children = [];
-        el.append(...nodes);
-      },
-      before() {},
-      remove() {
-        if (el.parentNode) {
-          el.parentNode.children = el.parentNode.children.filter(c => c !== el);
-          el.parentNode = null;
-        }
-      },
-      contains(target) { return target === el || el.children.some(c => c.contains?.(target)); },
-      querySelector(sel) { return sel === "#session-sidebar" ? sidebar : null; },
-      focus() {},
-      addEventListener(type, fn) {
-        if (!listeners.has(type)) listeners.set(type, new Set());
-        listeners.get(type).add(fn);
-      },
-      removeEventListener(type, fn) { listeners.get(type)?.delete(fn); },
-      dispatch(type, event) {
-        for (const fn of [...(listeners.get(type) || [])]) fn(event);
-      },
-    };
-    return el;
-  };
-
   const sidebar = makeEl("aside", "sidebar");
   sidebar.id = "session-sidebar";
   const workspace = makeEl("div", "workspace");
@@ -3325,52 +4652,71 @@ test("手机端进入设置页与返回过渡期间底层原页面保持可见�
   const openedSettings = [];
   const timers = new Map();
   let nextTimerId = 1;
-  const ctx = rawVm.createContext({
-    document: { activeElement: null },
-    session: { transport: "remote", capabilities: {} },
-    isAndroidContainer: () => false,
-    matchMedia: query => ({
-      matches: !query.includes("prefers-reduced-motion"),
-      addEventListener() {},
-      removeEventListener() {},
-    }),
-    element: (tag, cls = "", text = "") => { const n = makeEl(tag, cls); n.textContent = text; return n; },
-    button: (text, title, action, cls = "") => { const n = makeEl("button", cls); n.textContent = text; n.title = title; n.action = action; return n; },
-    icon: name => makeEl("span", `ui-icon icon-${name}`),
-    closePopup() {}, openPopup() {}, togglePopup() {},
-    cancelAllQuestionAutoAdvance() {}, closeAllApprovalDeckOverlays() {}, restoreAllComposerFocusApprovalDecks() {},
-    mountDesktopUpdateControl: () => () => {},
-    requestAnimationFrame: fn => fn(),
-    setTimeout: fn => { const id = nextTimerId++; timers.set(id, fn); return id; },
-    clearTimeout: id => { timers.delete(id); },
+
+  const navLoader = createHarnessModuleLoader({
+    globals: {
+      document: { activeElement: null },
+      matchMedia: query => ({
+        matches: !query.includes("prefers-reduced-motion"),
+        addEventListener: noop,
+        removeEventListener: noop,
+      }),
+      requestAnimationFrame: fn => fn(),
+      setTimeout: fn => { const id = nextTimerId++; timers.set(id, fn); return id; },
+      clearTimeout: id => { timers.delete(id); },
+    },
+    mocks: {
+      "ui/dom.js": {
+        $: () => null,
+        element: (tag, cls = "", text = "") => makeEl(tag, cls, text),
+        button: (text, title, action, cls = "") => {
+          const n = makeEl("button", cls, text);
+          n.title = title;
+          n.action = action;
+          return n;
+        },
+      },
+      "ui/icons.js": { icon: name => makeEl("span", `ui-icon icon-${name}`) },
+      "ui/popup.js": { closePopup: noop, openPopup: noop, togglePopup: noop },
+      "diagnostics.js": { recordDiagnostic: noop },
+      "core/lazy-page.js": {
+        loadDeferredModule: async () => ({ mountDesktopUpdateControl: () => noop }),
+      },
+      "platform.js": { isAndroidContainer: () => false },
+      "features/approval-deck.js": {
+        cancelAllQuestionAutoAdvance: noop,
+        closeAllApprovalDeckOverlays: noop,
+        restoreAllComposerFocusApprovalDecks: noop,
+      },
+    },
+  });
+  const navCoreState = await navLoader.importModule("core/state.js");
+  navCoreState.setSession({ transport: "remote", capabilities: {} });
+  const navMod = await navLoader.importModule("features/main-navigation.js");
+  registerCleanup(() => navMod.disposeMainNavigation());
+
+  const nav = navMod.mountMainNavigation({
     workspace,
-    onConversationVisibility: visible => visibilityEvents.push(visible),
     openSettings: (host, hooks) => {
       const rec = { host, ...hooks, disposed: false };
       openedSettings.push(rec);
       return () => { rec.disposed = true; };
     },
-    openScheduledTasks: () => () => {},
-    openRemoteAccess: () => () => {},
-    logout: () => {},
+    openScheduledTasks: () => noop,
+    openRemoteAccess: () => noop,
+    logout: noop,
+    onConversationVisibility: visible => visibilityEvents.push(visible),
   });
-  rawVm.runInContext(
-    source.moduleText("ui/motion.js")
-      + "\n"
-      + source.moduleText("features/main-navigation.js")
-      + "\nglobalThis.nav = mountMainNavigation({ workspace, openSettings, openScheduledTasks, openRemoteAccess, logout, onConversationVisibility });",
-    ctx
-  );
 
   // 进入设置页：滑入动画期间 workspace 仍保持可见（hidden=false, inert=true）
-  ctx.nav.choose("settings");
-  assert.equal(ctx.nav.settingsPage.hidden, false);
+  nav.choose("settings");
+  assert.equal(nav.settingsPage.hidden, false);
   assert.equal(workspace.hidden, false, "手机端滑入设置页期间原页面须保持可见，不得露出空白");
   assert.equal(workspace.inert, true, "滑入期间底层原页面须置 inert 防误触");
   assert.deepEqual(visibilityEvents, [false]);
 
   // 滑入动画结束：才隐藏底层 workspace
-  ctx.nav.settingsPage.dispatch("animationend", { target: ctx.nav.settingsPage, animationName: "related-session-enter" });
+  nav.settingsPage.dispatch("animationend", { target: nav.settingsPage, animationName: "related-session-enter" });
   assert.equal(workspace.hidden, true);
 
   // 触发退出动画前回调（onBeforeBack）：底层 workspace 立刻恢复可见并广播一次复显
@@ -3382,18 +4728,19 @@ test("手机端进入设置页与返回过渡期间底层原页面保持可见�
   // 退出动画完成（onBack）：卸载设置页、隐藏 settingsPage、解锁 workspace 且不重复广播复显
   openedSettings[0].onBack();
   assert.equal(openedSettings[0].disposed, true);
-  assert.equal(ctx.nav.settingsPage.hidden, true);
+  assert.equal(nav.settingsPage.hidden, true);
   assert.equal(workspace.hidden, false);
   assert.equal(workspace.inert, false);
   assert.deepEqual(visibilityEvents, [false, true]);
 
   // 边界场景：入场动画未结束即立即返回，迟到的入场 animationend 不得错误隐藏已复显的 workspace
-  ctx.nav.choose("settings");
+  nav.choose("settings");
   assert.equal(workspace.hidden, false);
   openedSettings[1].onBeforeBack();
-  ctx.nav.settingsPage.dispatch("animationend", { target: ctx.nav.settingsPage, animationName: "related-session-enter" });
+  nav.settingsPage.dispatch("animationend", { target: nav.settingsPage, animationName: "related-session-enter" });
   assert.equal(workspace.hidden, false);
   openedSettings[1].onBack();
   assert.equal(workspace.hidden, false);
   assert.equal(workspace.inert, false);
+  navMod.disposeMainNavigation();
 });
