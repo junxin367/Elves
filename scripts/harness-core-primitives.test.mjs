@@ -5,6 +5,7 @@
 
 import test from "node:test";
 import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 
@@ -795,9 +796,10 @@ test("composer-rules.js：resolveEffectiveSessionSendMode 与 core/action-guards
   );
 
   // evaluateComposerActionGuards 桥接返回与 evaluateComposerGuards 一致
-  const bridged = evaluateComposerActionGuards({ hasThread: true, hasDraft: true });
+  const fixedNowMs = 1_760_000_000_000;
+  const bridged = evaluateComposerActionGuards({ hasThread: true, hasDraft: true, nowMs: fixedNowMs });
   assert.ok(bridged);
-  assert.deepEqual(bridged, evaluateComposerGuards({ hasThread: true, hasDraft: true }));
+  assert.deepEqual(bridged, evaluateComposerGuards({ hasThread: true, hasDraft: true, nowMs: fixedNowMs }));
 });
 
 // ---------------------------------------------------------------------------
@@ -806,7 +808,7 @@ test("composer-rules.js：resolveEffectiveSessionSendMode 与 core/action-guards
 
 test("core/state.js：全部 7 个旧 setter 实时同步 coreStateStore 且严格递增 getCoreStateRevision", async () => {
   // 通过 harness-esm-loader.mjs 加载真实 core/state.js + core/store.js，验证 7 个旧 setter 实时镜像、
-  // 单调 revision 递增、选择订阅与批处理契约（同时旧 VM 辅助由 scripts/harness-source.mjs 显式 setter 表保持兼容）。
+  // 单调 revision 递增、选择订阅与批处理契约。
   await withHarnessMocks(
     {
       "ui/dom.js": { $: () => null }
@@ -3614,12 +3616,23 @@ test("[P2-5] UI-010 四入口 instanceEnabled 三态边界（undefined/null/true
   );
 });
 
-test("[P2-6] scripts/harness-source.mjs：7 个 core/state.js 遗留 setter 同步 syncCoreStateStore，且已有源码声明时不覆盖", async () => {
-  // 遵循 ARCH-006 测试卫生门禁（scripts/harness-test-hygiene.mjs）：禁止在普通单测中新增 harness-source.mjs 导入或 vm 调用，
-  // 通过静态源码契约断言 + core/state.js 真实 ESM syncCoreStateStore 验证 7 个遗留 setter 同步体与 !declaredInCode 守卫。
-  const harnessSourcePath = resolve(import.meta.dirname, "harness-source.mjs");
-  const src = await readFile(harnessSourcePath, "utf8");
+test("[P2-6] core/state.js：遗留 harness-source/VM 夹具已永久删除，7 个导出 setter 实时同步 coreStateStore 与活绑定", async () => {
+  // 1) 确认 ARCH-006 遗留 VM 切片基础设施已彻底从磁盘删除
+  const retiredLegacyFiles = [
+    "harness-source.mjs",
+    "harness-ui-state/shared-core.mjs",
+    "harness-ui-state/shared-harnesses.mjs",
+  ];
+  for (const relPath of retiredLegacyFiles) {
+    assert.equal(
+      existsSync(resolve(import.meta.dirname, relPath)),
+      false,
+      `遗留 VM 切片基础设施 scripts/${relPath} 必须已永久删除`
+    );
+  }
 
+  // 2) 通过原生 ESM Loader 加载真实 core/state.js，依次调用 7 个真实导出 setter，
+  //    断言每次调用均实时同步 coreStateStore、推进 getCoreStateRevision() 7 次，且 getCoreState() 与模块导出活绑定完全一致。
   const expectedCoreSetters = [
     "setSession",
     "setSidebar",
@@ -3627,88 +3640,89 @@ test("[P2-6] scripts/harness-source.mjs：7 个 core/state.js 遗留 setter 同�
     "setBusy",
     "setNativeConnectionVersion",
     "setPageLeaving",
-    "setStopping"
+    "setStopping",
   ];
-  const setMatch = src.match(/const coreStateSyncedSetters = new Set\(\[([\s\S]*?)\]\);/);
-  assert.ok(setMatch, "harness-source.mjs 必须显式声明 coreStateSyncedSetters");
-  for (const setter of expectedCoreSetters) {
-    assert.match(setMatch[1], new RegExp(`"${setter}"`), `coreStateSyncedSetters 必须包含 ${setter}`);
-  }
-  assert.match(
-    src,
-    /const coreStateSetterCode = \(setter, field\) => \{[\s\S]*?syncCoreStateStore\([\s\S]*?\};/,
-    "harness-source.mjs 必须通过 coreStateSetterCode 在注入的遗留 setter 中同步调用 syncCoreStateStore"
-  );
-  assert.match(
-    src,
-    /for \(const \[setter, name\] of setters\) if \(missing\(setter\) && !declaredInCode\(setter\)/,
-    "setters 注入循环必须带 !declaredInCode(setter) 守卫，已有源码声明时不得覆盖"
-  );
-  assert.match(
-    src,
-    /if \(coreStateSyncedSetters\.has\(setter\)\) \{\s*definitions\.push\(coreStateSetterCode\(setter, name\)\);/,
-    "setters 注入循环必须将 7 个 core/state.js 遗留 setter 路由至 coreStateSetterCode"
-  );
-  assert.match(
-    src,
-    /if \(!Object\.hasOwn\(context, name\) && !declaredInCode\(name\)\) \{\s*runInContext\(\s*coreStateSyncedSetters\.has\(name\)\s*\?\s*coreStateSetterCode\(name, field\)/,
-    "回执辅助分支注入 setBusy / setStopping 时同样必须带 !declaredInCode 守卫并复用 coreStateSetterCode"
-  );
 
-  // 同时对 coreStateSetterCode 生成的 7 个函数体执行真实函数逻辑核验（复用真实 core/state.js::syncCoreStateStore）
   await withHarnessMocks(
     { "ui/dom.js": { $: () => null } },
     async loader => {
       const stateMod = await loader.importModule("core/state.js");
-      const metaLog = [];
-      const syncCoreStateStore = (patch, meta) => {
-        metaLog.push(meta);
-        return stateMod.syncCoreStateStore(patch, meta);
-      };
       const startRev = stateMod.getCoreStateRevision();
-      const runner = new Function(
-        "syncCoreStateStore",
-        "onAfterSession",
-        `
-        let session = null, sidebar = null, connected = false, busy = false, nativeConnectionVersion = 0, pageLeaving = false, stopping = false;
-        const coreStateSetterCode = ${src.match(/const coreStateSetterCode = (\([\s\S]*?\n    \});/)[1]};
-        eval(coreStateSetterCode("setSession", "session"));
-        eval(coreStateSetterCode("setSidebar", "sidebar"));
-        eval(coreStateSetterCode("setConnected", "connected"));
-        eval(coreStateSetterCode("setBusy", "busy"));
-        eval(coreStateSetterCode("setNativeConnectionVersion", "nativeConnectionVersion"));
-        eval(coreStateSetterCode("setPageLeaving", "pageLeaving"));
-        eval(coreStateSetterCode("setStopping", "stopping"));
-        setSession({ device: { id: "vm-dev-1", readOnly: true }, serverVersion: "0.26.9", appVersion: "0.26.9-web" });
-        onAfterSession();
-        setSidebar({ projects: [{ id: "p-vm" }], threads: [] });
-        setConnected(true);
-        setBusy(true);
-        setNativeConnectionVersion(42);
-        setPageLeaving(true);
-        setStopping(true);
-        return { session, sidebar, connected, busy, nativeConnectionVersion, pageLeaving, stopping };
-        `
-      );
-      let afterSessionSnap = null;
-      const localVars = runner(syncCoreStateStore, () => {
-        afterSessionSnap = stateMod.getCoreState();
+      const metaLog = [];
+      const revLog = [];
+      const unsub = stateMod.subscribeCoreState((_next, _prev, ctx) => {
+        metaLog.push(ctx.meta);
+        revLog.push(ctx.revision);
       });
-      assert.deepEqual(metaLog, expectedCoreSetters, "7 个生成的遗留 setter 均须同步调用 syncCoreStateStore");
-      assert.equal(stateMod.getCoreStateRevision(), startRev + 7, "7 次状态变更须推进 7 次 coreStateStore revision");
-      assert.equal(localVars.connected, true);
-      assert.equal(localVars.nativeConnectionVersion, 42);
-      assert.equal(afterSessionSnap.deviceId, "vm-dev-1");
-      assert.equal(afterSessionSnap.readOnly, true);
-      assert.equal(afterSessionSnap.serverVersion, "0.26.9");
-      assert.equal(afterSessionSnap.appVersion, "0.26.9-web");
-      const snap = stateMod.getCoreState();
-      assert.deepEqual(snap.sidebar, { projects: [{ id: "p-vm" }], threads: [] });
-      assert.equal(snap.connected, true);
-      assert.equal(snap.busy, true);
-      assert.equal(snap.nativeConnectionVersion, 42);
-      assert.equal(snap.pageLeaving, true);
-      assert.equal(snap.stopping, true);
+      try {
+        const nextSession = {
+          device: { id: "esm-dev-1", readOnly: true },
+          serverVersion: "0.26.9",
+          appVersion: "0.26.9-web",
+        };
+        const nextSidebar = { projects: [{ id: "p-esm" }], threads: [] };
+
+        assert.equal(stateMod.setSession(nextSession), nextSession);
+        assert.equal(stateMod.session, nextSession);
+        assert.equal(stateMod.getCoreStateRevision(), startRev + 1);
+        const afterSessionSnap = stateMod.getCoreState();
+        assert.equal(afterSessionSnap.deviceId, "esm-dev-1");
+        assert.equal(afterSessionSnap.readOnly, true);
+        assert.equal(afterSessionSnap.serverVersion, "0.26.9");
+        assert.equal(afterSessionSnap.appVersion, "0.26.9-web");
+
+        assert.equal(stateMod.setSidebar(nextSidebar), nextSidebar);
+        assert.equal(stateMod.sidebar, nextSidebar);
+        assert.equal(stateMod.getCoreStateRevision(), startRev + 2);
+        assert.deepEqual(stateMod.getCoreState().sidebar, nextSidebar);
+
+        assert.equal(stateMod.setConnected(true), true);
+        assert.equal(stateMod.connected, true);
+        assert.equal(stateMod.getCoreStateRevision(), startRev + 3);
+        assert.equal(stateMod.getCoreState().connected, true);
+
+        assert.equal(stateMod.setBusy(true), true);
+        assert.equal(stateMod.busy, true);
+        assert.equal(stateMod.getCoreStateRevision(), startRev + 4);
+        assert.equal(stateMod.getCoreState().busy, true);
+
+        assert.equal(stateMod.setNativeConnectionVersion(42), 42);
+        assert.equal(stateMod.nativeConnectionVersion, 42);
+        assert.equal(stateMod.getCoreStateRevision(), startRev + 5);
+        assert.equal(stateMod.getCoreState().nativeConnectionVersion, 42);
+
+        assert.equal(stateMod.setPageLeaving(true), true);
+        assert.equal(stateMod.pageLeaving, true);
+        assert.equal(stateMod.getCoreStateRevision(), startRev + 6);
+        assert.equal(stateMod.getCoreState().pageLeaving, true);
+
+        assert.equal(stateMod.setStopping(true), true);
+        assert.equal(stateMod.stopping, true);
+        assert.equal(stateMod.getCoreStateRevision(), startRev + 7);
+        assert.equal(stateMod.getCoreState().stopping, true);
+
+        assert.deepEqual(metaLog, expectedCoreSetters, "7 个真实导出 setter 均须以对应 setter 名实时同步 coreStateStore");
+        assert.deepEqual(
+          revLog,
+          [startRev + 1, startRev + 2, startRev + 3, startRev + 4, startRev + 5, startRev + 6, startRev + 7],
+          "7 次状态变更须逐次推进 7 次 coreStateStore revision"
+        );
+        assert.equal(stateMod.getCoreStateRevision(), startRev + 7, "7 次状态变更须推进 7 次 coreStateStore revision");
+
+        const snap = stateMod.getCoreState();
+        assert.equal(snap.deviceId, stateMod.session.device.id);
+        assert.equal(snap.readOnly, stateMod.session.device.readOnly);
+        assert.equal(snap.serverVersion, stateMod.session.serverVersion);
+        assert.equal(snap.appVersion, stateMod.session.appVersion);
+        assert.deepEqual(snap.sidebar, stateMod.sidebar);
+        assert.equal(snap.connected, stateMod.connected);
+        assert.equal(snap.busy, stateMod.busy);
+        assert.equal(snap.nativeConnectionVersion, stateMod.nativeConnectionVersion);
+        assert.equal(snap.pageLeaving, stateMod.pageLeaving);
+        assert.equal(snap.stopping, stateMod.stopping);
+      } finally {
+        unsub();
+      }
     },
     { globals: { document: { hidden: false } } }
   );

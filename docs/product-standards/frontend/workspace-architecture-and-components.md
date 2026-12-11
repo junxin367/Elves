@@ -179,11 +179,9 @@ Service Worker 安装时下载清单中全部非延后资源；`ui/`、`core/`�
 
 ## 测试约定
 
-- `scripts/harness-source.mjs` 的 `loadHarnessAppSource()` 读取入口与全部模块，提供：
-  - `section(start, end)`：在单个模块内截取源码，`start` 必须且只能出现在一个模块中，`end` 须在同一模块的 `start` 之后，省略 `end` 表示截取到模块末尾；结果去掉 `import`/`export`，可直接放进 `vm` 运行。跨模块的片段要分段截取后拼接。上层动作在 `core/actions.js` 有同名转发函数，标记同时命中实现模块时以实现模块为准；声明迁移到其他模块后，对应截取须改到新模块。
-  - `wireVm(vm)`：运行片段前补齐入口负责的装配，即跨模块 setter、主面板单源只读视图（`readMainSessionState` / `readMainComposerState`）和 `closeAppMenus`。
-  - `moduleText(path)`、`corpus`：单个模块或全部模块的脚本文本，用于源码断言。
-- `scripts/harness-ui-state.test.mjs` 的 `sourceSection()` 即上述 `section()`；Select 组件测试直接导入 `ui/select.js` 的 `createSelectComponent`。
+- 前端单测遵循 ARCH-006 / ARCH-007 零 VM 规范：统一通过 `scripts/harness-esm-loader.mjs`（`createHarnessModuleLoader` / `withHarnessMocks`，基于 Node 22 原生 ESM Loader 与 `module.registerHooks`）直接加载真实 `assets/harness/` 模块，或直接静态 `import` 纯模块（如 `ui/select.js`、`core/action-guards.js`、`core/object-capabilities.js`）；不再使用 `node:vm` 源码切片。
+- 样式静态测试统一经 `scripts/harness-css-helper.mjs` 按真实 `@import` / `@layer` 级联解析，禁止直接读取 `style.css` 或 `styles/*.css` 源码做文本或正则断言。
+- `scripts/harness-test-hygiene.mjs`（接入 `scripts/check-harness-assets.mjs`）已将全仓 VM / `harness-source.mjs` 与 CSS 源码直读棘轮永久锁死为 `{}`，严禁回潮。
 - 远程回归的源码指纹覆盖整个 `assets/harness/`；工作区已删除但尚未提交删除的跟踪文件不计入指纹。
 
 ## 检查清单
@@ -192,6 +190,9 @@ Service Worker 安装时下载清单中全部非延后资源；`ui/`、`core/`�
 
 ```powershell
 node scripts/check-harness-assets.mjs        # 语法、import 目标与具名导出、分层、无循环依赖、modulepreload、各端规则
+node scripts/sync-harness-preloads.mjs --check
+node scripts/check-harness-core-types.mjs
+node --test scripts/harness-test-infra.test.mjs scripts/harness-core-primitives.test.mjs scripts/object-capabilities.test.mjs
 node --test scripts/harness-ui-state.test.mjs
 node --test scripts/session-model.test.mjs scripts/conversation-pane.test.mjs scripts/conversation-pane-dom.test.mjs scripts/conversation-pane-parity.test.mjs scripts/hidden-process.test.mjs
 node --test scripts/workspace-tabs.test.mjs scripts/windows-remote-cache.test.mjs scripts/windows-remote-titlebar.test.mjs scripts/harness-undeclared-names.test.mjs

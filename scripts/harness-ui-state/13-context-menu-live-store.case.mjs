@@ -3805,7 +3805,7 @@ test("新建会话迁移活动归属、已有会话直发立即释放且同步�
       loader.importModule("features/conversation/pending.js"),
       loader.importModule("features/composer/send-state.js"),
       loader.importModule("features/composer/session-send-controller.js"),
-      loader.importModule("features/queue/sent-display.js"),
+      withSendDisplay ? loader.importModule("features/queue/sent-display.js") : Promise.resolve(null),
       loader.importModule("features/queue/queue.js"),
       loader.importModule("features/conversation/receipt-context.js"),
     ]);

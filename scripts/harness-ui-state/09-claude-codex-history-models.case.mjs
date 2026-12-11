@@ -1547,15 +1547,6 @@ async function createExecutionFeedbackHarness(turn) {
       node.dataset.activityKey = `${value.id}:activity`;
       return node;
     },
-    renderTurnPlan: (plan, turnId, expansionId) => {
-      if (!Array.isArray(plan) || !plan.length) return null;
-      const node = new FakeNode("details", "turn-plan-block", "", doc);
-      node.dataset.planScope = "turn";
-      node.dataset.turnId = turnId;
-      node.plan = plan;
-      taskPlans.push({ plan, turnId, expansionId, node });
-      return node;
-    },
   };
 
   const domMod = createDomModule(doc, sel => (sel === "#messages" ? root : undefined));
@@ -1615,19 +1606,6 @@ async function createExecutionFeedbackHarness(turn) {
       },
       "features/composer/send-timing.js": { observeSendTimingMessages: noop },
       "features/conversation/fork.js": { forkAvailable: () => false, forkThread: asyncNoop },
-      "features/conversation/history-state.js": {
-        completedItem: item => item?.remoteItemCompleted === true || Number.isFinite(item?.completedAtMs)
-          || (item?.type === "contextCompaction" && item.completed === true)
-          || ["completed", "failed", "interrupted"].includes(item?.status),
-        historyLoadButton: () => null,
-        legacySentDisplayTurn: () => false,
-        renderTurnPlan: (plan, turnId, expansionId) => hooks.renderTurnPlan(plan, turnId, expansionId),
-        setRecentHistoryPage: noop,
-        threadInlineError: () => null,
-        visibleMessageAnchor: () => null,
-        transcriptEventTypes: new Set(),
-        storedTranscriptEventTypes: new Set(),
-      },
       "features/conversation/live-store.js": {
         cloneTurnsMap: turns => new Map(turns || []),
         getLiveThreadStore: () => null,
@@ -1745,6 +1723,7 @@ async function createExecutionFeedbackHarness(turn) {
     get renderedItems() { return state.renderedItems; },
     get renderedTurns() { return state.renderedTurns; },
     get renderedActivities() { return state.renderedActivities; },
+    turnPlanNodes: new Map(),
     get historyCursor() { return state.historyCursor; },
     get historyError() { return state.historyError; },
     get historyInitialized() { return state.historyInitialized; },
@@ -1805,6 +1784,26 @@ async function createExecutionFeedbackHarness(turn) {
       activities.length = 0;
       taskPlans.length = 0;
       historyViewMod.renderMessages(true, pane);
+      const threadPrefix = `${state.selectedId || ""}:`;
+      for (const group of root.children) {
+        const turnId = group?.dataset?.turnId;
+        if (!turnId) continue;
+        const planNode = group.children.find(node => node.className === "turn-plan-block");
+        if (!planNode) continue;
+        let expansionId = turnId;
+        let plan = null;
+        for (const [key, view] of pane.turnPlanNodes.entries()) {
+          if (view.block === planNode) {
+            expansionId = key.startsWith(threadPrefix) ? key.slice(threadPrefix.length) : key;
+            plan = JSON.parse(view.planSignature).map(([status, step]) => ({ step, status }));
+            break;
+          }
+        }
+        planNode.dataset.planScope = "turn";
+        planNode.dataset.turnId = turnId;
+        planNode.plan = plan;
+        taskPlans.push({ plan, turnId, expansionId, node: planNode });
+      }
       return activities;
     },
   };
@@ -3808,6 +3807,7 @@ async function createSessionSendControllerHarness({
         transcriptCache: { get: () => null, remove: noop, clear: noop, takeView: () => null, put: noop },
       },
       "ui/dom.js": domMod,
+      "ui/icons.js": createIconsMock(doc),
       "ui/notice.js": { notice: noop },
       "features/api.js": { api: async () => ({ ok: true }), operationErrorState: () => null, promoteReadPriority: noop, receiptResultState: () => null },
       "features/approval-state.js": createApprovalStateMock(),
@@ -3853,16 +3853,6 @@ async function createSessionSendControllerHarness({
       "features/composer/send-state.js": createSendStateMock(),
       "features/composer/send-timing.js": createSendTimingMock(),
       "features/conversation/compaction.js": createCompactionMock(),
-      "features/conversation/history-state.js": {
-        clearAllThreadInlineErrors: noop,
-        clearThreadInlineError: noop,
-        completedItem: item => item?.remoteItemCompleted === true || Number.isFinite(item?.completedAtMs)
-          || (item?.type === "contextCompaction" && item.completed === true)
-          || ["completed", "failed", "interrupted"].includes(item?.status),
-        setThreadInlineError: noop,
-        storedTranscriptEventTypes: new Set(),
-        transcriptEventTypes: new Set(),
-      },
       "features/conversation/pending-state.js": {
         acceptedSendItem: () => null,
         confirmPendingSend: asyncNoop,
@@ -4114,13 +4104,10 @@ test("后台任务只渲染原生续跑，失败与旧缓存均不切断原回�
 test("迟到的工具完成回执不能撤回已核实的后台终态或跨任务覆盖", async () => {
   await withHarnessMocks(
     {
-      "features/conversation/history-state.js": {
-        completedItem: item => item?.remoteItemCompleted === true || Number.isFinite(item?.completedAtMs)
-          || (item?.type === "contextCompaction" && item.completed === true)
-          || ["completed", "failed", "interrupted"].includes(item?.status),
-        storedTranscriptEventTypes: new Set(),
-        transcriptEventTypes: new Set(),
-      },
+      "ui/dom.js": { $: () => null, button: noop, element: noop },
+      "ui/icons.js": { icon: noop },
+      "core/pane-registry.js": createPaneRegistryMock(),
+      "features/session/capabilities.js": { isActiveThread: () => false, privateInputScope: () => "" },
       "features/messages/media-state.js": {
         messageImageMediaReads: new WeakMap(),
         rememberMessageImageMedia: noop,

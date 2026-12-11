@@ -35,7 +35,6 @@ function requireTypeScript(explicitPackageJson = "") {
 
 // 基础设施与门禁脚本白名单（相对于仓库根目录的 POSIX 路径）
 export const HYGIENE_INFRA_WHITELIST = new Set([
-  "scripts/harness-source.mjs",
   "scripts/harness-css-helper.mjs",
   "scripts/harness-esm-loader.mjs",
   "scripts/harness-test-hygiene.mjs",
@@ -46,15 +45,11 @@ export const HYGIENE_INFRA_WHITELIST = new Set([
   "scripts/harness-undeclared-names.mjs",
 ]);
 
-// 既有 harness-source.mjs 导入与 vm.runInContext / vm.createContext 调用上限基线（P0-B 分批清零，不得新增或上涨；
-// 全仓独立 scripts/*.test.mjs 已 100% 清零移除，目前仅余 scripts/harness-ui-state/* 5 个历史文件待最后清零）
-export const LEGACY_VM_AND_HARNESS_SOURCE_CEILINGS = Object.freeze({
-  "scripts/harness-ui-state/03-files-subagents-filters.case.mjs": 93,
-  "scripts/harness-ui-state/19-scroll-install-focus-catalog.case.mjs": 85,
-  "scripts/harness-ui-state/20-theme-session-isolation-mobile.case.mjs": 96,
-  "scripts/harness-ui-state/shared-core.mjs": 16,
-  "scripts/harness-ui-state/shared-harnesses.mjs": 68,
-});
+// 既有 harness-source.mjs 导入与 vm.runInContext / vm.createContext 调用上限基线：
+// 全仓 32 个独立测试与 20 个 harness-ui-state/*.case.mjs 均已 100% 迁至原生 ESM，
+// 且 harness-source.mjs 与共享 VM 夹具已永久删除；
+// 永久锁死为空对象，严禁任何测试脚本回潮引入 harness-source.mjs 或 vm.runInContext / vm.createContext。
+export const LEGACY_VM_AND_HARNESS_SOURCE_CEILINGS = Object.freeze({});
 
 // 既有直接读取 style.css / styles/*.css 源码做文本/正则断言的上限基线：
 // 全仓 26 个文件（96 处直接读取）已在 ARCH-006 P0-A + ARCH-007 彻底清零；

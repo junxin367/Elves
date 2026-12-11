@@ -3,7 +3,7 @@
 
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -19,6 +19,7 @@ import {
   checkTestHygiene,
   checkTestHygieneEntries,
   countTestHygieneDebt,
+  HYGIENE_INFRA_WHITELIST,
   LEGACY_DIRECT_STYLE_CSS_READ_CEILINGS,
   LEGACY_VM_AND_HARNESS_SOURCE_CEILINGS,
   stripJsComments,
@@ -466,11 +467,23 @@ test("harness-css-helper：真实解析 assets/harness/style.css（5000+ 行）�
 // 3. harness-test-hygiene.mjs 防回归门禁测试
 // ---------------------------------------------------------------------------
 
-test("harness-test-hygiene：当前仓库基线零错误，CSS 源码直接读取基线已清零", () => {
+test("harness-test-hygiene：当前仓库基线零错误，VM/harness-source 与 CSS 源码直接读取基线均已清零", () => {
   const errors = checkTestHygiene(REPO_ROOT);
   assert.deepEqual(errors, [], `当前仓库应当通过测试卫生门禁，实得错误：\n${errors.join("\n")}`);
-  assert.ok(Object.keys(LEGACY_VM_AND_HARNESS_SOURCE_CEILINGS).length > 0);
+  assert.equal(Object.keys(LEGACY_VM_AND_HARNESS_SOURCE_CEILINGS).length, 0, "全仓 harness-source.mjs 与 VM 测试棘轮基线必须保持清零");
   assert.equal(Object.keys(LEGACY_DIRECT_STYLE_CSS_READ_CEILINGS).length, 0, "全仓 style.css 直接读取棘轮基线必须保持清零");
+  assert.equal(HYGIENE_INFRA_WHITELIST.has("scripts/harness-source.mjs"), false, "已退役的 scripts/harness-source.mjs 不得继续留在门禁白名单");
+  for (const retiredRelPath of [
+    "scripts/harness-source.mjs",
+    "scripts/harness-ui-state/shared-core.mjs",
+    "scripts/harness-ui-state/shared-harnesses.mjs",
+  ]) {
+    assert.equal(
+      existsSync(resolve(REPO_ROOT, retiredRelPath)),
+      false,
+      `已退役的遗留 VM 切片文件 ${retiredRelPath} 不得重新出现在磁盘`
+    );
+  }
 });
 
 test("harness-test-hygiene：拦截新增 harness-source.mjs / vm.runInContext / vm.createContext 与直接读取 style.css，放行合法夹具与渐进清零", () => {
@@ -485,6 +498,7 @@ test("harness-test-hygiene：拦截新增 harness-source.mjs / vm.runInContext /
       const css = await readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8");
       const css2 = fs.readFileSync(path.join(root, "assets/harness/style.css"), "utf8");
     `],
+    ["scripts/harness-source.mjs", 'vm.runInContext("1 + 1", ctx);'],
     // 合法文件：浏览器夹具 <link rel="stylesheet" href="/style.css">、DOM style.cssText、纯注释提及不得误报
     ["scripts/new-clean-browser.test.mjs", `
       // 注释说明：禁止再使用 harness-source.mjs、vm.runInContext() 或 readFile("style.css")
@@ -496,9 +510,10 @@ test("harness-test-hygiene：拦截新增 harness-source.mjs / vm.runInContext /
     `],
   ]);
 
-  assert.equal(violations.length, 2, `应精确报告 2 个违规文件，实得：${violations.join(" | ")}`);
+  assert.equal(violations.length, 3, `应精确报告 3 个违规文件，实得：${violations.join(" | ")}`);
   assert.match(violations[0], /scripts\/new-bad-vm\.test\.mjs.*harness-esm-loader\.mjs/);
   assert.match(violations[1], /scripts\/new-bad-css\.test\.mjs.*harness-css-helper\.mjs/);
+  assert.match(violations[2], /scripts\/harness-source\.mjs.*harness-esm-loader\.mjs/);
 
   // 2) 棘轮规则验证：登记文件低于上限通过，超过上限拦截
   const ratchetCheckPass = checkTestHygieneEntries(

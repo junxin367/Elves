@@ -3611,6 +3611,10 @@ test("另一窗口结束队列编辑时直接清理编辑记录且不生成冲�
   assert.equal(draftsMod.failedInputRecoveries.size, 0);
   assert.equal(prompt.value, "另一窗口的新普通草稿");
   assert.equal(queueStateMod.editingQueuedMessage, null);
+  assert.equal(draftsMod.drafts.has("main"), false, "不能用旧 backup 覆盖其他窗口的新草稿");
+  assert.equal(draftsMod.drafts.size, 0, "普通草稿表不得被旧 backup 写入");
+  assert.equal(draftsMod.skillDrafts.size, 0, "Skill 草稿表不得被旧 backup 写入");
+  assert.equal(draftsMod.attachmentDrafts.size, 0, "附件草稿表不得被旧 backup 写入");
 });
 
 
