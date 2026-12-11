@@ -160,7 +160,10 @@ pub fn import_legacy_session_json_with_threshold(
         }
 
         // 重导缩容时清理尾部残留旧轮次及旧 Blob，并同步将尾部旧轮账本标记为非活跃分支：
-        // 保留被裁尾轮的历史真实总消费（total 不缩水），同时让 latest_turn 精准指向当前存活最新轮。
+        // 须在 prune_turns_from 之前归档 turn_seq >= next_turn_seq 的共享粗粒度主键行
+        // legacy-turn-{seq}-usage（保留原 turn_id 标签），防止已退役历史行继续占用共享主键，
+        // 避免后续推进同序号新轮时覆写丢账；同时保留历史真实总消费并让 latest_turn 指向当前存活最新轮。
+        archive_coarse_turn_entries_from(tx, &meta.session_id, next_turn_seq)?;
         prune_turns_from(tx, &meta.session_id, next_turn_seq)?;
         mark_branch_inactive(tx, &meta.session_id, next_turn_seq)?;
 
@@ -227,10 +230,12 @@ pub fn import_legacy_session_json_with_threshold(
 /// 同步单轮 Token 账本：
 /// - 单轮内优先采用细粒度 `_metricsRequests` / `spentRequests`，命中时不再写入粗粒度 `legacy-turn-{seq}-usage`，
 ///   彻底避免同轮 2x 双算；
-/// - 同轮重导口径从粗粒度升级为细粒度时，删除旧粗粒度合成行 `legacy-turn-{seq}-usage`；
+/// - 同轮重导口径从粗粒度升级为细粒度时，仅删除当前活跃（`active_branch != 0`）的粗粒度合成行，
+///   绝不物理删除 `active_branch == 0` 的已退役历史消费记录；
 /// - 同轮重导口径从细粒度退回粗粒度时，保留既有活跃细粒度真实请求明细，避免叠加双算与伪造覆盖；
-/// - 当该 `turn_seq` 被全新 `turn_id` 替换时，将旧轮活跃账本标记为 `active_branch = 0`（若旧轮也是粗粒度
-///   则先归档改名防止被新轮主键覆写），既保留历史真实总消费，又让 `latest_turn` 精准指向当前存活轮次。
+/// - 当该 `turn_seq` 被新轮替换（无论新轮是粗粒度、细粒度还是无 usage）或写入新粗粒度行前库中已存在
+///   不同轮 / `active_branch == 0` 的同名行时，一律先归档改名释放共享主键 `legacy-turn-{seq}-usage`，
+///   既保留历史真实总消费，又让 `latest_turn` 精准指向当前存活轮次。
 #[allow(clippy::too_many_arguments)]
 fn sync_turn_token_usage(
     tx: &Connection,
@@ -276,8 +281,27 @@ fn sync_turn_token_usage(
 
     if !fine_entries.is_empty() {
         if same_turn {
-            // 同轮从粗粒度升级为细粒度：清理粗粒度合成行，杜绝同轮 2x 双算。
+            // 同轮从粗粒度升级为细粒度：仅清理当前活跃粗粒度合成行，绝不删除 active_branch == 0 的历史消费。
             delete_token_entry(tx, session_id, &coarse_entry_id)?;
+            // 若旧库在同主键下残留 active_branch == 0 的历史退役行，顺手归档改名释放共享主键。
+            if load_token_entry_active_branch(tx, session_id, &coarse_entry_id)? == Some(false) {
+                archive_coarse_turn_entry_if_present(
+                    tx,
+                    session_id,
+                    turn_seq,
+                    None,
+                    &coarse_entry_id,
+                )?;
+            }
+        } else {
+            // 旧轮被细粒度新轮替换：立即归档既有粗粒度行，绝不让已退役历史行继续占用共享主键。
+            archive_coarse_turn_entry_if_present(
+                tx,
+                session_id,
+                turn_seq,
+                prev_turn_id,
+                &coarse_entry_id,
+            )?;
         }
         // 将该轮此前活跃行先标为非活跃；本次仍在列的细粒度条目随后会通过 upsert 恢复为活跃，
         // 不再属于本轮的旧分支/旧请求则保留在历史总消费中且不污染 latest_turn。
@@ -312,21 +336,37 @@ fn sync_turn_token_usage(
             // 同轮此前已具备细粒度真实请求明细，重导若退回粗粒度则保留细粒度口径，绝不叠加 2x 双算。
             return Ok((true, 0));
         }
-        if !same_turn && let Some(old_turn_id) = prev_turn_id {
+        // 写入新的粗粒度行 legacy-turn-{seq}-usage 前，只要库中已存在同名行且满足
+        // `!same_turn` 或既有行 `active_branch == 0`，一律无条件先归档改名，防止覆写已退役历史消费。
+        if let Some(existing_active) =
+            load_token_entry_active_branch(tx, session_id, &coarse_entry_id)?
+            && (!same_turn || !existing_active)
+        {
+            let archive_turn_id = if same_turn { None } else { prev_turn_id };
             archive_coarse_turn_entry_if_present(
                 tx,
                 session_id,
                 turn_seq,
-                old_turn_id,
+                archive_turn_id,
                 &coarse_entry_id,
             )?;
+        }
+        if !same_turn {
             deactivate_turn_ledger(tx, session_id, turn_seq)?;
         }
         upsert_token_entry(tx, &entry)?;
         return Ok((true, 1));
     }
 
-    if !same_turn && prev_turn_id.is_some() {
+    if !same_turn {
+        // 旧轮被无 usage 新轮替换时，同步归档既有粗粒度行释放共享主键，避免后续同轮补齐 usage 时覆写历史账本。
+        archive_coarse_turn_entry_if_present(
+            tx,
+            session_id,
+            turn_seq,
+            prev_turn_id,
+            &coarse_entry_id,
+        )?;
         deactivate_turn_ledger(tx, session_id, turn_seq)?;
     }
     Ok((false, 0))
@@ -386,19 +426,95 @@ fn has_active_fine_entries_for_turn(
     Ok(exists != 0)
 }
 
+/// 仅删除处于当前活跃分支（`active_branch != 0`）的合成账本条目（如顶层兜底行或同轮粗→细升级前的粗粒度行），
+/// 严禁物理删除 `active_branch == 0` 的已退役历史消费记录。
 fn delete_token_entry(tx: &Connection, session_id: &str, entry_id: &str) -> anyhow::Result<usize> {
     tx.execute(
-        "DELETE FROM session_token_ledger WHERE session_id = ?1 AND entry_id = ?2",
+        "DELETE FROM session_token_ledger
+         WHERE session_id = ?1
+           AND entry_id = ?2
+           AND active_branch != 0",
         params![session_id, entry_id],
     )
     .with_context(|| format!("清理旧粗粒度账本条目失败：session={session_id}, entry={entry_id}"))
+}
+
+fn load_token_entry_active_branch(
+    tx: &Connection,
+    session_id: &str,
+    entry_id: &str,
+) -> anyhow::Result<Option<bool>> {
+    tx.query_row(
+        "SELECT active_branch FROM session_token_ledger
+         WHERE session_id = ?1 AND entry_id = ?2",
+        params![session_id, entry_id],
+        |row| Ok(row.get::<_, i64>(0)? != 0),
+    )
+    .optional()
+    .with_context(|| format!("读取账本条目活跃状态失败：session={session_id}, entry={entry_id}"))
+}
+
+/// 缩容失活前，将 `turn_seq >= from_turn_seq` 范围内所有占用共享粗粒度主键 `legacy-turn-{seq}-usage`
+/// 的既有行统一归档改名并置 `active_branch = 0`，避免已退役记录滞留在共享主键上被后续新轮覆写。
+fn archive_coarse_turn_entries_from(
+    tx: &Connection,
+    session_id: &str,
+    from_turn_seq: i64,
+) -> anyhow::Result<()> {
+    let candidates: Vec<(i64, String, Option<String>)> = {
+        let mut stmt = tx
+            .prepare(
+                "SELECT l.turn_seq, l.entry_id, t.turn_id
+                 FROM session_token_ledger l
+                 LEFT JOIN session_turns t
+                   ON t.session_id = l.session_id
+                  AND t.turn_seq = l.turn_seq
+                 WHERE l.session_id = ?1
+                   AND l.turn_seq IS NOT NULL
+                   AND l.turn_seq >= ?2
+                   AND l.entry_id LIKE 'legacy-turn-%-usage'
+                 ORDER BY l.turn_seq ASC",
+            )
+            .with_context(|| {
+                format!(
+                    "查询缩容尾部粗粒度账本条目失败：session={session_id}, from_turn_seq={from_turn_seq}"
+                )
+            })?;
+        let rows = stmt.query_map(params![session_id, from_turn_seq], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+            ))
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().with_context(|| {
+            format!(
+                "读取缩容尾部粗粒度账本条目失败：session={session_id}, from_turn_seq={from_turn_seq}"
+            )
+        })?
+    };
+
+    for (turn_seq, entry_id, prev_turn_id) in candidates {
+        let expected_coarse_id = format!("legacy-turn-{turn_seq}-usage");
+        if entry_id != expected_coarse_id {
+            continue;
+        }
+        archive_coarse_turn_entry_if_present(
+            tx,
+            session_id,
+            turn_seq,
+            prev_turn_id.as_deref(),
+            &expected_coarse_id,
+        )?;
+    }
+    Ok(())
 }
 
 fn archive_coarse_turn_entry_if_present(
     tx: &Connection,
     session_id: &str,
     turn_seq: i64,
-    prev_turn_id: &str,
+    prev_turn_id: Option<&str>,
     coarse_entry_id: &str,
 ) -> anyhow::Result<()> {
     let exists: i64 = tx
@@ -417,7 +533,11 @@ fn archive_coarse_turn_entry_if_present(
         return Ok(());
     }
 
-    let base_archive_id = format!("legacy-retired-turn-{turn_seq}-{prev_turn_id}-usage");
+    let turn_tag = prev_turn_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("retired");
+    let base_archive_id = format!("legacy-retired-turn-{turn_seq}-{turn_tag}-usage");
     let mut archive_id = base_archive_id.clone();
     let mut suffix = 2usize;
     while tx.query_row(

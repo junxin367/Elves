@@ -823,11 +823,18 @@ fn legacy_import_migrates_all_tables_and_is_idempotent_by_mtime() {
     assert_eq!(partial_proj.total.total_tokens, 3450);
 
     let ledger_after_shrink = store.list_token_entries(sid).expect("读取缩容后账本失败");
+    assert!(
+        ledger_after_shrink
+            .iter()
+            .all(|e| e.entry_id != "legacy-turn-1-usage"),
+        "缩容失活后的第 1 轮粗粒度账本必须归档改名，不得继续占用共享主键 legacy-turn-1-usage"
+    );
     let pruned_turn1 = ledger_after_shrink
         .iter()
-        .find(|e| e.entry_id == "legacy-turn-1-usage")
-        .expect("被裁第 1 轮账本必须保留以守住历史真实总消费");
+        .find(|e| e.entry_id == "legacy-retired-turn-1-legacy-t1-usage")
+        .expect("被裁第 1 轮账本必须归档保留以守住历史真实总消费");
     assert!(!pruned_turn1.active_branch, "被裁第 1 轮必须已置非活跃");
+    assert_eq!(pruned_turn1.total_tokens, 800);
     let replaced_turn0 = ledger_after_shrink
         .iter()
         .find(|e| e.entry_id == "legacy-req-active-req-0")
@@ -1086,6 +1093,412 @@ fn legacy_import_clears_top_level_session_usage_when_upgraded_to_turn_level() {
         "升级后整会话总消费应精准等于 600 + 400 = 1000，绝不 2x 双算为 2000"
     );
     assert_eq!(proj_v2.latest_turn.expect("应有第 1 轮").total_tokens, 400);
+}
+
+#[test]
+fn legacy_import_preserves_pruned_coarse_turn_usage_when_new_turn_reuses_seq() {
+    let store = SessionStore::open_in_memory().expect("打开内存库失败");
+    let sid = "legacy-coarse-prune-then-advance";
+
+    // 步骤 1：2 轮粗粒度（120 + 250 = 370）。
+    let v1 = json!({
+        "model": "gpt-5.4",
+        "turns": [
+            {
+                "id": "t0",
+                "status": "completed",
+                "items": [{ "id": "u0", "type": "userMessage", "content": "第 0 轮" }],
+                "usage": { "inputTokens": 100, "outputTokens": 20, "totalTokens": 120 }
+            },
+            {
+                "id": "t1-old",
+                "status": "completed",
+                "items": [{ "id": "u1", "type": "userMessage", "content": "旧第 1 轮" }],
+                "usage": { "inputTokens": 200, "outputTokens": 50, "totalTokens": 250 }
+            }
+        ]
+    });
+    import_legacy_session_json(store.connection(), &make_meta(sid, Some(1000)), &v1)
+        .expect("v1 导入失败");
+    let proj_v1 = store.project_token_usage(sid).expect("v1 投影失败");
+    assert_eq!(proj_v1.total.total_tokens, 370);
+    assert_eq!(
+        proj_v1.latest_turn.expect("v1 latest_turn").total_tokens,
+        250
+    );
+
+    // 步骤 2：缩容至 1 轮（仅留第 0 轮 120），被裁旧第 1 轮（250）必须归档改名并释放共享主键 legacy-turn-1-usage。
+    let v2_shrunk = json!({
+        "model": "gpt-5.4",
+        "turns": [
+            {
+                "id": "t0",
+                "status": "completed",
+                "items": [{ "id": "u0", "type": "userMessage", "content": "第 0 轮" }],
+                "usage": { "inputTokens": 100, "outputTokens": 20, "totalTokens": 120 }
+            }
+        ]
+    });
+    import_legacy_session_json(store.connection(), &make_meta(sid, Some(2000)), &v2_shrunk)
+        .expect("v2 缩容导入失败");
+    let proj_v2 = store.project_token_usage(sid).expect("v2 投影失败");
+    assert_eq!(proj_v2.total.total_tokens, 370);
+    assert_eq!(
+        proj_v2.latest_turn.expect("v2 latest_turn").total_tokens,
+        120
+    );
+    assert!(
+        store
+            .list_token_entries(sid)
+            .expect("读取 v2 账本失败")
+            .iter()
+            .all(|e| e.entry_id != "legacy-turn-1-usage"),
+        "缩容失活后的旧第 1 轮不得继续占用共享主键 legacy-turn-1-usage"
+    );
+
+    // 步骤 3：新推进第 1 轮（340），历史总消费必须为 120 + 250 + 340 = 710（非 460），latest_turn = 340。
+    let v3_advanced = json!({
+        "model": "gpt-5.4",
+        "turns": [
+            {
+                "id": "t0",
+                "status": "completed",
+                "items": [{ "id": "u0", "type": "userMessage", "content": "第 0 轮" }],
+                "usage": { "inputTokens": 100, "outputTokens": 20, "totalTokens": 120 }
+            },
+            {
+                "id": "t1-new",
+                "status": "completed",
+                "items": [{ "id": "u1-new", "type": "userMessage", "content": "新第 1 轮" }],
+                "usage": { "inputTokens": 280, "outputTokens": 60, "totalTokens": 340 }
+            }
+        ]
+    });
+    import_legacy_session_json(
+        store.connection(),
+        &make_meta(sid, Some(3000)),
+        &v3_advanced,
+    )
+    .expect("v3 推进新第 1 轮导入失败");
+    let proj_v3 = store.project_token_usage(sid).expect("v3 投影失败");
+    assert_eq!(
+        proj_v3.total.total_tokens, 710,
+        "缩容后再推进同序号粗粒度轮次绝不得覆写丢账（应为 710 而非 460）"
+    );
+    assert_eq!(
+        proj_v3.latest_turn.expect("v3 latest_turn").total_tokens,
+        340
+    );
+
+    // 兜底验证：即使库中残留旧版遗留的 active_branch == 0 且无对应 session_turns 的 legacy-turn-2-usage，
+    // 新推进第 2 轮时也会使用 retired 兜底标签无条件归档（不覆盖丢账、不主键冲突）。
+    let mut legacy_orphan = make_ledger_entry(
+        sid,
+        "legacy-turn-2-usage",
+        Some(2),
+        70,
+        20,
+        CoverageStatus::Complete,
+    );
+    legacy_orphan.active_branch = false;
+    store
+        .upsert_token_entry(&legacy_orphan)
+        .expect("注入历史残留失活粗粒度行失败");
+    let v4_with_seq2 = json!({
+        "model": "gpt-5.4",
+        "turns": [
+            {
+                "id": "t0",
+                "status": "completed",
+                "items": [{ "id": "u0", "type": "userMessage", "content": "第 0 轮" }],
+                "usage": { "inputTokens": 100, "outputTokens": 20, "totalTokens": 120 }
+            },
+            {
+                "id": "t1-new",
+                "status": "completed",
+                "items": [{ "id": "u1-new", "type": "userMessage", "content": "新第 1 轮" }],
+                "usage": { "inputTokens": 280, "outputTokens": 60, "totalTokens": 340 }
+            },
+            {
+                "id": "t2-new",
+                "status": "completed",
+                "items": [{ "id": "u2-new", "type": "userMessage", "content": "新第 2 轮" }],
+                "usage": { "inputTokens": 80, "outputTokens": 30, "totalTokens": 110 }
+            }
+        ]
+    });
+    import_legacy_session_json(
+        store.connection(),
+        &make_meta(sid, Some(4000)),
+        &v4_with_seq2,
+    )
+    .expect("v4 推进第 2 轮导入失败");
+    let proj_v4 = store.project_token_usage(sid).expect("v4 投影失败");
+    assert_eq!(proj_v4.total.total_tokens, 910);
+    assert_eq!(
+        proj_v4.latest_turn.expect("v4 latest_turn").total_tokens,
+        110
+    );
+    assert!(
+        store
+            .list_token_entries(sid)
+            .expect("读取 v4 账本失败")
+            .iter()
+            .any(|e| e.entry_id == "legacy-retired-turn-2-retired-usage"
+                && !e.active_branch
+                && e.total_tokens == 90),
+        "无 prev_turn_id 的残留失活行必须经 retired 兜底标签归档保留"
+    );
+}
+
+#[test]
+fn legacy_import_preserves_retired_coarse_turn_across_fine_replacement_and_reimport() {
+    let store = SessionStore::open_in_memory().expect("打开内存库失败");
+    let sid = "legacy-coarse-replaced-by-fine";
+
+    // 步骤 1：粗粒度旧第 0 轮（100）。
+    let v1_old_coarse = json!({
+        "model": "claude-sonnet-4-5",
+        "turns": [
+            {
+                "id": "t0-old",
+                "status": "completed",
+                "items": [{ "id": "u0", "type": "userMessage", "content": "旧第 0 轮" }],
+                "usage": { "inputTokens": 80, "outputTokens": 20, "totalTokens": 100 }
+            }
+        ]
+    });
+    import_legacy_session_json(
+        store.connection(),
+        &make_meta(sid, Some(1000)),
+        &v1_old_coarse,
+    )
+    .expect("v1 导入失败");
+    assert_eq!(
+        store
+            .project_token_usage(sid)
+            .expect("v1 投影失败")
+            .total
+            .total_tokens,
+        100
+    );
+
+    // 步骤 2：细粒度新第 0 轮（r1 = 200）替换旧第 0 轮 -> 旧粗粒度行必须立刻归档释放共享主键。
+    let v2_new_fine = json!({
+        "model": "claude-sonnet-4-5",
+        "turns": [
+            {
+                "id": "t0-new",
+                "status": "completed",
+                "items": [{ "id": "u0-new", "type": "userMessage", "content": "新第 0 轮" }],
+                "_metricsRequests": {
+                    "r1": { "inputTokens": 160, "outputTokens": 40, "totalTokens": 200 }
+                }
+            }
+        ]
+    });
+    import_legacy_session_json(
+        store.connection(),
+        &make_meta(sid, Some(2000)),
+        &v2_new_fine,
+    )
+    .expect("v2 细粒度新轮导入失败");
+    let proj_v2 = store.project_token_usage(sid).expect("v2 投影失败");
+    assert_eq!(proj_v2.total.total_tokens, 300);
+    assert_eq!(
+        proj_v2.latest_turn.expect("v2 latest_turn").total_tokens,
+        200
+    );
+    assert!(
+        store
+            .list_token_entries(sid)
+            .expect("读取 v2 账本失败")
+            .iter()
+            .all(|e| e.entry_id != "legacy-turn-0-usage"),
+        "细粒度新轮替换旧粗粒度轮后，旧行不得继续占用 legacy-turn-0-usage"
+    );
+
+    // 步骤 3：同轮重导细粒度新第 0 轮（r1 = 200, r2 = 50）-> total 必须为 350（100 绝不被物理删除），latest_turn = 250。
+    let v3_reimport_fine = json!({
+        "model": "claude-sonnet-4-5",
+        "turns": [
+            {
+                "id": "t0-new",
+                "status": "completed",
+                "items": [{ "id": "u0-new", "type": "userMessage", "content": "新第 0 轮" }],
+                "_metricsRequests": {
+                    "r1": { "inputTokens": 160, "outputTokens": 40, "totalTokens": 200 },
+                    "r2": { "inputTokens": 40, "outputTokens": 10, "totalTokens": 50 }
+                }
+            }
+        ]
+    });
+    import_legacy_session_json(
+        store.connection(),
+        &make_meta(sid, Some(3000)),
+        &v3_reimport_fine,
+    )
+    .expect("v3 同轮重导细粒度失败");
+    let proj_v3 = store.project_token_usage(sid).expect("v3 投影失败");
+    assert_eq!(
+        proj_v3.total.total_tokens, 350,
+        "同轮重导细粒度新第 0 轮时绝不得物理删除旧轮历史消费 100"
+    );
+    assert_eq!(
+        proj_v3.latest_turn.expect("v3 latest_turn").total_tokens,
+        250
+    );
+
+    // 兜底验证：即使旧库曾在 legacy-turn-0-usage 留下 active_branch == 0 的历史消费行，
+    // 同轮重导细粒度路径的 delete_token_entry 也绝不物理删除 active_branch == 0 记录。
+    let mut legacy_inactive = make_ledger_entry(
+        sid,
+        "legacy-turn-0-usage",
+        Some(0),
+        60,
+        20,
+        CoverageStatus::Complete,
+    );
+    legacy_inactive.active_branch = false;
+    store
+        .upsert_token_entry(&legacy_inactive)
+        .expect("注入历史遗留失活行失败");
+    import_legacy_session_json(
+        store.connection(),
+        &make_meta(sid, Some(4000)),
+        &v3_reimport_fine,
+    )
+    .expect("v4 含残留失活行重导失败");
+    let proj_v4 = store.project_token_usage(sid).expect("v4 投影失败");
+    assert_eq!(
+        proj_v4.total.total_tokens, 430,
+        "delete_token_entry 必须限定 active_branch != 0，绝不删除历史失活行（350 + 80 = 430）"
+    );
+    assert_eq!(
+        proj_v4.latest_turn.expect("v4 latest_turn").total_tokens,
+        250
+    );
+}
+
+#[test]
+fn legacy_import_preserves_retired_coarse_turn_across_no_usage_replacement_and_backfill() {
+    let store = SessionStore::open_in_memory().expect("打开内存库失败");
+    let sid = "legacy-coarse-replaced-by-empty-then-backfill";
+
+    // 步骤 1：粗粒度旧第 0 轮（100）。
+    let v1_old_coarse = json!({
+        "model": "gpt-5.4",
+        "turns": [
+            {
+                "id": "t0-old",
+                "status": "completed",
+                "items": [{ "id": "u0", "type": "userMessage", "content": "旧第 0 轮" }],
+                "usage": { "inputTokens": 80, "outputTokens": 20, "totalTokens": 100 }
+            }
+        ]
+    });
+    import_legacy_session_json(
+        store.connection(),
+        &make_meta(sid, Some(1000)),
+        &v1_old_coarse,
+    )
+    .expect("v1 导入失败");
+
+    // 步骤 2：无 usage 新第 0 轮替换旧第 0 轮 -> 旧粗粒度行必须归档改名并释放共享主键 legacy-turn-0-usage。
+    let v2_no_usage = json!({
+        "model": "gpt-5.4",
+        "turns": [
+            {
+                "id": "t0-new",
+                "status": "completed",
+                "items": [{ "id": "u0-new", "type": "userMessage", "content": "新第 0 轮（暂缺 usage）" }]
+            }
+        ]
+    });
+    import_legacy_session_json(
+        store.connection(),
+        &make_meta(sid, Some(2000)),
+        &v2_no_usage,
+    )
+    .expect("v2 无 usage 新轮导入失败");
+    let proj_v2 = store.project_token_usage(sid).expect("v2 投影失败");
+    assert_eq!(proj_v2.total.total_tokens, 100);
+    assert_eq!(proj_v2.latest_turn, None);
+    assert!(
+        store
+            .list_token_entries(sid)
+            .expect("读取 v2 账本失败")
+            .iter()
+            .all(|e| e.entry_id != "legacy-turn-0-usage"),
+        "无 usage 新轮替换旧粗粒度轮后，旧行不得继续占用 legacy-turn-0-usage"
+    );
+
+    // 步骤 3：同轮补齐粗粒度 usage（200）-> 历史总消费必须为 100 + 200 = 300（非 200），latest_turn = 200。
+    let v3_backfill_coarse = json!({
+        "model": "gpt-5.4",
+        "turns": [
+            {
+                "id": "t0-new",
+                "status": "completed",
+                "items": [{ "id": "u0-new", "type": "userMessage", "content": "新第 0 轮（补齐 usage）" }],
+                "usage": { "inputTokens": 160, "outputTokens": 40, "totalTokens": 200 }
+            }
+        ]
+    });
+    import_legacy_session_json(
+        store.connection(),
+        &make_meta(sid, Some(3000)),
+        &v3_backfill_coarse,
+    )
+    .expect("v3 同轮补齐粗粒度 usage 失败");
+    let proj_v3 = store.project_token_usage(sid).expect("v3 投影失败");
+    assert_eq!(
+        proj_v3.total.total_tokens, 300,
+        "无 usage 新轮同轮补齐粗粒度 usage 时绝不得覆写旧轮历史消费 100（应为 300 而非 200）"
+    );
+    assert_eq!(
+        proj_v3.latest_turn.expect("v3 latest_turn").total_tokens,
+        200
+    );
+
+    // 兜底验证：模拟旧版数据库里已存在同轮且 legacy-turn-0-usage 为 active_branch == 0 的残留历史行，
+    // 同轮写入新粗粒度行前必须无条件先归档再写入，确保旧版升级用户同样零丢账。
+    let sid_legacy_state = "legacy-same-turn-inactive-coarse-backfill";
+    import_legacy_session_json(
+        store.connection(),
+        &make_meta(sid_legacy_state, Some(1000)),
+        &v2_no_usage,
+    )
+    .expect("构造旧版状态无 usage 新轮失败");
+    let mut stuck_inactive = make_ledger_entry(
+        sid_legacy_state,
+        "legacy-turn-0-usage",
+        Some(0),
+        80,
+        20,
+        CoverageStatus::Complete,
+    );
+    stuck_inactive.active_branch = false;
+    store
+        .upsert_token_entry(&stuck_inactive)
+        .expect("注入旧版残留 active_branch=0 粗粒度行失败");
+    import_legacy_session_json(
+        store.connection(),
+        &make_meta(sid_legacy_state, Some(2000)),
+        &v3_backfill_coarse,
+    )
+    .expect("旧版残留状态同轮补齐粗粒度失败");
+    let proj_legacy = store
+        .project_token_usage(sid_legacy_state)
+        .expect("旧版残留状态投影失败");
+    assert_eq!(proj_legacy.total.total_tokens, 300);
+    assert_eq!(
+        proj_legacy
+            .latest_turn
+            .expect("旧版残留状态 latest_turn")
+            .total_tokens,
+        200
+    );
 }
 
 #[test]

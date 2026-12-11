@@ -470,7 +470,7 @@ pub(crate) struct AcpClient {
     next_attach_token: AtomicU64,
     pending: PendingReplies,
     live: Arc<AtomicBool>,
-    /// 外部 `close*` 方法已接管进程退出等待，读帧任务不再抢先发出 `exited_tx = true`。
+    /// 外部 `close*` 方法或 `Drop` 已接管进程退出等待，读帧任务不再抢先发出 `exited_tx = true`、重复触发 WSL 清理或误计发行版退避。
     closing_managed: Arc<AtomicBool>,
     exited_tx: Arc<watch::Sender<bool>>,
     exited_rx: watch::Receiver<bool>,
@@ -491,6 +491,9 @@ pub(crate) struct AcpClient {
 
 impl Drop for AcpClient {
     fn drop(&mut self) {
+        // 与 close() / close_gracefully() / close_idle_for_deletion() 对齐：先置位关闭接管标记，
+        // 避免直接 drop WSL AcpClient 时与 stdout 读帧任务并跑双次 wsl.exe 清理，并在冷启动 abort 时豁免误触发发行版退避。
+        self.closing_managed.store(true, Ordering::Release);
         self.live.store(false, Ordering::Release);
         let writer_task = self
             .writer_task
