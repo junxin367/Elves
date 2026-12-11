@@ -1,11 +1,14 @@
-// Harness 前端测试卫生与防回归静态门禁（ARCH-006 棘轮基线 + ARCH-007 分层样式防回归）：
+// Harness 前端测试卫生与防回归静态门禁（ARCH-006 棘轮基线 + ARCH-007 分层样式防回归 + Node 22 myersDiff OOM 防线）：
 // 1. 严禁新增 scripts/harness-source.mjs 导入或 vm.runInContext / vm.createContext 调用，既有文件不得突破历史上限；
 // 2. 严禁新增直接读取 assets/harness/style.css 或 assets/harness/styles/*.css 源码做文本/正则断言
 //    （真实浏览器夹具中的 <link rel="stylesheet" href="/style.css"> 与 .style.cssText 不受限制），
-//    既有文件不得突破历史上限。后续分批迁移清零时逐步调低并删除对应基线条目。
+//    既有文件不得突破历史上限。后续分批迁移清零时逐步调低并删除对应基线条目；
+// 3. 全仓 scripts/**/*.{mjs,js}（仅豁免 scripts/harness-test-safety.mjs 自身）凡经由任意静态/动态/CJS/builtin 方式导入 node:assert，
+//    均必须顶层静态导入解析至 scripts/harness-test-safety.mjs 或 scripts/harness-esm-loader.mjs 的合法路径，
+//    从全 AST 静态门禁端杜绝 Node 22 AssertionError/myersDiff 在循环模拟 DOM 或超长文本上触发 O(N²) 堆外 OOM。
 
 import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { relative, resolve } from "node:path";
+import { posix, relative, resolve } from "node:path";
 import { loadTypeScript } from "./harness-undeclared-names.mjs";
 
 const DEFAULT_TS_PACKAGE_JSON = resolve(import.meta.dirname, "..", "apps/elves-management/package.json");
@@ -39,6 +42,7 @@ export const HYGIENE_INFRA_WHITELIST = new Set([
   "scripts/harness-esm-loader.mjs",
   "scripts/harness-test-hygiene.mjs",
   "scripts/harness-test-infra.test.mjs",
+  "scripts/harness-test-safety.mjs",
   "scripts/check-harness-assets.mjs",
   "scripts/check-harness-core-types.mjs",
   "scripts/harness-resources.mjs",
@@ -301,9 +305,169 @@ const SHARED_UI_CSS_TARGET_RE = /(?:^|\/)styles\/shared-ui\.css$/;
 
 const FILE_READ_CALL_NAMES = new Set(["readFile", "readFileSync"]);
 const PATH_JOIN_CALL_NAMES = new Set(["join", "resolve"]);
+const SAFE_ASSERT_GUARD_SELF_PATH = "scripts/harness-test-safety.mjs";
+const SAFE_ASSERT_GUARD_TARGETS = new Set([
+  "scripts/harness-test-safety.mjs",
+  "scripts/harness-esm-loader.mjs",
+]);
+const NODE_ASSERT_SPECIFIERS = new Set([
+  "node:assert",
+  "node:assert/strict",
+  "assert",
+  "assert/strict",
+]);
 // 路径模块接收者白名单规则：仅放行 path / posix / win32 / *Path（大小写不敏感，如 nodePath / filePath），
 // 明确排除 Promise / deferred / deferredLists[1] / arr / filePaths 等非路径对象，消除 .resolve/.join 误报。
 const PATH_RECEIVER_RE = /(?:^posix$|^win32$|path$)/i;
+
+function isNodeAssertSpecifier(rawSpec) {
+  if (typeof rawSpec !== "string") return false;
+  const clean = rawSpec.trim().split(/[?#]/)[0];
+  return NODE_ASSERT_SPECIFIERS.has(clean);
+}
+
+// 结合当前文件仓库相对路径严格校验安全守卫静态导入目标，先剥离 ?query / #hash 再经 posix.normalize 精确匹配，
+// 放行合法带查询串路径，拒绝 ./fake/harness-test-safety.mjs 等伪路径或层级错误路径。
+function resolveSafeAssertGuardTarget(currentRelPath, rawSpec) {
+  if (typeof rawSpec !== "string") return null;
+  const cleanSpec = rawSpec.trim().split(/[?#]/)[0];
+  if (!cleanSpec.startsWith("./") && !cleanSpec.startsWith("../")) return null;
+  const normalizedCurrent = normalizeRelPath(currentRelPath);
+  const currentDir = posix.dirname(normalizedCurrent);
+  const resolvedTarget = posix.normalize(posix.join(currentDir, cleanSpec));
+  return SAFE_ASSERT_GUARD_TARGETS.has(resolvedTarget) ? resolvedTarget : null;
+}
+
+function getConstantStringValue(ts, expr) {
+  const node = unwrapParens(ts, expr);
+  if (!node) return null;
+  if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) {
+    return node.text;
+  }
+  if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.PlusToken) {
+    const left = getConstantStringValue(ts, node.left);
+    const right = getConstantStringValue(ts, node.right);
+    if (left !== null && right !== null) return left + right;
+  }
+  return null;
+}
+
+function isCreateRequireInvocation(ts, expr, createRequireAliases) {
+  const node = unwrapParens(ts, expr);
+  if (!node || !ts.isCallExpression(node)) return false;
+  const callee = unwrapParens(ts, node.expression);
+  if (!callee) return false;
+  if (ts.isIdentifier(callee)) return createRequireAliases.has(callee.text);
+  const member = getMemberAccess(ts, callee);
+  return Boolean(member && member.name === "createRequire");
+}
+
+function collectAssertLoaderAliases(ts, sourceFile) {
+  const createRequireAliases = new Set(["createRequire"]);
+  const requireAliases = new Set(["require"]);
+  const builtinModuleAliases = new Set(["getBuiltinModule"]);
+
+  function recordDirectAlias(targetName, rhsExpr) {
+    const rhs = unwrapParens(ts, rhsExpr);
+    if (!rhs) return;
+    if (ts.isIdentifier(rhs)) {
+      if (createRequireAliases.has(rhs.text)) createRequireAliases.add(targetName);
+      if (requireAliases.has(rhs.text)) requireAliases.add(targetName);
+      if (builtinModuleAliases.has(rhs.text)) builtinModuleAliases.add(targetName);
+      return;
+    }
+    const member = getMemberAccess(ts, rhs);
+    if (!member) return;
+    if (member.name === "createRequire") createRequireAliases.add(targetName);
+    else if (member.name === "require") requireAliases.add(targetName);
+    else if (member.name === "getBuiltinModule") builtinModuleAliases.add(targetName);
+  }
+
+  // 第一轮：收集 import / 解构 / 属性别名绑定的 createRequire、require 与 getBuiltinModule
+  function pass1(node) {
+    if (ts.isImportDeclaration(node) && node.importClause?.namedBindings && ts.isNamedImports(node.importClause.namedBindings)) {
+      for (const spec of node.importClause.namedBindings.elements) {
+        const importedName = spec.propertyName ? spec.propertyName.text : spec.name.text;
+        if (importedName === "createRequire") createRequireAliases.add(spec.name.text);
+      }
+    } else if (ts.isVariableDeclaration(node) && node.initializer) {
+      if (ts.isIdentifier(node.name)) {
+        recordDirectAlias(node.name.text, node.initializer);
+      } else if (ts.isObjectBindingPattern(node.name)) {
+        for (const el of node.name.elements) {
+          if (!ts.isIdentifier(el.name)) continue;
+          const propName = el.propertyName
+            ? (ts.isIdentifier(el.propertyName) || ts.isStringLiteral(el.propertyName) ? el.propertyName.text : "")
+            : el.name.text;
+          if (propName === "createRequire") createRequireAliases.add(el.name.text);
+          else if (propName === "require") requireAliases.add(el.name.text);
+          else if (propName === "getBuiltinModule") builtinModuleAliases.add(el.name.text);
+        }
+      }
+    } else if (
+      ts.isBinaryExpression(node)
+      && node.operatorToken.kind === ts.SyntaxKind.EqualsToken
+      && ts.isIdentifier(node.left)
+    ) {
+      recordDirectAlias(node.left.text, node.right);
+    }
+    ts.forEachChild(node, pass1);
+  }
+
+  // 第二轮：收集通过 createRequire(...) 构造并赋值给变量的 require 函数别名（含二次赋值传递）
+  function pass2(node) {
+    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer) {
+      const rhs = unwrapParens(ts, node.initializer);
+      if (
+        isCreateRequireInvocation(ts, rhs, createRequireAliases)
+        || (rhs && ts.isIdentifier(rhs) && requireAliases.has(rhs.text))
+      ) {
+        requireAliases.add(node.name.text);
+      }
+    } else if (
+      ts.isBinaryExpression(node)
+      && node.operatorToken.kind === ts.SyntaxKind.EqualsToken
+      && ts.isIdentifier(node.left)
+    ) {
+      const rhs = unwrapParens(ts, node.right);
+      if (
+        isCreateRequireInvocation(ts, rhs, createRequireAliases)
+        || (rhs && ts.isIdentifier(rhs) && requireAliases.has(rhs.text))
+      ) {
+        requireAliases.add(node.left.text);
+      }
+    }
+    ts.forEachChild(node, pass2);
+  }
+
+  pass1(sourceFile);
+  pass2(sourceFile);
+  return { createRequireAliases, requireAliases, builtinModuleAliases };
+}
+
+function isNodeAssertLoadCall(ts, callExpr, aliases) {
+  if (!callExpr.arguments || callExpr.arguments.length < 1) return false;
+  const firstArg = getConstantStringValue(ts, callExpr.arguments[0]);
+  if (!isNodeAssertSpecifier(firstArg)) return false;
+
+  const callee = unwrapParens(ts, callExpr.expression);
+  if (!callee) return false;
+
+  // 3) 动态 import("node:assert...")
+  if (callee.kind === ts.SyntaxKind.ImportKeyword) return true;
+
+  // 4a) 立即调用 createRequire(...)("node:assert...")
+  if (isCreateRequireInvocation(ts, callee, aliases.createRequireAliases)) return true;
+
+  // 4b) require("node:assert...") 或 createRequire 赋值变量；5b) 解构/别名 getBuiltinModule("node:assert...")
+  if (ts.isIdentifier(callee)) {
+    return aliases.requireAliases.has(callee.text) || aliases.builtinModuleAliases.has(callee.text);
+  }
+
+  // 4c) globalThis.require / module.require；5a) process.getBuiltinModule("node:assert...")
+  const member = getMemberAccess(ts, callee);
+  return Boolean(member && (member.name === "require" || member.name === "getBuiltinModule"));
+}
 
 function unwrapParens(ts, expr) {
   let current = expr;
@@ -572,7 +736,12 @@ function scanDirectStyleCssReadsAst(ts, raw, filePath = "inline.mjs") {
   let directStyleCssReads = 0;
   let directSharedUiFixtureReads = 0;
   if (!raw) {
-    return { directStyleCssReads, directSharedUiFixtureReads };
+    return {
+      directStyleCssReads,
+      directSharedUiFixtureReads,
+      importsNodeAssert: false,
+      importsSafeAssertGuard: false,
+    };
   }
 
   const sourceFile = ts.createSourceFile(
@@ -594,27 +763,55 @@ function scanDirectStyleCssReadsAst(ts, raw, filePath = "inline.mjs") {
     }
   }
 
+  let importsNodeAssert = false;
+  let importsSafeAssertGuard = false;
+  const assertLoaderAliases = collectAssertLoaderAliases(ts, sourceFile);
+
   function visit(node) {
-    if (ts.isCallExpression(node) && !suppressedPathNodes.has(node)) {
-      const callInfo = classifyStyleCssCall(ts, node);
-      if (callInfo) {
-        if (callInfo.kind === "readFile") {
-          for (const arg of node.arguments) {
-            const consumed = [];
-            const segments = extractPathSegmentsFromExpr(ts, arg, consumed);
-            const target = matchDirectStyleCssTarget(segments);
-            if (target) {
-              recordHit(target, consumed);
-              break;
+    if (ts.isImportDeclaration(node) && node.moduleSpecifier) {
+      // 1) 静态 ImportDeclaration（同时严格校验安全守卫静态导入的仓库相对路径）
+      const spec = getConstantStringValue(ts, node.moduleSpecifier);
+      if (isNodeAssertSpecifier(spec)) {
+        importsNodeAssert = true;
+      } else if (
+        node.parent === sourceFile
+        && !node.importClause?.isTypeOnly
+        && resolveSafeAssertGuardTarget(filePath, spec)
+      ) {
+        importsSafeAssertGuard = true;
+      }
+    } else if (ts.isExportDeclaration(node) && node.moduleSpecifier) {
+      // 2) ExportDeclaration（export ... from "node:assert..."）
+      const spec = getConstantStringValue(ts, node.moduleSpecifier);
+      if (isNodeAssertSpecifier(spec)) {
+        importsNodeAssert = true;
+      }
+    } else if (ts.isCallExpression(node)) {
+      // 3/4/5) 动态 import() / require() / createRequire()() / process.getBuiltinModule()
+      if (!importsNodeAssert && isNodeAssertLoadCall(ts, node, assertLoaderAliases)) {
+        importsNodeAssert = true;
+      }
+      if (!suppressedPathNodes.has(node)) {
+        const callInfo = classifyStyleCssCall(ts, node);
+        if (callInfo) {
+          if (callInfo.kind === "readFile") {
+            for (const arg of node.arguments) {
+              const consumed = [];
+              const segments = extractPathSegmentsFromExpr(ts, arg, consumed);
+              const target = matchDirectStyleCssTarget(segments);
+              if (target) {
+                recordHit(target, consumed);
+                break;
+              }
             }
-          }
-        } else if (callInfo.kind === "pathJoin") {
-          if (!callInfo.bare || !hasDisallowedBarePathArg(ts, node.arguments)) {
-            const consumed = [];
-            const segments = extractPathSegmentsFromArgs(ts, node.arguments, consumed);
-            const target = matchDirectStyleCssTarget(segments);
-            if (target) {
-              recordHit(target, consumed);
+          } else if (callInfo.kind === "pathJoin") {
+            if (!callInfo.bare || !hasDisallowedBarePathArg(ts, node.arguments)) {
+              const consumed = [];
+              const segments = extractPathSegmentsFromArgs(ts, node.arguments, consumed);
+              const target = matchDirectStyleCssTarget(segments);
+              if (target) {
+                recordHit(target, consumed);
+              }
             }
           }
         }
@@ -640,7 +837,12 @@ function scanDirectStyleCssReadsAst(ts, raw, filePath = "inline.mjs") {
   }
 
   visit(sourceFile);
-  return { directStyleCssReads, directSharedUiFixtureReads };
+  return {
+    directStyleCssReads,
+    directSharedUiFixtureReads,
+    importsNodeAssert,
+    importsSafeAssertGuard,
+  };
 }
 
 export function countTestHygieneDebt(source, options = {}) {
@@ -657,7 +859,12 @@ export function countTestHygieneDebt(source, options = {}) {
     vmContextCalls = (stripped.match(VM_CONTEXT_CALL_RE) || []).length;
   }
 
-  const { directStyleCssReads, directSharedUiFixtureReads } = scanDirectStyleCssReadsAst(ts, raw, filePath);
+  const {
+    directStyleCssReads,
+    directSharedUiFixtureReads,
+    importsNodeAssert,
+    importsSafeAssertGuard,
+  } = scanDirectStyleCssReadsAst(ts, raw, filePath);
   return {
     harnessSourceImports,
     vmContextCalls,
@@ -665,6 +872,8 @@ export function countTestHygieneDebt(source, options = {}) {
     directStyleCssReadCount: directStyleCssReads,
     directSharedUiFixtureReadCount: directSharedUiFixtureReads,
     directNonSharedStyleCssReadCount: directStyleCssReads - directSharedUiFixtureReads,
+    importsNodeAssert,
+    importsSafeAssertGuard,
   };
 }
 
@@ -701,14 +910,27 @@ export function checkTestHygieneEntries(entries, {
 
   for (const [rawRel, source] of entries) {
     const relPath = normalizeRelPath(rawRel);
-    if (whitelist.has(relPath)) continue;
+    const isInfraWhitelisted = whitelist.has(relPath);
+    const isSafetySelf = relPath === SAFE_ASSERT_GUARD_SELF_PATH;
+    if (isInfraWhitelisted && isSafetySelf) continue;
 
     const {
       vmAndHarnessSourceCount,
       directStyleCssReadCount,
       directSharedUiFixtureReadCount,
       directNonSharedStyleCssReadCount,
+      importsNodeAssert,
+      importsSafeAssertGuard,
     } = countTestHygieneDebt(source, { filePath: relPath, tsPackageJson });
+
+    // node:assert 安全守卫检查覆盖全仓 scripts/**/*.{mjs,js}，从 HYGIENE_INFRA_WHITELIST 解耦，仅豁免 harness-test-safety.mjs 自身。
+    if (!isSafetySelf && importsNodeAssert && !importsSafeAssertGuard) {
+      errors.push(
+        `${relPath}: 使用 node:assert 的脚本必须静态导入 scripts/harness-test-safety.mjs（或经由 scripts/harness-esm-loader.mjs 自动接入），以防 Node 22 myersDiff 触发 O(N²) 堆外 OOM`
+      );
+    }
+
+    if (isInfraWhitelisted) continue;
 
     if (vmAndHarnessSourceCount > 0) {
       const ceiling = Object.prototype.hasOwnProperty.call(vmCeilings, relPath) ? vmCeilings[relPath] : 0;

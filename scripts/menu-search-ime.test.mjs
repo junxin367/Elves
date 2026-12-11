@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import "./harness-test-safety.mjs";
 import { existsSync } from "node:fs";
 import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import http from "node:http";

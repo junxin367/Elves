@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import "./harness-test-safety.mjs";
 import { readFile } from "node:fs/promises";
 import {
   createSidebarSearchAutoClose,

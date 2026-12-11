@@ -1,6 +1,7 @@
 // 侧栏刷新后复核当前主会话：占用提示同步（AGY-007）与外部变化后的静默重读（AGY-008 遗留）的判定规则。
 import test from "node:test";
 import assert from "node:assert/strict";
+import "./harness-test-safety.mjs";
 import {
   OWNERSHIP_RETRY_DELAY_MS, createSelectedThreadReconciler
 } from "../assets/harness/features/sidebar/selected-thread-reconcile.js";

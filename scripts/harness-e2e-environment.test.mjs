@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import "./harness-test-safety.mjs";
 import { withRemoteAccessEnvironmentLease, restoreRemoteAccessEnvironmentLease } from "./harness-e2e-environment.mjs";
 import { reloadRemoteAccessPage } from "./harness-e2e.mjs";
 

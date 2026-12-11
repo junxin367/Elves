@@ -2,6 +2,7 @@
 // 覆盖指针事件序列（pointerdown → mouseup → click）、Top Layer popover、Esc 焦点隔离、持久/临时侧边回收与连接去重。
 import test from "node:test";
 import assert from "node:assert/strict";
+import "./harness-test-safety.mjs";
 import crypto from "node:crypto";
 import http from "node:http";
 import { existsSync } from "node:fs";

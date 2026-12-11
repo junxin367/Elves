@@ -1,6 +1,7 @@
 // OPT-003（设置中切换会话发送方式）+ OPT-010（发送快捷键切换）单元测试与真实无头 Chromium 端到端验收。
 import test from "node:test";
 import assert from "node:assert/strict";
+import "./harness-test-safety.mjs";
 import crypto from "node:crypto";
 import http from "node:http";
 import { existsSync } from "node:fs";

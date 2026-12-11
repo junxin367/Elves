@@ -4,6 +4,7 @@
 // 全量覆盖第 1–3 轮 26 个缺陷（含 4 个 P0 缺陷），作为 M1–M3 删旧代码前的核心安全网。
 import test from "node:test";
 import assert from "node:assert/strict";
+import "./harness-test-safety.mjs";
 import crypto from "node:crypto";
 import http from "node:http";
 import { existsSync } from "node:fs";

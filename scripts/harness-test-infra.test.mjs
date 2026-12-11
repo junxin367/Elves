@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { inspect } from "node:util";
 
 import {
   EXPECTED_STYLE_LAYERS,
@@ -13,6 +14,16 @@ import {
   validateStyleEntryLayerPrelude,
 } from "./check-harness-assets.mjs";
 import { createHarnessModuleLoader, withHarnessMocks } from "./harness-esm-loader.mjs";
+import {
+  buildSafeErrorMirror,
+  exceedsAssertDiffBudget,
+  hasCompleteBipartiteMatch,
+  isDeepLooseEqual,
+  isMockDomLike,
+  makeMockDomLinksNonEnumerable,
+  summarizeSafeAssertValue,
+} from "./harness-test-safety.mjs";
+import { execFileHidden } from "./hidden-process.mjs";
 import { loadHarnessCss, normalizePrelude, normalizeSelector, parseCss, stripCssComments } from "./harness-css-helper.mjs";
 import {
   BROWSER_FIXTURE_SHARED_UI_SERVE_CEILINGS,
@@ -842,4 +853,485 @@ test("check-harness-assets CSS 分层门禁：严格校验 style.css 前导层�
   `, { source: "good.css" });
   assert.deepEqual(validateLayeredCssRules(goodSubLayerSheet.allRules), []);
   assert.deepEqual(validateLayeredCssRules(loadHarnessCss(ASSET_ROOT).allRules), []);
+});
+
+// ---------------------------------------------------------------------------
+// 4. Node 22 myersDiff 防 48 GiB 堆外 OOM 安全守卫与单进程泄漏防线回归测试
+// ---------------------------------------------------------------------------
+
+function buildCyclicMockDomTree(turnCount = 250) {
+  const doc = { createElement: () => null, body: null, documentElement: null };
+  const root = {
+    nodeType: 1,
+    tagName: "DIV",
+    id: "messages",
+    className: "messages",
+    parentNode: null,
+    parentElement: null,
+    ownerDocument: doc,
+    children: [],
+    childNodes: [],
+    dataset: {},
+  };
+  doc.body = root;
+  for (let i = 0; i < turnCount; i++) {
+    const turn = {
+      nodeType: 1,
+      tagName: "DIV",
+      className: "turn user",
+      parentNode: root,
+      parentElement: root,
+      ownerDocument: doc,
+      children: [],
+      childNodes: [],
+      dataset: { turnId: `t-${i}` },
+      listeners: new Map([["click", () => root]]),
+    };
+    for (let j = 0; j < 4; j++) {
+      const child = {
+        nodeType: 1,
+        tagName: "SPAN",
+        className: "msg-part",
+        parentNode: turn,
+        parentElement: turn,
+        ownerDocument: doc,
+        children: [],
+        childNodes: [],
+        dataset: { key: `k-${i}-${j}` },
+      };
+      turn.children.push(child);
+      turn.childNodes.push(child);
+    }
+    root.children.push(turn);
+    root.childNodes.push(turn);
+  }
+  return { doc, root };
+}
+
+test("harness-test-safety：250 轮循环模拟 DOM 与 50k 行文本断言失败瞬间返回且不触发 myersDiff 堆外 OOM", () => {
+  const { root } = buildCyclicMockDomTree(250);
+  const firstTurn = root.children[0];
+  assert.equal(isMockDomLike(firstTurn), true);
+  assert.equal(exceedsAssertDiffBudget(firstTurn), true);
+  assert.equal(exceedsAssertDiffBudget({ ok: true, count: 3, list: [1, 2, 3] }), false);
+
+  const rssBefore = process.memoryUsage().rss;
+  const t0 = performance.now();
+
+  let errEqual = null;
+  try {
+    assert.equal(firstTurn, null, "旧轮次应已卸载");
+  } catch (err) {
+    errEqual = err;
+  }
+  assert.ok(errEqual instanceof assert.AssertionError);
+  assert.match(errEqual.message, /旧轮次应已卸载/);
+  assert.match(errEqual.message, /MockDOM <div\.turn\.user data-turn-id="t-0" children=4>/);
+
+  let errDeep = null;
+  try {
+    assert.deepEqual({ node: firstTurn }, { node: null });
+  } catch (err) {
+    errDeep = err;
+  }
+  assert.ok(errDeep instanceof assert.AssertionError);
+  assert.match(errDeep.message, /MockDOM <div\.turn\.user data-turn-id="t-0" children=4>/);
+
+  if (typeof assert.partialDeepStrictEqual === "function") {
+    assert.partialDeepStrictEqual({ node: firstTurn, ok: true }, { ok: true });
+    let errPartial = null;
+    try {
+      assert.partialDeepStrictEqual({ node: firstTurn, ok: false }, { ok: true });
+    } catch (err) {
+      errPartial = err;
+    }
+    assert.ok(errPartial instanceof assert.AssertionError);
+  }
+
+  // 同类不同引用的两个模拟 DOM 节点对比必须带引用区分标记，避免 diff 上下两行完全一样。
+  const sameA = { tagName: "DIV", className: "turn", parentNode: root, children: [] };
+  const sameB = { tagName: "DIV", className: "turn", parentNode: root, children: [] };
+  let errSameShape = null;
+  try {
+    assert.equal(sameA, sameB);
+  } catch (err) {
+    errSameShape = err;
+  }
+  assert.ok(errSameShape instanceof assert.AssertionError);
+  assert.match(errSameShape.message, /actual ref #1/);
+  assert.match(errSameShape.message, /expected ref #2/);
+
+  // 两个 50,000 行无公共行超长文本与循环普通对象同样必须瞬间截断报错。
+  const bigA = Array.from({ length: 50000 }, (_, i) => `a-${i}`).join("\n");
+  const bigB = Array.from({ length: 50000 }, (_, i) => `b-${i}`).join("\n");
+  let errBigStr = null;
+  try {
+    assert.equal(bigA, bigB);
+  } catch (err) {
+    errBigStr = err;
+  }
+  assert.ok(errBigStr instanceof assert.AssertionError);
+  assert.match(errBigStr.message, /truncated:/);
+
+  const cyclicPlain = { name: "loop" };
+  cyclicPlain.self = cyclicPlain;
+  let errCyclic = null;
+  try {
+    assert.deepEqual(cyclicPlain, { name: "other" });
+  } catch (err) {
+    errCyclic = err;
+  }
+  assert.ok(errCyclic instanceof assert.AssertionError);
+  assert.match(errCyclic.message, /\[Circular\]/);
+
+  const elapsedMs = performance.now() - t0;
+  const rssDeltaMiB = (process.memoryUsage().rss - rssBefore) / 1024 / 1024;
+  assert.ok(elapsedMs < 500, `全套高危断言失败应在 500ms 内完成，实际 ${elapsedMs.toFixed(1)}ms`);
+  assert.ok(rssDeltaMiB < 64, `RSS 增量不得暴涨，实际 ${rssDeltaMiB.toFixed(1)} MiB`);
+
+  // 普通小对象失败继续透传 Node 原生 diff，不丢失字段细节。
+  let errNormal = null;
+  try {
+    assert.deepEqual({ a: 1, nested: [2, 3] }, { a: 1, nested: [2, 4] });
+  } catch (err) {
+    errNormal = err;
+  }
+  assert.ok(errNormal instanceof assert.AssertionError);
+  assert.match(errNormal.message, /\+\s+3/);
+  assert.match(errNormal.message, /-\s+4/);
+  assert.equal(summarizeSafeAssertValue(null), null);
+});
+
+test("harness-test-safety：makeMockDomLinksNonEnumerable 阻止 customInspect:false 沿父链回溯整树", () => {
+  const parent = makeMockDomLinksNonEnumerable({
+    tagName: "DIV",
+    className: "messages",
+    parentNode: null,
+    parentElement: null,
+    children: [],
+  });
+  for (let i = 0; i < 200; i++) {
+    const child = makeMockDomLinksNonEnumerable({
+      tagName: "DIV",
+      dataset: { turnId: `t-${i}` },
+      parentNode: parent,
+      parentElement: parent,
+      children: [],
+    });
+    parent.children.push(child);
+  }
+  const inspected = inspect(parent.children[0], { customInspect: false, depth: 1000, compact: false });
+  assert.equal(inspected.includes("t-199"), false, "非枚举反向链不应回溯展开兄弟节点与整棵树");
+  assert.equal(parent.children[0].parentNode, parent, "运行时 parentNode 语义必须完整保留");
+});
+
+test("harness-test-hygiene：全 AST 门禁拦截静态/动态/require/getBuiltinModule/伪路径/辅助模块漏接守卫，且不因白名单豁免", () => {
+  const errors = checkTestHygieneEntries([
+    ["scripts/unsafe-new.test.mjs", `
+      import test from "node:test";
+      import assert from "node:assert/strict";
+      test("boom", () => { assert.equal(1, 1); });
+    `],
+    ["scripts/unsafe-dynamic.mjs", `
+      export async function run() {
+        const a = await import("node:assert/strict");
+        a.equal(1, 1);
+      }
+    `],
+    ["scripts/unsafe-require.mjs", `
+      import { createRequire } from "node:module";
+      const req = createRequire(import.meta.url);
+      const a = req("node:assert");
+      export { a };
+    `],
+    ["scripts/unsafe-builtin.mjs", `
+      const a = process.getBuiltinModule("node:assert/strict");
+      export { a };
+    `],
+    ["scripts/unsafe-fake-guard.test.mjs", `
+      import assert from "node:assert/strict";
+      import "./fake/harness-test-safety.mjs";
+      export { assert };
+    `],
+    ["scripts/harness-test-infra.test.mjs", `
+      import assert from "node:assert/strict";
+      export { assert };
+    `],
+    ["scripts/safe-direct.test.mjs", `
+      import test from "node:test";
+      import assert from "node:assert/strict";
+      import "./harness-test-safety.mjs?v=1";
+      test("ok", () => { assert.equal(1, 1); });
+    `],
+    ["scripts/harness-ui-state/99-safe-via-loader.case.mjs", `
+      import test from "node:test";
+      import assert from "node:assert/strict";
+      import { withHarnessMocks } from "../harness-esm-loader.mjs";
+      test("ok", () => { assert.ok(withHarnessMocks); });
+    `],
+  ]);
+  assert.equal(errors.length, 6, `应精确拦截 6 个违规文件，实得：${errors.join(" | ")}`);
+  assert.ok(errors.some(e => e.includes("scripts/unsafe-new.test.mjs")));
+  assert.ok(errors.some(e => e.includes("scripts/unsafe-dynamic.mjs")));
+  assert.ok(errors.some(e => e.includes("scripts/unsafe-require.mjs")));
+  assert.ok(errors.some(e => e.includes("scripts/unsafe-builtin.mjs")));
+  assert.ok(errors.some(e => e.includes("scripts/unsafe-fake-guard.test.mjs")));
+  assert.ok(errors.some(e => e.includes("scripts/harness-test-infra.test.mjs")));
+});
+
+test("harness-esm-loader：单例路由、非 LIFO 并发 globals 栈恢复、释放墓碑防逃逸与 ?retry= 保留", async () => {
+  const reg = globalThis[Symbol.for("elves.harness.esmLoader.registry")];
+  const cfg = globalThis[Symbol.for("elves.harness.esmLoader.configs")];
+  const regBefore = reg instanceof Map ? reg.size : 0;
+  const cfgBefore = cfg instanceof Map ? cfg.size : 0;
+
+  // 1) 非 LIFO 三层并发 globals 栈恢复
+  const key = "__elves_non_lifo_test_global__";
+  delete globalThis[key];
+  const loaderA = createHarnessModuleLoader({ globals: { [key]: "A" }, mocks: { "core/state.js": { sample: 1 } } });
+  const loaderB = createHarnessModuleLoader({ globals: { [key]: "B" } });
+  const loaderC = createHarnessModuleLoader({ globals: { [key]: "C" } });
+  assert.equal(globalThis[key], "C");
+  loaderA.dispose(); // 非栈顶释放不得破坏当前栈顶 C
+  assert.equal(globalThis[key], "C");
+  loaderC.dispose(); // 栈顶释放自动回退到 B
+  assert.equal(globalThis[key], "B");
+  loaderB.dispose(); // 最后一层释放彻底删除临时 global
+  assert.equal(Object.prototype.hasOwnProperty.call(globalThis, key), false);
+  assert.equal(globalThis[Symbol.for("elves.harness.esmLoader.registry")].size, regBefore);
+  assert.equal(globalThis[Symbol.for("elves.harness.esmLoader.configs")].size, cfgBefore);
+
+  // 2) 释放墓碑阻止延迟动态 import 逃逸，同时保留 ?retry= 查询串
+  const tmpDir = mkdtempSync(join(tmpdir(), "elves-loader-tombstone-"));
+  try {
+    writeFileSync(join(tmpDir, "package.json"), JSON.stringify({ type: "module" }));
+    writeFileSync(join(tmpDir, "counter.js"), "let n = 0; globalThis.__elvesRetryLoads = (globalThis.__elvesRetryLoads || 0) + 1; export const id = globalThis.__elvesRetryLoads;\n");
+    writeFileSync(join(tmpDir, "host.js"), "export function loadLater(q = '') { return import('./counter.js' + q); }\n");
+    globalThis.__elvesRetryLoads = 0;
+    const loader = createHarnessModuleLoader({ assetRoot: tmpDir });
+    const host = await loader.importModule("host.js");
+    const first = await host.loadLater("?retry=1");
+    const second = await host.loadLater("?retry=2");
+    assert.notEqual(first.id, second.id, "?retry=1 与 ?retry=2 查询参数必须保留以击穿缓存");
+    loader.dispose();
+    await assert.rejects(
+      () => host.loadLater("?retry=3"),
+      /已释放，禁止继续解析或加载模块/
+    );
+  } finally {
+    delete globalThis.__elvesRetryLoads;
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("harness-ui-state.test.mjs：兼容 --test-name-pattern 单条定向筛选执行", async () => {
+  const childEnv = { ...process.env };
+  delete childEnv.NODE_TEST_CONTEXT;
+  const { stdout } = await execFileHidden(
+    process.execPath,
+    [
+      "--test",
+      "--test-name-pattern=独立客户端角标按未读主会话去重",
+      resolve(REPO_ROOT, "scripts/harness-ui-state.test.mjs"),
+    ],
+    { cwd: REPO_ROOT, env: childEnv, maxBuffer: 4 * 1024 * 1024 }
+  );
+  assert.match(stdout, /# tests 1\b/, `应精确命中 1 条筛选用例，实际输出：\n${stdout.slice(-1000)}`);
+  assert.match(stdout, /# pass 1\b/);
+  assert.match(stdout, /# fail 0\b/);
+});
+
+test("harness-test-safety：全量封口 AssertionError / Assert 类 / match / ifError / throws / rejects 与语义保真", async () => {
+  const assertLoose = (await import("node:assert")).default;
+  const { root } = buildCyclicMockDomTree(250);
+  const firstTurn = root.children[0];
+  const bigStr = Array.from({ length: 50000 }, (_, i) => `row-${i}`).join("\n");
+
+  const t0 = performance.now();
+  // 1) 直接 new assert.AssertionError 与 new assert.Assert()
+  const directErr = new assert.AssertionError({ actual: firstTurn, expected: null, operator: "strictEqual" });
+  assert.ok(directErr instanceof assert.AssertionError);
+  assert.match(directErr.message, /MockDOM <div\.turn\.user/);
+
+  const customAssert = new assert.Assert();
+  let customErr = null;
+  try { customAssert.equal(firstTurn, null); } catch (e) { customErr = e; }
+  assert.ok(customErr instanceof assert.AssertionError);
+  assert.match(customErr.message, /MockDOM/);
+
+  // 2) 内建容器挂载循环 DOM 属性与跨字符串总行数预算检测
+  const arrWithDom = [1, 2];
+  arrWithDom.dom = firstTurn;
+  assert.equal(exceedsAssertDiffBudget(arrWithDom), true);
+  const dateWithDom = new Date();
+  dateWithDom.dom = firstTurn;
+  assert.equal(exceedsAssertDiffBudget(dateWithDom), true);
+  const multiLineBomb = Object.fromEntries(Array.from({ length: 140 }, (_, i) => [`k${i}`, "\n".repeat(110)]));
+  assert.equal(exceedsAssertDiffBudget(multiLineBomb), true);
+  // 普通无循环业务 AST 对象不得被 isMockDomLike 误判
+  assert.equal(isMockDomLike({ tagName: "div", children: [{ text: "a" }] }), false);
+
+  // 3) makeMockDomLinksNonEnumerable 不破坏冻结对象且不遮蔽原型 getter
+  const frozenObj = Object.freeze({ tagName: "DIV", children: [] });
+  assert.equal(makeMockDomLinksNonEnumerable(frozenObj), frozenObj);
+  const protoWithGetter = { get parentNode() { return "from-proto"; } };
+  const inheritedNode = Object.create(protoWithGetter);
+  makeMockDomLinksNonEnumerable(inheritedNode);
+  assert.equal(inheritedNode.parentNode, "from-proto");
+
+  // 4) match / doesNotMatch / ifError
+  let matchErr = null;
+  try { assert.match(bigStr, /never-found-sentinel/); } catch (e) { matchErr = e; }
+  assert.ok(matchErr instanceof assert.AssertionError);
+  assert.match(matchErr.message, /truncated:/);
+
+  let doesNotMatchErr = null;
+  try { assert.doesNotMatch(bigStr, /row-0/); } catch (e) { doesNotMatchErr = e; }
+  assert.ok(doesNotMatchErr instanceof assert.AssertionError);
+
+  let ifErr = null;
+  try { assert.ifError(firstTurn); } catch (e) { ifErr = e; }
+  assert.ok(ifErr instanceof assert.AssertionError);
+  assert.match(ifErr.message, /MockDOM/);
+
+  // 5) throws / rejects / doesNotThrow / doesNotReject 全语义保真
+  assert.throws(() => { throw new Error("a"); }, "2-arg custom message must pass");
+  await assert.rejects(Promise.reject(new Error("a")), "2-arg custom message must pass");
+  // rejects 不得吞掉同步抛错
+  let syncRejCaught = null;
+  try {
+    await assert.rejects(() => { throw new Error("sync-boom"); });
+  } catch (e) {
+    syncRejCaught = e;
+  }
+  assert.equal(syncRejCaught?.message, "sync-boom");
+  // 非 Error 子类 ES6 class 构造器匹配不得误调无 new
+  class CustomNonError {}
+  assert.throws(() => { throw new CustomNonError(); }, CustomNonError);
+
+  const domTypeErr = new TypeError("dom failure", { cause: { code: "E_CAUSE" } });
+  domTypeErr.node = firstTurn;
+  domTypeErr.custom = "keep";
+  assert.equal(buildSafeErrorMirror(domTypeErr).custom, "keep");
+  assert.throws(() => { throw domTypeErr; }, TypeError);
+  assert.throws(() => { throw domTypeErr; }, { custom: "keep", cause: { code: "E_CAUSE" } });
+  assert.throws(() => { throw domTypeErr; }, err => err.node === firstTurn);
+  let throwsFail = null;
+  try { assert.throws(() => { throw domTypeErr; }, RangeError); } catch (e) { throwsFail = e; }
+  assert.ok(throwsFail instanceof assert.AssertionError);
+  // doesNotThrow 过滤不匹配时必须原样重抛原始错误对象
+  let rethrown = null;
+  try { assert.doesNotThrow(() => { throw domTypeErr; }, RangeError); } catch (e) { rethrown = e; }
+  assert.equal(rethrown, domTypeErr);
+
+  await assert.rejects(async () => { throw domTypeErr; }, TypeError);
+  let rejectsFail = null;
+  try { await assert.rejects(async () => { throw domTypeErr; }, RangeError); } catch (e) { rejectsFail = e; }
+  assert.ok(rejectsFail instanceof assert.AssertionError);
+
+  // 6) loose deepEqual 与 partialDeepStrictEqual 语义保真
+  const bigBuf = new Uint8Array(300);
+  assert.equal(isDeepLooseEqual({ a: 1, bigBuf }, { a: "1", bigBuf }), true);
+  assertLoose.deepEqual({ a: 1, bigBuf }, { a: "1", bigBuf });
+  if (typeof assert.partialDeepStrictEqual === "function") {
+    let setDupFail = null;
+    try {
+      assert.partialDeepStrictEqual(
+        new Set([{ a: 1, b: 2, dom: firstTurn }, { c: 3 }]),
+        new Set([{ a: 1 }, { b: 2 }])
+      );
+    } catch (e) {
+      setDupFail = e;
+    }
+    assert.ok(setDupFail instanceof assert.AssertionError, "Set 部分匹配必须严格一对一");
+    const errWithDom = Object.assign(new Error("actual-msg"), { dom: firstTurn });
+    let errMsgFail = null;
+    try { assert.partialDeepStrictEqual(errWithDom, new Error("expected-msg")); } catch (e) { errMsgFail = e; }
+    assert.ok(errMsgFail instanceof assert.AssertionError, "Error 部分匹配必须校验 message");
+  }
+
+  assert.ok(performance.now() - t0 < 500, "全量封口与语义保真测试必须在 500ms 内完成");
+});
+
+test("harness-test-safety：拦截 5,000 行 Error.stack 与超长 Error.name，且超大二分图匹配走稀疏缓存不触发巨型分配", () => {
+  // 1) 普通短 Error 保持未超预算，不干扰原生 diff
+  assert.equal(exceedsAssertDiffBudget(new Error("plain")), false);
+
+  // 2) 5,000 行超长 Error.stack 必须被预算门禁拦截并安全截断
+  const bigStackErr = new Error("stack-bomb");
+  bigStackErr.stack = Array.from({ length: 5000 }, (_, i) => `    at frame${i} (file:///app.js:${i + 1}:1)`).join("\n");
+  assert.equal(exceedsAssertDiffBudget(bigStackErr), true);
+  const stackMirror = buildSafeErrorMirror(bigStackErr);
+  assert.ok(stackMirror instanceof Error);
+  assert.equal(exceedsAssertDiffBudget(stackMirror), false);
+  assert.match(stackMirror.stack, /truncated:/);
+  let stackAssertErr = null;
+  try { assert.equal(bigStackErr, null); } catch (e) { stackAssertErr = e; }
+  assert.ok(stackAssertErr instanceof assert.AssertionError);
+
+  // 3) 超长 Error.name 必须被预算门禁拦截，且 summarizeSafeAssertValue 与 buildSafeErrorMirror 均安全截断
+  const bigNameErr = new Error("name-bomb");
+  bigNameErr.name = `HugeError_${"X".repeat(10000)}`;
+  assert.equal(exceedsAssertDiffBudget(bigNameErr), true);
+  const nameSummary = summarizeSafeAssertValue(bigNameErr);
+  assert.match(nameSummary.name, /truncated:/);
+  assert.ok(nameSummary.name.length < 500);
+  const nameMirror = buildSafeErrorMirror(bigNameErr);
+  assert.equal(exceedsAssertDiffBudget(nameMirror), false);
+  assert.match(nameMirror.name, /truncated:/);
+  let nameAssertErr = null;
+  try { assert.equal(bigNameErr, null); } catch (e) { nameAssertErr = e; }
+  assert.ok(nameAssertErr instanceof assert.AssertionError);
+  assert.match(nameAssertErr.message, /truncated:/);
+
+  // 4) 超大规模二分图匹配（50,000 × 50,000 = 2.5e9 边空间）走稀疏缓存，绝不分配 GB 级稠密 Int8Array
+  const rssBefore = process.memoryUsage().rss;
+  const t0 = performance.now();
+  assert.equal(
+    hasCompleteBipartiteMatch(50_000, 50_000, i => [i], (i, j) => i === j),
+    true,
+    "50,000 × 50,000 完美匹配走稀疏缓存必须成功且零 GB 级分配"
+  );
+  // 缺失最后一条边（且不提供 fast hint 时仅对末尾做局部失败测试）验证负向路径
+  assert.equal(
+    hasCompleteBipartiteMatch(50_000, 50_000, i => (i < 49_999 ? [i] : null), (i, j) => i < 49_999 && i === j),
+    false,
+    "50,000 × 50,000 存在无解节点时必须准确返回 false"
+  );
+  // 800 × 800 无 fast hint 对角线扫描 320,400 条边（> 250,000 稀疏写入上限），验证停止写入后仍准确计算
+  assert.equal(
+    hasCompleteBipartiteMatch(800, 800, null, (i, j) => i === j),
+    true,
+    "稀疏缓存超过 250,000 条上限后停止写入直接计算仍须准确返回 true"
+  );
+  assert.equal(
+    hasCompleteBipartiteMatch(800, 800, null, (i, j) => i < 799 && i === j),
+    false,
+    "稀疏缓存超过上限后存在无解节点仍须准确返回 false"
+  );
+  const elapsedMs = performance.now() - t0;
+  const rssDeltaMiB = (process.memoryUsage().rss - rssBefore) / 1024 / 1024;
+  assert.ok(elapsedMs < 1000, `超大二分图稀疏匹配应在 1000ms 内完成，实际 ${elapsedMs.toFixed(1)}ms`);
+  assert.ok(rssDeltaMiB < 64, `超大二分图稀疏匹配 RSS 增量不得暴涨，实际 ${rssDeltaMiB.toFixed(1)} MiB`);
+});
+
+test("harness-esm-loader：vendor 有状态第三方库严格按 loader 实例隔离（防跨测试污染）", async () => {
+  const loaderA = createHarnessModuleLoader();
+  const loaderB = createHarnessModuleLoader();
+  const loaderMock = createHarnessModuleLoader({
+    mocks: { "vendor/marked.esm.js": { marked: { parse: () => "<mocked>" } } },
+  });
+  try {
+    const [modA, modB, modMock] = await Promise.all([
+      loaderA.importModule("vendor/marked.esm.js"),
+      loaderB.importModule("vendor/marked.esm.js"),
+      loaderMock.importModule("vendor/marked.esm.js"),
+    ]);
+    assert.notEqual(modA, modB, "vendor 库含模块顶层状态/全局快照，必须跨 loader 严格隔离");
+    assert.equal(modMock.marked.parse(), "<mocked>", "显式 mock vendor 库时仍须按实例完全隔离");
+  } finally {
+    loaderA.dispose();
+    loaderB.dispose();
+    loaderMock.dispose();
+  }
 });

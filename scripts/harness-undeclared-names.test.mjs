@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import "./harness-test-safety.mjs";
 import { spawnSync } from "node:child_process";
 import { resolve } from "node:path";
 import {

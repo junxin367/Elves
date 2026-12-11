@@ -1,6 +1,7 @@
 // SessionModel 正交生命周期状态机、持久/临时侧边分流、多面板租约与共享历史页合并单元测试。
 import test from "node:test";
 import assert from "node:assert/strict";
+import "./harness-test-safety.mjs";
 
 if (typeof globalThis.window === "undefined") {
   globalThis.window = {

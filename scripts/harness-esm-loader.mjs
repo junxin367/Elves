@@ -6,9 +6,15 @@ import { randomBytes } from "node:crypto";
 import { registerHooks } from "node:module";
 import { isAbsolute, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+// 自动安装全进程 node:assert 防 myersDiff O(N²) 堆外 OOM 安全守卫，覆盖所有经由本加载器运行的测试文件。
+import "./harness-test-safety.mjs";
 
 const DEFAULT_ASSET_ROOT = resolve(import.meta.dirname, "../assets/harness");
 const REGISTRY_SYMBOL = Symbol.for("elves.harness.esmLoader.registry");
+const CONFIG_REGISTRY_SYMBOL = Symbol.for("elves.harness.esmLoader.configs");
+const DISPOSED_IDS_SYMBOL = Symbol.for("elves.harness.esmLoader.disposedIds");
+const GLOBAL_STACKS_SYMBOL = Symbol.for("elves.harness.esmLoader.globalStacks");
+const SINGLETON_HOOK_SYMBOL = Symbol.for("elves.harness.esmLoader.singletonHook");
 const LOADER_QUERY_KEY = "harnessLoader";
 
 const IDENTIFIER_RE = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
@@ -28,6 +34,147 @@ function getRegistry() {
     globalThis[REGISTRY_SYMBOL] = new Map();
   }
   return globalThis[REGISTRY_SYMBOL];
+}
+
+function getConfigRegistry() {
+  if (!(globalThis[CONFIG_REGISTRY_SYMBOL] instanceof Map)) {
+    globalThis[CONFIG_REGISTRY_SYMBOL] = new Map();
+  }
+  return globalThis[CONFIG_REGISTRY_SYMBOL];
+}
+
+function getDisposedIds() {
+  if (!(globalThis[DISPOSED_IDS_SYMBOL] instanceof Set)) {
+    globalThis[DISPOSED_IDS_SYMBOL] = new Set();
+  }
+  return globalThis[DISPOSED_IDS_SYMBOL];
+}
+
+function getGlobalStacks() {
+  if (!(globalThis[GLOBAL_STACKS_SYMBOL] instanceof Map)) {
+    globalThis[GLOBAL_STACKS_SYMBOL] = new Map();
+  }
+  return globalThis[GLOBAL_STACKS_SYMBOL];
+}
+
+function splitSpecifierSuffix(rawSpecifier) {
+  const raw = String(rawSpecifier || "");
+  const hashIdx = raw.indexOf("#");
+  const beforeHash = hashIdx >= 0 ? raw.slice(0, hashIdx) : raw;
+  const hash = hashIdx >= 0 ? raw.slice(hashIdx) : "";
+  const queryIdx = beforeHash.indexOf("?");
+  const pathPart = queryIdx >= 0 ? beforeHash.slice(0, queryIdx) : beforeHash;
+  const search = queryIdx >= 0 ? beforeHash.slice(queryIdx) : "";
+  return { pathPart, search, hash };
+}
+
+function extractExtraQueryParams(searchOrParams) {
+  const params = searchOrParams instanceof URLSearchParams
+    ? searchOrParams
+    : new URLSearchParams(searchOrParams || "");
+  const extra = [];
+  for (const [key, value] of params.entries()) {
+    if (key === LOADER_QUERY_KEY) continue;
+    extra.push([key, value]);
+  }
+  return extra;
+}
+
+// 保留原 specifier 的查询参数（如动态导入的 ?retry=1 缓存击穿参数）与 hash，并统一写入当前实例的 harnessLoader 标记。
+function applyLoaderTag(baseUrl, instanceId, extraParams = [], hash = "") {
+  const tagged = new URL(baseUrl instanceof URL ? baseUrl.href : baseUrl);
+  tagged.search = "";
+  for (const [key, value] of extraParams) {
+    if (key === LOADER_QUERY_KEY) continue;
+    tagged.searchParams.append(key, value);
+  }
+  tagged.searchParams.set(LOADER_QUERY_KEY, instanceId);
+  if (hash) {
+    tagged.hash = hash;
+  }
+  return tagged;
+}
+
+// 全进程仅注册唯一一个同步 module.registerHooks，按 URL 查询串 instanceId O(1) 分发，
+// 避免频繁创建/拆除钩子或在漏调 dispose() 时钩子链表线性堆叠退化。
+function ensureSingletonHook() {
+  if (globalThis[SINGLETON_HOOK_SYMBOL]) return globalThis[SINGLETON_HOOK_SYMBOL];
+  const hook = registerHooks({
+    resolve(specifier, context, nextResolve) {
+      const idFromSpecifier = readLoaderIdFromUrl(specifier);
+      const instanceId = idFromSpecifier || readLoaderIdFromUrl(context.parentURL);
+      if (!instanceId) return nextResolve(specifier, context);
+      if (getDisposedIds().has(instanceId)) {
+        throw new Error(`Harness ESM Loader (${instanceId}) 已释放，禁止继续解析或加载模块：${specifier}`);
+      }
+      const entry = getConfigRegistry().get(instanceId);
+      if (!entry) return nextResolve(specifier, context);
+      if (specifier.startsWith("node:") || (!specifier.startsWith(".") && !specifier.startsWith("/") && !specifier.startsWith("file:"))) {
+        return nextResolve(specifier, context);
+      }
+
+      const { rootDir, mockBucket } = entry;
+      let targetFile;
+      let extraParams = [];
+      let hash = "";
+      if (specifier.startsWith("file:")) {
+        const parsed = new URL(specifier);
+        extraParams = extractExtraQueryParams(parsed.searchParams);
+        hash = parsed.hash;
+        targetFile = resolveAssetPath(specifier, rootDir);
+      } else if (specifier.startsWith("/")) {
+        const { pathPart, search, hash: rawHash } = splitSpecifierSuffix(specifier);
+        extraParams = extractExtraQueryParams(search);
+        hash = rawHash;
+        targetFile = resolveAssetPath(pathPart, rootDir);
+      } else {
+        const parentClean = new URL(context.parentURL);
+        parentClean.search = "";
+        parentClean.hash = "";
+        const resolvedUrl = new URL(specifier, parentClean);
+        extraParams = extractExtraQueryParams(resolvedUrl.searchParams);
+        hash = resolvedUrl.hash;
+        resolvedUrl.search = "";
+        resolvedUrl.hash = "";
+        targetFile = resolve(fileURLToPath(resolvedUrl));
+      }
+
+      const key = canonicalPathKey(targetFile);
+      const taggedUrl = applyLoaderTag(pathToFileURL(targetFile), instanceId, extraParams, hash);
+
+      if (mockBucket.has(key)) {
+        return { url: taggedUrl.href, format: "module", shortCircuit: true };
+      }
+      if (isInsideRoot(targetFile, rootDir)) {
+        // 全量资源（含 vendor/ 下的 mermaid / dompurify / marked / prosemirror）均按 ?harnessLoader=instanceId 严格隔离，
+        // 避免第三方库的模块顶层状态或首评 window/navigator 快照跨测试污染；同时保留原 query 与 hash。
+        const resolved = nextResolve(pathToFileURL(targetFile).href, context);
+        const nextUrl = applyLoaderTag(resolved.url, instanceId, extraParams, hash);
+        return { ...resolved, url: nextUrl.href, shortCircuit: true };
+      }
+      return nextResolve(specifier, context);
+    },
+
+    load(url, context, nextLoad) {
+      const instanceId = readLoaderIdFromUrl(url);
+      if (!instanceId) return nextLoad(url, context);
+      if (getDisposedIds().has(instanceId)) {
+        throw new Error(`Harness ESM Loader (${instanceId}) 已释放，禁止继续解析或加载模块：${url}`);
+      }
+      const entry = getConfigRegistry().get(instanceId);
+      if (!entry) return nextLoad(url, context);
+      const { rootDir, mockBucket } = entry;
+      const key = canonicalPathKey(resolveAssetPath(url, rootDir));
+      if (!mockBucket.has(key)) return nextLoad(url, context);
+      return {
+        format: "module",
+        source: buildMockModuleSource(instanceId, key, mockBucket.get(key)),
+        shortCircuit: true,
+      };
+    },
+  });
+  globalThis[SINGLETON_HOOK_SYMBOL] = hook;
+  return hook;
 }
 
 function canonicalPathKey(filePath) {
@@ -101,35 +248,77 @@ function buildMockModuleSource(instanceId, mockKey, mockValue) {
   return `${lines.join("\n")}\n`;
 }
 
-function installGlobals(globals) {
-  const backups = [];
-  if (!globals || typeof globals !== "object") return backups;
+// 并发 globalThis 按 key 层栈管理：支持任意非 LIFO 释放顺序（A 建 -> B 建 -> A 释 -> B 释）零污染恢复。
+function installGlobals(instanceId, globals) {
+  const installedKeys = [];
+  if (!globals || typeof globals !== "object") return installedKeys;
+  const stacks = getGlobalStacks();
   try {
     for (const [key, value] of Object.entries(globals)) {
-      const existed = Object.prototype.hasOwnProperty.call(globalThis, key);
-      const descriptor = existed ? Object.getOwnPropertyDescriptor(globalThis, key) : undefined;
-      backups.push({ key, existed, descriptor });
-      Object.defineProperty(globalThis, key, {
-        value,
-        writable: true,
-        enumerable: true,
-        configurable: true,
-      });
+      let stack = stacks.get(key);
+      const createdStack = !stack;
+      if (!stack) {
+        const baseExisted = Object.prototype.hasOwnProperty.call(globalThis, key);
+        const baseDescriptor = baseExisted ? Object.getOwnPropertyDescriptor(globalThis, key) : undefined;
+        stack = { baseExisted, baseDescriptor, layers: [] };
+        stacks.set(key, stack);
+      }
+      try {
+        Object.defineProperty(globalThis, key, {
+          value,
+          writable: true,
+          enumerable: true,
+          configurable: true,
+        });
+      } catch (defineError) {
+        if (createdStack && stack.layers.length === 0) {
+          stacks.delete(key);
+        }
+        throw defineError;
+      }
+      stack.layers.push({ instanceId, value });
+      installedKeys.push(key);
     }
-    return backups;
+    return installedKeys;
   } catch (error) {
-    restoreGlobals(backups);
+    restoreGlobals(instanceId, installedKeys);
     throw error;
   }
 }
 
-function restoreGlobals(backups) {
-  for (let i = backups.length - 1; i >= 0; i--) {
-    const { key, existed, descriptor } = backups[i];
-    if (existed && descriptor) {
-      Object.defineProperty(globalThis, key, descriptor);
+function restoreGlobals(instanceId, keys) {
+  if (!Array.isArray(keys) || keys.length === 0) return;
+  const stacks = getGlobalStacks();
+  for (let i = keys.length - 1; i >= 0; i--) {
+    const key = keys[i];
+    const stack = stacks.get(key);
+    if (!stack) continue;
+    let layerIdx = -1;
+    for (let j = stack.layers.length - 1; j >= 0; j--) {
+      if (stack.layers[j].instanceId === instanceId) {
+        layerIdx = j;
+        break;
+      }
+    }
+    if (layerIdx === -1) continue;
+    const wasTop = layerIdx === stack.layers.length - 1;
+    stack.layers.splice(layerIdx, 1);
+    if (!wasTop) continue;
+    if (stack.layers.length > 0) {
+      const top = stack.layers[stack.layers.length - 1];
+      Object.defineProperty(globalThis, key, {
+        value: top.value,
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
     } else {
-      delete globalThis[key];
+      stacks.delete(key);
+      if (stack.baseExisted && stack.baseDescriptor) {
+        Object.defineProperty(globalThis, key, stack.baseDescriptor);
+      } else {
+        delete globalThis[key];
+      }
     }
   }
 }
@@ -145,70 +334,22 @@ export function createHarnessModuleLoader({ mocks = {}, globals = {}, assetRoot 
   }
 
   const registry = getRegistry();
+  const configs = getConfigRegistry();
+  const disposedIds = getDisposedIds();
   registry.set(instanceId, mockBucket);
+  configs.set(instanceId, { rootDir, mockBucket });
 
-  let globalBackups = [];
-  let hook = null;
+  let installedGlobalKeys = [];
   let disposed = false;
 
   try {
-    globalBackups = installGlobals(globals);
-    hook = registerHooks({
-      resolve(specifier, context, nextResolve) {
-        const ownSpecifier = readLoaderIdFromUrl(specifier) === instanceId;
-        const ownParent = readLoaderIdFromUrl(context.parentURL) === instanceId;
-        if (!ownSpecifier && !ownParent) return nextResolve(specifier, context);
-        if (specifier.startsWith("node:") || (!specifier.startsWith(".") && !specifier.startsWith("/") && !specifier.startsWith("file:"))) {
-          return nextResolve(specifier, context);
-        }
-
-        let targetFile;
-        if (specifier.startsWith("file:")) {
-          targetFile = resolveAssetPath(specifier, rootDir);
-        } else if (specifier.startsWith("/")) {
-          targetFile = resolveAssetPath(specifier, rootDir);
-        } else {
-          const parentClean = new URL(context.parentURL);
-          parentClean.search = "";
-          parentClean.hash = "";
-          const resolvedUrl = new URL(specifier, parentClean);
-          resolvedUrl.search = "";
-          resolvedUrl.hash = "";
-          targetFile = resolve(fileURLToPath(resolvedUrl));
-        }
-
-        const key = canonicalPathKey(targetFile);
-        const taggedUrl = pathToFileURL(targetFile);
-        taggedUrl.searchParams.set(LOADER_QUERY_KEY, instanceId);
-
-        if (mockBucket.has(key)) {
-          return { url: taggedUrl.href, format: "module", shortCircuit: true };
-        }
-        if (isInsideRoot(targetFile, rootDir)) {
-          // 走原生 nextResolve 校验目标文件真实存在与格式，再统一附加实例查询串实现完整依赖图隔离。
-          const resolved = nextResolve(pathToFileURL(targetFile).href, context);
-          const nextUrl = new URL(resolved.url);
-          nextUrl.searchParams.set(LOADER_QUERY_KEY, instanceId);
-          return { ...resolved, url: nextUrl.href, shortCircuit: true };
-        }
-        return nextResolve(specifier, context);
-      },
-
-      load(url, context, nextLoad) {
-        if (readLoaderIdFromUrl(url) !== instanceId) return nextLoad(url, context);
-        const key = canonicalPathKey(resolveAssetPath(url, rootDir));
-        if (!mockBucket.has(key)) return nextLoad(url, context);
-        return {
-          format: "module",
-          source: buildMockModuleSource(instanceId, key, mockBucket.get(key)),
-          shortCircuit: true,
-        };
-      },
-    });
+    installedGlobalKeys = installGlobals(instanceId, globals);
+    ensureSingletonHook();
   } catch (error) {
-    if (hook) hook.deregister();
-    restoreGlobals(globalBackups);
+    restoreGlobals(instanceId, installedGlobalKeys);
+    mockBucket.clear();
     registry.delete(instanceId);
+    configs.delete(instanceId);
     throw error;
   }
 
@@ -219,21 +360,33 @@ export function createHarnessModuleLoader({ mocks = {}, globals = {}, assetRoot 
       if (disposed) {
         throw new Error(`Harness ESM Loader (${instanceId}) 已释放，不能再导入模块：${relPath}`);
       }
-      const targetFile = resolveAssetPath(relPath, rootDir);
-      const targetUrl = pathToFileURL(targetFile);
-      targetUrl.searchParams.set(LOADER_QUERY_KEY, instanceId);
+      const raw = String(relPath || "").trim();
+      let targetFile;
+      let extraParams = [];
+      let hash = "";
+      if (raw.startsWith("file:")) {
+        const parsed = new URL(raw);
+        extraParams = extractExtraQueryParams(parsed.searchParams);
+        hash = parsed.hash;
+        targetFile = resolveAssetPath(raw, rootDir);
+      } else {
+        const { pathPart, search, hash: rawHash } = splitSpecifierSuffix(raw);
+        extraParams = extractExtraQueryParams(search);
+        hash = rawHash;
+        targetFile = resolveAssetPath(pathPart, rootDir);
+      }
+      const targetUrl = applyLoaderTag(pathToFileURL(targetFile), instanceId, extraParams, hash);
       return import(targetUrl.href);
     },
     dispose() {
       if (disposed) return;
       disposed = true;
-      if (hook) {
-        hook.deregister();
-        hook = null;
-      }
-      restoreGlobals(globalBackups);
-      globalBackups = [];
+      disposedIds.add(instanceId);
+      restoreGlobals(instanceId, installedGlobalKeys);
+      installedGlobalKeys = [];
+      mockBucket.clear();
       registry.delete(instanceId);
+      configs.delete(instanceId);
     },
   };
 }

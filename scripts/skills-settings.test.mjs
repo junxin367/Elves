@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import test from "node:test";
+import "./harness-test-safety.mjs";
 
 import {
   SKILL_ICON_ONLY_THRESHOLD,
