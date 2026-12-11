@@ -47,7 +47,7 @@ export const HYGIENE_INFRA_WHITELIST = new Set([
 ]);
 
 // 既有 harness-source.mjs 导入与 vm.runInContext / vm.createContext 调用上限基线（P0-B 分批清零，不得新增或上涨；
-// 全仓独立 scripts/*.test.mjs 已 100% 清零移除，目前仅余 scripts/harness-ui-state/* 16 个历史文件待分批迁移）
+// 全仓独立 scripts/*.test.mjs 已 100% 清零移除，目前仅余 scripts/harness-ui-state/* 13 个历史文件待分批迁移）
 export const LEGACY_VM_AND_HARNESS_SOURCE_CEILINGS = Object.freeze({
   "scripts/harness-ui-state/01-navigation-settings.case.mjs": 59,
   "scripts/harness-ui-state/02-attachments-fast-usage.case.mjs": 74,
@@ -55,12 +55,9 @@ export const LEGACY_VM_AND_HARNESS_SOURCE_CEILINGS = Object.freeze({
   "scripts/harness-ui-state/04-permissions-composer-theme.case.mjs": 72,
   "scripts/harness-ui-state/05-goal-queue-compaction.case.mjs": 68,
   "scripts/harness-ui-state/07-ownership-deletion-send-recovery.case.mjs": 50,
-  "scripts/harness-ui-state/08-reconnect-side-drafts.case.mjs": 44,
   "scripts/harness-ui-state/09-claude-codex-history-models.case.mjs": 51,
-  "scripts/harness-ui-state/11-compaction-fork-scheduled.case.mjs": 45,
   "scripts/harness-ui-state/12-instances-ui-components.case.mjs": 46,
   "scripts/harness-ui-state/13-context-menu-live-store.case.mjs": 77,
-  "scripts/harness-ui-state/18-skills-effort-approval-deck.case.mjs": 43,
   "scripts/harness-ui-state/19-scroll-install-focus-catalog.case.mjs": 85,
   "scripts/harness-ui-state/20-theme-session-isolation-mobile.case.mjs": 96,
   "scripts/harness-ui-state/shared-core.mjs": 16,
