@@ -301,6 +301,7 @@ export function mountSessionTools(options) {
         mobilePages().open(name);
       } finally {
         mobileSwitchDepth--;
+        if (!mobileToolsOverlayActive && !mobileSwitchDepth) clearStaleMobileOverride();
       }
     }
   }
@@ -323,6 +324,8 @@ export function mountSessionTools(options) {
       getContext: () => getContext() || {},
       read: options.readTasks,
       stop: options.stopTask,
+      describeTask: options.describeTask,
+      buildTaskActions: options.buildTaskActions,
       pending: stopRequests,
       onOverlayChange: active => {
         mobileTasksOverlayActive = active === true;
@@ -416,6 +419,7 @@ export function mountSessionTools(options) {
         mobilePages().openFile(path, line);
       } finally {
         mobileSwitchDepth--;
+        if (!mobileToolsOverlayActive && !mobileSwitchDepth) clearStaleMobileOverride();
       }
     }
   }

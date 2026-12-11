@@ -1921,3 +1921,335 @@ test("回归 [Round 2 P2-1]：turnSeq-only 补载晋升 key 后若目标 DOM 节
     nav.dispose();
   });
 });
+
+// ---------------------------------------------------------------------------
+// 7. ARCH-004 Round 1 审查回归：导航近底防误 reengage、补载刻度刷新、拖扫虚拟卸载与父链环防御
+// ---------------------------------------------------------------------------
+
+test("回归 [ARCH-004 R1 / 项 1]：受控导航滚动收口（含 smooth 多帧与 Alt+ArrowDown）距底 <= 24px 绝不误触发 reengage 与已读，仅主动手势恢复", async () => {
+  const { createAutoFollowScroller } = await import("../assets/harness/ui/scroll-follow.js");
+  await runWithNavModule(async (mod, { doc }) => {
+    const hostEl = createMiniElement("section", doc, "conversation");
+    const messagesEl = createMiniElement("div", doc, "messages");
+    messagesEl.clientHeight = 500;
+    messagesEl.scrollHeight = 1400; // maxScrollTop = 900
+    messagesEl.scrollTop = 520;
+    hostEl.append(messagesEl);
+    doc.body.append(hostEl);
+
+    const turns = Array.from({ length: 5 }, (_, i) => makeTurn(i, {
+      id: `turn-nav-${i}`,
+      turnSeq: i,
+      userText: `第 ${i} 条用户消息`,
+      replyText: `第 ${i} 条回复`
+    }));
+    const nodeMap = attachRenderedTurnNodes(doc, messagesEl, turns, { spacingPx: 220, contentLeft: 80 });
+    // attachRenderedTurnNodes 将第 5 轮（index 4）放在 sectionTop = 20 + 4 * 220 = 900，targetTop = 900 - 24 = 876；
+    // 设 scrollHeight = 1386（maxScrollTop = 886），则落点 876 距底仅 10px（<= 24px），且 876 - 520 = 356 <= 500 触发 smooth。
+    messagesEl.scrollHeight = 1386;
+    messagesEl.scrollTop = 520;
+    messagesEl._rect = { left: 0, top: 0, width: 900, height: 500 };
+
+    const reengageReasons = [];
+    let readCount = 0;
+    const scrollFollow = createAutoFollowScroller(messagesEl, {
+      reengageThresholdPx: 24,
+      upwardHoldMs: 250,
+      initialFollow: false,
+      listenKeys: true,
+      onReengage: ({ reason }) => {
+        reengageReasons.push(reason);
+        readCount += 1;
+      }
+    });
+    scrollFollow.syncTop(messagesEl.scrollTop);
+
+    // 模拟真实浏览器 smooth 滚动：调用 scrollTo({ top, behavior: "smooth" }) 时不立即跳终态，而是记录待多帧推进
+    const pendingSmoothScrolls = [];
+    messagesEl.scrollTo = opts => {
+      const top = typeof opts === "object" ? opts.top : opts;
+      const behavior = typeof opts === "object" ? (opts.behavior || "auto") : "auto";
+      messagesEl._scrollCalls.push({ top, behavior });
+      if (behavior === "smooth") {
+        pendingSmoothScrolls.push(top);
+      } else {
+        messagesEl.scrollTop = top;
+      }
+    };
+
+    const navScrollInvocations = [];
+    const performNavigationScroll = ({ top = null, node = null, behavior = "auto", smooth = false, reason = "nav" }) => {
+      navScrollInvocations.push({ top, behavior, smooth, reason });
+      scrollFollow.setFollow(false);
+      scrollFollow.beginProgrammaticNavigation({ smooth, targetTop: top, durationMs: smooth ? 1200 : 160 });
+      if (top != null) {
+        messagesEl.scrollTo({ top, behavior });
+      } else if (node) {
+        node.scrollIntoView?.({ block: "start", behavior });
+      }
+      scrollFollow.syncTop(messagesEl.scrollTop);
+      return true;
+    };
+
+    const nav = mod.createUserMessageNav({
+      hostEl,
+      messagesEl,
+      getThreadId: () => "thread-r1-near-bottom",
+      getOwnerScope: () => "local",
+      getTurns: () => turns,
+      getTurnNode: id => nodeMap.get(id) || null,
+      readTurnIndex: async () => ({ ok: true, entries: [] }),
+      onBeforeScrollNavigate: () => { scrollFollow.setFollow(false); },
+      performNavigationScroll,
+      getLeftGutterPx: () => 80,
+      isDesktopMain: () => true,
+      flashDurationMs: 0
+    });
+
+    nav.mount();
+    nav.refresh({ immediate: true });
+    await sleep(5);
+
+    const ticks = nav.getState().railEl.querySelectorAll(".user-msg-nav-tick");
+    assert.equal(ticks.length, 5);
+
+    // 1) 点击末条刻度触发 smooth 多帧导航到距底 10px（<= 24px）处
+    ticks[4].dispatchEvent({ type: "click", bubbles: true });
+    await sleep(5);
+    assert.equal(navScrollInvocations.length, 1);
+    assert.equal(navScrollInvocations[0].smooth, true, "距离 <= 1 视口应走 smooth 导航");
+    assert.equal(pendingSmoothScrolls.at(-1), 876);
+
+    // 模拟浏览器多帧平滑动画派发中间帧与终态帧 scroll（520 -> 680 -> 820 -> 870 -> 876，末两帧均距底 <= 24px）
+    for (const frameTop of [680, 820, 870, 876]) {
+      messagesEl.scrollTop = frameTop;
+      messagesEl.dispatchEvent({ type: "scroll" });
+    }
+    assert.equal(scrollFollow.follow, false, "smooth 导航多帧逼近距底 <= 24px 绝不得触发 reengage");
+    assert.equal(reengageReasons.length, 0);
+    assert.equal(readCount, 0, "导航至近底消息绝不得误上报已读");
+
+    // 2) 焦点在 messagesEl 内按 Alt+ArrowDown：既不触发 scroll-follow 键盘 reengage，也不因导航滚动 reengage
+    messagesEl.scrollTop = 780;
+    scrollFollow.syncTop(780);
+    const altDownEvent = {
+      type: "keydown",
+      key: "ArrowDown",
+      altKey: true,
+      ctrlKey: false,
+      metaKey: false,
+      shiftKey: false,
+      target: messagesEl,
+      defaultPrevented: false,
+      preventDefault() { this.defaultPrevented = true; }
+    };
+    messagesEl.dispatchEvent(altDownEvent);
+    assert.equal(scrollFollow.follow, false, "Alt+ArrowDown 不得被 scroll-follow 误判为普通 ArrowDown 触发 reengage");
+    doc.dispatchEvent(altDownEvent);
+    await sleep(5);
+    for (const frameTop of [840, 876]) {
+      messagesEl.scrollTop = frameTop;
+      messagesEl.dispatchEvent({ type: "scroll" });
+    }
+    assert.equal(scrollFollow.follow, false, "Alt+ArrowDown 导航到距底 <= 24px 同样绝不得触发 reengage");
+    assert.equal(readCount, 0);
+
+    // 3) 用户主动向下滚轮：立即解除导航锁、恢复 follow=true 并上报已读
+    messagesEl.dispatchEvent({
+      type: "wheel",
+      deltaY: 60,
+      deltaX: 0,
+      deltaMode: 0,
+      target: messagesEl,
+      defaultPrevented: false
+    });
+    assert.equal(scrollFollow.follow, true, "用户主动向下滚轮必须恢复贴底跟随");
+    assert.deepEqual(reengageReasons, ["wheel"]);
+    assert.equal(readCount, 1);
+
+    // 4) 再次脱附后经导航到距底 10px，验证主动触摸下滑（touchmove dy < 0）恢复 follow 与已读
+    scrollFollow.disengage({ holdUpward: false, reason: "test" });
+    messagesEl.scrollTop = 700;
+    scrollFollow.syncTop(700);
+    ticks[4].dispatchEvent({ type: "click", bubbles: true });
+    await sleep(5);
+    messagesEl.scrollTop = 876;
+    messagesEl.dispatchEvent({ type: "scroll" });
+    assert.equal(scrollFollow.follow, false);
+    assert.equal(readCount, 1);
+
+    messagesEl.dispatchEvent({ type: "touchstart", touches: [{ clientX: 100, clientY: 300 }] });
+    messagesEl.dispatchEvent({
+      type: "touchmove",
+      touches: [{ clientX: 100, clientY: 260 }], // dy = -40 -> 向下翻阅
+      target: messagesEl,
+      defaultPrevented: false
+    });
+    assert.equal(scrollFollow.follow, true, "用户主动触摸下滑必须解除导航锁并恢复跟随");
+    assert.equal(readCount, 2);
+
+    nav.dispose();
+    scrollFollow.dispose();
+  });
+});
+
+test("回归 [ARCH-004 R1 / 项 2]：远端刻度补载后 groupNavigationEntries 识别状态变化，syncExistingGroupTicks 同步 loaded / itemId / aria-label", async () => {
+  await runWithNavModule(async (mod, { doc }) => {
+    const hostEl = createMiniElement("section", doc, "conversation");
+    const messagesEl = createMiniElement("div", doc, "messages");
+    messagesEl.clientHeight = 600;
+    hostEl.append(messagesEl);
+    doc.body.append(hostEl);
+
+    const remoteEntries = [
+      { turnSeq: 0, turnId: "t-0", role: "user", userPreview: "远端第 0 轮截断预览" },
+      { turnSeq: 1, turnId: "t-1", role: "user", userPreview: "远端第 1 轮截断预览" },
+      { turnSeq: 2, turnId: "t-2", role: "user", userPreview: "本地第 2 轮" },
+      { turnSeq: 3, turnId: "t-3", role: "user", userPreview: "本地第 3 轮" }
+    ];
+    let localTurns = [
+      makeTurn(2, { id: "t-2", turnSeq: 2, userId: "u-2", userText: "本地第 2 轮" }),
+      makeTurn(3, { id: "t-3", turnSeq: 3, userId: "u-3", userText: "本地第 3 轮" })
+    ];
+
+    const nav = mod.createUserMessageNav({
+      hostEl,
+      messagesEl,
+      getThreadId: () => "thread-r1-tick-sync",
+      getOwnerScope: () => "local",
+      getTurns: () => localTurns,
+      readTurnIndex: async () => ({ ok: true, entries: remoteEntries }),
+      getLeftGutterPx: () => 80,
+      isDesktopMain: () => true
+    });
+
+    nav.mount();
+    nav.refresh({ immediate: true });
+    await sleep(10);
+
+    const firstGroupElBefore = nav.getState().railEl.children[0];
+    const ticksBefore = nav.getState().railEl.querySelectorAll(".user-msg-nav-tick");
+    assert.equal(ticksBefore[0].dataset.loaded, "false");
+    assert.equal(ticksBefore[0].dataset.itemId, undefined);
+    assert.equal(ticksBefore[0].getAttribute("aria-label"), "第 1 条用户消息：远端第 0 轮截断预览");
+
+    // 模拟远端第 0 轮已补载至本地 turns（loaded: false -> true、补齐 itemId 与完整预览）
+    const hydratedTurn0 = makeTurn(0, { id: "t-0", turnSeq: 0, userText: "补载后的完整第 0 轮提问内容" });
+    hydratedTurn0.items[0].id = "u-hydrated-0";
+    localTurns = [
+      hydratedTurn0,
+      ...localTurns
+    ];
+    nav.refresh({ immediate: true });
+    await sleep(5);
+
+    assert.strictEqual(nav.getState().railEl.children[0], firstGroupElBefore, "同分组刻度数不变时应原位复用分组 DOM 节点");
+    const ticksAfter = nav.getState().railEl.querySelectorAll(".user-msg-nav-tick");
+    assert.strictEqual(ticksAfter[0], ticksBefore[0], "同位置刻度按钮应原位同步属性不闪烁");
+    assert.equal(ticksAfter[0].dataset.loaded, "true", "补载后 tick.dataset.loaded 必须更新为 true");
+    assert.equal(ticksAfter[0].dataset.itemId, "u-hydrated-0", "补载后 tick.dataset.itemId 必须同步为真实 itemId");
+    assert.equal(ticksAfter[0].getAttribute("aria-label"), "第 1 条用户消息：补载后的完整第 0 轮提问内容");
+    // 未补载的第 1 轮保持 loaded="false"
+    assert.equal(ticksAfter[1].dataset.loaded, "false");
+
+    nav.dispose();
+  });
+});
+
+test("回归 [ARCH-004 R1 / 项 7a & 7b]：拖扫命中已加载但虚拟卸载轮次经 scrollToVirtualTurn 定位，且父链环节点零死循环", async () => {
+  await runWithNavModule(async (mod, { doc }) => {
+    const hostEl = createMiniElement("section", doc, "conversation");
+    const messagesEl = createMiniElement("div", doc, "messages");
+    messagesEl.clientHeight = 500;
+    messagesEl.scrollHeight = 3000;
+    hostEl.append(messagesEl);
+    doc.body.append(hostEl);
+
+    const remoteEntries = [
+      { turnSeq: 0, turnId: "t-remote-0", role: "user", userPreview: "未加载远端第 0 轮" },
+      { turnSeq: 1, turnId: "t-virtual-1", role: "user", userPreview: "已加载但虚拟卸载第 1 轮" },
+      { turnSeq: 2, turnId: "t-mounted-2", role: "user", userPreview: "已挂载第 2 轮" },
+      { turnSeq: 3, turnId: "t-mounted-3", role: "user", userPreview: "已挂载第 3 轮" }
+    ];
+    const localTurns = [
+      makeTurn(1, { id: "t-virtual-1", turnSeq: 1, userId: "u-v1", userText: "已加载但虚拟卸载第 1 轮" }),
+      makeTurn(2, { id: "t-mounted-2", turnSeq: 2, userId: "u-m2", userText: "已挂载第 2 轮" }),
+      makeTurn(3, { id: "t-mounted-3", turnSeq: 3, userId: "u-m3", userText: "已挂载第 3 轮" })
+    ];
+    // 仅挂载 t-mounted-2 与 t-mounted-3，t-virtual-1 已在本地 turns 中但 DOM 被虚拟卸载
+    const nodeMap = attachRenderedTurnNodes(doc, messagesEl, localTurns.slice(1), { spacingPx: 260, contentLeft: 80 });
+
+    const virtualScrubCalls = [];
+    const jumpCalls = [];
+    const nav = mod.createUserMessageNav({
+      hostEl,
+      messagesEl,
+      getThreadId: () => "thread-r1-scrub-virtual",
+      getOwnerScope: () => "local",
+      getTurns: () => localTurns,
+      getTurnNode: id => nodeMap.get(id) || null,
+      readTurnIndex: async () => ({ ok: true, entries: remoteEntries }),
+      jumpToTurn: async req => { jumpCalls.push(req); return { ok: true }; },
+      scrollToVirtualTurn: req => {
+        virtualScrubCalls.push(req);
+        messagesEl.scrollTop = 320;
+        return true;
+      },
+      getLeftGutterPx: () => 80,
+      isDesktopMain: () => true
+    });
+
+    nav.mount();
+    nav.refresh({ immediate: true });
+    await sleep(10);
+
+    const railEl = nav.getState().railEl;
+    const ticks = railEl.querySelectorAll(".user-msg-nav-tick");
+    assert.equal(ticks.length, 4);
+
+    // 7a) 按住从第 3 条拖扫至已加载但 DOM 虚拟卸载的第 1 条（index=1）
+    railEl.dispatchEvent({ type: "pointerdown", button: 0, pointerId: 11, clientY: 42, target: ticks[3] });
+    railEl.dispatchEvent({ type: "pointermove", pointerId: 11, clientY: 18, target: ticks[1] });
+    assert.equal(virtualScrubCalls.length, 1, "拖扫命中已加载但虚拟卸载轮次必须调用 scrollToVirtualTurn 定位");
+    assert.equal(virtualScrubCalls[0].turnId, "t-virtual-1");
+    assert.equal(messagesEl.scrollTop, 320);
+    assert.equal(nav.getState().currentEntryIndex, 1, "虚拟拖扫成功后应同步刷新当前阅读标记");
+    assert.equal(jumpCalls.length, 0, "拖扫严禁触发远程 jumpToTurn 补载");
+
+    // 继续扫过未加载远端项（index=0）：严禁触发 scrollToVirtualTurn 或 jumpToTurn
+    railEl.dispatchEvent({ type: "pointermove", pointerId: 11, clientY: 6, target: ticks[0] });
+    assert.equal(virtualScrubCalls.length, 1, "扫过未加载远端项不得触发 scrollToVirtualTurn");
+    assert.equal(jumpCalls.length, 0, "扫过未加载远端项不得触发远程补载");
+    railEl.dispatchEvent({ type: "pointerup", pointerId: 11 });
+
+    // 7b) 父链成环防御：同时构造环状 target 与环状 hostEl.parentElement 触发 Alt+ArrowDown，验证安全退出不死循环
+    const cyclicA = createMiniElement("div", doc);
+    const cyclicB = createMiniElement("div", doc);
+    cyclicA.parentElement = cyclicB;
+    cyclicB.parentElement = cyclicA;
+    const origHostParent = hostEl.parentElement;
+    hostEl.parentElement = cyclicA;
+    try {
+      const keyEvt = {
+        type: "keydown",
+        key: "ArrowDown",
+        altKey: true,
+        ctrlKey: false,
+        metaKey: false,
+        shiftKey: false,
+        target: cyclicA,
+        defaultPrevented: false,
+        preventDefault() { this.defaultPrevented = true; }
+      };
+      const notPrevented = doc.dispatchEvent(keyEvt);
+      assert.equal(notPrevented, false, "环状父链下经 guard < 2048 保护安全终止并正常消费 Alt+ArrowDown 快捷键");
+      assert.equal(nav.getState().currentEntryIndex, 2, "快捷键导航应前进至下一已加载轮次");
+    } finally {
+      hostEl.parentElement = origHostParent;
+      cyclicA.parentElement = null;
+      cyclicB.parentElement = null;
+    }
+
+    nav.dispose();
+  });
+});

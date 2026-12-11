@@ -491,7 +491,8 @@ export function createReaderTabs({
         }
       })
       : taskPage ? mountTaskView(view, { item, getContext: rendererOptions.getContext, read: options.readTasks,
-        stop: options.stopTask, pending: stopRequests, openTask: task => { if (ownsTab()) openTask(task); } })
+        stop: options.stopTask, pending: stopRequests, openTask: task => { if (ownsTab()) openTask(task); },
+        describeTask: options.describeTask, buildTaskActions: options.buildTaskActions })
       : item.kind === "changes" || item.kind === "change"
       ? mountSessionToolPages({ ...rendererOptions, cache: item.kind === "changes" ? options.cache : null })
       : mountSessionFiles(rendererOptions);

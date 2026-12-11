@@ -813,6 +813,12 @@ export function createUserMessageNav(options = {}) {
   const onBeforeScrollNavigate = typeof options.onBeforeScrollNavigate === "function"
     ? options.onBeforeScrollNavigate
     : null;
+  const performNavigationScroll = typeof options.performNavigationScroll === "function"
+    ? options.performNavigationScroll
+    : null;
+  const scrollToVirtualTurn = typeof options.scrollToVirtualTurn === "function"
+    ? options.scrollToVirtualTurn
+    : null;
   const readTurnIndexFn = typeof options.readTurnIndex === "function"
     ? options.readTurnIndex
     : (typeof apiModule?.readTurnIndex === "function" ? apiModule.readTurnIndex : null);
@@ -1360,7 +1366,7 @@ export function createUserMessageNav(options = {}) {
     return null;
   }
 
-  function scrollMessagesToNode(node, { forceInstant = false, flash = true } = {}) {
+  function scrollMessagesToNode(node, { forceInstant = false, flash = true, reason = "click", entry = null } = {}) {
     if (!messagesEl || !node) return false;
     const targetTop = computeTargetScrollTop(node);
     const currentTop = Number(messagesEl.scrollTop) || 0;
@@ -1369,7 +1375,18 @@ export function createUserMessageNav(options = {}) {
     const useSmooth = !forceInstant && !isReducedMotion() && targetTop != null && distance <= viewportH;
     const behavior = useSmooth ? "smooth" : "auto";
 
-    if (targetTop != null) {
+    // ARCH-004 Phase 4（OPT-012 导航滚动收口）：优先委托宿主受控导航滚动原语，
+    // 统一在写入 scrollTop / smooth scrollTo 前后登记编程式导航保护与 widthAnchor，避免近底导航误触发 reengage 与已读上报。
+    if (performNavigationScroll) {
+      performNavigationScroll({
+        top: targetTop,
+        node,
+        behavior,
+        smooth: useSmooth,
+        reason,
+        entry
+      });
+    } else if (targetTop != null) {
       if (typeof messagesEl.scrollTo === "function") {
         messagesEl.scrollTo({ top: targetTop, behavior });
       } else {
@@ -1439,14 +1456,14 @@ export function createUserMessageNav(options = {}) {
     }
   }
 
-  async function navigateToEntry(entry, { forceInstant = false, flash = true } = {}) {
+  async function navigateToEntry(entry, { forceInstant = false, flash = true, reason = "click" } = {}) {
     if (disposed || !entry) return false;
     const localNode = entry.loaded ? resolveTargetMessageNode(entry) : null;
     if (localNode) {
       abortJumpRequest();
       if (entry.entryKey) entryErrors.delete(entry.entryKey);
       onBeforeScrollNavigate?.();
-      scrollMessagesToNode(localNode, { forceInstant, flash });
+      scrollMessagesToNode(localNode, { forceInstant, flash, reason, entry });
       applyCurrentReadingMarker(entry.index, { scrollRail: scrubPointerId == null });
       if (previewOpen && previewEntryKey === (entry.entryKey || entry.id)) {
         renderPreviewContent(entry);
@@ -1551,7 +1568,7 @@ export function createUserMessageNav(options = {}) {
       const refreshedKey = refreshedEntry?.entryKey || refreshedEntry?.id || "";
       if (refreshedKey) entryErrors.delete(refreshedKey);
       onBeforeScrollNavigate?.();
-      scrollMessagesToNode(targetNode, { forceInstant: true, flash });
+      scrollMessagesToNode(targetNode, { forceInstant: true, flash, reason: "remote-jump", entry: refreshedEntry });
       applyCurrentReadingMarker(refreshedEntry.index, { scrollRail: true });
       if (previewOpen && (previewEntryKey === targetKey || (refreshedKey && previewEntryKey === refreshedKey))) {
         if (refreshedKey) {
@@ -1607,12 +1624,27 @@ export function createUserMessageNav(options = {}) {
   }
 
   function syncExistingGroupTicks(record, group) {
+    record.group = group;
+    if (record.node?.dataset) {
+      record.node.dataset.groupIndex = String(group.groupIndex);
+      record.node.dataset.range = group.label;
+    }
     for (let i = 0; i < group.entries.length; i++) {
       const entry = group.entries[i];
       const tick = record.ticks[i];
       if (!tick) continue;
+      const key = entry.entryKey || entry.id || "";
+      tick.dataset.entryKey = key;
+      if (entry.turnId) tick.dataset.turnId = entry.turnId;
+      else delete tick.dataset.turnId;
+      if (entry.itemId) tick.dataset.itemId = entry.itemId;
+      else delete tick.dataset.itemId;
+      if (entry.turnSeq !== null && entry.turnSeq !== undefined) tick.dataset.turnSeq = String(entry.turnSeq);
+      else delete tick.dataset.turnSeq;
       tick.dataset.entryIndex = String(entry.index);
       tick.dataset.loaded = entry.loaded ? "true" : "false";
+      const labelPrefix = `第 ${entry.ordinal} 条用户消息：`;
+      tick.setAttribute?.("aria-label", `${labelPrefix}${entry.userPreview}`);
       const bookmarked = isEntryBookmarked(entry);
       tick.classList?.toggle?.("is-bookmarked", bookmarked);
       if (bookmarked) tick.dataset.bookmarked = "true";
@@ -1638,7 +1670,7 @@ export function createUserMessageNav(options = {}) {
 
     for (const group of nextGroups) {
       const existing = renderedGroups.get(group.key);
-      if (existing && existing.group === group) {
+      if (existing && (existing.group === group || existing.ticks.length === group.entries.length)) {
         syncExistingGroupTicks(existing, group);
         for (let i = 0; i < existing.ticks.length; i++) {
           nextTicks[group.startIndex + i] = existing.ticks[i];
@@ -1953,13 +1985,28 @@ export function createUserMessageNav(options = {}) {
     if (key === scrubLastKey) return;
     scrubLastKey = key;
 
-    // 按住拖扫仅对已在 DOM 中的已加载项即时定位；扫过未加载项时停止即时定位，严禁触发远程补载。
+    // 按住拖扫对本地已加载项即时定位（含虚拟卸载轮次经宿主估算偏移同步滚至目标区）；扫过未加载远端项时停止即时定位，严禁触发远程补载。
     if (!entry.loaded) return;
     const node = resolveTargetMessageNode(entry);
-    if (!node) return;
-    onBeforeScrollNavigate?.();
-    scrollMessagesToNode(node, { forceInstant: true, flash: false });
-    applyCurrentReadingMarker(idx, { scrollRail: false });
+    if (node) {
+      onBeforeScrollNavigate?.();
+      scrollMessagesToNode(node, { forceInstant: true, flash: false, reason: "scrub", entry });
+      applyCurrentReadingMarker(idx, { scrollRail: false });
+      return;
+    }
+    if (scrollToVirtualTurn && entry.turnId) {
+      onBeforeScrollNavigate?.();
+      const positioned = scrollToVirtualTurn({
+        turnId: entry.turnId,
+        turnSeq: entry.turnSeq,
+        itemId: entry.itemId,
+        entryKey: entry.entryKey,
+        entry
+      });
+      if (positioned !== false) {
+        applyCurrentReadingMarker(idx, { scrollRail: false });
+      }
+    }
   }
 
   function handleRailPointerEnd(event) {
@@ -2088,7 +2135,8 @@ export function createUserMessageNav(options = {}) {
 
   function isEditableKeyboardTarget(target) {
     let cur = target && typeof target === "object" ? target : null;
-    while (cur && typeof cur === "object") {
+    let guard = 0;
+    while (cur && typeof cur === "object" && guard < 2048) {
       const tag = typeof cur.tagName === "string" ? cur.tagName.toUpperCase() : "";
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
       if (cur.isContentEditable === true) return true;
@@ -2101,20 +2149,17 @@ export function createUserMessageNav(options = {}) {
           if (normalized === "false") return false;
         }
       }
-      if (typeof cur.closest === "function" && cur === target && cur.closest(
-        "input,textarea,select,[contenteditable=''],[contenteditable='true'],[contenteditable='plaintext-only'],.ProseMirror"
-      )) {
-        return true;
-      }
       cur = cur.parentElement || cur.parentNode || null;
       if (cur && cur.nodeType !== 1) break;
+      guard++;
     }
     return false;
   }
 
   function isHiddenOrInertContainer(node) {
     let cur = node && typeof node === "object" ? node : null;
-    while (cur && cur.nodeType === 1) {
+    let guard = 0;
+    while (cur && cur.nodeType === 1 && guard < 2048) {
       if (cur.hidden || cur.inert) return true;
       if (typeof cur.getAttribute === "function") {
         if (cur.getAttribute("hidden") !== null || cur.getAttribute("inert") !== null) return true;
@@ -2124,13 +2169,21 @@ export function createUserMessageNav(options = {}) {
       const visibility = cur.style?.visibility;
       if (display === "none" || visibility === "hidden") return true;
       cur = cur.parentElement || cur.parentNode || null;
+      guard++;
     }
     return false;
   }
 
   function isInsideWorkspaceReader(node) {
-    if (!node || typeof node !== "object") return false;
-    return Boolean(node.classList?.contains?.("workspace-reader") || node.closest?.(".workspace-reader"));
+    let cur = node && typeof node === "object" ? node : null;
+    let guard = 0;
+    while (cur && typeof cur === "object" && guard < 2048) {
+      if (cur.classList?.contains?.("workspace-reader")) return true;
+      cur = cur.parentElement || cur.parentNode || null;
+      if (cur && cur.nodeType !== 1) break;
+      guard++;
+    }
+    return false;
   }
 
   function handleDocumentKeyDown(event) {
@@ -2162,7 +2215,7 @@ export function createUserMessageNav(options = {}) {
     const targetEntry = entries[targetIdx];
     if (!targetEntry) return;
     event.preventDefault?.();
-    void navigateToEntry(targetEntry);
+    void navigateToEntry(targetEntry, { reason: "keyboard" });
   }
 
   function handleViewportResize() {

@@ -92,7 +92,109 @@ export function restoreOutputScrollPosition(output, { streaming = false } = {}) 
   });
 }
 
-export function renderToolOutput(details, item, { streaming = false, streamKey = "", markdownOptions = null, onHydrate = null } = {}) {
+function resolveHydrateTurnId(details, item, explicitTurnId, streamKey) {
+  if (typeof explicitTurnId === "string" && explicitTurnId.trim()) return explicitTurnId.trim();
+  if (typeof item?.turnId === "string" && item.turnId.trim()) return item.turnId.trim();
+  let cur = details && typeof details === "object" ? details : null;
+  let guard = 0;
+  while (cur && typeof cur === "object" && guard < 256) {
+    const tid = (typeof cur.dataset?.turnId === "string" && cur.dataset.turnId.trim())
+      || (typeof cur.getAttribute === "function" && String(cur.getAttribute("data-turn-id") || "").trim())
+      || "";
+    if (tid) return tid;
+    cur = cur.parentElement || cur.parentNode || null;
+    guard++;
+  }
+  if (typeof streamKey === "string" && streamKey) {
+    const rawKey = streamKey.replace(/^pane:[^:]+:/, "");
+    const itemId = item?.id != null ? String(item.id) : "";
+    const suffix = itemId ? `:${itemId}` : "";
+    if (suffix && rawKey.endsWith(suffix)) {
+      const candidate = rawKey.slice(0, -suffix.length);
+      if (candidate) return candidate;
+    }
+    const lastColon = rawKey.lastIndexOf(":");
+    if (lastColon > 0) return rawKey.slice(0, lastColon);
+  }
+  return "";
+}
+
+function collectDeferredBlobIds(pipeline) {
+  const ids = [];
+  if (Array.isArray(pipeline?.deferredBlobs)) {
+    for (const entry of pipeline.deferredBlobs) {
+      if (typeof entry?.blobId === "string" && entry.blobId) ids.push(entry.blobId);
+    }
+  }
+  if (!ids.length && typeof pipeline?.blobId === "string" && pipeline.blobId) {
+    ids.push(pipeline.blobId);
+  }
+  return ids;
+}
+
+function syncTruncatedOutputMode(body, pipeline) {
+  if (!body?.dataset) return;
+  if (pipeline?.mode === "truncated") {
+    body.dataset.outputMode = "truncated";
+  } else {
+    delete body.dataset.outputMode;
+  }
+}
+
+function bindHydrateLoadingState(deferredState, body, hydrateBtn, promise) {
+  if (!deferredState || deferredState.disposed || !hydrateBtn) return;
+  deferredState.hydrating = true;
+  // ARCH-004 Phase 4（P2-2）：加载中挂载 .tool-hydrate-loading，与 history-view.js 活跃浮层门禁闭环，防补水期间误标 settled。
+  body.classList?.add?.("tool-hydrate-loading");
+  hydrateBtn.disabled = true;
+  hydrateBtn.textContent = "正在加载完整输出...";
+  hydrateBtn.setAttribute?.("aria-label", "正在加载完整输出...");
+  if (deferredState.errorEl) {
+    deferredState.errorEl.remove();
+    deferredState.errorEl = null;
+  }
+  void Promise.resolve(promise)
+    .then(() => {
+      if (deferredState.disposed) return;
+      deferredState.hydrating = false;
+      hydrateBtn.disabled = false;
+      const restoreLabel = deferredState.hydrationActionLabel || "加载完整输出";
+      hydrateBtn.textContent = restoreLabel;
+      hydrateBtn.setAttribute?.("aria-label", restoreLabel);
+    })
+    .catch(error => {
+      if (deferredState.disposed) return;
+      deferredState.hydrating = false;
+      hydrateBtn.disabled = false;
+      const restoreLabel = deferredState.hydrationActionLabel || "加载完整输出";
+      hydrateBtn.textContent = restoreLabel;
+      hydrateBtn.setAttribute?.("aria-label", restoreLabel);
+      const reason = error instanceof Error && error.message
+        ? error.message
+        : (typeof error === "string" && error.trim() ? error.trim() : "");
+      const errorText = reason ? `加载完整输出失败：${reason}` : "加载完整输出失败，请重试。";
+      if (!deferredState.errorEl) {
+        deferredState.errorEl = element("p", "tool-result-empty muted tool-hydrate-error", errorText);
+        body.append(deferredState.errorEl);
+      } else {
+        deferredState.errorEl.textContent = errorText;
+      }
+    })
+    .finally(() => {
+      if (!deferredState.disposed) {
+        body.classList?.remove?.("tool-hydrate-loading");
+      }
+    });
+}
+
+export function renderToolOutput(details, item, {
+  streaming = false,
+  streamKey = "",
+  markdownOptions = null,
+  onHydrate = null,
+  turnId = "",
+  getPendingHydration = null
+} = {}) {
   if (!details.open) {
     removeExistingBody(details.querySelector(":scope > .tool-body"));
     if (streamKey && typeof dropStreamPacerKey === "function") dropStreamPacerKey(streamKey);
@@ -100,6 +202,13 @@ export function renderToolOutput(details, item, { streaming = false, streamKey =
   }
   const existingBody = details.querySelector(":scope > .tool-body");
   const hasHydrate = typeof onHydrate === "function";
+  const pendingHydrationLookup = typeof getPendingHydration === "function"
+    ? getPendingHydration
+    : (typeof onHydrate?.getPendingHydration === "function"
+      ? onHydrate.getPendingHydration
+      : (typeof markdownOptions?.getPendingHydration === "function"
+        ? markdownOptions.getPendingHydration
+        : null));
   // ARCH-005 生产接入：统一经 core/object-capabilities.js::describeToolOutputPipeline 解析
   // Phase 3 deferOutput 存根（{ deferred: true, blobId, byteLen, preview }）与常规工具输出。
   const pipeline = describeToolOutputPipeline(item, { streaming, canHydrate: hasHydrate });
@@ -122,10 +231,18 @@ export function renderToolOutput(details, item, { streaming = false, streamKey =
         && prev.needsHydration === pipeline.needsHydration
         && prev.hasHydrate === hasHydrate
         && prev.cmd === cmd) {
-      // 原位复用时必须同步刷新动态回调、最新 item 与管线快照，避免按钮保留过期闭包。
+      // 原位复用时必须同步刷新动态回调、最新 item、turnId 与管线快照，避免按钮保留过期闭包。
       prev.onHydrate = hasHydrate ? onHydrate : null;
       prev.item = item;
       prev.pipeline = pipeline;
+      prev.turnId = turnId;
+      prev.streamKey = streamKey;
+      if (!prev.hydrating && prev.hydrateBtn && pendingHydrationLookup) {
+        const pendingPromise = pendingHydrationLookup(collectDeferredBlobIds(pipeline));
+        if (pendingPromise && typeof pendingPromise.then === "function") {
+          bindHydrateLoadingState(prev, existingBody, prev.hydrateBtn, pendingPromise);
+        }
+      }
       return;
     }
     removeExistingBody(existingBody);
@@ -151,7 +268,10 @@ export function renderToolOutput(details, item, { streaming = false, streamKey =
       cmd,
       item,
       pipeline,
+      turnId,
+      streamKey,
       onHydrate: hasHydrate ? onHydrate : null,
+      hydrateBtn: null,
       hydrating: false,
       disposed: false,
       errorEl: null
@@ -187,57 +307,36 @@ export function renderToolOutput(details, item, { streaming = false, streamKey =
           if (deferredState.hydrating || deferredState.disposed) return;
           const currentOnHydrate = deferredState.onHydrate;
           if (typeof currentOnHydrate !== "function") return;
-          deferredState.hydrating = true;
-          // ARCH-004 Phase 4（P2-2）：加载中挂载 .tool-hydrate-loading，与 history-view.js 活跃浮层门禁闭环，防补水期间误标 settled。
-          body.classList?.add?.("tool-hydrate-loading");
-          hydrateBtn.disabled = true;
-          hydrateBtn.textContent = "正在加载完整输出...";
-          hydrateBtn.setAttribute?.("aria-label", "正在加载完整输出...");
-          if (deferredState.errorEl) {
-            deferredState.errorEl.remove();
-            deferredState.errorEl = null;
-          }
           const activePipeline = deferredState.pipeline;
+          const resolvedTurnId = resolveHydrateTurnId(details, deferredState.item, deferredState.turnId, deferredState.streamKey);
+          const resolvedItemId = deferredState.item?.id != null ? String(deferredState.item.id) : "";
           const hydratePayload = {
             blobId: activePipeline.blobId,
             byteLen: activePipeline.byteLen,
+            ...(resolvedTurnId ? { turnId: resolvedTurnId } : {}),
+            ...(resolvedItemId ? { itemId: resolvedItemId } : {}),
             ...(activePipeline.fieldName ? { fieldName: activePipeline.fieldName } : {}),
             ...(activePipeline.deferredBlobs?.length ? { blobs: activePipeline.deferredBlobs } : {}),
             item: deferredState.item
           };
-          void (async () => {
-            try {
-              await currentOnHydrate(hydratePayload);
-              if (deferredState.disposed) return;
-              deferredState.hydrating = false;
-              hydrateBtn.disabled = false;
-              const restoreLabel = deferredState.hydrationActionLabel || "加载完整输出";
-              hydrateBtn.textContent = restoreLabel;
-              hydrateBtn.setAttribute?.("aria-label", restoreLabel);
-            } catch (error) {
-              if (deferredState.disposed) return;
-              deferredState.hydrating = false;
-              hydrateBtn.disabled = false;
-              const restoreLabel = deferredState.hydrationActionLabel || "加载完整输出";
-              hydrateBtn.textContent = restoreLabel;
-              hydrateBtn.setAttribute?.("aria-label", restoreLabel);
-              const reason = error instanceof Error && error.message
-                ? error.message
-                : (typeof error === "string" && error.trim() ? error.trim() : "");
-              const errorText = reason ? `加载完整输出失败：${reason}` : "加载完整输出失败，请重试。";
-              if (!deferredState.errorEl) {
-                deferredState.errorEl = element("p", "tool-result-empty muted tool-hydrate-error", errorText);
-                body.append(deferredState.errorEl);
-              } else {
-                deferredState.errorEl.textContent = errorText;
-              }
-            } finally {
-              body.classList?.remove?.("tool-hydrate-loading");
-            }
-          })();
+          let resultPromise;
+          try {
+            resultPromise = Promise.resolve(currentOnHydrate(hydratePayload));
+          } catch (syncError) {
+            resultPromise = Promise.reject(syncError);
+          }
+          bindHydrateLoadingState(deferredState, body, hydrateBtn, resultPromise);
         }
       });
+      deferredState.hydrateBtn = hydrateBtn;
       body.append(hydrateBtn);
+      // 虚拟滚动卸载再重挂载时自动复用 pane 级在途补水请求并回填“正在加载完整输出...”禁用态，防止重复并发请求。
+      if (pendingHydrationLookup) {
+        const pendingPromise = pendingHydrationLookup(collectDeferredBlobIds(pipeline));
+        if (pendingPromise && typeof pendingPromise.then === "function") {
+          bindHydrateLoadingState(deferredState, body, hydrateBtn, pendingPromise);
+        }
+      }
     }
     body._toolOutputState = deferredState;
     details.append(body);
@@ -277,6 +376,7 @@ export function renderToolOutput(details, item, { streaming = false, streamKey =
       state.visibleText = paced.text;
       state.streaming = paced.streaming;
       state.markdownOptions = mdBase;
+      syncTruncatedOutputMode(existingBody, pipeline);
       scrollOutputWithFollow(state.output, paced.streaming, () => {
         setMarkdown(state.output, state.visibleText.slice(0, state.shown), [], { ...(state.markdownOptions || {}), streaming: state.streaming });
         state.more.hidden = state.shown >= state.visibleText.length;
@@ -285,6 +385,7 @@ export function renderToolOutput(details, item, { streaming = false, streamKey =
     }
     removeExistingBody(existingBody);
     const body = element("div", "tool-body");
+    syncTruncatedOutputMode(body, pipeline);
     const output = element("div", "tool-output reasoning-output markdown");
     const newState = { type: "reasoning", output, shown: 20_000, visibleText: paced.text, streaming: paced.streaming, markdownOptions: mdBase, more: null };
     const more = createButton({
@@ -313,12 +414,13 @@ export function renderToolOutput(details, item, { streaming = false, streamKey =
   // 命令执行展开态：原位复用 .command-shell 与 .command-result，防止每帧重建导致 stdout 滚动条弹顶与 shown 归零。
   if (item.type === "commandExecution") {
     const cmd = commandText(item);
-    const cut = finalBackground && item.backgroundOutputTruncated === true;
+    const cut = pipeline.backendTruncated === true || (finalBackground && item.backgroundOutputTruncated === true);
     const bgSummary = typeof item.backgroundSummary === "string" && item.backgroundSummary && item.backgroundSummary !== text
       ? item.backgroundSummary : "";
     const state = existingBody?._toolOutputState;
     if (state?.type === "commandExecution" && state.cmd === cmd) {
       state.fullText = text;
+      syncTruncatedOutputMode(existingBody, pipeline);
       if (state.cut !== cut) {
         state.cut = cut;
         if (state.titleLabel) state.titleLabel.textContent = cut ? "Shell · 输出已截取" : "Shell";
@@ -349,6 +451,7 @@ export function renderToolOutput(details, item, { streaming = false, streamKey =
     }
     removeExistingBody(existingBody);
     const body = element("div", "tool-body command-shell");
+    syncTruncatedOutputMode(body, pipeline);
     const output = element("pre", "tool-output command-output");
     const result = element("span", "command-result");
     const titleLabel = element("span", "", cut ? "Shell · 输出已截取" : "Shell");
@@ -393,12 +496,17 @@ export function renderToolOutput(details, item, { streaming = false, streamKey =
     return;
   }
 
-  // 其他类型（fileChange / error / 默认 JSON）：内容未变时复用现有节点，变化时原地更新。
-  if (existingBody?._toolOutputState?.type === item.type && existingBody._toolOutputState.fullText === text) {
+  // 其他类型（fileChange / error / 默认 JSON）：内容与截断状态未变时复用现有节点，变化时原地更新。
+  const truncatedNote = pipeline.backendTruncated === true ? (pipeline.summaryText || "输出已在服务端截取") : "";
+  if (existingBody?._toolOutputState?.type === item.type
+      && existingBody._toolOutputState.fullText === text
+      && existingBody._toolOutputState.outputMode === pipeline.mode
+      && existingBody._toolOutputState.truncatedNote === truncatedNote) {
     return;
   }
   removeExistingBody(existingBody);
   const body = element("div", "tool-body");
+  syncTruncatedOutputMode(body, pipeline);
   let shown = 20_000;
   const output = element("pre", "tool-output");
   const more = createButton({ label: "显示更多输出", accessibleLabel: "显示更多输出", title: false, variant: "text", size: "sm", onClick: () => { shown += 20_000; update(); } });
@@ -407,8 +515,11 @@ export function renderToolOutput(details, item, { streaming = false, streamKey =
     more.hidden = shown >= text.length;
   };
   update();
-  body._toolOutputState = { type: item.type, fullText: text };
+  body._toolOutputState = { type: item.type, fullText: text, outputMode: pipeline.mode, truncatedNote };
   body.append(output, more);
+  if (truncatedNote) {
+    body.append(element("p", "tool-result-empty muted", truncatedNote));
+  }
   details.append(body);
   if (typeof initTrackedScroll === "function") initTrackedScroll(output, { initialFollow: false, reengageThresholdPx: 8 });
 }

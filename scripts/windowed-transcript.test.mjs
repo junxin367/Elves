@@ -6,6 +6,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { withHarnessMocks } from "./harness-esm-loader.mjs";
+import { makeMockDomLinksNonEnumerable } from "./harness-test-safety.mjs";
 import { classifyApiPriority, REQUEST_PRIORITY, resetRequestSchedulerForTests, runScheduledRequest } from "../assets/harness/core/request-scheduler.js";
 import {
   WINDOW_MODES,
@@ -104,6 +105,8 @@ function makeMiniEl(tagName = "div", className = "", text = null) {
     _text: "",
     onclick: null,
     ontoggle: null,
+    // 仅用于 console.log / util.inspect 默认调试摘要；注意 Node 22 AssertionError 内部固定传 customInspect: false，
+    // 不能靠 inspect.custom 防 myersDiff OOM，已由 harness-test-safety.mjs 全局总闸 + 下方非枚举反向链双层兜底。
     [Symbol.for("nodejs.util.inspect.custom")]() {
       const cls = this.className ? `.${this.className.trim().split(/\s+/).join(".")}` : "";
       const tid = this.dataset?.turnId ? ` data-turn-id="${this.dataset.turnId}"` : "";
@@ -192,7 +195,7 @@ function makeMiniEl(tagName = "div", className = "", text = null) {
       for (const raw of nodes) {
         if (raw == null || raw === false) continue;
         const node = typeof raw === "string" || typeof raw === "number"
-          ? { nodeType: 3, nodeValue: String(raw), parentNode: null, parentElement: null }
+          ? makeMockDomLinksNonEnumerable({ nodeType: 3, nodeValue: String(raw), parentNode: null, parentElement: null })
           : raw;
         if (node.parentNode && node.parentNode !== this) node.remove?.();
         if (node.parentNode === this) {
@@ -274,11 +277,11 @@ function makeMiniEl(tagName = "div", className = "", text = null) {
   };
   el.classList = createMiniClassList(el);
   if (text != null) el.textContent = text;
-  return el;
+  return makeMockDomLinksNonEnumerable(el);
 }
 
 function makeTextNode(text, parent) {
-  const node = { nodeType: 3, nodeValue: String(text), parentNode: parent, parentElement: parent };
+  const node = makeMockDomLinksNonEnumerable({ nodeType: 3, nodeValue: String(text), parentNode: parent, parentElement: parent });
   parent.childNodes.push(node);
   return node;
 }
@@ -1108,6 +1111,8 @@ async function withHydratePipelineHarness(hydrateImpl, runTest) {
       try {
         return await runTest({
           pane,
+          loader,
+          ownerDocument,
           messagesEl,
           liveStoreMod,
           itemsMod,
@@ -1377,7 +1382,9 @@ async function withWindowedPipelineHarness({
   turnOffsetHeight = 0,
   clientHeight = 400,
   initialEditingMessage = null,
-  paneCallbacks = {}
+  paneCallbacks = {},
+  useRealScrollFollow = false,
+  extraMocks = null
 } = {}, runTest) {
   const apiCalls = [];
   const turnsAroundCalls = [];
@@ -1467,7 +1474,7 @@ async function withWindowedPipelineHarness({
       return node;
     },
     createTextNode(text) {
-      return { nodeType: 3, nodeValue: String(text), parentNode: null, parentElement: null };
+      return makeMockDomLinksNonEnumerable({ nodeType: 3, nodeValue: String(text), parentNode: null, parentElement: null });
     },
     getElementById() { return null; },
     querySelectorAll() { return []; },
@@ -1506,8 +1513,7 @@ async function withWindowedPipelineHarness({
   const scheduledRafs = [];
   let rafSeq = 0;
 
-  await withHarnessMocks(
-    {
+  const baseMocks = {
       "background-tasks.js": {
         preserveBackgroundTaskSnapshot: noop,
         visibleTaskTurn: turn => turn
@@ -1545,38 +1551,40 @@ async function withWindowedPipelineHarness({
       },
       "ui/icons.js": { icon: name => makeNode("span", `ui-icon icon-${name}`) },
       "ui/notice.js": { notice: noop },
-      "ui/scroll-follow.js": {
-        attachDelegatedScrollFollow: () => ({ clearTouch: noop, dispose: noop }),
-        createAutoFollowScroller: (el, { initialFollow = true } = {}) => {
-          const tracker = {
-            follow: initialFollow,
-            lastTop: 0,
-            syncTop(v) { this.lastTop = v || 0; },
-            setFollow(v) { this.follow = Boolean(v); },
-            reset({ follow = true, top = 0 } = {}) {
-              this.follow = Boolean(follow);
-              this.lastTop = top || 0;
-            },
-            scrollToBottom() {
-              if (el) el.scrollTop = el.scrollHeight;
-            },
-            handleExternalUserScroll: noop,
-            recheckAtBottom: () => false,
-            markHidden: noop,
-            dispose: noop
-          };
-          return tracker;
-        },
-        initTrackedScroll: noop,
-        isElementLayoutVisible: el => Boolean(el && el.clientHeight > 0),
-        markTrackedScrollHidden: noop,
-        markTrackedScrollersHiddenIn: noop,
-        restoreTrackedScrollPosition: noop,
-        restoreTrackedScrollersIn: noop,
-        setTrackedScrollFollow: noop,
-        setTrackedScrollRestoring: noop,
-        withTrackedScrollUpdate: (_el, fn) => fn?.()
-      },
+      ...(useRealScrollFollow ? {} : {
+        "ui/scroll-follow.js": {
+          attachDelegatedScrollFollow: () => ({ clearTouch: noop, dispose: noop }),
+          createAutoFollowScroller: (el, { initialFollow = true } = {}) => {
+            const tracker = {
+              follow: initialFollow,
+              lastTop: 0,
+              syncTop(v) { this.lastTop = v || 0; },
+              setFollow(v) { this.follow = Boolean(v); },
+              reset({ follow = true, top = 0 } = {}) {
+                this.follow = Boolean(follow);
+                this.lastTop = top || 0;
+              },
+              scrollToBottom() {
+                if (el) el.scrollTop = el.scrollHeight;
+              },
+              handleExternalUserScroll: noop,
+              recheckAtBottom: () => false,
+              markHidden: noop,
+              dispose: noop
+            };
+            return tracker;
+          },
+          initTrackedScroll: noop,
+          isElementLayoutVisible: el => Boolean(el && el.clientHeight > 0),
+          markTrackedScrollHidden: noop,
+          markTrackedScrollersHiddenIn: noop,
+          restoreTrackedScrollPosition: noop,
+          restoreTrackedScrollersIn: noop,
+          setTrackedScrollFollow: noop,
+          setTrackedScrollRestoring: noop,
+          withTrackedScrollUpdate: (_el, fn) => fn?.()
+        }
+      }),
       "ui/state-block.js": {
         createStateBlock: ({ title = "" } = {}) => ({ root: makeNode("div", "ui-state-block", title) }),
         syncExclusiveEmptyStage: noop
@@ -1802,7 +1810,18 @@ async function withWindowedPipelineHarness({
       },
       "features/sidebar/deletion-state.js": { threadDeleted: () => false },
       "features/sidebar/list-state.js": { sidebarAttentionState: () => "idle" }
-    },
+    };
+  if (extraMocks && typeof extraMocks === "object") {
+    for (const [modKey, modExports] of Object.entries(extraMocks)) {
+      if (baseMocks[modKey] && typeof baseMocks[modKey] === "object" && modExports && typeof modExports === "object") {
+        baseMocks[modKey] = { ...baseMocks[modKey], ...modExports };
+      } else {
+        baseMocks[modKey] = modExports;
+      }
+    }
+  }
+  await withHarnessMocks(
+    baseMocks,
     async loader => {
       const [stateMod, actionsMod, historyMod, paneMod] = await Promise.all([
         loader.importModule("core/state.js"),
@@ -1863,6 +1882,7 @@ async function withWindowedPipelineHarness({
         return await runTest({
           pane,
           loader,
+          stateMod,
           messagesEl,
           scrollToBottomBtn,
           ownerDocument,
@@ -3189,7 +3209,7 @@ test("回归 [P2-1]：短轮次首帧高度显著收缩受控 rAF 补帧填满�
     assert.equal(renderCount, countAfterConverge, "填满视口后不得继续重复补帧");
   });
 
-  // 2. 极端超矮轮次（16px，视口 400px）：严格熔断于单周期最多 2 次补帧，绝不死循环
+  // 2. 极端超矮轮次（16px，视口 400px）：修正未实测估算高度后 1 次补帧即一步填满视口并立即收敛，绝不死循环
   await withWindowedPipelineHarness({ turnOffsetHeight: 16, clientHeight: 400 }, async h => {
     const turns40 = new Map(Array.from({ length: 40 }, (_, i) => [`t-${i}`, makeSimpleTurn(`t-${i}`, { turnSeq: i })]));
     h.pane.setFollowMessages(false);
@@ -3200,8 +3220,11 @@ test("回归 [P2-1]：短轮次首帧高度显著收缩受控 rAF 补帧填满�
     h.pane.onTranscriptRender(() => { renderCount++; });
     h.pane.renderMessages(true);
     assert.equal(renderCount, 1);
+    assert.equal(h.pane.windowController.estimatedTurnHeight, 16, "首帧显著收缩后须同步按实测均高修正未实测估算高度");
     for (let step = 0; step < 5; step++) h.flushRaf();
-    assert.equal(renderCount, 3, "单渲染周期最多补调 2 次（首帧 1 + 补帧 2 = 3），严防死循环");
+    const mountedCount = h.messagesEl.querySelectorAll(".turn").length;
+    assert.ok(mountedCount * 16 >= 400, `修正估算高度后补帧须一步填满 400px 视口（实挂 ${mountedCount} 轮 = ${mountedCount * 16}px）`);
+    assert.equal(renderCount, 2, "修正估算高度后仅需 1 次补帧即收敛填满视口，零多余补帧与死循环");
   });
 
   // 3. !bottom && anchor 无论 keepScroll 真假均 Pin anchorTid 防重绘误卸载并校正 scrollTop
@@ -5653,4 +5676,408 @@ test("回归 [R5 P1-1 / P2-1]：putLiveThreadStore 同谱系对象替换（touch
       assert.ok(storeReset.touchEpoch > storeMid.touchEpoch, "resetTouches: true 必须递增分配新的 touchEpoch 谱系");
     });
   }
+});
+
+// ---------------------------------------------------------------------------
+// ARCH-004 Round 1 架构与代码修复全面回归测试
+// ---------------------------------------------------------------------------
+
+test("回归 [ARCH-004 R1 / 项 1 & 7a 端到端]：conversation-pane 受控导航滚动距底 <= 24px 零误 reengage/已读，虚拟拖扫同步估算且零远程请求", async () => {
+  const threadId = "claude:r1-nav-scroll-e2e";
+  await withWindowedPipelineHarness({
+    threadId,
+    turnOffsetHeight: 120,
+    clientHeight: 400,
+    useRealScrollFollow: true
+  }, async h => {
+    const turns40 = new Map(Array.from({ length: 40 }, (_, i) => [`t-${i}`, makeSimpleTurn(`t-${i}`, { turnSeq: i })]));
+    h.pane.setFollowMessages(false);
+    h.pane.setTurns(turns40);
+    h.messagesEl.scrollHeight = 40 * 120; // 4800, maxScrollTop = 4400
+    h.messagesEl.scrollTop = 4000;
+    h.pane.renderMessages(true);
+    assert.equal(h.pane.state.followMessages, false);
+    assert.equal(h.markReadCalls.length, 0);
+
+    // 模拟平滑 scrollTo：记录目标并不立即落地，由后续多帧 scroll 事件模拟浏览器平滑动画逼近距底 10px（<= 24px）
+    const scrollToCalls = [];
+    h.messagesEl.scrollTo = opts => {
+      scrollToCalls.push(opts);
+      if (opts?.behavior !== "smooth") {
+        h.messagesEl.scrollTop = opts.top;
+      }
+    };
+
+    // 1) 平滑导航至 maxScrollTop - 10 = 4390（距底 10px <= 24px）
+    assert.equal(h.pane.performNavigationScroll({ top: 4390, behavior: "smooth", smooth: true, reason: "click" }), true);
+    assert.equal(scrollToCalls.at(-1)?.behavior, "smooth");
+    for (const frameTop of [4150, 4300, 4380, 4390]) {
+      h.messagesEl.scrollTop = frameTop;
+      h.messagesEl.dispatchEvent({ type: "scroll" });
+    }
+    assert.equal(h.pane.state.followMessages, false, "LIVE_TAIL 非跟随态下 smooth 导航至距底 <= 24px 绝不得误触发 reengage");
+    assert.equal(h.markReadCalls.length, 0, "LIVE_TAIL 非跟随态下导航至距底 <= 24px 绝不得误触发 markVisibleThreadRead");
+
+    // 2) 拖扫（Scrub）命中本地已加载但 DOM 已被虚拟卸载的早期轮次 t-2：同步滚动估算偏移并 rAF 挂载，严禁发 readTurnsAround
+    assert.equal(h.pane.getRenderedTurnNode("t-2"), null, "滚在底部时早期轮次 t-2 应处于虚拟卸载状态");
+    assert.equal(h.pane.scrollToVirtualTurn({ turnId: "t-2" }), true, "scrollToVirtualTurn 必须成功定位虚拟卸载的本地轮次");
+    assert.equal(h.turnsAroundCalls.length, 0, "虚拟拖扫严禁触发远程 readTurnsAround");
+    assert.ok(h.messagesEl.scrollTop < 1000, `应按估算偏移滚回顶部附近（实得 ${h.messagesEl.scrollTop}）`);
+    h.flushRaf();
+    assert.ok(h.pane.getRenderedTurnNode("t-2"), "rAF 窗口同步后目标轮次 t-2 应成功挂载到 DOM");
+
+    // 3) 再次滚回近底并由用户主动向下滚轮：立即恢复 follow=true 并上报已读
+    assert.equal(h.pane.performNavigationScroll({ top: 4392, behavior: "auto", smooth: false, reason: "click" }), true);
+    h.messagesEl.dispatchEvent({ type: "scroll" });
+    assert.equal(h.pane.state.followMessages, false);
+    assert.equal(h.markReadCalls.length, 0);
+
+    h.messagesEl.dispatchEvent({
+      type: "wheel",
+      deltaY: 80,
+      deltaX: 0,
+      deltaMode: 0,
+      target: h.messagesEl,
+      defaultPrevented: false
+    });
+    assert.equal(h.pane.state.followMessages, true, "用户主动向下滚轮必须恢复贴底跟随");
+    assert.equal(h.markReadCalls.length, 1, "仅在用户主动回底后才允许上报已读");
+  });
+});
+
+test("回归 [ARCH-004 R1 / 项 2 纯算法]：groupNavigationEntries 对 loaded / itemId / userPreview / turnId 变更不再误复用旧分组", () => {
+  const prevEntries = [
+    { turnId: "t-0", turnSeq: 0, loaded: false, itemId: null, userPreview: "旧截断预览" },
+    { turnId: "t-1", turnSeq: 1, loaded: true, itemId: "u-1", userPreview: "完整提问 1" }
+  ];
+  const prevGroups = groupNavigationEntries(prevEntries, { groupSize: 64 });
+
+  // 1) 完全等价的副本：必须复用原分组对象引用
+  const sameGroups = groupNavigationEntries(
+    prevEntries.map(e => ({ ...e })),
+    { groupSize: 64, prevGroups }
+  );
+  assert.strictEqual(sameGroups[0], prevGroups[0], "关键状态字段均未变时应继续复用旧分组引用");
+
+  // 2) loaded 从 false -> true：必须产出新分组对象
+  const loadedChanged = groupNavigationEntries(
+    [{ ...prevEntries[0], loaded: true }, { ...prevEntries[1] }],
+    { groupSize: 64, prevGroups }
+  );
+  assert.notStrictEqual(loadedChanged[0], prevGroups[0]);
+  assert.equal(loadedChanged[0].entries[0].loaded, true);
+
+  // 3) itemId 更新：必须产出新分组对象
+  const itemIdChanged = groupNavigationEntries(
+    [{ ...prevEntries[0], itemId: "u-0" }, { ...prevEntries[1] }],
+    { groupSize: 64, prevGroups }
+  );
+  assert.notStrictEqual(itemIdChanged[0], prevGroups[0]);
+  assert.equal(itemIdChanged[0].entries[0].itemId, "u-0");
+
+  // 4) userPreview 更新：必须产出新分组对象
+  const previewChanged = groupNavigationEntries(
+    [{ ...prevEntries[0], userPreview: "完整补载后的用户提问" }, { ...prevEntries[1] }],
+    { groupSize: 64, prevGroups }
+  );
+  assert.notStrictEqual(previewChanged[0], prevGroups[0]);
+  assert.equal(previewChanged[0].entries[0].userPreview, "完整补载后的用户提问");
+
+  // 5) turnId 补齐（seq:0 -> turnId）：必须产出新分组对象
+  const seqOnlyPrev = groupNavigationEntries(
+    [{ turnSeq: 0, loaded: false, itemId: null, userPreview: "远端项" }],
+    { groupSize: 64 }
+  );
+  const seqPromoted = groupNavigationEntries(
+    [{ turnId: "srv-0", turnSeq: 0, loaded: true, itemId: "u-srv-0", userPreview: "远端项" }],
+    { groupSize: 64, prevGroups: seqOnlyPrev }
+  );
+  assert.notStrictEqual(seqPromoted[0], seqOnlyPrev[0]);
+  assert.equal(seqPromoted[0].entries[0].turnId, "srv-0");
+});
+
+test("回归 [ARCH-004 R1 / 项 4（ARCH-005 交叉承接）]：history-view 真实透传完整能力上下文给 describeMessageObject，杜绝旧大布尔架空", async () => {
+  const observed = [];
+  await withHarnessMocks(
+    {
+      "ui/popup.js": { activePopup: null, closePopup: noop, togglePopup: noop }
+    },
+    async maLoader => {
+      const realMessageActions = await maLoader.importModule("message-actions.js");
+      await withWindowedPipelineHarness({
+        threadId: "codex-r1-arch005",
+        turnOffsetHeight: 120,
+        clientHeight: 500,
+        extraMocks: {
+          "message-actions.js": {
+            renderMessageActions: (rootNode, item, options, callbacks) => {
+              const state = realMessageActions.messageActionState({ item, ...options });
+              observed.push({ itemId: item.id, options, state });
+              return realMessageActions.renderMessageActions(rootNode, item, options, callbacks);
+            }
+          },
+          "features/conversation/fork.js": {
+            forkAvailable: () => true,
+            forkThread: asyncNoop
+          },
+          "features/session/capabilities.js": {
+            claudeThreadId: () => false,
+            antigravityThreadId: () => false,
+            normalizeRelatedView: v => v,
+            privateInputScope: () => "scope-win",
+            subagentsEnabled: () => false,
+            threadForkAllowed: () => true,
+            threadForkHistoryAllowed: () => true
+          }
+        }
+      }, async h => {
+        const turn = {
+          id: "turn-arch005-1",
+          status: "completed",
+          items: [
+            { id: "u-arch005-1", type: "userMessage", status: "completed", text: "你好", messageMetadata: { editable: true, sentAtMs: 1700000000000 } },
+            { id: "a-arch005-1", type: "agentMessage", status: "completed", text: "收到", messageMetadata: { sentAtMs: 1700000001000 } }
+          ]
+        };
+        h.pane.setTurns(new Map([[turn.id, turn]]));
+
+        // 1) 正向：空闲健康主会话，透传完整上下文且 canEdit / canFork 均开放
+        h.pane.setThread({
+          id: "codex-r1-arch005",
+          backend: "codex",
+          capabilities: { messageEdit: true, forkThread: true, forkHistory: true },
+          requests: []
+        });
+        observed.length = 0;
+        h.pane.renderMessages(true);
+        const userOk = observed.find(entry => entry.itemId === "u-arch005-1");
+        const agentOk = observed.find(entry => entry.itemId === "a-arch005-1");
+        assert.ok(userOk && agentOk);
+        assert.equal(userOk.options.backend, "codex");
+        assert.equal(userOk.options.capabilities?.fork, true);
+        assert.equal(userOk.options.connected, true);
+        assert.equal(userOk.options.isSideThread, false);
+        assert.equal(userOk.options.isSubagent, false);
+        assert.equal(userOk.options.hasPendingRequests, false);
+        assert.equal(userOk.options.compacting, false);
+        assert.equal(userOk.options.busy, false);
+        assert.equal(userOk.options.stopping, false);
+        assert.equal(userOk.options.pending, false);
+        assert.equal(userOk.options.editingMessage, false);
+        assert.equal(userOk.options.editingQueuedMessage, false);
+        assert.equal(userOk.state.canEdit, true, "健康主会话末条用户消息应允许编辑");
+        assert.equal(agentOk.state.canFork, true, "健康主会话已结束回复应允许分支");
+        assert.equal(agentOk.state.forkDisabled, false);
+
+        // 2) 负向：存在待处理审批请求（hasPendingRequests: true）——即使 editSupported=true，也由 describeMessageObject 真实上下文拦下 canEdit
+        h.pane.setThread({
+          id: "codex-r1-arch005",
+          backend: "codex",
+          capabilities: { messageEdit: true, forkThread: true, forkHistory: true },
+          requests: [{ id: "req-1", method: "approval" }]
+        });
+        observed.length = 0;
+        h.pane.renderMessages(true);
+        const userWithReq = observed.find(entry => entry.itemId === "u-arch005-1");
+        assert.equal(userWithReq.options.hasPendingRequests, true);
+        assert.equal(userWithReq.options.editSupported, true, "editSupported 仅表达后端/面板级支持，不再掩盖运行态明细");
+        assert.equal(userWithReq.state.canEdit, false, "describeMessageObject 须依据真实透传的 hasPendingRequests 禁用编辑");
+
+        // 3) 负向：busy=true 时由真实透传上下文禁用编辑与分支
+        h.pane.setThread({
+          id: "codex-r1-arch005",
+          backend: "codex",
+          capabilities: { messageEdit: true, forkThread: true, forkHistory: true },
+          requests: []
+        });
+        h.stateMod.setBusy(true);
+        observed.length = 0;
+        h.pane.renderMessages(true);
+        const userBusy = observed.find(entry => entry.itemId === "u-arch005-1");
+        const agentBusy = observed.find(entry => entry.itemId === "a-arch005-1");
+        assert.equal(userBusy.options.busy, true);
+        assert.equal(userBusy.state.canEdit, false, "busy=true 时 describeMessageObject 须禁用编辑");
+        assert.equal(agentBusy.state.forkDisabled, true, "busy=true 时 forkDisabled 须为 true");
+        h.stateMod.setBusy(false);
+
+        // 4) 负向：侧边会话 viewKind="side" 时由真实透传的 isSideThread=true 拦截编辑与分支
+        h.pane.setThread({
+          id: "codex-r1-arch005",
+          backend: "codex",
+          viewKind: "side",
+          capabilities: { messageEdit: true, forkThread: true, forkHistory: true },
+          requests: []
+        });
+        observed.length = 0;
+        h.pane.renderMessages(true);
+        const userSide = observed.find(entry => entry.itemId === "u-arch005-1");
+        const agentSide = observed.find(entry => entry.itemId === "a-arch005-1");
+        assert.equal(userSide.options.isSideThread, true);
+        assert.equal(userSide.state.canEdit, false, "侧边会话须由 describeMessageObject 禁用编辑");
+        assert.equal(agentSide.state.canFork, false, "侧边会话须由 describeMessageObject 隐藏分支");
+      });
+    }
+  );
+});
+
+test("回归 [ARCH-004 R1 / 项 5]：deferOutput turnId 透传 + (threadId, blobId) 去重 + 虚拟卸载重挂载回填加载禁用态 + truncated 展示兼容", async () => {
+  let resolveHydrate = null;
+  let apiRequestCount = 0;
+  await withHydratePipelineHarness(async (_threadId, blobId) => {
+    apiRequestCount += 1;
+    return new Promise(resolve => {
+      resolveHydrate = () => resolve({ ok: true, blobId, content: "HYDRATED_DEDUP_FULL_OUTPUT" });
+    });
+  }, async h => {
+    const toolOutputMod = await h.loader.importModule("features/messages/tool-output.js");
+    const deferredItem = {
+      id: "cmd-dedup-1",
+      type: "commandExecution",
+      command: "cargo test",
+      status: "completed",
+      aggregatedOutput: {
+        deferred: true,
+        blobId: "blob-dedup-42",
+        byteLen: 128_000,
+        preview: "preview head..."
+      }
+    };
+    const turn = {
+      id: "turn-dedup-01",
+      status: "completed",
+      items: [deferredItem]
+    };
+    h.pane.setTurns(new Map([[turn.id, turn]]));
+    h.pane.renderMessages(true);
+
+    // 1) 直接在 tool-output.js 挂载到带 [data-turn-id] 的容器上，验证 hydratePayload 自动透传 turnId 并触发 pane 补水
+    const turnSection = h.ownerDocument.createElement("section");
+    turnSection.dataset.turnId = "turn-dedup-01";
+    const details1 = h.ownerDocument.createElement("details");
+    details1.open = true;
+    turnSection.append(details1);
+
+    const capturedPayloads = [];
+    const wrappedOnHydrate = payload => {
+      capturedPayloads.push(payload);
+      return h.pane.onHydrate(payload);
+    };
+    wrappedOnHydrate.getPendingHydration = h.pane.getPendingHydration;
+
+    toolOutputMod.renderToolOutput(details1, deferredItem, { onHydrate: wrappedOnHydrate });
+    const body1 = details1.querySelector(":scope > .tool-body");
+    const btn1 = body1.children.find(c => c.tagName === "BUTTON");
+    assert.ok(btn1);
+    btn1.onclick();
+    assert.equal(capturedPayloads.length, 1);
+    assert.equal(capturedPayloads[0].turnId, "turn-dedup-01", "tool-output.js 须在 hydratePayload 中透传 turnId");
+    assert.equal(capturedPayloads[0].itemId, "cmd-dedup-1");
+    assert.equal(apiRequestCount, 1);
+    assert.equal(btn1.disabled, true);
+    assert.equal(btn1.textContent, "正在加载完整输出...");
+
+    // 2) 模拟虚拟滚动卸载旧 details1 并重新挂载全新 details2：
+    //    新挂载节点须自动查询 pane 在途状态并立刻回填禁用态与 .tool-hydrate-loading，且重复点击/并发调用绝不发第二次请求
+    details1.open = false;
+    toolOutputMod.renderToolOutput(details1, deferredItem, { onHydrate: wrappedOnHydrate });
+    const details2 = h.ownerDocument.createElement("details");
+    details2.open = true;
+    turnSection.append(details2);
+    toolOutputMod.renderToolOutput(details2, deferredItem, {
+      onHydrate: wrappedOnHydrate,
+      getPendingHydration: h.pane.getPendingHydration
+    });
+    const body2 = details2.querySelector(":scope > .tool-body");
+    const btn2 = body2.children.find(c => c.tagName === "BUTTON");
+    assert.equal(body2.classList.contains("tool-hydrate-loading"), true, "重挂载时须立即回填 .tool-hydrate-loading 保护类");
+    assert.equal(btn2.disabled, true, "重挂载时须立即回填禁用态");
+    assert.equal(btn2.textContent, "正在加载完整输出...", "重挂载时须回填加载中文案");
+
+    // 即使直接并发再次调用 pane.onHydrate 同一 (threadId, blobId)，也直接复用在途 Promise 零重复网络请求
+    const dupPromise = h.pane.onHydrate({
+      blobId: "blob-dedup-42",
+      turnId: "turn-dedup-01",
+      itemId: "cmd-dedup-1",
+      item: deferredItem
+    });
+    assert.equal(apiRequestCount, 1, "同一 (threadId, blobId) 在途期间严禁发出重复 /api/hydrateToolOutput 请求");
+
+    // 完成在途补水：写回成功且重挂载节点安全清理加载态
+    resolveHydrate();
+    const res = await dupPromise;
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(res.hydrated, true);
+    assert.equal(h.pane.state.turns.get("turn-dedup-01").items[0].aggregatedOutput, "HYDRATED_DEDUP_FULL_OUTPUT");
+    assert.equal(body2.classList.contains("tool-hydrate-loading"), false);
+    assert.equal(btn2.disabled, false);
+
+    // 3) 核对 tool-output.js 对 describeToolOutputPipeline 返回的 truncated 状态展示兼容
+    const truncCmdDetails = h.ownerDocument.createElement("details");
+    truncCmdDetails.open = true;
+    toolOutputMod.renderToolOutput(truncCmdDetails, {
+      id: "cmd-trunc-1",
+      type: "commandExecution",
+      command: "rg foo",
+      aggregatedOutput: "partial output",
+      outputTruncated: true
+    });
+    const truncCmdBody = truncCmdDetails.querySelector(":scope > .tool-body");
+    assert.equal(truncCmdBody.dataset.outputMode, "truncated", "commandExecution 服务端截断须标注 outputMode=truncated");
+    assert.match(truncCmdBody.querySelector(".command-shell-title")?.textContent || "", /输出已截取/);
+
+    const truncGenericDetails = h.ownerDocument.createElement("details");
+    truncGenericDetails.open = true;
+    toolOutputMod.renderToolOutput(truncGenericDetails, {
+      id: "fc-trunc-1",
+      type: "fileChange",
+      outputTruncated: true,
+      changes: [{ path: "a.js", diff: "+line" }]
+    });
+    const truncGenericBody = truncGenericDetails.querySelector(":scope > .tool-body");
+    assert.equal(truncGenericBody.dataset.outputMode, "truncated");
+    assert.match(truncGenericBody.querySelector(".tool-result-empty")?.textContent || "", /输出已在服务端截取/);
+  });
+});
+
+test("回归 [ARCH-004 R1 / 项 6]：超高视口 + 极矮轮次自动修正估算高度填满首屏零空白，阶梯极端场景受单调扩张与有限熔断保护", async () => {
+  // 1) 超高视口 2000px + 80 轮极矮轮次（每轮 32px，贴底跟随态）：
+  //    静态 240px 估算首帧严重欠填；修正估算高度后一步补帧挂满 >= 2000px，顶部无残留空白
+  await withWindowedPipelineHarness({ turnOffsetHeight: 32, clientHeight: 2000 }, async h => {
+    const turns80 = new Map(Array.from({ length: 80 }, (_, i) => [`t-${i}`, makeSimpleTurn(`t-${i}`, { turnSeq: i })]));
+    h.pane.setFollowMessages(true);
+    h.pane.setTurns(turns80);
+    h.messagesEl.scrollHeight = 80 * 240;
+    h.messagesEl.scrollTop = h.messagesEl.scrollHeight;
+
+    let renderCount = 0;
+    h.pane.onTranscriptRender(() => { renderCount++; });
+    h.pane.renderMessages(true);
+    const firstMounted = h.messagesEl.querySelectorAll(".turn").length;
+    assert.ok(firstMounted * 32 < 2000, `首帧按 240px 估算应欠填 2000px 超高视口（实挂 ${firstMounted} 轮 = ${firstMounted * 32}px）`);
+    assert.equal(h.pane.windowController.estimatedTurnHeight, 32, "首帧须按实测均高修正未实测估算高度至 32px");
+
+    for (let step = 0; step < 8; step++) h.flushRaf();
+    const finalMounted = h.messagesEl.querySelectorAll(".turn").length;
+    assert.ok(finalMounted * 32 >= 2000, `超高视口补帧后已挂载总高须 >= 2000px（实得 ${finalMounted} 轮 = ${finalMounted * 32}px）`);
+    assert.ok(renderCount <= 3, `修正估算高度后应在极少帧内收敛（实渲染 ${renderCount} 次）`);
+  });
+
+  // 2) 对抗性超长极矮场景（200 轮 * 16px，视口 3200px，单帧 maxRenderTurns=80 最多覆盖 1280px < 3200px）：
+  //    即使物理上触及 maxRenderTurns 上限仍小于视口，也必须受单调扩张 + 有限熔断保护迅速停机，绝不死循环
+  await withWindowedPipelineHarness({ turnOffsetHeight: 16, clientHeight: 3200 }, async h => {
+    const turns200 = new Map(Array.from({ length: 200 }, (_, i) => [`t-${i}`, makeSimpleTurn(`t-${i}`, { turnSeq: i })]));
+    h.pane.setFollowMessages(true);
+    h.pane.setTurns(turns200);
+    h.messagesEl.scrollHeight = 200 * 240;
+    h.messagesEl.scrollTop = h.messagesEl.scrollHeight;
+
+    let renderCount = 0;
+    h.pane.onTranscriptRender(() => { renderCount++; });
+    h.pane.renderMessages(true);
+    for (let step = 0; step < 20; step++) h.flushRaf();
+    const mountedCount = h.messagesEl.querySelectorAll(".turn").length;
+    assert.equal(mountedCount, 80, "应一步扩张至 maxRenderTurns=80 上限");
+    assert.ok(renderCount <= 7, `触达 maxRenderTurns 后必须由单调扩张/熔断立刻停机（实渲染 ${renderCount} 次）`);
+  });
 });

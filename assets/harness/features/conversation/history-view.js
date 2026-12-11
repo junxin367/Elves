@@ -98,6 +98,24 @@ function settleFastPathScroll(root, {
   syncScrollControl?.();
 }
 
+function buildItemMarkdownOptions(pane) {
+  const base = pane?.markdownOptions && typeof pane.markdownOptions === "object"
+    ? pane.markdownOptions
+    : null;
+  const getPendingHydration = typeof pane?.getPendingHydration === "function"
+    ? pane.getPendingHydration
+    : (typeof pane?.paneRef?.getPendingHydration === "function" ? pane.paneRef.getPendingHydration : null);
+  if (!getPendingHydration) return base;
+  const wrapped = base ? { ...base } : {};
+  // 不可枚举挂接在途补水查询器，避免污染 setMarkdown 的浅展开参数并零副作用穿越 items.js 到达 tool-output.js。
+  Object.defineProperty(wrapped, "getPendingHydration", {
+    value: getPendingHydration,
+    enumerable: false,
+    configurable: true
+  });
+  return wrapped;
+}
+
 function buildPaneFastPathItemCtx(pane, prefix) {
   const onHydrate = typeof pane?.onHydrate === "function"
     ? pane.onHydrate
@@ -108,7 +126,7 @@ function buildPaneFastPathItemCtx(pane, prefix) {
     backend: pane.backend,
     thread: pane.thread,
     streamKeyPrefix: prefix,
-    markdownOptions: pane.markdownOptions || null,
+    markdownOptions: buildItemMarkdownOptions(pane),
     ...(onHydrate ? { onHydrate } : {}),
     pane: pane.paneRef || pane
   };
@@ -504,7 +522,7 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
     backend: currentBackend,
     thread: activeThread,
     streamKeyPrefix,
-    markdownOptions: pane.markdownOptions || null,
+    markdownOptions: buildItemMarkdownOptions(pane),
     ...(onHydrate ? { onHydrate } : {}),
     pane: pane.paneRef || pane
   };
@@ -718,30 +736,80 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
       }
       else if (item.type === "userMessage" || item.type === "agentMessage") {
         const threadId = activeThreadId;
-        const paneReadOnly = pane.isReadOnly();
+        const paneReadOnly = Boolean(pane.isReadOnly());
+        const isSideThread = pane.mode === "side" || relatedViewKind === "side"
+          || activeThread?.viewKind === "side" || activeThread?.serviceSide === true;
+        const isSubagent = pane.mode === "subagent" || relatedViewKind === "subagent"
+          || activeThread?.viewKind === "subagent";
+        const sessionAvailable = activeThread?.id === activeThreadId;
+        const compacting = Boolean(isCompactionLocked());
+        const turnInProgress = Boolean(isThreadRunning());
+        const hasPendingRequests = Boolean(Array.isArray(activeThread?.requests) && activeThread.requests.length > 0);
+        const editingMsgActive = Boolean(editingMessage);
+        const editingQueuedActive = Boolean(editingQueuedMessage);
+        const sentMessageEditAllowed = Boolean(threadSentMessageEditAllowed(threadId));
+        const rawThreadCaps = activeThread?.capabilities && typeof activeThread.capabilities === "object"
+          ? activeThread.capabilities
+          : null;
+        const threadCapabilities = rawThreadCaps
+          ? {
+            ...rawThreadCaps,
+            ...(typeof rawThreadCaps.fork === "boolean"
+              ? {}
+              : (typeof rawThreadCaps.forkThread === "boolean" ? { fork: rawThreadCaps.forkThread } : {}))
+          }
+          : null;
         // Antigravity ACP 1.5.28+ 声明 `forkHistory: true` 开放任意已结束历史回复的 ⋯ → 分支到新聊天；
         // 旧版 CLI 声明 `forkHistory: false`，仅在最后一条已结束回复下方渲染分支入口。
         const forkHistoryAllowed = typeof threadForkHistoryAllowed === "function"
           ? threadForkHistoryAllowed(threadId)
           : activeThread?.capabilities?.forkHistory !== false;
-        const turnForkEligible = forkHistoryAllowed
-          || (turn === lastVisibleTurn && turn === lastRealTurn && !isThreadRunning());
+        const isLastVisibleTurn = turn === lastVisibleTurn && turn === lastRealTurn;
+        const turnForkEligible = forkHistoryAllowed || (isLastVisibleTurn && !turnInProgress);
+        const forkDisabled = !allowFork
+          || paneReadOnly
+          || !connected
+          || Boolean(busy)
+          || Boolean(stopping)
+          || Boolean(pending)
+          || compacting
+          || editingMsgActive
+          || editingQueuedActive
+          || !forkAvailable(threadId);
         // ARCH-005 生产接入：由 features 层将 core/object-capabilities.js::describeMessageObject 注入 root 层 message-actions.js，
-        // 使生产消息动作栏 100% 走统一能力描述器裁决，同时严守 root 不依赖 core 的分层门禁。
+        // 真实透传后端/会话能力与全部运行态上下文，避免外层旧布尔覆盖架空统一能力描述器裁决。
         renderMessageActions(node, item, {
-          threadId, inActivity,
+          threadId,
+          inActivity,
           describeMessage: describeMessageObject,
-          readOnly: !allowEdit ? true : (paneReadOnly || !threadSentMessageEditAllowed(threadId)),
-          turnInProgress: isThreadRunning(),
-          editSupported: allowEdit && !item.remoteDirectSend && activeThread?.id === activeThreadId && connected && !busy && !stopping && !pending
-            && !editingMessage && !editingQueuedMessage && !isCompactionLocked()
-            && threadSentMessageEditAllowed(threadId),
+          backend: currentBackend,
+          capabilities: threadCapabilities,
+          ...(typeof activeThread?.messageEditReady === "boolean"
+            ? { messageEditReady: activeThread.messageEditReady }
+            : {}),
+          isSideThread,
+          isSubagent,
+          connected: Boolean(connected),
+          sessionAvailable,
+          busy: Boolean(busy),
+          stopping: Boolean(stopping),
+          pending: Boolean(pending),
+          compacting,
+          hasPendingRequests,
+          editingMessage: editingMsgActive,
+          editingQueuedMessage: editingQueuedActive,
+          readOnly: paneReadOnly,
+          turnInProgress,
+          turnStatus: typeof turn.status === "string" ? turn.status : "",
+          editSupported: Boolean(allowEdit && sentMessageEditAllowed),
           completed: !turnRunning || item.status === "completed",
           turnId: turn.id,
-          forkSupported: allowFork && threadForkAllowed(threadId) && !inActivity
+          forkHistorySupported: Boolean(forkHistoryAllowed),
+          isLastVisibleTurn,
+          forkSupported: Boolean(allowFork && threadForkAllowed(threadId) && !inActivity
             && ["completed", "failed", "interrupted"].includes(turn.status)
-            && turnForkEligible,
-          forkDisabled: !allowFork ? true : (!forkAvailable(threadId) || !!editingMessage || !!editingQueuedMessage)
+            && turnForkEligible),
+          forkDisabled
         }, {
           icon,
           copy: message => {
@@ -1041,6 +1109,7 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
   if (windowController && mountedTurnNodes.length) {
     let significantShrink = false;
     let windowMountedHeightSum = 0;
+    let windowMountedCount = 0;
     const windowTurnIdSet = windowPlan?.virtualized && Array.isArray(windowPlan.windowTurnIds)
       ? new Set(windowPlan.windowTurnIds)
       : null;
@@ -1056,6 +1125,7 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
         // 仅累计当前连续可见窗口切片内的实测高度，避免离屏 Pinned 轮次（如远处编辑轮次）的高度掩盖视口欠填。
         if (!windowTurnIdSet || windowTurnIdSet.has(turnId)) {
           windowMountedHeightSum += measuredHeight;
+          windowMountedCount += 1;
         }
         windowController.recordTurnHeight(turnId, measuredHeight);
       }
@@ -1066,6 +1136,17 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
         && windowMountedHeightSum > 0
         && windowMountedHeightSum < viewportHeight
         && (windowPlan.omittedBefore > 0 || windowPlan.omittedAfter > 0)) {
+      // ARCH-004 Phase 4（P2）：实测高度相对估算显著收缩且视口欠填时，按本次连续窗口实测均高同步修正未实测轮次估算高度，
+      // 使后续补帧一次性扩张覆盖超高视口，消除静态 240px 估算在有限补帧后残留顶部 .transcript-window-gap 空白的问题。
+      if (windowMountedCount > 0 && typeof windowController.setEstimatedTurnHeight === "function") {
+        const avgMeasuredHeight = windowMountedHeightSum / windowMountedCount;
+        const currentEstimate = typeof windowController.estimatedTurnHeight === "number"
+          ? windowController.estimatedTurnHeight
+          : 0;
+        if (avgMeasuredHeight > 0 && (currentEstimate <= 0 || avgMeasuredHeight < currentEstimate * 0.9)) {
+          windowController.setEstimatedTurnHeight(avgMeasuredHeight);
+        }
+      }
       needsHeightShrinkBackfill = true;
     }
   }

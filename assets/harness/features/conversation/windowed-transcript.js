@@ -315,7 +315,8 @@ function buildWindowSegments(list, offsets, renderedIndices) {
  */
 export function createWindowedTranscriptController(options = {}) {
   const opts = options && typeof options === "object" ? options : {};
-  const estimatedTurnHeight = normalizePositiveNumber(opts.estimatedTurnHeight, DEFAULT_ESTIMATED_TURN_HEIGHT);
+  const initialEstimatedTurnHeight = normalizePositiveNumber(opts.estimatedTurnHeight, DEFAULT_ESTIMATED_TURN_HEIGHT);
+  let estimatedTurnHeight = initialEstimatedTurnHeight;
   const maxHeightCacheSize = normalizePositiveInt(opts.maxHeightCacheSize, DEFAULT_MAX_HEIGHT_CACHE_SIZE);
   const defaultMinWindowTurns = normalizeNonNegativeInt(opts.minWindowTurns, DEFAULT_MIN_WINDOW_TURNS);
   const defaultMaxRenderTurns = normalizePositiveInt(opts.maxRenderTurns, DEFAULT_MAX_RENDER_TURNS);
@@ -487,6 +488,21 @@ export function createWindowedTranscriptController(options = {}) {
       }
     }
     return updated;
+  }
+
+  /**
+   * 依据当前已挂载轮次的实测均高动态修正未实测轮次的估算高度（钳制至 [16, 4096]），
+   * 解决超高视口 + 极矮轮次场景下静态 240px 估算导致补帧过慢、顶部残留空白的问题。
+   *
+   * @param {number} heightPx
+   * @returns {boolean}
+   */
+  function setEstimatedTurnHeight(heightPx) {
+    if (typeof heightPx !== "number" || !Number.isFinite(heightPx) || heightPx <= 0) return false;
+    const clamped = Math.max(16, Math.min(4096, Math.round(heightPx)));
+    if (clamped === estimatedTurnHeight) return false;
+    estimatedTurnHeight = clamped;
+    return true;
   }
 
   /**
@@ -777,6 +793,7 @@ export function createWindowedTranscriptController(options = {}) {
     hasOlder = false;
     hasNewer = false;
     totalTurns = 0;
+    estimatedTurnHeight = initialEstimatedTurnHeight;
     heightByTurnId.clear();
     pinsByCategory.clear();
     pinnedTurnIds.clear();
@@ -802,6 +819,7 @@ export function createWindowedTranscriptController(options = {}) {
     setMeasuredHeight,
     recordTurnHeight: setMeasuredHeight,
     recordMeasuredHeights,
+    setEstimatedTurnHeight,
     getTurnHeight,
     estimateTurnOffset,
     deleteMeasuredHeight: /** @param {string} turnId */ turnId => heightByTurnId.delete(turnId),
@@ -895,10 +913,17 @@ function navigationEntryAnchor(entry, fallbackIndex) {
 function areNavigationEntrySlicesEqual(prevEntries, nextEntries, startIndex) {
   if (!Array.isArray(prevEntries) || prevEntries.length !== nextEntries.length) return false;
   for (let i = 0; i < nextEntries.length; i++) {
-    if (prevEntries[i] === nextEntries[i]) continue;
-    const a = navigationEntryAnchor(prevEntries[i], startIndex + i);
-    const b = navigationEntryAnchor(nextEntries[i], startIndex + i);
-    if (a.anchorKey !== b.anchorKey || a.turnSeq !== b.turnSeq) return false;
+    const prev = prevEntries[i];
+    const next = nextEntries[i];
+    if (prev === next) continue;
+    const a = navigationEntryAnchor(prev, startIndex + i);
+    const b = navigationEntryAnchor(next, startIndex + i);
+    if (a.anchorKey !== b.anchorKey || a.turnId !== b.turnId || a.turnSeq !== b.turnSeq) return false;
+    const prevObj = prev && typeof prev === "object" ? prev : null;
+    const nextObj = next && typeof next === "object" ? next : null;
+    if (Boolean(prevObj?.loaded) !== Boolean(nextObj?.loaded)) return false;
+    if ((prevObj?.itemId ?? null) !== (nextObj?.itemId ?? null)) return false;
+    if ((prevObj?.userPreview ?? "") !== (nextObj?.userPreview ?? "")) return false;
   }
   return true;
 }

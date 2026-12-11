@@ -6057,7 +6057,7 @@ test("弹窗、遮罩层与顶部 Toast 统一 220ms 弹入 / 165ms 弹出（75%
   assert.equal(noticeDecls.get("padding"), "12px 16px", "Toast 内间距须按左右:上下约 1.3:1 设置：桌面端 12px 16px");
 
   const noticeMobileDecls = noticeSheet.getDeclarations("#notice", { media: "(max-width: 760px)" });
-  assert.equal(noticeMobileDecls.get("top"), "max(16px,calc(10px + var(--safe-area-top)))");
+  assert.equal(noticeMobileDecls.get("top"), "max(16px,calc(10px + var(--safe-area-top, 0px)))");
   assert.equal(noticeMobileDecls.get("padding"), "8px 10px", "Toast 手机端（<=760px）内间距须为紧凑 8px 10px");
 
   const noticeVisibleDecls = noticeSheet.getDeclarations("#notice.visible", { media: null });
@@ -9085,4 +9085,510 @@ test("[F2-A / OPT-013 回归] @layer overrides 胜过 @layer features、#model-s
   assert.equal(p2Conv.style.getPropertyValue("--push-motion-easing"), "");
   // 随后对方以旧 tokenB 收尾：安全无副作用返回 false
   assert.equal(p2Motion.clearConversationGpuShift(p2Conv, { token: tokenB }), false);
+});
+
+test("回归 [ARCH-004 R1 / 项 3 & 7c]：左右并发推栏 A1/A2 交叉强制清除对侧过期 GPU 平移，且移动端 open/openFile finally 兜底清零 mobileOverride", async () => {
+  // 1) [项 3] 真实 shell.js + 真实 reader-layout.js + 真实 panel-push-motion.js 端到端交叉验证 A1 <-> A2
+  const makeCrossEl = (tag = "div", cls = "", extra = {}) => {
+    const classes = new Set(String(cls || "").split(/\s+/).filter(Boolean));
+    const attrs = new Map();
+    const listeners = new Map();
+    const styleValues = new Map();
+    return {
+      tagName: String(tag).toUpperCase(),
+      children: [],
+      parent: null,
+      get parentElement() { return this.parent; },
+      get className() { return [...classes].join(" "); },
+      set className(v) { classes.clear(); String(v || "").split(/\s+/).filter(Boolean).forEach(x => classes.add(x)); },
+      hidden: false,
+      inert: false,
+      disabled: false,
+      isConnected: true,
+      clientWidth: 0,
+      offsetWidth: 0,
+      scrollLeft: 0,
+      value: "",
+      dataset: {},
+      style: {
+        values: styleValues,
+        setProperty(k, v) { styleValues.set(k, String(v)); },
+        getPropertyValue(k) { return styleValues.get(k) ?? ""; },
+        removeProperty(k) { styleValues.delete(k); },
+      },
+      classList: {
+        add: (...xs) => xs.forEach(x => { if (x) classes.add(x); }),
+        remove: (...xs) => xs.forEach(x => classes.delete(x)),
+        toggle: (x, f) => { const on = f ?? !classes.has(x); if (on) classes.add(x); else classes.delete(x); return on; },
+        contains: x => classes.has(x),
+      },
+      append(...nodes) {
+        for (const n of nodes) {
+          if (!n || typeof n === "string") continue;
+          if (n.parent) n.parent.children = n.parent.children.filter(c => c !== n);
+          n.parent = this;
+          this.children.push(n);
+        }
+      },
+      insertBefore(node, ref) {
+        if (!node) return node;
+        if (node.parent) node.parent.children = node.parent.children.filter(c => c !== node);
+        node.parent = this;
+        const idx = this.children.indexOf(ref);
+        if (idx >= 0) this.children.splice(idx, 0, node);
+        else this.children.push(node);
+        return node;
+      },
+      after(...nodes) {
+        if (!this.parent) return;
+        const idx = this.parent.children.indexOf(this);
+        for (const [i, n] of nodes.entries()) {
+          if (n.parent) n.parent.children = n.parent.children.filter(c => c !== n);
+          n.parent = this.parent;
+          this.parent.children.splice(idx + 1 + i, 0, n);
+        }
+      },
+      remove() { if (this.parent) { this.parent.children = this.parent.children.filter(c => c !== this); this.parent = null; } },
+      replaceChildren(...nodes) { this.children = []; this.append(...nodes); },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.get(k) ?? null; },
+      querySelector(sel) {
+        const clean = String(sel).replace(":scope > ", "").replace(/^\./, "");
+        return this.children.find(c => c.classList?.contains?.(clean)) || null;
+      },
+      getBoundingClientRect() { return { top: 10, right: 1500, width: this.clientWidth || 32, height: 32 }; },
+      focus() {},
+      addEventListener(ev, fn) { if (!listeners.has(ev)) listeners.set(ev, new Set()); listeners.get(ev).add(fn); },
+      removeEventListener(ev, fn) { listeners.get(ev)?.delete(fn); },
+      emit(ev, detail = {}) {
+        const event = { target: this, preventDefault() {}, stopPropagation() {}, ...detail };
+        for (const fn of [...(listeners.get(ev) || [])]) fn(event);
+      },
+      ...extra,
+    };
+  };
+
+  // hostWidth=1520, viewportWidth=1572（52px 主导航）：
+  // - 仅开左栏（mainCol 1520->1240>=998, eff=950, shiftX=+45）-> A1 gpu-shift
+  // - 仅开右栏（mainCol 1520->1040>=998, eff=950, shiftX=-214）-> A1 gpu-shift
+  // - 双栏同开（mainCol 760<998, eff 950->712）-> 任一后发侧均落入 A2 single-reflow-slide！
+  const crossWorkspace = makeCrossEl("div", "workspace", { clientWidth: 1520 });
+  const crossSidebar = makeCrossEl("aside", "sidebar", { clientWidth: 280, offsetWidth: 280 });
+  const crossBackdrop = makeCrossEl("div", "sidebar-backdrop");
+  const crossConv = makeCrossEl("main", "conversation", { clientWidth: 1520 });
+  const crossHeader = makeCrossEl("header", "conversation-header");
+  const crossOpenSidebar = makeCrossEl("button", "icon-button");
+  const crossToolsTrigger = makeCrossEl("button", "icon-button session-tools-trigger");
+  crossHeader.append(crossOpenSidebar, crossToolsTrigger);
+  crossConv.append(crossHeader);
+  crossWorkspace.append(crossBackdrop, crossSidebar, crossConv);
+
+  const crossNodes = new Map([
+    [".workspace", crossWorkspace],
+    ["#session-sidebar", crossSidebar],
+    [".sidebar-backdrop", crossBackdrop],
+    [".conversation", crossConv],
+    ["#open-sidebar", crossOpenSidebar],
+    ["#open-session-tools", crossToolsTrigger],
+    ["#sidebar-content", makeCrossEl("div", "sidebar-content")],
+    ["#sidebar-search", makeCrossEl("input", "search")],
+    ["#sidebar-search-control", makeCrossEl("div", "sidebar-search-control", { hidden: true })],
+    ["#sidebar-search-toggle", makeCrossEl("button", "icon-button")],
+    ["#sidebar-type-filter", makeCrossEl("button", "icon-button")],
+    ["#new-chat", makeCrossEl("button", "new-chat")],
+    ["#new-chat-desktop", makeCrossEl("button", "new-chat")],
+    ["#messages", makeCrossEl("div", "messages")],
+    [".messages-shell", makeCrossEl("div", "messages-shell")],
+    ["#scroll-to-bottom", makeCrossEl("button", "scroll-to-bottom")],
+    ["#approval-area", makeCrossEl("div", "approval-area")],
+    [".composer-area", makeCrossEl("div", "composer-area")],
+    ["#composer", makeCrossEl("form", "composer")],
+    ["#prompt", makeCrossEl("textarea", "prompt")],
+    ["#send", makeCrossEl("button", "send")],
+    ["#queue-area", makeCrossEl("div", "queue-area")],
+    ["#goal-status", makeCrossEl("div", "goal-status")],
+    ["#chat-title", makeCrossEl("h1", "chat-title")],
+    ["#thread-menu", makeCrossEl("button", "thread-menu")],
+    ["#session-status", makeCrossEl("div", "session-status")],
+  ]);
+  const cross$ = sel => crossNodes.get(sel) || makeCrossEl("div");
+  const crossDoc = {
+    documentElement: { dataset: {} },
+    activeElement: null,
+    body: crossWorkspace,
+    createElement: tag => makeCrossEl(tag),
+    createTextNode: text => ({ nodeType: 3, textContent: String(text ?? "") }),
+    querySelector: sel => crossNodes.get(sel) || null,
+    querySelectorAll: () => [],
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  const crossWin = {
+    innerWidth: 1572,
+    innerHeight: 900,
+    location: { href: "http://127.0.0.1:45222/", search: "", pathname: "/", origin: "http://127.0.0.1:45222" },
+    matchMedia: query => ({
+      matches: String(query).includes("min-width:761px"),
+      addEventListener() {},
+      removeEventListener() {},
+    }),
+    getComputedStyle: () => ({
+      display: "flex",
+      getPropertyValue: prop => ({
+        "--sidebar-layout-width": "280px",
+        "--conversation-max-width": "950px",
+        "--layout-content-gutter": "24px",
+      }[prop] || ""),
+    }),
+    dispatchEvent() {},
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  crossWin.parent = crossWin;
+  const crossStorage = new Map();
+  const crossTimers = [];
+  const crossDummyRenderer = () => ({
+    open() {},
+    openFile() {},
+    openChange: async () => false,
+    setVisible() {},
+    setConnection() {},
+    updateContext() {},
+    workspaceChanged() {},
+    focusComposer() {},
+    dispose() {},
+  });
+  const crossLoader = createHarnessModuleLoader({
+    mocks: {
+      "attachments.js": { openVideoPreview() {}, safeInlineImageSource: v => v },
+      "channels.js": { measurementsExcludingOrigin: () => [], prepareRemoteTunnelAccess() {}, remoteChannelRoutes: () => [], requestReadOverWs: async () => null, requestRemote: async () => ({}) },
+      "platform.js": { isAndroidContainer: () => false, openAndroidBrowser() {}, postPlatformMessage() {} },
+      "session-files.js": {
+        createWorkspaceBranch: () => makeCrossEl("span", "workspace-branch"),
+        createWorkspaceLocation: () => ({ element: makeCrossEl("div"), set() {}, clear() {} }),
+        displayWorkspaceName: v => v,
+        displayWorkspacePath: v => v,
+        mountPreviewControlsScroll: () => ({ sync() {}, dispose() {} }),
+        mountSessionFiles: crossDummyRenderer,
+        setWorkspaceBranch: () => {},
+      },
+      "session-menu.js": { mountSessionMenu: () => ({ dispose() {}, updateContext() {}, close() {}, hasBackgroundTasks: () => false, getSubagentsSnapshot: () => null }) },
+      "background-tasks.js": {
+        backgroundTaskCount: () => 0,
+        normalizeBackgroundTasks: () => [],
+        watchTaskList: () => ({ value: () => ({ items: [] }), dispose() {}, refresh() {} }),
+      },
+      "session-tools/changes-pages.js": { mountSessionToolPages: crossDummyRenderer },
+      "task-views.js": { mountTaskLauncher: crossDummyRenderer, mountTaskView: crossDummyRenderer, mountMobileTaskView: crossDummyRenderer },
+      "subagent-views.js": { mountSubagentsView: crossDummyRenderer, mountMobileSubagentsView: crossDummyRenderer },
+      "ui/button.js": { createButton: (opts = {}) => makeCrossEl("button", opts.className || "") },
+      "ui/clipboard.js": { copyText: async () => {} },
+      "ui/datetime.js": { activeDateTimePicker: null },
+      "ui/dialog.js": { confirmAction: async () => false },
+      "ui/dom.js": {
+        $: cross$,
+        element: (tag, cls = "") => makeCrossEl(tag, cls),
+      },
+      "ui/icons.js": { icon: () => makeCrossEl("span", "ui-icon"), productLogoSrc: () => "" },
+      "ui/input.js": {
+        applySearchInput: () => ({ sync() {} }),
+        createSearchInput: () => ({ root: makeCrossEl("div"), input: makeCrossEl("input"), clear: makeCrossEl("button"), sync() {}, dispose() {} }),
+      },
+      "ui/mobile-screen.js": {
+        acquireWorkspaceInertLock() {},
+        cancelMobileScreenExit() {},
+        clearMobileScreenRoutes: s => ({ ...(s || {}) }),
+        enterMobileScreen() {},
+        exitMobileScreen: (_el, _opts, onDone) => { onDone?.(); return { cancel() {} }; },
+        hasTopModalOrPopup: () => false,
+        releaseWorkspaceInertLock() {},
+        restoreMobileScreenFocus() {},
+        stripRelatedReturnToParent: s => ({ ...(s || {}) }),
+        trapMobileScreenTabFocus: () => false,
+      },
+      "ui/motion.js": {
+        MOTION_ENTER_MS: 220,
+        MOTION_EXIT_MS: 165,
+        MOTION_ENTER_FALLBACK_MS: 280,
+        MOTION_EXIT_FALLBACK_MS: 205,
+        canAnimateMotion: () => true,
+        waitForMotionEnd: (el, { onFinish } = {}) => {
+          const handler = () => { el.removeEventListener("transitionend", handler); onFinish?.(); };
+          el.addEventListener("transitionend", handler);
+          return { cancel() { el.removeEventListener("transitionend", handler); } };
+        },
+      },
+      "ui/notice.js": { notice() {} },
+      "ui/popup.js": { activePopup: null, cancelPendingPopup() {}, closePopup() {}, fitPopup() {}, openPopup() {}, pendingPopup: null, togglePopup() {} },
+      "ui/select.js": { setSelectOptions() {} },
+      "core/actions.js": { closeComposerMenus() {}, loadModels: async () => {}, mutate: async () => ({}), renderSidebar() {}, requireAuthentication() {}, updateComposer() {} },
+      "core/bootstrap.js": { announceAppReady() {} },
+      "core/lazy-page.js": { SETTINGS_PAGE_PRELOAD_DEPS: [], mountLazyPage() {} },
+      "core/overlay-coordinator.js": { handleOverlayEscape() {} },
+      "core/pane-registry.js": { disposeAllConversationPanes() {}, getMainConversationPane: () => null, notifyAllPanesWorkspaceVisibility() {} },
+      "core/state.js": { app: makeCrossEl(), connected: true, nativeConnectionVersion: 1, session: { device: { id: "d-cross" }, capabilities: {} }, setSession() {}, sidebar: { preferences: { mode: "project" } } },
+      "features/api.js": { api: async () => ({}) },
+      "features/main-navigation.js": { disposeMainNavigation() {}, mountMainNavigation() {} },
+      "features/appearance/theme.js": { appearance: { theme: "dark" } },
+      "features/approval-deck.js": { cancelAllQuestionAutoAdvance() {} },
+      "features/approval-state.js": { setApprovalSignature() {} },
+      "features/composer/claude-usage.js": { fitClaudeUsageTip() {}, resetClaudeUsage() {}, syncClaudeUsage() {} },
+      "features/composer/composer-menus.js": { fitApprovalArea() {} },
+      "features/composer/composer.js": { syncPendingFeedbackTimer() {} },
+      "features/composer/creation-state.js": { creationInstanceId: "", creationProject: null, syncNewChatProjectPicker() {} },
+      "features/composer/draft-restore.js": { clearPrivateInputs: async () => {} },
+      "features/composer/metrics.js": { closeContextUsageTip() {}, fitComposerMetrics() {}, fitContextUsageTip() {}, resetComposerMetrics() {} },
+      "features/composer/model-catalog.js": { syncBackendModels() {} },
+      "features/composer/permissions.js": { updateComposerPermissions() {} },
+      "features/composer/prompt-editor.js": { resizeEditorInput() {}, syncRequestedPromptEndFocus() {} },
+      "features/composer/skills.js": { ensureAntigravityCommandCatalog() {}, syncBackendSkills() {} },
+      "features/composer/session-composer.js": { createSessionComposer() {} },
+      "features/conversation/conversation-pane.js": {
+        createSessionPanel: () => ({
+          setVisible() {},
+          updateComposer() {},
+          widthAnchor: { preserve: fn => fn(), beginDrag: () => 1, endDrag() {}, dispose() {} },
+          composerScroll: null,
+          taskPlanScroll: null,
+          refs: { messages: crossNodes.get("#messages") },
+          state: { thread: { id: "t-cross" } },
+          threadId: "t-cross",
+          creating: false,
+        }),
+      },
+      "features/conversation/history.js": { createMainSessionPanelCallbacks: () => ({}) },
+      "features/conversation/history-view.js": { syncMessagesEmptyState() {} },
+      "features/conversation/pending-store.js": { savePending() {} },
+      "features/conversation/receipt-context.js": { syncReceiptNotices() {} },
+      "features/quotes/render.js": { closeQuotePreviewPopover() {} },
+      "features/quotes/toolbar.js": { dismissQuoteSelectionOverlays() {}, syncMobileQuoteDock() {} },
+      "features/conversation/receipt-registry.js": { syncReceiptSelection() {} },
+      "features/conversation/selection-state.js": { welcomeNode: () => makeCrossEl("div", "welcome") },
+      "features/conversation/selection.js": { startNewChat() {} },
+      "features/messages/media-state.js": { openImagePreview() {} },
+      "features/messages/message-edit.js": { editingMessage: null, updateMessageEditor() {} },
+      "features/messages/subagents.js": { createSubagentIcon: () => makeCrossEl(), subagentName: () => "" },
+      "features/messages/user-content.js": { markVisibleThreadRead: async () => {} },
+      "features/notifications.js": { setPendingNotificationOpen() {} },
+      "features/session/capabilities.js": {
+        activeBackend: () => "codex",
+        anyBackendConnected: () => true,
+        isAntigravity: () => false,
+        isClaude: () => false,
+        isTransportConnected: () => true,
+        privateInputScope: () => "scope-cross",
+        sideThreadsEnabled: () => false,
+        subagentsEnabled: () => false,
+        threadReadOnly: () => false,
+      },
+      "features/session/connection-state.js": {
+        connectionRttDescription: "",
+        currentChannelMeasurements: () => [],
+        loginPageCleanup: null,
+        markMessageChannelUnavailable() {},
+        setAuthenticationRequired() {},
+        stream: null,
+      },
+      "features/session/instances.js": { availableSessionInstances: () => [], creationLocationText: () => "", newChatBackendOptions: () => [] },
+      "features/session/open-in.js": { mountWorkspaceOpenIn: () => ({ dispose() {}, updateContext() {} }) },
+      "features/session/lifecycle.js": { disconnect() {}, refreshConnectionFromIndicator() {} },
+      "features/session/login.js": { showLogin() {} },
+      "features/session/related-state.js": { relatedSessionView: null, relatedThreadOperations: new Map(), stopRelatedSessionTimers() {}, syncSideThreadUnread() {} },
+      "features/session/related.js": {
+        adoptRelatedMenu() {},
+        createDesktopSideThread() {},
+        loadRelatedThreads: async () => ({}),
+        openRelatedThread: async () => {},
+        ownsRelatedOperation: () => false,
+        rememberTransientHistory() {},
+        restoreRelatedOperations() {},
+        returnToParentSession: async () => {},
+        runRelatedOperation() {},
+        syncRelatedSessionLayout() {},
+      },
+      "features/session/side-panel.js": { syncRequestedSideInput() {} },
+      "features/session/thread-cache.js": { relatedMenuCache: new Map(), scheduleReadingPosition() {}, workspaceViewCache: null },
+      "features/session/thread-display.js": { syncRelatedModelDisplay() {} },
+      "features/sidebar/actions.js": { changeSidebar: async () => {}, openWorkspaceFileContextMenu() {}, renameSidebarThread() {}, sidebarBusy: false, sidebarFilters: {} },
+      "features/sidebar/filters.js": { renderSessionFilter() {} },
+      "features/sidebar/list-state.js": { applySidebarThreadBackgroundTasks: () => false, markSidebarThreadReadLocally() {}, search: "", setSearch() {} },
+      "features/sidebar/search-auto-close.js": { createSidebarSearchAutoClose: () => ({ onOpenStateChange() {}, closeNowIfEmpty() {}, dispose() {} }) },
+    },
+    globals: {
+      document: crossDoc,
+      window: crossWin,
+      location: crossWin.location,
+      matchMedia: crossWin.matchMedia,
+      performance: { now: () => 3000 },
+      history: { state: null, pushState() {}, replaceState() {}, back() {} },
+      requestAnimationFrame: fn => { fn(); return 1; },
+      cancelAnimationFrame: () => {},
+      setTimeout: (fn, ms) => { const t = { fn, ms, cleared: false }; crossTimers.push(t); return t; },
+      clearTimeout: t => { if (t) t.cleared = true; },
+      ResizeObserver: class { observe() {} disconnect() {} },
+      MutationObserver: class { observe() {} disconnect() {} },
+      localStorage: {
+        getItem: k => crossStorage.get(k) ?? null,
+        setItem: (k, v) => crossStorage.set(k, String(v)),
+      },
+    },
+  });
+  trackLoader(crossLoader);
+  const [crossShellState, { shell: mountCrossShell }, crossMotion] = await Promise.all([
+    crossLoader.importModule("features/shell-state.js"),
+    crossLoader.importModule("features/shell.js"),
+    crossLoader.importModule("ui/panel-push-motion.js"),
+  ]);
+
+  crossShellState.setDesktopSidebarOpen(false);
+  mountCrossShell();
+  const crossTools = crossShellState.sessionTools;
+  const crossDock = crossWorkspace.children.at(-1);
+  const crossToggle = crossHeader.children.find(c => c.classList?.contains?.("workspace-reader-toggle"));
+
+  // 1a) 左栏先展开进入 A1（gpu-shift，挂上左栏 token），在途期间右栏展开进入 A2（single-reflow-slide）：
+  //     右栏自身 gpuShiftToken=null，但必须强制清除左栏在途的 push-motion-gpu-shift 与全部 --push-* 变量！
+  crossOpenSidebar.onclick();
+  assert.equal(crossWorkspace.classList.contains("sidebar-entering"), true);
+  assert.equal(crossConv.classList.contains("push-motion-gpu-shift"), true, "左栏单独展开（1520->1240）应走路径 A1");
+  assert.notEqual(crossConv.style.getPropertyValue("--push-shift-from"), "");
+
+  crossToggle.emit("click"); // 此时 mainCol 1240 -> 760 < 998 -> 右栏走 A2 single-reflow-slide
+  assert.equal(crossWorkspace.classList.contains("workspace-reader-entering"), true);
+  assert.equal(crossConv.classList.contains("push-motion-gpu-shift"), false, "右栏进入 A2 时必须强制清除左栏过期 A1 GPU 平移");
+  assert.equal(crossConv.style.getPropertyValue("--push-shift-from"), "");
+  assert.equal(crossConv.style.getPropertyValue("--push-motion-duration"), "");
+  assert.equal(crossConv.style.getPropertyValue("--push-motion-easing"), "");
+
+  // 1b) 右栏处于稳态展开且左栏展开时，若对侧挂载了 A1 平移（模拟对侧动画），右栏关闭进入 A2（mainCol 760->1240）同样强制清零
+  crossSidebar.emit("transitionend", { propertyName: "transform" });
+  crossDock.emit("transitionend", { propertyName: "transform" });
+  crossMotion.applyConversationGpuShift(crossConv, 45, { durationMs: 220 });
+  assert.equal(crossConv.classList.contains("push-motion-gpu-shift"), true);
+  crossToggle.emit("click"); // 关闭右栏：eff 712 -> 950 -> A2 single-reflow-slide
+  assert.equal(crossWorkspace.classList.contains("workspace-reader-closing"), true);
+  assert.equal(crossConv.classList.contains("push-motion-gpu-shift"), false, "右栏退场进入 A2 时必须强制清除对侧在途 A1 GPU 平移");
+  assert.equal(crossConv.style.getPropertyValue("--push-shift-from"), "");
+  crossDock.emit("transitionend", { propertyName: "transform" });
+
+  // 1c) 折叠左栏归位后，右栏先展开进入 A1（gpu-shift，挂上右栏 token），在途期间左栏展开进入 A2（single-reflow-slide）：
+  //     shell.js 左栏自身 desktopSidebarGpuShiftToken=null，也必须强制清除右栏在途的 push-motion-gpu-shift！
+  crossOpenSidebar.onclick();
+  crossSidebar.emit("transitionend", { propertyName: "transform" });
+  assert.equal(crossWorkspace.classList.contains("sidebar-collapsed"), true);
+
+  crossToggle.emit("click"); // 右栏单独展开（1520->1040>=998）-> A1 gpu-shift
+  assert.equal(crossWorkspace.classList.contains("workspace-reader-entering"), true);
+  assert.equal(crossConv.classList.contains("push-motion-gpu-shift"), true, "右栏单独展开（1520->1040）应走路径 A1");
+  assert.notEqual(crossConv.style.getPropertyValue("--push-shift-from"), "");
+
+  crossOpenSidebar.onclick(); // 左栏展开（1040->760<998）-> A2 single-reflow-slide
+  assert.equal(crossWorkspace.classList.contains("sidebar-entering"), true);
+  assert.equal(crossConv.classList.contains("push-motion-gpu-shift"), false, "左栏进入 A2 时必须强制清除右栏过期 A1 GPU 平移");
+  assert.equal(crossConv.style.getPropertyValue("--push-shift-from"), "");
+  assert.equal(crossConv.style.getPropertyValue("--push-motion-duration"), "");
+  assert.equal(crossConv.style.getPropertyValue("--push-motion-easing"), "");
+
+  crossSidebar.emit("transitionend", { propertyName: "transform" });
+  crossDock.emit("transitionend", { propertyName: "transform" });
+  crossTools.dispose();
+
+  // 2) [项 7c] 移动端 open() 与 openFile() finally 兜底清零 stale mobileOverride
+  let mobileGetContext = null;
+  let mobileOnOverlayChange = null;
+  let shouldActivateOverlay = false;
+  let shouldThrowOnOpen = false;
+  const mobileWorkspace = makeCrossEl("div", "workspace", { clientWidth: 390 });
+  const mobileHeader = makeCrossEl("header", "conversation-header");
+  const mobileTrigger = makeCrossEl("button", "icon-button");
+  mobileHeader.append(mobileTrigger);
+  mobileWorkspace.append(mobileHeader);
+
+  const mobileLoader = createHarnessModuleLoader({
+    mocks: {
+      "platform.js": { isAndroidContainer: () => false },
+      "session-files.js": {
+        createWorkspaceBranch: () => makeCrossEl("span", "workspace-branch"),
+        createWorkspaceLocation: () => ({ element: makeCrossEl("div"), set() {}, clear() {} }),
+        displayWorkspaceName: v => v,
+        displayWorkspacePath: v => v,
+        mountPreviewControlsScroll: () => ({ sync() {}, dispose() {} }),
+        mountSessionFiles: crossDummyRenderer,
+        setWorkspaceBranch: () => {},
+      },
+      "task-views.js": { mountTaskLauncher: crossDummyRenderer, mountTaskView: crossDummyRenderer, mountMobileTaskView: crossDummyRenderer },
+      "subagent-views.js": { mountSubagentsView: crossDummyRenderer, mountMobileSubagentsView: crossDummyRenderer },
+      "ui/icons.js": { icon: () => makeCrossEl("span", "ui-icon") },
+      "session-tools/changes-pages.js": {
+        mountSessionToolPages: opts => {
+          mobileGetContext = opts.getContext;
+          mobileOnOverlayChange = opts.onOverlayChange;
+          return {
+            open() {
+              if (shouldThrowOnOpen) throw new Error("mock open boom");
+              if (shouldActivateOverlay) mobileOnOverlayChange?.(true);
+            },
+            openFile() {
+              if (shouldThrowOnOpen) throw new Error("mock openFile boom");
+              if (shouldActivateOverlay) mobileOnOverlayChange?.(true);
+            },
+            openChange: async () => false,
+            updateContext() {},
+            hide() { mobileOnOverlayChange?.(false); },
+            close() { mobileOnOverlayChange?.(false); },
+            dispose() {},
+          };
+        },
+      },
+    },
+    globals: {
+      document: {
+        documentElement: { dataset: {} },
+        activeElement: null,
+        createElement: tag => makeCrossEl(tag),
+      },
+      window: {
+        innerWidth: 390,
+        matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+      },
+      localStorage: { getItem: () => null, setItem() {} },
+    },
+  });
+  trackLoader(mobileLoader);
+  const { mountSessionTools } = await mobileLoader.importModule("session-tools.js");
+  const baseMobileCtx = { deviceId: "d-m", cacheScope: "s-m", threadId: "main-thread-1", projectId: "", creating: false };
+  const mobileTools = mountSessionTools({
+    workspace: mobileWorkspace,
+    trigger: mobileTrigger,
+    getContext: () => baseMobileCtx,
+  });
+
+  // 2a) open() 同步未激活覆盖层：finally 必须立刻清零 cross-project mobileOverride
+  shouldActivateOverlay = false;
+  shouldThrowOnOpen = false;
+  mobileTools.open("files", { projectId: "cross-proj-1" });
+  assert.equal(mobileGetContext().threadId, "main-thread-1", "open() 未激活覆盖层时 finally 必须清零跨项目 mobileOverride");
+  assert.equal(mobileGetContext().projectId, "");
+  assert.equal(mobileGetContext().creating, false);
+
+  // 2b) openFile() 同步未激活覆盖层：finally 必须立刻清零 cross-thread mobileOverride
+  mobileTools.openFile("src/app.js", 20, { threadId: "cross-thread-9" });
+  assert.equal(mobileGetContext().threadId, "main-thread-1", "openFile() 未激活覆盖层时 finally 必须清零跨会话 mobileOverride");
+
+  // 2c) open() / openFile() 抛异常：finally 同样必须兜底清零 mobileOverride
+  shouldThrowOnOpen = true;
+  assert.throws(() => mobileTools.open("changes", { projectId: "cross-proj-err" }), /mock open boom/);
+  assert.equal(mobileGetContext().threadId, "main-thread-1");
+  assert.throws(() => mobileTools.openFile("src/err.js", 1, { threadId: "cross-thread-err" }), /mock openFile boom/);
+  assert.equal(mobileGetContext().threadId, "main-thread-1");
+
+  // 2d) 正向路径：正常激活覆盖层时保留 mobileOverride，退出覆盖层后正常恢复主会话上下文
+  shouldThrowOnOpen = false;
+  shouldActivateOverlay = true;
+  mobileTools.openFile("src/ok.js", 8, { threadId: "cross-thread-ok" });
+  assert.equal(mobileGetContext().threadId, "cross-thread-ok", "正常激活覆盖层期间应保留跨会话 mobileOverride");
+  mobileOnOverlayChange(false);
+  assert.equal(mobileGetContext().threadId, "main-thread-1", "覆盖层关闭后应恢复主会话上下文");
+
+  mobileTools.dispose();
 });

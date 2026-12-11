@@ -128,28 +128,35 @@ function itemContainsAnyDeferredBlobId(item, blobIdSet) {
   return false;
 }
 
+function matchItemInTurnForHydration(turn, { itemId = "", item = null, blobIds = null } = {}) {
+  const items = Array.isArray(turn?.items) ? turn.items : [];
+  if (!items.length) return null;
+  if (itemId) {
+    const idx = items.findIndex(entry => entry && entry.id != null && String(entry.id) === itemId);
+    if (idx >= 0) return { turn, itemIndex: idx, currentItem: items[idx] };
+  }
+  if (item) {
+    const idx = items.indexOf(item);
+    if (idx >= 0) return { turn, itemIndex: idx, currentItem: items[idx] };
+  }
+  if (blobIds?.size) {
+    const idx = items.findIndex(entry => itemContainsAnyDeferredBlobId(entry, blobIds));
+    if (idx >= 0) return { turn, itemIndex: idx, currentItem: items[idx] };
+  }
+  return null;
+}
+
 function findTurnAndItemForHydration(turnsMap, { turnId = "", itemId = "", item = null, blobIds = null } = {}) {
-  const candidates = [];
-  if (turnId && turnsMap.has(turnId)) candidates.push(turnsMap.get(turnId));
+  const matchOpts = { itemId, item, blobIds };
+  // 命中透传 turnId 时 O(1) 直达单轮匹配，避免无意义的全表拷贝与遍历。
+  if (turnId && turnsMap.has(turnId)) {
+    const direct = matchItemInTurnForHydration(turnsMap.get(turnId), matchOpts);
+    if (direct) return direct;
+  }
   for (const turn of turnsMap.values()) {
     if (!turn || (turnId && turn.id === turnId)) continue;
-    candidates.push(turn);
-  }
-  for (const turn of candidates) {
-    const items = Array.isArray(turn?.items) ? turn.items : [];
-    if (!items.length) continue;
-    if (itemId) {
-      const idx = items.findIndex(entry => entry && entry.id != null && String(entry.id) === itemId);
-      if (idx >= 0) return { turn, itemIndex: idx, currentItem: items[idx] };
-    }
-    if (item) {
-      const idx = items.indexOf(item);
-      if (idx >= 0) return { turn, itemIndex: idx, currentItem: items[idx] };
-    }
-    if (blobIds?.size) {
-      const idx = items.findIndex(entry => itemContainsAnyDeferredBlobId(entry, blobIds));
-      if (idx >= 0) return { turn, itemIndex: idx, currentItem: items[idx] };
-    }
+    const matched = matchItemInTurnForHydration(turn, matchOpts);
+    if (matched) return matched;
   }
   return null;
 }
@@ -554,10 +561,14 @@ export function createSessionPanel({
 
   const windowController = createWindowedTranscriptController();
   const windowSpacers = new Map();
+  const MAX_SHRINK_BACKFILL_FRAMES = 6;
   let windowSyncFrame = null;
   let windowSyncReason = "";
   let shrinkBackfillCount = 0;
   let inShrinkBackfillFrame = false;
+  // 按 (threadId, blobId) 追踪在途工具输出补水任务与底层 blob 请求，防止虚拟滚动卸载重挂载重复并发拉取并支持状态回填。
+  const inFlightHydrateTasks = new Map();
+  const inFlightBlobPromises = new Map();
   let lastWindowPlan = null;
   let lastRenderedTurnList = [];
   let pendingJumpTargetTurnId = null;
@@ -789,25 +800,98 @@ export function createSessionPanel({
     clearScrollShrinkBuffer(messagesEl);
     widthAnchor?.invalidate?.();
     const beforeTop = messagesEl.scrollTop;
+    let resolvedTargetTop = null;
+    if (typeof node.getBoundingClientRect === "function" && typeof messagesEl.getBoundingClientRect === "function") {
+      const nodeRect = node.getBoundingClientRect();
+      const boxRect = messagesEl.getBoundingClientRect();
+      const maxTop = Math.max(0, (messagesEl.scrollHeight || 0) - (messagesEl.clientHeight || 0));
+      if (nodeRect && boxRect && Number.isFinite(nodeRect.top) && Number.isFinite(boxRect.top)) {
+        const rawTop = messagesEl.scrollTop + (nodeRect.top - boxRect.top)
+          - Math.max(0, ((messagesEl.clientHeight || 0) - (nodeRect.height || 0)) / 2);
+        resolvedTargetTop = Math.max(0, Math.min(maxTop, rawTop));
+      }
+    }
+    scrollFollow?.beginProgrammaticNavigation?.({ smooth: false, targetTop: resolvedTargetTop, durationMs: 160 });
     if (typeof node.scrollIntoView === "function") {
       try {
         node.scrollIntoView({ block: "center", behavior: "auto" });
       } catch {
         node.scrollIntoView();
       }
-    } else if (typeof node.getBoundingClientRect === "function" && typeof messagesEl.getBoundingClientRect === "function") {
-      const nodeRect = node.getBoundingClientRect();
-      const boxRect = messagesEl.getBoundingClientRect();
-      const targetTop = messagesEl.scrollTop + (nodeRect.top - boxRect.top)
-        - Math.max(0, ((messagesEl.clientHeight || 0) - (nodeRect.height || 0)) / 2);
-      const maxTop = Math.max(0, (messagesEl.scrollHeight || 0) - (messagesEl.clientHeight || 0));
-      messagesEl.scrollTop = Math.max(0, Math.min(maxTop, targetTop));
+    } else if (resolvedTargetTop != null) {
+      messagesEl.scrollTop = resolvedTargetTop;
     }
     widthAnchor?.noteProgrammaticScroll?.(messagesEl, beforeTop, { force: true });
+    scrollFollow?.syncTop?.(messagesEl.scrollTop);
     lastProgrammaticJumpTop = messagesEl.scrollTop;
     state.historyScrollTop = messagesEl.scrollTop;
     updateScrollControl();
     return true;
+  }
+
+  // ARCH-004 Phase 4（OPT-012 导航滚动收口）：统一承接导航栏全部滚动（点击、拖扫 scrub、Alt+Up/Down、远端补载定位），
+  // 在写入 scrollTop / smooth scrollTo 前后原子登记编程式导航保护窗口与 widthAnchor，杜绝近底导航误触发 reengage 与已读上报。
+  function performNavigationScroll({
+    top = null,
+    node = null,
+    behavior = "auto",
+    smooth = false,
+    reason: _reason = "nav"
+  } = {}) {
+    if (disposed || !messagesEl) return false;
+    const isSmooth = Boolean(smooth || behavior === "smooth");
+    const effectiveBehavior = isSmooth ? "smooth" : "auto";
+    scrollFollow?.setFollow?.(false);
+    setFollowMessages(false);
+    clearScrollShrinkBuffer(messagesEl);
+    widthAnchor?.invalidate?.();
+    const beforeTop = Number.isFinite(messagesEl.scrollTop) ? messagesEl.scrollTop : 0;
+    const maxTop = Math.max(0, (Number(messagesEl.scrollHeight) || 0) - (Number(messagesEl.clientHeight) || 0));
+    const hasFiniteTop = typeof top === "number" && Number.isFinite(top);
+    const clampedTop = hasFiniteTop ? Math.max(0, Math.min(maxTop, top)) : null;
+    const distance = clampedTop != null ? Math.abs(clampedTop - beforeTop) : (Number(messagesEl.clientHeight) || 600);
+    const durationMs = isSmooth ? Math.min(1500, Math.max(450, Math.round(distance * 0.8))) : 160;
+    scrollFollow?.beginProgrammaticNavigation?.({ smooth: isSmooth, targetTop: clampedTop, durationMs });
+
+    if (clampedTop != null) {
+      if (typeof messagesEl.scrollTo === "function") {
+        messagesEl.scrollTo({ top: clampedTop, behavior: effectiveBehavior });
+      } else {
+        messagesEl.scrollTop = clampedTop;
+      }
+    } else if (node && typeof node.scrollIntoView === "function") {
+      try {
+        node.scrollIntoView({ block: "start", behavior: effectiveBehavior });
+      } catch {
+        node.scrollIntoView();
+      }
+    } else {
+      return false;
+    }
+
+    widthAnchor?.noteProgrammaticScroll?.(messagesEl, beforeTop, { force: true });
+    scrollFollow?.syncTop?.(messagesEl.scrollTop);
+    lastProgrammaticJumpTop = clampedTop != null ? clampedTop : messagesEl.scrollTop;
+    state.historyScrollTop = messagesEl.scrollTop;
+    updateScrollControl();
+    scheduleWindowSyncOnScroll();
+    return true;
+  }
+
+  // 供 OPT-012 拖扫（Scrub）命中本地已加载但 DOM 已被虚拟卸载的轮次时同步估算偏移并节流同步窗口，严禁触发远程补载。
+  function scrollToVirtualTurn({ turnId = "" } = {}) {
+    if (disposed || !messagesEl || typeof turnId !== "string" || !turnId) return false;
+    if (!state.turns.has(turnId)) return false;
+    const renderedNode = getRenderedTurnNode(turnId);
+    if (renderedNode) {
+      return performNavigationScroll({ node: renderedNode, behavior: "auto", smooth: false, reason: "scrub" });
+    }
+    const turnList = lastRenderedTurnList.length ? lastRenderedTurnList : buildRenderContext().getSortedTurns();
+    if (!turnList.length || typeof windowController.estimateTurnOffset !== "function") return false;
+    const estimatedOffset = windowController.estimateTurnOffset(turnList, turnId);
+    if (estimatedOffset < 0) return false;
+    const targetTop = Math.max(0, estimatedOffset - 24);
+    return performNavigationScroll({ top: targetTop, behavior: "auto", smooth: false, reason: "scrub" });
   }
 
   function scrollToBottomForLiveTail({ smooth = false } = {}) {
@@ -896,6 +980,16 @@ export function createSessionPanel({
       || prevPlan.visibleTurnIds.some((id, idx) => id !== nextPlan.visibleTurnIds[idx]);
     if (changed) {
       if (syncReason === "height-shrink-backfill") {
+        // 防环硬守卫：仅当补帧确实扩张了可见窗口区段（或覆盖了新的未挂载轮次）时才执行，杜绝震荡循环。
+        const prevSpan = prevPlan?.virtualized ? (prevPlan.endIdx - prevPlan.startIdx + 1) : 0;
+        const nextSpan = nextPlan.virtualized ? (nextPlan.endIdx - nextPlan.startIdx + 1) : nextPlan.totalTurns;
+        const expanded = !prevPlan
+          || !prevPlan.virtualized
+          || !nextPlan.virtualized
+          || nextSpan > prevSpan
+          || nextPlan.startIdx < prevPlan.startIdx
+          || nextPlan.endIdx > prevPlan.endIdx;
+        if (!expanded) return;
         inShrinkBackfillFrame = true;
         try {
           doRenderMessages(true);
@@ -915,9 +1009,10 @@ export function createSessionPanel({
     }
     const reason = typeof options?.reason === "string" ? options.reason : "";
     if (reason === "height-shrink-backfill") {
-      // ARCH-004 Phase 4（P2-1）：单渲染周期最多补调 2 次防死循环；已有同类补帧排队时不重复消耗配额。
+      // ARCH-004 Phase 4（P2）：估算高度同步修正 + 单调扩张 + 有限次数熔断（最多 6 帧）防死循环。
       if (windowSyncFrame != null && windowSyncReason === "height-shrink-backfill") return;
-      if (shrinkBackfillCount >= 2) return;
+      if (lastWindowPlan?.virtualized && lastWindowPlan.omittedBefore === 0 && lastWindowPlan.omittedAfter === 0) return;
+      if (shrinkBackfillCount >= MAX_SHRINK_BACKFILL_FRAMES) return;
       shrinkBackfillCount += 1;
       if (windowSyncFrame != null) {
         windowSyncReason = "height-shrink-backfill";
@@ -950,9 +1045,10 @@ export function createSessionPanel({
   }
 
   function handleViewportScroll() {
+    const navLockActive = scrollFollow?.isProgrammaticNavigationActive?.() === true;
     const movedAwayFromJump = lastProgrammaticJumpTop == null
       || Math.abs((messagesEl?.scrollTop || 0) - lastProgrammaticJumpTop) > 1.5;
-    if (state.followMessages || movedAwayFromJump) {
+    if (state.followMessages || (!navLockActive && movedAwayFromJump)) {
       lastProgrammaticJumpTop = null;
       releaseLiveTailAnchorPin({ scheduleSync: false });
     }
@@ -1251,83 +1347,148 @@ export function createSessionPanel({
     return createSkeletonPlaceholder();
   }
 
-  async function handleHydrateToolOutput(payload) {
+  function getPendingHydration(blobIds) {
+    const targetThreadId = currentThreadId();
+    const expectedScope = activeScope();
+    if (disposed || !targetThreadId || !expectedScope || !isScopeValid()) return null;
+    const list = Array.isArray(blobIds)
+      ? blobIds
+      : (typeof blobIds === "string" && blobIds ? [blobIds] : []);
+    for (const rawId of list) {
+      const blobId = typeof rawId === "string" ? rawId.trim() : "";
+      if (!blobId) continue;
+      const entry = inFlightHydrateTasks.get(`${targetThreadId}\0${blobId}`);
+      if (entry && entry.epoch === state.bindingEpoch && entry.scope === expectedScope) {
+        return entry.promise;
+      }
+    }
+    return null;
+  }
+
+  function handleHydrateToolOutput(payload) {
     const targetThreadId = currentThreadId();
     const expectedEpoch = state.bindingEpoch;
     const expectedScope = activeScope();
     if (disposed || !targetThreadId || !expectedScope || !isScopeValid()) {
-      return { hydrated: false, stale: true };
+      return Promise.resolve({ hydrated: false, stale: true });
     }
     const entries = normalizeHydrateRequests(payload);
     if (!entries.length) {
-      throw new Error("缺少可加载的输出标识");
+      return Promise.reject(new Error("缺少可加载的输出标识"));
     }
     const uniqueBlobIds = [...new Set(entries.map(entry => entry.blobId))];
-    const contentByBlobId = new Map();
+    const taskKeys = uniqueBlobIds.map(blobId => `${targetThreadId}\0${blobId}`);
+    // 虚拟滚动卸载重挂载或并发重复点击同一 (threadId, blobId) 时直接复用在途补水任务，杜绝重复 /api/hydrateToolOutput 请求。
+    const firstExisting = inFlightHydrateTasks.get(taskKeys[0]);
+    if (firstExisting
+        && firstExisting.epoch === expectedEpoch
+        && firstExisting.scope === expectedScope
+        && taskKeys.every(key => inFlightHydrateTasks.get(key) === firstExisting)) {
+      return firstExisting.promise;
+    }
+
     const isStillCurrent = () => !disposed
       && isScopeValid()
       && currentThreadId() === targetThreadId
       && state.bindingEpoch === expectedEpoch
       && activeScope() === expectedScope;
-    try {
-      await Promise.all(uniqueBlobIds.map(async blobId => {
-        const response = await hydrateToolOutput(targetThreadId, blobId, {
-          isSidePanel: paneMode !== "main"
-        });
-        if (typeof response?.content !== "string") {
-          throw new Error("服务端未返回有效的完整输出内容");
-        }
-        contentByBlobId.set(blobId, response.content);
-      }));
-    } catch (error) {
-      if (!isStillCurrent()) return { hydrated: false, stale: true };
-      throw error;
-    }
-    if (!isStillCurrent()) {
-      return { hydrated: false, stale: true };
-    }
-    const blobIdSet = new Set(uniqueBlobIds);
-    const matched = findTurnAndItemForHydration(state.turns, {
-      turnId: typeof payload?.turnId === "string" ? payload.turnId : "",
-      itemId: typeof payload?.itemId === "string"
-        ? payload.itemId
-        : (payload?.item?.id != null ? String(payload.item.id) : ""),
-      item: payload?.item || null,
-      blobIds: blobIdSet
-    });
-    if (!matched) {
-      return { hydrated: false, stale: true };
-    }
-    const { turn: targetTurn, itemIndex, currentItem } = matched;
-    const nextItem = applyHydratedOutputsToItem(currentItem, entries, contentByBlobId);
-    const nextItems = (targetTurn.items || []).slice();
-    nextItems[itemIndex] = nextItem;
-    const nextTurn = { ...targetTurn, items: nextItems };
-    state.turns.set(targetTurn.id, nextTurn);
-    const detached = windowController?.mode === WINDOW_MODES.DETACHED;
-    // ARCH-004 Phase 4：DETACHED 期间仅就地补水当前分离窗口视图，保持版本面冻结且不写回共享 liveStore，
-    // 防止并发 returnToLiveTail 命中 history.js:186 误过滤蒸发正常轮次。
-    if (!detached) {
-      const nextVer = ++state.messageVersion;
-      state.turnVersions.set(targetTurn.id, nextVer);
-      const itemKey = `${targetTurn.id}:${nextItem.id ?? itemIndex}`;
-      state.itemVersions.set(itemKey, nextVer);
-      dataController.syncLiveStore({
-        broadcast: true,
-        touchTurns: [targetTurn.id],
-        touchItems: [itemKey]
+
+    const runHydrate = async () => {
+      const contentByBlobId = new Map();
+      try {
+        await Promise.all(uniqueBlobIds.map(async blobId => {
+          const blobKey = `${targetThreadId}\0${blobId}`;
+          let reqPromise = inFlightBlobPromises.get(blobKey);
+          if (!reqPromise) {
+            reqPromise = (async () => {
+              const response = await hydrateToolOutput(targetThreadId, blobId, {
+                isSidePanel: paneMode !== "main"
+              });
+              if (typeof response?.content !== "string") {
+                throw new Error("服务端未返回有效的完整输出内容");
+              }
+              return response.content;
+            })();
+            inFlightBlobPromises.set(blobKey, reqPromise);
+            reqPromise.finally(() => {
+              if (inFlightBlobPromises.get(blobKey) === reqPromise) {
+                inFlightBlobPromises.delete(blobKey);
+              }
+            }).catch(() => {});
+          }
+          const content = await reqPromise;
+          contentByBlobId.set(blobId, content);
+        }));
+      } catch (error) {
+        if (!isStillCurrent()) return { hydrated: false, stale: true };
+        throw error;
+      }
+      if (!isStillCurrent()) {
+        return { hydrated: false, stale: true };
+      }
+      const blobIdSet = new Set(uniqueBlobIds);
+      const matched = findTurnAndItemForHydration(state.turns, {
+        turnId: typeof payload?.turnId === "string" ? payload.turnId : "",
+        itemId: typeof payload?.itemId === "string"
+          ? payload.itemId
+          : (payload?.item?.id != null ? String(payload.item.id) : ""),
+        item: payload?.item || null,
+        blobIds: blobIdSet
       });
-    }
-    schedulePaneMessages(true);
-    return {
-      hydrated: true,
-      threadId: targetThreadId,
-      turnId: targetTurn.id,
-      itemId: nextItem.id ?? null,
-      item: nextItem,
-      hydratedBlobIds: uniqueBlobIds
+      if (!matched) {
+        return { hydrated: false, stale: true };
+      }
+      const { turn: targetTurn, itemIndex, currentItem } = matched;
+      const nextItem = applyHydratedOutputsToItem(currentItem, entries, contentByBlobId);
+      const nextItems = (targetTurn.items || []).slice();
+      nextItems[itemIndex] = nextItem;
+      const nextTurn = { ...targetTurn, items: nextItems };
+      state.turns.set(targetTurn.id, nextTurn);
+      const detached = windowController?.mode === WINDOW_MODES.DETACHED;
+      // ARCH-004 Phase 4：DETACHED 期间仅就地补水当前分离窗口视图，保持版本面冻结且不写回共享 liveStore，
+      // 防止并发 returnToLiveTail 命中 history.js:186 误过滤蒸发正常轮次。
+      if (!detached) {
+        const nextVer = ++state.messageVersion;
+        state.turnVersions.set(targetTurn.id, nextVer);
+        const itemKey = `${targetTurn.id}:${nextItem.id ?? itemIndex}`;
+        state.itemVersions.set(itemKey, nextVer);
+        dataController.syncLiveStore({
+          broadcast: true,
+          touchTurns: [targetTurn.id],
+          touchItems: [itemKey]
+        });
+      }
+      schedulePaneMessages(true);
+      return {
+        hydrated: true,
+        threadId: targetThreadId,
+        turnId: targetTurn.id,
+        itemId: nextItem.id ?? null,
+        item: nextItem,
+        hydratedBlobIds: uniqueBlobIds
+      };
     };
+
+    const taskPromise = runHydrate();
+    const taskRecord = {
+      promise: taskPromise,
+      epoch: expectedEpoch,
+      scope: expectedScope,
+      blobIds: uniqueBlobIds
+    };
+    for (const key of taskKeys) {
+      inFlightHydrateTasks.set(key, taskRecord);
+    }
+    taskPromise.finally(() => {
+      for (const key of taskKeys) {
+        if (inFlightHydrateTasks.get(key) === taskRecord) {
+          inFlightHydrateTasks.delete(key);
+        }
+      }
+    }).catch(() => {});
+    return taskPromise;
   }
+  handleHydrateToolOutput.getPendingHydration = getPendingHydration;
 
   function buildRenderContext() {
     const id = currentThreadId();
@@ -1359,6 +1520,7 @@ export function createSessionPanel({
       streamKeyPrefix,
       markdownOptions,
       onHydrate: handleHydrateToolOutput,
+      getPendingHydration,
       nativeDialog: state.thread?.nativeDialog ?? null,
       isActiveThread: isPaneActiveThread,
       isReadOnly: isPaneReadOnly,
@@ -1813,6 +1975,8 @@ export function createSessionPanel({
 
   function resetPaneTransientFields({ clearVersions = true } = {}) {
     clearPendingStreamItems();
+    inFlightHydrateTasks.clear();
+    inFlightBlobPromises.clear();
     clearScrollShrinkBuffer(messagesEl);
     scrollFollow?.reset({ follow: true, top: 0 });
     delegatedSubScrollers?.clearTouch();
@@ -2471,6 +2635,9 @@ export function createSessionPanel({
     renderMessages: (keep = true) => doRenderMessages(keep),
     markdownOptions,
     onHydrate: handleHydrateToolOutput,
+    getPendingHydration,
+    performNavigationScroll,
+    scrollToVirtualTurn,
     scheduleMessages: (keep = true) => schedulePaneMessages(keep),
     scheduleHistoryLoad: (visibleItems = false) => schedulePaneHistoryLoad(visibleItems),
     scheduleStreamItemUpdate: (turnId, item) => scheduleStreamItemUpdateFor(buildRenderContext(), turnId, item),
@@ -2953,6 +3120,8 @@ export function createSessionPanel({
       lastProgrammaticJumpTop = null;
       shrinkBackfillCount = 0;
       inShrinkBackfillFrame = false;
+      inFlightHydrateTasks.clear();
+      inFlightBlobPromises.clear();
       releasePaneSidePresence(paneId);
       if (streamKeyPrefix) unregisterStreamPacerListener(paneId);
       clearStreamPacer(streamKeyPrefix);
@@ -3048,11 +3217,15 @@ export function createSessionPanel({
       getTurns: () => state.turns,
       getTurnNode: turnId => getRenderedTurnNode(turnId),
       jumpToTurn: jumpOptions => pane.jumpToTurn(jumpOptions),
-      // ARCH-004 Phase 4（P1-3）：流式输出期间经导航栏点击或拖扫定位前，先脱附贴底自动跟随防止被 RAF 拽回底部。
+      // ARCH-004 Phase 4（P1-3 + OPT-012 导航滚动收口）：导航栏全部滚动经受控原语执行，
+      // 自动脱附贴底并武装编程式导航保护窗口，杜绝近底导航误触发 reengage 与已读上报；
+      // 拖扫命中本地已加载但虚拟卸载的轮次时走纯同步窗口估算偏移定位，不触发远程补载。
       onBeforeScrollNavigate: () => {
         scrollFollow?.setFollow?.(false);
         setFollowMessages(false);
       },
+      performNavigationScroll,
+      scrollToVirtualTurn,
       isDesktopMain: () => !disposed
         && visible
         && paneMode === "main"

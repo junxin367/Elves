@@ -35,11 +35,13 @@ import {
   closeComposerMenus, loadModels, mutate, renderSidebar, requireAuthentication, updateComposer
 } from "../core/actions.js";
 import { SETTINGS_PAGE_PRELOAD_DEPS, mountLazyPage } from "../core/lazy-page.js";
+import * as objectCapabilities from "../core/object-capabilities.js";
 import { handleOverlayEscape } from "../core/overlay-coordinator.js";
 import {
   disposeAllConversationPanes, getMainConversationPane, notifyAllPanesWorkspaceVisibility
 } from "../core/pane-registry.js";
 import { app, connected, nativeConnectionVersion, session, setSession, sidebar } from "../core/state.js";
+import * as coreStateModule from "../core/state.js";
 import { api } from "./api.js";
 import { disposeMainNavigation, mountMainNavigation } from "./main-navigation.js";
 import { appearance } from "./appearance/theme.js";
@@ -448,8 +450,10 @@ export function shell() {
             easing: open ? "var(--motion-ease-enter)" : "var(--motion-ease-exit)",
             previousToken: desktopSidebarGpuShiftToken,
           });
-        } else if (desktopSidebarGpuShiftToken != null) {
-          clearConversationGpuShift(conversation, { token: desktopSidebarGpuShiftToken });
+        } else {
+          // 进入 single-reflow-slide（A2）主列重排后，必须强制清除对侧可能在途的旧 A1 GPU 平移，
+          // 防止已重排正文按过期参考系继续偏移跳变。
+          clearConversationGpuShift(conversation, { force: true });
           desktopSidebarGpuShiftToken = null;
         }
       });
@@ -487,6 +491,14 @@ export function shell() {
     ? new ResizeObserver(syncSidebarScrollbarWidth) : null;
   sidebarScrollbarObserver?.observe(sidebarContent);
   globalThis.addEventListener?.("resize", syncSidebarScrollbarWidth);
+  // ARCH-003：由宿主外壳负责同步页面可见性至 coreStateStore（不在 core/state.js 顶层挂全局 DOM 监听），卸载时成对清理。
+  const onShellVisibilityChange = () => {
+    coreStateModule.setPageVisible?.(typeof document !== "undefined" ? !document.hidden : true, "visibilitychange");
+  };
+  onShellVisibilityChange();
+  if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+    document.addEventListener("visibilitychange", onShellVisibilityChange);
+  }
   setSyncRelatedSidebarLayout(syncSidebarLayout);
   setSidebarLayoutCleanup(() => {
     finishDesktopSidebarMotion({ forceClearGpuShift: true });
@@ -494,6 +506,9 @@ export function shell() {
     compactSidebarMedia.removeEventListener("change", onSidebarMediaChange);
     sidebarScrollbarObserver?.disconnect();
     globalThis.removeEventListener?.("resize", syncSidebarScrollbarWidth);
+    if (typeof document !== "undefined" && typeof document.removeEventListener === "function") {
+      document.removeEventListener("visibilitychange", onShellVisibilityChange);
+    }
     if (syncRelatedSidebarLayout === syncSidebarLayout) setSyncRelatedSidebarLayout(null);
   });
   syncSidebarLayout();
@@ -749,6 +764,9 @@ export function shell() {
     createSideThread: createDesktopSideThread,
     readTasks:(action,payload,signal)=>api(`/api/read/${action}`,payload,null,signal),
     stopTask:payload=>mutate("stopBackgroundTask",payload),
+    // ARCH-005：严守 root -> !core 分层，由 features/shell.js 将 core/object-capabilities.js 任务描述器注入 session-tools → task-views。
+    describeTask: objectCapabilities.describeTaskObject,
+    buildTaskActions: objectCapabilities.buildTaskActionDescriptors,
     readSubagents: async (threadId, signal) => {
       const result = await loadRelatedThreads(threadId, signal);
       // 仅登记关联元数据，避免自我回调 updateSubagents 触发重复渲染与中止本次刷新。

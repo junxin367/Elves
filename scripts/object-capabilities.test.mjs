@@ -1368,15 +1368,15 @@ test("生产接入联动 3a：message-actions.js 注入 describeMessageObject �
         return injected;
       };
 
-      // 1) 返回键集合与默认参数行为 100% 等价
+      // 1) 返回键集合与默认参数行为 100% 等价（空文本消息禁止误放行复制，有正文时放行复制）
       const defaultUserState = assertDualModeConsistent({
         item: {
           type: "userMessage",
           text: "",
           messageMetadata: { editable: true, messageId: "m-1", turnId: "t-meta-1", sentAtMs }
         }
-      }, "默认用户消息");
-      assert.equal(defaultUserState.canCopy, true, "空文本用户消息仍允许触发复制（由点击后文案兜底提示）");
+      }, "空文本用户消息");
+      assert.equal(defaultUserState.canCopy, false, "空文本用户消息不得强行覆写 hasCopyableContent=true 误放行复制");
       assert.equal(defaultUserState.canEdit, true);
       assert.equal(defaultUserState.canFork, false);
       assert.equal(defaultUserState.forkDisabled, false);
@@ -1384,6 +1384,35 @@ test("生产接入联动 3a：message-actions.js 注入 describeMessageObject �
       assert.equal(defaultUserState.sentAtMs, sentAtMs);
       assert.equal(defaultUserState.messageId, "m-1");
       assert.equal(defaultUserState.turnId, "t-meta-1");
+
+      const nonEmptyUserState = assertDualModeConsistent({
+        item: {
+          type: "userMessage",
+          text: "你好，请分析代码",
+          messageMetadata: { editable: true, messageId: "m-2", turnId: "t-meta-2", sentAtMs }
+        }
+      }, "有正文用户消息");
+      assert.equal(nonEmptyUserState.canCopy, true);
+
+      // 未传 backend/capabilities 时不得清空 item.turnId 导致可分支助手消息被误拒
+      const itemTurnForkState = assertDualModeConsistent({
+        item: { type: "agentMessage", status: "completed", text: "回复正文", turnId: "turn-from-item" },
+        completed: true,
+        forkSupported: true
+      }, "未传 capability env 保留 item.turnId");
+      assert.equal(itemTurnForkState.canFork, true);
+      assert.equal(itemTurnForkState.forkDisabled, false);
+      assert.equal(itemTurnForkState.forkTurnId, "turn-from-item");
+
+      // 存在待处理审批/提问（hasPendingRequests=true）时必须禁用分支
+      const pendingReqForkState = assertDualModeConsistent({
+        item: { type: "agentMessage", status: "completed", text: "回复正文", turnId: "turn-pending-req" },
+        completed: true,
+        forkSupported: true,
+        hasPendingRequests: true
+      }, "待审批请求禁用分支");
+      assert.equal(pendingReqForkState.canFork, true);
+      assert.equal(pendingReqForkState.forkDisabled, true);
 
       // 2) 只读态与三后端（Codex / Claude / Antigravity）差异联动
       const claudeUserNotReady = assertDualModeConsistent({
@@ -1763,6 +1792,294 @@ test("生产接入联动 3b：features/conversation/history-view.js 真实渲染
           assert.equal(panels[1].children[1].menuOptions[0].disabled, false);
         }
       );
+    }
+  );
+});
+
+test("[R1-P1] ARCH-005：backgroundOutput 空串不误屏蔽延迟水合、hasPendingRequests 禁分支与 task-views.js 真实接入 describeTaskObject/buildTaskActionDescriptors", async () => {
+  // 1) commandExecution.backgroundOutput === "" 不得误屏蔽 aggregatedOutput 延迟存根
+  const emptyBgWithDeferredAgg = describeToolOutputPipeline({
+    type: "commandExecution",
+    command: "npm test",
+    backgroundOutput: "",
+    aggregatedOutput: {
+      deferred: true,
+      blobId: "b-agg-after-empty-bg",
+      byteLen: 32768,
+      preview: "running suite..."
+    }
+  });
+  assert.equal(emptyBgWithDeferredAgg.mode, "deferred");
+  assert.equal(emptyBgWithDeferredAgg.needsHydration, true);
+  assert.equal(emptyBgWithDeferredAgg.blobId, "b-agg-after-empty-bg");
+
+  // 无延迟存根且 backgroundOutput === "" 时安全返回 empty 且不触发延迟水合
+  const emptyBgNoStub = describeToolOutputPipeline({
+    type: "commandExecution",
+    command: "true",
+    backgroundOutput: ""
+  });
+  assert.equal(emptyBgNoStub.mode, "empty");
+  assert.equal(emptyBgNoStub.needsHydration, false);
+
+  // 非空有效 backgroundOutput 存在时优先直接展示内联文本并跳过早期 aggregatedOutput 延迟存根
+  const nonEmptyBgOverridesDeferredAgg = describeToolOutputPipeline({
+    type: "commandExecution",
+    command: "npm test",
+    backgroundOutput: "all 42 tests passed",
+    aggregatedOutput: {
+      deferred: true,
+      blobId: "b-agg-stale",
+      byteLen: 16384,
+      preview: "running..."
+    }
+  });
+  assert.equal(nonEmptyBgOverridesDeferredAgg.mode, "inline");
+  assert.equal(nonEmptyBgOverridesDeferredAgg.needsHydration, false);
+
+  // 2) describeMessageObject：hasPendingRequests=true 必须禁用分支并给出审批/提问原因
+  const pendingForkDesc = describeMessageObject(
+    { role: "assistant", text: "阶段结论", completed: true, turnId: "t-req-1" },
+    { backend: "codex", completed: true, hasPendingRequests: true }
+  );
+  assert.equal(pendingForkDesc.forkVisible, true);
+  assert.equal(pendingForkDesc.forkDisabled, true);
+  assert.equal(pendingForkDesc.canFork, false);
+  assert.match(pendingForkDesc.disabledReasons.fork, /审批|提问/);
+
+  // 3) task-views.js：注入 describeTaskObject/buildTaskActionDescriptors 与未注入纯 root 降级模式 100% 等价
+  const noop = () => {};
+  await withHarnessMocks(
+    {
+      "ui/button.js": {
+        createButton: ({ label, className }) => makeMiniEl("button", className, label),
+        setButtonLabel: noop,
+        setButtonLoading: noop
+      },
+      "ui/icons.js": { icon: name => makeMiniEl("span", `icon-${name}`) },
+      "ui/dom.js": {
+        element: (tag, cls, text) => makeMiniEl(tag, cls, text),
+        button: (label, _a, _c, cls) => makeMiniEl("button", cls, label)
+      },
+      "ui/clipboard.js": { copyText: async () => true },
+      "ui/mobile-screen.js": {
+        acquireWorkspaceInertLock: noop,
+        clearMobileScreenRoutes: s => s,
+        enterMobileScreen: noop,
+        exitMobileScreen: noop,
+        hasTopModalOrPopup: () => false,
+        releaseWorkspaceInertLock: noop,
+        stripRelatedReturnToParent: s => s,
+        trapMobileScreenTabFocus: noop
+      },
+      "format.js": {
+        formatDateTime: () => "2026-12-11 10:00",
+        formatDurationMs: () => "3s",
+        formatResponsiveDateTimeParts: () => null
+      }
+    },
+    async loader => {
+      const { resolveTaskViewActions } = await loader.importModule("task-views.js");
+      let describeCalls = 0;
+      let buildCalls = 0;
+      const cases = [
+        {
+          name: "运行中可停止",
+          task: { id: "task-1", status: "running", canStop: true, token: "tok-1", command: "npm test" },
+          env: { connected: true, readOnly: false, sessionAvailable: true, supportsStop: true },
+          expectedStop: { present: true, disabled: false, loading: false, label: "停止任务" }
+        },
+        {
+          name: "只读态隐藏停止",
+          task: { id: "task-2", status: "running", canStop: true, token: "tok-2", command: "npm test" },
+          env: { connected: true, readOnly: true, sessionAvailable: true, supportsStop: true },
+          expectedStop: { present: false }
+        },
+        {
+          name: "缺少 token 隐藏停止",
+          task: { id: "task-3", status: "running", canStop: true, token: "", command: "npm test" },
+          env: { connected: true, readOnly: false, sessionAvailable: true, supportsStop: true },
+          expectedStop: { present: false }
+        },
+        {
+          name: "正在请求停止保留 loading",
+          task: { id: "task-4", status: "running", canStop: true, token: "tok-4", stopReceiptState: "requesting" },
+          env: { connected: true, readOnly: false, sessionAvailable: true, supportsStop: true },
+          expectedStop: { present: true, disabled: true, loading: true, label: "正在请求停止" }
+        },
+        {
+          name: "结果待确认保留禁用态",
+          task: { id: "task-5", status: "running", canStop: true, token: "tok-5", stopReceiptState: "unknown" },
+          env: { connected: true, readOnly: false, sessionAvailable: true, supportsStop: true },
+          expectedStop: { present: true, disabled: true, loading: false, label: "结果待确认" }
+        },
+        {
+          name: "自然完成隐藏停止",
+          task: { id: "task-6", status: "completed", canStop: false, token: "tok-6", stopReceiptState: "requested" },
+          env: { connected: true, readOnly: false, sessionAvailable: true, supportsStop: true },
+          expectedStop: { present: false }
+        }
+      ];
+      for (const c of cases) {
+        const handlers = { onStop: noop, onOpenDetail: noop };
+        const injected = resolveTaskViewActions(c.task, c.env, handlers, {
+          describeTask: (t, e) => { describeCalls += 1; return describeTaskObject(t, e); },
+          buildTaskActions: (t, e, h) => { buildCalls += 1; return buildTaskActionDescriptors(t, e, h); }
+        });
+        const standalone = resolveTaskViewActions(c.task, c.env, handlers);
+        const injStop = injected.actions.find(a => a.value === "stop") || null;
+        const stdStop = standalone.actions.find(a => a.value === "stop") || null;
+        assert.equal(Boolean(injStop), c.expectedStop.present, `${c.name}: 注入模式停止入口存在性`);
+        assert.equal(Boolean(stdStop), c.expectedStop.present, `${c.name}: 降级模式停止入口存在性`);
+        if (c.expectedStop.present) {
+          assert.equal(injStop.disabled, c.expectedStop.disabled, `${c.name}: disabled`);
+          assert.equal(stdStop.disabled, c.expectedStop.disabled, `${c.name}: fallback disabled`);
+          assert.equal(injStop.loading, c.expectedStop.loading, `${c.name}: loading`);
+          assert.equal(stdStop.loading, c.expectedStop.loading, `${c.name}: fallback loading`);
+          assert.equal(injStop.label, c.expectedStop.label, `${c.name}: label`);
+          assert.equal(stdStop.label, c.expectedStop.label, `${c.name}: fallback label`);
+        }
+      }
+      assert.equal(describeCalls, cases.length);
+      assert.equal(buildCalls, cases.length);
+    }
+  );
+});
+
+test("[R2-P1] ARCH-005：session-tools.js（桌面 reader-tabs 与移动端）完整透传 describeTask / buildTaskActions 至 task-views.js", async () => {
+  const noop = () => {};
+  const desktopTaskCalls = [];
+  const mobileTaskCalls = [];
+  let isDesktopViewport = true;
+
+  const makeEl = (tag = "div") => {
+    const el = makeMiniEl(tag);
+    el.classList = {
+      add: noop,
+      remove: noop,
+      toggle: noop,
+      contains: () => false
+    };
+    el.after = noop;
+    el.before = noop;
+    el.focus = noop;
+    el.remove = noop;
+    el.contains = () => false;
+    el.scrollIntoView = noop;
+    el.addEventListener = noop;
+    el.removeEventListener = noop;
+    el.insertBefore = (child) => { el.children.push(child); return child; };
+    el.querySelector = () => null;
+    el.querySelectorAll = () => [];
+    el.getBoundingClientRect = () => ({ left: 0, top: 0, right: 800, bottom: 600, width: 800, height: 600 });
+    el.clientWidth = 800;
+    return el;
+  };
+
+  await withHarnessMocks(
+    {
+      "platform.js": { isAndroidContainer: () => false },
+      "ui/button.js": { createButton: ({ label, className }) => makeEl("button", className, label) },
+      "ui/datetime.js": { activeDateTimePicker: null },
+      "ui/file-icons.js": { applyWorkspaceFileIcon: noop },
+      "ui/icons.js": { icon: name => makeEl(`icon-${name}`) },
+      "session-files.js": {
+        displayWorkspaceName: p => String(p || ""),
+        displayWorkspacePath: p => String(p || ""),
+        mountSessionFiles: () => ({ open: noop, updateContext: noop, setVisible: noop, dispose: noop })
+      },
+      "subagent-views.js": {
+        mountSubagentsView: () => ({ open: noop, updateContext: noop, setVisible: noop, dispose: noop }),
+        mountMobileSubagentsView: () => ({ open: noop, dispose: noop, isClosing: () => false })
+      },
+      "session-tools/changes-pages.js": {
+        mountSessionToolPages: () => ({ open: noop, hide: noop, updateContext: noop, dispose: noop })
+      },
+      "session-tools/reader-layout.js": {
+        createReaderLayout: () => ({
+          getPreferredWidth: () => 400,
+          syncLayout: noop,
+          finishDrag: noop,
+          finishReaderMotion: noop,
+          isSteadyOpen: () => true,
+          pulseTransientClass: noop,
+          syncBoundsForSidebarChange: () => 400,
+          dispose: noop
+        })
+      },
+      "task-views.js": {
+        mountTaskLauncher: () => ({ open: noop, updateContext: noop, setVisible: noop, dispose: noop }),
+        mountTaskView: (_view, opts) => {
+          desktopTaskCalls.push(opts);
+          return { open: noop, updateContext: noop, setVisible: noop, dispose: noop };
+        },
+        mountMobileTaskView: (_ws, opts) => {
+          mobileTaskCalls.push(opts);
+          return { open: noop, updateContext: noop, dispose: noop, isClosing: () => false };
+        }
+      },
+      "ui/popup.js": { activePopup: null, cancelPendingPopup: noop, closePopup: noop, openPopup: noop, pendingPopup: null },
+      "ui/panel-push-motion.js": {
+        applyConversationGpuShift: () => null,
+        classifyPushTransition: () => "none",
+        clearConversationGpuShift: noop
+      }
+    },
+    async loader => {
+      const { mountSessionTools } = await loader.importModule("session-tools.js");
+      const workspace = makeEl("div");
+      const trigger = makeEl("button");
+      const tools = mountSessionTools({
+        workspace,
+        trigger,
+        getContext: () => ({
+          deviceId: "dev-task-host",
+          cacheScope: "scope-1",
+          threadId: "t-task-1",
+          creating: false,
+          connected: true,
+          readOnly: false
+        }),
+        readTasks: async () => ({ ok: true }),
+        stopTask: async () => ({ ok: true }),
+        describeTask: describeTaskObject,
+        buildTaskActions: buildTaskActionDescriptors
+      });
+
+      // 1) 桌面端 reader-tabs.js 打开后台任务详情标签页，必须透传真实描述器
+      isDesktopViewport = true;
+      tools.openTask({ id: "bg-desk-1", name: "桌面任务" });
+      assert.equal(desktopTaskCalls.length, 1, "桌面端 openTask 必须调用 reader-tabs -> mountTaskView");
+      assert.equal(desktopTaskCalls[0].describeTask, describeTaskObject);
+      assert.equal(desktopTaskCalls[0].buildTaskActions, buildTaskActionDescriptors);
+
+      // 2) 移动端 taskPageFor 打开全屏任务页，必须透传真实描述器给 mountMobileTaskView
+      isDesktopViewport = false;
+      tools.openTask({ id: "bg-mob-1", name: "手机任务" });
+      assert.equal(mobileTaskCalls.length, 1, "移动端 openTask 必须调用 mountMobileTaskView");
+      assert.equal(mobileTaskCalls[0].describeTask, describeTaskObject);
+      assert.equal(mobileTaskCalls[0].buildTaskActions, buildTaskActionDescriptors);
+
+      tools.dispose();
+    },
+    {
+      globals: {
+        document: {
+          hidden: false,
+          createElement: tag => makeEl(tag),
+          addEventListener: noop,
+          removeEventListener: noop
+        },
+        window: {
+          matchMedia: () => ({
+            get matches() { return isDesktopViewport; },
+            addEventListener: noop,
+            removeEventListener: noop
+          }),
+          addEventListener: noop,
+          removeEventListener: noop
+        }
+      }
     }
   );
 });

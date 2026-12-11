@@ -408,6 +408,8 @@ export function createAutoFollowScroller(el, {
   let extraTolerance = 0;
   let extraToleranceUntil = 0;
   let holdFollowUntil = 0;
+  let programmaticNavUntil = 0;
+  let programmaticNavTargetTop = null;
   let touchX = null;
   let touchY = null;
   let pendingRestore = observeVisibility ? !isElementLayoutVisible(el) : false;
@@ -436,6 +438,39 @@ export function createAutoFollowScroller(el, {
     const activeExtra = nowMs() < extraToleranceUntil ? extraTolerance : 0;
     return reengageThresholdPx + Math.max(activeExtra, Number.isFinite(extra) ? extra : 0);
   };
+
+  const clearProgrammaticNavigation = () => {
+    programmaticNavUntil = 0;
+    programmaticNavTargetTop = null;
+  };
+
+  const isProgrammaticNavigationActive = () => {
+    if (programmaticNavUntil <= 0) return false;
+    if (nowMs() >= programmaticNavUntil) {
+      clearProgrammaticNavigation();
+      return false;
+    }
+    return true;
+  };
+
+  // ARCH-004 Phase 4（OPT-012 导航滚动收口）：
+  // 导航栏（点击/拖扫/Alt+Up/Down/远端补载）触发瞬时或 smooth 多帧滚动时建立编程式导航保护窗口，
+  // 期间消费全部派生的异步 scroll 事件并同步 lastTop，绝不因落点距底 <= 24px 误触发自动 reengage 与已读上报；
+  // 仅当用户主动滚轮/触摸/拖动滚动条/按键滚动或点击回底按钮时立即解除保护并恢复跟底判定。
+  function beginProgrammaticNavigation({
+    smooth = false,
+    targetTop = null,
+    durationMs = smooth ? 1200 : 160
+  } = {}) {
+    if (disposed) return;
+    follow = false;
+    extraTolerance = 0;
+    extraToleranceUntil = 0;
+    holdFollowUntil = 0;
+    const safeDuration = Number.isFinite(durationMs) && durationMs > 0 ? durationMs : (smooth ? 1200 : 160);
+    programmaticNavTargetTop = Number.isFinite(targetTop) ? clampTop(targetTop) : null;
+    programmaticNavUntil = nowMs() + safeDuration;
+  }
 
   function applyRestore() {
     if (!isElementLayoutVisible(el)) return false;
@@ -545,6 +580,7 @@ export function createAutoFollowScroller(el, {
   function handleExternalUserScroll({ delta = 0, used = 0, after = null, atBottomDown = false } = {}) {
     if (disposed || !isActive() || !el) return false;
     const effectiveDelta = Number.isFinite(delta) && delta !== 0 ? delta : used;
+    if (effectiveDelta !== 0 || atBottomDown) clearProgrammaticNavigation();
     if (effectiveDelta < 0) {
       onGesture?.({
         type: "external",
@@ -600,6 +636,7 @@ export function createAutoFollowScroller(el, {
     if (checkNested && nestedVerticalScrollCanConsume(event.target, el, event.deltaY)) return;
     const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? el.clientHeight : 1;
     const pixelDelta = event.deltaY * unit;
+    clearProgrammaticNavigation();
     const gestureResult = onGesture?.({
       type: "wheel",
       direction: event.deltaY < 0 ? "up" : "down",
@@ -620,6 +657,7 @@ export function createAutoFollowScroller(el, {
   const handlePointerDown = event => {
     if (disposed || !isActive()) return;
     if (isVerticalScrollbarPointerDown(el, event)) {
+      clearProgrammaticNavigation();
       disengage({ holdUpward: false, reason: "scrollbar" });
     }
   };
@@ -652,6 +690,7 @@ export function createAutoFollowScroller(el, {
     const scrollable = el.scrollHeight > el.clientHeight + 1;
     if (!scrollable && !(scrollDelta > 0 && isBlockedFromReengage())) return;
     if (checkNested && nestedVerticalScrollCanConsume(event.target, el, scrollDelta)) return;
+    clearProgrammaticNavigation();
     const gestureResult = onGesture?.({
       type: "touch",
       direction: scrollDelta < 0 ? "up" : "down",
@@ -676,14 +715,18 @@ export function createAutoFollowScroller(el, {
 
   const handleKeyDown = event => {
     if (disposed || !isActive() || event.defaultPrevented) return;
+    // 放行 Alt/Ctrl/Meta 组合快捷键（如 OPT-012 导航栏 Alt+ArrowUp/Down），避免被误判为普通方向键触发 reengage。
+    if (event.altKey || event.ctrlKey || event.metaKey) return;
     if (typeof Element === "function" && event.target instanceof Element
         && event.target.closest("input, textarea, select, [contenteditable]")) return;
     if (el.scrollHeight <= el.clientHeight + 1) return;
     if (event.key === "ArrowUp" || event.key === "PageUp" || event.key === "Home"
         || (event.key === " " && event.shiftKey)) {
+      clearProgrammaticNavigation();
       disengage({ holdUpward: true, reason: "key" });
     } else if (event.key === "ArrowDown" || event.key === "PageDown" || event.key === "End"
         || (event.key === " " && !event.shiftKey)) {
+      clearProgrammaticNavigation();
       holdUntil = 0;
       reengage({ extraTolerance: 0, reason: "key" });
     }
@@ -691,6 +734,18 @@ export function createAutoFollowScroller(el, {
 
   const handleScroll = () => {
     if (disposed || !isActive() || !isElementLayoutVisible(el)) return;
+    if (isProgrammaticNavigationActive()) {
+      // 同步消费掉 widthAnchor 的一次性程序化标记，避免滞留到下一次用户手动滚动时被误消费。
+      consumeProgrammaticScroll?.(el);
+      const nextClamped = clampTop(el.scrollTop);
+      lastTop = nextClamped;
+      if (programmaticNavTargetTop != null && Math.abs(nextClamped - programmaticNavTargetTop) <= 1.5) {
+        // 已抵达目标落点：收缩为 80ms 尾帧容错窗口吸收浏览器补发末帧 scroll，彻底杜绝近底误 reengage。
+        programmaticNavUntil = Math.min(programmaticNavUntil, nowMs() + 80);
+      }
+      onProgrammaticScrollConsumed?.({ scrollTop: nextClamped, reason: "navigation" });
+      return;
+    }
     if (consumeProgrammaticScroll?.(el)) {
       lastTop = clampTop(el.scrollTop);
       onProgrammaticScrollConsumed?.({ scrollTop: lastTop });
@@ -775,6 +830,7 @@ export function createAutoFollowScroller(el, {
   function dispose() {
     if (disposed) return;
     disposed = true;
+    clearProgrammaticNavigation();
     clearTouchTracking();
     if (observer) {
       observer.disconnect();
@@ -788,7 +844,10 @@ export function createAutoFollowScroller(el, {
     setFollow(value, { clearHold = true } = {}) {
       if (disposed) return follow;
       follow = value !== false;
-      if (follow && clearHold) holdUntil = 0;
+      if (follow) {
+        clearProgrammaticNavigation();
+        if (clearHold) holdUntil = 0;
+      }
       return follow;
     },
     get lastTop() { return lastTop; },
@@ -797,9 +856,13 @@ export function createAutoFollowScroller(el, {
       lastTop = Number.isFinite(value) ? value : 0;
       return lastTop;
     },
+    beginProgrammaticNavigation,
+    clearProgrammaticNavigation,
+    isProgrammaticNavigationActive,
     clearHold() { holdUntil = 0; },
     clearTouch: clearTouchTracking,
     markHidden() {
+      clearProgrammaticNavigation();
       clearTouchTracking();
       holdUntil = 0;
       extraTolerance = 0;
@@ -824,6 +887,7 @@ export function createAutoFollowScroller(el, {
       extraTolerance = 0;
       extraToleranceUntil = 0;
       holdFollowUntil = 0;
+      clearProgrammaticNavigation();
       clearTouchTracking();
       pendingRestore = false;
       wasHidden = false;

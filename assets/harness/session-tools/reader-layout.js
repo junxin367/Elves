@@ -406,8 +406,10 @@ export function createReaderLayout({
             easing: "var(--motion-ease-enter)",
             previousToken: gpuShiftToken,
           });
-        } else if (gpuShiftToken != null) {
-          clearConversationGpuShift(conversation, { token: gpuShiftToken });
+        } else {
+          // 进入 single-reflow-slide（A2）主列重排后，必须强制清除对侧可能在途的旧 A1 GPU 平移，
+          // 防止已重排正文按过期参考系继续偏移跳变。
+          clearConversationGpuShift(conversation, { force: true });
           gpuShiftToken = null;
         }
         const onTransitionEnd = event => {
@@ -460,8 +462,10 @@ export function createReaderLayout({
             easing: "var(--motion-ease-exit)",
             previousToken: gpuShiftToken,
           });
-        } else if (gpuShiftToken != null) {
-          clearConversationGpuShift(conversation, { token: gpuShiftToken });
+        } else {
+          // 进入 single-reflow-slide（A2）主列重排后，必须强制清除对侧可能在途的旧 A1 GPU 平移，
+          // 防止已重排正文按过期参考系继续偏移跳变。
+          clearConversationGpuShift(conversation, { force: true });
           gpuShiftToken = null;
         }
         const onTransitionEnd = event => {
