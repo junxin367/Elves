@@ -5,6 +5,22 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+default = []
+# 用户要求（2026-12-11）：独立可并存的 Debug 验收版（elves-debug.exe），切换独立 Tauri identifier、
+# 窗口标题、顶栏 DEBUG 橙色角标、独立调试图标、~/.elves-debug 状态目录与 46223/46222 端口，
+# 并禁用自动更新及本地代理抢占，支持与正式安装版同屏共存并供人类与 AI CUA 验收。
+debug-edition = ["elves-core/debug-edition", "elves-harness/debug-edition"]
+
+[[bin]]
+name = "elves"
+path = "src/main.rs"
+
+[[bin]]
+name = "elves-debug"
+path = "src/bin/elves-debug.rs"
+required-features = ["debug-edition"]
+
 [dependencies]
 anyhow.workspace = true
 base64.workspace = true

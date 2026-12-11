@@ -208,9 +208,10 @@ test("外观连续变化合并为最新颜色并串行同步，模式来自实�
 
 test("原生顶栏不授予网页窗口控制权限，项目跳转仅接收原生已选项目", async () => {
   const capability = async file => JSON.parse(await readFile(new URL(`src-tauri/capabilities/${file}.json`, base), "utf8"));
-  const [appearance, connection, about, configuration] = await Promise.all([
+  const [appearance, connection, about, configuration, debugConfiguration] = await Promise.all([
     capability("content-appearance"), capability("connection-page"), capability("about-page"),
     readFile(new URL("src-tauri/tauri.conf.json", base), "utf8").then(JSON.parse),
+    readFile(new URL("src-tauri/tauri.debug.conf.json", base), "utf8").then(JSON.parse),
   ]);
   assert.deepEqual(appearance.webviews, ["elves-content", "elves-content-session-*"]);
   assert.deepEqual(appearance.permissions, ["remote-appearance", "remote-resource-cache", "remote-session-window", "remote-taskbar-badge", "remote-local-inputs", "remote-project-navigation", "remote-desktop-authentication", "remote-desktop-updates"]);
@@ -224,6 +225,11 @@ test("原生顶栏不授予网页窗口控制权限，项目跳转仅接收原�
   assert.deepEqual(about.webviews, ["elves-about"]);
   assert.deepEqual(about.permissions, ["about-close"]);
   assert.deepEqual(configuration.app.security.capabilities, ["connection-page", "content-appearance", "about-page"]);
+  // Debug 并存版须与正式版保持版本、安全能力与 CSP 一致，仅隔离 identifier、productName 与图标。
+  assert.equal(debugConfiguration.version, configuration.version);
+  assert.equal(debugConfiguration.identifier, "com.elves.app.debug");
+  assert.equal(debugConfiguration.productName, "Elves Debug");
+  assert.deepEqual(debugConfiguration.app.security, configuration.app.security);
   for (const value of [appearance, connection, about]) {
     assert.ok(value.permissions.every(permission => !permission.startsWith("core:window:")));
   }

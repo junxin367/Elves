@@ -22,6 +22,25 @@ use crate::appearance::{AppBarAppearance, ThemeSnapshot, TitlebarTheme};
 // 用户要求此处作为放置程序标题及后续程序菜单的原生应用顶栏，固定 36 个逻辑像素。
 // desktop.rs 的网页起点共用此高度；文件、帮助菜单放在同一行，不增设第二条菜单栏。
 pub const HEIGHT: f64 = 36.0;
+// 用户要求（2026-12-11）：Debug 并存版在原生顶栏“Elves”旁绘制醒目橙色 DEBUG 角标（74..122px，48×18px），
+// 同步将「文件 / 帮助」按钮起点由 88px 顺移至 130px、AI 调试状态区起点由 192px 顺移至 234px；
+// 正式版编译期保持原 80 / 88 / 192px 坐标零改动。
+#[cfg(not(feature = "debug-edition"))]
+const TITLE_RIGHT_LOGICAL_X: f64 = 80.0;
+#[cfg(feature = "debug-edition")]
+const TITLE_RIGHT_LOGICAL_X: f64 = 70.0;
+#[cfg(feature = "debug-edition")]
+const DEBUG_BADGE_LEFT_LOGICAL_X: f64 = 74.0;
+#[cfg(feature = "debug-edition")]
+const DEBUG_BADGE_RIGHT_LOGICAL_X: f64 = 122.0;
+#[cfg(not(feature = "debug-edition"))]
+const MENU_START_LOGICAL_X: f64 = 88.0;
+#[cfg(feature = "debug-edition")]
+const MENU_START_LOGICAL_X: f64 = 130.0;
+#[cfg(not(feature = "debug-edition"))]
+const STATUS_START_LOGICAL_X: f64 = 192.0;
+#[cfg(feature = "debug-edition")]
+const STATUS_START_LOGICAL_X: f64 = 234.0;
 const BAR_ID: i32 = 0x4345;
 const MINIMIZE: i32 = 0x4346;
 const MAXIMIZE: i32 = 0x4347;
@@ -75,6 +94,8 @@ struct Bar {
     status_pressed: bool,
     appearance: AppBarAppearance,
     font: HFONT,
+    #[cfg(feature = "debug-edition")]
+    badge_font: HFONT,
     scale: f64,
     hover: i32,
     open_menu: i32,
@@ -87,6 +108,10 @@ impl Drop for Bar {
         unsafe {
             if !self.font.is_null() {
                 DeleteObject(self.font);
+            }
+            #[cfg(feature = "debug-edition")]
+            if !self.badge_font.is_null() {
+                DeleteObject(self.badge_font);
             }
         }
     }
@@ -187,6 +212,8 @@ pub fn install(window: &tauri::Window, title: &str, close_to_tray: bool) -> taur
             status_pressed: false,
             appearance: AppBarAppearance::new(dark),
             font: null_mut(),
+            #[cfg(feature = "debug-edition")]
+            badge_font: null_mut(),
             scale,
             hover: 0,
             open_menu: 0,
@@ -351,6 +378,31 @@ pub fn resize(window: &tauri::Window, width: u32, height: u32, scale: f64) -> ta
                 return Err(native_error("无法创建应用顶栏字体"));
             }
             let previous = std::mem::replace(&mut (*data).font, font);
+            #[cfg(feature = "debug-edition")]
+            {
+                let badge_font = CreateFontW(
+                    -px(10.0, scale),
+                    0,
+                    0,
+                    0,
+                    FW_BOLD as i32,
+                    0,
+                    0,
+                    0,
+                    DEFAULT_CHARSET as u32,
+                    0,
+                    0,
+                    CLEARTYPE_QUALITY as u32,
+                    0,
+                    ui_font_face(),
+                );
+                if !badge_font.is_null() {
+                    let prev_badge = std::mem::replace(&mut (*data).badge_font, badge_font);
+                    if !prev_badge.is_null() {
+                        DeleteObject(prev_badge);
+                    }
+                }
+            }
             (*data).scale = scale;
             if !previous.is_null() {
                 DeleteObject(previous);
@@ -376,7 +428,7 @@ pub fn resize(window: &tauri::Window, width: u32, height: u32, scale: f64) -> ta
         for (index, button) in buttons[3..].iter().copied().enumerate() {
             MoveWindow(
                 button,
-                px(88.0 + index as f64 * 48.0, scale),
+                px(MENU_START_LOGICAL_X + index as f64 * 48.0, scale),
                 px(3.0, scale),
                 px(48.0, scale),
                 (height as i32 - px(7.0, scale)).max(1),
@@ -467,8 +519,9 @@ fn compute_status_layout(
     let pad_x = px(8.0, scale);
     let dot_size = px(6.0, scale);
     let dot_gap = px(6.0, scale);
-    // 紧邻「帮助」按钮（right = 184px）右侧 8px；右侧为三枚 46px 窗口按钮留 8px 缓冲，其余空白区继续透传拖动。
-    let hit_left = px(192.0, scale);
+    // 紧邻「帮助」按钮右侧 8px（正式版 192px，Debug 版因左侧 DEBUG 角标顺移至 234px）；
+    // 右侧为三枚 46px 窗口按钮留 8px 缓冲，其余空白区继续透传拖动。
+    let hit_left = px(STATUS_START_LOGICAL_X, scale);
     let max_right = (bar_width - px(46.0, scale) * 3 - px(8.0, scale)).max(0);
     if max_right - hit_left < px(48.0, scale) {
         return None;
@@ -674,7 +727,7 @@ unsafe fn paint(hwnd: HWND) {
                 let mut label = RECT {
                     left: px(10.0 + 16.0 + 7.0, scale),
                     top: 0,
-                    right: px(80.0, scale)
+                    right: px(TITLE_RIGHT_LOGICAL_X, scale)
                         .min((rect.right - px(46.0, scale) * 3 - px(8.0, scale)).max(0)),
                     bottom: line.top,
                 };
@@ -692,6 +745,7 @@ unsafe fn paint(hwnd: HWND) {
                         blend(theme.background, theme.foreground, 0.6)
                     }),
                 );
+                #[cfg(not(feature = "debug-edition"))]
                 DrawTextW(
                     memory,
                     title.as_ptr(),
@@ -699,6 +753,78 @@ unsafe fn paint(hwnd: HWND) {
                     &mut label,
                     DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
                 );
+                #[cfg(feature = "debug-edition")]
+                {
+                    let _ = &title;
+                    let brand: Vec<u16> = "Elves".encode_utf16().collect();
+                    DrawTextW(
+                        memory,
+                        brand.as_ptr(),
+                        brand.len() as i32,
+                        &mut label,
+                        DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
+                    );
+                    let badge_limit = (rect.right - px(46.0, scale) * 3 - px(8.0, scale)).max(0);
+                    let badge_left = px(DEBUG_BADGE_LEFT_LOGICAL_X, scale);
+                    let badge_right = px(DEBUG_BADGE_RIGHT_LOGICAL_X, scale);
+                    // 仅当剩余空间足以完整容纳 48px 胶囊时绘制，避免极窄窗出现半截胶囊与文字越界。
+                    if badge_limit >= badge_right {
+                        let badge_h = px(18.0, scale);
+                        let badge_top = ((line.top - badge_h) / 2).max(px(2.0, scale));
+                        let badge_bottom = (badge_top + badge_h).min(line.top - px(2.0, scale));
+                        // 深橙高对比度底色 #C2410C 配纯白字（活跃态对比度 ~5.65:1，失活态 0.82 混色仍清晰可读）。
+                        let badge_bg = if active {
+                            [194, 65, 12]
+                        } else {
+                            blend(theme.background, [194, 65, 12], 0.82)
+                        };
+                        let brush = CreateSolidBrush(color(badge_bg));
+                        if !brush.is_null() {
+                            let old_brush = SelectObject(memory, brush);
+                            let old_pen = SelectObject(memory, GetStockObject(NULL_PEN));
+                            let corner = px(8.0, scale);
+                            RoundRect(
+                                memory,
+                                badge_left,
+                                badge_top,
+                                badge_right + 1,
+                                badge_bottom + 1,
+                                corner,
+                                corner,
+                            );
+                            SelectObject(memory, old_pen);
+                            SelectObject(memory, old_brush);
+                            DeleteObject(brush);
+                        }
+                        let badge_font = (*data).badge_font;
+                        let prev_badge_font = if !badge_font.is_null() {
+                            SelectObject(memory, badge_font)
+                        } else {
+                            null_mut()
+                        };
+                        let badge_text: Vec<u16> = "DEBUG".encode_utf16().collect();
+                        let mut badge_rect = RECT {
+                            left: badge_left,
+                            top: badge_top,
+                            right: badge_right,
+                            bottom: badge_bottom,
+                        };
+                        SetTextColor(memory, color([255, 255, 255]));
+                        DrawTextW(
+                            memory,
+                            badge_text.as_ptr(),
+                            badge_text.len() as i32,
+                            &mut badge_rect,
+                            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                        );
+                        if !prev_badge_font.is_null() {
+                            SelectObject(memory, prev_badge_font);
+                        }
+                        if !font.is_null() {
+                            SelectObject(memory, font);
+                        }
+                    }
+                }
                 // 用户要求（2026-12-02）：开启 AI 远程调试后不在帮助菜单中追加状态条/菜单项，
                 // 左侧固定保留“Elves”（33..80px）及“文件/帮助”（88..184px），在“帮助”右侧直接绘制无底框圆点 + 文字；
                 // 带有点击动作（如就绪态点击即复制、失败态点击查看原因）时，仅内容紧致热区呈现悬停/按压底色并响应点击，
@@ -1207,18 +1333,19 @@ mod tests {
     #[test]
     fn status_layout_wraps_content_tightly_and_leaves_remaining_bar_draggable() {
         let layout = compute_status_layout(1280, 36, 1.0, 140).expect("宽窗口应显示状态区");
-        assert_eq!(layout.hit_rect.left, 192);
+        let start = STATUS_START_LOGICAL_X as i32;
+        assert_eq!(layout.hit_rect.left, start);
         assert_eq!(layout.hit_rect.top, 3);
         assert_eq!(layout.hit_rect.bottom, 32);
         // 紧致热区宽 = 8(左内边距) + 6(圆点) + 6(间距) + 140(文字) + 8(右内边距) = 168px
-        assert_eq!(layout.hit_rect.right, 192 + 168);
+        assert_eq!(layout.hit_rect.right, start + 168);
         // 热区内命中，右侧大段拖动空白区不命中。
-        assert!(point_in_rect(220, 18, &layout.hit_rect));
+        assert!(point_in_rect(start + 28, 18, &layout.hit_rect));
         assert!(!point_in_rect(500, 18, &layout.hit_rect));
 
         // 窄窗口自动裁剪至三枚 46px 窗口按钮左侧 8px，极窄时隐藏。
-        let narrow = compute_status_layout(420, 36, 1.0, 300).expect("中等窄窗应截断省略");
-        assert_eq!(narrow.hit_rect.right, 420 - 46 * 3 - 8);
-        assert!(compute_status_layout(360, 36, 1.0, 140).is_none());
+        let narrow = compute_status_layout(start + 228, 36, 1.0, 300).expect("中等窄窗应截断省略");
+        assert_eq!(narrow.hit_rect.right, start + 228 - 46 * 3 - 8);
+        assert!(compute_status_layout(start + 168, 36, 1.0, 140).is_none());
     }
 }

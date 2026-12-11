@@ -112,12 +112,23 @@ fn session_short_hex(session: &str) -> String {
 }
 
 /// 为当前 Windows 用户和指定会话派生唯一的本机 Named Pipe 名称。
+/// Debug 独立并存版或显式 `ELVES_STATE_DIR` 隔离环境下将状态目录纳入作用域哈希，
+/// 避免 Debug 版误连或抢占正式版运行中的本机 Windows Claude 常驻宿主；正式默认目录保持既有命名兼容。
 pub(crate) fn pipe_name_for_session(session: &str) -> String {
-    let scope = std::env::var_os("LOCALAPPDATA")
+    let mut scope = std::env::var_os("LOCALAPPDATA")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .or_else(|| std::env::var_os("USERNAME"))
         .map(|value| value.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_else(|| "default".to_owned());
+    if crate::paths::is_debug_edition() || crate::paths::state_dir_redirected() {
+        let state_scope = crate::paths::default_app_state_dir()
+            .to_string_lossy()
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_ascii_lowercase();
+        scope.push_str("|state=");
+        scope.push_str(&state_scope);
+    }
     let mut hasher = Sha256::new();
     hasher.update(scope.as_bytes());
     let digest = hasher.finalize();

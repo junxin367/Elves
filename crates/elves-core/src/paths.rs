@@ -4,8 +4,27 @@ use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
-const APP_STATE_DIR: &str = ".elves";
+pub const PRODUCTION_APP_STATE_DIR: &str = ".elves";
+// 用户要求（2026-12-11）：Debug 版（debug-edition）默认使用独立目录 `~/.elves-debug`，
+// 与已安装正式版 `~/.elves` 完全物理隔离，同时继续允许显式 `ELVES_STATE_DIR` 覆盖。
+#[cfg(not(feature = "debug-edition"))]
+const APP_STATE_DIR: &str = PRODUCTION_APP_STATE_DIR;
+#[cfg(feature = "debug-edition")]
+const APP_STATE_DIR: &str = ".elves-debug";
 pub const LEGACY_APP_STATE_DIR: &str = ".codex-session-delete";
+
+/// 当前二进制是否为独立并存的 Debug 验收版（`elves-debug.exe`）。
+pub const fn is_debug_edition() -> bool {
+    cfg!(feature = "debug-edition")
+}
+
+/// 正式版固定状态目录（`~/.elves`）；供 Debug 版首次启动及 `--reset-debug-state` 只读拷贝基线快照。
+pub fn production_app_state_dir() -> PathBuf {
+    if let Some(home_dir) = effective_user_home_dir() {
+        return home_dir.join(PRODUCTION_APP_STATE_DIR);
+    }
+    PathBuf::from(PRODUCTION_APP_STATE_DIR)
+}
 /// 安装器按需提权（含异账户 UAC）时透传原交互用户主目录，不视为隔离重定向。
 pub const USER_PROFILE_ENV: &str = "ELVES_USER_PROFILE";
 /// 安装器按需提权（含异账户 UAC）时透传原交互用户 LocalAppData 目录，用于旧版桌面数据迁移。
@@ -316,27 +335,27 @@ mod tests {
     fn default_settings_path_uses_app_state_directory() {
         let path = default_settings_path();
 
-        assert!(path.ends_with(".elves/settings.json"));
+        assert!(path.ends_with(format!("{APP_STATE_DIR}/settings.json")));
     }
 
     #[test]
     fn default_desktop_and_cli_paths_live_under_elves_directory() {
-        assert!(default_desktop_data_dir().ends_with(".elves/desktop"));
-        assert!(default_cli_home_dir().ends_with(".elves/cli"));
+        assert!(default_desktop_data_dir().ends_with(format!("{APP_STATE_DIR}/desktop")));
+        assert!(default_cli_home_dir().ends_with(format!("{APP_STATE_DIR}/cli")));
     }
 
     #[test]
     fn default_diagnostic_log_path_uses_app_state_directory() {
         let path = default_diagnostic_log_path();
 
-        assert!(path.ends_with(".elves/elves.log"));
+        assert!(path.ends_with(format!("{APP_STATE_DIR}/elves.log")));
     }
 
     #[test]
     fn default_proxy_log_path_uses_app_state_directory() {
         let path = default_proxy_log_path();
 
-        assert!(path.ends_with(".elves/proxy-requests.jsonl"));
+        assert!(path.ends_with(format!("{APP_STATE_DIR}/proxy-requests.jsonl")));
     }
 
     #[test]

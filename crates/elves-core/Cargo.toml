@@ -5,6 +5,12 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+default = []
+# 用户要求（2026-12-11）：独立并存的 Debug 验收版（elves-debug.exe），默认切换 ~/.elves-debug 与 46223/46222 端口，
+# 与已安装正式版同屏共存而不影响正式配置、数据库或 45221 代理服务。
+debug-edition = []
+
 [dependencies]
 aes-gcm.workspace = true
 anyhow.workspace = true

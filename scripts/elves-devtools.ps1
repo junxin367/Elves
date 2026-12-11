@@ -4,19 +4,23 @@ param(
     [string]$Action = "Status",
     [string]$ThreadId = "",
     [string]$NewNativeId = "",
-    [string]$Reason = ""
+    [string]$Reason = "",
+    [switch]$DebugEdition
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
+# 用户要求（2026-12-11）：支持 -DebugEdition 一键指向 ~/.elves-debug，供 AI CUA / DevTools 对 Debug 并存版执行验收诊断。
+$defaultStateDirName = if ($DebugEdition) { ".elves-debug" } else { ".elves" }
+$executableHintName = if ($DebugEdition) { "elves-debug.exe" } else { "elves.exe" }
 $stateDirectory = if (-not [string]::IsNullOrWhiteSpace($env:ELVES_STATE_DIR)) {
     if (-not [System.IO.Path]::IsPathRooted($env:ELVES_STATE_DIR)) {
         throw "环境变量 ELVES_STATE_DIR 必须是绝对路径（当前：$($env:ELVES_STATE_DIR)）。"
     }
     $env:ELVES_STATE_DIR
 } else {
-    Join-Path ([Environment]::GetFolderPath("UserProfile")) ".elves"
+    Join-Path ([Environment]::GetFolderPath("UserProfile")) $defaultStateDirName
 }
 $devtoolsEndpointPath = Join-Path $stateDirectory "devtools-endpoint.json"
 $harnessEndpointPath = Join-Path $stateDirectory "harness-service.json"
@@ -160,7 +164,7 @@ if ($Action -eq "Status") {
             enabled = $false
             running = $false
             endpointFile = $devtoolsEndpointPath
-            hint = "当前未开启 AI 远程调试。请在 Elves 顶栏选择「帮助 → 开启 AI 远程调试」（零重启即时生效），或以 --remote-debugging-port=auto 启动 elves.exe。"
+            hint = "当前未开启 AI 远程调试。请在 Elves 顶栏选择「帮助 → 开启 AI 远程调试」（零重启即时生效），或以 --remote-debugging-port=auto 启动 $executableHintName。"
         } | ConvertTo-Json -Depth 10
         return
     }

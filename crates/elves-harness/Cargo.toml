@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+default = []
+debug-edition = ["elves-core/debug-edition"]
+
 [dependencies]
 elves-assets = { path = "../elves-assets" }
 elves-core = { path = "../elves-core" }

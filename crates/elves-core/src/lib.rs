@@ -7,6 +7,7 @@ pub mod cli_wrapper;
 pub mod codex_home;
 pub mod codex_sqlite;
 pub mod compaction_cache;
+pub mod debug_baseline;
 pub mod desktop_launch;
 pub mod diagnostic_log;
 pub mod env_conflicts;

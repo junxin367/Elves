@@ -146,14 +146,36 @@ function ico(svgText) {
   return Buffer.concat([header, ...frames]);
 }
 
+function debugVariant(svgText) {
+  // 用户要求（2026-12-11）：Debug 独立并存版使用高辨识度橙色 D 角标图标，
+  // 便于人类与 AI CUA 在任务栏、托盘、顶栏及资源管理器中一眼区分正式版；
+  // 字母 D 使用纯矢量路径绘制，不依赖系统字体，确保 16px～256px 全尺寸清晰锐利。
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+    <defs>
+      <linearGradient id="dbg-badge-bg" x1="0.15" y1="0.1" x2="0.88" y2="0.92">
+        <stop offset="0%" stop-color="#F97316"/>
+        <stop offset="55%" stop-color="#EA580C"/>
+        <stop offset="100%" stop-color="#C2410C"/>
+      </linearGradient>
+    </defs>
+    <g transform="translate(24 20) scale(0.86)">${innerSvg(svgText)}</g>
+    <circle cx="738" cy="738" r="246" fill="url(#dbg-badge-bg)" stroke="#111827" stroke-width="36"/>
+    <path fill="#FFFFFF" fill-rule="evenodd" d="M 628 608 H 736 C 808 608 854 658 854 738 C 854 818 808 868 736 868 H 628 Z M 682 656 V 820 H 732 C 776 820 800 788 800 738 C 800 688 776 656 732 656 Z"/>
+  </svg>`;
+}
+
 const appIconPng = png(darkSvg, 256);
 const appIconIco = ico(darkSvg);
+const debugSvg = debugVariant(darkSvg);
+const debugIconPng = png(debugSvg, 256);
+const debugIconIco = ico(debugSvg);
 const mobileDarkFgSvg = graphiteForeground(darkSvg);
 const pwaSvg = withGraphitePlate(mobileDarkFgSvg, { rx: 224, scale: 0.70 });
 const appleTouchSvg = withGraphitePlate(mobileDarkFgSvg, { rx: 0, scale: 0.70 });
 
 for (const [path, bytes] of [
   ["apps/elves/src-tauri/icons/elves-app-icon.png", appIconPng],
+  ["apps/elves/src-tauri/icons/elves-debug-icon.png", debugIconPng],
   ["apps/elves-manager/src-tauri/icons/icon.png", appIconPng],
   ["assets/harness/icons/elves-pwa-192.png", png(pwaSvg, 192)],
   ["assets/harness/icons/elves-pwa-512.png", png(pwaSvg, 512)],
@@ -166,6 +188,7 @@ for (const [path, bytes] of [
   await save(path, bytes);
 }
 await save("apps/elves/src-tauri/icons/elves-app-icon.ico", appIconIco);
+await save("apps/elves/src-tauri/icons/elves-debug-icon.ico", debugIconIco);
 await save("apps/elves-manager/src-tauri/icons/icon.ico", appIconIco);
 await copyFile(darkSource, resolve(root, "apps/elves/web/elves-startup-logo.svg"));
 await copyFile(lightSource, resolve(root, "apps/elves/web/elves-startup-logo-light.svg"));

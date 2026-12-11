@@ -4,8 +4,16 @@ fn main() {
     {
         generate_bundled_tools_meta();
         // 用户要求唯一 Elves 程序直接打开本机工作区；客户端和后台沿用 asInvoker，不主动请求管理员权限。
-        let windows = tauri_build::WindowsAttributes::new()
+        let mut windows = tauri_build::WindowsAttributes::new()
             .app_manifest(include_str!("windows-app-manifest.xml"));
+        #[cfg(feature = "debug-edition")]
+        {
+            // 用户要求（2026-12-11）：Debug 并存版使用独立橙色角标图标，便于任务栏、资源管理器与 AI CUA 区分正式版。
+            println!("cargo:rerun-if-changed=tauri.debug.conf.json");
+            println!("cargo:rerun-if-changed=icons/elves-debug-icon.ico");
+            println!("cargo:rerun-if-changed=icons/elves-debug-icon.png");
+            windows = windows.window_icon_path("icons/elves-debug-icon.ico");
+        }
         let attributes = tauri_build::Attributes::new()
             .windows_attributes(windows)
             .app_manifest(tauri_build::AppManifest::new().commands(&[

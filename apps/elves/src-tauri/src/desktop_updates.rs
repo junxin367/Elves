@@ -469,6 +469,11 @@ pub fn spawn_background_tasks(
     coordinator: std::sync::Arc<DesktopUpdateCoordinator>,
     is_exiting: impl Fn() -> bool + Send + Sync + 'static,
 ) {
+    // 用户要求（2026-12-11）：Debug 并存版禁止自动检查更新与自动拉起正式版安装包，避免覆盖生产环境。
+    if elves_core::paths::is_debug_edition() {
+        let _ = (app, content_label, coordinator, is_exiting);
+        return;
+    }
     let is_exiting = std::sync::Arc::new(is_exiting);
     tauri::async_runtime::spawn(async move {
         // 1. 安装完成新版首次启动后延迟 3s 清理 <= 当前版本的旧安装包与残留临时文件；
@@ -521,6 +526,10 @@ pub async fn run_check(
     coordinator: std::sync::Arc<DesktopUpdateCoordinator>,
     manual: bool,
 ) -> DesktopUpdateSnapshot {
+    if elves_core::paths::is_debug_edition() {
+        let _ = (app, content_label, manual);
+        return coordinator.snapshot();
+    }
     let before = match coordinator.try_begin_check(manual) {
         Ok(snapshot) => snapshot,
         Err(snapshot) => {
@@ -568,6 +577,10 @@ pub fn trigger_user_action(
     content_label: &'static str,
     coordinator: std::sync::Arc<DesktopUpdateCoordinator>,
 ) -> DesktopUpdateSnapshot {
+    if elves_core::paths::is_debug_edition() {
+        let _ = (app, content_label);
+        return coordinator.snapshot();
+    }
     match coordinator.plan_user_action() {
         ActionPlan::Noop(snapshot) => snapshot,
         ActionPlan::CheckManual => {

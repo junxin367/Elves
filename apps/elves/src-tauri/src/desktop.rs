@@ -18,7 +18,16 @@ use crate::desktop_updates::{self, DesktopUpdateCoordinator, DesktopUpdateSnapsh
 use crate::resource_cache::{CacheInfo, ResourceCache};
 use crate::settings::{self, Settings, WindowState};
 
+// 用户要求（2026-12-11）：Debug 独立并存版在窗口标题、托盘与任务栏明确标为「Elves Debug」，
+// 配合独立调试图标与原生顶栏 DEBUG 橙色角标，供人类与 AI CUA 100% 区分正式版防误触。
+#[cfg(not(feature = "debug-edition"))]
 const TITLE: &str = "Elves";
+#[cfg(feature = "debug-edition")]
+const TITLE: &str = "Elves Debug";
+#[cfg(not(feature = "debug-edition"))]
+const TRAY_ID: &str = "elves";
+#[cfg(feature = "debug-edition")]
+const TRAY_ID: &str = "elves-debug";
 const WINDOW_LABEL: &str = "main";
 const CONTENT_LABEL: &str = "elves-content";
 
@@ -90,6 +99,14 @@ fn window_title_from_document(title: &str) -> Option<String> {
     {
         return None;
     }
+    #[cfg(feature = "debug-edition")]
+    let cleaned = if let Some(prefix) = cleaned.strip_suffix(" · Elves") {
+        format!("{prefix} · {TITLE}")
+    } else if cleaned == "Elves" {
+        TITLE.to_owned()
+    } else {
+        cleaned
+    };
     Some(cleaned.chars().take(MAX_WINDOW_TITLE_CHARS).collect())
 }
 
@@ -163,6 +180,9 @@ impl LifecycleState {
 
 struct ClientState {
     directory: PathBuf,
+    // Debug 版运行期间独占持有 `<state_dir>/elves-gui.lock`，防止 `--reset-debug-state` 在窗口打开时停服删库。
+    #[cfg(feature = "debug-edition")]
+    _debug_gui_lock: Option<std::fs::File>,
     settings: Mutex<Settings>,
     home: Mutex<Option<Url>>,
     // 仅本次会话生效的本机回环 WebView2 CDP 调试状态（默认 Disabled，不持久化）。
@@ -1287,12 +1307,22 @@ fn layout_webviews(window: &tauri::Window) -> tauri::Result<()> {
 }
 
 fn install_tray(app: &tauri::App) -> tauri::Result<()> {
+    #[cfg(not(feature = "debug-edition"))]
     let show = MenuItem::with_id(app, "show", "打开 Elves", true, None::<&str>)?;
+    #[cfg(feature = "debug-edition")]
+    let show = MenuItem::with_id(app, "show", "打开 Elves Debug", true, None::<&str>)?;
     // 用户要求（2026-11-29）托盘菜单提供代理管理器入口，与“打开 Elves”相邻。
     let manager = MenuItem::with_id(app, "open_manager", "打开代理管理器", true, None::<&str>)?;
     // 用户要求（2026-12-08）精简托盘菜单：移除“最小化到托盘”“最大化 / 还原”“刷新页面”三项，
     // 仅保留打开、打开代理管理器、检查更新与退出（检查更新同步在顶栏「帮助」菜单提供）。
-    let check_update = MenuItem::with_id(app, "check_update", "检查更新", true, None::<&str>)?;
+    // Debug 并存版禁用检查更新，避免误拉起正式版安装包覆盖生产环境。
+    let check_update = MenuItem::with_id(
+        app,
+        "check_update",
+        "检查更新",
+        !elves_core::paths::is_debug_edition(),
+        None::<&str>,
+    )?;
     let separator = PredefinedMenuItem::separator(app)?;
     let quit = MenuItem::with_id(app, "quit", "退出程序", true, None::<&str>)?;
     let menu = Menu::with_items(app, &[&show, &manager, &check_update, &separator, &quit])?;
@@ -1301,7 +1331,7 @@ fn install_tray(app: &tauri::App) -> tauri::Result<()> {
         .cloned()
         .context("missing application icon")
         .map_err(|error| tauri::Error::Anyhow(error))?;
-    TrayIconBuilder::with_id("elves")
+    TrayIconBuilder::with_id(TRAY_ID)
         .icon(icon)
         .tooltip(TITLE)
         .menu(&menu)
@@ -1376,7 +1406,11 @@ fn build_help_menu_spec(
     };
 
     PopupMenuSpec {
-        width_logical: 248.0,
+        width_logical: if elves_core::paths::is_debug_edition() {
+            264.0
+        } else {
+            248.0
+        },
         status_strip: None,
         entries: vec![
             MenuEntry::Item {
@@ -1393,14 +1427,14 @@ fn build_help_menu_spec(
                 id: "help_check_update".into(),
                 icon: MenuIcon::Update,
                 label: "检查更新".into(),
-                tail: None,
+                tail: elves_core::paths::is_debug_edition().then(|| "Debug 禁用".into()),
                 tail_monospace: false,
-                enabled: !exiting,
+                enabled: !exiting && !elves_core::paths::is_debug_edition(),
             },
             MenuEntry::Item {
                 id: "help_about".into(),
                 icon: MenuIcon::Info,
-                label: "关于 Elves".into(),
+                label: format!("关于 {TITLE}"),
                 tail: Some(crate::updates::format_short_version_with_build(
                     env!("CARGO_PKG_VERSION"),
                     crate::updates::current_build_number(),
@@ -1764,13 +1798,17 @@ fn ensure_about_window(
     let mut address = Url::parse("http://tauri.localhost/about.html").unwrap();
     address
         .query_pairs_mut()
-        .append_pair(
-            "version",
-            &crate::updates::format_version_with_build(
+        .append_pair("version", &{
+            let base = crate::updates::format_version_with_build(
                 env!("CARGO_PKG_VERSION"),
                 crate::updates::current_build_number(),
-            ),
-        )
+            );
+            if elves_core::paths::is_debug_edition() {
+                format!("{base}-debug")
+            } else {
+                base
+            }
+        })
         // 用户要求独立程序可直接对比安装内容；程序版本不变时，用内嵌网页资源版本识别实际构建。
         .append_pair(
             "resourceRevision",
@@ -1782,7 +1820,7 @@ fn ensure_about_window(
     let shared_environment = state.webview_environment.lock().unwrap().clone();
     let mut builder =
         tauri::WebviewWindowBuilder::new(app, "elves-about", WebviewUrl::External(address))
-            .title("关于 Elves")
+            .title(format!("关于 {TITLE}"))
             // 用户选定方案 C（双栏工作台极简风）：512×288 逻辑像素（左 152px 品牌栏 + 右侧信息与底栏）。
             .inner_size(512.0, 288.0)
             // 不在 WebviewWindowBuilder 上设静态 .theme(Some(Light/Dark))，避免 tauri-runtime-wry 在构建期把共享 WebView2 Profile
@@ -1948,7 +1986,7 @@ fn hide_and_close_client_windows(app: &tauri::AppHandle) {
             let _ = window.close();
         }
     }
-    let _ = app.remove_tray_by_id("elves");
+    let _ = app.remove_tray_by_id(TRAY_ID);
 }
 
 const INSTALLER_CLOSE_SUBCLASS_ID: usize = 0x454C_5653;
@@ -3229,6 +3267,11 @@ pub fn run(
             // 旧版 `%LOCALAPPDATA%\com.elves.app`；旧数据由安装包阶段单向同步。
             let directory = crate::devtools_debug::resolve_desktop_data_dir()?;
             std::fs::create_dir_all(&directory)?;
+            #[cfg(feature = "debug-edition")]
+            let debug_gui_lock = elves_core::debug_baseline::acquire_debug_gui_lock(
+                &elves_core::paths::default_app_state_dir(),
+            )
+            .ok();
             // 启动时先清理上次异常退出可能残留的旧调试端点文件，防止 AI 读到过期端口。
             crate::devtools_debug::cleanup_stale_endpoint();
             let settings = settings::load(&directory.join("settings.json"))?;
@@ -3237,6 +3280,8 @@ pub fn run(
             let desktop_updates = Arc::new(DesktopUpdateCoordinator::new(directory.clone()));
             app.manage(ClientState {
                 directory: directory.clone(),
+                #[cfg(feature = "debug-edition")]
+                _debug_gui_lock: debug_gui_lock,
                 settings: Mutex::new(settings.clone()),
                 home: Mutex::new(None),
                 devtools_debug_state: Mutex::new(DevtoolsDebugState::Disabled),
@@ -3287,6 +3332,8 @@ pub fn run(
             });
             // 用户要求“随 Elves 启动”独立拉起本地代理并在客户端存活期间守护：
             // 放在单实例门禁和主窗口展示之后异步执行，不阻塞建窗、不拖慢二次唤回，也避免在 T0 与主界面争抢冷启 I/O。
+            // 用户要求（2026-12-11）：Debug 并存版跳过拉起与守护 45221 本地代理，直接复用正式版已在运行的代理服务，避免互相干扰。
+            #[cfg(not(feature = "debug-edition"))]
             tauri::async_runtime::spawn(async move {
                 if let Ok(executable) = std::env::current_exe() {
                     if let Err(error) =
@@ -3317,7 +3364,16 @@ pub fn run(
             );
             Ok(())
         })
-        .build(tauri::generate_context!())?;
+        .build({
+            #[cfg(not(feature = "debug-edition"))]
+            {
+                tauri::generate_context!()
+            }
+            #[cfg(feature = "debug-edition")]
+            {
+                tauri::generate_context!("tauri.debug.conf.json")
+            }
+        })?;
     app.run(|app, event| {
         if matches!(event, tauri::RunEvent::ExitRequested { .. }) {
             shutdown_ai_devtools_for_exit(app);
@@ -3355,11 +3411,19 @@ mod window_title_tests {
     fn independent_window_title_follows_page_title_but_ignores_addresses_and_blank_pages() {
         assert_eq!(
             window_title_from_document("修复登录 · Elves").as_deref(),
-            Some("修复登录 · Elves")
+            Some(if elves_core::paths::is_debug_edition() {
+                "修复登录 · Elves Debug"
+            } else {
+                "修复登录 · Elves"
+            })
         );
         assert_eq!(
             window_title_from_document("  说明.md \n · 变更\t· Elves ").as_deref(),
-            Some("说明.md · 变更 · Elves")
+            Some(if elves_core::paths::is_debug_edition() {
+                "说明.md · 变更 · Elves Debug"
+            } else {
+                "说明.md · 变更 · Elves"
+            })
         );
         for title in [
             "",
@@ -3607,9 +3671,11 @@ mod tests {
             MenuEntry::Item {
                 id,
                 label,
-                enabled: true,
+                enabled,
                 ..
-            } if id == "help_check_update" && label == "检查更新"
+            } if id == "help_check_update"
+                && label == "检查更新"
+                && *enabled == !elves_core::paths::is_debug_edition()
         ));
 
         let failed = build_help_menu_spec(

@@ -3,7 +3,7 @@ use super::*;
 
 pub(super) const DEVICE_KEY_ID: &str = "elves-desktop";
 const COOKIE: &str = "elves_desktop";
-pub const DEFAULT_PORT: u16 = 45223;
+pub const DEFAULT_PORT: u16 = crate::settings::DEFAULT_DESKTOP_PORT;
 
 pub(super) struct DesktopRuntime {
     handle: axum_server::Handle<SocketAddr>,

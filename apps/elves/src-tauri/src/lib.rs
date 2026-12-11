@@ -1,6 +1,7 @@
 pub mod appearance;
 #[cfg(windows)]
 pub mod bundled_tools;
+pub mod entrypoint;
 mod local_inputs;
 pub mod resource_cache;
 pub mod settings;

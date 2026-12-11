@@ -10,7 +10,18 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use toml_edit::{DocumentMut, Item};
 
-pub const DEFAULT_DESKTOP_PORT: u16 = 45223;
+pub const PRODUCTION_DESKTOP_PORT: u16 = 45223;
+// 用户要求（2026-12-11）：Debug 独立并存版默认使用 46223（本机入口）与 46222（远程入口），
+// 与已安装正式版 45223 / 45222 错开端口，实现同屏双开零端口冲突。
+#[cfg(not(feature = "debug-edition"))]
+pub const DEFAULT_DESKTOP_PORT: u16 = PRODUCTION_DESKTOP_PORT;
+#[cfg(feature = "debug-edition")]
+pub const DEFAULT_DESKTOP_PORT: u16 = crate::debug_baseline::DEBUG_DESKTOP_PORT;
+
+#[cfg(not(feature = "debug-edition"))]
+pub const DEFAULT_REMOTE_PORT: u16 = 45222;
+#[cfg(feature = "debug-edition")]
+pub const DEFAULT_REMOTE_PORT: u16 = crate::debug_baseline::DEBUG_REMOTE_PORT;
 
 /// 设置文件格式版本，保存时写入顶层 `settingsVersion`。
 /// v2：本地代理重构为 Magpie 风格纯聚合与自动协议网关，移除旧模型列表、逐模型协议表、分层压缩与 CLI 配置覆写字段。
@@ -319,7 +330,7 @@ impl Default for RemoteAccessSettings {
             enabled: false,
             ngrok_enabled: false,
             bind_host: "127.0.0.1".into(),
-            port: 45222,
+            port: DEFAULT_REMOTE_PORT,
             zrok_setup_value: String::new(),
             device_session_hours: 0,
             read_only: false,
@@ -348,16 +359,27 @@ impl RemoteAccessSettings {
         Ok(())
     }
 
-    /// 校验远程会话网页配置，额外禁止占用本地代理端口（45221）和 Elves 本机入口端口（默认 45223）。
+    /// 校验远程会话网页配置，额外禁止占用本地代理端口（45221）、正式版保留本机端口（45223）
+    /// 和当前 Elves 本机入口端口（正式版 45223 / Debug 版 46223）。
     pub fn validate_for_desktop_port(&self, desktop_port: u16) -> anyhow::Result<()> {
         self.validate_endpoint()?;
-        anyhow::ensure!(
-            self.port != crate::protocol_proxy::DEFAULT_PROTOCOL_PROXY_PORT
-                && self.port != DEFAULT_DESKTOP_PORT
-                && self.port != desktop_port,
-            "远程会话不能占用本地代理端口（45221）或 Elves 本机入口端口（{}）",
-            desktop_port
-        );
+        let conflict = self.port == crate::protocol_proxy::DEFAULT_PROTOCOL_PROXY_PORT
+            || self.port == PRODUCTION_DESKTOP_PORT
+            || self.port == DEFAULT_DESKTOP_PORT
+            || self.port == desktop_port;
+        if conflict {
+            if desktop_port != PRODUCTION_DESKTOP_PORT {
+                anyhow::bail!(
+                    "远程会话不能占用本地代理端口（45221）、正式版保留端口（{}）或 Elves 本机入口端口（{}）",
+                    PRODUCTION_DESKTOP_PORT,
+                    desktop_port
+                );
+            }
+            anyhow::bail!(
+                "远程会话不能占用本地代理端口（45221）或 Elves 本机入口端口（{}）",
+                desktop_port
+            );
+        }
         Ok(())
     }
 
@@ -423,8 +445,12 @@ pub struct BackendSettings {
     /// 本地协议代理总开关（是否对外提供代理路由）。
     #[serde(rename = "relayProfilesEnabled", default = "default_true")]
     pub relay_profiles_enabled: bool,
-    // 用户要求将“是否随 Elves 启动代理服务”独立于代理路由目标；默认开启以保持既有启动行为。
-    #[serde(rename = "localProxyStartupEnabled", default = "default_true")]
+    // 用户要求将“是否随 Elves 启动代理服务”独立于代理路由目标；正式版默认开启，
+    // Debug 版默认关闭以直接复用正式版已在 45221 运行的本地协议代理而不抢占或守护它。
+    #[serde(
+        rename = "localProxyStartupEnabled",
+        default = "default_local_proxy_startup_enabled"
+    )]
     pub local_proxy_startup_enabled: bool,
     #[serde(rename = "lanProxyEnabled", default)]
     pub lan_proxy_enabled: bool,
@@ -497,7 +523,7 @@ impl Default for BackendSettings {
             harness: HarnessSettings::default(),
             codex_home_path: String::new(),
             relay_profiles_enabled: true,
-            local_proxy_startup_enabled: true,
+            local_proxy_startup_enabled: default_local_proxy_startup_enabled(),
             lan_proxy_enabled: false,
             remote_access: RemoteAccessSettings::default(),
             layered_compaction_enabled: false,
@@ -657,6 +683,10 @@ pub fn default_api_key_env() -> String {
 
 pub fn default_true() -> bool {
     true
+}
+
+pub fn default_local_proxy_startup_enabled() -> bool {
+    !crate::paths::is_debug_edition()
 }
 
 pub fn default_aggregate_member_weight() -> u32 {
@@ -1634,7 +1664,10 @@ mod tests {
     fn settings_default_and_gateway_routing_readiness() {
         let mut settings = BackendSettings::default();
         assert!(settings.relay_profiles_enabled);
-        assert!(settings.local_proxy_startup_enabled);
+        assert_eq!(
+            settings.local_proxy_startup_enabled,
+            default_local_proxy_startup_enabled()
+        );
         assert!(!settings.lan_proxy_enabled);
         assert!(!settings.active_relay_uses_protocol_proxy());
         assert!(settings.remote_access.validate().is_ok());

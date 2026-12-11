@@ -1270,6 +1270,7 @@ pub async fn prepare_shutdown_status(reason: &str) -> anyhow::Result<Value> {
     let (endpoint_dir, endpoint) = match load_endpoint_any(&directory)? {
         Some(endpoint) => (directory.clone(), Some(endpoint)),
         None if reason == "installer"
+            && !elves_core::paths::is_debug_edition()
             && !elves_core::paths::state_dir_redirected()
             && !elves_core::legacy_migration::legacy_state_migration_completed(&directory) =>
         {
