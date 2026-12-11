@@ -289,6 +289,58 @@ fn is_displayed_claude_item(item: &Value) -> bool {
                     && item["event"].is_string())
 }
 
+/// 对 Claude 轮次执行与 `Conversation::displayed_turn` 完全一致的展示投影与公开清洗：
+/// - 补齐消息时间戳（`project_claude_message_timestamps`）；
+/// - 按 `is_displayed_claude_item` 过滤 `statusOnly: true` 的 `claudeTaskNotification` 等内部控制项；
+/// - 为可见 `userMessage` 补齐 `messageMetadata`（`turnId`、`messageId`、`editable`）；
+/// - 可选叠加当前会话匹配轮次的实时 `live_preview`；
+/// - 末尾统一经 `ClaudeCompat` 白名单执行公开边界清洗。
+fn project_claude_displayed_turn(
+    turn: &mut Value,
+    shared: bool,
+    live_preview: Option<&SharedPreview>,
+) {
+    let turn_id = turn["id"].clone();
+    let native_editable = shared && turn["_nativeEditable"] == true;
+    let preview_entry = live_preview
+        .filter(|preview| preview.matches(turn))
+        .map(|preview| {
+            json!({
+                "id": format!("native-live-{}", preview.native_user_id),
+                "type": "agentMessage",
+                "text": preview.text,
+                "status": if turn["status"] == "inProgress" { "inProgress" } else { "unknown" },
+                "_nativePreview": true
+            })
+        });
+    project_claude_message_timestamps(turn);
+    if let Some(items) = turn["items"].as_array_mut() {
+        // 原始控制记录用于轮次归属，不是可见续跑证据；历史读取、共享推送、指纹计算与 turnsAround 窗口走同一过滤谓词。
+        items.retain(is_displayed_claude_item);
+        for item in items
+            .iter_mut()
+            .filter(|item| item["type"] == "userMessage")
+        {
+            // 用户要求编辑任意历史用户消息；逐条保留原生定位，原生控制记录和内部摘要不可编辑。
+            item["messageMetadata"] = json!({
+                "turnId": turn_id,
+                "messageId": item["id"],
+                "editable": native_editable,
+            });
+        }
+        if let Some(entry) = preview_entry {
+            items.push(entry);
+        }
+    }
+    // 在完成时间戳、编辑态与流式预览投影后，统一经白名单剥离全部非契约内部 `_` 字段
+    // （含 _metrics*、_claudePlan*、_claudeTasks*、_stopRequested、_nativeEditable、_claudeMessage、
+    // _sdkTaskResult、_claudeAgentId 及 content[*]._nativePath），同时保留前端已依赖的 8 个契约键。
+    crate::public_sanitize::sanitize_public_turn(
+        turn,
+        crate::public_sanitize::SanitizeProfile::ClaudeCompat,
+    );
+}
+
 /// 合并单条已退役请求用量：同一请求 ID 多次写入时按分项取较大值，避免旧流式小快照阻断完整快照，
 /// 并同步合并 `billingParts` 且按合并后总 Token 校验一致性，防止退役/回退补读后整会话费用退化为未知。
 fn merge_spent_request(spent: &mut BTreeMap<String, Value>, id: &str, incoming: &Value) {
@@ -359,36 +411,7 @@ impl Conversation {
 
     fn displayed_turn(&self, turn: &Value) -> Value {
         let mut value = turn.clone();
-        project_claude_message_timestamps(&mut value);
-        if let Some(items) = value["items"].as_array_mut() {
-            // 原始控制记录用于轮次归属，不是可见续跑证据；历史读取、共享推送和指纹计算走同一过滤谓词。
-            items.retain(is_displayed_claude_item);
-            for item in items
-                .iter_mut()
-                .filter(|item| item["type"] == "userMessage")
-            {
-                // 用户要求编辑任意历史用户消息；逐条保留原生定位，原生控制记录和内部摘要不可编辑。
-                item["messageMetadata"] = json!({"turnId":turn["id"],"messageId":item["id"],
-                    "editable":self.shared && turn["_nativeEditable"] == true});
-            }
-        }
-        if let Some(preview) = self
-            .live_preview
-            .as_ref()
-            .filter(|preview| preview.matches(turn))
-            && let Some(items) = value["items"].as_array_mut()
-        {
-            items.push(json!({"id":format!("native-live-{}",preview.native_user_id),
-                "type":"agentMessage","text":preview.text,
-                "status":if turn["status"]=="inProgress" {"inProgress"} else {"unknown"},"_nativePreview":true}));
-        }
-        // 在完成时间戳、编辑态与流式预览投影后，统一经白名单剥离全部非契约内部 `_` 字段
-        // （含 _metrics*、_claudePlan*、_claudeTasks*、_stopRequested、_nativeEditable、_claudeMessage、
-        // _sdkTaskResult、_claudeAgentId 及 content[*]._nativePath），同时保留前端已依赖的 8 个契约键。
-        crate::public_sanitize::sanitize_public_turn(
-            &mut value,
-            crate::public_sanitize::SanitizeProfile::ClaudeCompat,
-        );
+        project_claude_displayed_turn(&mut value, self.shared, self.live_preview.as_ref());
         value
     }
 
@@ -628,10 +651,10 @@ struct Saved {
 /// Claude 会话写盘成功后待非阻塞镜像至 `session-store.db` 的单会话负载（仅持 COW `Turns` 引用，零锁内深拷贝）。
 enum ClaudePendingMirror {
     Delete(String),
+    UpdateMeta(crate::session_store_bridge::SessionMetaInput),
     Snapshot {
         meta: crate::session_store_bridge::SessionMetaInput,
         model: String,
-        token_usage: Value,
         spent_requests: BTreeMap<String, Value>,
         turns: Turns,
     },
@@ -768,7 +791,7 @@ struct ClaudeSavedSlot {
     /// 防止 persist_locked/change_lazy 失败发布脏数据，并避免 change 成功双克隆及 flush 误克隆。
     suppress_drop_publish: AtomicBool,
     /// 延迟合并落盘路径（`change_lazy` 或释放守卫直接发布）变更过但尚未经 `flush` 镜像的会话 ID 集合；
-    /// 避免仅改 `spent_requests`/`token_usage`/`title`/`updated_at`（未改正文侧文件）时被 `flush` 静默漏镜像。
+    /// 避免仅改 `spent_requests`/`title`/`updated_at`（未改正文侧文件）时被 `flush` 静默漏镜像。
     pending_mirror_ids: std::sync::Mutex<BTreeSet<String>>,
 }
 
@@ -2018,7 +2041,6 @@ impl Claude {
             || old.updated_at != new.updated_at
             || old.config.distribution != new.config.distribution
             || old.config.user != new.config.user
-            || old.token_usage != new.token_usage
             || old.spent_requests != new.spent_requests
             || Self::loaded_turns_changed(&old.turns, &new.turns)
     }
@@ -2165,9 +2187,11 @@ impl Claude {
         )
     }
 
+    /// 构建镜像与惰性导入载荷：完整保留每轮 `_metricsRequests` 与会话退役 `spentRequests` 供规范化账本提取；
+    /// 绝不把单步上下文占用 `c.token_usage` 写入顶层 `tokenUsage`（与 Antigravity 对齐：该字段仅表征单步
+    /// 上下文窗口占用，非历史累计总消费，误入顶层兜底会导致单步上下文值冒充历史总消费并在后续覆写丢账）。
     fn build_session_store_payload(
         model: &str,
-        token_usage: &Value,
         spent_requests: &BTreeMap<String, Value>,
         turns: &[Value],
     ) -> Value {
@@ -2175,9 +2199,6 @@ impl Claude {
             "turns": turns,
             "model": model,
         });
-        if token_usage.is_object() {
-            payload["tokenUsage"] = token_usage.clone();
-        }
         if !spent_requests.is_empty() {
             payload["spentRequests"] = json!(spent_requests);
         }
@@ -2188,7 +2209,9 @@ impl Claude {
     /// 已登记于 `docs/待跟进/架构优化方向索引.md`）】
     ///
     /// 在持有 `saved` 写锁且 `publish` 已完成后调用：仅为已触碰/刚写盘的会话 O(1) 分配单调镜像代次并克隆
-    /// COW `Turns` 引用（零深拷贝、绝不唤醒冷会话读盘、绝不触碰 SQLite），将实际序列化与写盘交由锁外后台任务。
+    /// COW `Turns` 引用（零深拷贝、绝不唤醒冷会话读盘、绝不触碰 SQLite），将实际序列化与写盘交由锁外后台任务；
+    /// 对冷会话（`turns.loaded_slice().is_none()`）仅发生标题等元数据修改时，同步调度轻量 `UpdateMeta`
+    /// 更新库内已惰性导入的 `session_meta`（未导入冷会话 `UPDATE` 零影响，绝不插入空壳行）。
     fn claim_session_store_mirrors(
         &self,
         saved: &Saved,
@@ -2216,6 +2239,11 @@ impl Claude {
                 }
                 Some(c) => {
                     if c.turns.loaded_slice().is_none() {
+                        let generation = bridge.next_mirror_meta_generation(id);
+                        claimed.push((
+                            generation,
+                            ClaudePendingMirror::UpdateMeta(Self::build_session_store_meta(c)),
+                        ));
                         continue;
                     }
                     let generation = bridge.next_mirror_generation(id);
@@ -2224,7 +2252,6 @@ impl Claude {
                         ClaudePendingMirror::Snapshot {
                             meta: Self::build_session_store_meta(c),
                             model: c.model.clone(),
-                            token_usage: c.token_usage.clone(),
                             spent_requests: c.spent_requests.clone(),
                             turns: c.turns.clone(),
                         },
@@ -2245,10 +2272,12 @@ impl Claude {
                 ClaudePendingMirror::Delete(session_id) => {
                     bridge.schedule_mirror_delete(generation, session_id);
                 }
+                ClaudePendingMirror::UpdateMeta(meta) => {
+                    bridge.schedule_mirror_meta_update(generation, meta);
+                }
                 ClaudePendingMirror::Snapshot {
                     meta,
                     model,
-                    token_usage,
                     spent_requests,
                     turns,
                 } => {
@@ -2256,13 +2285,29 @@ impl Claude {
                         let loaded = turns.loaded_slice()?;
                         Some(Self::build_session_store_payload(
                             &model,
-                            &token_usage,
                             &spent_requests,
                             loaded,
                         ))
                     });
                 }
             }
+        }
+    }
+
+    /// 对 `/api/read/turnsAround` 从 `session-store.db` 读出的 Claude 轮次执行与 `displayed_turn` 同款展示投影与清洗：
+    /// 零锁读取已发布内存快照中的 `shared` 与 `live_preview`（绝不唤醒冷会话读盘），
+    /// 过滤隐藏控制项、补齐消息时间戳与 `messageMetadata`，最后经 `ClaudeCompat` 清洗。
+    pub(crate) fn project_session_store_turns<'a>(
+        &self,
+        thread_id: &str,
+        turns: impl IntoIterator<Item = &'a mut Value>,
+    ) {
+        let snapshot = self.saved.read_snapshot();
+        let conversation = snapshot.get(thread_id).filter(|c| !c.deleted);
+        let shared = conversation.is_some_and(|c| c.shared);
+        let live_preview = conversation.and_then(|c| c.live_preview.as_ref());
+        for turn in turns {
+            project_claude_displayed_turn(turn, shared, live_preview);
         }
     }
 
@@ -2305,7 +2350,6 @@ impl Claude {
         let meta = Self::build_session_store_meta(&conversation);
         let payload = Self::build_session_store_payload(
             &conversation.model,
-            &conversation.token_usage,
             &conversation.spent_requests,
             &turns,
         );

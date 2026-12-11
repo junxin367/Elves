@@ -2100,12 +2100,27 @@ impl Antigravity {
         })
     }
 
+    /// 判断单个 Antigravity 会话是否有任一影响 `session-store.db` 元数据的字段发生变化（零冷会话唤醒）。
+    fn conversation_meta_mirror_changed(old: &Conversation, new: &Conversation) -> bool {
+        old.title != new.title
+            || old.model != new.model
+            || old.backend != new.backend
+            || old.native_id != new.native_id
+            || old.created_at != new.created_at
+            || old.updated_at != new.updated_at
+            || old.config.distribution != new.config.distribution
+            || old.config.user != new.config.user
+    }
+
     /// 【向后兼容双写镜像（计划保留至 `v0.3.0` 或正式发版满 90 天后评估切换为主存储并移除旧 `{id}.json` 兼容读；
     /// 已登记于 `docs/待跟进/架构优化方向索引.md`）】
     ///
-    /// 在 `persist_locked` 落盘成功并 `publish` 后调用：对本次新标删（或移除）的会话调度级联删除，
-    /// 对 `touched_turn_id` 对应存活且正文已加载的会话以 COW `Arc` 非阻塞调度快照镜像，
-    /// 绝不在持有 `saved` 锁期间等待 SQLite I/O，也绝不唤醒未加载的冷会话侧文件。
+    /// 在 `persist_locked` 落盘成功并 `publish` 后调用：
+    /// - 对本次新标删（或移除）的会话调度级联删除；
+    /// - 对 `touched_turn_id` 对应存活且正文已加载的会话以 COW `Arc` 非阻塞调度全量快照镜像；
+    /// - 对 `touched_turn_id == None`（重命名、换绑 `native_id`、改模型等）及其他元数据变更会话，
+    ///   同步触发轻量 `session_meta` 更新（新增且已加载会话走快照镜像），
+    ///   绝不在持有 `saved` 锁期间等待 SQLite I/O，也绝不唤醒未加载的冷会话侧文件。
     fn schedule_session_store_mirrors(
         &self,
         prev: &SavedStore,
@@ -2134,6 +2149,7 @@ impl Antigravity {
             let generation = bridge.next_mirror_generation(id);
             bridge.schedule_mirror_delete(generation, id.clone());
         }
+        let mut mirrored_snapshot_id: Option<&str> = None;
         if let Some(tid) = touched_turn_id
             && !Self::is_subagent_id(tid)
             && !delete_ids.contains(tid)
@@ -2149,7 +2165,106 @@ impl Antigravity {
                 let loaded = turns.loaded_slice()?;
                 Some(Self::build_session_store_payload(&model, loaded))
             });
+            mirrored_snapshot_id = Some(tid);
         }
+        for (id, c) in &current.conversations {
+            if c.deleted
+                || Self::is_subagent_id(id)
+                || delete_ids.contains(id)
+                || mirrored_snapshot_id == Some(id.as_str())
+            {
+                continue;
+            }
+            match prev.conversations.get(id) {
+                None => {
+                    if c.turns.loaded_slice().is_some() {
+                        let generation = bridge.next_mirror_generation(id);
+                        let meta = Self::build_session_store_meta(c);
+                        let model = c.model.clone();
+                        let turns = c.turns.clone();
+                        bridge.schedule_mirror_snapshot_lazy(generation, meta, move || {
+                            let loaded = turns.loaded_slice()?;
+                            Some(Self::build_session_store_payload(&model, loaded))
+                        });
+                    }
+                }
+                Some(old) if old.deleted => {
+                    if c.turns.loaded_slice().is_some() {
+                        let generation = bridge.next_mirror_generation(id);
+                        let meta = Self::build_session_store_meta(c);
+                        let model = c.model.clone();
+                        let turns = c.turns.clone();
+                        bridge.schedule_mirror_snapshot_lazy(generation, meta, move || {
+                            let loaded = turns.loaded_slice()?;
+                            Some(Self::build_session_store_payload(&model, loaded))
+                        });
+                    }
+                }
+                Some(old) if Self::conversation_meta_mirror_changed(old, c) => {
+                    let generation = bridge.next_mirror_meta_generation(id);
+                    let meta = Self::build_session_store_meta(c);
+                    bridge.schedule_mirror_meta_update(generation, meta);
+                }
+                Some(_) => {}
+            }
+        }
+    }
+
+    /// 对 `/api/read/turnsAround` 从 `session-store.db` 读出的 Antigravity 轮次执行与 `displayed_turn` 同款展示投影与清洗：
+    /// 零锁读取已发布内存快照中的 `native_id`（绝不唤醒冷会话读盘），依次完成检查点展示、子代理 `agentThreadId` 装饰、
+    /// `beforeItemId`/`messageMetadata` 补齐、消息时间戳投影、`goalCompleted` 事件投影及 `Strict` 公开边界清洗。
+    pub(crate) fn project_session_store_turns<'a>(
+        &self,
+        thread_id: &str,
+        fallback_native_id: &str,
+        turns: impl IntoIterator<Item = &'a mut Value>,
+    ) {
+        let snapshot = self.saved.read_snapshot();
+        let native_id = snapshot
+            .conversations
+            .get(thread_id)
+            .filter(|c| !c.deleted)
+            .map(|c| c.native_id.as_str())
+            .filter(|id| !id.is_empty())
+            .unwrap_or(fallback_native_id);
+        for turn in turns {
+            project_antigravity_displayed_turn(thread_id, native_id, turn);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn test_persist_metadata_only(
+        &self,
+        id: &str,
+        new_title: Option<&str>,
+        new_native_id: Option<&str>,
+        new_model: Option<&str>,
+    ) -> anyhow::Result<()> {
+        let mut saved = self.saved.lock().await;
+        let c = saved
+            .conversations
+            .get_mut(id)
+            .context("测试 Antigravity 会话不存在")?;
+        if let Some(title) = new_title {
+            c.title = title.to_owned();
+        }
+        if let Some(native_id) = new_native_id {
+            c.native_id = native_id.to_owned();
+        }
+        if let Some(model) = new_model {
+            c.model = model.to_owned();
+        }
+        c.updated_at = c.updated_at.saturating_add(1_000);
+        self.persist_locked(&mut saved, None).await
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_is_turns_loaded(&self, id: &str) -> Option<bool> {
+        self.saved
+            .read_snapshot()
+            .conversations
+            .get(id)
+            .map(|c| c.turns.loaded_slice().is_some())
     }
 
     /// 【向后兼容惰性导入（计划保留至 `v0.3.0` 或正式发版满 90 天后评估切换为主存储并移除旧 `{id}.json` 兼容读；
@@ -3002,6 +3117,52 @@ fn write_unique_maintenance_backup(
         }
     }
     Ok(backup_path)
+}
+
+/// 对 `/api/read/turnsAround` 读出的 Antigravity 轮次执行与 `Conversation::displayed_turn_with_edit(..., false)`
+/// 一致的纯展示投影与 `Strict` 公开边界清洗（不触碰冷会话读盘与外部进程占用探测）。
+fn project_antigravity_displayed_turn(thread_id: &str, native_id: &str, turn: &mut Value) {
+    let skip_timestamps = turn["_agyReplayedWithoutTimestamps"] == true;
+    let turn_in_progress = turn["status"] == "inProgress";
+    let is_local = turn_sync::is_local_turn(turn);
+    let turn_id = turn["id"].clone();
+    checkpoints::display(turn);
+    // 先由子代理装饰消费 `_agySubagentNativeId` 生成可点击的 `agentThreadId`，
+    // 末尾再统一经 `public_sanitize::sanitize_public_turn(..., Strict)` 剥离全部内部 `_` 键。
+    subagents::decorate_turn_with_native(thread_id, native_id, turn);
+    if let Some(items) = turn["items"].as_array_mut() {
+        let mut next_id = Value::Null;
+        for item in items.iter_mut().rev() {
+            if item["nativeCheckpointStep"].is_u64() {
+                item["beforeItemId"] = next_id.clone();
+            } else {
+                next_id = item["id"].clone();
+            }
+        }
+        for item in items.iter_mut() {
+            if !turn_in_progress && let Some(obj) = item.as_object_mut() {
+                obj.remove("pendingSteering");
+            }
+            if item["type"] == "userMessage" {
+                item["messageMetadata"] = json!({
+                    "turnId": turn_id,
+                    "messageId": item["id"],
+                    "editable": false,
+                });
+            }
+        }
+    }
+    if !skip_timestamps {
+        crate::service_history::project_message_timestamps(turn);
+    }
+    if !turn_in_progress {
+        let duration_source = if is_local { "calculated" } else { "observed" };
+        turn_sync::project_turn_goal_completion(turn, None, None, duration_source);
+    }
+    crate::public_sanitize::sanitize_public_turn(
+        turn,
+        crate::public_sanitize::SanitizeProfile::Strict,
+    );
 }
 
 /// 安装升级检查辅助：判断存档中是否存在正在执行的 Antigravity 会话。

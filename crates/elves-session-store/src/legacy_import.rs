@@ -20,7 +20,8 @@ use crate::token_ledger::{
     upsert_token_entry,
 };
 use crate::turn_store::{
-    SessionMeta, UpsertTurnOptions, prune_turns_from, upsert_session_meta, upsert_turn,
+    SessionMeta, UpsertTurnOptions, prune_turns_from, upsert_session_meta,
+    upsert_turn_without_meta_count,
 };
 
 /// 旧格式顶层会话级粗粒度兜底账本条目 ID。
@@ -105,6 +106,8 @@ pub fn import_legacy_session_json_with_threshold(
         let mut deferred_blobs = 0usize;
         let mut imported_token_entries = 0usize;
         let mut saw_turn_level_usage = false;
+        let mut had_empty_retired_request = false;
+        let mut retired_requests_batches: Vec<&Value> = Vec::new();
         let mut next_turn_seq = 0i64;
         let fallback_model = legacy_json
             .get("model")
@@ -113,22 +116,13 @@ pub fn import_legacy_session_json_with_threshold(
 
         for raw_turn in raw_turns {
             // 兼容 Claude 退役用量哨兵项：不作为对话轮次入 `session_turns`，
-            // 但保留其中 `_metricsRequests` / `spentRequests` 为非活跃分支的历史真实消费。
+            // 延后到所有活跃轮落盘与缩容失活之后再合并写入，避免误覆写活跃轮同 `req_id` 的归属。
             if raw_turn.get("_metricsRetired").and_then(Value::as_bool) == Some(true) {
                 if let Some(requests) = raw_turn
                     .get("_metricsRequests")
                     .or_else(|| raw_turn.get("spentRequests"))
                 {
-                    imported_token_entries += import_metrics_requests(
-                        tx,
-                        &meta.session_id,
-                        None,
-                        &meta.backend,
-                        fallback_model,
-                        meta.updated_at_ms,
-                        false,
-                        requests,
-                    )?;
+                    retired_requests_batches.push(requests);
                 }
                 continue;
             }
@@ -141,7 +135,9 @@ pub fn import_legacy_session_json_with_threshold(
 
             let options = UpsertTurnOptions::new(meta.updated_at_ms)
                 .with_defer_threshold(defer_threshold_bytes);
-            let receipt = upsert_turn(tx, &meta.session_id, turn_seq, raw_turn, &options)?;
+            // 批量导入跳过每轮中间 `SELECT COUNT(*)`，循环末一次性更新 `turn_count`，消除 O(N²) 扫描。
+            let receipt =
+                upsert_turn_without_meta_count(tx, &meta.session_id, turn_seq, raw_turn, &options)?;
             imported_turns += 1;
             deferred_blobs += receipt.deferred_blob_ids.len();
 
@@ -170,18 +166,32 @@ pub fn import_legacy_session_json_with_threshold(
         prune_turns_from(tx, &meta.session_id, next_turn_seq)?;
         mark_branch_inactive(tx, &meta.session_id, next_turn_seq)?;
 
-        // 导入旧整会话顶层已退役请求账本（如 Claude `spentRequests`），标记为非活跃分支并按请求 ID 去重。
-        if let Some(spent) = legacy_json.get("spentRequests") {
-            imported_token_entries += import_metrics_requests(
+        // 统一合并导入 `_metricsRetired` 哨兵项与旧整会话顶层已退役请求账本（如 Claude `spentRequests`）：
+        // 若同 `req_id` 已在活跃轮写入 `(turn_seq = Some(seq), active_branch = true)`，按 `max()` 保留消费并维持活跃轮归属，
+        // 绝不覆写为 `(None, false)` 导致 `latest_turn` 丢账或数值回退。
+        for retired_requests in retired_requests_batches {
+            let (added, had_empty) = import_retired_metrics_requests(
                 tx,
                 &meta.session_id,
-                None,
                 &meta.backend,
                 fallback_model,
                 meta.updated_at_ms,
-                false,
+                retired_requests,
+            )?;
+            imported_token_entries += added;
+            had_empty_retired_request |= had_empty;
+        }
+        if let Some(spent) = legacy_json.get("spentRequests") {
+            let (added, had_empty) = import_retired_metrics_requests(
+                tx,
+                &meta.session_id,
+                &meta.backend,
+                fallback_model,
+                meta.updated_at_ms,
                 spent,
             )?;
+            imported_token_entries += added;
+            had_empty_retired_request |= had_empty;
         }
 
         // 若本次导入已提取出任意轮次级 usage，清理此前可能由旧格式写入的顶层兜底行，
@@ -208,14 +218,16 @@ pub fn import_legacy_session_json_with_threshold(
             imported_token_entries += 1;
         }
 
-        // 顶层存在不完整覆盖标记（如 Antigravity `_agyUsageIncomplete` 或 `totalIncomplete`）时，
-        // 显式记录会话级缺失 usage 缺口，严格阻断聚合投影输出伪 `Complete`；补齐重导时仅清理活跃缺口。
-        let session_incomplete = legacy_json
-            .get("_agyUsageIncomplete")
-            .or_else(|| legacy_json.get("totalIncomplete"))
-            .or_else(|| legacy_json.get("usageIncomplete"))
-            .and_then(Value::as_bool)
-            == Some(true);
+        // 顶层存在不完整覆盖标记（如 Antigravity `_agyUsageIncomplete` 或 `totalIncomplete`）
+        // 或退役请求列表中存在空数值坏行时，显式记录会话级缺失 usage 缺口，严格阻断聚合投影输出伪 `Complete`；
+        // 补齐重导时仅清理活跃缺口。
+        let session_incomplete = had_empty_retired_request
+            || legacy_json
+                .get("_agyUsageIncomplete")
+                .or_else(|| legacy_json.get("totalIncomplete"))
+                .or_else(|| legacy_json.get("usageIncomplete"))
+                .and_then(Value::as_bool)
+                == Some(true);
         if session_incomplete {
             record_missing_usage_gap(
                 tx,
@@ -232,14 +244,18 @@ pub fn import_legacy_session_json_with_threshold(
             delete_token_entry(tx, &meta.session_id, LEGACY_SESSION_USAGE_GAP_ENTRY_ID)?;
         }
 
-        // 最终回写精确的 `turn_count` 与 `legacy_source_mtime_ms`。
+        // 循环末一次性回写精确的 `turn_count`、`updated_at_ms` 与 `legacy_source_mtime_ms`。
         tx.execute(
             "UPDATE session_meta
-             SET turn_count = ?2, legacy_source_mtime_ms = ?3, schema_version = ?4
+             SET turn_count = ?2,
+                 updated_at_ms = MAX(updated_at_ms, ?3),
+                 legacy_source_mtime_ms = ?4,
+                 schema_version = ?5
              WHERE session_id = ?1",
             params![
                 meta.session_id,
                 i64::try_from(imported_turns).unwrap_or(i64::MAX),
+                meta.updated_at_ms,
                 meta.legacy_source_mtime_ms,
                 SCHEMA_VERSION,
             ],
@@ -287,8 +303,79 @@ fn sync_turn_token_usage(
         .or_else(|| raw_turn.get("usageIncomplete"))
         .and_then(Value::as_bool)
         == Some(true);
+    // 对齐 `antigravity/projection.rs:3557-3558`：仅当轮次明确标记 `_agyNoModelUsage == true`
+    // （纯本地命令未调用模型）时才允许无 usage 而不记缺口；其余缺 `_acpUsage`/`_metricsRequests`
+    // （含空数值对象）轮次必须记入缺口，严格防止不完整会话错标为 `CoverageStatus::Complete`。
+    let no_model_usage = raw_turn
+        .get("_agyNoModelUsage")
+        .and_then(Value::as_bool)
+        == Some(true);
 
-    // 先处理同序号既有的不完整缺口行：换轮时归档为历史缺口，同轮补齐时仅删活跃缺口以允许恢复 Complete。
+    let (mut fine_entries, mut had_empty_fine_request) = raw_turn
+        .get("_metricsRequests")
+        .map(|requests| {
+            collect_metrics_requests(
+                session_id,
+                Some(turn_seq),
+                backend,
+                fallback_model,
+                updated_at_ms,
+                true,
+                requests,
+            )
+        })
+        .unwrap_or_else(|| (Vec::new(), false));
+    if fine_entries.is_empty()
+        && let Some(requests) = raw_turn.get("spentRequests")
+    {
+        let (spent_entries, had_empty_spent) = collect_metrics_requests(
+            session_id,
+            Some(turn_seq),
+            backend,
+            fallback_model,
+            updated_at_ms,
+            true,
+            requests,
+        );
+        fine_entries = spent_entries;
+        had_empty_fine_request |= had_empty_spent;
+    }
+
+    let coarse_entry = if fine_entries.is_empty() {
+        let (raw_usage_val, from_acp_usage) =
+            if let Some(usage) = raw_turn.get("usage").filter(|v| v.is_object()) {
+                (Some(usage), false)
+            } else if let Some(usage) = raw_turn.get("tokenUsage").filter(|v| v.is_object()) {
+                (Some(usage), false)
+            } else if let Some(usage) = raw_turn.get("_acpUsage").filter(|v| v.is_object()) {
+                (Some(usage), true)
+            } else {
+                (None, false)
+            };
+
+        raw_usage_val.and_then(|usage_val| {
+            parse_usage_object(
+                session_id,
+                coarse_entry_id.clone(),
+                Some(turn_seq),
+                backend,
+                fallback_model,
+                updated_at_ms,
+                true,
+                usage_val,
+                from_acp_usage,
+            )
+        })
+    } else {
+        None
+    };
+
+    let turn_has_parsed_usage = !fine_entries.is_empty() || coarse_entry.is_some();
+    let needs_gap =
+        turn_incomplete || had_empty_fine_request || (!turn_has_parsed_usage && !no_model_usage);
+
+    // 先处理同序号既有的不完整缺口行（须在 `deactivate_turn_ledger` 之前清理同轮活跃缺口，
+    // 防止同轮晚到补齐 usage 时先把活跃缺口置为非活跃导致无法自愈恢复 Complete）。
     if !same_turn {
         archive_turn_entry_if_present(
             tx,
@@ -309,37 +396,9 @@ fn sync_turn_token_usage(
                 "usage-gap",
             )?;
         }
-        if !turn_incomplete {
+        if !needs_gap {
             delete_token_entry(tx, session_id, &gap_entry_id)?;
         }
-    }
-
-    let mut fine_entries = raw_turn
-        .get("_metricsRequests")
-        .map(|requests| {
-            collect_metrics_requests(
-                session_id,
-                Some(turn_seq),
-                backend,
-                fallback_model,
-                updated_at_ms,
-                true,
-                requests,
-            )
-        })
-        .unwrap_or_default();
-    if fine_entries.is_empty()
-        && let Some(requests) = raw_turn.get("spentRequests")
-    {
-        fine_entries = collect_metrics_requests(
-            session_id,
-            Some(turn_seq),
-            backend,
-            fallback_model,
-            updated_at_ms,
-            true,
-            requests,
-        );
     }
 
     let (turn_has_usage, mut added_entries) = if !fine_entries.is_empty() {
@@ -375,85 +434,58 @@ fn sync_turn_token_usage(
             upsert_token_entry(tx, entry)?;
         }
         (true, fine_entries.len())
-    } else {
-        let (raw_usage_val, from_acp_usage) =
-            if let Some(usage) = raw_turn.get("usage").filter(|v| v.is_object()) {
-                (Some(usage), false)
-            } else if let Some(usage) = raw_turn.get("tokenUsage").filter(|v| v.is_object()) {
-                (Some(usage), false)
-            } else if let Some(usage) = raw_turn.get("_acpUsage").filter(|v| v.is_object()) {
-                (Some(usage), true)
-            } else {
-                (None, false)
-            };
-
-        let coarse_entry = raw_usage_val.and_then(|usage_val| {
-            parse_usage_object(
+    } else if let Some(entry) = coarse_entry {
+        if same_turn
+            && has_active_fine_entries_for_turn(
+                tx,
                 session_id,
-                coarse_entry_id.clone(),
-                Some(turn_seq),
-                backend,
-                fallback_model,
-                updated_at_ms,
-                true,
-                usage_val,
-                from_acp_usage,
-            )
-        });
-
-        if let Some(entry) = coarse_entry {
-            if same_turn
-                && has_active_fine_entries_for_turn(
-                    tx,
-                    session_id,
-                    turn_seq,
-                    &coarse_entry_id,
-                    &gap_entry_id,
-                )?
-            {
-                // 同轮此前已具备细粒度真实请求明细，重导若退回粗粒度则保留细粒度口径，绝不叠加 2x 双算。
-                (true, 0)
-            } else {
-                // 写入新的粗粒度行 legacy-turn-{seq}-usage 前，只要库中已存在同名行且满足
-                // `!same_turn` 或既有行 `active_branch == 0`，一律无条件先归档改名，防止覆写已退役历史消费。
-                if let Some(existing_active) =
-                    load_token_entry_active_branch(tx, session_id, &coarse_entry_id)?
-                    && (!same_turn || !existing_active)
-                {
-                    let archive_turn_id = if same_turn { None } else { prev_turn_id };
-                    archive_turn_entry_if_present(
-                        tx,
-                        session_id,
-                        turn_seq,
-                        archive_turn_id,
-                        &coarse_entry_id,
-                        "usage",
-                    )?;
-                }
-                if !same_turn {
-                    deactivate_turn_ledger(tx, session_id, turn_seq)?;
-                }
-                upsert_token_entry(tx, &entry)?;
-                (true, 1)
-            }
+                turn_seq,
+                &coarse_entry_id,
+                &gap_entry_id,
+            )?
+        {
+            // 同轮此前已具备细粒度真实请求明细，重导若退回粗粒度则保留细粒度口径，绝不叠加 2x 双算。
+            (true, 0)
         } else {
-            if !same_turn {
-                // 旧轮被无 usage 新轮替换时，同步归档既有粗粒度行释放共享主键，避免后续同轮补齐 usage 时覆写历史账本。
+            // 写入新的粗粒度行 legacy-turn-{seq}-usage 前，只要库中已存在同名行且满足
+            // `!same_turn` 或既有行 `active_branch == 0`，一律无条件先归档改名，防止覆写已退役历史消费。
+            if let Some(existing_active) =
+                load_token_entry_active_branch(tx, session_id, &coarse_entry_id)?
+                && (!same_turn || !existing_active)
+            {
+                let archive_turn_id = if same_turn { None } else { prev_turn_id };
                 archive_turn_entry_if_present(
                     tx,
                     session_id,
                     turn_seq,
-                    prev_turn_id,
+                    archive_turn_id,
                     &coarse_entry_id,
                     "usage",
                 )?;
+            }
+            if !same_turn {
                 deactivate_turn_ledger(tx, session_id, turn_seq)?;
             }
-            (false, 0)
+            upsert_token_entry(tx, &entry)?;
+            (true, 1)
         }
+    } else {
+        if !same_turn {
+            // 旧轮被无 usage 新轮替换时，同步归档既有粗粒度行释放共享主键，避免后续同轮补齐 usage 时覆写历史账本。
+            archive_turn_entry_if_present(
+                tx,
+                session_id,
+                turn_seq,
+                prev_turn_id,
+                &coarse_entry_id,
+                "usage",
+            )?;
+            deactivate_turn_ledger(tx, session_id, turn_seq)?;
+        }
+        (false, 0)
     };
 
-    if turn_incomplete {
+    if needs_gap {
         let gap_model = raw_turn
             .get("_acpUsage")
             .or_else(|| raw_turn.get("usage"))
@@ -462,7 +494,12 @@ fn sync_turn_token_usage(
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .unwrap_or(fallback_model);
-        let gap_source = format!("legacy:{backend}:incomplete");
+        let gap_reason = if turn_incomplete {
+            "incomplete"
+        } else {
+            "missing-usage"
+        };
+        let gap_source = format!("legacy:{backend}:{gap_reason}");
         record_missing_usage_gap(
             tx,
             session_id,
@@ -686,30 +723,127 @@ fn archive_turn_entry_if_present(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn import_metrics_requests(
+fn load_token_entry(
     tx: &Connection,
     session_id: &str,
-    turn_seq: Option<i64>,
+    entry_id: &str,
+) -> anyhow::Result<Option<TokenLedgerEntry>> {
+    tx.query_row(
+        "SELECT session_id, entry_id, turn_seq, source, model,
+                input_tokens, cached_input_tokens, cache_creation_tokens,
+                output_tokens, reasoning_tokens, total_tokens,
+                recorded_at_ms, active_branch, coverage_status
+         FROM session_token_ledger
+         WHERE session_id = ?1 AND entry_id = ?2",
+        params![session_id, entry_id],
+        |row| {
+            let coverage_raw: String = row.get(13)?;
+            Ok(TokenLedgerEntry {
+                session_id: row.get(0)?,
+                entry_id: row.get(1)?,
+                turn_seq: row.get(2)?,
+                source: row.get(3)?,
+                model: row.get(4)?,
+                input_tokens: u64::try_from(row.get::<_, i64>(5)?.max(0)).unwrap_or(0),
+                cached_input_tokens: u64::try_from(row.get::<_, i64>(6)?.max(0)).unwrap_or(0),
+                cache_creation_tokens: u64::try_from(row.get::<_, i64>(7)?.max(0)).unwrap_or(0),
+                output_tokens: u64::try_from(row.get::<_, i64>(8)?.max(0)).unwrap_or(0),
+                reasoning_tokens: u64::try_from(row.get::<_, i64>(9)?.max(0)).unwrap_or(0),
+                total_tokens: u64::try_from(row.get::<_, i64>(10)?.max(0)).unwrap_or(0),
+                recorded_at_ms: row.get(11)?,
+                active_branch: row.get::<_, i64>(12)? != 0,
+                coverage_status: CoverageStatus::from_db_str(&coverage_raw),
+            })
+        },
+    )
+    .optional()
+    .with_context(|| format!("读取既有 Token 账本条目失败：session={session_id}, entry={entry_id}"))
+}
+
+fn merge_coverage_status(a: CoverageStatus, b: CoverageStatus) -> CoverageStatus {
+    match (a, b) {
+        (CoverageStatus::Complete, _) | (_, CoverageStatus::Complete) => CoverageStatus::Complete,
+        (CoverageStatus::Partial, _) | (_, CoverageStatus::Partial) => CoverageStatus::Partial,
+        (CoverageStatus::Unknown, CoverageStatus::Unknown) => CoverageStatus::Unknown,
+    }
+}
+
+/// 合并导入退役请求条目（`_metricsRetired` 或会话顶层 `spentRequests`）：
+/// - 若同 `entry_id` 已在活跃轮 `_metricsRequests` 中以 `(turn_seq = Some(seq), active_branch = true)` 写入，
+///   严禁用 `(turn_seq = None, active_branch = false)` 原地覆写，必须保留活跃轮归属并按分项 `max()` 保留消费，
+///   避免 `latest_turn` 丢账或数值回退；
+/// - 若已存在历史非活跃条目，同样按分项 `max()` 保留较高消费值，防止旧流式小快照盖住完整消费。
+fn merge_retired_metrics_entry(tx: &Connection, incoming: &TokenLedgerEntry) -> anyhow::Result<()> {
+    let Some(existing) = load_token_entry(tx, &incoming.session_id, &incoming.entry_id)? else {
+        return upsert_token_entry(tx, incoming);
+    };
+    let input_tokens = existing.input_tokens.max(incoming.input_tokens);
+    let cached_input_tokens = existing
+        .cached_input_tokens
+        .max(incoming.cached_input_tokens);
+    let cache_creation_tokens = existing
+        .cache_creation_tokens
+        .max(incoming.cache_creation_tokens);
+    let output_tokens = existing.output_tokens.max(incoming.output_tokens);
+    let reasoning_tokens = existing.reasoning_tokens.max(incoming.reasoning_tokens);
+    let total_tokens = existing
+        .total_tokens
+        .max(incoming.total_tokens)
+        .max(input_tokens.saturating_add(output_tokens));
+    let merged = TokenLedgerEntry {
+        session_id: existing.session_id,
+        entry_id: existing.entry_id,
+        turn_seq: if existing.active_branch {
+            existing.turn_seq
+        } else {
+            existing.turn_seq.or(incoming.turn_seq)
+        },
+        source: if existing.active_branch && !existing.source.is_empty() {
+            existing.source
+        } else if !incoming.source.is_empty() {
+            incoming.source.clone()
+        } else {
+            existing.source
+        },
+        model: if !existing.model.is_empty() {
+            existing.model
+        } else {
+            incoming.model.clone()
+        },
+        input_tokens,
+        cached_input_tokens,
+        cache_creation_tokens,
+        output_tokens,
+        reasoning_tokens,
+        total_tokens,
+        recorded_at_ms: existing.recorded_at_ms.max(incoming.recorded_at_ms),
+        active_branch: existing.active_branch,
+        coverage_status: merge_coverage_status(existing.coverage_status, incoming.coverage_status),
+    };
+    upsert_token_entry(tx, &merged)
+}
+
+fn import_retired_metrics_requests(
+    tx: &Connection,
+    session_id: &str,
     backend: &str,
     fallback_model: &str,
     recorded_at_ms: i64,
-    active_branch: bool,
     requests: &Value,
-) -> anyhow::Result<usize> {
-    let entries = collect_metrics_requests(
+) -> anyhow::Result<(usize, bool)> {
+    let (entries, had_empty_request) = collect_metrics_requests(
         session_id,
-        turn_seq,
+        None,
         backend,
         fallback_model,
         recorded_at_ms,
-        active_branch,
+        false,
         requests,
     );
     for entry in &entries {
-        upsert_token_entry(tx, entry)?;
+        merge_retired_metrics_entry(tx, entry)?;
     }
-    Ok(entries.len())
+    Ok((entries.len(), had_empty_request))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -721,8 +855,9 @@ fn collect_metrics_requests(
     recorded_at_ms: i64,
     active_branch: bool,
     requests: &Value,
-) -> Vec<TokenLedgerEntry> {
+) -> (Vec<TokenLedgerEntry>, bool) {
     let mut entries = Vec::new();
+    let mut had_empty_request = false;
     if let Some(map) = requests.as_object() {
         for (req_id, payload) in map {
             if let Some(entry) = parse_usage_object(
@@ -737,6 +872,8 @@ fn collect_metrics_requests(
                 false,
             ) {
                 entries.push(entry);
+            } else {
+                had_empty_request = true;
             }
         }
     } else if let Some(arr) = requests.as_array() {
@@ -763,10 +900,12 @@ fn collect_metrics_requests(
                 false,
             ) {
                 entries.push(entry);
+            } else {
+                had_empty_request = true;
             }
         }
     }
-    entries
+    (entries, had_empty_request)
 }
 
 #[allow(clippy::too_many_arguments)]

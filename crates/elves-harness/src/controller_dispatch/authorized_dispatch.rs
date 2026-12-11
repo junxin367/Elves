@@ -422,7 +422,9 @@ impl HarnessController {
             };
             permissions::validate_mode(backend, mode)?;
             // 覆盖值由服务器重新解析，不能信任客户端提供的任意批准策略或文件目录。
-            payload.as_object_mut().unwrap().remove("permissionConfig");
+            if let Some(obj) = payload.as_object_mut() {
+                obj.remove("permissionConfig");
+            }
             if backend == "codex"
                 && !matches!(action, "create" | "createSideThread")
                 && payload["permissionMode"] == "configured"
@@ -683,7 +685,8 @@ impl HarnessController {
     /// 已登记于 `docs/待跟进/架构优化方向索引.md`）】
     ///
     /// 当升级前的旧 Claude / Antigravity 会话首次访问规范化只读端点且尚未落入 `session-store.db` 时，
-    /// 从对应后端只读导出规范化快照并幂等导入全部 5 张表（含自动拆离大输出与 Token 历史账本）；
+    /// 按 `thread_id` 执行单飞（singleflight）去重，仅由首个请求从对应后端只读导出规范化快照并幂等导入
+    /// 全部 5 张表（含自动拆离大输出与 Token 历史账本），避免并发冷读重复反序列化几十 MB `{id}.json`；
     /// 全程通过镜像代次水位保护，防止与并发保存或删除乱序覆盖、更不会复活已删除会话。
     async fn ensure_session_store_imported(
         &self,
@@ -701,32 +704,73 @@ impl HarnessController {
             return Ok(());
         }
 
-        let seen_generation = self
+        let is_claude = claude::Claude::owns_id(thread_id);
+        let is_antigravity = !is_claude && antigravity::Antigravity::owns_id(thread_id);
+        if !is_claude && !is_antigravity {
+            return Ok(());
+        }
+
+        let _lease = self
             .engines
             .session_store
-            .current_mirror_generation(thread_id);
+            .acquire_lazy_import_lease(thread_id)
+            .await;
 
-        let exported = if claude::Claude::owns_id(thread_id) {
-            self.engines
-                .claude
-                .export_session_store_snapshot(thread_id)
-                .await
-        } else if antigravity::Antigravity::owns_id(thread_id) {
-            self.engines
-                .antigravity
-                .export_session_store_snapshot(thread_id)
-                .await
-        } else {
-            None
-        };
+        // 单飞锁内二次检查：同会话并发首读的后续等待者在此直接命中并返回，避免重复反序列化旧侧文件。
+        if self
+            .engines
+            .session_store
+            .get_session_meta(thread_id.to_owned())
+            .await
+            .map_err(|error| session_store_read_error(action, thread_id, error))?
+            .is_some()
+        {
+            return Ok(());
+        }
 
-        if let Some((meta, legacy_payload)) = exported {
-            let _ = self
+        // 若导出期间恰好发生仅改标题等元数据镜像推进代次（导致首次 lazy_import_if_missing 返回 false 且库内仍空），
+        // 最多重读 1 次最新快照补齐导入；若会话已被删除则 export 返回 None，绝不复活已删会话。
+        for attempt in 0..2 {
+            let seen_generation = self
+                .engines
+                .session_store
+                .current_mirror_generation(thread_id);
+
+            let exported = if is_claude {
+                self.engines
+                    .claude
+                    .export_session_store_snapshot(thread_id)
+                    .await
+            } else {
+                self.engines
+                    .antigravity
+                    .export_session_store_snapshot(thread_id)
+                    .await
+            };
+
+            let Some((meta, legacy_payload)) = exported else {
+                break;
+            };
+
+            let imported = self
                 .engines
                 .session_store
                 .lazy_import_if_missing(seen_generation, meta, legacy_payload)
                 .await
                 .map_err(|error| session_store_read_error(action, thread_id, error))?;
+            if imported || attempt > 0 {
+                break;
+            }
+            if self
+                .engines
+                .session_store
+                .get_session_meta(thread_id.to_owned())
+                .await
+                .map_err(|error| session_store_read_error(action, thread_id, error))?
+                .is_some()
+            {
+                break;
+            }
         }
         Ok(())
     }
@@ -809,35 +853,59 @@ impl HarnessController {
                     }
                 }
             }
-        } else {
-            let seq = turn_seq.expect("parse_turns_around_anchor guarantees turnSeq or turnId");
+        } else if let Some(seq) = turn_seq {
             self.engines
                 .session_store
                 .query_turns_around(thread_id.clone(), seq, before, after)
                 .await
                 .map_err(|error| session_store_read_error("turnsAround", &thread_id, error))?
+        } else {
+            return Err(ApiError::new(400, "turnsAround 必须提供 turnSeq 或 turnId"));
         };
 
-        let profile = if claude::Claude::owns_id(&thread_id) {
-            elves_protocol_types::public_sanitize::SanitizeProfile::ClaudeCompat
-        } else {
-            let meta = self
-                .engines
-                .session_store
-                .get_session_meta(thread_id.clone())
-                .await
-                .map_err(|error| session_store_read_error("turnsAround", &thread_id, error))?;
-            if meta
-                .as_ref()
-                .is_some_and(|item| item.backend.eq_ignore_ascii_case("claude"))
-            {
-                elves_protocol_types::public_sanitize::SanitizeProfile::ClaudeCompat
+        if !window.turns.is_empty() {
+            let is_claude_id = claude::Claude::owns_id(&thread_id);
+            let is_antigravity_id = !is_claude_id && antigravity::Antigravity::owns_id(&thread_id);
+            let meta = if is_claude_id {
+                None
             } else {
-                elves_protocol_types::public_sanitize::SanitizeProfile::Strict
+                self.engines
+                    .session_store
+                    .get_session_meta(thread_id.clone())
+                    .await
+                    .map_err(|error| session_store_read_error("turnsAround", &thread_id, error))?
+            };
+            if is_claude_id
+                || meta
+                    .as_ref()
+                    .is_some_and(|item| item.backend.eq_ignore_ascii_case("claude"))
+            {
+                self.engines.claude.project_session_store_turns(
+                    &thread_id,
+                    window.turns.iter_mut().map(|turn| &mut turn.payload),
+                );
+            } else if is_antigravity_id
+                || meta
+                    .as_ref()
+                    .is_some_and(|item| item.backend.eq_ignore_ascii_case("antigravity"))
+            {
+                let fallback_native_id = meta
+                    .as_ref()
+                    .map(|item| item.native_id.as_str())
+                    .unwrap_or("");
+                self.engines.antigravity.project_session_store_turns(
+                    &thread_id,
+                    fallback_native_id,
+                    window.turns.iter_mut().map(|turn| &mut turn.payload),
+                );
+            } else {
+                for turn in &mut window.turns {
+                    elves_protocol_types::public_sanitize::sanitize_public_turn(
+                        &mut turn.payload,
+                        elves_protocol_types::public_sanitize::SanitizeProfile::Strict,
+                    );
+                }
             }
-        };
-        for turn in &mut window.turns {
-            elves_protocol_types::public_sanitize::sanitize_public_turn(&mut turn.payload, profile);
         }
 
         Ok(json!({

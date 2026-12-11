@@ -38,7 +38,8 @@ pub use token_ledger::{
 pub use turn_store::{
     DeleteSessionReport, SessionMeta, StoredTurn, TurnIndexEntry, TurnWindow, UpsertTurnOptions,
     UpsertTurnReceipt, delete_session, get_session_meta, hydrate_output, list_user_index,
-    query_turns_around, query_turns_around_id, upsert_session_meta, upsert_turn,
+    query_turns_around, query_turns_around_id, update_existing_session_meta, upsert_session_meta,
+    upsert_turn,
 };
 
 /// 独立持有一个已配置 SQLite WAL 连接的会话存储门面。
@@ -101,6 +102,10 @@ impl SessionStore {
 
     pub fn upsert_session_meta(&self, meta: &SessionMeta) -> anyhow::Result<()> {
         upsert_session_meta(&self.conn, meta)
+    }
+
+    pub fn update_existing_session_meta(&self, meta: &SessionMeta) -> anyhow::Result<bool> {
+        update_existing_session_meta(&self.conn, meta)
     }
 
     pub fn get_session_meta(&self, session_id: &str) -> anyhow::Result<Option<SessionMeta>> {

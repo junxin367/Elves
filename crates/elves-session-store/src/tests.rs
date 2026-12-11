@@ -93,6 +93,12 @@ fn schema_init_is_idempotent_and_enables_wal_on_disk() {
         .expect("读取 foreign_keys 失败");
     assert_eq!(fk_enabled, 1);
 
+    let busy_timeout: i64 = store
+        .connection()
+        .query_row("PRAGMA busy_timeout;", [], |row| row.get(0))
+        .expect("读取 busy_timeout 失败");
+    assert_eq!(busy_timeout, 5000);
+
     // 重复初始化（包括在外部显式事务内嵌套初始化）必须幂等成功。
     init_schema(store.connection()).expect("重复 init_schema 应幂等成功");
     store
@@ -1978,4 +1984,462 @@ fn legacy_import_parses_agy_acp_usage_and_blocks_false_complete_on_incomplete_ga
         .expect("清除顶层缺口投影失败");
     assert_eq!(proj_top_healed.total.total_tokens, 150);
     assert_eq!(proj_top_healed.coverage, CoverageStatus::Complete);
+}
+
+#[test]
+fn query_turns_around_uses_wal_readonly_snapshot_and_handles_nested_tx() {
+    let dir = tempdir().expect("创建临时目录失败");
+    let db_path = dir.path().join("wal-snapshot.db");
+    let writer = SessionStore::open(&db_path).expect("打开写库失败");
+    let sid = "sess-wal-snap";
+
+    writer
+        .upsert_session_meta(&make_meta(sid, None))
+        .expect("写入 meta 失败");
+    for seq in 0..4_i64 {
+        writer
+            .upsert_turn(
+                sid,
+                seq,
+                &make_turn(&format!("t-{seq}"), &format!("提问 {seq}"), "ok"),
+                1_700_000_000_000 + seq * 1000,
+            )
+            .expect("写入轮次失败");
+    }
+
+    let reader = Connection::open_with_flags(
+        &db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .expect("打开独立只读连接失败");
+    reader
+        .execute_batch("PRAGMA busy_timeout = 5000; PRAGMA query_only = ON;")
+        .expect("配置只读连接失败");
+
+    // 1. 独立只读连接上直接执行 query_turns_around / query_turns_around_id，退出后必须自动释放事务恢复 autocommit。
+    let win = crate::query_turns_around(&reader, sid, 1, 1, 1).expect("只读窗口查询失败");
+    assert!(reader.is_autocommit(), "只读快照查询结束后必须释放事务");
+    assert_eq!(win.total_turns, 4);
+    assert_eq!(win.anchor_turn_seq, Some(1));
+    assert!(win.has_older);
+    assert!(win.has_newer);
+
+    let win_by_id = crate::query_turns_around_id(&reader, sid, "t-2", 1, 1)
+        .expect("按 id 只读查询失败")
+        .expect("t-2 应命中");
+    assert!(reader.is_autocommit(), "按 id 只读快照查询结束后必须释放事务");
+    assert_eq!(win_by_id.total_turns, 4);
+    assert_eq!(win_by_id.anchor_turn_seq, Some(2));
+
+    // 2. 在外层显式只读快照事务中嵌套调用：即使写连接并发删除了整会话，同一 WAL 快照仍能读取一致窗口，不报错不撕裂。
+    reader
+        .execute_batch("BEGIN DEFERRED;")
+        .expect("开启外层只读事务失败");
+    let snap_before = crate::query_turns_around(&reader, sid, 2, 1, 1)
+        .expect("外层事务内首查应复用快照");
+    assert_eq!(snap_before.total_turns, 4);
+    // 写连接并发彻底删除该会话。
+    writer.delete_session(sid).expect("并发删除会话失败");
+    let snap_after_delete = crate::query_turns_around_id(&reader, sid, "t-2", 1, 1)
+        .expect("同一 WAL 只读快照下并发删除后仍应读到一致旧快照")
+        .expect("旧快照中 t-2 仍可见");
+    assert_eq!(snap_after_delete.total_turns, 4);
+    assert_eq!(snap_after_delete.turns.len(), 3);
+    reader
+        .execute_batch("ROLLBACK;")
+        .expect("释放外层只读事务失败");
+    assert!(reader.is_autocommit());
+
+    // 3. 释放旧快照后再次查询已删空会话：必须干净返回空窗口 / None，绝不返回 Err。
+    let empty_win = crate::query_turns_around(&reader, sid, 2, 1, 1)
+        .expect("已删空会话查询必须干净返回空窗口而非报错");
+    assert_eq!(empty_win.total_turns, 0);
+    assert_eq!(empty_win.anchor_turn_seq, None);
+    assert!(empty_win.turns.is_empty());
+    assert!(!empty_win.has_older);
+    assert!(!empty_win.has_newer);
+    assert_eq!(
+        crate::query_turns_around_id(&reader, sid, "t-2", 1, 1)
+            .expect("已删空会话按 id 查询应返回 Ok(None)"),
+        None
+    );
+}
+
+#[test]
+fn update_existing_session_meta_preserves_counts_and_skips_missing() {
+    let store = SessionStore::open_in_memory().expect("打开内存库失败");
+    let sid = "sess-meta-update";
+
+    // 未导入会话调用 update_existing_session_meta 必须返回 Ok(false) 且绝不插入空壳。
+    let missing_meta = make_meta(sid, None);
+    assert!(
+        !store
+            .update_existing_session_meta(&missing_meta)
+            .expect("更新不存在会话失败"),
+        "未入库会话不得插入空壳 session_meta"
+    );
+    assert_eq!(
+        store.get_session_meta(sid).expect("查询 meta 失败"),
+        None
+    );
+
+    // 导入 2 轮会话后，仅更新 title / native_id / updated_at_ms，必须保留 turn_count=2 与 legacy_source_mtime_ms。
+    let mut initial_meta = make_meta(sid, Some(1_700_000_005_000));
+    initial_meta.title = "原始标题".into();
+    initial_meta.updated_at_ms = 1_700_000_010_000;
+    let payload = json!({
+        "turns": [
+            make_turn("t0", "问题一", "ok"),
+            make_turn("t1", "问题二", "ok")
+        ]
+    });
+    store
+        .import_legacy_session_json(&initial_meta, &payload)
+        .expect("导入失败");
+
+    let mut renamed = SessionMeta::new(
+        sid,
+        "codex",
+        "codex:wsl",
+        "native-rebound-id",
+        "重命名后的新标题",
+        1_700_000_000_000,
+        1_700_000_020_000,
+    );
+    // 故意留 turn_count=0 和 legacy_source_mtime_ms=None，验证绝不覆写库中既有值。
+    assert!(
+        store
+            .update_existing_session_meta(&renamed)
+            .expect("更新已有会话元数据失败")
+    );
+    let stored = store
+        .get_session_meta(sid)
+        .expect("查询更新后 meta 失败")
+        .expect("meta 应存在");
+    assert_eq!(stored.title, "重命名后的新标题");
+    assert_eq!(stored.native_id, "native-rebound-id");
+    assert_eq!(stored.instance_id, "codex:wsl");
+    assert_eq!(stored.updated_at_ms, 1_700_000_020_000);
+    assert_eq!(stored.turn_count, 2, "必须保留既有 turn_count");
+    assert_eq!(
+        stored.legacy_source_mtime_ms,
+        Some(1_700_000_005_000),
+        "必须保留既有 legacy_source_mtime_ms"
+    );
+
+    // 较旧的 updated_at_ms 不应倒退时间戳。
+    renamed.updated_at_ms = 1_700_000_015_000;
+    renamed.title = "再次改名".into();
+    assert!(
+        store
+            .update_existing_session_meta(&renamed)
+            .expect("再次更新失败")
+    );
+    let stored_again = store
+        .get_session_meta(sid)
+        .expect("查询 meta 失败")
+        .expect("meta 应存在");
+    assert_eq!(stored_again.title, "再次改名");
+    assert_eq!(stored_again.updated_at_ms, 1_700_000_020_000);
+}
+
+#[test]
+fn legacy_import_records_missing_usage_gap_unless_marked_no_model_usage() {
+    let store = SessionStore::open_in_memory().expect("打开内存库失败");
+    let make_agy_meta = |sid: &str, mtime: i64| {
+        let mut meta = SessionMeta::new(
+            sid,
+            "antigravity",
+            "antigravity:local",
+            format!("native-{sid}"),
+            format!("AGY {sid}"),
+            1_700_000_000_000,
+            1_700_000_010_000,
+        );
+        meta.legacy_source_mtime_ms = Some(mtime);
+        meta
+    };
+
+    // 1. 第 0 轮完整，第 1 轮缺失 `_acpUsage` / `_metricsRequests` 且未标 `_agyNoModelUsage: true`：
+    //    必须写入缺口条目并输出 Partial，绝不输出伪 Complete。
+    let sid_missing = "agy-missing-turn-usage";
+    let missing_payload = json!({
+        "model": "gemini-3-pro",
+        "turns": [
+            {
+                "id": "t0",
+                "status": "completed",
+                "_acpUsage": {
+                    "inputTokens": 300,
+                    "uncachedInputTokens": 200,
+                    "cachedReadTokens": 100,
+                    "outputTokens": 50,
+                    "totalTokens": 350
+                },
+                "items": [{ "id": "u0", "type": "userMessage", "content": "有 usage 的第 0 轮" }]
+            },
+            {
+                "id": "t1",
+                "status": "completed",
+                "items": [{ "id": "u1", "type": "userMessage", "content": "缺 usage 的第 1 轮" }]
+            }
+        ]
+    });
+    import_legacy_session_json(
+        store.connection(),
+        &make_agy_meta(sid_missing, 1000),
+        &missing_payload,
+    )
+    .expect("导入缺 usage 会话失败");
+    let proj_missing = store
+        .project_token_usage(sid_missing)
+        .expect("投影缺 usage 会话失败");
+    assert_eq!(
+        proj_missing.coverage,
+        CoverageStatus::Partial,
+        "缺 usage 轮次未标 _agyNoModelUsage=true 时绝不得标为 Complete"
+    );
+    assert_eq!(proj_missing.total.total_tokens, 350);
+    assert_eq!(
+        proj_missing.latest_turn, None,
+        "最新活跃轮缺 usage 时 latest_turn 必须为 None"
+    );
+
+    // 2. 空数值对象 `_acpUsage: {}` 与 `_metricsRequests: { "empty": {} }` 同样必须记缺口阻断伪 Complete。
+    let sid_empty_obj = "agy-empty-usage-object";
+    let empty_obj_payload = json!({
+        "model": "gemini-3-pro",
+        "turns": [
+            {
+                "id": "t0",
+                "status": "completed",
+                "_acpUsage": {
+                    "inputTokens": 200,
+                    "uncachedInputTokens": 200,
+                    "outputTokens": 40,
+                    "totalTokens": 240
+                },
+                "items": [{ "id": "u0", "type": "userMessage", "content": "正常轮" }]
+            },
+            {
+                "id": "t1",
+                "status": "completed",
+                "_acpUsage": { "source": "transcript" },
+                "items": [{ "id": "u1", "type": "userMessage", "content": "空数值 _acpUsage 轮" }]
+            },
+            {
+                "id": "t2",
+                "status": "completed",
+                "_metricsRequests": { "r-empty": {} },
+                "items": [{ "id": "u2", "type": "userMessage", "content": "空数值 _metricsRequests 轮" }]
+            }
+        ]
+    });
+    import_legacy_session_json(
+        store.connection(),
+        &make_agy_meta(sid_empty_obj, 1000),
+        &empty_obj_payload,
+    )
+    .expect("导入空数值对象会话失败");
+    let proj_empty_obj = store
+        .project_token_usage(sid_empty_obj)
+        .expect("投影空数值对象会话失败");
+    assert_eq!(proj_empty_obj.coverage, CoverageStatus::Partial);
+    assert_eq!(proj_empty_obj.total.total_tokens, 240);
+
+    // 3. 显式标记 `_agyNoModelUsage: true` 的纯本地命令轮次不记缺口，整会话允许输出 Complete。
+    let sid_no_model = "agy-no-model-usage-allowed";
+    let no_model_payload = json!({
+        "model": "gemini-3-pro",
+        "turns": [
+            {
+                "id": "t0",
+                "status": "completed",
+                "_acpUsage": {
+                    "inputTokens": 300,
+                    "uncachedInputTokens": 300,
+                    "outputTokens": 60,
+                    "totalTokens": 360
+                },
+                "items": [{ "id": "u0", "type": "userMessage", "content": "正常模型轮" }]
+            },
+            {
+                "id": "t1",
+                "status": "completed",
+                "_agyNoModelUsage": true,
+                "items": [{ "id": "u1", "type": "userMessage", "content": "/help 本地命令" }]
+            }
+        ]
+    });
+    import_legacy_session_json(
+        store.connection(),
+        &make_agy_meta(sid_no_model, 1000),
+        &no_model_payload,
+    )
+    .expect("导入 _agyNoModelUsage 会话失败");
+    let proj_no_model = store
+        .project_token_usage(sid_no_model)
+        .expect("投影 _agyNoModelUsage 会话失败");
+    assert_eq!(
+        proj_no_model.coverage,
+        CoverageStatus::Complete,
+        "显式标记 _agyNoModelUsage=true 的轮次不应制造伪缺口"
+    );
+    assert_eq!(proj_no_model.total.total_tokens, 360);
+
+    // 4. 此前缺 usage 的同轮（t1）晚到补齐 `_metricsRequests` 后，活跃缺口自动清理并恢复 Complete。
+    let healed_payload = json!({
+        "model": "gemini-3-pro",
+        "turns": [
+            missing_payload["turns"][0].clone(),
+            {
+                "id": "t1",
+                "status": "completed",
+                "_metricsRequests": {
+                    "req-t1": { "inputTokens": 150, "outputTokens": 50, "totalTokens": 200 }
+                },
+                "items": [{ "id": "u1", "type": "userMessage", "content": "晚到补齐的第 1 轮" }]
+            }
+        ]
+    });
+    import_legacy_session_json(
+        store.connection(),
+        &make_agy_meta(sid_missing, 2000),
+        &healed_payload,
+    )
+    .expect("同轮晚到补齐重导失败");
+    let proj_healed = store
+        .project_token_usage(sid_missing)
+        .expect("补齐后投影失败");
+    assert_eq!(
+        proj_healed.coverage,
+        CoverageStatus::Complete,
+        "同轮晚到补齐完整细粒度 usage 后应清除活跃缺口恢复 Complete"
+    );
+    assert_eq!(proj_healed.total.total_tokens, 550);
+    assert_eq!(
+        proj_healed
+            .latest_turn
+            .expect("补齐后应有 latest_turn")
+            .total_tokens,
+        200
+    );
+}
+
+#[test]
+fn legacy_import_spent_requests_preserves_active_turn_attribution_and_max_usage() {
+    let store = SessionStore::open_in_memory().expect("打开内存库失败");
+    let sid = "claude-spent-overlap-active";
+
+    // 1. 活跃轮 `_metricsRequests` 与顶层 `spentRequests` / 前置 `_metricsRetired` 含相同 `req_id`：
+    //    - 顶层 `spentRequests` 带较小旧快照（400+100）绝不得覆写活跃轮（1000+300），更不得把 turn_seq/active_branch 抹成 (None, false)；
+    //    - 前置 `_metricsRetired` 带更大 output（450）时，须按分项 max() 保留消费（input=1000, output=450, total=1450）且仍归属活跃轮 0。
+    let payload = json!({
+        "model": "claude-sonnet-4-5",
+        "spentRequests": {
+            "req-shared": {
+                "inputTokens": 400,
+                "outputTokens": 100,
+                "cachedInputTokens": 50
+            },
+            "req-only-retired": {
+                "inputTokens": 200,
+                "outputTokens": 50
+            }
+        },
+        "turns": [
+            {
+                "_metricsRetired": true,
+                "_metricsRequests": {
+                    "req-shared": {
+                        "inputTokens": 900,
+                        "outputTokens": 450,
+                        "cachedInputTokens": 120
+                    }
+                }
+            },
+            {
+                "id": "turn-0",
+                "status": "completed",
+                "items": [{ "id": "u0", "type": "userMessage", "content": "活跃轮提问" }],
+                "_metricsRequests": {
+                    "req-shared": {
+                        "inputTokens": 1000,
+                        "outputTokens": 300,
+                        "cachedInputTokens": 80
+                    }
+                }
+            }
+        ]
+    });
+    let mut meta = make_meta(sid, Some(1_700_000_010_000));
+    meta.backend = "claude".into();
+    import_legacy_session_json(store.connection(), &meta, &payload).expect("导入重叠请求会话失败");
+
+    let entries = store.list_token_entries(sid).expect("读取账本失败");
+    let shared = entries
+        .iter()
+        .find(|e| e.entry_id == "legacy-req-req-shared")
+        .expect("应存在共享 req-shared 条目");
+    assert_eq!(
+        shared.turn_seq,
+        Some(0),
+        "顶层 spentRequests 严禁覆盖活跃轮 turn_seq 归属"
+    );
+    assert!(
+        shared.active_branch,
+        "顶层 spentRequests 严禁将活跃轮条目降级为 active_branch=false"
+    );
+    assert_eq!(shared.input_tokens, 1000, "应按 max() 保留较大 input_tokens");
+    assert_eq!(shared.output_tokens, 450, "应按 max() 保留较大 output_tokens");
+    assert_eq!(
+        shared.cached_input_tokens, 120,
+        "应按 max() 保留较大 cached_input_tokens"
+    );
+    assert_eq!(shared.total_tokens, 1450);
+
+    let retired = entries
+        .iter()
+        .find(|e| e.entry_id == "legacy-req-req-only-retired")
+        .expect("应存在纯退役 req-only-retired 条目");
+    assert_eq!(retired.turn_seq, None);
+    assert!(!retired.active_branch);
+
+    let proj = store.project_token_usage(sid).expect("投影失败");
+    assert_eq!(proj.coverage, CoverageStatus::Complete);
+    assert_eq!(proj.total.total_tokens, 1450 + 250);
+    assert_eq!(
+        proj.latest_turn
+            .expect("活跃轮归属被保留后 latest_turn 不得丢账")
+            .total_tokens,
+        1450
+    );
+
+    // 2. 验证批量多轮导入（60 轮）在跳过中间 COUNT(*) 后循环末一次性精准回写 turn_count。
+    let batch_sid = "batch-import-60-turns";
+    let batch_turns: Vec<Value> = (0..60_i64)
+        .map(|seq| {
+            json!({
+                "id": format!("bt-{seq}"),
+                "status": "completed",
+                "items": [{ "id": format!("bu-{seq}"), "type": "userMessage", "content": format!("第 {seq} 轮") }],
+                "usage": { "inputTokens": 10, "outputTokens": 5, "totalTokens": 15 }
+            })
+        })
+        .collect();
+    let batch_report = import_legacy_session_json(
+        store.connection(),
+        &make_meta(batch_sid, Some(1_700_000_050_000)),
+        &json!({ "turns": batch_turns }),
+    )
+    .expect("批量导入 60 轮失败");
+    assert_eq!(batch_report.imported_turns, 60);
+    let batch_meta = store
+        .get_session_meta(batch_sid)
+        .expect("读取批量元数据失败")
+        .expect("批量元数据应存在");
+    assert_eq!(batch_meta.turn_count, 60);
+    let batch_proj = store.project_token_usage(batch_sid).expect("批量投影失败");
+    assert_eq!(batch_proj.coverage, CoverageStatus::Complete);
+    assert_eq!(batch_proj.total.total_tokens, 60 * 15);
 }

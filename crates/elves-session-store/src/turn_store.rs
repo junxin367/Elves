@@ -8,7 +8,7 @@
 
 use anyhow::{Context, ensure};
 use elves_protocol_types::TurnRef;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashSet;
@@ -205,6 +205,42 @@ pub fn upsert_session_meta(conn: &Connection, meta: &SessionMeta) -> anyhow::Res
     Ok(())
 }
 
+/// 仅在 `session_meta` 已存在时同步更新元数据字段（保留既有 `turn_count` 与 `legacy_source_mtime_ms`）。
+///
+/// 返回 `Ok(true)` 表示命中并更新了既有记录，`Ok(false)` 表示该会话尚未导入/镜像入库
+/// （绝不插入空壳 `session_meta` 阻断后续冷会话惰性导入）。
+pub fn update_existing_session_meta(conn: &Connection, meta: &SessionMeta) -> anyhow::Result<bool> {
+    ensure!(!meta.session_id.trim().is_empty(), "session_id 不能为空");
+    let changed = conn
+        .execute(
+            "UPDATE session_meta
+             SET backend = ?2,
+                 instance_id = ?3,
+                 native_id = ?4,
+                 title = ?5,
+                 created_at_ms = ?6,
+                 updated_at_ms = MAX(updated_at_ms, ?7),
+                 schema_version = ?8
+             WHERE session_id = ?1",
+            params![
+                meta.session_id,
+                meta.backend,
+                meta.instance_id,
+                meta.native_id,
+                meta.title,
+                meta.created_at_ms,
+                meta.updated_at_ms,
+                if meta.schema_version > 0 {
+                    meta.schema_version
+                } else {
+                    SCHEMA_VERSION
+                },
+            ],
+        )
+        .with_context(|| format!("更新既有会话元数据失败：{}", meta.session_id))?;
+    Ok(changed > 0)
+}
+
 /// 读取指定会话的元数据。
 pub fn get_session_meta(
     conn: &Connection,
@@ -235,13 +271,36 @@ pub fn get_session_meta(
     .with_context(|| format!("查询会话元数据失败：{session_id}"))
 }
 
-/// O(1) 单轮增量写入/覆写更新：自动压缩拆离大输出、清理同轮孤儿 Blob 并同步轻索引。
+/// O(1) 单轮增量写入/覆写更新：自动压缩拆离大输出、清理同轮孤儿 Blob 并同步轻索引与 `session_meta.turn_count`。
 pub fn upsert_turn(
     conn: &Connection,
     session_id: &str,
     turn_seq: i64,
     turn_payload: &Value,
     options: &UpsertTurnOptions,
+) -> anyhow::Result<UpsertTurnReceipt> {
+    upsert_turn_inner(conn, session_id, turn_seq, turn_payload, options, true)
+}
+
+/// 批量导入内部辅助：写入单轮正文、大输出 Blob 与轻索引，跳过中间 `SELECT COUNT(*)` 统计，
+/// 由批量调用方在循环末一次性回写 `session_meta.turn_count`，消除 O(N²) 索引扫描。
+pub(crate) fn upsert_turn_without_meta_count(
+    conn: &Connection,
+    session_id: &str,
+    turn_seq: i64,
+    turn_payload: &Value,
+    options: &UpsertTurnOptions,
+) -> anyhow::Result<UpsertTurnReceipt> {
+    upsert_turn_inner(conn, session_id, turn_seq, turn_payload, options, false)
+}
+
+fn upsert_turn_inner(
+    conn: &Connection,
+    session_id: &str,
+    turn_seq: i64,
+    turn_payload: &Value,
+    options: &UpsertTurnOptions,
+    sync_meta_turn_count: bool,
 ) -> anyhow::Result<UpsertTurnReceipt> {
     ensure!(!session_id.trim().is_empty(), "session_id 不能为空");
     ensure!(turn_seq >= 0, "turn_seq 必须为非负整数");
@@ -371,14 +430,16 @@ pub fn upsert_turn(
             format!("写入 session_turn_index 失败：session={session_id}, seq={turn_seq}")
         })?;
 
-        // 若 session_meta 已存在，同步刷新 turn_count 与 updated_at_ms。
-        tx.execute(
-            "UPDATE session_meta
-             SET turn_count = (SELECT COUNT(*) FROM session_turns WHERE session_id = ?1),
-                 updated_at_ms = MAX(updated_at_ms, ?2)
-             WHERE session_id = ?1",
-            params![session_id, options.updated_at_ms],
-        )?;
+        if sync_meta_turn_count {
+            // 若 session_meta 已存在，同步刷新 turn_count 与 updated_at_ms。
+            tx.execute(
+                "UPDATE session_meta
+                 SET turn_count = (SELECT COUNT(*) FROM session_turns WHERE session_id = ?1),
+                     updated_at_ms = MAX(updated_at_ms, ?2)
+                 WHERE session_id = ?1",
+                params![session_id, options.updated_at_ms],
+            )?;
+        }
 
         Ok(UpsertTurnReceipt {
             turn_seq,
@@ -475,14 +536,55 @@ pub fn list_user_index(conn: &Connection, session_id: &str) -> anyhow::Result<Ve
         .with_context(|| format!("读取轻用户消息目录失败：{session_id}"))
 }
 
+/// 在给定连接上固定单一 WAL 只读快照事务，保证多条 `SELECT` 读取同一逻辑快照；
+/// 若外部调用方已处于显式事务中则直接复用外层快照，避免嵌套 `BEGIN` 报错。
+fn with_readonly_snapshot<T, F>(conn: &Connection, f: F) -> anyhow::Result<T>
+where
+    F: FnOnce(&Connection) -> anyhow::Result<T>,
+{
+    if !conn.is_autocommit() {
+        return f(conn);
+    }
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Deferred)
+        .context("开启 SQLite WAL 只读快照事务失败")?;
+    let result = f(&tx);
+    // 只读快照在退出时自动 ROLLBACK 释放 WAL 读标记，既不写盘也完全兼容 `PRAGMA query_only = ON`。
+    drop(tx);
+    result
+}
+
+fn empty_turn_window(session_id: &str) -> TurnWindow {
+    TurnWindow {
+        session_id: session_id.to_owned(),
+        anchor_turn_seq: None,
+        turns: Vec::new(),
+        has_older: false,
+        has_newer: false,
+        total_turns: 0,
+    }
+}
+
 /// 原生 SQL 双向窗口定位：围绕 `anchor_turn_seq` 取前 `before` 条 + 锚点 + 后 `after` 条轻量轮次。
 ///
 /// 边界语义：
-/// - 会话无轮次时返回空窗口（`anchor_turn_seq = None`, `has_older = false`, `has_newer = false`）；
+/// - 全部多条 `SELECT` 包裹在单一 WAL 只读快照事务中，消除并发删/改/追加引发的快照撕裂与锚点失联；
+/// - 读快照中会话无轮次或已被删空时干净返回空窗口（`anchor_turn_seq = None`, `has_older = false`, `has_newer = false`）；
 /// - `anchor_turn_seq` 不存在（稀疏序号或越界）时，优先收敛到 `<= anchor_turn_seq` 的最大序号，
 ///   若所有轮次都大于 `anchor_turn_seq` 则收敛到最小序号；
 /// - 使用 `LIMIT (n + 1)` 探测法精确计算 `has_older` / `has_newer`，天然支持稀疏 `turn_seq` 且不扫描 Blob 表。
 pub fn query_turns_around(
+    conn: &Connection,
+    session_id: &str,
+    anchor_turn_seq: i64,
+    before: usize,
+    after: usize,
+) -> anyhow::Result<TurnWindow> {
+    with_readonly_snapshot(conn, |tx| {
+        query_turns_around_in_snapshot(tx, session_id, anchor_turn_seq, before, after)
+    })
+}
+
+fn query_turns_around_in_snapshot(
     conn: &Connection,
     session_id: &str,
     anchor_turn_seq: i64,
@@ -495,17 +597,10 @@ pub fn query_turns_around(
         |row| row.get(0),
     )?;
     if total_turns == 0 {
-        return Ok(TurnWindow {
-            session_id: session_id.to_owned(),
-            anchor_turn_seq: None,
-            turns: Vec::new(),
-            has_older: false,
-            has_newer: false,
-            total_turns: 0,
-        });
+        return Ok(empty_turn_window(session_id));
     }
 
-    let resolved_anchor: i64 = conn
+    let resolved_anchor: Option<i64> = match conn
         .query_row(
             "SELECT turn_seq FROM session_turns
              WHERE session_id = ?1 AND turn_seq <= ?2
@@ -515,8 +610,10 @@ pub fn query_turns_around(
             |row| row.get(0),
         )
         .optional()?
-        .or_else(|| {
-            conn.query_row(
+    {
+        Some(seq) => Some(seq),
+        None => conn
+            .query_row(
                 "SELECT turn_seq FROM session_turns
                  WHERE session_id = ?1
                  ORDER BY turn_seq ASC
@@ -524,11 +621,11 @@ pub fn query_turns_around(
                 params![session_id],
                 |row| row.get(0),
             )
-            .optional()
-            .ok()
-            .flatten()
-        })
-        .context("无法解析会话窗口锚点轮次")?;
+            .optional()?,
+    };
+    let Some(resolved_anchor) = resolved_anchor else {
+        return Ok(empty_turn_window(session_id));
+    };
 
     let older_limit = i64::try_from(before.saturating_add(1)).unwrap_or(i64::MAX);
     let mut older_stmt = conn.prepare(
@@ -590,7 +687,8 @@ pub fn query_turns_around(
     })
 }
 
-/// 按 `turn_id` 双向窗口定位：若目标 `turn_id` 不存在，返回 `Ok(None)`。
+/// 按 `turn_id` 双向窗口定位：在单一 WAL 只读快照内完成 `turn_id -> turn_seq` 解析与窗口查询，
+/// 若目标 `turn_id` 不存在，返回 `Ok(None)`。
 pub fn query_turns_around_id(
     conn: &Connection,
     session_id: &str,
@@ -598,34 +696,36 @@ pub fn query_turns_around_id(
     before: usize,
     after: usize,
 ) -> anyhow::Result<Option<TurnWindow>> {
-    let turn_seq: Option<i64> = conn
-        .query_row(
-            "SELECT turn_seq FROM session_turn_index
-             WHERE session_id = ?1 AND turn_id = ?2
-             ORDER BY turn_seq ASC
-             LIMIT 1",
-            params![session_id, turn_id],
-            |row| row.get(0),
-        )
-        .optional()?
-        .or_else(|| {
-            conn.query_row(
-                "SELECT turn_seq FROM session_turns
+    with_readonly_snapshot(conn, |tx| {
+        let turn_seq: Option<i64> = match tx
+            .query_row(
+                "SELECT turn_seq FROM session_turn_index
                  WHERE session_id = ?1 AND turn_id = ?2
                  ORDER BY turn_seq ASC
                  LIMIT 1",
                 params![session_id, turn_id],
                 |row| row.get(0),
             )
-            .optional()
-            .ok()
-            .flatten()
-        });
+            .optional()?
+        {
+            Some(seq) => Some(seq),
+            None => tx
+                .query_row(
+                    "SELECT turn_seq FROM session_turns
+                     WHERE session_id = ?1 AND turn_id = ?2
+                     ORDER BY turn_seq ASC
+                     LIMIT 1",
+                    params![session_id, turn_id],
+                    |row| row.get(0),
+                )
+                .optional()?,
+        };
 
-    let Some(anchor_seq) = turn_seq else {
-        return Ok(None);
-    };
-    query_turns_around(conn, session_id, anchor_seq, before, after).map(Some)
+        let Some(anchor_seq) = turn_seq else {
+            return Ok(None);
+        };
+        query_turns_around_in_snapshot(tx, session_id, anchor_seq, before, after).map(Some)
+    })
 }
 
 /// 事务级联清理指定会话在全部 5 张规范化表中的所有数据。

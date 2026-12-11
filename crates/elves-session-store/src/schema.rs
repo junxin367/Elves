@@ -26,15 +26,17 @@ pub const REQUIRED_TABLES: [&str; 5] = [
     "session_token_ledger",
 ];
 
-/// 为独立打开的会话存储连接应用标准 SQLite WAL / 外键 / 忙等待 PRAGMA。
+/// 为独立打开的会话存储连接应用标准 SQLite 忙等待 / WAL / 外键 PRAGMA。
 ///
+/// 必须先设置 `busy_timeout` 再切 `journal_mode = WAL`，避免并发打开磁盘库时
+/// 尚未启用忙等待就因写锁竞争立刻触发 `SQLITE_BUSY`。
 /// 对内存数据库（`:memory:`），SQLite 会自动保持 `memory` 日志模式且其余 PRAGMA 正常生效。
 pub fn configure_connection(conn: &Connection) -> anyhow::Result<()> {
     conn.execute_batch(
-        "PRAGMA journal_mode = WAL;
+        "PRAGMA busy_timeout = 5000;
+         PRAGMA journal_mode = WAL;
          PRAGMA synchronous = NORMAL;
-         PRAGMA foreign_keys = ON;
-         PRAGMA busy_timeout = 5000;",
+         PRAGMA foreign_keys = ON;",
     )
     .context("配置会话存储 SQLite WAL/PRAGMA 失败")
 }
