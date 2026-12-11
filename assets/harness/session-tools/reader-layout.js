@@ -1,4 +1,19 @@
-import { MOTION_ENTER_FALLBACK_MS, MOTION_EXIT_FALLBACK_MS } from "../ui/motion.js";
+import * as motionModule from "../ui/motion.js";
+import {
+  applyConversationGpuShift,
+  classifyPushTransition,
+  clearConversationGpuShift,
+  createRafCoalescer,
+} from "../ui/panel-push-motion.js";
+
+const MOTION_ENTER_MS = Number.isFinite(Number(motionModule?.MOTION_ENTER_MS)) ? Number(motionModule.MOTION_ENTER_MS) : 220;
+const MOTION_EXIT_MS = Number.isFinite(Number(motionModule?.MOTION_EXIT_MS)) ? Number(motionModule.MOTION_EXIT_MS) : 165;
+const MOTION_ENTER_FALLBACK_MS = Number.isFinite(Number(motionModule?.MOTION_ENTER_FALLBACK_MS))
+  ? Number(motionModule.MOTION_ENTER_FALLBACK_MS)
+  : 280;
+const MOTION_EXIT_FALLBACK_MS = Number.isFinite(Number(motionModule?.MOTION_EXIT_FALLBACK_MS))
+  ? Number(motionModule.MOTION_EXIT_FALLBACK_MS)
+  : 205;
 
 // PC 右侧标签面板布局与推栏动效控制器：
 // 管理显式动效状态机（motionPhase: "idle-closed" | "entering" | "idle-open" | "closing"）、
@@ -34,6 +49,7 @@ export function createReaderLayout({
   // 显式 PC 推栏动效状态机：idle-closed | entering | idle-open | closing
   let motionPhase = "idle-closed";
   let readerMotion = null;
+  let gpuShiftToken = null;
   let drag = null;
   const transientClassCleanups = typeof WeakMap === "function" ? new WeakMap() : null;
 
@@ -45,8 +61,9 @@ export function createReaderLayout({
   } catch {}
 
   function widthBounds() {
-    const sidebar = workspace.querySelector(":scope > .sidebar");
-    const available = workspace.clientWidth - (sidebar?.getBoundingClientRect().width || 0);
+    // 严格按布局状态类与轨道变量读取侧栏占用宽度，绝不读取处于 scale(0.96) 或 position:absolute 退场中的 sidebar.getBoundingClientRect().width。
+    const sidebarState = readDesktopSidebarState();
+    const available = workspace.clientWidth - (sidebarState.open ? sidebarState.width : 0);
     // 桌面标签面板至少 320px，供新标签入口排两列；拖动、键盘与恢复均用同一下限。
     // 空间充足时给主会话留 360px，不足时面板停在下限，主会话使用剩余宽度。
     const minimum = 320;
@@ -71,6 +88,35 @@ export function createReaderLayout({
       }
       return next;
     });
+  }
+
+  // PC 左侧会话栏展开/收起时由 shell.js 同帧调用，按最新 widthBounds() 重新钳制或恢复右侧面板宽度：
+  // - 仅在桌面端、存在有效上下文且 workspace.clientWidth > 0 时生效；
+  // - 右栏展开时将宽度收敛至 clamp(偏好宽, minimum, maximum)，守住主会话 360px 最小宽并在左栏折叠时无损恢复用户偏好宽；
+  // - 右栏未展开时仅刷新 separator 的 aria-valuemin / aria-valuemax 边界；
+  // - 绝不修改 preferredWidth / currentContext.width 持久化偏好，绝不中断在途 readerMotion 或误清左栏 GPU shift。
+  function syncBoundsForSidebarChange({ preserveHost = false } = {}) {
+    if (!desktop() || !(workspace.clientWidth > 0)) return null;
+    const currentContext = getCurrentContext();
+    if (!currentContext) return null;
+    const { minimum, maximum } = widthBounds();
+    const targetWidth = drag ? drag.current : (currentContext.width ?? preferredWidth);
+    const clampedWidth = Math.round(Math.max(minimum, Math.min(maximum, targetWidth)));
+    const expanded = currentContext.expanded === true;
+    const applyBounds = () => {
+      separator.setAttribute("aria-valuemin", String(minimum));
+      separator.setAttribute("aria-valuemax", String(maximum));
+      if (!expanded) return clampedWidth;
+      if (drag) drag.current = clampedWidth;
+      workspace.style.setProperty("--workspace-reader-width", `${clampedWidth}px`);
+      separator.setAttribute("aria-valuenow", String(clampedWidth));
+      separator.setAttribute("aria-valuetext", `${clampedWidth} 像素`);
+      return clampedWidth;
+    };
+    if (expanded && preserveHost) {
+      return preserveHostWidth(applyBounds);
+    }
+    return applyBounds();
   }
 
   // 用户确认（2026-12-09 PC 标签动效方案 A）：仅在桌面端且支持动画、非减少动效时播放平滑推栏，
@@ -128,20 +174,104 @@ export function createReaderLayout({
     if (hadFocus && !toggle.hidden && !toggle.disabled) toggle.focus({ preventScroll: true });
   }
 
-  function finishReaderMotion({ completeExit = false, releaseHostAnchor = true, restoreToggleHost = true, clearMotionClasses = true, settleLayout = false } = {}) {
+  function getConversationElement() {
+    return workspace.querySelector?.(":scope > .conversation") || null;
+  }
+
+  function readCssPx(element, prop, fallback) {
+    const inlineRaw = element?.style?.getPropertyValue?.(prop) ?? element?.style?.values?.get?.(prop);
+    const inlineNum = Number.parseFloat(inlineRaw);
+    if (Number.isFinite(inlineNum) && inlineNum > 0) return inlineNum;
+    const computedRaw = typeof window !== "undefined"
+      ? window.getComputedStyle?.(element)?.getPropertyValue?.(prop)
+      : "";
+    const computedNum = Number.parseFloat(computedRaw);
+    return Number.isFinite(computedNum) && computedNum > 0 ? computedNum : fallback;
+  }
+
+  function readDesktopSidebarState() {
+    const isSessionWindow = typeof document !== "undefined"
+      && document?.documentElement?.dataset?.sessionWindow === "true";
+    const sidebarEl = workspace.querySelector?.(":scope > .sidebar") || null;
+    const sidebarComputedDisplay = sidebarEl && typeof window !== "undefined"
+      ? window.getComputedStyle?.(sidebarEl)?.display
+      : "";
+    const sidebarHidden = !sidebarEl
+      || sidebarEl.hidden === true
+      || sidebarEl.style?.display === "none"
+      || sidebarEl.style?.getPropertyValue?.("display") === "none"
+      || sidebarComputedDisplay === "none";
+    if (isSessionWindow
+        || sidebarHidden
+        || workspace.classList.contains("sidebar-collapsed")
+        || workspace.classList.contains("related-session-view")) {
+      return { open: false, width: 0, trackWidth: 280 };
+    }
+    const trackWidth = readCssPx(workspace, "--sidebar-layout-width", 280);
+    return {
+      open: true,
+      width: trackWidth,
+      trackWidth,
+    };
+  }
+
+  function readCurrentReaderWidth() {
+    const fromStyle = readCssPx(workspace, "--workspace-reader-width", NaN);
+    if (Number.isFinite(fromStyle) && fromStyle > 0) return fromStyle;
+    const fromAria = Number(separator.getAttribute?.("aria-valuenow"));
+    if (Number.isFinite(fromAria) && fromAria > 0) return fromAria;
+    return getCurrentContext()?.width ?? preferredWidth;
+  }
+
+  function planReaderPush(opening, readerWidth) {
+    const hostWidth = workspace.clientWidth || workspace.getBoundingClientRect?.().width || 0;
+    const viewportWidth = typeof window !== "undefined" && window.innerWidth > 0 ? window.innerWidth : hostWidth;
+    const sidebarState = readDesktopSidebarState();
+    const maxContentWidth = readCssPx(workspace, "--conversation-max-width", 950);
+    const minEdgePadding = readCssPx(workspace, "--layout-content-gutter", 24);
+    return classifyPushTransition({
+      hostWidth,
+      viewportWidth,
+      sidebarOpenBefore: sidebarState.open,
+      sidebarOpenAfter: sidebarState.open,
+      readerOpenBefore: !opening,
+      readerOpenAfter: opening,
+      sidebarWidth: sidebarState.trackWidth,
+      readerWidth,
+      maxContentWidth,
+      minEdgePadding,
+    });
+  }
+
+  function finishReaderMotion({
+    completeExit = false,
+    restoreToggleHost = true,
+    clearMotionClasses = true,
+    clearGpuShift = true,
+    forceClearGpuShift = false,
+    settleLayout = false,
+  } = {}) {
     const active = readerMotion;
     if (active) {
       readerMotion = null;
       if (active.timer != null) clearTimeout(active.timer);
       if (active.onTransitionEnd) {
-        workspace.removeEventListener?.("transitionend", active.onTransitionEnd);
+        dock.removeEventListener?.("transitionend", active.onTransitionEnd);
       }
     }
     if (clearMotionClasses) {
       workspace.classList.remove("workspace-reader-entering", "workspace-reader-closing");
     }
+    if (clearGpuShift) {
+      if (forceClearGpuShift) {
+        clearConversationGpuShift(getConversationElement(), { force: true });
+        gpuShiftToken = null;
+      } else if (gpuShiftToken != null) {
+        clearConversationGpuShift(getConversationElement(), { token: gpuShiftToken });
+        gpuShiftToken = null;
+      }
+    }
     unpinToggleForMotion();
-    if (releaseHostAnchor && active?.anchored && !drag) endHostWidthDrag(active.anchorToken);
     const shouldBeExpanded = desktop() && getCurrentContext()?.expanded === true;
     if (completeExit && !shouldBeExpanded) {
       dock.hidden = true;
@@ -149,7 +279,7 @@ export function createReaderLayout({
     }
     if (restoreToggleHost) placeToggleAtRest(shouldBeExpanded && !dock.hidden);
     motionPhase = shouldBeExpanded && !dock.hidden ? "idle-open" : "idle-closed";
-    // 在途推栏动画被中途打断（窗口缩放、折叠侧栏、切会话、拖拽调宽）时强制回流提交最终轨道宽度，消除残留半截过渡帧。
+    // 在途推栏动画被中途打断（窗口缩放、切会话、拖拽调宽）时强制回流提交最终轨道宽度，消除残留半截过渡帧。
     if (settleLayout && active) workspace.getBoundingClientRect?.();
   }
 
@@ -187,8 +317,18 @@ export function createReaderLayout({
     timer = setTimeout(cleanup, fallbackMs);
   }
 
+  const dragResizeCoalescer = createRafCoalescer(targetWidth => {
+    if (!drag) return;
+    drag.current = resize(targetWidth);
+  });
+
   function finishDrag(persist) {
     if (!drag) return;
+    if (persist) {
+      dragResizeCoalescer.flush();
+    } else {
+      dragResizeCoalescer.cancel();
+    }
     const previous = drag; drag = null;
     workspace.classList.remove("workspace-reader-resizing");
     if (separator.hasPointerCapture?.(previous.pointer)) separator.releasePointerCapture(previous.pointer);
@@ -227,12 +367,12 @@ export function createReaderLayout({
       beforeDesktopLayout?.();
 
       if (shouldAnimateEnter) {
-        const hadAnchor = Boolean(readerMotion?.anchored);
-        const existingAnchorToken = readerMotion?.anchorToken;
         const alreadyClosing = motionPhase === "closing";
         const pinRect = captureTogglePinRect();
-        // 反向打断关闭动画时暂留旧过渡类（clearMotionClasses: false），确保 resize() 读布局期间不断裂在途插值。
-        finishReaderMotion({ completeExit: false, releaseHostAnchor: false, restoreToggleHost: false, clearMotionClasses: false });
+        const conversation = getConversationElement();
+        // 反向打断关闭动画时暂留旧过渡类与 GPU shift（clearMotionClasses / clearGpuShift: false），
+        // 确保面板与主会话均从当前实时插值位置平滑衔接。
+        finishReaderMotion({ completeExit: false, restoreToggleHost: false, clearMotionClasses: false, clearGpuShift: false });
         dock.hidden = false; dock.inert = false;
         views.hidden = !tabs?.size; empty.hidden = !!tabs?.size;
         toggle.hidden = false;
@@ -251,24 +391,35 @@ export function createReaderLayout({
         }
         setDisplayedContext(currentContext);
         hideMobileOverlay?.();
-        resize();
+        const targetWidth = resize();
+        const pushPlan = planReaderPush(true, targetWidth);
         tablist.scrollLeft = currentContext.scrollLeft;
         workspace.classList.remove("workspace-reader-closing", "workspace-reader-open");
         workspace.classList.add("workspace-reader-entering");
-        if (!alreadyClosing) workspace.getBoundingClientRect?.();
-        const anchorToken = (!hadAnchor && !drag) ? beginHostWidthDrag() : existingAnchorToken;
+        if (!alreadyClosing) dock.getBoundingClientRect?.();
+        // 用户拍板（OPT-013 方案 A）：首帧一次性切换至终态三列宽，零逐帧网格与 padding 过渡；
+        // 路径 A1（未缩窄）仅对居中正文与输入子块施加纯 GPU FLIP 平移，路径 A2（缩窄）由外层 preserveHostWidth 执行单次滚动锚点校准。
         workspace.classList.add("workspace-reader-open");
+        if (pushPlan.mode === "gpu-shift" && conversation) {
+          gpuShiftToken = applyConversationGpuShift(conversation, pushPlan.shiftX, {
+            durationMs: MOTION_ENTER_MS,
+            easing: "var(--motion-ease-enter)",
+            previousToken: gpuShiftToken,
+          });
+        } else if (gpuShiftToken != null) {
+          clearConversationGpuShift(conversation, { token: gpuShiftToken });
+          gpuShiftToken = null;
+        }
         const onTransitionEnd = event => {
-          if (event?.target && event.target !== workspace) return;
-          if (event?.propertyName && event.propertyName !== "--workspace-reader-track" && event.propertyName !== "grid-template-columns") return;
+          if (event?.target && event.target !== dock) return;
+          if (event?.propertyName && event.propertyName !== "transform" && event.propertyName !== "opacity") return;
           finishReaderMotion({ completeExit: false });
         };
-        workspace.addEventListener?.("transitionend", onTransitionEnd);
+        dock.addEventListener?.("transitionend", onTransitionEnd);
         motionPhase = "entering";
         readerMotion = {
           kind: "enter",
-          anchored: true,
-          anchorToken,
+          mode: pushPlan.mode,
           onTransitionEnd,
           timer: setTimeout(() => finishReaderMotion({ completeExit: false }), READER_ENTER_FALLBACK_MS),
         };
@@ -276,12 +427,14 @@ export function createReaderLayout({
       }
 
       if (shouldAnimateExit) {
-        const hadAnchor = Boolean(readerMotion?.anchored);
-        const existingAnchorToken = readerMotion?.anchorToken;
+        const alreadyEntering = motionPhase === "entering";
         const pinRect = captureTogglePinRect();
-        // 反向打断展开动画时同样暂留旧过渡类（clearMotionClasses: false），防止 applyTogglePinRect/focus 提前提交终值跳帧。
-        finishReaderMotion({ completeExit: false, releaseHostAnchor: false, restoreToggleHost: false, clearMotionClasses: false });
+        const conversation = getConversationElement();
+        // 先收敛未完成的拖拽调宽，确保 planReaderPush 基于回滚后的真实面板宽度判定路径与位移。
         finishDrag(false);
+        const pushPlan = planReaderPush(false, readCurrentReaderWidth());
+        // 反向打断展开动画时同样暂留旧过渡类与 GPU shift，防止提前提交终值跳帧。
+        finishReaderMotion({ completeExit: false, restoreToggleHost: false, clearMotionClasses: false, clearGpuShift: false });
         // 必须在 dock.inert = true 前将 toggle 移出 dock 挂至非 inert 的 workspace，
         // 避免收起期间剥夺 toggle 焦点、导致点击反向重开被浏览器吞掉。
         if (!applyTogglePinRect(pinRect)) placeToggleAtRest(false);
@@ -295,20 +448,32 @@ export function createReaderLayout({
         toggle.setAttribute("aria-label", toggle.title);
         toggle.setAttribute("aria-expanded", "false");
         setDisplayedContext(currentContext);
-        const anchorToken = (!hadAnchor && !drag) ? beginHostWidthDrag() : existingAnchorToken;
-        workspace.classList.remove("workspace-reader-open", "workspace-reader-entering");
+        workspace.classList.remove("workspace-reader-entering");
         workspace.classList.add("workspace-reader-closing");
+        // 正常稳态关闭时，先在 workspace-reader-open 仍存在时锁定 dock 的 position:absolute 与起始 transform/opacity，
+        // 再移除 workspace-reader-open 一次性将主会话归位，保证零逐帧网格重排且稳定触发纯 GPU 退场过渡。
+        if (!alreadyEntering) dock.getBoundingClientRect?.();
+        workspace.classList.remove("workspace-reader-open");
+        if (pushPlan.mode === "gpu-shift" && conversation) {
+          gpuShiftToken = applyConversationGpuShift(conversation, pushPlan.shiftX, {
+            durationMs: MOTION_EXIT_MS,
+            easing: "var(--motion-ease-exit)",
+            previousToken: gpuShiftToken,
+          });
+        } else if (gpuShiftToken != null) {
+          clearConversationGpuShift(conversation, { token: gpuShiftToken });
+          gpuShiftToken = null;
+        }
         const onTransitionEnd = event => {
-          if (event?.target && event.target !== workspace) return;
-          if (event?.propertyName && event.propertyName !== "--workspace-reader-track" && event.propertyName !== "grid-template-columns") return;
+          if (event?.target && event.target !== dock) return;
+          if (event?.propertyName && event.propertyName !== "transform" && event.propertyName !== "opacity") return;
           finishReaderMotion({ completeExit: true });
         };
-        workspace.addEventListener?.("transitionend", onTransitionEnd);
+        dock.addEventListener?.("transitionend", onTransitionEnd);
         motionPhase = "closing";
         readerMotion = {
           kind: "exit",
-          anchored: true,
-          anchorToken,
+          mode: pushPlan.mode,
           onTransitionEnd,
           timer: setTimeout(() => finishReaderMotion({ completeExit: true }), READER_EXIT_FALLBACK_MS),
         };
@@ -323,7 +488,14 @@ export function createReaderLayout({
 
       // 瞬时路径：切会话、跨断点、非动画刷新或减少动效时立即结算在途推栏（同会话入场动画中刷新内容不中断入场）。
       if (readerMotion && (!visible || !sameContext || !animate || !desktop())) {
-        finishReaderMotion({ completeExit: !visible, settleLayout: true });
+        finishReaderMotion({
+          completeExit: !visible,
+          forceClearGpuShift: !sameContext || !desktop(),
+          settleLayout: true,
+        });
+      } else if ((!sameContext || !desktop()) && gpuShiftToken != null) {
+        clearConversationGpuShift(getConversationElement(), { force: true });
+        gpuShiftToken = null;
       }
       if (crossContextToggle || (wasShowingAny && !visible && !sameContext)) {
         workspace.classList.add("workspace-reader-instant");
@@ -364,7 +536,8 @@ export function createReaderLayout({
     if (event.button !== 0 || !event.isPrimary) return;
     event.preventDefault();
     if (readerMotion) finishReaderMotion({ completeExit: motionPhase === "closing", settleLayout: true });
-    // 拖拽开始时锁定单个基准锚点，连续 pointermove 期间始终对齐该锚点，避免逐帧重采造成累积漂移。
+    dragResizeCoalescer.cancel();
+    // 拖拽开始时锁定单个基准锚点，连续 pointermove 期间经 rAF 合帧始终对齐该锚点，避免逐帧重采造成累积漂移。
     const anchorToken = beginHostWidthDrag();
     const width = resize();
     drag = { pointer: event.pointerId, x: event.clientX, width, current: width, anchorToken };
@@ -373,12 +546,16 @@ export function createReaderLayout({
   };
   const onSeparatorPointerMove = event => {
     if (!drag || drag.pointer !== event.pointerId) return;
-    drag.current = resize(drag.width + drag.x - event.clientX);
+    dragResizeCoalescer.schedule(drag.width + drag.x - event.clientX);
   };
   const onSeparatorPointerUp = event => { if (drag?.pointer === event.pointerId) finishDrag(true); };
   const onSeparatorPointerCancel = () => finishDrag(false);
   const onSeparatorLostPointerCapture = () => finishDrag(false);
-  const onSeparatorDblClick = () => resize(480, true);
+  const onSeparatorDblClick = () => {
+    if (readerMotion) finishReaderMotion({ completeExit: motionPhase === "closing", settleLayout: true });
+    dragResizeCoalescer.cancel();
+    resize(480, true);
+  };
   const onSeparatorKeyDown = event => {
     const width = Number(separator.getAttribute("aria-valuenow"));
     const bounds = widthBounds();
@@ -387,6 +564,7 @@ export function createReaderLayout({
     if (next == null) return;
     event.preventDefault();
     if (readerMotion) finishReaderMotion({ completeExit: motionPhase === "closing", settleLayout: true });
+    dragResizeCoalescer.cancel();
     resize(next, true);
   };
 
@@ -398,13 +576,24 @@ export function createReaderLayout({
   separator.addEventListener("dblclick", onSeparatorDblClick);
   separator.addEventListener("keydown", onSeparatorKeyDown);
 
-  const observer = typeof ResizeObserver === "function" ? new ResizeObserver(() => {
-    if (readerMotion) finishReaderMotion({ completeExit: motionPhase === "closing", settleLayout: true });
+  let lastObservedWorkspaceWidth = workspace.clientWidth || 0;
+  const observer = typeof ResizeObserver === "function" ? new ResizeObserver(entries => {
+    const sidebarAnimating = workspace.classList.contains("sidebar-entering")
+      || workspace.classList.contains("sidebar-closing");
+    const nextWorkspaceWidth = workspace.clientWidth || 0;
+    const workspaceResized = nextWorkspaceWidth !== lastObservedWorkspaceWidth;
+    lastObservedWorkspaceWidth = nextWorkspaceWidth;
+    // 仅观察并响应 workspace 自身缩放；左栏进出动画离流期间若 workspace 宽度未变，绝不误掐在途左右推栏或清除左栏 GPU shift。
+    if (sidebarAnimating && !workspaceResized) return;
+    if (Array.isArray(entries) && entries.length > 0 && entries.every(entry => entry?.target && entry.target !== workspace)) {
+      return;
+    }
+    if (readerMotion && workspaceResized) {
+      finishReaderMotion({ completeExit: motionPhase === "closing", settleLayout: true });
+    }
     if (desktop() && getCurrentContext()?.expanded && !drag) resize();
   }) : null;
   observer?.observe(workspace);
-  const sidebar = workspace.querySelector(":scope > .sidebar");
-  if (sidebar) observer?.observe(sidebar);
   const onDesktopMediaChange = () => syncLayout({ animate: false });
   desktopMedia.addEventListener("change", onDesktopMediaChange);
 
@@ -414,12 +603,14 @@ export function createReaderLayout({
     isAnimating: () => motionPhase === "entering" || motionPhase === "closing",
     isSteadyOpen: () => !dock.hidden && workspace.classList.contains("workspace-reader-open") && motionPhase === "idle-open",
     resize,
+    syncBoundsForSidebarChange,
     syncLayout,
     finishReaderMotion,
     finishDrag,
     pulseTransientClass,
     dispose() {
-      finishReaderMotion({ completeExit: false });
+      dragResizeCoalescer.cancel();
+      finishReaderMotion({ completeExit: false, forceClearGpuShift: true });
       finishDrag(false);
       observer?.disconnect();
       desktopMedia.removeEventListener("change", onDesktopMediaChange);

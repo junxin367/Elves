@@ -269,7 +269,7 @@ export function createComposerDom({
   fileMentionMenu.hidden = true;
   fileMentionMenu.inert = true;
 
-  form.append(composerInput, toolbar, modelMenu, skillMenu, fileMentionMenu);
+  form.append(composerInput, toolbar, skillMenu, fileMentionMenu);
 
   const metricsNode = element("span", "composer-metrics");
   metricsNode.tabIndex = 0;
@@ -317,10 +317,13 @@ export function createComposerDom({
     expiredBanner, ownershipBanner, form, metricsNode,
     ...(claudeUsageBtn ? [claudeUsageBtn] : [])
   );
+  // 将 position:fixed 的 modelMenu 挂载为 .composer-area 直接子元素（与 .composer-anchor 同级），
+  // 配合 layout.css 的 .composer-area > :not(.model-settings) 彻底隔绝 PC 推栏过渡期的 transform / will-change 包含块污染，
+  // 同时保持归属于 pane.root / .composer-area，维持焦点、点击外部豁免及 popover="manual" 逻辑不变。
   composerArea.append(
     composerDockStage, pendingArea,
     ...(projectSelectSlot ? [projectSelectSlot] : []),
-    composerAnchor
+    composerAnchor, modelMenu
   );
   pane.root.append(composerArea);
 

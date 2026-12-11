@@ -20,7 +20,7 @@ const PENDING_FOCUS_WIN_EVENTS = ["blur", "pagehide"];
 
 // 点击输入框及其附属区/弹出菜单以外的其他区域时，若处于点击输入框进入的收起态（composer-focus），自动恢复弹窗展开与两行紧凑态。
 // 正文区（.messages）延后至非拖选 click 恢复，避免鼠标按下瞬间展开卡片引起跳滚打断用户划词复制代码。
-const OUTSIDE_EXEMPT_SELECTOR = ".ui-popup, .composer-popover, .composer-tooltip, .ui-datetime-popover, .approval-split-menu, .approval-mobile-sheet, .approval-mobile-sheet-backdrop, dialog[open], .image-preview-dialog, .video-preview-dialog, .composer-context-bar, .quote-selection-toolbar, .quote-mobile-bar, .quote-mobile-dock, .quote-preview-popover";
+const OUTSIDE_EXEMPT_SELECTOR = ".ui-popup, .composer-popover, .model-settings, .composer-tooltip, .ui-datetime-popover, .approval-split-menu, .approval-mobile-sheet, .approval-mobile-sheet-backdrop, dialog[open], .image-preview-dialog, .video-preview-dialog, .composer-context-bar, .quote-selection-toolbar, .quote-mobile-bar, .quote-mobile-dock, .quote-preview-popover";
 
 export function createComposerApprovalFocusController({
   pane,

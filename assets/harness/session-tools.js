@@ -600,6 +600,7 @@ export function mountSessionTools(options) {
   return {
     open, openFile, openChange, closeAllMobileScreens, activateThreadTab, openSideThread, openSubagent, openSubagents, openSideCreation, updateContext,
     getOpenFilePaths, getCachedChanges,
+    syncReaderBounds: syncOptions => (disposed ? null : readerLayout.syncBoundsForSidebarChange(syncOptions)),
     openTask, openTaskRecords: () => taskPageFor({ kind: "records" }),
     hasMobileOverlay: hasActiveMobileOverlay,
     hasSuspendedMobileSubagents: (parentThreadId = null) => !disposed && !desktop()

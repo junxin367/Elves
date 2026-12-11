@@ -5383,50 +5383,176 @@ test("手机端统一整页底座 ui/mobile-screen.js：后台任务双层进出
   mobileTasks2.dispose();
 });
 
-test("PC 端右侧多标签面板方案 A（平滑推栏）：220ms 展开 / 165ms 关闭（75%+150ms 下限）+ 微缩放与透明度同步、开关固定不跳、退场刷新不打断、反向打断衔接、切会话瞬收与 reduced-motion", async () => {
+test("PC 端右侧多标签面板方案 A（OPT-013 零逐帧重排纯 GPU 推栏）：反向红线、纯 GPU 合成层、classifyPushTransition 双路径、rAF 拖拽合帧、反向打断、切会话瞬收与 reduced-motion", async () => {
   const css = loadHarnessCss();
-  const trackProp = css.getProperties("--workspace-reader-track")[0];
-  assert.ok(trackProp, "须声明 @property --workspace-reader-track 支持第三列平滑过渡");
-  assert.equal(trackProp.declarations.get("syntax"), '"<length>"');
-  assert.equal(trackProp.declarations.get("inherits"), "true");
-  assert.equal(trackProp.declarations.get("initial-value"), "0px");
 
+  // 1) 反向红线断言：彻底禁止推栏过渡期驱动 --workspace-reader-track / grid-template-columns / padding-left / padding-right
+  const readerEnteringDecls = css.getDeclarations(".workspace.workspace-reader-entering", { media: "min-width: 761px" });
+  const readerClosingDecls = css.getDeclarations(".workspace.workspace-reader-closing", { media: "min-width: 761px" });
+  assert.equal(readerEnteringDecls.has("transition"), false, "红线：.workspace.workspace-reader-entering 严禁存在逐帧网格/轨道 transition");
+  assert.equal(readerClosingDecls.has("transition"), false, "红线：.workspace.workspace-reader-closing 严禁存在逐帧网格/轨道 transition");
+  const forbiddenTransitionPropRe = /(?:--workspace-reader-track|--sidebar-layout-width|grid-template-columns|padding-left|padding-right)/i;
+  for (const rule of css.allRules) {
+    const selText = Array.isArray(rule.selectors) ? rule.selectors.join(",") : String(rule.selector || "");
+    if (!/(?:workspace-reader-entering|workspace-reader-closing)/.test(selText)) continue;
+    for (const decl of rule.declarations || []) {
+      if (decl.prop === "transition" || decl.prop === "transition-property") {
+        assert.equal(
+          forbiddenTransitionPropRe.test(decl.value),
+          false,
+          `红线：右侧推栏动画规则 ${selText} 禁止过渡布局属性（实得 ${decl.prop}: ${decl.value}）`
+        );
+      }
+    }
+  }
   assert.equal(
-    css.getDeclarationValue(".workspace.workspace-reader-entering", "transition", { media: "min-width: 761px" }),
-    "--workspace-reader-track var(--motion-enter-ms) var(--motion-ease-enter)",
-    "方案 A 展开推栏过渡须仅挂载于 .workspace.workspace-reader-entering 且引用统一 --motion-* Token"
+    css.findRules(
+      ".workspace.workspace-reader-entering > .conversation > :is(.messages, .composer-area, .approval-area)",
+      { media: "min-width: 761px" }
+    ).length,
+    0,
+    "红线：禁止 .workspace-reader-entering 期间逐帧过渡主会话 padding-left/right"
   );
   assert.equal(
-    css.getDeclarationValue(".workspace.workspace-reader-closing", "transition", { media: "min-width: 761px" }),
-    "--workspace-reader-track var(--motion-exit-ms) var(--motion-ease-exit)",
-    "方案 A 关闭推栏须引用 --motion-exit-ms / --motion-ease-exit"
+    css.findRules(
+      ".workspace.workspace-reader-closing > .conversation > :is(.messages, .composer-area, .approval-area)",
+      { media: "min-width: 761px" }
+    ).length,
+    0,
+    "红线：禁止 .workspace-reader-closing 期间逐帧过渡主会话 padding-left/right"
+  );
+
+  // 2) 正向纯 GPU 合成层规则断言
+  assert.equal(css.getDeclarationValue(".workspace", "position", { media: null }), "relative", ".workspace 须声明 position:relative 作为离流面板绝对定位参照");
+  const readerClosingPanelDecls = css.getDeclarations(".workspace.workspace-reader-closing > .workspace-reader", { media: "min-width: 761px" });
+  assert.equal(readerClosingPanelDecls.get("position"), "absolute", "右侧面板收起动画期间须脱离三列占位，防止主列逐帧挤压重排");
+  assert.equal(readerClosingPanelDecls.get("top"), "0");
+  assert.equal(readerClosingPanelDecls.get("right"), "0");
+  assert.equal(readerClosingPanelDecls.get("bottom"), "0");
+  assert.equal(readerClosingPanelDecls.get("width"), "var(--workspace-reader-width,480px)");
+  assert.equal(readerClosingPanelDecls.get("z-index"), "12");
+  assert.equal(readerClosingPanelDecls.get("pointer-events"), "none");
+  assert.equal(readerClosingPanelDecls.get("transform-origin"), "right center");
+  assert.equal(readerClosingPanelDecls.get("will-change"), "transform,opacity");
+
+  const readerEnterStartDecls = css.getDeclarations(
+    ".workspace.workspace-reader-entering:not(.workspace-reader-open) > .workspace-reader",
+    { media: "min-width: 761px" }
+  );
+  assert.equal(readerEnterStartDecls.get("opacity"), "0", "方案 A 右侧面板弹入起始态须绑定透明度 0");
+  assert.equal(
+    readerEnterStartDecls.get("transform"),
+    "scale(var(--motion-scale-from)) translate3d(var(--motion-shift-panel),0,0)",
+    "方案 A 右侧面板弹入起始态须绑定微缩放与右缘位移"
+  );
+
+  const readerEnterEndDecls = css.getDeclarations(
+    ".workspace.workspace-reader-entering.workspace-reader-open > .workspace-reader",
+    { media: "min-width: 761px" }
+  );
+  assert.equal(readerEnterEndDecls.get("opacity"), "1");
+  assert.equal(readerEnterEndDecls.get("transform"), "scale(1) translate3d(0,0,0)");
+  assert.equal(
+    readerEnterEndDecls.get("transition"),
+    "transform var(--motion-enter-ms) var(--motion-ease-enter),opacity var(--motion-enter-ms) var(--motion-ease-enter)",
+    "方案 A 右侧面板弹入须仅走纯 GPU transform + opacity（220ms）"
+  );
+
+  const readerExitEndDecls = css.getDeclarations(
+    ".workspace.workspace-reader-closing:not(.workspace-reader-open) > .workspace-reader",
+    { media: "min-width: 761px" }
+  );
+  assert.equal(readerExitEndDecls.get("opacity"), "0");
+  assert.equal(readerExitEndDecls.get("transform"), "scale(var(--motion-scale-from)) translate3d(var(--motion-shift-panel),0,0)");
+  assert.equal(
+    readerExitEndDecls.get("transition"),
+    "transform var(--motion-exit-ms) var(--motion-ease-exit),opacity var(--motion-exit-ms) var(--motion-ease-exit)",
+    "方案 A 右侧面板弹出须仅走纯 GPU transform + opacity（165ms）"
+  );
+
+  // 路径 A1 强制红线：绝不再给 <main class="conversation"> 外壳本身设置 transform/will-change，避免顶栏断裂、滚动条飞出及污染 position:fixed 包含块
+  const convSelfGpuDecls = css.getDeclarations(".workspace > .conversation.push-motion-gpu-shift", { media: "min-width: 761px" });
+  assert.equal(convSelfGpuDecls.has("transform"), false, "红线：.conversation 外壳自身严禁设置 transform");
+  assert.equal(convSelfGpuDecls.has("will-change"), false, "红线：.conversation 外壳自身严禁设置 will-change");
+  assert.equal(convSelfGpuDecls.has("transition"), false, "红线：.conversation 外壳自身严禁设置 transition");
+  assert.equal(
+    css.getDeclarationValue(".workspace > .conversation.push-motion-gpu-shift > .messages-shell > .messages", "overflow-x", { media: "min-width: 761px", layer: "overrides" }),
+    "hidden",
+    "路径 A1 动画期 .messages 滚动容器须在 @layer overrides 禁用临时横向滚动条（压过 @layer features 的 overflow:auto）并保持滚动条槽右缘 0 位移"
+  );
+  assert.equal(
+    css.getDeclarationValue(".workspace > .conversation.push-motion-gpu-shift > :is(.composer-area, .approval-area)", "overflow-x", { media: "min-width: 761px", layer: "overrides" }),
+    "clip",
+    "路径 A1 动画期 .composer-area / .approval-area 须在 @layer overrides 使用 overflow-x:clip 裁剪瞬态水平溢出且不截断垂直弹层"
+  );
+  for (const childSel of [
+    ".workspace > .conversation.push-motion-gpu-shift.push-motion-gpu-shift-from > .messages-shell > .messages > *",
+    ".workspace > .conversation.push-motion-gpu-shift.push-motion-gpu-shift-from > :is(.messages, .approval-area) > *",
+    ".workspace > .conversation.push-motion-gpu-shift.push-motion-gpu-shift-from > .composer-area > :not(.model-settings)",
+  ]) {
+    const fromDecls = css.getDeclarations(childSel, { media: "min-width: 761px" });
+    assert.equal(fromDecls.get("transform"), "translate3d(var(--push-shift-from,0px),0,0)", `${childSel} 起始帧须锁定反向位移`);
+    assert.equal(fromDecls.get("transition"), "none", `${childSel} 起始帧须关闭过渡`);
+  }
+  for (const childSel of [
+    ".workspace > .conversation.push-motion-gpu-shift:not(.push-motion-gpu-shift-from) > .messages-shell > .messages > *",
+    ".workspace > .conversation.push-motion-gpu-shift:not(.push-motion-gpu-shift-from) > :is(.messages, .approval-area) > *",
+    ".workspace > .conversation.push-motion-gpu-shift:not(.push-motion-gpu-shift-from) > .composer-area > :not(.model-settings)",
+  ]) {
+    const gpuShiftDecls = css.getDeclarations(childSel, { media: "min-width: 761px" });
+    assert.equal(gpuShiftDecls.get("transform"), "translate3d(0,0,0)");
+    assert.equal(gpuShiftDecls.get("will-change"), "transform");
+    assert.equal(
+      gpuShiftDecls.get("transition"),
+      "transform var(--push-motion-duration,var(--motion-enter-ms)) var(--push-motion-easing,var(--motion-ease-enter))",
+      `路径 A1 仅内容子块（${childSel}）在动画瞬态纯 GPU 过渡归零`
+    );
+  }
+
+  assert.equal(
+    css.getDeclarationValue(
+      ".workspace.workspace-reader-entering.workspace-reader-open > .workspace-reader",
+      "transition",
+      { media: "prefers-reduced-motion: reduce" }
+    ),
+    "none",
+    "prefers-reduced-motion: reduce 下右侧面板弹入须瞬时收敛"
   );
   assert.equal(
     css.getDeclarationValue(
-      ".workspace.workspace-reader-closing > .conversation > :is(.messages, .composer-area, .approval-area)",
+      ".workspace.workspace-reader-closing:not(.workspace-reader-open) > .workspace-reader",
       "transition",
-      { media: "min-width: 761px" }
+      { media: "prefers-reduced-motion: reduce" }
     ),
-    "padding-left var(--motion-exit-ms) var(--motion-ease-exit),padding-right var(--motion-exit-ms) var(--motion-ease-exit)",
-    "方案 A 关闭推栏主会话 padding 过渡须同步引用 --motion-exit-ms"
+    "none",
+    "prefers-reduced-motion: reduce 下右侧面板弹出须瞬时收敛"
   );
-  const readerPanelStartDecls = css.getDeclarations(
-    ".workspace.workspace-reader-entering:not(.workspace-reader-open) > .workspace-reader > :is(.workspace-reader-views, .workspace-reader-empty)",
-    { media: "min-width: 761px" }
-  );
-  assert.equal(readerPanelStartDecls.get("opacity"), "0", "方案 A 推栏面板内层须通过 --motion-* Token 同步叠加透明度过渡");
   assert.equal(
-    readerPanelStartDecls.get("transform"),
-    "scale(var(--motion-scale-from)) translate3d(var(--motion-shift-panel),0,0)",
-    "方案 A 推栏面板内层须通过 --motion-* Token 同步叠加微缩放与位移"
+    css.getDeclarationValue(
+      ".workspace > .conversation.push-motion-gpu-shift:not(.push-motion-gpu-shift-from) > .messages-shell > .messages > *",
+      "transition",
+      { media: "prefers-reduced-motion: reduce" }
+    ),
+    "none",
+    "prefers-reduced-motion: reduce 下正文子块 GPU 平移须瞬时收敛"
   );
-  assert.equal(readerPanelStartDecls.get("transform-origin"), "right center");
-  assert.ok(
-    css.findRules(
-      ".workspace.workspace-reader-entering > .workspace-reader > :is(.workspace-reader-toolbar, .workspace-reader-views, .workspace-reader-empty)",
-      { media: "min-width: 761px" }
-    ).length > 0,
-    "推栏动画期间 toolbar 与 views/empty 须共同定宽防止标签压窄与 + 按钮折返"
+  assert.equal(
+    css.getDeclarationValue(
+      ".workspace > .conversation.push-motion-gpu-shift:not(.push-motion-gpu-shift-from) > :is(.messages, .approval-area) > *",
+      "transition",
+      { media: "prefers-reduced-motion: reduce" }
+    ),
+    "none",
+    "prefers-reduced-motion: reduce 下消息/审批子块 GPU 平移须瞬时收敛"
+  );
+  assert.equal(
+    css.getDeclarationValue(
+      ".workspace > .conversation.push-motion-gpu-shift:not(.push-motion-gpu-shift-from) > .composer-area > :not(.model-settings)",
+      "transition",
+      { media: "prefers-reduced-motion: reduce" }
+    ),
+    "none",
+    "prefers-reduced-motion: reduce 下输入区子块（排除 .model-settings）GPU 平移须瞬时收敛"
   );
 
   const desktopWsTrackRules = css.findRules(".workspace", { media: "min-width: 761px" })
@@ -5455,19 +5581,135 @@ test("PC 端右侧多标签面板方案 A（平滑推栏）：220ms 展开 / 165
   );
   assert.ok(css.getKeyframes("workspace-reader-tab-in").length > 0, "单标签新增应包含轻量入场关键帧");
 
-  // 构建带动画能力（requestAnimationFrame / setTimeout / 区分 reduced-motion 的 matchMedia）的 PC 端沙箱
-  const pendingCloseEvents = [];
-  const flushAsyncCloseEvents = () => {
-    for (const run of pendingCloseEvents.splice(0)) run();
-  };
+  // 3) 纯函数单元测试：classifyPushTransition（4 类几何场景）与 createRafCoalescer
+  const motionUnitLoader = createHarnessModuleLoader({});
+  trackLoader(motionUnitLoader);
+  const { classifyPushTransition, createRafCoalescer } = await motionUnitLoader.importModule("ui/panel-push-motion.js");
+
+  // 3a) 宽屏（1920）右栏展开/收起：有效正文宽度保持 950 未缩窄 -> gpu-shift，平移 -100px / +100px
+  const wideReaderOpen = classifyPushTransition({
+    hostWidth: 1920, sidebarOpenBefore: true, sidebarOpenAfter: true,
+    readerOpenBefore: false, readerOpenAfter: true, sidebarWidth: 280, readerWidth: 480,
+  });
+  assert.equal(wideReaderOpen.mode, "gpu-shift");
+  assert.equal(wideReaderOpen.widthChanged, false);
+  assert.equal(wideReaderOpen.effBefore, 950);
+  assert.equal(wideReaderOpen.effAfter, 950);
+  assert.equal(wideReaderOpen.mainColBefore, 1640);
+  assert.equal(wideReaderOpen.mainColAfter, 1160);
+  assert.equal(wideReaderOpen.shiftX, -100);
+
+  const wideReaderClose = classifyPushTransition({
+    hostWidth: 1920, sidebarOpenBefore: true, sidebarOpenAfter: true,
+    readerOpenBefore: true, readerOpenAfter: false, sidebarWidth: 280, readerWidth: 480,
+  });
+  assert.equal(wideReaderClose.mode, "gpu-shift");
+  assert.equal(wideReaderClose.shiftX, 100);
+
+  // 3b) 窄桌面屏（1400）右栏展开：有效正文从 950 缩窄为 592 -> single-reflow-slide
+  const narrowReaderOpen = classifyPushTransition({
+    hostWidth: 1400, sidebarOpenBefore: true, sidebarOpenAfter: true,
+    readerOpenBefore: false, readerOpenAfter: true, sidebarWidth: 280, readerWidth: 480,
+  });
+  assert.equal(narrowReaderOpen.mode, "single-reflow-slide");
+  assert.equal(narrowReaderOpen.widthChanged, true);
+  assert.equal(narrowReaderOpen.effBefore, 950);
+  assert.equal(narrowReaderOpen.effAfter, 592);
+
+  // 3c) 宽屏（1920）但用户将右侧标签页调宽至 800px 导致主列缩窄 -> single-reflow-slide
+  const widenedReaderOpen = classifyPushTransition({
+    hostWidth: 1920, sidebarOpenBefore: true, sidebarOpenAfter: true,
+    readerOpenBefore: false, readerOpenAfter: true, sidebarWidth: 280, readerWidth: 800,
+  });
+  assert.equal(widenedReaderOpen.mode, "single-reflow-slide");
+  assert.equal(widenedReaderOpen.widthChanged, true);
+  assert.equal(widenedReaderOpen.effBefore, 950);
+  assert.equal(widenedReaderOpen.effAfter, 792);
+
+  // 3d) 左栏几何分流：1400 无右栏不缩窄（-79px gpu-shift）、1920 无右栏全窗居中零位移、1000 无右栏缩窄（single-reflow-slide）
+  const leftWideShift = classifyPushTransition({
+    hostWidth: 1400, sidebarOpenBefore: true, sidebarOpenAfter: false,
+    readerOpenBefore: false, readerOpenAfter: false, sidebarWidth: 280, readerWidth: 480,
+  });
+  assert.equal(leftWideShift.mode, "gpu-shift");
+  assert.equal(leftWideShift.shiftX, -79);
+
+  const leftUltraWideZero = classifyPushTransition({
+    hostWidth: 1920, sidebarOpenBefore: true, sidebarOpenAfter: false,
+    readerOpenBefore: false, readerOpenAfter: false, sidebarWidth: 280, readerWidth: 480,
+  });
+  assert.equal(leftUltraWideZero.mode, "gpu-shift");
+  assert.equal(leftUltraWideZero.shiftX, 0);
+
+  const leftNarrowReflow = classifyPushTransition({
+    hostWidth: 1000, sidebarOpenBefore: false, sidebarOpenAfter: true,
+    readerOpenBefore: false, readerOpenAfter: false, sidebarWidth: 280, readerWidth: 480,
+  });
+  assert.equal(leftNarrowReflow.mode, "single-reflow-slide");
+  assert.equal(leftNarrowReflow.widthChanged, true);
+  assert.equal(leftNarrowReflow.effBefore, 950);
+  assert.equal(leftNarrowReflow.effAfter, 672);
+
+  // 3e) createRafCoalescer：同帧合帧、flush 同步收敛、cancel 取消与无 rAF 降级
+  const prevRaf = globalThis.requestAnimationFrame;
+  const prevCancelRaf = globalThis.cancelAnimationFrame;
+  try {
+    const rafQueue = [];
+    const canceledIds = [];
+    let rafSeq = 0;
+    globalThis.requestAnimationFrame = fn => {
+      const id = ++rafSeq;
+      rafQueue.push({ id, fn });
+      return id;
+    };
+    globalThis.cancelAnimationFrame = id => canceledIds.push(id);
+    const seen = [];
+    const coalescer = createRafCoalescer(v => seen.push(v));
+    coalescer.schedule(480);
+    coalescer.schedule(510);
+    coalescer.schedule(540);
+    assert.equal(rafQueue.length, 1, "单帧内多次 schedule 须合并为 1 次 rAF 调度");
+    assert.deepEqual(seen, [], "rAF 未触发前不得重复写入");
+    rafQueue.shift().fn();
+    assert.deepEqual(seen, [540], "rAF 触发后须仅以最新值写入一次");
+
+    coalescer.schedule(600);
+    coalescer.schedule(620);
+    assert.equal(coalescer.flush(), true, "松手 flush 须立即同步提交挂起值");
+    assert.deepEqual(seen, [540, 620]);
+    assert.equal(canceledIds.length, 1, "flush 须取消已排队但未执行的 rAF");
+
+    coalescer.schedule(660);
+    coalescer.cancel();
+    assert.equal(coalescer.flush(), false, "cancel 后 flush 不得再触发旧值");
+    assert.deepEqual(seen, [540, 620]);
+
+    globalThis.requestAnimationFrame = undefined;
+    coalescer.schedule(700);
+    assert.deepEqual(seen, [540, 620, 700], "无 requestAnimationFrame 环境须自动降级同步调用");
+  } finally {
+    globalThis.requestAnimationFrame = prevRaf;
+    globalThis.cancelAnimationFrame = prevCancelRaf;
+  }
+
+  // 4) 构建带异步 rAF 队列与动画能力的 PC 端沙箱验证 reader-layout.js 运行时双路径与分隔线拖拽合帧
   let reducedMotion = false;
   let desktopMatches = true;
   const timers = [];
   const dragCalls = [];
+  const preserveCalls = [];
+  const rafQueue = [];
+  let rafSeq = 0;
+  const flushRafQueue = () => {
+    for (const entry of rafQueue.splice(0)) {
+      if (!entry.canceled) entry.fn();
+    }
+  };
   const makeEl = (tag, className = "", text = "") => {
     const attrs = new Map();
     const listeners = new Map();
     const styles = new Map();
+    const capturedPointers = new Set();
     const classes = new Set(String(className || "").split(/\s+/).filter(Boolean));
     const el = {
       tag,
@@ -5484,9 +5726,10 @@ test("PC 端右侧多标签面板方案 A（平滑推栏）：220ms 展开 / 165
       isConnected: true,
       tabIndex: 0,
       scrollLeft: 0,
-      clientWidth: 1400,
+      clientWidth: 1920,
       style: {
         values: styles,
+        getPropertyValue: k => styles.get(k) ?? "",
         setProperty: (k, v) => styles.set(k, v),
         removeProperty: k => styles.delete(k),
       },
@@ -5519,11 +5762,14 @@ test("PC 端右侧多标签面板方案 A（平滑推栏）：220ms 展开 / 165
       remove() { this.isConnected = false; if (this.parent) { this.parent.children = this.parent.children.filter(c => c !== this); this.parent = null; } },
       setAttribute(k, v) { attrs.set(k, String(v)); },
       getAttribute(k) { return attrs.get(k) ?? null; },
+      setPointerCapture(id) { capturedPointers.add(id); },
+      hasPointerCapture(id) { return capturedPointers.has(id); },
+      releasePointerCapture(id) { capturedPointers.delete(id); },
       querySelector(sel) {
         const name = sel.replace(":scope > ", "").slice(1);
         return this.children.find(c => c.classList.contains(name)) || null;
       },
-      getBoundingClientRect() { return { top: 10, right: 1376, width: this.width || 32, height: 32 }; },
+      getBoundingClientRect() { return { top: 10, right: 1896, width: this.width || 32, height: 32 }; },
       scrollIntoView() {},
       focus() {},
       addEventListener(type, fn) { if (!listeners.has(type)) listeners.set(type, new Set()); listeners.get(type).add(fn); },
@@ -5536,13 +5782,8 @@ test("PC 端右侧多标签面板方案 A（平滑推栏）：220ms 展开 / 165
     return el;
   };
   const node = (tag, cls, text) => makeEl(tag, cls, text);
-  const control = (text, label, action, cls) => {
-    const b = node("button", cls, text);
-    b.setAttribute("aria-label", label);
-    b.addEventListener("click", action);
-    return b;
-  };
   const workspace = node("div", "workspace");
+  workspace.clientWidth = 1920;
   const sidebar = node("aside", "sidebar"); sidebar.width = 280;
   const conversation = node("main", "conversation");
   const header = node("header", "conversation-header");
@@ -5564,7 +5805,8 @@ test("PC 端右侧多标签面板方案 A（平滑推栏）：220ms 展开 / 165
     removeEventListener() {},
   };
   const pushWin = {
-    innerWidth: 1400,
+    innerWidth: 1920,
+    getComputedStyle: () => ({ getPropertyValue: () => "" }),
     matchMedia: q => ({
       matches: q.includes("prefers-reduced-motion") ? reducedMotion : desktopMatches,
       addEventListener() {}, removeEventListener() {},
@@ -5573,6 +5815,7 @@ test("PC 端右侧多标签面板方案 A（平滑推栏）：220ms 展开 / 165
     addEventListener() {}, removeEventListener() {},
   };
   pushWin.parent = pushWin;
+  const savedStorage = new Map();
   const pushLoader = createHarnessModuleLoader({
     mocks: {
       "channels.js": { measurementsExcludingOrigin: () => [], requestReadOverWs: async () => null, requestRemote: async () => ({}) },
@@ -5612,88 +5855,143 @@ test("PC 端右侧多标签面板方案 A（平滑推栏）：220ms 展开 / 165
       window: pushWin,
       location: pushWin.location,
       history: { state: null, pushState() {}, replaceState() {}, back() {} },
-      requestAnimationFrame: fn => { fn(); return 1; },
-      cancelAnimationFrame: () => {},
+      requestAnimationFrame: fn => {
+        const entry = { id: ++rafSeq, fn, canceled: false };
+        rafQueue.push(entry);
+        return entry.id;
+      },
+      cancelAnimationFrame: id => {
+        const entry = rafQueue.find(item => item.id === id);
+        if (entry) entry.canceled = true;
+      },
       setTimeout(fn, ms) { const t = { fn, ms, cleared: false }; timers.push(t); return t; },
       clearTimeout(t) { if (t) t.cleared = true; },
       ResizeObserver: class { observe() {} disconnect() {} },
       MutationObserver: class { observe() {} disconnect() {} },
-      localStorage: { getItem: () => null, setItem() {} },
+      localStorage: {
+        getItem: k => savedStorage.get(k) ?? null,
+        setItem: (k, v) => savedStorage.set(k, String(v)),
+      },
     },
   });
   trackLoader(pushLoader);
   const { mountSessionTools } = await pushLoader.importModule("session-tools.js");
   const api = mountSessionTools({
     workspace, trigger, getContext: () => state,
-    beginHostWidthDrag: () => dragCalls.push("begin"),
+    preserveHostWidth: fn => { preserveCalls.push("preserve"); return fn(); },
+    beginHostWidthDrag: () => { dragCalls.push("begin"); return Symbol("drag"); },
     endHostWidthDrag: () => dragCalls.push("end"),
   });
   const dock = workspace.children.at(-1);
-  const [, toolbar, , empty] = dock.children;
+  const [separator, toolbar, , empty] = dock.children;
   const toggle = header.children[1];
 
-  // 1) 点击开关打开空面板：触发 240ms 平滑推栏进入动画，锚定主会话且把开关临时挂在非 inert 的 workspace 上固定右上角坐标
+  // 4a) 宽屏（1920）路径 A1（gpu-shift）：点击开关展开，首帧切终态列宽 + .conversation 挂状态类驱动子块平移（外壳自身无 transform）+ toggle 脱壳固定，不调用 beginHostWidthDrag
+  preserveCalls.length = 0;
+  dragCalls.length = 0;
   toggle.emit("click");
   assert.equal(dock.hidden, false);
   assert.equal(workspace.classList.contains("workspace-reader-entering"), true, "展开时须挂载 workspace-reader-entering");
   assert.equal(workspace.classList.contains("workspace-reader-open"), true);
+  assert.equal(conversation.classList.contains("push-motion-gpu-shift"), true, "宽屏未缩窄路径 A1 须挂载 push-motion-gpu-shift 驱动子块平移");
+  assert.equal(conversation.classList.contains("push-motion-gpu-shift-from"), false, "锁定首帧后须立即移除 -from 类启动子块归零过渡");
+  assert.equal(conversation.style.getPropertyValue("--push-shift-from"), "100px", "宽屏 1920 展开右栏反向初始位移须为 +100px");
+  assert.equal(conversation.style.getPropertyValue("transform"), "", ".conversation 外壳自身严禁设置内联 transform，确保顶栏与滚动条槽零位移");
   assert.equal(toggle.classList.contains("workspace-reader-toggle-pinned"), true, "展开动画期间右上角开关须固定坐标不跳动");
   assert.equal(toolbar.classList.contains("workspace-reader-toolbar-toggle-detached"), true, "toggle 移出期间 toolbar 须保留右内边距占位类");
   assert.strictEqual(toggle.parentElement, workspace, "推栏动画期间开关须挂在 workspace 下，避免被 dock.inert 或 header backdrop-filter 干扰");
   assert.strictEqual(workspace.children.at(-1), dock, "临时挂载 toggle 不得破坏 dock 作为 workspace 末节点的契约");
   assert.equal(toggle.style.values.get("right"), "24px");
-  assert.deepEqual(dragCalls, ["begin"], "推栏展开开始须锁定主会话阅读锚点");
-  // 展开动画未完成（<240ms）时若触发同会话二次 syncLayout（如侧边会话快返替换标签），toggle 不得被提前搬回 toolbar 踢焦
+  assert.deepEqual(dragCalls, [], "方案 A 展开推栏不得挂 beginHostWidthDrag 逐帧锚点锁");
+  assert.ok(preserveCalls.length >= 1, "首帧切终态列宽须走 preserveHostWidth 单次校准");
+  // 入场未完成时同会话二次 syncLayout 不得提前搬回 pinned 开关踢焦
   api.updateContext();
   assert.strictEqual(toggle.parentElement, workspace, "入场推栏期间同会话二次 syncLayout 不得提前搬移 pinned 开关");
   assert.equal(toolbar.classList.contains("workspace-reader-toolbar-toggle-detached"), true);
-  workspace.emit("transitionend", { propertyName: "--workspace-reader-track" });
+  // 监听 dock 自身的 transform transitionend 完成收敛，并彻底清除 .conversation 的 GPU shift 类与 3 个 CSS 变量
+  dock.emit("transitionend", { propertyName: "transform" });
   assert.equal(workspace.classList.contains("workspace-reader-entering"), false);
+  assert.equal(conversation.classList.contains("push-motion-gpu-shift"), false, "动画结束后必须移除 push-motion-gpu-shift");
+  assert.equal(conversation.classList.contains("push-motion-gpu-shift-from"), false, "动画结束后不得残留 push-motion-gpu-shift-from");
+  assert.equal(conversation.style.getPropertyValue("--push-shift-from"), "", "动画结束后须清除 --push-shift-from");
+  assert.equal(conversation.style.getPropertyValue("--push-motion-duration"), "", "动画结束后须清除 --push-motion-duration");
+  assert.equal(conversation.style.getPropertyValue("--push-motion-easing"), "", "动画结束后须清除 --push-motion-easing");
+  assert.equal(conversation.style.getPropertyValue("transform"), "", "动画结束后 .conversation 外壳仍无内联 transform");
   assert.equal(toggle.classList.contains("workspace-reader-toggle-pinned"), false);
   assert.equal(toolbar.classList.contains("workspace-reader-toolbar-toggle-detached"), false, "动画结束后应移除 toolbar 占位类");
   assert.strictEqual(toggle.parentElement, toolbar, "展开动画结束后开关应归位至 toolbar");
-  assert.deepEqual(dragCalls, ["begin", "end"], "推栏展开结束后须释放主会话阅读锚点");
 
-  // 2) 关闭最后一个标签触发 190ms 关闭推栏动画：toggle 移出 dock.inert 子树保持可点击/可聚焦、不闪出空占位文字，期间 updateContext 不打断
+  // 4b) 窄桌面屏（1400）路径 A2（single-reflow-slide）：关闭最后一个标签，首帧单次重排校准且不挂 push-motion-gpu-shift，dock 纯 GPU 165ms 退场
+  workspace.clientWidth = 1400;
+  pushWin.innerWidth = 1400;
   const firstCloseBtn = toolbar.children[0].children[0].children[1];
   firstCloseBtn.emit("click");
   assert.equal(workspace.classList.contains("workspace-reader-open"), false);
-  assert.equal(workspace.classList.contains("workspace-reader-closing"), true, "关闭最后一个标签须触发 190ms 推栏收起动画");
+  assert.equal(workspace.classList.contains("workspace-reader-closing"), true, "关闭最后一个标签须触发 165ms 纯 GPU 推栏收起动画");
+  assert.equal(conversation.classList.contains("push-motion-gpu-shift"), false, "窄屏宽度变化路径 A2 不得对 .conversation 施加 GPU 平移");
   assert.equal(dock.hidden, false, "关闭推栏动画完成前 dock 不得立即 display:none");
   assert.equal(dock.inert, true, "关闭推栏动画期间 dock 须立即 inert 禁止点击");
   assert.strictEqual(toggle.parentElement, workspace, "关闭动画期间开关必须已移出 dock.inert 子树，保证点击反向重开与 focus 有效");
   assert.equal(empty.hidden, true, "关闭最后一个标签退场期间不得闪出“暂无打开的标签页”文字");
   api.updateContext();
   assert.equal(workspace.classList.contains("workspace-reader-closing"), true, "退场期间同会话普通 updateContext 不得提前掐断关闭动画");
-  workspace.emit("transitionend", { propertyName: "--workspace-reader-track" });
+  dock.emit("transitionend", { propertyName: "transform" });
   assert.equal(workspace.classList.contains("workspace-reader-closing"), false);
   assert.equal(dock.hidden, true, "推栏关闭动画结束后应隐藏 dock");
   assert.strictEqual(toggle.parentElement, header, "推栏关闭动画结束后开关应回归会话页头");
 
-  // 3) 关闭动画途中立即再次点开：应无缝反向切回展开动画而不隐藏 dock
+  // 4c) 宽屏恢复 + 关闭途中反向重开：应无缝切回展开动画而不隐藏 dock
+  workspace.clientWidth = 1920;
+  pushWin.innerWidth = 1920;
   toggle.emit("click");
-  workspace.emit("transitionend", { propertyName: "--workspace-reader-track" });
-  toggle.emit("click"); // 开始关闭
+  dock.emit("transitionend", { propertyName: "transform" });
+  toggle.emit("click"); // 开始关闭（gpu-shift）
   assert.equal(workspace.classList.contains("workspace-reader-closing"), true);
+  assert.equal(conversation.classList.contains("push-motion-gpu-shift"), true);
   toggle.emit("click"); // 中途反向重开
   assert.equal(workspace.classList.contains("workspace-reader-closing"), false);
   assert.equal(workspace.classList.contains("workspace-reader-entering"), true);
   assert.equal(workspace.classList.contains("workspace-reader-open"), true);
   assert.equal(dock.hidden, false);
-  workspace.emit("transitionend", { propertyName: "--workspace-reader-track" });
+  dock.emit("transitionend", { propertyName: "opacity" });
   assert.equal(workspace.classList.contains("workspace-reader-entering"), false);
+  assert.equal(conversation.classList.contains("push-motion-gpu-shift"), false);
 
-  // 4) 切换到未展开面板的会话 B：应立即瞬时收起，不进入 closing 动画
+  // 4d) 分隔线指针拖拽 rAF 合帧与松手 flush：单帧多次 pointermove 合并为 1 次宽度写入，松手立即 flush 持久化
+  dragCalls.length = 0;
+  rafQueue.length = 0;
+  separator.emit("pointerdown", { button: 0, isPrimary: true, pointerId: 7, clientX: 1440 });
+  assert.deepEqual(dragCalls, ["begin"], "分隔线指针按下须锁定单一阅读锚点");
+  assert.equal(workspace.classList.contains("workspace-reader-resizing"), true);
+  // 同一帧连续 3 次移动（每次向左拉 20px：500 -> 520 -> 540），rAF 触发前不应重复写入
+  separator.emit("pointermove", { pointerId: 7, clientX: 1420 });
+  separator.emit("pointermove", { pointerId: 7, clientX: 1400 });
+  separator.emit("pointermove", { pointerId: 7, clientX: 1380 });
+  assert.equal(rafQueue.length, 1, "单帧多次 pointermove 须合并为 1 次 rAF 调度");
+  assert.equal(workspace.style.getPropertyValue("--workspace-reader-width"), "480px", "rAF 未刷新前暂不重复改写宽度");
+  flushRafQueue();
+  assert.equal(workspace.style.getPropertyValue("--workspace-reader-width"), "540px", "rAF 触发后须一次性写入最新宽度 540px");
+  // 再移动一次并在 rAF 执行前立刻抬起鼠标：finishDrag 须立即 flush 并落盘持久化
+  separator.emit("pointermove", { pointerId: 7, clientX: 1340 }); // 目标 580px
+  separator.emit("pointerup", { pointerId: 7, clientX: 1340 });
+  assert.equal(workspace.style.getPropertyValue("--workspace-reader-width"), "580px", "松手抬起须立即 flush 同步收敛至 580px");
+  assert.equal(savedStorage.get("elvesWorkspacePanelWidth"), "580", "松手后须立即持久化最终宽度");
+  assert.equal(workspace.classList.contains("workspace-reader-resizing"), false);
+  assert.deepEqual(dragCalls, ["begin", "end"], "松手后须成对释放拖拽阅读锚点");
+
+  // 4e) 切换到未展开面板的会话 B：应立即瞬时收起，不进入 closing 动画
   state.threadId = "thread-b";
   api.updateContext();
   assert.equal(workspace.classList.contains("workspace-reader-closing"), false, "切换会话不得播放上一会话的关闭推栏动画");
   assert.equal(dock.hidden, true);
+  assert.equal(conversation.classList.contains("push-motion-gpu-shift"), false);
 
-  // 5) prefers-reduced-motion: reduce 下展开与关闭直接同步完成
+  // 4f) prefers-reduced-motion: reduce 下展开与关闭直接同步完成
   reducedMotion = true;
   toggle.emit("click");
   assert.equal(dock.hidden, false);
   assert.equal(workspace.classList.contains("workspace-reader-entering"), false, "减少动效时展开应跳过 entering 过渡");
+  assert.equal(conversation.classList.contains("push-motion-gpu-shift"), false);
   toggle.emit("click");
   assert.equal(dock.hidden, true, "减少动效时关闭应立即隐藏");
   assert.equal(workspace.classList.contains("workspace-reader-closing"), false);
@@ -5994,29 +6292,63 @@ test("弹窗、遮罩层与顶部 Toast 统一 220ms 弹入 / 165ms 弹出（75%
   }
 });
 
-test("PC 端左侧会话列表接入 220ms 展开 / 165ms 收起平滑推栏、左侧微缩放与透明度、阅读锚点联动及反向打断衔接", async () => {
+test("PC 端左侧会话列表方案 A（OPT-013 零逐帧重排纯 GPU 推栏）：反向红线、独立合成层 220ms/165ms、双路径分流、反向打断零回流与搜索框动效", async () => {
   const css = loadHarnessCss();
 
-  // 1) CSS 契约：@property --sidebar-layout-width、统一引用 --motion-*、并发组合、内层定宽与左侧锚点微缩放 + 透明度、侧栏搜索框同格 36px 叠放动效
-  const sidebarWidthProp = css.getProperties("--sidebar-layout-width")[0];
-  assert.ok(sidebarWidthProp, "须注册 @property --sidebar-layout-width 支持桌面侧栏网格平滑伸缩");
-  assert.equal(sidebarWidthProp.declarations.get("syntax"), '"<length>"');
-  assert.equal(sidebarWidthProp.declarations.get("inherits"), "true");
-  assert.equal(sidebarWidthProp.declarations.get("initial-value"), "280px");
+  // 1) CSS 反向红线 + 纯 GPU 合成层契约
+  const sidebarEnteringDecls = css.getDeclarations(".workspace.sidebar-entering", { media: "min-width: 761px" });
+  const sidebarClosingDecls = css.getDeclarations(".workspace.sidebar-closing", { media: "min-width: 761px" });
+  assert.equal(sidebarEnteringDecls.has("transition"), false, "红线：.workspace.sidebar-entering 严禁逐帧过渡 --sidebar-layout-width / grid-template-columns");
+  assert.equal(sidebarClosingDecls.has("transition"), false, "红线：.workspace.sidebar-closing 严禁逐帧过渡 --sidebar-layout-width / grid-template-columns");
+  const forbiddenTransitionPropRe = /(?:--sidebar-layout-width|--workspace-reader-track|grid-template-columns|padding-left|padding-right)/i;
+  for (const rule of css.allRules) {
+    const selText = Array.isArray(rule.selectors) ? rule.selectors.join(",") : String(rule.selector || "");
+    if (!/(?:sidebar-entering|sidebar-closing)/.test(selText)) continue;
+    for (const decl of rule.declarations || []) {
+      if (decl.prop === "transition" || decl.prop === "transition-property") {
+        assert.equal(
+          forbiddenTransitionPropRe.test(decl.value),
+          false,
+          `红线：左侧栏推栏规则 ${selText} 禁止过渡布局属性（实得 ${decl.prop}: ${decl.value}）`
+        );
+      }
+    }
+  }
+  assert.equal(
+    css.findRules(
+      ".workspace.sidebar-entering > .conversation > :is(.messages, .composer-area, .approval-area)",
+      { media: "min-width: 761px" }
+    ).length,
+    0,
+    "红线：禁止 .workspace.sidebar-entering 期间逐帧过渡主会话 padding-left/right"
+  );
+  assert.equal(
+    css.findRules(
+      ".workspace.sidebar-closing > .conversation > :is(.messages, .composer-area, .approval-area)",
+      { media: "min-width: 761px" }
+    ).length,
+    0,
+    "红线：禁止 .workspace.sidebar-closing 期间逐帧过渡主会话 padding-left/right"
+  );
 
-  assert.equal(
-    css.getDeclarationValue(".workspace.sidebar-entering", "transition", { media: "min-width: 761px" }),
-    "--sidebar-layout-width var(--motion-enter-ms) var(--motion-ease-enter)",
-    "桌面侧栏展开推栏过渡须引用 --motion-enter-ms / --motion-ease-enter"
-  );
-  assert.equal(
-    css.getDeclarationValue(".workspace.sidebar-closing", "transition", { media: "min-width: 761px" }),
-    "--sidebar-layout-width var(--motion-exit-ms) var(--motion-ease-exit)",
-    "桌面侧栏收起推栏过渡须引用 --motion-exit-ms / --motion-ease-exit"
-  );
+  // 侧栏动画离流期间显式锁定主会话第 2 列与右栏第 3 列，防止网格自动排布错位且不干扰非动画双列宿主
+  assert.equal(css.getDeclarationValue(".workspace.sidebar-entering > .conversation", "grid-column", { media: "min-width: 761px" }), "2");
+  assert.equal(css.getDeclarationValue(".workspace.sidebar-closing > .conversation", "grid-column", { media: "min-width: 761px" }), "2");
+  assert.equal(css.getDeclarationValue(".workspace.sidebar-closing > .workspace-reader", "grid-column", { media: "min-width: 761px" }), "3");
+
+  const sidebarClosingShellDecls = css.getDeclarations(".workspace.sidebar-closing > .sidebar", { media: "min-width: 761px" });
+  assert.equal(sidebarClosingShellDecls.get("position"), "absolute", "桌面侧栏收起动画期间须脱离网格列流，防止主列逐帧重排");
+  assert.equal(sidebarClosingShellDecls.get("top"), "0");
+  assert.equal(sidebarClosingShellDecls.get("left"), "0");
+  assert.equal(sidebarClosingShellDecls.get("bottom"), "0");
+  assert.equal(sidebarClosingShellDecls.get("width"), "280px");
+  assert.equal(sidebarClosingShellDecls.get("z-index"), "12");
+  assert.equal(sidebarClosingShellDecls.get("pointer-events"), "none");
+  assert.equal(sidebarClosingShellDecls.get("transform-origin"), "left center");
+  assert.equal(sidebarClosingShellDecls.get("will-change"), "transform,opacity");
 
   const sidebarEnterStartDecls = css.getDeclarations(
-    ".workspace.sidebar-entering.sidebar-collapsed > .sidebar > :is(.sidebar-header, .sidebar-action, .sidebar-content)",
+    ".workspace.sidebar-entering.sidebar-collapsed > .sidebar",
     { media: "min-width: 761px" }
   );
   assert.equal(sidebarEnterStartDecls.get("opacity"), "0", "桌面侧栏展开起始态须通过 --motion-* 绑定透明度");
@@ -6026,19 +6358,39 @@ test("PC 端左侧会话列表接入 220ms 展开 / 165ms 收起平滑推栏、�
     "桌面侧栏展开起始态须通过 --motion-* 绑定左侧微缩放"
   );
 
-  const sidebarClosingDecls = css.getDeclarations(
-    ".workspace.sidebar-closing > .sidebar > :is(.sidebar-header, .sidebar-action, .sidebar-content)",
+  const sidebarEnterEndDecls = css.getDeclarations(
+    ".workspace.sidebar-entering:not(.sidebar-collapsed) > .sidebar",
     { media: "min-width: 761px" }
   );
-  assert.equal(sidebarClosingDecls.get("opacity"), "0");
+  assert.equal(sidebarEnterEndDecls.get("opacity"), "1");
+  assert.equal(sidebarEnterEndDecls.get("transform"), "scale(1) translate3d(0,0,0)");
   assert.equal(
-    sidebarClosingDecls.get("transform"),
+    sidebarEnterEndDecls.get("transition"),
+    "transform var(--motion-enter-ms) var(--motion-ease-enter),opacity var(--motion-enter-ms) var(--motion-ease-enter)",
+    "桌面侧栏展开态须仅走纯 GPU transform + opacity（220ms）"
+  );
+
+  const sidebarClosingEndDecls = css.getDeclarations(
+    ".workspace.sidebar-closing.sidebar-collapsed > .sidebar",
+    { media: "min-width: 761px" }
+  );
+  assert.equal(sidebarClosingEndDecls.get("opacity"), "0");
+  assert.equal(
+    sidebarClosingEndDecls.get("transform"),
     "scale(var(--motion-scale-from)) translate3d(calc(var(--motion-shift-panel) * -1),0,0)"
   );
   assert.equal(
-    sidebarClosingDecls.get("transition"),
+    sidebarClosingEndDecls.get("transition"),
     "transform var(--motion-exit-ms) var(--motion-ease-exit),opacity var(--motion-exit-ms) var(--motion-ease-exit)",
-    "桌面侧栏收起态须引用 --motion-exit-ms / --motion-ease-exit 同步微缩放与淡出"
+    "桌面侧栏收起态须引用 --motion-exit-ms / --motion-ease-exit 同步微缩放与淡出（165ms）"
+  );
+  assert.equal(
+    css.getDeclarationValue(".workspace.sidebar-entering:not(.sidebar-collapsed) > .sidebar", "transition", { media: "prefers-reduced-motion: reduce" }),
+    "none"
+  );
+  assert.equal(
+    css.getDeclarationValue(".workspace.sidebar-closing.sidebar-collapsed > .sidebar", "transition", { media: "prefers-reduced-motion: reduce" }),
+    "none"
   );
 
   const sidebarActionDecls = css.getDeclarations(".sidebar-action", { media: null });
@@ -6065,8 +6417,9 @@ test("PC 端左侧会话列表接入 220ms 展开 / 165ms 收起平滑推栏、�
   );
   assert.equal(searchCloseDecls.get("pointer-events"), "none");
 
-  // 2) 运行时状态机验证（加载真实 features/shell.js + features/shell-state.js + ui/motion.js 执行 shell()）
-  const dragCalls = [];
+  // 2) 运行时状态机验证（加载真实 features/shell.js + features/shell-state.js + ui/panel-push-motion.js + ui/motion.js 执行 shell()）
+  const anchorCalls = [];
+  const preserveEntrySnapshots = [];
   let reducedMotion = false;
   let compactMatches = false;
   let mediaListener = null;
@@ -6077,6 +6430,7 @@ test("PC 端左侧会话列表接入 220ms 展开 / 165ms 收起平滑推栏、�
     const classes = new Set();
     const attrs = new Map();
     const listeners = new Map();
+    const styles = new Map();
     let reflows = 0;
     return {
       hidden: false,
@@ -6087,14 +6441,19 @@ test("PC 端左侧会话列表接入 220ms 展开 / 165ms 收起平滑推栏、�
       offsetWidth: 280,
       clientWidth: 280,
       focused: 0,
-      style: { getPropertyValue: () => "", setProperty() {}, removeProperty() {} },
+      style: {
+        values: styles,
+        getPropertyValue: k => styles.get(k) ?? "",
+        setProperty: (k, v) => styles.set(k, v),
+        removeProperty: k => styles.delete(k),
+      },
       setAttribute(k, v) { attrs.set(k, String(v)); },
       getAttribute(k) { return attrs.get(k) ?? null; },
       append() {},
       remove() {},
       focus() { this.focused += 1; },
       querySelector() { return this; },
-      getBoundingClientRect() { reflows += 1; return { width: 280 }; },
+      getBoundingClientRect() { reflows += 1; return { width: this.clientWidth || 280 }; },
       get reflowCount() { return reflows; },
       classList: {
         add: (...xs) => xs.forEach(x => classes.add(x)),
@@ -6112,10 +6471,10 @@ test("PC 端左侧会话列表接入 220ms 展开 / 165ms 收起平滑推栏、�
     };
   };
   const nodes = new Map([
-    [".workspace", makeNode()],
-    ["#session-sidebar", makeNode()],
+    [".workspace", makeNode({ clientWidth: 1400 })],
+    ["#session-sidebar", makeNode({ clientWidth: 280 })],
     [".sidebar-backdrop", makeNode()],
-    [".conversation", makeNode()],
+    [".conversation", makeNode({ clientWidth: 1120 })],
     ["#open-sidebar", makeNode()],
     ["#sidebar-content", makeNode()],
     ["#sidebar-search", makeNode()],
@@ -6135,7 +6494,11 @@ test("PC 端左侧会话列表接入 220ms 展开 / 165ms 收起平滑推栏、�
       "channels.js": { measurementsExcludingOrigin: () => [], prepareRemoteTunnelAccess() {}, remoteChannelRoutes: () => [], requestRemote: async () => ({}) },
       "platform.js": { openAndroidBrowser() {}, postPlatformMessage() {} },
       "session-menu.js": { mountSessionMenu: () => ({ dispose() {}, updateContext() {}, close() {}, hasBackgroundTasks: () => false, getSubagentsSnapshot: () => null }) },
-      "background-tasks.js": { watchTaskList: () => ({ value: () => ({ items: [] }), dispose() {}, refresh() {} }) },
+      "background-tasks.js": {
+        backgroundTaskCount: () => 0,
+        normalizeBackgroundTasks: () => [],
+        watchTaskList: () => ({ value: () => ({ items: [] }), dispose() {}, refresh() {} }),
+      },
       "session-tools.js": { mountSessionTools: () => ({ dispose() {}, updateContext() {}, open() {}, openSubagents() {} }) },
       "ui/clipboard.js": { copyText: async () => {} },
       "ui/dialog.js": { confirmAction: async () => false },
@@ -6171,9 +6534,20 @@ test("PC 端左侧会话列表接入 220ms 展开 / 165ms 收起平滑推栏、�
           setVisible() {},
           updateComposer() {},
           widthAnchor: {
-            preserve: fn => { dragCalls.push("preserve"); fn(); },
-            beginDrag: () => dragCalls.push("begin"),
-            endDrag: () => dragCalls.push("end"),
+            preserve: fn => {
+              anchorCalls.push("preserve");
+              const wsNode = nodes.get(".workspace");
+              // 真实模拟 widthAnchor.preserve 入口先读 clientWidth 时看到的 workspace.classList 状态，
+              // 用于校验反向打断进入 preserve 前 sidebar-entering / sidebar-closing 未被提前篡改引发回流闪跳。
+              preserveEntrySnapshots.push({
+                entering: wsNode?.classList.contains("sidebar-entering") === true,
+                closing: wsNode?.classList.contains("sidebar-closing") === true,
+                collapsed: wsNode?.classList.contains("sidebar-collapsed") === true,
+              });
+              fn();
+            },
+            beginDrag: () => anchorCalls.push("begin"),
+            endDrag: () => anchorCalls.push("end"),
             dispose() {},
           },
           composerScroll: null,
@@ -6255,7 +6629,7 @@ test("PC 端左侧会话列表接入 220ms 展开 / 165ms 收起平滑推栏、�
     },
     globals: {
       performance: { now: () => 1000 },
-      window: { getComputedStyle: () => ({}), dispatchEvent() {}, addEventListener() {}, removeEventListener() {} },
+      window: { getComputedStyle: () => ({ getPropertyValue: () => "" }), dispatchEvent() {}, addEventListener() {}, removeEventListener() {} },
       document: { querySelectorAll: () => [], addEventListener() {}, removeEventListener() {} },
       matchMedia: q => ({
         get matches() { return q.includes("prefers-reduced-motion") ? reducedMotion : compactMatches; },
@@ -6273,48 +6647,88 @@ test("PC 端左侧会话列表接入 220ms 展开 / 165ms 收起平滑推栏、�
   ]);
   shell();
   const ws = nodes.get(".workspace");
+  const sidebarEl = nodes.get("#session-sidebar");
+  const convEl = nodes.get(".conversation");
   const toggleBtn = nodes.get("#open-sidebar");
   const searchToggle = nodes.get("#sidebar-search-toggle");
   const searchControl = nodes.get("#sidebar-search-control");
   const searchInput = nodes.get("#sidebar-search");
   const newChatBtn = nodes.get("#new-chat");
 
-  // 2a) 点击收起：挂 sidebar-closing + sidebar-collapsed，锁定阅读锚点，transitionend 后清类释放锚点
+  // 2a) 路径 A1（1400px 未缩窄）：点击收起，首帧一次性切终态列宽 + 单次 widthAnchor.preserve + 子块纯 GPU 平移，sidebarEl.transitionend 后清类与 CSS 变量
   toggleBtn.onclick();
   assert.equal(shellState.desktopSidebarOpen, false);
-  assert.equal(ws.classList.contains("sidebar-closing"), true, "桌面收起应挂载 sidebar-closing 播放 165ms 退场");
+  assert.deepEqual(
+    preserveEntrySnapshots.at(-1),
+    { entering: false, closing: false, collapsed: false },
+    "稳态收起进入 widthAnchor.preserve 前不得提前挂载 sidebar-closing"
+  );
+  assert.equal(ws.classList.contains("sidebar-closing"), true, "桌面收起应挂载 sidebar-closing 播放 165ms 纯 GPU 退场");
   assert.equal(ws.classList.contains("sidebar-collapsed"), true);
-  assert.deepEqual(dragCalls, ["begin"], "桌面侧栏动画开始须锁定主会话阅读锚点");
+  assert.equal(convEl.classList.contains("push-motion-gpu-shift"), true, "路径 A1 收起左侧栏须启用纯 GPU FLIP 子块平移");
+  assert.equal(convEl.classList.contains("push-motion-gpu-shift-from"), false);
+  assert.equal(convEl.style.getPropertyValue("--push-shift-from"), "79px");
+  assert.equal(convEl.style.getPropertyValue("transform"), "", ".conversation 外壳自身严禁设置内联 transform");
+  assert.deepEqual(anchorCalls, ["preserve"], "方案 A 收起仅走单次 preserve，不再挂 beginDrag 逐帧锚点锁");
   assert.equal(timers.at(-1).ms, MOTION_EXIT_FALLBACK_MS, "收起兜底定时器须统一对齐 MOTION_EXIT_FALLBACK_MS (205ms)");
-  ws.emit("transitionend", { propertyName: "--sidebar-layout-width" });
+  sidebarEl.emit("transitionend", { propertyName: "transform" });
   assert.equal(ws.classList.contains("sidebar-closing"), false);
-  assert.deepEqual(dragCalls, ["begin", "end"], "动画结束后须释放主会话阅读锚点");
+  assert.equal(convEl.classList.contains("push-motion-gpu-shift"), false, "动画结束后须移除 push-motion-gpu-shift");
+  assert.equal(convEl.style.getPropertyValue("--push-shift-from"), "", "动画结束后须清除 --push-shift-from");
+  assert.equal(convEl.style.getPropertyValue("--push-motion-duration"), "", "动画结束后须清除 --push-motion-duration");
+  assert.equal(convEl.style.getPropertyValue("--push-motion-easing"), "", "动画结束后须清除 --push-motion-easing");
+  assert.equal(convEl.style.getPropertyValue("transform"), "", "动画结束后 .conversation 外壳仍无内联 transform");
 
-  // 2b) 点击展开：挂 sidebar-entering 并移除 sidebar-collapsed，统一对齐 MOTION_ENTER_FALLBACK_MS (280ms)
+  // 2b) 点击展开：挂 sidebar-entering 并移除 sidebar-collapsed，路径 A1 反向位移 -79px，统一对齐 MOTION_ENTER_FALLBACK_MS (280ms)
   toggleBtn.onclick();
   assert.equal(shellState.desktopSidebarOpen, true);
-  assert.equal(ws.classList.contains("sidebar-entering"), true, "桌面展开应挂载 sidebar-entering 播放 220ms 入场");
+  assert.deepEqual(
+    preserveEntrySnapshots.at(-1),
+    { entering: false, closing: false, collapsed: true },
+    "稳态展开进入 widthAnchor.preserve 前不得提前挂载 sidebar-entering"
+  );
+  assert.equal(ws.classList.contains("sidebar-entering"), true, "桌面展开应挂载 sidebar-entering 播放 220ms 纯 GPU 入场");
   assert.equal(ws.classList.contains("sidebar-collapsed"), false);
+  assert.equal(convEl.classList.contains("push-motion-gpu-shift"), true);
+  assert.equal(convEl.style.getPropertyValue("--push-shift-from"), "-79px");
   assert.equal(timers.at(-1).ms, MOTION_ENTER_FALLBACK_MS, "展开兜底定时器须统一对齐 MOTION_ENTER_FALLBACK_MS (280ms)");
 
-  // 2c) 展开中途反向打断立刻点收起：复用现有阅读锚点不重复 beginDrag，且无缝切到 sidebar-closing
-  const reflowsBeforeReverse = ws.reflowCount;
+  // 2c) 展开中途反向打断立刻点收起：进入 preserve 前不得提前篡改 sidebar-entering/sidebar-closing，sidebarEl 零中间强制回流，无缝切到 sidebar-closing
+  const sidebarReflowsBeforeReverse = sidebarEl.reflowCount;
   toggleBtn.onclick();
+  assert.deepEqual(
+    preserveEntrySnapshots.at(-1),
+    { entering: true, closing: false, collapsed: false },
+    "[P1-3] 反向打断进入 widthAnchor.preserve 前须保留原 sidebar-entering 且不得提前挂载 sidebar-closing，防止入口读 clientWidth 闪跳"
+  );
   assert.equal(shellState.desktopSidebarOpen, false);
   assert.equal(ws.classList.contains("sidebar-entering"), false);
   assert.equal(ws.classList.contains("sidebar-closing"), true);
-  assert.equal(ws.reflowCount, reflowsBeforeReverse, "反向打断不得插入中间态强制回流防止位置闪跳");
-  assert.deepEqual(dragCalls, ["begin", "end", "begin"], "反向打断须复用在途阅读锚点锁");
+  assert.equal(sidebarEl.reflowCount, sidebarReflowsBeforeReverse, "反向打断不得对侧栏插入中间态强制回流防止位置闪跳");
 
-  // 2d) 跨 760px 断点切入手机模式：瞬时收敛桌面过渡类并释放锚点
+  // 2d) 跨 760px 断点切入手机模式：瞬时收敛桌面过渡类并彻底清理 push-motion-gpu-shift
   compactMatches = true;
   mediaListener();
   assert.equal(ws.classList.contains("sidebar-closing"), false);
-  assert.deepEqual(dragCalls, ["begin", "end", "begin", "end"]);
+  assert.equal(convEl.classList.contains("push-motion-gpu-shift"), false, "跨断点切换须彻底清理主会话 GPU 平移状态");
+
+  // 2d-2) 切回窄桌面屏（1000px）走路径 A2（single-reflow-slide）：展开左栏使正文从 950 缩窄至 672，首帧单次 preserve 且不挂 push-motion-gpu-shift
+  compactMatches = false;
+  ws.clientWidth = 1000;
+  mediaListener();
+  const preservesBeforeA2 = anchorCalls.length;
+  toggleBtn.onclick();
+  assert.equal(shellState.desktopSidebarOpen, true);
+  assert.equal(ws.classList.contains("sidebar-entering"), true);
+  assert.equal(convEl.classList.contains("push-motion-gpu-shift"), false, "窄屏缩窄路径 A2 不得对 .conversation 挂载 GPU 平移");
+  assert.equal(anchorCalls.length, preservesBeforeA2 + 1, "路径 A2 须由 widthAnchor.preserve 执行首帧单次滚动锚点校准");
+  sidebarEl.emit("transitionend", { propertyName: "transform" });
+  assert.equal(ws.classList.contains("sidebar-entering"), false);
+  // 恢复收起状态供后续 2f 测试从关闭 -> 展开
+  toggleBtn.onclick();
+  sidebarEl.emit("transitionend", { propertyName: "transform" });
 
   // 2e) 侧栏搜索输入框：单击搜索图标 220ms 弹入并聚焦，再次点击播放 165ms 退场同时 #new-chat 淡入回归，中途重开无缝打断
-  compactMatches = false;
-  mediaListener();
   reducedMotion = false;
   searchToggle.onclick();
   assert.equal(searchControl.hidden, false);
@@ -6350,7 +6764,8 @@ test("PC 端左侧会话列表接入 220ms 展开 / 165ms 收起平滑推栏、�
   toggleBtn.onclick();
   assert.equal(shellState.desktopSidebarOpen, true);
   assert.equal(ws.classList.contains("sidebar-entering"), false, "减少动效时桌面侧栏展开须跳过过渡动画");
-  assert.equal(dragCalls.at(-1), "preserve");
+  assert.equal(convEl.classList.contains("push-motion-gpu-shift"), false);
+  assert.equal(anchorCalls.at(-1), "preserve");
   searchToggle.onclick();
   assert.equal(searchControl.hidden, false);
   assert.equal(searchControl.classList.contains("sidebar-search-entering"), false, "减少动效时搜索框展开须跳过过渡");
@@ -7516,4 +7931,1158 @@ test("[StructFix-3 / 用例 2] 移动端跨项目 openChange 异步退场期内 
   assert.equal(await newCrossOpen, true, "新跨项目 openChange 应正常完成加载");
 
   m.api.dispose();
+});
+
+test("[F1-A / OPT-013 回归] 52px 主导航像素级公式、子块纯 GPU 平移与令牌隔离、退场期 widthBounds、ResizeObserver 防误掐及收尾顺序", async () => {
+  // 1) [P1-1] 52px 主导航（1920/1868 与 1600/1548）像素级 classifyPushTransition 验证 + [P1-2 & P1-4] 原语令牌隔离与打断进度衔接
+  let fakeNow = 1000;
+  let sampleTransform = "";
+  const prevPerf = globalThis.performance;
+  const prevWin = globalThis.window;
+  const unitLoader = createHarnessModuleLoader({
+    globals: {
+      performance: { now: () => fakeNow },
+      window: {
+        getComputedStyle: el => ({ transform: el?.dataset?.sample === "true" ? sampleTransform : "" }),
+      },
+    },
+  });
+  trackLoader(unitLoader);
+  const {
+    classifyPushTransition,
+    applyConversationGpuShift,
+    clearConversationGpuShift,
+  } = await unitLoader.importModule("ui/panel-push-motion.js");
+
+  // 1a) 1920 视口 + 52px 主导航（hostWidth = 1868），sidebar = 280, reader = 480：
+  //     打开右栏前：padStart = max(24, 1588 - 960 - 475) = 153 -> center = 280 + 153 + 475 = 908；
+  //     打开右栏后：padStart = (1108 - 950) / 2 = 79 -> center = 280 + 79 + 475 = 834；
+  //     精准位移 shiftX = -74（初始偏移 +74px，彻底消除原 26px 跳变）。
+  const nav1920Open = classifyPushTransition({
+    hostWidth: 1868,
+    viewportWidth: 1920,
+    sidebarOpenBefore: true,
+    sidebarOpenAfter: true,
+    readerOpenBefore: false,
+    readerOpenAfter: true,
+    sidebarWidth: 280,
+    readerWidth: 480,
+  });
+  assert.equal(nav1920Open.mode, "gpu-shift");
+  assert.equal(nav1920Open.widthChanged, false);
+  assert.equal(nav1920Open.mainColBefore, 1588);
+  assert.equal(nav1920Open.mainColAfter, 1108);
+  assert.equal(nav1920Open.shiftX, -74, "1920/1868 展开右栏须精确平移 -74px（零 26px 跳变）");
+
+  const nav1920Close = classifyPushTransition({
+    hostWidth: 1868,
+    viewportWidth: 1920,
+    sidebarOpenBefore: true,
+    sidebarOpenAfter: true,
+    readerOpenBefore: true,
+    readerOpenAfter: false,
+    sidebarWidth: 280,
+    readerWidth: 480,
+  });
+  assert.equal(nav1920Close.mode, "gpu-shift");
+  assert.equal(nav1920Close.shiftX, 74, "1920/1868 关闭右栏须精确平移 +74px");
+
+  // 1b) 1600 视口 + 52px 主导航（hostWidth = 1548），sidebar = 280, reader = 480：
+  //     无右栏收起左栏：收起前 padStart = max(24, 1268 - 800 - 475) = 24 (center = 779)；
+  //     收起后 padStart = max(24, 1548 - 800 - 475) = 273 (center = 748) -> shiftX = -31；
+  //     左栏收起态打开右栏：center 748 -> (1068 - 950)/2 + 475 = 534 -> shiftX = -214；
+  //     左栏展开态打开右栏：eff 950 -> 740 -> single-reflow-slide。
+  const nav1600LeftClose = classifyPushTransition({
+    hostWidth: 1548,
+    viewportWidth: 1600,
+    sidebarOpenBefore: true,
+    sidebarOpenAfter: false,
+    readerOpenBefore: false,
+    readerOpenAfter: false,
+    sidebarWidth: 280,
+    readerWidth: 480,
+  });
+  assert.equal(nav1600LeftClose.mode, "gpu-shift");
+  assert.equal(nav1600LeftClose.shiftX, -31, "1600/1548 无右栏收起左栏须精确平移 -31px");
+
+  const nav1600LeftOpen = classifyPushTransition({
+    hostWidth: 1548,
+    viewportWidth: 1600,
+    sidebarOpenBefore: false,
+    sidebarOpenAfter: true,
+    readerOpenBefore: false,
+    readerOpenAfter: false,
+    sidebarWidth: 280,
+    readerWidth: 480,
+  });
+  assert.equal(nav1600LeftOpen.mode, "gpu-shift");
+  assert.equal(nav1600LeftOpen.shiftX, 31, "1600/1548 无右栏展开左栏须精确平移 +31px");
+
+  const nav1600ReaderWithCollapsedLeft = classifyPushTransition({
+    hostWidth: 1548,
+    viewportWidth: 1600,
+    sidebarOpenBefore: false,
+    sidebarOpenAfter: false,
+    readerOpenBefore: false,
+    readerOpenAfter: true,
+    sidebarWidth: 280,
+    readerWidth: 480,
+  });
+  assert.equal(nav1600ReaderWithCollapsedLeft.mode, "gpu-shift");
+  assert.equal(nav1600ReaderWithCollapsedLeft.shiftX, -214, "1600/1548 左栏收起态展开右栏须精确平移 -214px");
+
+  const nav1600ReaderWithOpenLeft = classifyPushTransition({
+    hostWidth: 1548,
+    viewportWidth: 1600,
+    sidebarOpenBefore: true,
+    sidebarOpenAfter: true,
+    readerOpenBefore: false,
+    readerOpenAfter: true,
+    sidebarWidth: 280,
+    readerWidth: 480,
+  });
+  assert.equal(nav1600ReaderWithOpenLeft.mode, "single-reflow-slide");
+  assert.equal(nav1600ReaderWithOpenLeft.effBefore, 950);
+  assert.equal(nav1600ReaderWithOpenLeft.effAfter, 740);
+
+  // 1c) [P1-2 & P1-4] applyConversationGpuShift / clearConversationGpuShift 令牌隔离 + 反向打断实测矩阵与时间戳估算
+  const makeMiniEl = (cls = "", dataset = {}) => {
+    const styles = new Map();
+    const classes = new Set(cls.split(/\s+/).filter(Boolean));
+    return {
+      hidden: false,
+      dataset,
+      children: [],
+      style: {
+        values: styles,
+        getPropertyValue: k => styles.get(k) ?? "",
+        setProperty: (k, v) => styles.set(k, v),
+        removeProperty: k => styles.delete(k),
+      },
+      classList: {
+        add: (...xs) => xs.forEach(x => classes.add(x)),
+        remove: (...xs) => xs.forEach(x => classes.delete(x)),
+        contains: x => classes.has(x),
+      },
+      getBoundingClientRect() { return { width: 1000, height: 600 }; },
+    };
+  };
+  const mockConv = makeMiniEl("conversation");
+  const mockShell = makeMiniEl("messages-shell");
+  const mockMessages = makeMiniEl("messages");
+  const mockTurn = makeMiniEl("turn", { sample: "true" });
+  mockMessages.children.push(mockTurn);
+  mockShell.children.push(mockMessages);
+  mockConv.children.push(mockShell);
+
+  // 无 getComputedStyle 矩阵时按内部时间戳估算剩余位移
+  fakeNow = 1000;
+  sampleTransform = "";
+  const token1 = applyConversationGpuShift(mockConv, -74, { durationMs: 200 });
+  assert.equal(typeof token1, "number");
+  assert.equal(mockConv.classList.contains("push-motion-gpu-shift"), true);
+  assert.equal(mockConv.classList.contains("push-motion-gpu-shift-from"), false);
+  assert.equal(mockConv.style.getPropertyValue("--push-shift-from"), "74px");
+  assert.equal(mockConv.style.getPropertyValue("transform"), "", "外壳绝不得设置内联 transform");
+
+  // 经过 100ms（50% 进度，估算 currentTx = +37px），并发另一侧叠加 shiftX = -31px -> 新起点 37 - (-31) = +68px
+  fakeNow = 1100;
+  const token2 = applyConversationGpuShift(mockConv, -31, { durationMs: 200 });
+  assert.ok(typeof token2 === "number" && token2 > token1, "新所有权令牌须严格递增");
+  assert.equal(mockConv.style.getPropertyValue("--push-shift-from"), "68px", "无真实 getComputedStyle 时须按进度精确估算衔接位移");
+
+  // 旧持有者 token1 结束释放：绝不得误掐当前持有者 token2！
+  assert.equal(clearConversationGpuShift(mockConv, { token: token1 }), false, "过期令牌绝不得清除当前活跃 GPU 平移");
+  assert.equal(mockConv.classList.contains("push-motion-gpu-shift"), true);
+  assert.equal(mockConv.style.getPropertyValue("--push-shift-from"), "68px");
+
+  // 若子块存在真实 getComputedStyle 矩阵（如 matrix(1, 0, 0, 1, 20, 0)），优先按实测矩阵计算打断起点：20 - 74 = -54px
+  sampleTransform = "matrix(1, 0, 0, 1, 20, 0)";
+  const token3 = applyConversationGpuShift(mockConv, 74, { durationMs: 165, previousToken: token2 });
+  assert.equal(mockConv.style.getPropertyValue("--push-shift-from"), "-54px", "有真实计算矩阵时须优先按子块实测 translateX 无缝衔接");
+  assert.equal(clearConversationGpuShift(mockConv, { token: token2 }), false);
+  assert.equal(clearConversationGpuShift(mockConv, { token: token3 }), true, "当前持有者释放须彻底清理");
+  assert.equal(mockConv.classList.contains("push-motion-gpu-shift"), false);
+  assert.equal(mockConv.style.getPropertyValue("--push-shift-from"), "");
+  assert.equal(mockConv.style.getPropertyValue("--push-motion-duration"), "");
+  assert.equal(mockConv.style.getPropertyValue("--push-motion-easing"), "");
+  void prevPerf;
+  void prevWin;
+
+  // 2) [P1-1, P1-4, P2-1] reader-layout.js 运行时沙箱：
+  //    - 1920 视口 / 1868 hostWidth 精确计算 +74px；
+  //    - 退场期 widthBounds() 不扣减折叠离流侧栏 280px（即便 sidebar.width = 268.8）；
+  //    - ResizeObserver 仅观察 workspace 且在侧栏动画期未缩放 workspace 时不误掐并发动画；
+  //    - 左右双栏并发令牌隔离，右栏先结束不误清左栏在途 GPU shift；
+  //    - 关闭分支先 finishDrag(false) 再 planReaderPush + onSeparatorDblClick 先结算 readerMotion。
+  const observedTargets = [];
+  const resizeCallbacks = [];
+  const timers = [];
+  const makeEl = (tag, className = "", text = "") => {
+    const attrs = new Map();
+    const listeners = new Map();
+    const styles = new Map();
+    const capturedPointers = new Set();
+    const classes = new Set(String(className || "").split(/\s+/).filter(Boolean));
+    return {
+      tag,
+      get className() { return [...classes].join(" "); },
+      set className(v) { classes.clear(); String(v || "").split(/\s+/).filter(Boolean).forEach(c => classes.add(c)); },
+      textContent: text,
+      innerHTML: "",
+      children: [],
+      parent: null,
+      get parentElement() { return this.parent; },
+      hidden: false,
+      inert: false,
+      disabled: false,
+      isConnected: true,
+      tabIndex: 0,
+      scrollLeft: 0,
+      clientWidth: 1868,
+      width: 32,
+      style: {
+        values: styles,
+        getPropertyValue: k => styles.get(k) ?? "",
+        setProperty: (k, v) => styles.set(k, v),
+        removeProperty: k => styles.delete(k),
+      },
+      classList: {
+        add: (...names) => names.forEach(n => classes.add(n)),
+        remove: (...names) => names.forEach(n => classes.delete(n)),
+        toggle: (n, f) => { const on = f ?? !classes.has(n); if (on) classes.add(n); else classes.delete(n); return on; },
+        contains: n => classes.has(n),
+      },
+      append(...nodes) {
+        for (const n of nodes) {
+          if (!n) continue;
+          if (n.parent) n.parent.children = n.parent.children.filter(c => c !== n);
+          n.parent = this;
+          this.children.push(n);
+        }
+      },
+      insertBefore(child, ref) {
+        if (child.parent) child.parent.children = child.parent.children.filter(c => c !== child);
+        child.parent = this;
+        const idx = ref ? this.children.indexOf(ref) : -1;
+        if (idx >= 0) this.children.splice(idx, 0, child);
+        else this.children.push(child);
+      },
+      after(child) {
+        if (child.parent) child.parent.children = child.parent.children.filter(c => c !== child);
+        child.parent = this.parent;
+        this.parent.children.splice(this.parent.children.indexOf(this) + 1, 0, child);
+      },
+      remove() { this.isConnected = false; if (this.parent) { this.parent.children = this.parent.children.filter(c => c !== this); this.parent = null; } },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.get(k) ?? null; },
+      setPointerCapture(id) { capturedPointers.add(id); },
+      hasPointerCapture(id) { return capturedPointers.has(id); },
+      releasePointerCapture(id) { capturedPointers.delete(id); },
+      querySelector(sel) {
+        const name = sel.replace(":scope > ", "").slice(1);
+        return this.children.find(c => c.classList.contains(name)) || null;
+      },
+      getBoundingClientRect() { return { top: 10, right: 1896, width: this.width || 32, height: 32 }; },
+      scrollIntoView() {},
+      focus() {},
+      addEventListener(type, fn) { if (!listeners.has(type)) listeners.set(type, new Set()); listeners.get(type).add(fn); },
+      removeEventListener(type, fn) { listeners.get(type)?.delete(fn); },
+      emit(type, ev = {}) {
+        const event = { target: this, preventDefault() {}, stopPropagation() {}, ...ev };
+        for (const fn of [...(listeners.get(type) || [])]) fn(event);
+      },
+    };
+  };
+  const workspace = makeEl("div", "workspace");
+  workspace.clientWidth = 1868;
+  const sidebar = makeEl("aside", "sidebar");
+  sidebar.width = 280;
+  const conversation = makeEl("main", "conversation");
+  const header = makeEl("header", "conversation-header");
+  const trigger = makeEl("button", "session-tools-trigger");
+  header.append(trigger);
+  conversation.append(header);
+  workspace.append(sidebar, conversation);
+
+  const state = { deviceId: "dev", cacheScope: "scope-f1a", threadId: "thread-f1a" };
+  const dummyRenderer = () => ({ open() {}, updateContext() {}, hide() {}, close() {}, dispose() {}, setVisible() {} });
+  const sandboxDoc = {
+    activeElement: null,
+    hidden: false,
+    body: makeEl("body"),
+    documentElement: { dataset: {} },
+    createElement: tag => makeEl(tag),
+    createTextNode: text => ({ nodeType: 3, textContent: String(text ?? "") }),
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  const sandboxWin = {
+    innerWidth: 1920,
+    getComputedStyle: () => ({ getPropertyValue: () => "", display: "flex" }),
+    matchMedia: q => ({
+      matches: !q.includes("prefers-reduced-motion"),
+      addEventListener() {},
+      removeEventListener() {},
+    }),
+    location: { href: "http://127.0.0.1:45222/" },
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  sandboxWin.parent = sandboxWin;
+  const storage = new Map();
+  let sandboxNow = 5000;
+  const sandboxLoader = createHarnessModuleLoader({
+    mocks: {
+      "channels.js": { measurementsExcludingOrigin: () => [], requestReadOverWs: async () => null, requestRemote: async () => ({}) },
+      "session-files.js": {
+        createWorkspaceBranch: () => makeEl("span", "workspace-branch"),
+        createWorkspaceLocation: () => ({ element: makeEl("div"), set() {}, clear() {} }),
+        displayWorkspaceName: v => v,
+        displayWorkspacePath: v => v,
+        mountPreviewControlsScroll: () => ({ sync() {}, dispose() {} }),
+        mountSessionFiles: dummyRenderer,
+        setWorkspaceBranch: () => {},
+      },
+      "attachments.js": { safeInlineImageSource: v => v },
+      "platform.js": { isAndroidContainer: () => false },
+      "ui/button.js": { createButton: (opts = {}) => makeEl("button", opts.className || "", opts.label || "") },
+      "ui/icons.js": { icon: () => makeEl("span", "ui-icon") },
+      "ui/input.js": { createSearchInput: () => ({ root: makeEl("div"), input: makeEl("input"), clear: makeEl("button"), sync() {}, dispose() {} }) },
+      "ui/datetime.js": { activeDateTimePicker: null },
+      "ui/popup.js": { activePopup: null, cancelPendingPopup: () => {}, closePopup: () => {}, openPopup: () => {}, pendingPopup: null },
+      "ui/mobile-screen.js": {
+        acquireWorkspaceInertLock: () => {},
+        cancelMobileScreenExit: () => {},
+        clearMobileScreenRoutes: s => ({ ...(s || {}) }),
+        enterMobileScreen: () => {},
+        exitMobileScreen: (_el, _opts, onDone) => { onDone?.(); return { cancel() {} }; },
+        hasTopModalOrPopup: () => false,
+        releaseWorkspaceInertLock: () => {},
+        restoreMobileScreenFocus: () => {},
+        stripRelatedReturnToParent: s => ({ ...(s || {}) }),
+        trapMobileScreenTabFocus: () => false,
+      },
+      "task-views.js": { mountTaskLauncher: dummyRenderer, mountTaskView: dummyRenderer, mountMobileTaskView: dummyRenderer },
+      "subagent-views.js": { mountSubagentsView: dummyRenderer, mountMobileSubagentsView: dummyRenderer },
+    },
+    globals: {
+      document: sandboxDoc,
+      window: sandboxWin,
+      location: sandboxWin.location,
+      performance: { now: () => sandboxNow },
+      history: { state: null, pushState() {}, replaceState() {}, back() {} },
+      requestAnimationFrame: fn => { fn(); return 1; },
+      cancelAnimationFrame: () => {},
+      setTimeout(fn, ms) { const t = { fn, ms, cleared: false }; timers.push(t); return t; },
+      clearTimeout(t) { if (t) t.cleared = true; },
+      ResizeObserver: class {
+        constructor(cb) { resizeCallbacks.push(cb); }
+        observe(target) { observedTargets.push(target); }
+        disconnect() {}
+      },
+      MutationObserver: class { observe() {} disconnect() {} },
+      localStorage: {
+        getItem: k => storage.get(k) ?? null,
+        setItem: (k, v) => storage.set(k, String(v)),
+      },
+    },
+  });
+  trackLoader(sandboxLoader);
+  const [{ mountSessionTools }, sandboxPushMotion] = await Promise.all([
+    sandboxLoader.importModule("session-tools.js"),
+    sandboxLoader.importModule("ui/panel-push-motion.js"),
+  ]);
+  const api = mountSessionTools({
+    workspace,
+    trigger,
+    getContext: () => state,
+    preserveHostWidth: fn => fn(),
+  });
+  const dock = workspace.children.at(-1);
+  const [separator, toolbar] = dock.children;
+  const toggle = header.children[1];
+
+  // 2a) [P1-4] ResizeObserver 仅观察 workspace，绝不观察 .sidebar
+  assert.deepEqual(observedTargets, [workspace], "reader-layout ResizeObserver 须仅观察 workspace，绝不观察 .sidebar");
+
+  // 2b) [P1-1 & P1-2] 1920 视口 + 1868 hostWidth 展开右栏：初始偏移精准 +74px，外壳自身无 transform
+  toggle.emit("click");
+  assert.equal(workspace.classList.contains("workspace-reader-entering"), true);
+  assert.equal(conversation.classList.contains("push-motion-gpu-shift"), true);
+  assert.equal(conversation.style.getPropertyValue("--push-shift-from"), "74px", "1920/1868 展开右栏须为 +74px 零偏差");
+  assert.equal(conversation.style.getPropertyValue("transform"), "");
+
+  // 2c) [P1-4] 并发开合令牌隔离 + ResizeObserver 不误掐并发动画：
+  //     右栏仍在 workspace-reader-entering 时，模拟左栏进入 sidebar-closing 并抢占新 GPU shift token
+  sandboxNow = 5050;
+  workspace.classList.add("sidebar-closing", "sidebar-collapsed");
+  sidebar.width = 268.8; // 模拟 scale(0.96) 离流退场中的视觉包围盒宽度
+  const leftToken = sandboxPushMotion.applyConversationGpuShift(conversation, -31, { durationMs: 165 });
+  assert.equal(typeof leftToken, "number");
+  // 侧栏动画期触发 ResizeObserver（workspace.clientWidth 未变）：绝不得误掐右栏或清除左栏 GPU shift！
+  for (const cb of resizeCallbacks) cb([{ target: workspace }]);
+  assert.equal(workspace.classList.contains("workspace-reader-entering"), true, "侧栏动画期冗余 ResizeObserver 回调不得掐断在途右栏动画");
+  assert.equal(conversation.classList.contains("push-motion-gpu-shift"), true, "侧栏动画期冗余 ResizeObserver 回调不得清除左栏 GPU shift");
+
+  // 右栏先结束 transitionend：只尝试释放右栏旧令牌，绝不得误清左栏在途 GPU shift！
+  dock.emit("transitionend", { propertyName: "transform" });
+  assert.equal(workspace.classList.contains("workspace-reader-entering"), false);
+  assert.equal(conversation.classList.contains("push-motion-gpu-shift"), true, "右栏先结束时按旧令牌释放，绝不得误掐左栏仍活跃的 GPU 平移");
+
+  // 左栏随后以自己的令牌释放：彻底清除 GPU shift
+  assert.equal(sandboxPushMotion.clearConversationGpuShift(conversation, { token: leftToken }), true);
+  assert.equal(conversation.classList.contains("push-motion-gpu-shift"), false);
+
+  // 2d) [P1-4] 左栏处于 sidebar-closing + sidebar-collapsed 退场期且 sidebar.width = 268.8 时，
+  //     widthBounds() 不得扣减已折叠离流侧栏的 268.8px / 280px！
+  workspace.clientWidth = 1200;
+  sandboxWin.innerWidth = 1252;
+  separator.emit("keydown", { key: "End" });
+  assert.equal(
+    separator.getAttribute("aria-valuemax"),
+    String(1200 - 360),
+    "左栏退场折叠态（sidebar-collapsed + scale 268.8px）下 widthBounds 不得误扣 268.8px/280px"
+  );
+  assert.equal(separator.getAttribute("aria-valuenow"), String(1200 - 360));
+
+  // 2e) [P2-1] 关闭分支先 finishDrag(false) 回滚临时拖拽宽度再 planReaderPush：
+  //     先回到 1920/1868 且左栏展开态、偏好宽度 480px，开始拖拽到 860px（会缩窄触发 A2），不松手直接点击关闭
+  workspace.classList.remove("sidebar-closing", "sidebar-collapsed");
+  sidebar.width = 280;
+  workspace.clientWidth = 1868;
+  sandboxWin.innerWidth = 1920;
+  separator.emit("dblclick"); // 恢复持久化 480px
+  assert.equal(workspace.style.getPropertyValue("--workspace-reader-width"), "480px");
+  separator.emit("pointerdown", { button: 0, isPrimary: true, pointerId: 9, clientX: 1400 });
+  separator.emit("pointermove", { pointerId: 9, clientX: 1020 }); // 临时拖宽至 860px（未持久化）
+  assert.equal(workspace.style.getPropertyValue("--workspace-reader-width"), "860px");
+  // 未松手直接触发关闭：先 finishDrag(false) 回滚至 480px，再 planReaderPush(false, 480) -> 精准命中路径 A1（shiftX = +74, --push-shift-from = -74px）
+  toggle.emit("click");
+  assert.equal(workspace.classList.contains("workspace-reader-resizing"), false, "关闭分支须先收敛拖拽态");
+  assert.equal(workspace.style.getPropertyValue("--workspace-reader-width"), "480px", "关闭分支须先回滚临时拖拽宽度");
+  assert.equal(conversation.classList.contains("push-motion-gpu-shift"), true, "回滚至 480px 后应按未缩窄路径 A1 播放纯 GPU 平移");
+  assert.equal(conversation.style.getPropertyValue("--push-shift-from"), "-74px");
+  dock.emit("transitionend", { propertyName: "transform" });
+  assert.equal(dock.hidden, true);
+
+  // 2f) [P2-1] onSeparatorDblClick 入口须先结算在途 readerMotion 再重置宽度为 480px
+  toggle.emit("click"); // 开始展开（entering 中）
+  assert.equal(workspace.classList.contains("workspace-reader-entering"), true);
+  assert.equal(conversation.classList.contains("push-motion-gpu-shift"), true);
+  separator.emit("dblclick");
+  assert.equal(workspace.classList.contains("workspace-reader-entering"), false, "双击分隔线入口须先结算在途入场动画");
+  assert.equal(conversation.classList.contains("push-motion-gpu-shift"), false, "双击结算动画后须释放 GPU shift");
+  assert.strictEqual(toggle.parentElement, toolbar, "双击结算动画后须将开关归位至 toolbar");
+  assert.equal(workspace.style.getPropertyValue("--workspace-reader-width"), "480px");
+
+  api.dispose();
+});
+
+test("[F2-A / OPT-013 回归] @layer overrides 胜过 @layer features、#model-settings 零包含块污染、左栏开合联动右栏边界与过期令牌抵消清零", async () => {
+  // 1) [P1-1] 使用 loadHarnessCss 校验全量合并样式表（含 conversation.css）的真实 @layer 级联胜负：
+  //    @layer overrides 必须严格高于 @layer features 中的 .messages/.approval-area { overflow: auto }，且 @layer layout 中无重复声明。
+  const css = loadHarnessCss();
+  const layerOrderDecl = css.getAtRules("layer").find(r => !r.hasBlock && r.prelude.includes(","));
+  assert.ok(layerOrderDecl, "全量样式表须存在顶层 7 层 @layer 顺序声明");
+  const layerOrder = layerOrderDecl.prelude.split(",").map(s => s.trim());
+  const layoutIdx = layerOrder.indexOf("layout");
+  const featuresIdx = layerOrder.indexOf("features");
+  const overridesIdx = layerOrder.indexOf("overrides");
+  assert.ok(layoutIdx >= 0 && featuresIdx > layoutIdx && overridesIdx > featuresIdx,
+    `层序须严格满足 layout < features < overrides（实得：${layerOrder.join(", ")}）`);
+
+  const messagesOverflowEntries = css.getDeclarationEntries(".messages")
+    .filter(e => e.prop === "overflow" && e.value === "auto");
+  assert.ok(messagesOverflowEntries.length > 0, "conversation.css 应声明 .messages { overflow: auto }");
+  assert.equal(messagesOverflowEntries.at(-1).layer[0], "features");
+
+  const approvalOverflowEntries = css.getDeclarationEntries(".approval-area")
+    .filter(e => e.prop === "overflow" && e.value === "auto");
+  assert.ok(approvalOverflowEntries.length > 0, "conversation.css 应声明 .approval-area { overflow: auto }");
+  assert.equal(approvalOverflowEntries.at(-1).layer[0], "features");
+
+  for (const [sel, expectedOverflowX] of [
+    [".workspace > .conversation.push-motion-gpu-shift > .messages-shell > .messages", "hidden"],
+    [".workspace > .conversation.push-motion-gpu-shift > .messages", "hidden"],
+    [".workspace > .conversation.push-motion-gpu-shift > .messages-shell", "clip"],
+    [".workspace > .conversation.push-motion-gpu-shift > :is(.composer-area, .approval-area)", "clip"],
+  ]) {
+    const entries = css.getDeclarationEntries(sel, { media: "min-width: 761px" }).filter(e => e.prop === "overflow-x");
+    assert.equal(entries.length, 1, `${sel} 的 overflow-x 应保持单源声明（不得在 @layer layout 中重复）`);
+    assert.equal(entries[0].value, expectedOverflowX);
+    assert.equal(entries[0].layer[0], "overrides", `${sel} 的 overflow-x 须归属 @layer overrides 以胜过 @layer features`);
+    assert.ok(layerOrder.indexOf(entries[0].layer[0]) > featuresIdx, `${sel} 层序须高于 @layer features`);
+  }
+
+  // 2) [P1-2] 彻底根除 position: fixed 包含块污染：
+  //    modelMenu 挂载于 composerArea 直接子级（与 composerAnchor 同级、不在 form 内），
+  //    layout.css 对 .composer-area 子块平移精确排除 :not(.model-settings)，且审批外部点击豁免含 .model-settings。
+  for (const rule of css.allRules) {
+    const selText = Array.isArray(rule.selectors) ? rule.selectors.join(",") : String(rule.selector || "");
+    if (!selText.includes("push-motion-gpu-shift")) continue;
+    assert.equal(
+      /composer-area\s*>\s*\*/.test(selText) || /:is\([^)]*\.composer-area[^)]*\)\s*>\s*\*/.test(selText),
+      false,
+      `红线：push-motion-gpu-shift 规则禁止无差别匹配 .composer-area > *（必须排除 :not(.model-settings)），违规选择器：${selText}`
+    );
+  }
+  for (const ancestorSel of [
+    ".workspace > .conversation.push-motion-gpu-shift",
+    ".workspace > .conversation.push-motion-gpu-shift > .composer-area",
+  ]) {
+    const decls = css.getDeclarations(ancestorSel, { media: "min-width: 761px" });
+    assert.equal(decls.has("transform"), false, `红线：#model-settings 祖先 ${ancestorSel} 严禁挂载 transform`);
+    assert.equal(decls.has("will-change"), false, `红线：#model-settings 祖先 ${ancestorSel} 严禁挂载 will-change`);
+  }
+
+  // 2a) 真实运行 createComposerDom + createComposerApprovalFocusController 验证 DOM 层次与审批外部点击豁免
+  class FakeElement {
+    constructor(tag, className = "") {
+      this.tagName = String(tag || "div").toUpperCase();
+      this.children = [];
+      this.parentElement = null;
+      this.id = "";
+      this.hidden = false;
+      this.inert = false;
+      this.disabled = false;
+      this.isConnected = true;
+      this.dataset = {};
+      this.style = {
+        values: new Map(),
+        setProperty(k, v) { this.values.set(k, String(v)); },
+        getPropertyValue(k) { return this.values.get(k) ?? ""; },
+        removeProperty(k) { this.values.delete(k); },
+      };
+      this.attrs = new Map();
+      this.listeners = new Map();
+      const set = new Set(String(className || "").split(/\s+/).filter(Boolean));
+      this._classSet = set;
+      this.classList = {
+        add: (...xs) => xs.forEach(x => { if (x) set.add(x); }),
+        remove: (...xs) => xs.forEach(x => set.delete(x)),
+        toggle: (x, f) => { const on = f ?? !set.has(x); if (on) set.add(x); else set.delete(x); return on; },
+        contains: x => set.has(x),
+      };
+    }
+    get className() { return [...this._classSet].join(" "); }
+    set className(v) { this._classSet.clear(); String(v || "").split(/\s+/).filter(Boolean).forEach(x => this._classSet.add(x)); }
+    append(...nodes) {
+      for (const n of nodes) {
+        if (!n) continue;
+        if (n.parentElement) n.parentElement.children = n.parentElement.children.filter(c => c !== n);
+        n.parentElement = this;
+        this.children.push(n);
+      }
+    }
+    contains(target) {
+      let cur = target;
+      while (cur) {
+        if (cur === this) return true;
+        cur = cur.parentElement;
+      }
+      return false;
+    }
+    matches(selector) {
+      return String(selector || "").split(",").map(s => s.trim()).filter(Boolean).some(part => {
+        if (part.startsWith(".")) return this._classSet.has(part.slice(1));
+        if (part === "dialog[open]") return this.tagName === "DIALOG" && this.attrs.has("open");
+        return false;
+      });
+    }
+    closest(selector) {
+      let cur = this;
+      while (cur) {
+        if (typeof cur.matches === "function" && cur.matches(selector)) return cur;
+        cur = cur.parentElement;
+      }
+      return null;
+    }
+    setAttribute(k, v) { this.attrs.set(k, String(v)); }
+    getAttribute(k) { return this.attrs.get(k) ?? null; }
+    addEventListener(type, fn, opts) {
+      if (!this.listeners.has(type)) this.listeners.set(type, new Set());
+      this.listeners.get(type).add(fn);
+      if (opts?.signal) opts.signal.addEventListener("abort", () => this.listeners.get(type)?.delete(fn), { once: true });
+    }
+    removeEventListener(type, fn) { this.listeners.get(type)?.delete(fn); }
+    focus() {}
+  }
+
+  const docListeners = new Map();
+  const fakeDoc = {
+    activeElement: null,
+    documentElement: { dataset: {} },
+    hasFocus: () => true,
+    createElement: tag => new FakeElement(tag),
+    querySelector: () => null,
+    addEventListener(type, fn, opts) {
+      if (!docListeners.has(type)) docListeners.set(type, new Set());
+      docListeners.get(type).add(fn);
+      if (opts?.signal) opts.signal.addEventListener("abort", () => docListeners.get(type)?.delete(fn), { once: true });
+    },
+    removeEventListener(type, fn) { docListeners.get(type)?.delete(fn); },
+    emit(type, ev) { for (const fn of [...(docListeners.get(type) || [])]) fn(ev); },
+  };
+  let approvalMode = "composer-focus";
+  const composerLoader = createHarnessModuleLoader({
+    mocks: {
+      "permissions.js": { permissionOptions: () => [] },
+      "platform.js": { isAndroidContainer: () => false },
+      "session-files.js": { createWorkspaceBranch: () => new FakeElement("span", "workspace-branch") },
+      "core/util.js": { randomId: () => "f2a" },
+      "core/overlay-coordinator.js": { registerOverlay: () => () => {} },
+      "core/pane-registry.js": { setFocusedConversationPane() {} },
+      "ui/button.js": { createButton: () => new FakeElement("button") },
+      "ui/dom.js": {
+        element: (tag, cls, text) => { const el = new FakeElement(tag, cls); if (text != null) el.textContent = String(text); return el; },
+        button: (text, label, _onClick, cls) => { const el = new FakeElement("button", cls); el.textContent = text; el.setAttribute("aria-label", label); return el; },
+      },
+      "ui/icons.js": { icon: () => new FakeElement("span", "ui-icon"), promptOptimizationIcon: () => new FakeElement("span", "ui-icon") },
+      "ui/popup.js": { closePopup() {} },
+      "ui/select.js": { selectControl: (_id, _label, _opts, _val, cls) => new FakeElement("button", cls), setSelectValue() {} },
+      "features/main-navigation.js": { isElvesClient: () => true },
+      "features/session/instances.js": { newChatBackendOptions: () => [] },
+      "features/composer/creation-state.js": { creationInstanceId: "codex:local" },
+      "features/approval-deck.js": {
+        cancelQuestionAutoAdvance() {},
+        closeApprovalDeckOverlays() {},
+        getApprovalPanelMode: () => approvalMode,
+        hasActiveApprovalRequests: () => true,
+        resetApprovalPanelState() {},
+        setApprovalPanelMode: (_area, mode) => { approvalMode = mode; },
+      },
+      "features/composer/prompt-editor.js": {
+        blurPromptForApproval() {},
+        focusPromptEditor: () => true,
+        focusPromptEnd: () => true,
+        promptPlainText: () => "",
+        resizeEditorInput() {},
+      },
+    },
+    globals: {
+      Element: FakeElement,
+      document: fakeDoc,
+      window: { addEventListener() {}, removeEventListener() {}, getSelection: () => null },
+      matchMedia: () => ({ matches: true }),
+    },
+  });
+  trackLoader(composerLoader);
+  const [{ createComposerDom }, { createComposerApprovalFocusController }] = await Promise.all([
+    composerLoader.importModule("features/composer/composer-dom.js"),
+    composerLoader.importModule("features/composer/composer-approval-focus.js"),
+  ]);
+  const paneRoot = new FakeElement("main", "conversation");
+  const built = createComposerDom({
+    pane: { id: "main", root: paneRoot },
+    capabilities: { allowCreating: true, permissions: true, claudeUsage: true, floatingModelPopover: true },
+    semanticIds: true,
+  });
+  assert.strictEqual(built.refs.modelMenu.parentElement, built.refs.composerArea,
+    "modelMenu 须挂载在 composerArea 直接子级，与 composerAnchor 同级");
+  assert.equal(built.refs.form.contains(built.refs.modelMenu), false,
+    "modelMenu 严禁留在 form（.composer）内部以免继承 composer-anchor 的平移 transform");
+  assert.equal(built.refs.composerArea.children.includes(built.refs.composerAnchor), true);
+  assert.equal(built.refs.composerArea.children.includes(built.refs.modelMenu), true);
+  assert.equal(built.refs.modelMenu.id, "model-settings");
+  assert.equal(built.refs.modelMenu.classList.contains("model-settings"), true);
+
+  // 校验审批外部点击监听：即便目标仅带 .model-settings 且位于 composerArea 之外，也不会误将 composer-focus 回弹为 card
+  const abortController = new AbortController();
+  const focusCtrl = createComposerApprovalFocusController({
+    pane: { id: "main", visible: true, refs: { messages: new FakeElement("div", "messages") } },
+    refs: built.refs,
+    draftLineBadge: built.elements.draftLineBadge,
+    lifecycleAbort: abortController,
+    composerScroll: null,
+    isDisposed: () => false,
+    isPromptReadOnly: () => false,
+    isComposerReady: () => true,
+    canTakeFocus: () => true,
+    isInComposerPass: () => false,
+    updateSessionComposer() {},
+    syncQuotesBar() {},
+    closeSkillMenu() {},
+    closeFileMentionMenu() {},
+    fitApprovalArea() {},
+  });
+  const standaloneModelSettings = new FakeElement("div", "model-settings");
+  const modelOptionChild = new FakeElement("button", "menu-item");
+  standaloneModelSettings.append(modelOptionChild);
+  fakeDoc.emit("pointerdown", { target: modelOptionChild, clientX: 20, clientY: 20 });
+  assert.equal(approvalMode, "composer-focus", "点击 .model-settings 须受 OUTSIDE_EXEMPT_SELECTOR 豁免，不得误收起审批紧凑输入态");
+  focusCtrl.dispose();
+  abortController.abort();
+
+  // 3) [P1-3] 左栏开关同步重算右栏宽度边界（守住主会话 360px 最小宽与偏好宽自动恢复）：
+  // 3a) 先验证 classifyPushTransition 的 readerWidthBefore / readerWidthAfter 几何精度
+  const motionLoader = createHarnessModuleLoader({
+    globals: { performance: { now: () => 1000 } },
+  });
+  trackLoader(motionLoader);
+  const {
+    classifyPushTransition,
+    applyConversationGpuShift,
+    clearConversationGpuShift,
+  } = await motionLoader.importModule("ui/panel-push-motion.js");
+
+  // 1000px + 右栏 600px -> 展开左栏 280px 后右栏钳制到 360px：主会话从 400px 缩窄至 360px -> 路径 A2
+  const clampedShrink = classifyPushTransition({
+    hostWidth: 1000,
+    viewportWidth: 1052,
+    sidebarOpenBefore: false,
+    sidebarOpenAfter: true,
+    readerOpenBefore: true,
+    readerOpenAfter: true,
+    sidebarWidth: 280,
+    readerWidthBefore: 600,
+    readerWidthAfter: 360,
+  });
+  assert.equal(clampedShrink.mode, "single-reflow-slide");
+  assert.equal(clampedShrink.mainColBefore, 400);
+  assert.equal(clampedShrink.mainColAfter, 360, "展开左栏并钳制右栏后主会话须精准守住 360px");
+  assert.equal(clampedShrink.widthChanged, true);
+
+  // 1000px + 右栏 640px（主会话已 360px）-> 展开左栏 280px 后右栏钳制到 360px：主会话保持 360px 等宽纯平移 +280px -> 路径 A1
+  const clampedSameWidth = classifyPushTransition({
+    hostWidth: 1000,
+    viewportWidth: 1052,
+    sidebarOpenBefore: false,
+    sidebarOpenAfter: true,
+    readerOpenBefore: true,
+    readerOpenAfter: true,
+    sidebarWidth: 280,
+    readerWidthBefore: 640,
+    readerWidthAfter: 360,
+  });
+  assert.equal(clampedSameWidth.mode, "gpu-shift");
+  assert.equal(clampedSameWidth.mainColBefore, 360);
+  assert.equal(clampedSameWidth.mainColAfter, 360);
+  assert.equal(clampedSameWidth.shiftX, 280);
+
+  // 3b) 端到端集成真实 shell.js + 真实 session-tools.js（含 reader-layout.js）：
+  //     1000px 工作区 + 右栏偏好 600px -> 展开左栏 280px -> 立即钳制右栏至 360px（aria-valuemax === "360"）-> 折叠左栏自动恢复 600px
+  const makeJointEl = (tag = "div", cls = "", extra = {}) => {
+    const classes = new Set(String(cls || "").split(/\s+/).filter(Boolean));
+    const attrs = new Map();
+    const listeners = new Map();
+    const captured = new Set();
+    const styleValues = new Map();
+    return {
+      tagName: String(tag).toUpperCase(),
+      children: [],
+      parent: null,
+      get parentElement() { return this.parent; },
+      get className() { return [...classes].join(" "); },
+      set className(v) { classes.clear(); String(v || "").split(/\s+/).filter(Boolean).forEach(x => classes.add(x)); },
+      hidden: false,
+      inert: false,
+      disabled: false,
+      isConnected: true,
+      clientWidth: 0,
+      offsetWidth: 0,
+      scrollLeft: 0,
+      value: "",
+      dataset: {},
+      style: {
+        values: styleValues,
+        setProperty(k, v) { styleValues.set(k, String(v)); },
+        getPropertyValue(k) { return styleValues.get(k) ?? ""; },
+        removeProperty(k) { styleValues.delete(k); },
+      },
+      classList: {
+        add: (...xs) => xs.forEach(x => { if (x) classes.add(x); }),
+        remove: (...xs) => xs.forEach(x => classes.delete(x)),
+        toggle: (x, f) => { const on = f ?? !classes.has(x); if (on) classes.add(x); else classes.delete(x); return on; },
+        contains: x => classes.has(x),
+      },
+      append(...nodes) {
+        for (const n of nodes) {
+          if (!n || typeof n === "string") continue;
+          if (n.parent) n.parent.children = n.parent.children.filter(c => c !== n);
+          n.parent = this;
+          this.children.push(n);
+        }
+      },
+      insertBefore(node, ref) {
+        if (!node) return node;
+        if (node.parent) node.parent.children = node.parent.children.filter(c => c !== node);
+        node.parent = this;
+        const idx = this.children.indexOf(ref);
+        if (idx >= 0) this.children.splice(idx, 0, node);
+        else this.children.push(node);
+        return node;
+      },
+      after(...nodes) {
+        if (!this.parent) return;
+        const idx = this.parent.children.indexOf(this);
+        for (const [i, n] of nodes.entries()) {
+          if (n.parent) n.parent.children = n.parent.children.filter(c => c !== n);
+          n.parent = this.parent;
+          this.parent.children.splice(idx + 1 + i, 0, n);
+        }
+      },
+      remove() { if (this.parent) { this.parent.children = this.parent.children.filter(c => c !== this); this.parent = null; } },
+      replaceChildren(...nodes) { this.children = []; this.append(...nodes); },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.get(k) ?? null; },
+      setPointerCapture(id) { captured.add(id); },
+      hasPointerCapture(id) { return captured.has(id); },
+      releasePointerCapture(id) { captured.delete(id); },
+      querySelector(sel) {
+        const clean = String(sel).replace(":scope > ", "").replace(/^\./, "");
+        return this.children.find(c => c.classList?.contains?.(clean)) || null;
+      },
+      getBoundingClientRect() { return { top: 10, right: 1028, width: this.clientWidth || 32, height: 32 }; },
+      focus() {},
+      addEventListener(ev, fn) { if (!listeners.has(ev)) listeners.set(ev, new Set()); listeners.get(ev).add(fn); },
+      removeEventListener(ev, fn) { listeners.get(ev)?.delete(fn); },
+      emit(ev, detail = {}) {
+        const event = { target: this, preventDefault() {}, stopPropagation() {}, ...detail };
+        for (const fn of [...(listeners.get(ev) || [])]) fn(event);
+      },
+      ...extra,
+    };
+  };
+
+  const jointWorkspace = makeJointEl("div", "workspace", { clientWidth: 1000 });
+  const jointSidebar = makeJointEl("aside", "sidebar", { clientWidth: 280, offsetWidth: 280 });
+  const jointBackdrop = makeJointEl("div", "sidebar-backdrop");
+  const jointConv = makeJointEl("main", "conversation", { clientWidth: 1000 });
+  const jointHeader = makeJointEl("header", "conversation-header");
+  const jointOpenSidebar = makeJointEl("button", "icon-button");
+  const jointToolsTrigger = makeJointEl("button", "icon-button session-tools-trigger");
+  jointHeader.append(jointOpenSidebar, jointToolsTrigger);
+  jointConv.append(jointHeader);
+  jointWorkspace.append(jointBackdrop, jointSidebar, jointConv);
+
+  const jointNodes = new Map([
+    [".workspace", jointWorkspace],
+    ["#session-sidebar", jointSidebar],
+    [".sidebar-backdrop", jointBackdrop],
+    [".conversation", jointConv],
+    ["#open-sidebar", jointOpenSidebar],
+    ["#open-session-tools", jointToolsTrigger],
+    ["#sidebar-content", makeJointEl("div", "sidebar-content")],
+    ["#sidebar-search", makeJointEl("input", "search")],
+    ["#sidebar-search-control", makeJointEl("div", "sidebar-search-control", { hidden: true })],
+    ["#sidebar-search-toggle", makeJointEl("button", "sidebar-search-toggle")],
+    ["#sidebar-type-filter", makeJointEl("button", "sidebar-type-filter")],
+    ["#sidebar-view-toggle", makeJointEl("button", "sidebar-view-toggle")],
+    ["#new-chat", makeJointEl("button", "new-chat")],
+  ]);
+  const joint$ = sel => {
+    if (!jointNodes.has(sel)) jointNodes.set(sel, makeJointEl());
+    return jointNodes.get(sel);
+  };
+  let jointPreserveCount = 0;
+  const jointStorage = new Map();
+  const jointTimers = [];
+  const jointDummyRenderer = () => ({ open() {}, updateContext() {}, hide() {}, close() {}, dispose() {}, setVisible() {} });
+  const jointDoc = {
+    activeElement: null,
+    hidden: false,
+    body: makeJointEl("body"),
+    documentElement: { dataset: {} },
+    createElement: tag => makeJointEl(tag),
+    createTextNode: text => ({ nodeType: 3, textContent: String(text ?? "") }),
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  const jointWin = {
+    innerWidth: 1052,
+    getComputedStyle: () => ({ getPropertyValue: () => "", display: "flex" }),
+    matchMedia: q => ({
+      matches: q.includes("min-width:761px"),
+      addEventListener() {},
+      removeEventListener() {},
+    }),
+    location: { href: "http://127.0.0.1:45222/" },
+    dispatchEvent() {},
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  jointWin.parent = jointWin;
+  const jointLoader = createHarnessModuleLoader({
+    mocks: {
+      "attachments.js": { openVideoPreview() {}, safeInlineImageSource: v => v },
+      "channels.js": { measurementsExcludingOrigin: () => [], prepareRemoteTunnelAccess() {}, remoteChannelRoutes: () => [], requestReadOverWs: async () => null, requestRemote: async () => ({}) },
+      "platform.js": { isAndroidContainer: () => false, openAndroidBrowser() {}, postPlatformMessage() {} },
+      "session-files.js": {
+        createWorkspaceBranch: () => makeJointEl("span", "workspace-branch"),
+        createWorkspaceLocation: () => ({ element: makeJointEl("div"), set() {}, clear() {} }),
+        displayWorkspaceName: v => v,
+        displayWorkspacePath: v => v,
+        mountPreviewControlsScroll: () => ({ sync() {}, dispose() {} }),
+        mountSessionFiles: jointDummyRenderer,
+        setWorkspaceBranch: () => {},
+      },
+      "session-menu.js": { mountSessionMenu: () => ({ dispose() {}, updateContext() {}, close() {}, hasBackgroundTasks: () => false, getSubagentsSnapshot: () => null }) },
+      "background-tasks.js": {
+        backgroundTaskCount: () => 0,
+        normalizeBackgroundTasks: () => [],
+        watchTaskList: () => ({ value: () => ({ items: [] }), dispose() {}, refresh() {} }),
+      },
+      "task-views.js": { mountTaskLauncher: jointDummyRenderer, mountTaskView: jointDummyRenderer, mountMobileTaskView: jointDummyRenderer },
+      "subagent-views.js": { mountSubagentsView: jointDummyRenderer, mountMobileSubagentsView: jointDummyRenderer },
+      "ui/button.js": { createButton: (opts = {}) => makeJointEl("button", opts.className || "") },
+      "ui/clipboard.js": { copyText: async () => {} },
+      "ui/datetime.js": { activeDateTimePicker: null },
+      "ui/dialog.js": { confirmAction: async () => false },
+      "ui/dom.js": { $: joint$ },
+      "ui/icons.js": { icon: () => makeJointEl("span", "ui-icon"), productLogoSrc: () => "" },
+      "ui/input.js": {
+        applySearchInput: () => ({ sync() {} }),
+        createSearchInput: () => ({ root: makeJointEl("div"), input: makeJointEl("input"), clear: makeJointEl("button"), sync() {}, dispose() {} }),
+      },
+      "ui/mobile-screen.js": {
+        acquireWorkspaceInertLock() {},
+        cancelMobileScreenExit() {},
+        clearMobileScreenRoutes: s => ({ ...(s || {}) }),
+        enterMobileScreen() {},
+        exitMobileScreen: (_el, _opts, onDone) => { onDone?.(); return { cancel() {} }; },
+        hasTopModalOrPopup: () => false,
+        releaseWorkspaceInertLock() {},
+        restoreMobileScreenFocus() {},
+        stripRelatedReturnToParent: s => ({ ...(s || {}) }),
+        trapMobileScreenTabFocus: () => false,
+      },
+      "ui/notice.js": { notice() {} },
+      "ui/popup.js": { activePopup: null, cancelPendingPopup() {}, closePopup() {}, fitPopup() {}, openPopup() {}, pendingPopup: null, togglePopup() {} },
+      "ui/select.js": { setSelectOptions() {} },
+      "core/actions.js": { closeComposerMenus() {}, loadModels: async () => {}, mutate: async () => ({}), renderSidebar() {}, requireAuthentication() {}, updateComposer() {} },
+      "core/lazy-page.js": { SETTINGS_PAGE_PRELOAD_DEPS: [], mountLazyPage() {} },
+      "core/overlay-coordinator.js": { handleOverlayEscape() {} },
+      "core/pane-registry.js": { disposeAllConversationPanes() {}, getMainConversationPane: () => null, notifyAllPanesWorkspaceVisibility() {} },
+      "core/state.js": { app: makeJointEl(), connected: true, nativeConnectionVersion: 1, session: { device: { id: "dev-f2a" }, capabilities: {} }, setSession() {}, sidebar: { preferences: { mode: "project" } } },
+      "features/api.js": { api: async () => ({}) },
+      "features/main-navigation.js": { disposeMainNavigation() {}, mountMainNavigation() {} },
+      "features/appearance/theme.js": { appearance: { theme: "dark" } },
+      "features/approval-deck.js": { cancelAllQuestionAutoAdvance() {} },
+      "features/approval-state.js": { setApprovalSignature() {} },
+      "features/composer/claude-usage.js": { fitClaudeUsageTip() {}, resetClaudeUsage() {}, syncClaudeUsage() {} },
+      "features/composer/composer-menus.js": { fitApprovalArea() {} },
+      "features/composer/composer.js": { syncPendingFeedbackTimer() {} },
+      "features/composer/creation-state.js": { creationInstanceId: "", creationProject: null, syncNewChatProjectPicker() {} },
+      "features/composer/draft-restore.js": { clearPrivateInputs: async () => {} },
+      "features/composer/metrics.js": { closeContextUsageTip() {}, fitComposerMetrics() {}, fitContextUsageTip() {}, resetComposerMetrics() {} },
+      "features/composer/model-catalog.js": { syncBackendModels() {} },
+      "features/composer/permissions.js": { updateComposerPermissions() {} },
+      "features/composer/prompt-editor.js": { resizeEditorInput() {}, syncRequestedPromptEndFocus() {} },
+      "features/composer/skills.js": { ensureAntigravityCommandCatalog() {}, syncBackendSkills() {} },
+      "features/composer/session-composer.js": { createSessionComposer() {} },
+      "features/conversation/conversation-pane.js": {
+        createSessionPanel: () => ({
+          setVisible() {},
+          updateComposer() {},
+          widthAnchor: {
+            preserve: fn => { jointPreserveCount += 1; return fn(); },
+            beginDrag: () => 1,
+            endDrag() {},
+            dispose() {},
+          },
+          composerScroll: null,
+          taskPlanScroll: null,
+          refs: { messages: makeJointEl("div", "messages") },
+          state: { thread: { id: "thread-f2a" } },
+          threadId: "thread-f2a",
+          creating: false,
+        }),
+      },
+      "features/conversation/history.js": { createMainSessionPanelCallbacks: () => ({}) },
+      "features/conversation/history-view.js": { syncMessagesEmptyState() {} },
+      "features/conversation/pending-store.js": { savePending() {} },
+      "features/conversation/receipt-context.js": { syncReceiptNotices() {} },
+      "features/quotes/render.js": { closeQuotePreviewPopover() {} },
+      "features/quotes/toolbar.js": { dismissQuoteSelectionOverlays() {}, syncMobileQuoteDock() {} },
+      "features/conversation/receipt-registry.js": { syncReceiptSelection() {} },
+      "features/conversation/selection-state.js": { welcomeNode: () => makeJointEl() },
+      "features/conversation/selection.js": { startNewChat() {} },
+      "features/messages/media-state.js": { openImagePreview() {} },
+      "features/messages/message-edit.js": { editingMessage: null, updateMessageEditor() {} },
+      "features/messages/subagents.js": { createSubagentIcon: () => makeJointEl(), subagentName: () => "" },
+      "features/messages/user-content.js": { markVisibleThreadRead: async () => {} },
+      "features/notifications.js": { setPendingNotificationOpen() {} },
+      "features/session/capabilities.js": {
+        activeBackend: () => "codex",
+        anyBackendConnected: () => true,
+        isAntigravity: () => false,
+        isClaude: () => false,
+        isTransportConnected: () => true,
+        privateInputScope: () => "scope-f2a",
+        sideThreadsEnabled: () => false,
+        subagentsEnabled: () => false,
+        threadReadOnly: () => false,
+      },
+      "features/session/connection-state.js": {
+        connectionRttDescription: "",
+        currentChannelMeasurements: () => [],
+        loginPageCleanup: null,
+        markMessageChannelUnavailable() {},
+        setAuthenticationRequired() {},
+        stream: null,
+      },
+      "features/session/instances.js": { availableSessionInstances: () => [], creationLocationText: () => "", newChatBackendOptions: () => [] },
+      "features/session/open-in.js": { mountWorkspaceOpenIn: () => ({ dispose() {}, updateContext() {} }) },
+      "features/session/lifecycle.js": { disconnect() {}, refreshConnectionFromIndicator() {} },
+      "features/session/login.js": { showLogin() {} },
+      "features/session/related-state.js": { relatedSessionView: null, relatedThreadOperations: new Map(), stopRelatedSessionTimers() {}, syncSideThreadUnread() {} },
+      "features/session/related.js": {
+        adoptRelatedMenu() {},
+        createDesktopSideThread() {},
+        loadRelatedThreads: async () => ({}),
+        openRelatedThread: async () => {},
+        ownsRelatedOperation: () => false,
+        rememberTransientHistory() {},
+        restoreRelatedOperations() {},
+        returnToParentSession: async () => {},
+        runRelatedOperation() {},
+        syncRelatedSessionLayout() {},
+      },
+      "features/session/side-panel.js": { syncRequestedSideInput() {} },
+      "features/session/thread-cache.js": { relatedMenuCache: new Map(), scheduleReadingPosition() {}, workspaceViewCache: null },
+      "features/session/thread-display.js": { syncRelatedModelDisplay() {} },
+      "features/sidebar/actions.js": { changeSidebar: async () => {}, openWorkspaceFileContextMenu() {}, renameSidebarThread() {}, sidebarBusy: false, sidebarFilters: {} },
+      "features/sidebar/filters.js": { renderSessionFilter() {} },
+      "features/sidebar/list-state.js": { applySidebarThreadBackgroundTasks: () => false, markSidebarThreadReadLocally() {}, search: "", setSearch() {} },
+      "features/sidebar/search-auto-close.js": { createSidebarSearchAutoClose: () => ({ onOpenStateChange() {}, closeNowIfEmpty() {}, dispose() {} }) },
+    },
+    globals: {
+      document: jointDoc,
+      window: jointWin,
+      location: jointWin.location,
+      matchMedia: jointWin.matchMedia,
+      performance: { now: () => 2000 },
+      history: { state: null, pushState() {}, replaceState() {}, back() {} },
+      requestAnimationFrame: fn => { fn(); return 1; },
+      cancelAnimationFrame: () => {},
+      setTimeout: (fn, ms) => { const t = { fn, ms, cleared: false }; jointTimers.push(t); return t; },
+      clearTimeout: t => { if (t) t.cleared = true; },
+      ResizeObserver: class { observe() {} disconnect() {} },
+      MutationObserver: class { observe() {} disconnect() {} },
+      localStorage: {
+        getItem: k => jointStorage.get(k) ?? null,
+        setItem: (k, v) => jointStorage.set(k, String(v)),
+      },
+    },
+  });
+  trackLoader(jointLoader);
+  const [jointShellState, { shell: mountJointShell }] = await Promise.all([
+    jointLoader.importModule("features/shell-state.js"),
+    jointLoader.importModule("features/shell.js"),
+  ]);
+  // 初始左栏折叠（1000px 全归主会话与右栏），再打开右栏并拖宽持久化到 600px
+  jointShellState.setDesktopSidebarOpen(false);
+  mountJointShell();
+  const jointTools = jointShellState.sessionTools;
+  assert.equal(typeof jointTools.syncReaderBounds, "function", "session-tools 须对外暴露 syncReaderBounds");
+  const jointDock = jointWorkspace.children.at(-1);
+  const [jointSep] = jointDock.children;
+  const jointToggle = jointHeader.children.find(c => c.classList?.contains?.("workspace-reader-toggle"));
+  assert.ok(jointToggle, "桌面工作区须挂载右侧面板开关");
+
+  // 展开右栏并完成入场，再通过分隔线指针拖拽持久化偏好宽至 600px
+  jointToggle.emit("click");
+  jointDock.emit("transitionend", { propertyName: "transform" });
+  jointSep.emit("pointerdown", { button: 0, isPrimary: true, pointerId: 3, clientX: 520 });
+  jointSep.emit("pointermove", { pointerId: 3, clientX: 400 }); // 480 + (520 - 400) = 600
+  jointSep.emit("pointerup", { pointerId: 3 });
+  assert.equal(jointWorkspace.style.getPropertyValue("--workspace-reader-width"), "600px");
+  assert.equal(jointSep.getAttribute("aria-valuemax"), "640");
+  assert.equal(jointSep.getAttribute("aria-valuenow"), "600");
+
+  // 展开左栏（280px）：右栏立即同帧钳制至 360px（守住 1000 - 280 - 360 = 360px 主会话最小宽），单次 preserve 且不挂错误 GPU shift
+  const preservesBeforeOpen = jointPreserveCount;
+  jointOpenSidebar.onclick();
+  assert.equal(jointShellState.desktopSidebarOpen, true);
+  assert.equal(jointWorkspace.classList.contains("sidebar-collapsed"), false);
+  assert.equal(jointPreserveCount, preservesBeforeOpen + 1, "左栏展开联动右栏重算须合并进同帧单次 widthAnchor.preserve");
+  assert.equal(jointWorkspace.style.getPropertyValue("--workspace-reader-width"), "360px", "1000px + 左栏 280px 下右栏须立即钳制至 360px 守住主会话 360px");
+  assert.equal(jointSep.getAttribute("aria-valuemax"), "360");
+  assert.equal(jointSep.getAttribute("aria-valuenow"), "360");
+  assert.equal(jointConv.classList.contains("push-motion-gpu-shift"), false, "右栏钳制致主会话 400 -> 360 缩窄须精确走路径 A2");
+  jointSidebar.emit("transitionend", { propertyName: "transform" });
+
+  // 再次折叠左栏（0px）：右栏自动无损恢复用户偏好宽 600px，aria-valuemax 同步回到 640
+  const preservesBeforeClose = jointPreserveCount;
+  jointOpenSidebar.onclick();
+  assert.equal(jointShellState.desktopSidebarOpen, false);
+  assert.equal(jointWorkspace.classList.contains("sidebar-collapsed"), true);
+  assert.equal(jointPreserveCount, preservesBeforeClose + 1, "左栏折叠恢复偏好宽须合并进同帧单次 widthAnchor.preserve");
+  assert.equal(jointWorkspace.style.getPropertyValue("--workspace-reader-width"), "600px", "左栏折叠后右栏须自动恢复偏好宽 600px");
+  assert.equal(jointSep.getAttribute("aria-valuemax"), "640");
+  assert.equal(jointSep.getAttribute("aria-valuenow"), "600");
+  jointSidebar.emit("transitionend", { propertyName: "transform" });
+
+  // 右栏处于 workspace-reader-entering 入场动画中时展开左栏：syncReaderBounds 必须钳制宽至 360px 且绝不中断在途 readerMotion
+  jointToggle.emit("click");
+  jointDock.emit("transitionend", { propertyName: "transform" }); // 关闭右栏
+  assert.equal(jointDock.hidden, true);
+  // 未展开态展开左栏：仅更新 separator aria-valuemax，不改写 --workspace-reader-width
+  jointWorkspace.style.setProperty("--workspace-reader-width", "600px");
+  jointOpenSidebar.onclick();
+  assert.equal(jointSep.getAttribute("aria-valuemax"), "360", "右栏未展开时 syncReaderBounds 须同步更新 aria-valuemax");
+  assert.equal(jointWorkspace.style.getPropertyValue("--workspace-reader-width"), "600px", "右栏未展开时不得改写 --workspace-reader-width");
+  jointSidebar.emit("transitionend", { propertyName: "transform" });
+  // 折叠左栏后重新点击打开右栏（进入 workspace-reader-entering），中途立刻展开左栏：不掐断 workspace-reader-entering
+  jointOpenSidebar.onclick();
+  jointSidebar.emit("transitionend", { propertyName: "transform" });
+  jointToggle.emit("click");
+  assert.equal(jointWorkspace.classList.contains("workspace-reader-entering"), true);
+  jointOpenSidebar.onclick();
+  assert.equal(jointWorkspace.classList.contains("workspace-reader-entering"), true, "syncReaderBounds 绝不得中断在途 readerMotion");
+  assert.equal(jointWorkspace.style.getPropertyValue("--workspace-reader-width"), "360px");
+  assert.equal(jointSep.getAttribute("aria-valuemax"), "360");
+  jointDock.emit("transitionend", { propertyName: "transform" });
+  jointSidebar.emit("transitionend", { propertyName: "transform" });
+  jointTools.dispose();
+
+  // 4) [P2-1] panel-push-motion.js 过期 previousToken 且新非零位移恰好抵消 currentTx 时强制清除残留平移，防反向跳变
+  let mockNow = 1000;
+  let mockTransform = "";
+  const p2Loader = createHarnessModuleLoader({
+    globals: {
+      performance: { now: () => mockNow },
+      window: {
+        getComputedStyle: el => ({ transform: el?.dataset?.sample === "true" ? mockTransform : "" }),
+      },
+    },
+  });
+  trackLoader(p2Loader);
+  const p2Motion = await p2Loader.importModule("ui/panel-push-motion.js");
+  const p2Conv = makeJointEl("main", "conversation");
+  const p2ComposerArea = makeJointEl("div", "composer-area");
+  const p2ModelMenu = makeJointEl("div", "model-settings");
+  const p2Anchor = makeJointEl("div", "composer-anchor");
+  p2Anchor.dataset.sample = "true";
+  p2ComposerArea.append(p2ModelMenu, p2Anchor);
+  p2Conv.append(p2ComposerArea);
+
+  // 左栏先拿到 tokenA，右栏并发覆盖拿到 tokenB（令 tokenA 过期）
+  const tokenA = p2Motion.applyConversationGpuShift(p2Conv, -80, { durationMs: 220 });
+  assert.equal(typeof tokenA, "number");
+  mockNow = 1050;
+  mockTransform = "matrix(1, 0, 0, 1, 60, 0)";
+  const tokenB = p2Motion.applyConversationGpuShift(p2Conv, -40, { durationMs: 220 });
+  assert.ok(typeof tokenB === "number" && tokenB !== tokenA);
+  assert.equal(p2Conv.style.getPropertyValue("--push-shift-from"), "100px", "采样须跳过 .model-settings 并准确叠加实时 currentTx");
+
+  // 4a) 零位移 + 过期 tokenA：仍须受零位移保护保留 tokenB 的在途动画
+  mockTransform = "matrix(1, 0, 0, 1, 60, 0)";
+  assert.equal(p2Motion.applyConversationGpuShift(p2Conv, 0, { durationMs: 165, previousToken: tokenA }), null);
+  assert.equal(p2Conv.classList.contains("push-motion-gpu-shift"), true, "零位移且过期 previousToken 须保留对方在途动画");
+
+  // 4b) 非零位移 (+60) + 过期 tokenA 恰好抵消当前 currentTx (+60)（startOffset = 0）：
+  //     元素已精准落位终态，无论 previousToken 是否过期均必须强制清除残留平移与全部 --push-* 变量！
+  assert.equal(p2Motion.applyConversationGpuShift(p2Conv, 60, { durationMs: 165, previousToken: tokenA }), null);
+  assert.equal(p2Conv.classList.contains("push-motion-gpu-shift"), false, "非零位移抵消 currentTx 时即使 previousToken 已过期也须强制清除残留平移");
+  assert.equal(p2Conv.style.getPropertyValue("--push-shift-from"), "");
+  assert.equal(p2Conv.style.getPropertyValue("--push-motion-duration"), "");
+  assert.equal(p2Conv.style.getPropertyValue("--push-motion-easing"), "");
+  // 随后对方以旧 tokenB 收尾：安全无副作用返回 false
+  assert.equal(p2Motion.clearConversationGpuShift(p2Conv, { token: tokenB }), false);
 });

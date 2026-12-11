@@ -11,12 +11,23 @@ import { confirmAction } from "../ui/dialog.js";
 import { $ } from "../ui/dom.js";
 import { icon, productLogoSrc } from "../ui/icons.js";
 import { applySearchInput } from "../ui/input.js";
+import * as motionModule from "../ui/motion.js";
 import {
-  MOTION_ENTER_FALLBACK_MS,
-  MOTION_EXIT_FALLBACK_MS,
-  canAnimateMotion,
-  waitForMotionEnd,
-} from "../ui/motion.js";
+  applyConversationGpuShift,
+  classifyPushTransition,
+  clearConversationGpuShift,
+} from "../ui/panel-push-motion.js";
+
+const MOTION_ENTER_MS = Number.isFinite(Number(motionModule?.MOTION_ENTER_MS)) ? Number(motionModule.MOTION_ENTER_MS) : 220;
+const MOTION_EXIT_MS = Number.isFinite(Number(motionModule?.MOTION_EXIT_MS)) ? Number(motionModule.MOTION_EXIT_MS) : 165;
+const MOTION_ENTER_FALLBACK_MS = Number.isFinite(Number(motionModule?.MOTION_ENTER_FALLBACK_MS))
+  ? Number(motionModule.MOTION_ENTER_FALLBACK_MS)
+  : 280;
+const MOTION_EXIT_FALLBACK_MS = Number.isFinite(Number(motionModule?.MOTION_EXIT_FALLBACK_MS))
+  ? Number(motionModule.MOTION_EXIT_FALLBACK_MS)
+  : 205;
+const canAnimateMotion = (...args) => (typeof motionModule?.canAnimateMotion === "function" ? motionModule.canAnimateMotion(...args) : false);
+const waitForMotionEnd = (...args) => (typeof motionModule?.waitForMotionEnd === "function" ? motionModule.waitForMotionEnd(...args) : null);
 import { notice } from "../ui/notice.js";
 import { activePopup, closePopup, fitPopup, openPopup, togglePopup } from "../ui/popup.js";
 import { setSelectOptions } from "../ui/select.js";
@@ -259,16 +270,64 @@ export function shell() {
   const sidebarBackdropGuardMs = 100;
   let sidebarBackdropReadyAt = 0, sidebarBackdropPress = null;
   let onSidebarHidden = null, onSidebarLayoutDispose = null;
-  // 桌面端左侧会话列表 220ms 展开 / 165ms 收起（75%+150ms 下限）推栏动效状态机（统一复用 ui/motion.js）。
+  // 桌面端左侧会话列表 220ms 展开 / 165ms 收起（75%+150ms 下限）零逐帧重排纯 GPU 推栏状态机（OPT-013 方案 A）。
   const sidebarEnterFallbackMs = typeof MOTION_ENTER_FALLBACK_MS === "number" ? MOTION_ENTER_FALLBACK_MS : 280;
   const sidebarExitFallbackMs = typeof MOTION_EXIT_FALLBACK_MS === "number" ? MOTION_EXIT_FALLBACK_MS : 205;
   let desktopSidebarMotion = null;
-  const finishDesktopSidebarMotion = ({ releaseAnchor = true, clearMotionClasses = true } = {}) => {
+  let desktopSidebarGpuShiftToken = null;
+  const readWorkspaceCssPx = (prop, fallback) => {
+    const inlineRaw = workspace.style?.getPropertyValue?.(prop) ?? workspace.style?.values?.get?.(prop);
+    const inlineNum = Number.parseFloat(inlineRaw);
+    if (Number.isFinite(inlineNum) && inlineNum > 0) return inlineNum;
+    const computedRaw = typeof window !== "undefined"
+      ? window.getComputedStyle?.(workspace)?.getPropertyValue?.(prop)
+      : "";
+    const computedNum = Number.parseFloat(computedRaw);
+    return Number.isFinite(computedNum) && computedNum > 0 ? computedNum : fallback;
+  };
+  const planDesktopSidebarPush = (
+    prevOpen,
+    nextOpen,
+    {
+      readerOpenBefore = workspace.classList?.contains?.("workspace-reader-open") === true,
+      readerOpenAfter = readerOpenBefore,
+      readerWidthBefore = readerOpenBefore ? readWorkspaceCssPx("--workspace-reader-width", 480) : 480,
+      readerWidthAfter = readerWidthBefore,
+    } = {}
+  ) => {
+    const hostWidth = workspace.clientWidth || workspace.getBoundingClientRect?.().width || 0;
+    const viewportWidth = typeof window !== "undefined" && window.innerWidth > 0 ? window.innerWidth : hostWidth;
+    const maxContentWidth = readWorkspaceCssPx("--conversation-max-width", 950);
+    const minEdgePadding = readWorkspaceCssPx("--layout-content-gutter", 24);
+    return classifyPushTransition({
+      hostWidth,
+      viewportWidth,
+      sidebarOpenBefore: prevOpen,
+      sidebarOpenAfter: nextOpen,
+      readerOpenBefore,
+      readerOpenAfter,
+      sidebarWidth: 280,
+      readerWidth: readerWidthAfter,
+      readerWidthBefore,
+      readerWidthAfter,
+      maxContentWidth,
+      minEdgePadding,
+    });
+  };
+  const finishDesktopSidebarMotion = ({ clearMotionClasses = true, clearGpuShift = true, forceClearGpuShift = false } = {}) => {
     const active = desktopSidebarMotion;
     desktopSidebarMotion = null;
     if (active) active.wait?.cancel();
     if (clearMotionClasses) workspace.classList?.remove?.("sidebar-entering", "sidebar-closing");
-    if (active && releaseAnchor) widthAnchor?.endDrag?.(active.anchorToken);
+    if (clearGpuShift) {
+      if (forceClearGpuShift) {
+        clearConversationGpuShift($(".conversation"), { force: true });
+        desktopSidebarGpuShiftToken = null;
+      } else if (desktopSidebarGpuShiftToken != null) {
+        clearConversationGpuShift($(".conversation"), { token: desktopSidebarGpuShiftToken });
+        desktopSidebarGpuShiftToken = null;
+      }
+    }
     if (active && clearMotionClasses) syncSidebarScrollbarWidth();
   };
   const canAnimateDesktopSidebar = () => Boolean(
@@ -276,7 +335,7 @@ export function shell() {
     && !relatedSessionView
     && typeof canAnimateMotion === "function"
     && typeof waitForMotionEnd === "function"
-    && canAnimateMotion(workspace)
+    && canAnimateMotion(sidebarPanel)
   );
   const sidebarIsOpen = () => compactSidebarMedia.matches
     ? workspace.classList.contains("sidebar-open") : desktopSidebarOpen;
@@ -304,11 +363,13 @@ export function shell() {
       syncSidebarScrollbarWidth();
     });
   };
-  const syncSidebarLayout = () => {
+  const syncSidebarLayout = ({ syncReader = true } = {}) => {
     const compact = compactSidebarMedia.matches;
     const mobileOverlay = typeof sessionTools !== "undefined" && sessionTools?.hasMobileOverlay?.() === true;
     const open = !relatedSessionView && sidebarIsOpen();
-    if ((compact || relatedSessionView) && desktopSidebarMotion) finishDesktopSidebarMotion();
+    if ((compact || relatedSessionView) && desktopSidebarMotion) {
+      finishDesktopSidebarMotion({ forceClearGpuShift: true });
+    }
     if (!compact || !open) {
       sidebarBackdropReadyAt = 0; sidebarBackdropPress = null;
     }
@@ -328,6 +389,9 @@ export function shell() {
     toggle.setAttribute("aria-expanded", String(open));
     toggle.setAttribute("aria-label", label);
     toggle.title = label;
+    if (!compact && syncReader !== false && typeof sessionTools !== "undefined") {
+      sessionTools?.syncReaderBounds?.({ preserveHost: false });
+    }
     // 延后到下一动画帧测量滚动条宽度，避免写完 sidebar-collapsed 立刻读 offsetWidth 触发同步强制回流。
     scheduleSidebarScrollbarWidth();
   };
@@ -341,26 +405,61 @@ export function shell() {
       renderSidebar();
     }
     if (compactSidebarMedia.matches) {
-      finishDesktopSidebarMotion();
+      finishDesktopSidebarMotion({ forceClearGpuShift: true });
       workspace.classList.toggle("sidebar-open", open);
       syncSidebarLayout();
     } else if (open !== desktopSidebarOpen && canAnimateDesktopSidebar()) {
-      // 桌面端展开/收起侧边栏同步改变主会话宽度，在 220ms / 165ms 推栏期间持续锁定阅读锚点并随动画结束释放。
+      // 用户拍板（OPT-013 方案 A）：首帧一次性切至终态列宽并执行单次阅读锚点校准（彻底取消逐帧网格与 padding 过渡）；
+      // 侧栏自身脱离网格占位在独立合成层播放 220ms / 165ms 纯 GPU 滑入/滑出，主会话未缩窄路径 A1 仅对内容子块走纯 GPU FLIP 平移；
+      // 同帧在 widthAnchor.preserve 回调内重算右栏宽度边界（守住主会话 360px 最小宽或恢复用户偏好宽），并把前后真实右栏宽传入 classifyPushTransition。
       const hadMotion = Boolean(desktopSidebarMotion);
-      const anchorToken = hadMotion ? desktopSidebarMotion.anchorToken : widthAnchor?.beginDrag?.();
-      if (hadMotion) finishDesktopSidebarMotion({ releaseAnchor: false, clearMotionClasses: false });
-      workspace.classList.remove(open ? "sidebar-closing" : "sidebar-entering");
-      workspace.classList.add(open ? "sidebar-entering" : "sidebar-closing");
-      if (!hadMotion) workspace.getBoundingClientRect?.();
-      setDesktopSidebarOpen(open);
-      syncSidebarLayout();
-      const wait = waitForMotionEnd(workspace, {
+      const prevSidebarOpen = desktopSidebarOpen;
+      const readerOpenBefore = workspace.classList?.contains?.("workspace-reader-open") === true;
+      const readerWidthBefore = readerOpenBefore ? readWorkspaceCssPx("--workspace-reader-width", 480) : 480;
+      let pushPlan = null;
+      if (hadMotion) finishDesktopSidebarMotion({ clearMotionClasses: false, clearGpuShift: false });
+      const conversation = $(".conversation");
+      // 推栏类切换与首帧测量全部留在 widthAnchor.preserve 回调内部执行（与 reader-layout.js 保持一致），
+      // 避免 preserve 入口读 clientWidth 时提前把反向打断的中间态强行结算回 0% / 100% 引发侧栏闪跳。
+      widthAnchor.preserve(() => {
+        workspace.classList.remove(open ? "sidebar-closing" : "sidebar-entering");
+        workspace.classList.add(open ? "sidebar-entering" : "sidebar-closing");
+        if (!hadMotion) sidebarPanel.getBoundingClientRect?.();
+        setDesktopSidebarOpen(open);
+        syncSidebarLayout({ syncReader: false });
+        const syncedReaderWidth = typeof sessionTools !== "undefined"
+          ? sessionTools?.syncReaderBounds?.({ preserveHost: false })
+          : null;
+        const readerOpenAfter = workspace.classList?.contains?.("workspace-reader-open") === true;
+        const readerWidthAfter = readerOpenAfter
+          ? (Number.isFinite(syncedReaderWidth) && syncedReaderWidth > 0
+            ? syncedReaderWidth
+            : readWorkspaceCssPx("--workspace-reader-width", readerWidthBefore))
+          : readerWidthBefore;
+        pushPlan = planDesktopSidebarPush(prevSidebarOpen, open, {
+          readerOpenBefore,
+          readerOpenAfter,
+          readerWidthBefore,
+          readerWidthAfter,
+        });
+        if (pushPlan.mode === "gpu-shift" && conversation) {
+          desktopSidebarGpuShiftToken = applyConversationGpuShift(conversation, pushPlan.shiftX, {
+            durationMs: open ? MOTION_ENTER_MS : MOTION_EXIT_MS,
+            easing: open ? "var(--motion-ease-enter)" : "var(--motion-ease-exit)",
+            previousToken: desktopSidebarGpuShiftToken,
+          });
+        } else if (desktopSidebarGpuShiftToken != null) {
+          clearConversationGpuShift(conversation, { token: desktopSidebarGpuShiftToken });
+          desktopSidebarGpuShiftToken = null;
+        }
+      });
+      const wait = waitForMotionEnd(sidebarPanel, {
         type: "transition",
-        name: "--sidebar-layout-width",
+        name: "transform",
         fallbackMs: open ? sidebarEnterFallbackMs : sidebarExitFallbackMs,
         onFinish: () => finishDesktopSidebarMotion(),
       });
-      desktopSidebarMotion = { kind: open ? "enter" : "exit", wait, anchorToken };
+      desktopSidebarMotion = { kind: open ? "enter" : "exit", mode: pushPlan?.mode || "single-reflow-slide", wait };
     } else {
       finishDesktopSidebarMotion();
       // 桌面端展开/收起侧边栏同样会改变主会话宽度，与右侧标签面板共用阅读位置锚定。
@@ -379,7 +478,7 @@ export function shell() {
     setSidebarOpen(false, { focus });
   });
   const onSidebarMediaChange = () => {
-    finishDesktopSidebarMotion();
+    finishDesktopSidebarMotion({ forceClearGpuShift: true });
     workspace.classList.remove("sidebar-open");
     syncSidebarLayout();
   };
@@ -390,7 +489,7 @@ export function shell() {
   globalThis.addEventListener?.("resize", syncSidebarScrollbarWidth);
   setSyncRelatedSidebarLayout(syncSidebarLayout);
   setSidebarLayoutCleanup(() => {
-    finishDesktopSidebarMotion();
+    finishDesktopSidebarMotion({ forceClearGpuShift: true });
     onSidebarLayoutDispose?.();
     compactSidebarMedia.removeEventListener("change", onSidebarMediaChange);
     sidebarScrollbarObserver?.disconnect();

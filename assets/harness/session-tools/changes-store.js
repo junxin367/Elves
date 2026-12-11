@@ -764,6 +764,11 @@ export function createChangesStore({
   }
 
   function dispose() {
+    if (liveTimer) {
+      clearTimeout(liveTimer);
+      liveTimer = null;
+    }
+    ++liveVersion;
     openingChange = null;
     ++changesEpoch;
     ++detailEpoch;

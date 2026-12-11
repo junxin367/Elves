@@ -322,7 +322,11 @@ test("架构不变量：全端零 iframe / postMessage / /side-thread 遗留，�
     assert.doesNotMatch(text, forbiddenFrontend, `${path.relative(repoRoot, file)} 不得残留旧 iframe/postMessage/side-thread 逻辑`);
   }
 
-  const [paneSrc, composerSrc, composerDomSrc, rulesSrc, menuCtrlSrc, sendCtrlSrc, auxCtrlSrc, libRs, httpApiRs, elvesAssetsRs, desktopRs] = await Promise.all([
+  const [
+    paneSrc, composerSrc, composerDomSrc, rulesSrc, menuCtrlSrc, sendCtrlSrc, auxCtrlSrc,
+    approvalFocusSrc, quotesMentionsSrc, viewModelSrc, editorBindingsSrc,
+    libRs, httpApiRs, elvesAssetsRs, desktopRs,
+  ] = await Promise.all([
     readFile(path.join(repoRoot, "assets/harness/features/conversation/conversation-pane.js"), "utf8"),
     readFile(path.join(repoRoot, "assets/harness/features/composer/session-composer.js"), "utf8"),
     readFile(path.join(repoRoot, "assets/harness/features/composer/composer-dom.js"), "utf8"),
@@ -330,6 +334,10 @@ test("架构不变量：全端零 iframe / postMessage / /side-thread 遗留，�
     readFile(path.join(repoRoot, "assets/harness/features/composer/session-menu-controller.js"), "utf8"),
     readFile(path.join(repoRoot, "assets/harness/features/composer/session-send-controller.js"), "utf8"),
     readFile(path.join(repoRoot, "assets/harness/features/composer/session-aux-controller.js"), "utf8"),
+    readFile(path.join(repoRoot, "assets/harness/features/composer/composer-approval-focus.js"), "utf8"),
+    readFile(path.join(repoRoot, "assets/harness/features/composer/composer-quotes-mentions.js"), "utf8"),
+    readFile(path.join(repoRoot, "assets/harness/features/composer/composer-view-model.js"), "utf8"),
+    readFile(path.join(repoRoot, "assets/harness/features/composer/composer-editor-bindings.js"), "utf8"),
     readFile(path.join(repoRoot, "crates/elves-harness/src/lib.rs"), "utf8"),
     readFile(path.join(repoRoot, "crates/elves-harness/src/http_api.rs"), "utf8"),
     readFile(path.join(repoRoot, "crates/elves-assets/src/lib.rs"), "utf8"),
@@ -351,7 +359,10 @@ test("架构不变量：全端零 iframe / postMessage / /side-thread 遗留，�
 
   // M2 单实现不变量：session-composer 彻底删除 hostMode / hostComposerDom 分支，
   // 静态 HTML 语义 ID 仅在 if (semanticIds) 块内设置供样式表/aria 语义引用，侧边与子控制器零主会话 #id 注入。
-  const nonHostComposerSrc = [rulesSrc, menuCtrlSrc, sendCtrlSrc, auxCtrlSrc].join("\n");
+  const nonHostComposerSrc = [
+    rulesSrc, menuCtrlSrc, sendCtrlSrc, auxCtrlSrc,
+    approvalFocusSrc, quotesMentionsSrc, viewModelSrc, editorBindingsSrc,
+  ].join("\n");
   assert.doesNotMatch(nonHostComposerSrc, /\.id\s*=\s*"(?:prompt|composer|model-button|model-settings|skill-menu|send|session-metrics|context-info|approval-area|queued-area|scheduled-area|goal-area|pending-area)"/,
     "SessionComposer 子控制器禁止写主会话全局 #id，避免多面板冲突");
   const strippedComposerSrc = stripComments(composerSrc);

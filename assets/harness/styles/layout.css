@@ -83,65 +83,80 @@
 @media(prefers-reduced-motion:reduce){.workspace.related-session-view>.conversation{animation:none}}
 /* .workspace 使用 overflow:clip（保留 overflow:hidden 兼容旧 WebView），防止关联页 related-session-enter 从 translateX(100%) 滑入期间焦点或 scrollIntoView 拉偏 .workspace.scrollLeft；
    overflow:clip 不创建滚动容器，必须同时锁定 grid-template-rows:minmax(0,1fr) 与 min-height:0，避免在 .remote-shell 网格行中退化为 min-height:auto 撑破 100dvh 视口。 */
-.workspace{--sidebar-layout-width:280px;--content-half-width:min(calc(var(--conversation-max-width,950px)/2),max(0px,calc((100% - 48px)/2)));--content-padding-start:max(24px,calc(100% - 50vw - var(--content-half-width)));--content-padding-end:max(24px,calc(100% - 2 * var(--content-half-width) - var(--content-padding-start)));display:grid;grid-template-columns:var(--sidebar-layout-width) minmax(0,1fr);grid-template-rows:minmax(0,1fr);height:100dvh;min-height:0;overflow:hidden;overflow:clip}.sidebar{background:var(--side);border-right:1px solid var(--line);display:flex;flex-direction:column;min-height:0;padding:calc(16px + var(--safe-area-top)) 10px 10px calc(10px + var(--safe-area-left))}.sidebar-header{display:flex;align-items:center;justify-content:space-between;padding:3px 9px 18px;font-size:1.14286rem}.sidebar-header strong{font-weight:600}.new-chat{text-align:left;border:0;font-weight:500;margin-bottom:12px}.search{width:100%;background:transparent;border-color:var(--line);font-size:var(--control-font-size-sm)}.sidebar-controls{display:flex;gap:6px;margin:12px 0 4px}.sidebar-controls select{padding:4px 6px;border:0;background:transparent;color:var(--muted);font-size:0.78571rem;flex:1}.sidebar-content{overflow:auto;min-height:0;flex:1;scrollbar-width:thin}.section-label{font-size:0.78571rem;color:var(--muted);padding:18px 10px 7px;display:flex;justify-content:space-between;align-items:center}.pin-sort{font-size:0.71429rem;padding:2px;border:0;background:transparent}.thread-row{display:flex;align-items:center;border-radius:7px;min-width:0;margin:1px 0}.thread-link{display:flex;gap:8px;align-items:center;flex:1;min-width:0;text-align:left;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;border:0;padding:9px;font-size:0.85714rem}.thread-dot{color:var(--muted);flex-shrink:0}.thread-dot.active{color:var(--green);animation:pulse 1.5s infinite}.thread-dot.unread{color:var(--accent-indicator)}.pin-button{border:0;padding:6px;font-size:0.85714rem;color:var(--muted);flex-shrink:0;opacity:.3}.thread-row:hover .pin-button,.project-header:hover .pin-button,.pin-button:focus{opacity:1}.project-header{display:flex;align-items:center;margin-top:6px}.project-title{flex:1;min-width:0;border:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-weight:500;text-align:left;padding:9px 7px;font-size:0.85714rem}.project-group>.thread-row{margin-left:12px}.empty-project{display:block;color:var(--muted);padding:7px 24px;font-size:0.78571rem}.sidebar-footer{display:flex;align-items:center;justify-content:space-between;padding:12px 6px 3px;font-size:0.78571rem;border-top:1px solid var(--line)}#device-name{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.load-more{display:block;border:0;margin:14px auto;font-size:0.85714rem;color:var(--muted)}.sidebar-content .load-more:not(.project-load-more){margin:10px auto}
+.workspace{--sidebar-layout-width:280px;--content-half-width:min(calc(var(--conversation-max-width,950px)/2),max(0px,calc((100% - 48px)/2)));--content-padding-start:max(24px,calc(100% - 50vw - var(--content-half-width)));--content-padding-end:max(24px,calc(100% - 2 * var(--content-half-width) - var(--content-padding-start)));position:relative;display:grid;grid-template-columns:var(--sidebar-layout-width) minmax(0,1fr);grid-template-rows:minmax(0,1fr);height:100dvh;min-height:0;overflow:hidden;overflow:clip}.sidebar{background:var(--side);border-right:1px solid var(--line);display:flex;flex-direction:column;min-height:0;padding:calc(16px + var(--safe-area-top)) 10px 10px calc(10px + var(--safe-area-left))}.sidebar-header{display:flex;align-items:center;justify-content:space-between;padding:3px 9px 18px;font-size:1.14286rem}.sidebar-header strong{font-weight:600}.new-chat{text-align:left;border:0;font-weight:500;margin-bottom:12px}.search{width:100%;background:transparent;border-color:var(--line);font-size:var(--control-font-size-sm)}.sidebar-controls{display:flex;gap:6px;margin:12px 0 4px}.sidebar-controls select{padding:4px 6px;border:0;background:transparent;color:var(--muted);font-size:0.78571rem;flex:1}.sidebar-content{overflow:auto;min-height:0;flex:1;scrollbar-width:thin}.section-label{font-size:0.78571rem;color:var(--muted);padding:18px 10px 7px;display:flex;justify-content:space-between;align-items:center}.pin-sort{font-size:0.71429rem;padding:2px;border:0;background:transparent}.thread-row{display:flex;align-items:center;border-radius:7px;min-width:0;margin:1px 0}.thread-link{display:flex;gap:8px;align-items:center;flex:1;min-width:0;text-align:left;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;border:0;padding:9px;font-size:0.85714rem}.thread-dot{color:var(--muted);flex-shrink:0}.thread-dot.active{color:var(--green);animation:pulse 1.5s infinite}.thread-dot.unread{color:var(--accent-indicator)}.pin-button{border:0;padding:6px;font-size:0.85714rem;color:var(--muted);flex-shrink:0;opacity:.3}.thread-row:hover .pin-button,.project-header:hover .pin-button,.pin-button:focus{opacity:1}.project-header{display:flex;align-items:center;margin-top:6px}.project-title{flex:1;min-width:0;border:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-weight:500;text-align:left;padding:9px 7px;font-size:0.85714rem}.project-group>.thread-row{margin-left:12px}.empty-project{display:block;color:var(--muted);padding:7px 24px;font-size:0.78571rem}.sidebar-footer{display:flex;align-items:center;justify-content:space-between;padding:12px 6px 3px;font-size:0.78571rem;border-top:1px solid var(--line)}#device-name{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.load-more{display:block;border:0;margin:14px auto;font-size:0.85714rem;color:var(--muted)}.sidebar-content .load-more:not(.project-load-more){margin:10px auto}
 .conversation{display:flex;flex-direction:column;min-width:0;min-height:0}.conversation-header{height:auto;min-height:calc(52px + var(--safe-area-top));flex-shrink:0;padding:calc(6px + var(--safe-area-top)) calc(24px + var(--safe-area-right)) 6px 24px;display:flex;gap:12px;align-items:center;border-bottom:1px solid var(--line)}.thread-heading{min-width:0;flex:1;display:flex;flex-direction:column;gap:5px}.thread-heading strong{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:1rem;font-weight:600}.thread-heading>span{font-size:0.71429rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.connection-state{font-size:0.71429rem;color:var(--danger);white-space:nowrap}.connection-state.online{color:var(--green)}
 #open-sidebar,#close-sidebar,.sidebar-backdrop{display:none}@keyframes pulse{50%{opacity:.4}}
 @media(min-width:761px){
   .workspace.sidebar-collapsed{--sidebar-layout-width:0px}
   .workspace.sidebar-collapsed .sidebar{visibility:hidden;overflow:hidden;border-right:0;padding-right:0;padding-left:0;pointer-events:none}
-  /* 用户要求（2026-12-09）：PC 端左侧会话列表展开/收起统一引用 --motion-* 动效 Token（220ms 先快后慢弹入 / 165ms 先慢后快弹出），
-     通过 @property --sidebar-layout-width 平滑推栏，并同步叠加左侧锚点微缩放与透明度、主会话留白过渡及内层定宽防重排；仅瞬态类启用过渡，常态零滞后。 */
-  .workspace.sidebar-entering{transition:--sidebar-layout-width var(--motion-enter-ms) var(--motion-ease-enter)}
-  .workspace.sidebar-closing{transition:--sidebar-layout-width var(--motion-exit-ms) var(--motion-ease-exit)}
-  .workspace.sidebar-entering.workspace-reader-entering{transition:--sidebar-layout-width var(--motion-enter-ms) var(--motion-ease-enter),--workspace-reader-track var(--motion-enter-ms) var(--motion-ease-enter)}
-  .workspace.sidebar-closing.workspace-reader-closing{transition:--sidebar-layout-width var(--motion-exit-ms) var(--motion-ease-exit),--workspace-reader-track var(--motion-exit-ms) var(--motion-ease-exit)}
-  .workspace.sidebar-entering.workspace-reader-closing{transition:--sidebar-layout-width var(--motion-enter-ms) var(--motion-ease-enter),--workspace-reader-track var(--motion-exit-ms) var(--motion-ease-exit)}
-  .workspace.sidebar-closing.workspace-reader-entering{transition:--sidebar-layout-width var(--motion-exit-ms) var(--motion-ease-exit),--workspace-reader-track var(--motion-enter-ms) var(--motion-ease-enter)}
-  .workspace.sidebar-entering>.conversation>:is(.messages,.composer-area,.approval-area){
-    transition:padding-left var(--motion-enter-ms) var(--motion-ease-enter),padding-right var(--motion-enter-ms) var(--motion-ease-enter)
-  }
-  .workspace.sidebar-closing>.conversation>:is(.messages,.composer-area,.approval-area){
-    transition:padding-left var(--motion-exit-ms) var(--motion-ease-exit),padding-right var(--motion-exit-ms) var(--motion-ease-exit)
-  }
+  /* 用户拍板（OPT-013 方案 A · 零逐帧重排纯 GPU 推栏）：
+     PC 端左侧会话列表展开/收起首帧一次性切至终态列宽，彻底移除 --sidebar-layout-width / grid-template-columns / padding-left/right 逐帧过渡；
+     侧栏自身脱离网格列占位，在独立合成层上统一引用 --motion-* Token 播放 220ms 弹入 / 165ms 弹出（左侧微缩放 0.96↔1 + 透明度 0%↔100%），
+     主会话未缩窄路径 A1 仅对居中正文与输入子块做纯 GPU FLIP 平移，缩窄路径 A2 首帧单次重排并校准锚点。
+     仅在侧栏动画离流期间显式锚定主会话第 2 列与右栏第 3 列，避免影响独立窗口或双列工作区自动排布。 */
+  .workspace.sidebar-entering>.conversation,
+  .workspace.sidebar-closing>.conversation{grid-column:2;grid-row:1}
+  .workspace.sidebar-entering>.workspace-reader,
+  .workspace.sidebar-closing>.workspace-reader{grid-column:3;grid-row:1}
   .workspace.sidebar-entering>.sidebar,
   .workspace.sidebar-closing>.sidebar{
+    position:absolute;top:0;left:0;bottom:0;width:280px;z-index:12;
     visibility:visible;overflow:hidden;min-width:0;border-right:1px solid var(--line);
-    padding-right:var(--sidebar-padding-inline,12px);padding-left:calc(var(--sidebar-padding-inline,12px) + var(--safe-area-left))
+    padding-right:var(--sidebar-padding-inline,12px);padding-left:calc(var(--sidebar-padding-inline,12px) + var(--safe-area-left));
+    transform-origin:left center;will-change:transform,opacity
   }
   .workspace.sidebar-closing>.sidebar{pointer-events:none}
-  .workspace.sidebar-entering>.sidebar>:is(.sidebar-header,.sidebar-action,.sidebar-content),
-  .workspace.sidebar-closing>.sidebar>:is(.sidebar-header,.sidebar-action,.sidebar-content){
-    width:calc(280px - 2 * var(--sidebar-padding-inline,12px) - var(--safe-area-left));
-    min-width:calc(280px - 2 * var(--sidebar-padding-inline,12px) - var(--safe-area-left));
-    transform-origin:left center
+  .workspace.sidebar-entering.sidebar-collapsed>.sidebar{
+    opacity:0;transform:scale(var(--motion-scale-from)) translate3d(calc(var(--motion-shift-panel) * -1),0,0);pointer-events:none
   }
-  .workspace.sidebar-entering.sidebar-collapsed>.sidebar{opacity:0}
   .workspace.sidebar-entering:not(.sidebar-collapsed)>.sidebar{
-    opacity:1;transition:opacity var(--motion-enter-ms) var(--motion-ease-enter)
-  }
-  .workspace.sidebar-closing>.sidebar{
-    opacity:0;transition:opacity var(--motion-exit-ms) var(--motion-ease-exit)
-  }
-  .workspace.sidebar-entering.sidebar-collapsed>.sidebar>:is(.sidebar-header,.sidebar-action,.sidebar-content){
-    opacity:0;transform:scale(var(--motion-scale-from)) translate3d(calc(var(--motion-shift-panel) * -1),0,0)
-  }
-  .workspace.sidebar-entering:not(.sidebar-collapsed)>.sidebar>:is(.sidebar-header,.sidebar-action,.sidebar-content){
     opacity:1;transform:scale(1) translate3d(0,0,0);
     transition:transform var(--motion-enter-ms) var(--motion-ease-enter),opacity var(--motion-enter-ms) var(--motion-ease-enter)
   }
-  .workspace.sidebar-closing>.sidebar>:is(.sidebar-header,.sidebar-action,.sidebar-content){
+  .workspace.sidebar-closing:not(.sidebar-collapsed)>.sidebar{
+    opacity:1;transform:scale(1) translate3d(0,0,0)
+  }
+  .workspace.sidebar-closing.sidebar-collapsed>.sidebar{
     opacity:0;transform:scale(var(--motion-scale-from)) translate3d(calc(var(--motion-shift-panel) * -1),0,0);
     transition:transform var(--motion-exit-ms) var(--motion-ease-exit),opacity var(--motion-exit-ms) var(--motion-ease-exit)
+  }
+  /* 路径 A1（未缩窄 · OPT-013 方案 A）：绝不给 <main class="conversation"> 外壳自身挂载 transform，
+     改为仅在动画瞬态对居中正文内容块与输入区子块施加纯 GPU translate3d 平移归零，结束或取消即移除状态类恢复 transform:none：
+     - .conversation-header 顶栏、底边框与右上角按钮全程 0 位移、0 裂边、0 被侧栏裁切；
+     - .messages 滚动条槽全程贴紧右缘 0 位移，动画期 overflow-x 裁剪声明提升至文末 @layer overrides 压过 conversation.css 的 @layer features；
+     - .conversation 外壳始终 transform:none，且 .composer-area > :not(.model-settings) 排除固定定位模型弹层，确保其祖先链零 transform/will-change 劫持包含块；
+     - .user-msg-nav 锚定于 .conversation 左侧留白不受影响，.scroll-to-bottom 通过独立 translate 属性同步平移。 */
+  .workspace>.conversation.push-motion-gpu-shift.push-motion-gpu-shift-from>.messages-shell>.messages>*,
+  .workspace>.conversation.push-motion-gpu-shift.push-motion-gpu-shift-from>:is(.messages,.approval-area)>*,
+  .workspace>.conversation.push-motion-gpu-shift.push-motion-gpu-shift-from>.composer-area>:not(.model-settings){
+    transform:translate3d(var(--push-shift-from,0px),0,0);
+    transition:none
+  }
+  .workspace>.conversation.push-motion-gpu-shift:not(.push-motion-gpu-shift-from)>.messages-shell>.messages>*,
+  .workspace>.conversation.push-motion-gpu-shift:not(.push-motion-gpu-shift-from)>:is(.messages,.approval-area)>*,
+  .workspace>.conversation.push-motion-gpu-shift:not(.push-motion-gpu-shift-from)>.composer-area>:not(.model-settings){
+    transform:translate3d(0,0,0);
+    transition:transform var(--push-motion-duration,var(--motion-enter-ms)) var(--push-motion-easing,var(--motion-ease-enter));
+    will-change:transform
+  }
+  .workspace>.conversation.push-motion-gpu-shift.push-motion-gpu-shift-from>.messages-shell>.scroll-to-bottom{
+    translate:var(--push-shift-from,0px) 0;
+    transition:none
+  }
+  .workspace>.conversation.push-motion-gpu-shift:not(.push-motion-gpu-shift-from)>.messages-shell>.scroll-to-bottom{
+    translate:0 0;
+    transition:translate var(--push-motion-duration,var(--motion-enter-ms)) var(--push-motion-easing,var(--motion-ease-enter));
+    will-change:translate
   }
   #close-sidebar,.workspace.sidebar-collapsed #open-sidebar{display:grid;min-width:32px;min-height:32px;place-items:center;padding:0}
 }
 @media(prefers-reduced-motion:reduce){
-  .workspace.sidebar-entering,.workspace.sidebar-closing,
-  .workspace.sidebar-entering>.conversation>:is(.messages,.composer-area,.approval-area),
-  .workspace.sidebar-closing>.conversation>:is(.messages,.composer-area,.approval-area),
-  .workspace.sidebar-entering>.sidebar,.workspace.sidebar-closing>.sidebar,
-  .workspace.sidebar-entering>.sidebar>:is(.sidebar-header,.sidebar-action,.sidebar-content),
-  .workspace.sidebar-closing>.sidebar>:is(.sidebar-header,.sidebar-action,.sidebar-content){transition:none}
+  .workspace.sidebar-entering:not(.sidebar-collapsed)>.sidebar,
+  .workspace.sidebar-closing.sidebar-collapsed>.sidebar,
+  .workspace>.conversation.push-motion-gpu-shift:not(.push-motion-gpu-shift-from)>.messages-shell>.messages>*,
+  .workspace>.conversation.push-motion-gpu-shift:not(.push-motion-gpu-shift-from)>:is(.messages,.approval-area)>*,
+  .workspace>.conversation.push-motion-gpu-shift:not(.push-motion-gpu-shift-from)>.composer-area>:not(.model-settings),
+  .workspace>.conversation.push-motion-gpu-shift:not(.push-motion-gpu-shift-from)>.messages-shell>.scroll-to-bottom{transition:none}
 }
 @media(max-width:760px){.workspace{grid-template-columns:minmax(0,1fr)}.sidebar{position:fixed;left:0;top:0;bottom:0;width:80vw;z-index:20;transform:translateX(-100%);transition:transform var(--motion-exit-ms) var(--motion-ease-exit)}.sidebar-open .sidebar{transform:translateX(0);transition:transform var(--motion-enter-ms) var(--motion-ease-enter)}.sidebar-backdrop{display:block;position:fixed;inset:0;background:#0007;z-index:19;opacity:0;visibility:hidden;pointer-events:none;transition:opacity var(--motion-exit-ms) var(--motion-ease-exit),visibility 0s linear var(--motion-exit-ms)}.sidebar-open .sidebar-backdrop{opacity:1;visibility:visible;pointer-events:auto;transition:opacity var(--motion-enter-ms) var(--motion-ease-enter),visibility 0s}.conversation-header{padding:calc(3px + var(--safe-area-top)) calc(12px + var(--safe-area-right)) 3px calc(12px + var(--safe-area-left));min-height:calc(48px + var(--safe-area-top));gap:8px}.thread-heading strong{font-size:0.85714rem}.thread-heading>span{font-size:0.64286rem}.connection-state{font-size:0.64286rem;max-width:80px;white-space:normal;text-align:right}.pin-button{opacity:.7}#open-sidebar,#close-sidebar{display:block}.sidebar-footer{padding-bottom:max(6px,var(--safe-area-bottom))}}
 @media(max-width:760px){.conversation-header .icon-button{padding:5px;font-size:18px}}
@@ -325,12 +340,14 @@
 .connection-state .connection-route.pending{color:var(--muted)}
 .connection-state .connection-route.unavailable{color:var(--danger)}
 /* 用户要求 PC 网页与独立 EXE 的文件/变更在右侧多标签阅读，聊天仍可操作；761px 与工具页的手机断点一致。
-   用户确认（方案 B）：未打开右侧标签页时主会话保持下方 3011 行整窗 50vw 居中逻辑；
+   用户确认（方案 B）：未打开右侧标签页时主会话保持下方整窗 50vw 居中逻辑；
    打开右侧标签页后，主会话在自身可用列（.conversation）内左右对称居中（50% - 半宽），避免按 (100vw - R)/2 计算时在主流桌面宽度下因左侧主导航+侧栏占位而贴靠左侧 24px；
    拖动加宽右侧标签页导致主会话可用空间不足时，--content-half-width 按 (100% - 48px)/2 自动收窄并保留两侧 24px 最小边距（联动 session-tools.js widthBounds 与 product-behavior.md）。
-   用户确认（2026-12-09 PC 标签动效方案 A · 平滑推栏）：桌面端展开/收起右侧标签面板通过 @property --workspace-reader-track 驱动第三列网格平滑伸缩，
-   统一引用 --motion-* 动效 Token（220ms 先快后慢展开 / 165ms 先慢后快收起 + 右侧锚点微缩放 0.96↔1 + 透明度 0%↔100%）；
-   主会话同步让位居中、内层定宽防文字重排、右上角开关固定不跳动；切会话/跨断点/拖动调宽及 prefers-reduced-motion 下关闭过渡保持零延迟。 */
+   用户拍板（OPT-013 方案 A · 零逐帧重排纯 GPU 推栏）：桌面端展开/收起右侧标签面板首帧一次性切换终态三列宽，
+   彻底移除 --workspace-reader-track / grid-template-columns / padding-left/right 逐帧过渡；
+   右侧面板在独立合成层上统一引用 --motion-* Token 播放 220ms 弹入 / 165ms 弹出（右侧微缩放 0.96↔1 + 透明度 0%↔100%），
+   主会话未缩窄路径 A1 仅对居中正文与输入子块做纯 GPU FLIP 平移（顶栏与滚动条槽稳固锚定零位移）、缩窄路径 A2 首帧单次重排并校准阅读锚点，
+   展开后保持左右并排、不遮挡主会话内容，右上角开关固定不跳动；切会话/跨断点/拖动调宽及 prefers-reduced-motion 下瞬时收敛。 */
 @media(min-width:761px){
   .workspace{
     --workspace-reader-track:0px;
@@ -340,57 +357,46 @@
     --workspace-reader-track:var(--workspace-reader-width,480px);
     grid-template-columns:var(--sidebar-layout-width) minmax(0,1fr) var(--workspace-reader-track)
   }
-  .workspace.workspace-reader-entering{
-    transition:--workspace-reader-track var(--motion-enter-ms) var(--motion-ease-enter)
-  }
-  .workspace.workspace-reader-closing{
-    --workspace-reader-track:0px;
-    transition:--workspace-reader-track var(--motion-exit-ms) var(--motion-ease-exit)
-  }
-  .workspace.workspace-reader-instant,
-  .workspace.workspace-reader-resizing{transition:none}
   .workspace-reader-open>.conversation{
     --content-padding-start:max(var(--layout-content-gutter,24px),calc(50% - var(--content-half-width)));
     --content-padding-end:max(var(--layout-content-gutter,24px),calc(50% - var(--content-half-width)))
   }
-  .workspace.workspace-reader-entering>.conversation>:is(.messages,.composer-area,.approval-area){
-    transition:padding-left var(--motion-enter-ms) var(--motion-ease-enter),padding-right var(--motion-enter-ms) var(--motion-ease-enter)
-  }
-  .workspace.workspace-reader-closing>.conversation>:is(.messages,.composer-area,.approval-area){
-    transition:padding-left var(--motion-exit-ms) var(--motion-ease-exit),padding-right var(--motion-exit-ms) var(--motion-ease-exit)
-  }
   .workspace.workspace-reader-entering>.workspace-reader,
-  .workspace.workspace-reader-closing>.workspace-reader{overflow:hidden}
+  .workspace.workspace-reader-closing>.workspace-reader{
+    position:absolute;top:0;right:0;bottom:0;width:var(--workspace-reader-width,480px);z-index:12;
+    overflow:hidden;transform-origin:right center;will-change:transform,opacity
+  }
   .workspace.workspace-reader-closing>.workspace-reader{pointer-events:none}
-  .workspace.workspace-reader-entering>.workspace-reader>:is(.workspace-reader-toolbar,.workspace-reader-views,.workspace-reader-empty),
-  .workspace.workspace-reader-closing>.workspace-reader>:is(.workspace-reader-toolbar,.workspace-reader-views,.workspace-reader-empty){
-    width:var(--workspace-reader-width,480px);min-width:var(--workspace-reader-width,480px)
+  .workspace.workspace-reader-entering:not(.workspace-reader-open)>.workspace-reader{
+    opacity:0;transform:scale(var(--motion-scale-from)) translate3d(var(--motion-shift-panel),0,0);pointer-events:none
   }
-  .workspace.workspace-reader-entering:not(.workspace-reader-open)>.workspace-reader>.workspace-reader-toolbar{
-    opacity:0
-  }
-  .workspace.workspace-reader-entering.workspace-reader-open>.workspace-reader>.workspace-reader-toolbar{
-    opacity:1;
-    transition:opacity var(--motion-enter-ms) var(--motion-ease-enter)
-  }
-  .workspace.workspace-reader-closing>.workspace-reader>.workspace-reader-toolbar{
-    opacity:0;
-    transition:opacity var(--motion-exit-ms) var(--motion-ease-exit)
-  }
-  .workspace.workspace-reader-entering:not(.workspace-reader-open)>.workspace-reader>:is(.workspace-reader-views,.workspace-reader-empty),
-  .workspace.workspace-reader-entering:not(.workspace-reader-open)>.workspace-reader>.workspace-reader-toolbar>:is(.workspace-reader-tabs,.workspace-reader-new){
-    opacity:0;transform:scale(var(--motion-scale-from)) translate3d(var(--motion-shift-panel),0,0);transform-origin:right center
-  }
-  .workspace.workspace-reader-entering.workspace-reader-open>.workspace-reader>:is(.workspace-reader-views,.workspace-reader-empty),
-  .workspace.workspace-reader-entering.workspace-reader-open>.workspace-reader>.workspace-reader-toolbar>:is(.workspace-reader-tabs,.workspace-reader-new){
-    opacity:1;transform:scale(1) translate3d(0,0,0);transform-origin:right center;
+  .workspace.workspace-reader-entering.workspace-reader-open>.workspace-reader{
+    opacity:1;transform:scale(1) translate3d(0,0,0);
     transition:transform var(--motion-enter-ms) var(--motion-ease-enter),opacity var(--motion-enter-ms) var(--motion-ease-enter)
   }
-  .workspace.workspace-reader-closing>.workspace-reader>:is(.workspace-reader-views,.workspace-reader-empty),
-  .workspace.workspace-reader-closing>.workspace-reader>.workspace-reader-toolbar>:is(.workspace-reader-tabs,.workspace-reader-new){
-    opacity:0;transform:scale(var(--motion-scale-from)) translate3d(var(--motion-shift-panel),0,0);transform-origin:right center;
+  .workspace.workspace-reader-closing.workspace-reader-open>.workspace-reader{
+    opacity:1;transform:scale(1) translate3d(0,0,0)
+  }
+  .workspace.workspace-reader-closing:not(.workspace-reader-open)>.workspace-reader{
+    opacity:0;transform:scale(var(--motion-scale-from)) translate3d(var(--motion-shift-panel),0,0);
     transition:transform var(--motion-exit-ms) var(--motion-ease-exit),opacity var(--motion-exit-ms) var(--motion-ease-exit)
   }
+  .workspace.workspace-reader-instant,
+  .workspace.workspace-reader-resizing,
+  .workspace.workspace-reader-instant>.workspace-reader,
+  .workspace.workspace-reader-resizing>.workspace-reader,
+  .workspace.workspace-reader-instant.workspace-reader-entering>.workspace-reader,
+  .workspace.workspace-reader-instant.workspace-reader-closing>.workspace-reader,
+  .workspace.workspace-reader-resizing.workspace-reader-entering>.workspace-reader,
+  .workspace.workspace-reader-resizing.workspace-reader-closing>.workspace-reader,
+  .workspace.workspace-reader-instant>.conversation.push-motion-gpu-shift>.messages-shell>.messages>*,
+  .workspace.workspace-reader-instant>.conversation.push-motion-gpu-shift>:is(.messages,.approval-area)>*,
+  .workspace.workspace-reader-instant>.conversation.push-motion-gpu-shift>.composer-area>:not(.model-settings),
+  .workspace.workspace-reader-instant>.conversation.push-motion-gpu-shift>.messages-shell>.scroll-to-bottom,
+  .workspace.workspace-reader-resizing>.conversation.push-motion-gpu-shift>.messages-shell>.messages>*,
+  .workspace.workspace-reader-resizing>.conversation.push-motion-gpu-shift>:is(.messages,.approval-area)>*,
+  .workspace.workspace-reader-resizing>.conversation.push-motion-gpu-shift>.composer-area>:not(.model-settings),
+  .workspace.workspace-reader-resizing>.conversation.push-motion-gpu-shift>.messages-shell>.scroll-to-bottom{transition:none}
   .workspace-reader-toggle.workspace-reader-toggle-pinned{position:fixed;z-index:30;margin:0}
   /* 推栏动画期间 toggle 临时移出 toolbar 固定于视口右上角，为 toolbar 补足 32px 开关 + 3px 间距（24px + 35px = 59px）右内边距占位，
      防止多标签场景下 + 按钮钻入开关下方并在动画结束归位时左跳 35px。 */
@@ -401,15 +407,8 @@
   .workspace-reader-view.workspace-reader-view-entering{animation:workspace-reader-view-in 140ms ease-out}
 }
 @media(prefers-reduced-motion:reduce){
-  .workspace.workspace-reader-entering,.workspace.workspace-reader-closing,
-  .workspace.workspace-reader-entering>.conversation>:is(.messages,.composer-area,.approval-area),
-  .workspace.workspace-reader-closing>.conversation>:is(.messages,.composer-area,.approval-area),
-  .workspace.workspace-reader-entering.workspace-reader-open>.workspace-reader>.workspace-reader-toolbar,
-  .workspace.workspace-reader-closing>.workspace-reader>.workspace-reader-toolbar,
-  .workspace.workspace-reader-entering.workspace-reader-open>.workspace-reader>:is(.workspace-reader-views,.workspace-reader-empty),
-  .workspace.workspace-reader-entering.workspace-reader-open>.workspace-reader>.workspace-reader-toolbar>:is(.workspace-reader-tabs,.workspace-reader-new),
-  .workspace.workspace-reader-closing>.workspace-reader>:is(.workspace-reader-views,.workspace-reader-empty),
-  .workspace.workspace-reader-closing>.workspace-reader>.workspace-reader-toolbar>:is(.workspace-reader-tabs,.workspace-reader-new){transition:none}
+  .workspace.workspace-reader-entering.workspace-reader-open>.workspace-reader,
+  .workspace.workspace-reader-closing:not(.workspace-reader-open)>.workspace-reader{transition:none}
   .workspace-reader-tab.workspace-reader-tab-entering,.workspace-reader-view.workspace-reader-view-entering{animation:none}
 }
 /* 用户要求标签内容与主会话共用全窗口底色/底图：面板及嵌入页不再额外铺不透明底色或重复混合图片透明度。 */
@@ -500,4 +499,20 @@ html[data-session-window=true] .workspace>.sidebar,html[data-session-window=true
     --content-padding-end:max(var(--layout-content-gutter),calc(100% - 2 * var(--content-half-width) - var(--content-padding-start)))
   }
 }
+}
+@layer overrides {
+  /* OPT-013 方案 A 路径 A1 动画期水平溢出裁剪：置于最高级联层 @layer overrides，
+     严格压过 conversation.css（@layer features）中的 .messages { overflow: auto } 与 .approval-area { overflow: auto }，
+     防止子块纯 GPU 平移期间撑出临时横向滚动条；.model-settings 挂载于 .composer-area 直接子级且全祖先链零 transform/will-change，
+     其 position: fixed 包含块保持视口，不受 .composer-area { overflow-x: clip } 裁切。 */
+  @media(min-width:761px){
+    .workspace>.conversation.push-motion-gpu-shift>.messages-shell>.messages,
+    .workspace>.conversation.push-motion-gpu-shift>.messages{
+      overflow-x:hidden
+    }
+    .workspace>.conversation.push-motion-gpu-shift>.messages-shell,
+    .workspace>.conversation.push-motion-gpu-shift>:is(.composer-area,.approval-area){
+      overflow-x:clip
+    }
+  }
 }
