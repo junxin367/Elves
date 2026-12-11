@@ -145,7 +145,8 @@ export function renderToolOutput(details, item, { streaming = false, streamKey =
       deferredKey,
       previewText: pipeline.previewText,
       summaryText: pipeline.summaryText,
-      hydrationActionLabel: defaultHydrateLabel,
+      // 原样保存 pipeline.hydrationActionLabel（无 onHydrate 时为 ""），保证二次渲染签名比对命中原位复用。
+      hydrationActionLabel: pipeline.hydrationActionLabel,
       needsHydration: pipeline.needsHydration,
       hasHydrate,
       cmd,
@@ -209,14 +210,16 @@ export function renderToolOutput(details, item, { streaming = false, streamKey =
               if (deferredState.disposed) return;
               deferredState.hydrating = false;
               hydrateBtn.disabled = false;
-              hydrateBtn.textContent = deferredState.hydrationActionLabel;
-              hydrateBtn.setAttribute?.("aria-label", deferredState.hydrationActionLabel);
+              const restoreLabel = deferredState.hydrationActionLabel || "加载完整输出";
+              hydrateBtn.textContent = restoreLabel;
+              hydrateBtn.setAttribute?.("aria-label", restoreLabel);
             } catch (error) {
               if (deferredState.disposed) return;
               deferredState.hydrating = false;
               hydrateBtn.disabled = false;
-              hydrateBtn.textContent = deferredState.hydrationActionLabel;
-              hydrateBtn.setAttribute?.("aria-label", deferredState.hydrationActionLabel);
+              const restoreLabel = deferredState.hydrationActionLabel || "加载完整输出";
+              hydrateBtn.textContent = restoreLabel;
+              hydrateBtn.setAttribute?.("aria-label", restoreLabel);
               const reason = error instanceof Error && error.message
                 ? error.message
                 : (typeof error === "string" && error.trim() ? error.trim() : "");

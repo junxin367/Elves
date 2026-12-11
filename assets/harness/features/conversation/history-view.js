@@ -513,9 +513,10 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
           || (turn === lastVisibleTurn && turn === lastRealTurn && !isThreadRunning());
         // ARCH-005 生产接入：由 features 层将 core/object-capabilities.js::describeMessageObject 注入 root 层 message-actions.js，
         // 使生产消息动作栏 100% 走统一能力描述器裁决，同时严守 root 不依赖 core 的分层门禁。
+        // typeof 防护仅用于兼容尚未迁出 P0-B 的历史 VM 切片测试，待 P0-B 收尾后移除。
         renderMessageActions(node, item, {
           threadId, inActivity,
-          describeMessage: describeMessageObject,
+          describeMessage: typeof describeMessageObject === "function" ? describeMessageObject : null,
           readOnly: !allowEdit ? true : (paneReadOnly || !threadSentMessageEditAllowed(threadId)),
           turnInProgress: isThreadRunning(),
           editSupported: allowEdit && !item.remoteDirectSend && activeThread?.id === activeThreadId && connected && !busy && !stopping && !pending

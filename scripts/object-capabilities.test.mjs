@@ -1242,6 +1242,93 @@ test("生产接入联动 2b：tool-output.js onHydrate 无→有→无原位复�
   }
 });
 
+test("生产接入联动 2c：tool-output.js 无 onHydrate 场景下连续渲染同一延迟存根命中原位复用", async () => {
+  let initTrackedScrollCalls = 0;
+  await withHarnessMocks(
+    {
+      "ui/button.js": {
+        createButton: ({ label, accessibleLabel, onClick }) => {
+          const b = makeMiniEl("button");
+          b.textContent = label;
+          if (accessibleLabel) b.setAttribute("aria-label", accessibleLabel);
+          b.onclick = onClick;
+          return b;
+        }
+      },
+      "ui/clipboard.js": { copyText: () => Promise.resolve(true) },
+      "ui/dom.js": {
+        element: (tag, className = "", text = "") => {
+          const el = makeMiniEl(tag);
+          el.className = className;
+          if (text) el.textContent = text;
+          return el;
+        },
+        button: (text, title, onClick, className = "") => {
+          const b = makeMiniEl("button");
+          b.className = className;
+          b.textContent = text;
+          b.title = title;
+          b.onclick = onClick;
+          return b;
+        }
+      },
+      "ui/icons.js": { icon: name => makeMiniEl(`icon-${name}`) },
+      "ui/scroll-follow.js": {
+        initTrackedScroll: () => { initTrackedScrollCalls += 1; },
+        restoreTrackedScrollPosition: () => {},
+        withTrackedScrollUpdate: (_el, update) => update()
+      },
+      "features/conversation/stream-pacer.js": {
+        dropStreamPacerKey: () => {},
+        syncStreamText: (_key, text, opts) => ({ text, streaming: Boolean(opts?.running) })
+      },
+      "features/messages/media.js": {
+        messageImage: () => null,
+        setMarkdown: (el, text) => { el.textContent = text; }
+      },
+      "features/messages/tool-info.js": {
+        commandText: item => item.command || "cmd",
+        toolResultParts: () => []
+      }
+    },
+    async loader => {
+      const { renderToolOutput } = await loader.importModule("features/messages/tool-output.js");
+      const details = makeMiniEl("details");
+      details.open = true;
+      const stubItem = {
+        id: "cmd-no-hydrate-reuse-1",
+        type: "commandExecution",
+        command: "cargo check -p elves-harness",
+        aggregatedOutput: {
+          deferred: true,
+          blobId: "blob-no-hydrate-1",
+          byteLen: 131_072,
+          preview: "Compiling elves-harness v0.1.0\nFinished dev profile"
+        }
+      };
+
+      renderToolOutput(details, stubItem);
+      const body1 = details.querySelector(":scope > .tool-body");
+      assert.ok(body1, "第 1 次渲染应创建延迟输出容器");
+      assert.equal(body1.dataset.outputMode, "deferred");
+      assert.equal(body1._toolOutputState?.hydrationActionLabel, "", "无 onHydrate 时应原样保存空 hydrationActionLabel");
+      assert.equal(body1._toolOutputState?.disposed, false);
+      assert.equal(body1.children.filter(c => c.tagName === "BUTTON").length, 0);
+
+      renderToolOutput(details, stubItem);
+      const body2 = details.querySelector(":scope > .tool-body");
+
+      renderToolOutput(details, stubItem);
+      const body3 = details.querySelector(":scope > .tool-body");
+
+      assert.strictEqual(body2, body1, "第 2 次无 onHydrate 渲染必须原位复用同一 .tool-body");
+      assert.strictEqual(body3, body1, "第 3 次无 onHydrate 渲染必须原位复用同一 .tool-body");
+      assert.equal(body1._toolOutputState?.disposed, false, "原位复用不得将 deferredState 标记为 disposed");
+      assert.equal(initTrackedScrollCalls, 1, "连续 3 次同存根无 onHydrate 渲染时 initTrackedScroll 仅应调用 1 次");
+    }
+  );
+});
+
 test("生产接入联动 3a：message-actions.js 注入 describeMessageObject 与未注入独立调用 100% 一致（含三后端/只读/分支禁用联动）", async () => {
   await withHarnessMocks(
     {
