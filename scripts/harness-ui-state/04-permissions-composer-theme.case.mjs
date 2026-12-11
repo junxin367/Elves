@@ -4720,7 +4720,7 @@ test("权限选择器可保留未确认占位，显式选择才触发 change", (
 
 test("权限入口紧邻加号，手机固定图标宽度且底栏强制单行", async () => {
   const [composerSrc, shellSrc, devServerSrc] = await Promise.all([
-    readFile(new URL("../../assets/harness/features/composer/session-composer.js", import.meta.url), "utf8"),
+    readFile(new URL("../../assets/harness/features/composer/composer-dom.js", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/features/shell.js", import.meta.url), "utf8"),
     readFile(new URL("../dev-harness.mjs", import.meta.url), "utf8"),
   ]);

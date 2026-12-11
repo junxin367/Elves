@@ -6,6 +6,8 @@ import { withHarnessMocks } from "./harness-esm-loader.mjs";
 const lifecycleSource = await readFile(new URL("../assets/harness/features/session/lifecycle.js", import.meta.url), "utf8");
 const pageLifecycleSource = await readFile(new URL("../assets/harness/features/session/page-lifecycle.js", import.meta.url), "utf8");
 const sessionComposerSource = await readFile(new URL("../assets/harness/features/composer/session-composer.js", import.meta.url), "utf8");
+const composerViewModelSource = await readFile(new URL("../assets/harness/features/composer/composer-view-model.js", import.meta.url), "utf8");
+const composerEditorBindingsSource = await readFile(new URL("../assets/harness/features/composer/composer-editor-bindings.js", import.meta.url), "utf8");
 const mainActivitySource = await readFile(
   new URL("../apps/elves-android/app/src/main/java/com/junxin367/elves/MainActivity.java", import.meta.url),
   "utf8"
@@ -836,15 +838,23 @@ test("软重连宽限态：已在线遇短波动保持 connected=true、顶栏�
 });
 
 test("硬离线时编辑框保持可编辑草稿不踢焦，仅禁用联机发送并提示明确原因", () => {
-  // 直接核对 session-composer.js 源码中的业务只读与离线分离约束，确保未将 !connected 混入编辑框 disabled / 只读文案
+  // 直接核对 session-composer / composer-view-model / composer-editor-bindings 源码中的业务只读与离线分离约束，确保未将 !connected 混入编辑框 disabled / 只读文案
   assert.match(sessionComposerSource, /const isPromptReadOnly = \(\) => \{/);
   assert.match(sessionComposerSource, /const isReadOnly = \(\) => !isPaneConnected\(\) \|\| isPromptReadOnly\(\);/);
-  assert.match(sessionComposerSource, /isReadOnly: \(\) => isPromptReadOnly\(\),/);
-  assert.match(sessionComposerSource, /if \(blockedBy === "offline"\) sendBtn\.title = "连接中断，恢复连接后可发送";/);
-  assert.match(sessionComposerSource, /: !\(typeof paneOnline === "boolean" \? paneOnline : connected\) \? "连接已中断，可继续编辑草稿，恢复连接后发送…"/);
-  assert.match(sessionComposerSource, /if \(readOnly\) \{\s*const keepReadOnlyTips =/);
-  assert.match(sessionComposerSource, /if \(!isPaneConnected\(\)\) return \{ handled: false \};/);
-  assert.match(sessionComposerSource, /连接已中断，恢复连接后可修改定时发送/);
+  assert.match(composerEditorBindingsSource, /isReadOnly: \(\) => isPromptReadOnly\(\),/);
+  assert.match(composerViewModelSource, /else if \(blockedBy === "offline"\) sendTitle = "连接中断，恢复连接后可发送";/);
+  assert.match(composerViewModelSource, /sendBtn\.title = snap\.sendTitle;/);
+  assert.match(composerViewModelSource, /: !\(typeof paneOnline === "boolean" \? paneOnline : connected\) \? "连接已中断，可继续编辑草稿，恢复连接后发送…"/);
+  assert.match(
+    composerViewModelSource,
+    /const keepReadOnlyTips = !ownedElsewhere && !expired && !closed;\s*const keepDraftFocus = !\(typeof promptReadOnly === "boolean" \? promptReadOnly : readOnly\);\s*const readOnlyOverlayOptions = \{[\s\S]*?keepContextUsage: keepReadOnlyTips,[\s\S]*?keepApprovalComposerFocus: keepDraftFocus,/
+  );
+  assert.match(
+    composerViewModelSource,
+    /if \(snap\.readOnly\) \{\s*menuController\.closeOwnedOverlays\("owner-readonly",\s*snap\.readOnlyOverlayOptions\);\s*\}/
+  );
+  assert.match(composerEditorBindingsSource, /if \(!isPaneConnected\(\)\) return \{ handled: false \};/);
+  assert.match(composerEditorBindingsSource, /连接已中断，恢复连接后可修改定时发送/);
 });
 
 test("第 1 轮回归：Read-Over-WS 收到无关帧后自重挂 5s 探活、watch send 抛错不双 fail、原生显式断网不被滞后 onLine 反转、同 epoch reset 清连续游标", async () => {

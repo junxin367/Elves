@@ -3144,7 +3144,7 @@ test("Harness 普通按钮 CSS 与页面迁移：.ui-button 遵循 DESIGN.md 规
   assert.match(taskViewsJs, /createButton\(\{[^}]*variant:"danger-soft"[^}]*className:"task-stop"/);
   assert.equal(css.hasAnyDeclaration(".task-stop", "border-radius", "6px"), false);
   assert.equal(css.findRules(/\.task-stop:focus-visible/).length, 0);
-  const sessionComposerJs = await readFile(new URL("../../assets/harness/features/composer/session-composer.js", import.meta.url), "utf8");
+  const sessionComposerJs = await readFile(new URL("../../assets/harness/features/composer/composer-dom.js", import.meta.url), "utf8");
   assert.match(shellJs, /id="related-session-back" class="ui-button ui-button--text/);
   assert.match(shellJs, /mountComposer:\s*createSessionComposer/);
   assert.match(sessionComposerJs, /ownershipRetryBtn = createButton\(\{/);
@@ -3522,7 +3522,7 @@ test("Antigravity 侧边会话前端全链路：能力门禁、手机整页禁�
   assert.match(deletionSource, /`将永久删除「\$\{record\.title\}」及其原生会话历史与草稿，不可恢复；项目文件不受影响。`/);
 
   // 6) R1/方案A 回归：手机整页 AGY 侧边占位符不误显 Codex 文案且不依赖外层闭包 fixedThread；闲置退订临时侧边允许 markRead；设置页 capabilityError 不重复渲染。
-  const composerSource = await readFile(new URL("../../assets/harness/features/composer/session-composer.js", import.meta.url), "utf8");
+  const composerSource = await readFile(new URL("../../assets/harness/features/composer/composer-view-model.js", import.meta.url), "utf8");
   assert.match(
     composerSource,
     /backend === "antigravity" \? \(active \? \(runningPlaceholder \|\| "继续输入，消息会排队等待发送…"\)\s*:\s*\(capabilities\?\.fixedThread === true && sideIdlePlaceholder \? sideIdlePlaceholder\s*:\s*"给 Antigravity 发送消息，输入 \/ 选择命令…"\)\)/
@@ -4939,7 +4939,7 @@ test("ui/input.js 扩展（createActionInput / createSearchInput / applySearchIn
     ["../assets/harness/features/session/login.js", /createActionInput\(/],
     ["../assets/harness/features/shell.js", /applySearchInput\(/],
     ["../assets/harness/session-files.js", /createSearchInput\(/],
-    ["../assets/harness/session-tools.js", /createSearchInput\(/],
+    ["../assets/harness/session-tools/changes-pages.js", /createSearchInput\(/],
   ];
   for (const [relPath, pattern] of migratedChecks) {
     const content = await readFile(new URL(relPath, SCRIPTS_BASE_URL), "utf8");

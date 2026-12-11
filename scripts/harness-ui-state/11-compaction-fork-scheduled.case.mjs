@@ -4691,7 +4691,7 @@ test("编辑框的定时标记显示“定时发送 · 时间”，按目标标�
     "悬停显示文字下划线反馈且不改变行内尺寸",
   );
   assert.ok(css.hasDeclaration(".prompt-editor[aria-disabled=true] .inline-scheduled", "cursor", "not-allowed"), "禁用态编辑框显示禁止光标");
-  const composerJs = await readFile(new URL("../../assets/harness/features/composer/session-composer.js", import.meta.url), "utf8");
+  const composerJs = await readFile(new URL("../../assets/harness/features/composer/composer-editor-bindings.js", import.meta.url), "utf8");
   assert.match(composerJs, /closest\?\.\("\.inline-scheduled"\)\s*&&\s*prompt\.getAttribute\("aria-disabled"\)\s*!==\s*"true"/, "禁用态点击定时标签不打开选择器");
 });
 

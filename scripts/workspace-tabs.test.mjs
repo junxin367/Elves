@@ -2446,13 +2446,15 @@ test("文件页图片仅静态完整展示且禁止滚动，点击复用现有�
   const [
     filePreviewSrc,
     sessionFilesSrc,
-    sessionToolsSrc,
+    changesViewsSrc,
+    changesPagesSrc,
     mediaStateSrc,
     workspacePreviewSrc,
   ] = await Promise.all([
     readFile(new URL("../assets/harness/file-preview.js", import.meta.url), "utf8"),
     readFile(new URL("../assets/harness/session-files.js", import.meta.url), "utf8"),
-    readFile(new URL("../assets/harness/session-tools.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/session-tools/changes-views.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/session-tools/changes-pages.js", import.meta.url), "utf8"),
     readFile(new URL("../assets/harness/features/messages/media-state.js", import.meta.url), "utf8"),
     readFile(new URL("../assets/harness/workspace-preview.js", import.meta.url), "utf8"),
   ]);
@@ -2577,9 +2579,9 @@ test("文件页图片仅静态完整展示且禁止滚动，点击复用现有�
   assert.match(sessionFilesSrc, /const isMediaContent = \["picture", "image", "media"\]\.includes\(value\?\.kind\);[\s\S]*if \(isMediaContent\) \{ body\.scrollTop = 0; body\.scrollLeft = 0; \}/);
   assert.match(sessionFilesSrc, /!\["picture", "image", "media"\]\.includes\(contentResponse\?\.kind\)/);
   assert.match(sessionFilesSrc, /setVisible\(value\)\s*\{\s*if\s*\(!value\)\s*\{[\s\S]*?releasePreview\?\.closePreview\?\.\(\);[\s\S]*?\}\s*\}/);
-  assert.match(sessionToolsSrc, /const closeImagePreview = \(\) => \{ activeImagePreview\?\.close\?\.\(\); activeImagePreview = null; \};/);
-  assert.match(sessionToolsSrc, /activeImagePreview = openImagePreview\?\.\(link, image\) \|\| null;/);
-  assert.match(sessionToolsSrc, /setVisible\(value\)\s*\{[\s\S]*closeImagePreview\(\);[\s\S]*\}/);
+  assert.match(changesViewsSrc, /const closeImagePreview = \(\) => \{ activeImagePreview\?\.close\?\.\(\); activeImagePreview = null; \};/);
+  assert.match(changesViewsSrc, /activeImagePreview = openImagePreview\?\.\(link, image\) \|\| null;/);
+  assert.match(changesPagesSrc, /setVisible\(value\)\s*\{[\s\S]*closeImagePreview\(\);[\s\S]*\}/);
   assert.match(mediaStateSrc, /workspaceSource\s*=\s*\/\^\\\/api\\\/workspace\\\/media\\\/\[a-f0-9\]\{64\}\$\/u\.test\(source\)/);
   assert.match(workspacePreviewSrc, /workspaceSource\s*=\s*\/\^\\\/api\\\/workspace\\\/media\\\/\[a-f0-9\]\{64\}\$\/u\.test\(raw\)/);
   const css = loadHarnessCss();
@@ -2611,7 +2613,7 @@ test("文件页视频保留页内直接播放，禁用原生全屏并在点击�
     filePreviewSrc,
     attachmentsSrc,
     sessionFilesSrc,
-    sessionToolsSrc,
+    changesPagesSrc,
     shellSrc,
     workspacePreviewSrc,
     iconsSrc,
@@ -2619,7 +2621,7 @@ test("文件页视频保留页内直接播放，禁用原生全屏并在点击�
     readFile(new URL("../assets/harness/file-preview.js", import.meta.url), "utf8"),
     readFile(new URL("../assets/harness/attachments.js", import.meta.url), "utf8"),
     readFile(new URL("../assets/harness/session-files.js", import.meta.url), "utf8"),
-    readFile(new URL("../assets/harness/session-tools.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/session-tools/changes-pages.js", import.meta.url), "utf8"),
     readFile(new URL("../assets/harness/features/shell.js", import.meta.url), "utf8"),
     readFile(new URL("../assets/harness/workspace-preview.js", import.meta.url), "utf8"),
     readFile(new URL("../assets/harness/ui/icons.js", import.meta.url), "utf8"),
@@ -2865,7 +2867,7 @@ test("文件页视频保留页内直接播放，禁用原生全屏并在点击�
   assert.match(attachmentsSrc, /pendingSeek \?\? video\.currentTime/);
   assert.match(shellSrc, /openVideoPreview:\s*\(trigger,\s*source,\s*poster,\s*name,\s*fileAccess\s*=\s*null\)\s*=>\s*openVideoPreview\(trigger,\s*source,\s*poster,\s*name,\s*prepareRemoteTunnelAccess,\s*fileAccess\)/);
   assert.match(sessionFilesSrc, /mountFileMedia\(value,\s*body,\s*richView,\s*invalidatePreview,\s*openVideoPreview\)/);
-  assert.match(sessionToolsSrc, /openImagePreview,\s*openVideoPreview,\s*copyText/);
+  assert.match(changesPagesSrc, /openImagePreview,\s*openVideoPreview,\s*copyText/);
   assert.match(workspacePreviewSrc, /openVideoPreview:\s*\(trigger,\s*source,\s*poster,\s*name,\s*fileAccess\s*=\s*null\)/);
   const css = loadHarnessCss();
   assert.equal(css.getDeclarationValue(".file-video-box", "position", { media: null }), "relative");
@@ -4438,20 +4440,23 @@ test("subagent-views.js：首读骨架、缓存秒开、执行中与已完成同
     "从子智能体/侧边整页返回已删父会话时须退出关联视图回到欢迎页，避免早退死锁"
   );
   // shell.js 的 syncSidebarLayout 在移动端列表整页覆盖期间须保持底层侧栏与主会话 inert；
-  // session-tools.js 的 mobile.hide() 在退出动画倒计时期间也须同步冲刷 finishPageExit。
-  const shellSource = await readFile(new URL("../assets/harness/features/shell.js", import.meta.url), "utf8");
+  // session-tools/changes-pages.js 的 mobile.hide() 在退出动画倒计时期间也须同步冲刷 finishPageExit。
+  const [shellSource, changesPagesSource] = await Promise.all([
+    readFile(new URL("../assets/harness/features/shell.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/session-tools/changes-pages.js", import.meta.url), "utf8"),
+  ]);
   assert.match(
     shellSource,
     /const mobileOverlay = typeof sessionTools !== "undefined" && sessionTools\?\.hasMobileOverlay\?\.\(\) === true;[\s\S]*?sidebarPanel\.inert = mobileOverlay \|\| !open;[\s\S]*?(?:\$\("\.conversation"\)\.inert = mobileOverlay \|\| \(compact && open\);|const conversationInert = mobileOverlay \|\| \(compact && open\);\s*\$\("\.conversation"\)\.inert = conversationInert;)/,
     "syncSidebarLayout 在 mobileOverlay 期间须保持底层侧栏与主会话 inert"
   );
   assert.match(
-    source,
+    changesPagesSource,
     /hide\(\)\s*\{\s*projectFiles\?\.close\(\);[\s\S]*?hideChangesImmediate\(\{\s*restoreFocus:\s*false\s*\}\);/,
     "mobile.hide() 须同步冲刷进行中的变更页退出动画"
   );
   assert.match(
-    source,
+    changesPagesSource,
     /function hideChangesImmediate\([\s\S]*?detailExitHandle\?\.flush\?\.\(\);\s*pageExitHandle\?\.flush\?\.\(\);\s*finishPageExit\(\);/,
     "hideChangesImmediate() 须同步冲刷进行中的变更页与详情页退出句柄"
   );

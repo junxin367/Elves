@@ -632,7 +632,7 @@ test("阶段1扩展：WS 6字节二进制 gzip 解码与 Zip Bomb 拦截、FIFO 
     const [shellSrc, filesSrc, toolsSrc] = await Promise.all([
       readFile(new URL("../../assets/harness/features/shell.js", import.meta.url), "utf8"),
       readFile(new URL("../../assets/harness/session-files.js", import.meta.url), "utf8"),
-      readFile(new URL("../../assets/harness/session-tools.js", import.meta.url), "utf8"),
+      readFile(new URL("../../assets/harness/session-tools/changes-store.js", import.meta.url), "utf8"),
     ]);
     assert.match(shellSrc, /request:\s*Object\.assign\(\(path,\s*options,\s*consume,\s*measurementsOverride\s*=\s*null\)\s*=>[\s\S]*?measurementsOverride\?\.excludedOrigins[\s\S]*?\{\s*readOverWs:\s*true\s*\}\)/,
       "shell.js 必须为工作区 request 标记 readOverWs: true 并优先读取 measurementsOverride.excludedOrigins 精准标脏");

@@ -2905,7 +2905,7 @@ test("OPT-002 契约：全部菜单组件与日期时间浮层统一接入 120ms
     readFile(new URL("../../assets/harness/features/approval-deck.js", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/features/settings/instance-api-settings.js", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/session-menu.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/features/composer/session-composer.js", import.meta.url), "utf8"),
+    readFile(new URL("../../assets/harness/features/composer/composer-dom.js", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/features/composer/session-menu-controller.js", import.meta.url), "utf8"),
     readFile(new URL("../../apps/elves-management/src/components/harness/HarnessModalDialog.tsx", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/ui/dialog.js", import.meta.url), "utf8"),
@@ -4767,10 +4767,10 @@ test("Skill 菜单冷加载防闪关与有缓存静默更新零占位，以及�
   await pendingForce;
   assert.deepEqual(Array.from(h.skillCatalogMod.skillChoices, s => s.name), ["review-v2"]);
 
-  // 3) 源码接线契约：主面板 shell.js 调 syncBackendSkills，侧边可写面板 session-composer.js 调 syncPaneSkillCatalog
+  // 3) 源码接线契约：主面板 shell.js 调 syncBackendSkills，侧边可写面板 composer-view-model.js 调 syncPaneSkillCatalog
   const [shellSrc, sessionComposerSrc, sessionMenuCtrlSrc] = await Promise.all([
     readHarnessAsset("features/shell.js"),
-    readHarnessAsset("features/composer/session-composer.js"),
+    readHarnessAsset("features/composer/composer-view-model.js"),
     readHarnessAsset("features/composer/session-menu-controller.js"),
   ]);
   assert.match(shellSrc, /syncBackendModels\(\);\s*syncBackendSkills\(\{\s*syncFromComposer:\s*true\s*\}\);/);
@@ -5145,7 +5145,7 @@ test("Skill 缓存审查 R2 回归：复用在途防AbortError与误杀侧边、
   assert.equal(mh.menu.children[0].children[0]?.textContent, "读取 Skill 列表失败");
   mh.controller.closeSkillMenu();
   assert.equal(mh.menu.dataset.state, undefined, "关闭菜单后必须清理 dataset.state");
-  assert.match(await readHarnessAsset("features/composer/session-composer.js"), /renderSkillMenu\("",\s*\{\s*reason:\s*"passive"\s*\}\)/);
+  assert.match(await readHarnessAsset("features/composer/composer-view-model.js"), /renderSkillMenu\("",\s*\{\s*reason:\s*"passive"\s*\}\)/);
 });
 
 

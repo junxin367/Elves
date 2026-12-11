@@ -1291,7 +1291,7 @@ test("权限页、定时任务、文件/变更、指令、远程会话与提示�
   const sheet = loadHarnessCss();
   const [
     recoverySrc, apiSettingsSrc, scheduledSrc, dialogSrc, remoteSettingsSrc,
-    namingSrc, sessionFilesSrc, sessionToolsSrc, remoteAccessSrc, promptOptSrc,
+    namingSrc, sessionFilesSrc, sessionToolsSrc, changesPagesSrc, changesStoreSrc, remoteAccessSrc, promptOptSrc,
   ] = await Promise.all([
     readFile(new URL("../../assets/harness/recovery-store.js", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/features/settings/instance-api-settings.js", import.meta.url), "utf8"),
@@ -1300,7 +1300,9 @@ test("权限页、定时任务、文件/变更、指令、远程会话与提示�
     readFile(new URL("../../assets/harness/features/settings/remote-settings.js", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/features/settings/conversation-naming.js", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/session-files.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/session-tools.js", import.meta.url), "utf8"),
+    readFile(new URL("../../assets/harness/session-tools/changes-views.js", import.meta.url), "utf8"),
+    readFile(new URL("../../assets/harness/session-tools/changes-pages.js", import.meta.url), "utf8"),
+    readFile(new URL("../../assets/harness/session-tools/changes-store.js", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/features/remote-access.js", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/features/composer/prompt-optimization.js", import.meta.url), "utf8"),
   ]);
@@ -1328,6 +1330,8 @@ test("权限页、定时任务、文件/变更、指令、远程会话与提示�
   assert.match(sessionToolsSrc, /function showDetailSkeleton\(\)/);
   assert.match(sessionToolsSrc, /wrapButtonSkel\.hidden\s*=\s*false/);
   assert.doesNotMatch(sessionToolsSrc, /setDetailNotice\(project \? "正在读取文件差异…"/);
+  assert.doesNotMatch(changesPagesSrc, /setDetailNotice\(project \? "正在读取文件差异…"/);
+  assert.doesNotMatch(changesStoreSrc, /setDetailNotice\(project \? "正在读取文件差异…"/);
   assert.match(remoteAccessSrc, /setButtonLoading\(primaryApplyButton/);
   assert.match(promptOptSrc, /prompt-optimization-settings-skeleton/);
   assert.match(promptOptSrc, /setButtonLoading\(save,\s*true/);
@@ -1755,7 +1759,7 @@ test("参考 Codex App：空输入按上键取回最后一条可编辑排队消�
   // 校验 session-composer.js 与 prosemirror-prompt.js 快捷键接线（由 shell.js 挂载）：Ctrl+Z / historyUndo 回落到 undoQueuedMessageEdit，ArrowUp 调用 maybeEditLastQueuedMessageFromKeydown
   const [shellSrc, sessionComposerSrc, prosemirrorPromptSrc] = await Promise.all([
     readFile(new URL("../../assets/harness/features/shell.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/features/composer/session-composer.js", import.meta.url), "utf8"),
+    readFile(new URL("../../assets/harness/features/composer/composer-editor-bindings.js", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/features/composer/prosemirror-prompt.js", import.meta.url), "utf8"),
   ]);
   assert.match(shellSrc, /mountComposer:\s*createSessionComposer/);
@@ -2756,7 +2760,10 @@ test("审查回归（运行时）：定时任务、远程会话、文件浏览�
 
   // 4) 核对本次修复的全部关键样式与源码防回退契约
   const sheet = loadHarnessCss();
-  const sessionToolsSrc = await readFile(new URL("../../assets/harness/session-tools.js", import.meta.url), "utf8");
+  const [changesViewsSrc, changesStoreSrc] = await Promise.all([
+    readFile(new URL("../../assets/harness/session-tools/changes-views.js", import.meta.url), "utf8"),
+    readFile(new URL("../../assets/harness/session-tools/changes-store.js", import.meta.url), "utf8"),
+  ]);
   assert.equal(sheet.hasDeclaration(".appearance-background-status.is-reserved[hidden]", "display", "block", { important: true }), true);
   assert.equal(sheet.hasDeclaration(".appearance-background-status.is-reserved[hidden]", "visibility", "hidden"), true);
   assert.equal(sheet.hasDeclaration(".instance-api-field-error.is-reserved[hidden]", "display", "block", { important: true }), true);
@@ -2784,8 +2791,8 @@ test("审查回归（运行时）：定时任务、远程会话、文件浏览�
   assert.equal(sheet.hasDeclaration(".prompt-optimization-settings-footer", "justify-content", "space-between"), true);
   assert.equal(sheet.hasDeclaration(".session-tools-file-skeleton::before", "display", "none", { important: true }), true);
   assert.equal(sheet.hasDeclaration(".session-tools-file-skeleton::after", "display", "none", { important: true }), true);
-  assert.match(sessionToolsSrc, /function clearDetailControls\(\)/);
-  assert.match(sessionToolsSrc, /detailRecord = null; detail\.replaceChildren\(\); clearDetailControls\(\);/);
+  assert.match(changesViewsSrc, /function clearDetailControls\(\)/);
+  assert.match(changesStoreSrc, /detailRecord = null; detail\.replaceChildren\(\); clearDetailControls\(\);/);
 });
 
 
@@ -2937,7 +2944,7 @@ test("排队取回即普通草稿（审查回归）：多 Skill 平移合并不�
     readFile(new URL("../../assets/harness/features/sidebar/thread-deletion.js", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/features/conversation/pending.js", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/features/shell.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/features/composer/session-composer.js", import.meta.url), "utf8"),
+    readFile(new URL("../../assets/harness/features/composer/composer-editor-bindings.js", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/features/composer/prosemirror-prompt.js", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/features/queue/queued-edit-recovery.js", import.meta.url), "utf8"),
   ]);

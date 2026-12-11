@@ -505,7 +505,7 @@ test("Codex Skill 标签体验优化：真实路径校验、HTML/Markdown 粘贴
   const ctxMenuSrc = await readFile(new URL("../../assets/harness/ui/text-context-menu.js", import.meta.url), "utf8");
   assert.match(ctxMenuSrc, /function isDisabledEditable\(element\)/, "右键菜单必须识别并阻断禁用态编辑框");
   assert.match(ctxMenuSrc, /serializeRichSkillSelection\(selection\.getRangeAt\(0\)\)/, "历史气泡右键复制须序列化 .message-skill 富文本 HTML");
-  const composerSrc = await readFile(new URL("../../assets/harness/features/composer/session-composer.js", import.meta.url), "utf8");
+  const composerSrc = await readFile(new URL("../../assets/harness/features/composer/composer-editor-bindings.js", import.meta.url), "utf8");
   assert.match(composerSrc, /pane\.bindingEpoch !== cutEpoch[\s\S]*?getOwnerScope\(\) !== cutOwner/, "右键剪切跨 await 须校验 bindingEpoch 与 ownerScope");
   assert.match(composerSrc, /pane\.bindingEpoch !== pasteEpoch[\s\S]*?activePaneBackend\(\) !== pasteBackend/, "右键粘贴跨 await 须校验 bindingEpoch 与后端一致性并阻止泄漏 result.text");
 
@@ -1320,7 +1320,7 @@ test("Codex Skill 标签第 3 轮审查排漏回归：单气泡纯文字选区�
     readFile(new URL("../../assets/harness/features/composer/prompt-editor.js", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/features/composer/prosemirror-prompt.js", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/features/composer/session-menu-controller.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/features/composer/session-composer.js", import.meta.url), "utf8")
+    readFile(new URL("../../assets/harness/features/composer/composer-editor-bindings.js", import.meta.url), "utf8")
   ]);
   assert.match(promptEditorSrc, /import\s*\{\s*serializeRichSkillSelection\s*\}\s*from\s*"\.\.\/\.\.\/ui\/clipboard\.js"/, "prompt-editor.js 保留非 ProseMirror 节点回退复用 ui/clipboard.js");
   assert.match(promptEditorSrc, /serializePmRangeForClipboard\(ctrl\.view\.state\.doc,\s*pmRange\.from,\s*pmRange\.to,\s*options\)/, "挂载 ProseMirror 时剪贴板必须直接从 AST Slice 序列化");
@@ -2261,18 +2261,22 @@ test("UI-005 架构收敛与多轮审查回归：工作区只读单表1:1同步�
   assert.match(selectionSource, /cancelMessageEdit\(\{ focus: false \}\);\s*\n\s*closePopup\(\);/, "切换会话必须无条件关闭旧右键弹层");
   assert.match(selectionSource, /export function showWelcome\([^\n]*\)\s*\{\s*\n\s*closePopup\(\);/, "进入欢迎页必须关闭旧右键弹层");
   const sessionFilesSource = await readFile(new URL("../../assets/harness/session-files.js", import.meta.url), "utf8");
-  const sessionToolsSource = await readFile(new URL("../../assets/harness/session-tools.js", import.meta.url), "utf8");
+  const [sessionToolsSource, changesPagesSource, readerTabsSource] = await Promise.all([
+    readFile(new URL("../../assets/harness/session-tools.js", import.meta.url), "utf8"),
+    readFile(new URL("../../assets/harness/session-tools/changes-pages.js", import.meta.url), "utf8"),
+    readFile(new URL("../../assets/harness/session-tools/reader-tabs.js", import.meta.url), "utf8"),
+  ]);
   assert.match(sessionFilesSource, /if \(typeof activePopup !== "undefined" && activePopup\) return;/, "全屏文件页 Esc 须礼让已打开弹层/子菜单");
   assert.match(sessionFilesSource, /if \(typeof cancelPendingPopup === "function" && cancelPendingPopup\(\)\)/, "全屏文件页 Esc 须先消费待展开探测");
-  assert.match(sessionToolsSource, /if \(typeof activePopup !== "undefined" && activePopup\) return;/, "全屏变更页 Esc 须礼让已打开弹层/子菜单");
+  assert.match(changesPagesSource, /if \(typeof activePopup !== "undefined" && activePopup\) return;/, "全屏变更页 Esc 须礼让已打开弹层/子菜单");
   assert.match(devHarnessSource, /\\\/api\\\/workspace\\\/media\\\/\[a-fA-F0-9\]\{64\}\(\?:\\\/poster\)\?/, "dev-harness.mjs 须放行预览产生的媒体与封面资源路由");
   assert.match(sessionFilesSource, /const isOwned = trigger => !!trigger && screens\.some\(screen => screen\?\.contains\?\.\(trigger\)\)/, "文件面板局部清理仅取消归属自身的 pendingPopup 并保留外部 pendingPopup");
-  assert.match(sessionToolsSource, /function closeRecordsPopup\(records\)/, "关闭标签仅关闭归属被关闭标签的弹层");
-  assert.match(sessionToolsSource, /if \(context === currentContext\) closeRecordsPopup\(\[record\]\);/, "closeTab 后台标签关闭不得误杀当前面板弹层");
-  assert.match(sessionToolsSource, /if \(context === currentContext\) closeRecordsPopup\(targets\);/, "closeTabs 后台标签关闭不得误杀当前面板弹层");
-  assert.match(sessionToolsSource, /const isOwned = trigger => !!trigger\s*\n\s*&& \(panel\?\.contains\?\.\(trigger\) === true \|\| detailPanel\?\.contains\?\.\(trigger\) === true\)/, "变更面板局部清理仅取消归属自身的 pendingPopup");
+  assert.match(readerTabsSource, /function closeRecordsPopup\(records\)/, "关闭标签仅关闭归属被关闭标签的弹层");
+  assert.match(readerTabsSource, /if \(context === currentContext\) closeRecordsPopup\(\[record\]\);/, "closeTab 后台标签关闭不得误杀当前面板弹层");
+  assert.match(readerTabsSource, /if \(context === currentContext\) closeRecordsPopup\(targets\);/, "closeTabs 后台标签关闭不得误杀当前面板弹层");
+  assert.match(changesPagesSource, /const isOwned = trigger => !!trigger\s*\n\s*&& \(panel\?\.contains\?\.\(trigger\) === true \|\| detailPanel\?\.contains\?\.\(trigger\) === true\)/, "变更面板局部清理仅取消归属自身的 pendingPopup");
   assert.match(sessionToolsSource, /if \(currentContext === context\) closePanelPopup\(\);/, "removeThreadContext 移除视图前须先关当前面板弹层");
-  assert.match(sessionToolsSource, /dispose\(\)\s*\{\s*\n\s*if \(disposed\) return;\s*\n\s*closeOwnedChangePopup\(\);/, "变更页销毁时须先清理归属弹层");
+  assert.match(changesPagesSource, /dispose\(\)\s*\{\s*\n\s*if \(disposed\) return;\s*\n\s*closeOwnedChangePopup\(\);/, "变更页销毁时须先清理归属弹层");
 });
 
 
@@ -2280,6 +2284,8 @@ test("问答与审核重构：文档流停靠、问答展开/收起均叠在排�
   const sheet = loadHarnessCss();
   const [
     composerSrc,
+    approvalFocusSrc,
+    editorBindingsSrc,
     sendCtrlSrc,
     auxCtrlSrc,
     scheduledSrc,
@@ -2294,6 +2300,8 @@ test("问答与审核重构：文档流停靠、问答展开/收起均叠在排�
     queuedEditSrc,
   ] = await Promise.all([
     readHarnessAsset("features/composer/session-composer.js"),
+    readHarnessAsset("features/composer/composer-approval-focus.js"),
+    readHarnessAsset("features/composer/composer-editor-bindings.js"),
     readHarnessAsset("features/composer/session-send-controller.js"),
     readHarnessAsset("features/composer/session-aux-controller.js"),
     readHarnessAsset("features/composer/scheduled-message.js"),
@@ -2382,19 +2390,21 @@ test("问答与审核重构：文档流停靠、问答展开/收起均叠在排�
     );
   }
 
-  // 2) session-composer.js / send-controller / side-panel 联动契约：
+  // 2) session-composer.js / composer-approval-focus.js / composer-editor-bindings.js / send-controller / side-panel 联动契约：
   //    弹窗展开压缩两行、手动/点击输入框恢复 80px、Esc 接入 overlay-coordinator、成功发送回调恢复卡片、程序性聚焦不误折叠
-  assert.match(composerSrc, /composerDockStage\.classList\.toggle\("is-qa-overlap",\s*hasRequests && isQuestion\)/);
-  assert.match(composerSrc, /composerDockStage\.classList\.toggle\("is-approval-collapsed",\s*collapsed\)/);
-  assert.match(composerSrc, /form\.classList\.toggle\("is-compact-for-approval",\s*compactComposer\)/);
-  assert.match(composerSrc, /if \(getApprovalPanelMode\(approvalArea\) !== "composer-focus"\) return;/);
-  assert.match(composerSrc, /kind:\s*"approval-composer-focus"/);
-  assert.match(composerSrc, /if \(reason === "outside"\) return false;/);
-  assert.match(composerSrc, /if \(document\.querySelector\?\.\("dialog\[open\]"\)\) return false;/);
-  assert.match(composerSrc, /clearSubmittedInput:\s*\(payload,\s*options\)\s*=>\s*sendController\.clearSubmittedInput\(payload,\s*options\)/);
-  assert.match(composerSrc, /closeMenus:\s*options\s*=>\s*\{\s*closeApprovalDeckOverlays\(approvalArea\);/);
-  assert.match(composerSrc, /onHidden:\s*\(\)\s*=>\s*\{[\s\S]*?getApprovalPanelMode\(approvalArea\) === "composer-focus"[\s\S]*?setApprovalPanelMode\(approvalArea,\s*"card"\)/);
+  assert.match(approvalFocusSrc, /composerDockStage\.classList\.toggle\("is-qa-overlap",\s*hasRequests && isQuestion\)/);
+  assert.match(approvalFocusSrc, /composerDockStage\.classList\.toggle\("is-approval-collapsed",\s*collapsed\)/);
+  assert.match(approvalFocusSrc, /form\.classList\.toggle\("is-compact-for-approval",\s*compactComposer\)/);
+  assert.match(approvalFocusSrc, /if \(getApprovalPanelMode\(approvalArea\) !== "composer-focus"\) return;/);
+  assert.match(approvalFocusSrc, /kind:\s*"approval-composer-focus"/);
+  assert.match(approvalFocusSrc, /if \(reason === "outside"\) return false;/);
+  assert.match(approvalFocusSrc, /if \(document\.querySelector\?\.\("dialog\[open\]"\)\) return false;/);
+  assert.match(composerSrc, /clearSubmittedInput:\s*\(payload,\s*opts\)\s*=>\s*sendController\.clearSubmittedInput\(payload,\s*opts\)/);
+  assert.match(composerSrc, /closeMenus:\s*opts\s*=>\s*\{\s*approvalFocus\.closeOverlays\(\);/);
+  assert.match(approvalFocusSrc, /closeOverlays:\s*\(\)\s*=>\s*\{\s*closeApprovalDeckOverlays\(approvalArea\);/);
+  assert.match(approvalFocusSrc, /onHidden:\s*\(\)\s*=>\s*\{[\s\S]*?getApprovalPanelMode\(approvalArea\) === "composer-focus"[\s\S]*?setApprovalPanelMode\(approvalArea,\s*"card"\)/);
   assert.match(composerSrc, /onSubmittedCleared:\s*\(\)\s*=>/);
+  assert.match(approvalFocusSrc, /onSubmittedCleared:\s*\(\)\s*=>/);
   assert.match(sendCtrlSrc, /onSubmittedCleared\?\.\(\)/);
   assert.match(sendCtrlSrc, /focusPromptEditor\(prompt,\s*\{\s*intent:\s*"passive-restore"/);
   assert.match(sendCtrlSrc, /pane\.bindingEpoch === startEpoch && currentThreadId\(\) === startThreadId/);
@@ -2411,14 +2421,14 @@ test("问答与审核重构：文档流停靠、问答展开/收起均叠在排�
   assert.match(attachmentsSrc, /focusPrompt\(\{\s*intent:\s*"user-edit",\s*requireFocusGuard:\s*false\s*\}\)/);
   assert.match(textMenuSrc, /element\?\.focusForContextMenu/);
   assert.match(dialogSrc, /function restoreDialogReturnFocus\(target\)/);
-  assert.match(composerSrc, /!composerArea\.closest\?\.\("\[hidden\],\[inert\]"\)/);
-  assert.match(composerSrc, /event\.target === prompt && form\.classList\.contains\("is-compact-for-approval"\)/);
-  assert.match(composerSrc, /prompt\.focusForContextMenu\s*=/);
+  assert.match(approvalFocusSrc, /!composerArea\.closest\?\.\("\[hidden\],\[inert\]"\)/);
+  assert.match(approvalFocusSrc, /event\.target === prompt && form\.classList\.contains\("is-compact-for-approval"\)/);
+  assert.match(editorBindingsSrc, /prompt\.focusForContextMenu\s*=/);
   assert.match(composerSrc, /focusPrompt:\s*\(\{\s*intent\s*=\s*"passive-restore",\s*requireFocusGuard\s*=\s*true\s*\}\s*=\s*\{\}\)\s*=>\s*\n?\s*focusPromptEditor/);
   assert.match(pageLifecycleSrc, /prompt\._approvalBlurring \|\| prompt\.closest\?\.\("\.composer\.is-compact-for-approval"\)/);
   assert.match(pageLifecycleSrc, /focusPromptEditor\(prompt,\s*\{\s*intent:\s*"passive-restore"/);
-  assert.match(composerSrc, /blurPromptForApproval\(prompt\)/);
-  assert.match(composerSrc, /expandComposerForApprovalEditing\(approvalArea\)/);
+  assert.match(approvalFocusSrc, /blurPromptForApproval\(prompt\)/);
+  assert.match(editorBindingsSrc, /expandComposerForApprovalEditing\(approvalArea\)/);
   assert.match(mainNavSrc, /closeAllApprovalDeckOverlays\(\)/);
   assert.match(mainNavSrc, /restoreAllComposerFocusApprovalDecks\(\)/);
   assert.match(sidePanelSrc, /currentPrompt\?\.closest\?\.\("\.composer\.is-compact-for-approval"\)/);

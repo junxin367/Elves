@@ -953,7 +953,7 @@ test("主会话宽度锚定接线契约：shell.js 与 session-tools.js 覆盖�
   const [shellSource, paneSource, toolsSource, markdownSource] = await Promise.all([
     readHarnessAsset("features/shell.js"),
     readHarnessAsset("features/conversation/conversation-pane.js"),
-    readHarnessAsset("session-tools.js"),
+    readHarnessAsset("session-tools/reader-layout.js"),
     readHarnessAsset("markdown.js"),
   ]);
   assert.match(markdownSource, /export function captureReadingAnchor\(/);
@@ -967,7 +967,7 @@ test("主会话宽度锚定接线契约：shell.js 与 session-tools.js 覆盖�
   assert.match(shellSource, /preserveHostWidth:\s*change\s*=>\s*widthAnchor\.preserve\(change\)/);
   assert.match(shellSource, /beginHostWidthDrag:\s*\(\)\s*=>\s*widthAnchor\.beginDrag\(\)/);
   assert.match(shellSource, /endHostWidthDrag:\s*token\s*=>\s*widthAnchor\.endDrag\(token\)/);
-  assert.match(toolsSource, /function resize\([^)]*\)\s*\{\s*\/\/[^\n]*\n\s*return preserveHostWidth\(\(\)\s*=>\s*\{/);
+  assert.match(toolsSource, /function resize\([^\n]*\)\s*\{\s*\/\/[^\n]*\n\s*return preserveHostWidth\(\(\)\s*=>\s*\{/);
   assert.match(toolsSource, /function syncLayout\([^)]*\)\s*\{[\s\S]*?preserveHostWidth\(\(\)\s*=>\s*\{/);
   assert.match(toolsSource, /beginHostWidthDrag\(\)/);
   assert.match(toolsSource, /endHostWidthDrag\([^)]*anchorToken\)/);
@@ -1321,14 +1321,14 @@ test("通用弹层 skipUnchanged 与模型按钮签名守卫：无变化刷新�
   const deepText = node => [node.textContent || "", ...(node.children || []).map(deepText)].join(" ");
   assert.match(deepText(popup2.list.querySelectorAll("button")[0]), /今天 18:00/);
 
-  // 核对 session-menu-controller.js / session-composer.js 中“＋”弹层后台刷新与 modelBtn 签名守卫及 tooltip 同步契约。
+  // 核对 session-menu-controller.js / composer-view-model.js 中“＋”弹层后台刷新与 modelBtn 签名守卫及 tooltip 同步契约。
   const [menuControllerSource, sessionComposerSource] = await Promise.all([
     readHarnessAsset("features/composer/session-menu-controller.js"),
-    readHarnessAsset("features/composer/session-composer.js"),
+    readHarnessAsset("features/composer/composer-view-model.js"),
   ]);
   assert.match(menuControllerSource, /renderPopup\(\{\s*skipUnchanged:\s*true\s*\}\)/);
-  assert.match(sessionComposerSource, /modelBtn\.dataset\?\.modelViewSig\s*!==\s*modelViewSig/);
-  assert.match(sessionComposerSource, /composerTooltips\?\.update\?\.\(modelBtn,\s*modelTitle\)/);
+  assert.match(sessionComposerSource, /modelBtn\.dataset\?\.modelViewSig\s*!==\s*snap\.modelViewSig/);
+  assert.match(sessionComposerSource, /composerTooltips\?\.update\?\.\(modelBtn,\s*snap\.modelTitle\)/);
 });
 
 
@@ -2145,18 +2145,19 @@ test("流式与后台重读边界防闪烁：定时消息保菜单原位更新�
     assert.equal(modelBadge.replaceCount, 1, "顶栏关联模型未变化时不重建子节点");
   }
 
-  // 4) 核对 scheduled-tasks.js 后台静默原位复用、session-aux-controller.js pendingArea 签名守卫与 session-tools.js 仓库缓存清理契约。
-  const [scheduledTasksSrc, auxControllerSrc, toolsSrc] = await Promise.all([
+  // 4) 核对 scheduled-tasks.js 后台静默原位复用、session-aux-controller.js pendingArea 签名守卫与 session-tools 子模块缓存清理契约。
+  const [scheduledTasksSrc, auxControllerSrc, readerTabsSrc, changesStoreSrc] = await Promise.all([
     readHarnessAsset("features/scheduled-tasks.js"),
     readHarnessAsset("features/composer/session-aux-controller.js"),
-    readHarnessAsset("session-tools.js"),
+    readHarnessAsset("session-tools/reader-tabs.js"),
+    readHarnessAsset("session-tools/changes-store.js"),
   ]);
   assert.match(scheduledTasksSrc, /async function refreshTasks\(\{\s*background\s*=\s*false\s*\}\s*=\s*\{\}\)/);
   assert.match(scheduledTasksSrc, /const refreshOnEvent\s*=\s*\(\)\s*=>\s*void refreshTasks\(\{\s*background:\s*true\s*\}\)/);
   assert.match(scheduledTasksSrc, /const taskNodes\s*=\s*new Map\(\)/);
   assert.match(auxControllerSrc, /pendingArea\.dataset\.pendingSignature\s*=\s*sig/);
-  assert.match(toolsSrc, /renderedSymbolMarkup\s*!==\s*nextSymbolMarkup/);
-  assert.match(toolsSrc, /p\.repos\?\.clear\(\)/);
+  assert.match(readerTabsSrc, /renderedSymbolMarkup\s*!==\s*nextSymbolMarkup/);
+  assert.match(changesStoreSrc, /p\.repos\?\.clear\(\)/);
 });
 
 
@@ -2565,7 +2566,7 @@ test("方案 B 统一右键与复制菜单：快捷键提示、正文选区/输�
     readHarnessAsset("ui/popup.js"),
     readHarnessAsset("ui/media-menu.js"),
     readHarnessAsset("features/sidebar/actions.js"),
-    readHarnessAsset("session-tools.js"),
+    readHarnessAsset("session-tools/reader-tabs.js"),
     readHarnessAsset("markdown.js"),
     readHarnessAsset("features/sidebar/list.js"),
     readHarnessAsset("features/queue/queue.js"),

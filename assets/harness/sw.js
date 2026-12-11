@@ -445,10 +445,10 @@ async function notifyRecovery(path, error) {
     `当前版本资源暂不可用，请保留输入内容后重试或重新打开页面。${error.message}`, path);
 }
 
-// 入口 app.js 拆分出的 ui/core/features 模块与 themes/ 主题 JSON 同属首屏资源，按目录紧随入口下载，新增文件无需在此登记；
+// 入口 app.js 拆分出的 ui/core/features/session-tools 模块与 themes/ 主题 JSON 同属首屏资源，按目录紧随入口下载，新增文件无需在此登记；
 // styles/ 分层样式表由 /style.css 通过 @import 引入，按目录紧随 /style.css 优先下载；
 // 排序只影响后台安装的下载先后，清单中的非延后资源仍全部下载并校验。
-const criticalModuleDirectories = ["/ui/", "/core/", "/features/", "/themes/"];
+const criticalModuleDirectories = ["/ui/", "/core/", "/features/", "/themes/", "/session-tools/"];
 
 function requiredResources(manifest) {
   const styleRank = criticalResourceOrder.indexOf("/style.css");

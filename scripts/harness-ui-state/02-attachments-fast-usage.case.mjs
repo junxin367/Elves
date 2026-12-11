@@ -2395,7 +2395,7 @@ test("超长粘贴文本自动折叠为递增命名的 .txt 文件附件，短�
 
 
 test("统一暂存能力下新建跨实例（AGY/Codex/Claude）发送与渲染不再触发旧暂存图限制提示", async () => {
-  const sessionComposerSource = await readFile(new URL("../../assets/harness/features/composer/session-composer.js", import.meta.url), "utf8");
+  const sessionComposerSource = await readFile(new URL("../../assets/harness/features/composer/composer-view-model.js", import.meta.url), "utf8");
   const sendControllerSource = await readFile(new URL("../../assets/harness/features/composer/session-send-controller.js", import.meta.url), "utf8");
   assert.match(sessionComposerSource, /const unifiedStaged = session\?\.capabilities\?\.unifiedStagedInputs === true;/);
   assert.match(sendControllerSource, /session\?\.capabilities\?\.unifiedStagedInputs !== true/);

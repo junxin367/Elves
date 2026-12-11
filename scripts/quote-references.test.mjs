@@ -930,10 +930,10 @@ test("[OPT-011 单元测试] queueMessageDisplayPrompt 还原技能芯片 & anti
 });
 
 test("[OPT-011 布局契约] 方案 B：图片/文件附件在引用胶囊上方，去除内部分隔线", async () => {
-  const composerSrc = await readFile(path.join(assetRoot, "features/composer/session-composer.js"), "utf8");
+  const composerDomSrc = await readFile(path.join(assetRoot, "features/composer/composer-dom.js"), "utf8");
   const css = loadHarnessCss();
-  assert.match(composerSrc, /if\s*\(attachments\.root\)\s*quotesBar\.before\(attachments\.root\);/, "图片/文件附件容器必须位于引用胶囊栏上方");
-  assert.match(composerSrc, /quotesBar\.after\(attachmentNote\);/, "附件提示行应位于引用胶囊栏下方与正文上方");
+  assert.match(composerDomSrc, /if\s*\(attachments\.root\)\s*quotesBar\.before\(attachments\.root\);/, "图片/文件附件容器必须位于引用胶囊栏上方");
+  assert.match(composerDomSrc, /quotesBar\.after\(attachmentNote\);/, "附件提示行应位于引用胶囊栏下方与正文上方");
   const barDecls = css.getDeclarations(".composer-context-bar", { media: null });
   assert.equal(barDecls.get("padding"), "0", "引用胶囊栏应按方案 B 设为 padding:0");
   assert.equal(barDecls.get("margin"), "0 0 8px", "引用胶囊栏应按方案 B 保持 8px 下留白");

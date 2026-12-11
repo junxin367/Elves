@@ -1934,7 +1934,7 @@ test("执行中状态统一采用方案 B 星轨彗星图标、主题状态色�
   const [iconsJs, sessionMenuJs, composerJs] = await Promise.all([
     readFile(new URL("../../assets/harness/ui/icons.js", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/session-menu.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/features/composer/session-composer.js", import.meta.url), "utf8"),
+    readFile(new URL("../../assets/harness/features/composer/composer-view-model.js", import.meta.url), "utf8"),
   ]);
   const sheet = loadHarnessCss();
   assert.match(iconsJs, /sessionActive:\s*'[^']*session-active-track[^']*session-active-rotor[^']*pathLength="100"[^']*session-active-halo/);
@@ -1978,8 +1978,8 @@ test("执行中状态统一采用方案 B 星轨彗星图标、主题状态色�
     );
   }
   assert.doesNotMatch(sessionMenuJs, /mark\.classList\.add\("spinner",\s*"session-related-menu-running"\)/);
-  assert.match(composerJs, /const indicator = sendLoading \? icon\("sessionActive"\) : icon\(sendIconKind\);/);
-  assert.match(composerJs, /if \(sendLoading\) indicator\.classList\.add\("send-sending-icon"\);/);
+  assert.match(composerJs, /const indicator = snap\.sendLoading \? icon\("sessionActive"\) : icon\(snap\.sendIconKind\);/);
+  assert.match(composerJs, /if \(snap\.sendLoading\) indicator\.classList\.add\("send-sending-icon"\);/);
   assert.ok(
     sheet.hasDeclaration(".send-button > .send-sending-icon", "width", "16px", { media: null })
       && sheet.hasDeclaration(".send-button > .send-sending-icon", "height", "16px", { media: null })

@@ -583,10 +583,10 @@ test("[会话右键引用提速] 预热在途去重、缓存同步命中、WSL/m
 });
 
 test("[全站右键菜单提速] 打开方式预热去重与文本编辑器共享缓存、侧栏懒构造与文件树/变更悬停预热", async () => {
-  const [actionsSrc, sessionFilesSrc, sessionToolsSrc] = await Promise.all([
+  const [actionsSrc, sessionFilesSrc, changesViewsSrc] = await Promise.all([
     readFile(path.join(assetRoot, "features/sidebar/actions.js"), "utf8"),
     readFile(path.join(assetRoot, "session-files.js"), "utf8"),
-    readFile(path.join(assetRoot, "session-tools.js"), "utf8")
+    readFile(path.join(assetRoot, "session-tools/changes-views.js"), "utf8")
   ]);
 
   // 1) open-in.js: prefetchSubmenu + submenu 在途去重，且同工作区新文本文件 peekSubmenu 共享通用编辑器（不含 defaultApp）
@@ -694,7 +694,7 @@ test("[全站右键菜单提速] 打开方式预热去重与文本编辑器共�
   // 3) 文件树、变更列表与侧栏右键均已接线预热
   assert.match(actionsSrc, /event\.button === 2[\s\S]{0,160}prefetchRowSubmenus\(menu\)/, "侧栏会话行右键按下应预热子菜单");
   assert.match(sessionFilesSrc, /addEventListener\("pointerenter"[\s\S]{0,360}prefetchFileMenu\(\)/, "文件树应支持 60ms 悬停防抖预热");
-  assert.match(sessionToolsSrc, /addEventListener\("pointerenter"[\s\S]{0,360}prefetchChangeMenu\(\)/, "变更列表应支持 60ms 悬停防抖预热");
+  assert.match(changesViewsSrc, /addEventListener\("pointerenter"[\s\S]{0,360}prefetchChangeMenu\(\)/, "变更列表应支持 60ms 悬停防抖预热");
 });
 
 test("[行内 @文件提及] @ 候选弹窗菜单项禁用 hover 提示（移除按钮/文件名/路径全部 title，保留 aria-label）", async () => {
@@ -871,11 +871,11 @@ test("[跨项目 @file 收口] 绝对路径气泡渲染与去重、跨项目重�
   assert.equal(bubbleMap.get("E:/code/projB/README.md")?.fullText, "projB/README.md");
 
   // 4) 跨项目目录芯片点击透传 projectId 给 sessionTools.open("files", { projectId })
-  const [composerSrc, toolsSrc] = await Promise.all([
-    readFile(path.join(assetRoot, "features/composer/session-composer.js"), "utf8"),
+  const [editorBindingsSrc, toolsSrc] = await Promise.all([
+    readFile(path.join(assetRoot, "features/composer/composer-editor-bindings.js"), "utf8"),
     readFile(path.join(assetRoot, "session-tools.js"), "utf8")
   ]);
-  assert.match(composerSrc, /sessionTools\?\.open\?\.\("files",\s*mentionProjectId \? \{ projectId: mentionProjectId \} : undefined\)/);
+  assert.match(editorBindingsSrc, /sessionTools\?\.open\?\.\("files",\s*mentionProjectId \? \{ projectId: mentionProjectId \} : undefined\)/);
   assert.match(toolsSrc, /function open\(name,\s*\{ projectId = null \} = \{\}\)/);
 });
 

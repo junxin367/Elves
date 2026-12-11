@@ -322,18 +322,19 @@ test("架构不变量：全端零 iframe / postMessage / /side-thread 遗留，�
     assert.doesNotMatch(text, forbiddenFrontend, `${path.relative(repoRoot, file)} 不得残留旧 iframe/postMessage/side-thread 逻辑`);
   }
 
-  const [paneSrc, composerSrc, rulesSrc, menuCtrlSrc, sendCtrlSrc, auxCtrlSrc, libRs, httpApiRs, desktopRs] = await Promise.all([
+  const [paneSrc, composerSrc, composerDomSrc, rulesSrc, menuCtrlSrc, sendCtrlSrc, auxCtrlSrc, libRs, httpApiRs, elvesAssetsRs, desktopRs] = await Promise.all([
     readFile(path.join(repoRoot, "assets/harness/features/conversation/conversation-pane.js"), "utf8"),
     readFile(path.join(repoRoot, "assets/harness/features/composer/session-composer.js"), "utf8"),
+    readFile(path.join(repoRoot, "assets/harness/features/composer/composer-dom.js"), "utf8"),
     readFile(path.join(repoRoot, "assets/harness/features/composer/composer-rules.js"), "utf8"),
     readFile(path.join(repoRoot, "assets/harness/features/composer/session-menu-controller.js"), "utf8"),
     readFile(path.join(repoRoot, "assets/harness/features/composer/session-send-controller.js"), "utf8"),
     readFile(path.join(repoRoot, "assets/harness/features/composer/session-aux-controller.js"), "utf8"),
     readFile(path.join(repoRoot, "crates/elves-harness/src/lib.rs"), "utf8"),
     readFile(path.join(repoRoot, "crates/elves-harness/src/http_api.rs"), "utf8"),
+    readFile(path.join(repoRoot, "crates/elves-assets/src/lib.rs"), "utf8"),
     readFile(path.join(repoRoot, "apps/elves/src-tauri/src/desktop.rs"), "utf8"),
   ]);
-  const allComposerSrc = [composerSrc, rulesSrc, menuCtrlSrc, sendCtrlSrc, auxCtrlSrc].join("\n");
 
   // 已归零移除旧版平行副本 pane-composer.js
   await assert.rejects(
@@ -354,12 +355,17 @@ test("架构不变量：全端零 iframe / postMessage / /side-thread 遗留，�
   assert.doesNotMatch(nonHostComposerSrc, /\.id\s*=\s*"(?:prompt|composer|model-button|model-settings|skill-menu|send|session-metrics|context-info|approval-area|queued-area|scheduled-area|goal-area|pending-area)"/,
     "SessionComposer 子控制器禁止写主会话全局 #id，避免多面板冲突");
   const strippedComposerSrc = stripComments(composerSrc);
+  const strippedComposerDomSrc = stripComments(composerDomSrc);
   assert.doesNotMatch(strippedComposerSrc, /\bhostMode\b|\bhostComposerDom\b/,
     "session-composer.js 必须彻底删除 hostMode / hostComposerDom 双轨分支");
-  const semanticIdBlockMatch = strippedComposerSrc.match(/if\s*\(\s*semanticIds\s*\)\s*\{[\s\S]*?form\.id\s*=\s*"composer"[\s\S]*?\n  \}/);
-  assert.ok(semanticIdBlockMatch, "session-composer.js 必须在 if (semanticIds) 守卫内分配唯一主面板静态语义 ID");
-  const composerWithoutSemanticIdBlock = strippedComposerSrc.replace(semanticIdBlockMatch[0], "");
-  assert.doesNotMatch(composerWithoutSemanticIdBlock, /\.id\s*=\s*"(?:prompt|composer|model-button|model-settings|skill-menu|send|session-metrics|context-info|approval-area|queued-area|scheduled-area|goal-area|pending-area)"/,
+  assert.doesNotMatch(strippedComposerDomSrc, /\bhostMode\b|\bhostComposerDom\b/,
+    "composer-dom.js 必须彻底删除 hostMode / hostComposerDom 双轨分支");
+  const semanticIdBlockMatch = strippedComposerDomSrc.match(/if\s*\(\s*semanticIds\s*\)\s*\{[\s\S]*?form\.id\s*=\s*"composer"[\s\S]*?\n  \}/);
+  assert.ok(semanticIdBlockMatch, "composer-dom.js 必须在 if (semanticIds) 守卫内分配唯一主面板静态语义 ID");
+  const composerDomWithoutSemanticIdBlock = strippedComposerDomSrc.replace(semanticIdBlockMatch[0], "");
+  assert.doesNotMatch(composerDomWithoutSemanticIdBlock, /\.id\s*=\s*"(?:prompt|composer|model-button|model-settings|skill-menu|send|session-metrics|context-info|approval-area|queued-area|scheduled-area|goal-area|pending-area)"/,
+    "composer-dom.js 在非 semanticIds 路径中禁止写主会话全局 #id，避免侧边面板冲突");
+  assert.doesNotMatch(strippedComposerSrc, /\.id\s*=\s*"(?:prompt|composer|model-button|model-settings|skill-menu|send|session-metrics|context-info|approval-area|queued-area|scheduled-area|goal-area|pending-area)"/,
     "session-composer.js 在非 semanticIds 路径中禁止写主会话全局 #id，避免侧边面板冲突");
   assert.match(rulesSrc, /export function isPersistentSideThread/, "composer-rules.js 必须统一区分持久侧边与临时侧边的目标模式权限");
 
@@ -372,13 +378,14 @@ test("架构不变量：全端零 iframe / postMessage / /side-thread 遗留，�
   }
   assert.match(paneSrc, /\bisVisible:/, "conversation-pane.js 必须暴露 isVisible() 供 receipt-context.js 校验可见性");
 
-  // Rust 后端与桌面端彻底移除 /side-thread 路由与同源嵌入例外（HTTP 路由与安全响应头现位于 http_api.rs）
+  // Rust 后端与桌面端彻底移除 /side-thread 路由与同源嵌入例外（HTTP 路由位于 http_api.rs，安全响应头单源位于 elves-assets/src/lib.rs）
   assert.doesNotMatch(libRs, /\.route\("\/side-thread"/, "Rust 后端 lib.rs 不得再注册 /side-thread 路由");
   assert.doesNotMatch(libRs, /side_thread_panel/, "Rust 后端 lib.rs 不得再保留 /side-thread SAMEORIGIN 嵌入例外");
   assert.doesNotMatch(httpApiRs, /\.route\("\/side-thread"/, "Rust 后端 http_api.rs 不得再注册 /side-thread 路由");
   assert.doesNotMatch(httpApiRs, /side_thread_panel/, "Rust 后端 http_api.rs 不得再保留 /side-thread SAMEORIGIN 嵌入例外");
-  assert.match(httpApiRs, /headers\.insert\("x-frame-options",\s*HeaderValue::from_static\("DENY"\)\)/);
-  assert.match(httpApiRs, /frame-ancestors 'none'; form-action 'self'/);
+  assert.match(httpApiRs, /for &\(name,\s*value\) in elves_assets::DEFAULT_SECURITY_HEADERS/);
+  assert.match(elvesAssetsRs, /\("x-frame-options",\s*"DENY"\)/);
+  assert.match(elvesAssetsRs, /frame-ancestors 'none'; form-action 'self'/);
   assert.doesNotMatch(desktopRs, /"\/side-thread"/, "Windows 客户端白名单不得残留 /side-thread");
 });
 
@@ -465,6 +472,8 @@ test("跨模块架构边界契约：SessionModel / SessionReader / OverlayCoordi
     attachmentsSrc,
     mediaStateSrc,
     sessionToolsSrc,
+    readerLayoutSrc,
+    readerTabsSrc,
     deletionSrc,
     loginSrc,
     pageLifecycleSrc,
@@ -493,6 +502,8 @@ test("跨模块架构边界契约：SessionModel / SessionReader / OverlayCoordi
     readFile(path.join(repoRoot, "assets/harness/attachments.js"), "utf8"),
     readFile(path.join(repoRoot, "assets/harness/features/messages/media-state.js"), "utf8"),
     readFile(path.join(repoRoot, "assets/harness/session-tools.js"), "utf8"),
+    readFile(path.join(repoRoot, "assets/harness/session-tools/reader-layout.js"), "utf8"),
+    readFile(path.join(repoRoot, "assets/harness/session-tools/reader-tabs.js"), "utf8"),
     readFile(path.join(repoRoot, "assets/harness/features/sidebar/thread-deletion.js"), "utf8"),
     readFile(path.join(repoRoot, "assets/harness/features/session/login.js"), "utf8"),
     readFile(path.join(repoRoot, "assets/harness/features/session/page-lifecycle.js"), "utf8"),
@@ -539,22 +550,33 @@ test("跨模块架构边界契约：SessionModel / SessionReader / OverlayCoordi
   assert.match(paneSrc, /isSessionReadOnlyByLifecycle\(state\.lifecycle,\s*paneMode\)/);
 
   // 4) 宿主桥接不变量（session-tools / events / approvals / compaction / pending / deletion / lifecycle）
-  const hideNotifyIdx = sessionToolsSrc.indexOf("record.renderer.setVisible?.(false)");
-  const dockHideIdx = sessionToolsSrc.indexOf("dock.hidden = !visible;");
-  const showNotifyIdx = sessionToolsSrc.indexOf("record.renderer.setVisible?.(true)");
+  const hideNotifyIdx = readerLayoutSrc.indexOf("record.renderer.setVisible?.(false)");
+  const enterDockShowIdx = readerLayoutSrc.indexOf("dock.hidden = false;");
+  const enterShowNotifyIdx = readerLayoutSrc.indexOf("if (selected) record.renderer.setVisible?.(true)");
+  const dockHideIdx = readerLayoutSrc.indexOf("dock.hidden = !visible;");
+  const showNotifyIdx = readerLayoutSrc.indexOf("if (visible && selected) record.renderer.setVisible?.(true)");
+  assert.ok(hideNotifyIdx > 0 && hideNotifyIdx < enterDockShowIdx && enterDockShowIdx < enterShowNotifyIdx,
+    "reader-layout 动画入场分支必须先 setVisible(false)，解除 dock.hidden 后再 setVisible(true)");
   assert.ok(hideNotifyIdx > 0 && hideNotifyIdx < dockHideIdx && dockHideIdx < showNotifyIdx,
     "session-tools 必须先 setVisible(false) 再隐藏 DOM，解除 hidden 后再 setVisible(true)");
-  const clearBlock = sessionToolsSrc.slice(sessionToolsSrc.indexOf("function clearContexts()"), sessionToolsSrc.indexOf("function updateContext()"));
+  const clearStart = readerTabsSrc.indexOf("function clearContexts(");
+  const clearEnd = readerTabsSrc.indexOf("function openTab(", clearStart);
+  assert.ok(clearStart > 0 && clearEnd > clearStart, "reader-tabs.js 必须存在 clearContexts 函数体");
+  const clearBlock = readerTabsSrc.slice(clearStart, clearEnd);
   assert.doesNotMatch(clearBlock, /\bcloseTab\(/, "clearContexts 不得逐个调用 closeTab 引发瞬时拉取");
-  assert.match(sessionToolsSrc, /options\.handleOverlayEscape\(event,\s*\{\s*preferredOwnerPaneId:\s*activeRecord\?\.renderer\?\.id \|\| null\s*\}\)/);
+  assert.match(readerTabsSrc, /options\.handleOverlayEscape\(event,\s*\{\s*preferredOwnerPaneId:\s*activeRecord\?\.renderer\?\.id \|\| null\s*\}\)/);
   assert.doesNotMatch(sessionToolsSrc, /renderer\?\.handleEscape/);
+  assert.doesNotMatch(readerTabsSrc, /renderer\?\.handleEscape/);
   assert.match(sessionToolsSrc, /removeThreadContext\(threadId\)/);
   assert.match(deletionSrc, /sessionTools\?\.removeThreadContext\?\.\(id\)/);
 
   const recoverBlock = loginSrc.slice(loginSrc.indexOf("function recoverNativeAuthentication()"), loginSrc.indexOf("export function requireAuthentication()"));
   assert.match(recoverBlock, /sessionTools\?\.dispose\(\{\s*sync:\s*false\s*\}\)/);
   assert.match(recoverBlock, /setSession\(null\)/);
-  const resumeBlock = pageLifecycleSrc.slice(pageLifecycleSrc.indexOf("function resumePage()"), pageLifecycleSrc.indexOf("export function retryConnectionRecovery"));
+  const resumeStart = pageLifecycleSrc.indexOf("function resumePage(");
+  const resumeEnd = pageLifecycleSrc.indexOf("export function retryConnectionRecovery", resumeStart);
+  assert.ok(resumeStart >= 0 && resumeEnd > resumeStart, "page-lifecycle.js 必须存在 resumePage 函数体");
+  const resumeBlock = pageLifecycleSrc.slice(resumeStart, resumeEnd);
   assert.match(resumeBlock, /notifySidePanesVisibilityChanged\(true\)/);
   const suspendBlock = lifecycleSrc.slice(lifecycleSrc.indexOf("export function suspendPage()"), lifecycleSrc.indexOf("export function rememberPageInputs()"));
   assert.match(suspendBlock, /notifySidePanesVisibilityChanged\(false\)/);
