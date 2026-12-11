@@ -47,13 +47,9 @@ export const HYGIENE_INFRA_WHITELIST = new Set([
 ]);
 
 // 既有 harness-source.mjs 导入与 vm.runInContext / vm.createContext 调用上限基线（P0-B 分批清零，不得新增或上涨；
-// 全仓独立 scripts/*.test.mjs 已 100% 清零移除，目前仅余 scripts/harness-ui-state/* 9 个历史文件待分批迁移）
+// 全仓独立 scripts/*.test.mjs 已 100% 清零移除，目前仅余 scripts/harness-ui-state/* 5 个历史文件待最后清零）
 export const LEGACY_VM_AND_HARNESS_SOURCE_CEILINGS = Object.freeze({
-  "scripts/harness-ui-state/02-attachments-fast-usage.case.mjs": 74,
   "scripts/harness-ui-state/03-files-subagents-filters.case.mjs": 93,
-  "scripts/harness-ui-state/04-permissions-composer-theme.case.mjs": 72,
-  "scripts/harness-ui-state/05-goal-queue-compaction.case.mjs": 68,
-  "scripts/harness-ui-state/13-context-menu-live-store.case.mjs": 77,
   "scripts/harness-ui-state/19-scroll-install-focus-catalog.case.mjs": 85,
   "scripts/harness-ui-state/20-theme-session-isolation-mobile.case.mjs": 96,
   "scripts/harness-ui-state/shared-core.mjs": 16,
