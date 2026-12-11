@@ -1,8 +1,7 @@
 //! 实例的原生全局配置与远程会话覆盖分开保存；会话菜单不得改写用户配置文件。
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use axum::Json;
@@ -11,30 +10,67 @@ use axum::http::{HeaderMap, header};
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::sync::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use tokio::sync::{Mutex, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
 
 use super::{ApiError, HarnessAuthorization, WebState};
 
 const MAX_CONFIG_BYTES: usize = 2 * 1024 * 1024;
-pub(super) static CONFIG_WRITE: OnceLock<RwLock<()>> = OnceLock::new();
+pub(super) const GLOBAL_CONFIG_SCOPE: &str = "__global__";
+static CONFIG_LOCKS: OnceLock<std::sync::Mutex<HashMap<String, Arc<RwLock<()>>>>> = OnceLock::new();
 
-pub(super) enum ConfigLockGuard {
-    Read(#[allow(dead_code)] RwLockReadGuard<'static, ()>),
-    Write(#[allow(dead_code)] RwLockWriteGuard<'static, ()>),
+/// 通过 `crate::wsl_python::CachedScript` 经短 `-c` 引导 + `stdin` 首行 Base64 传输 21 KiB 配置写入脚本，
+/// 彻底规避 Windows `CreateProcessW` 32,767 字符上限、管道死锁与无界 `wait_with_output()` OOM。
+static CLAUDE_CONFIG_FILE_SCRIPT: crate::wsl_python::CachedScript =
+    crate::wsl_python::CachedScript::new(
+        "claude_config_file.py",
+        include_str!("claude_config_file.py"),
+    );
+
+fn scope_lock(scope: &str) -> Arc<RwLock<()>> {
+    let trimmed = scope.trim();
+    let key = if trimmed.is_empty() {
+        GLOBAL_CONFIG_SCOPE
+    } else {
+        trimmed
+    };
+    let map = CONFIG_LOCKS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|err| err.into_inner());
+    guard
+        .entry(key.to_owned())
+        .or_insert_with(|| Arc::new(RwLock::new(())))
+        .clone()
 }
 
-/// 并发只读切实例使用共享读锁（互不阻塞），写操作使用独占写锁（防止读写撕裂快照）。
-pub(super) async fn config_lock(write: bool) -> ConfigLockGuard {
-    let lock = CONFIG_WRITE.get_or_init(|| RwLock::new(()));
+pub(super) enum ConfigLockGuard {
+    Read(#[allow(dead_code)] OwnedRwLockReadGuard<()>),
+    Write(#[allow(dead_code)] OwnedRwLockWriteGuard<()>),
+}
+
+/// 按实例作用域获取配置读写锁：不同实例互不阻塞，同一实例内读共享、写独占（防止读写撕裂快照）。
+pub(super) async fn config_lock_for(scope: &str, write: bool) -> ConfigLockGuard {
+    let lock = scope_lock(scope);
     if write {
-        ConfigLockGuard::Write(lock.write().await)
+        ConfigLockGuard::Write(lock.write_owned().await)
     } else {
-        ConfigLockGuard::Read(lock.read().await)
+        ConfigLockGuard::Read(lock.read_owned().await)
     }
 }
 
-pub(super) async fn config_write_lock() -> RwLockWriteGuard<'static, ()> {
-    CONFIG_WRITE.get_or_init(|| RwLock::new(())).write().await
+/// 按实例作用域获取配置独占写锁。
+pub(super) async fn config_write_lock_for(scope: &str) -> OwnedRwLockWriteGuard<()> {
+    scope_lock(scope).write_owned().await
+}
+
+/// 兼容未指定具体实例作用域的全局配置读写锁入口（归入 `"__global__"` 作用域）。
+#[allow(dead_code)]
+pub(super) async fn config_lock(write: bool) -> ConfigLockGuard {
+    config_lock_for(GLOBAL_CONFIG_SCOPE, write).await
+}
+
+/// 兼容未指定具体实例作用域的全局配置独占写锁入口（归入 `"__global__"` 作用域）。
+#[allow(dead_code)]
+pub(super) async fn config_write_lock() -> OwnedRwLockWriteGuard<()> {
+    config_write_lock_for(GLOBAL_CONFIG_SCOPE).await
 }
 type ModeCache = BTreeMap<String, (Instant, Vec<String>)>;
 static CLAUDE_MODE_CACHE: OnceLock<Mutex<ModeCache>> = OnceLock::new();
@@ -471,63 +507,60 @@ pub(super) async fn save_settings_file(
     };
     // 用户要求保存原生配置时保留 Linux 权限；不能用 Windows Permissions 经 UNC 重建文件。
     // 只向所属发行版/用户发送一个允许的设置值，文件内容和凭据留在原实例内。
-    let mut command = crate::process::hidden_tokio_command("wsl.exe");
-    command
-        .args([
-            "--distribution",
-            &config.distribution,
-            "--user",
-            &config.user,
-            "--exec",
-            "python3",
-            "-u",
-            "-c",
-            include_str!("claude_config_file.py"),
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-    let mut child = command
+    let mut command =
+        crate::wsl_python::build_wsl_python_command(&crate::wsl_python::WslPythonCommandOptions {
+            distribution: &config.distribution,
+            user: &config.user,
+            cd: None,
+            login_shell: false,
+            python_args: &["-u"],
+            script_label: CLAUDE_CONFIG_FILE_SCRIPT.label(),
+            capture_stderr: true,
+        });
+    let child = command
         .spawn()
         .map_err(|_| ApiError::new(503, "无法启动所选 WSL 实例的配置写入程序"))?;
-    let input = child
-        .stdin
-        .take()
-        .ok_or_else(|| ApiError::new(503, "Claude 配置写入连接不可用"))?;
     let timeout = Duration::from_secs(15);
-    let (writer, _) = crate::service_transport::spawn_writer(input, timeout);
-    let mut bytes = serde_json::to_vec(&json!({
-        "path":target.display, "changes":changes, "expectedRevision":expected
+    let mut req_bytes = serde_json::to_vec(&json!({
+        "path": target.display,
+        "changes": changes,
+        "expectedRevision": expected
     }))
-    .unwrap();
-    bytes.push(b'\n');
-    let unknown = || {
-        let mut failure = ApiError::new(503, "无法确认 Claude 配置保存结果，请重新读取核对");
+    .map_err(|_| ApiError::new(500, "序列化 Claude 配置写入请求失败"))?;
+    req_bytes.push(b'\n');
+    let stdin_payload = CLAUDE_CONFIG_FILE_SCRIPT.encode_payload(&req_bytes);
+    let unknown = |detail: Option<String>| {
+        let message = match detail.filter(|d| !d.is_empty()) {
+            Some(d) => format!("无法确认 Claude 配置保存结果，请重新读取核对（{d}）"),
+            None => "无法确认 Claude 配置保存结果，请重新读取核对".to_owned(),
+        };
+        let mut failure = ApiError::new(503, message);
         failure.outcome_unknown = true;
         failure
     };
-    crate::service_transport::guarded_write(&writer, bytes, Some(authorization), timeout)
-        .await
-        .map_err(|failure| {
-            if failure
-                .downcast_ref::<crate::service_transport::DispatchFailure>()
-                .is_some_and(|failure| failure.dispatched)
-            {
-                unknown()
-            } else {
-                super::authorization_error(failure)
-            }
-        })?;
-    drop(writer);
-    let output = tokio::time::timeout(timeout, child.wait_with_output())
-        .await
-        .map_err(|_| unknown())?
-        .map_err(|_| unknown())?;
-    if !output.status.success() || output.stdout.len() > 4096 {
-        return Err(unknown());
+    let output = match crate::wsl_python::run_child_with_guarded_stdin(
+        child,
+        stdin_payload,
+        authorization,
+        timeout,
+        4096,
+        4096,
+    )
+    .await
+    {
+        Ok(output) => output,
+        Err(crate::wsl_python::GuardedRunError::BeforeDispatch(failure)) => {
+            return Err(super::authorization_error(failure));
+        }
+        Err(crate::wsl_python::GuardedRunError::AfterDispatch(err)) => {
+            return Err(unknown(Some(err.to_string())));
+        }
+    };
+    if !output.status.success() {
+        let diag = crate::wsl_python::summarize_wsl_diagnostic(&output.stderr, &output.stdout);
+        return Err(unknown((!diag.is_empty()).then_some(diag)));
     }
-    let response: Value = serde_json::from_slice(&output.stdout).map_err(|_| unknown())?;
+    let response: Value = serde_json::from_slice(&output.stdout).map_err(|_| unknown(None))?;
     if response["ok"] != true {
         let code = response["code"].as_u64().unwrap_or(503) as u16;
         return Err(ApiError::new(
@@ -704,7 +737,7 @@ async fn settings_inner(
     if target.backend == "antigravity" {
         // Antigravity 默认权限模式按实例保存在 Elves 偏好文件，新会话创建时经官方 ACP session/set_mode 应用，
         // 不向谷歌原生 settings.json 写入未定义字段。
-        let _serial = config_lock(write).await;
+        let _serial = config_lock_for(instance, write).await;
         let (_current_mode, revision) = super::instance_settings::antigravity_permission_view(
             &state.controller.state_dir,
             instance,
@@ -764,7 +797,7 @@ async fn settings_inner(
         Some(config) => Some(claude_modes(config).await),
         None => None,
     };
-    let _serial = config_lock(write).await;
+    let _serial = config_lock_for(instance, write).await;
     let (mut text, revision) = read_file(&target.path)?;
     if write {
         if payload["expectedRevision"] != revision {
@@ -950,7 +983,7 @@ pub(super) async fn initialize_claude_recaps_with_force(
             continue;
         }
         let result = async {
-            // 先在阻塞线程池无锁只读检查；99% 场景已有明确配置，直接缓存并跳过全局 CONFIG_WRITE 写锁。
+            // 先在阻塞线程池无锁只读检查；99% 场景已有明确配置，直接缓存并跳过该实例作用域配置写锁。
             let read_path = target.path.clone();
             let (text, _revision) = tokio::task::spawn_blocking(move || read_file(&read_path))
                 .await
@@ -965,8 +998,8 @@ pub(super) async fn initialize_claude_recaps_with_force(
             if read_only {
                 return Err(ApiError::new(403, "当前为只读访问，未自动关闭回顾"));
             }
-            // 确需写入默认值时再持全局写锁并复读防并发竞态。
-            let _serial = config_write_lock().await;
+            // 确需写入默认值时再持该实例作用域写锁并复读防并发竞态，不阻塞其他实例。
+            let _serial = config_write_lock_for(&instance.id).await;
             let write_read_path = target.path.clone();
             let (fresh_text, revision) =
                 tokio::task::spawn_blocking(move || read_file(&write_read_path))
@@ -1049,8 +1082,8 @@ async fn claude_recap_settings_inner(
             "该实例尚未安装，请先在「会话实例」页完成安装",
         ));
     }
-    // 与权限设置共用文件锁及版本检查，防止两个设置页互相覆盖同一实例的 settings.json。
-    let _serial = config_lock(write).await;
+    // 与权限设置共用同实例作用域文件锁及版本检查，防止两个设置页互相覆盖同一实例的 settings.json。
+    let _serial = config_lock_for(instance, write).await;
     let (text, revision) = read_file(&target.path)?;
     if let Some(enabled) = enabled {
         if payload["expectedRevision"].as_str() != Some(&revision) {
@@ -1571,5 +1604,41 @@ sandbox_mode = \"workspace-write\" # 沙盒说明\nmodel = \"fixture\"\n\n\
         );
         assert_eq!(modes, ["manual", "acceptEdits", "plan", "auto"]);
         assert!(modes_from_help("  --other \"bypassPermissions\"").is_empty());
+    }
+
+    #[tokio::test]
+    async fn config_locks_isolate_distinct_instances_and_serialize_same_scope() {
+        let scope_a = "test:scope:claude-wsl-a";
+        let scope_b = "test:scope:codex-local";
+        let guard_a = config_write_lock_for(scope_a).await;
+
+        // 不同实例作用域的写锁与读锁必须立即获得，不得被慢 WSL 实例阻塞。
+        let guard_b = tokio::time::timeout(
+            Duration::from_millis(200),
+            config_write_lock_for(scope_b),
+        )
+        .await
+        .expect("不同实例作用域写锁不应互相阻塞");
+        drop(guard_b);
+
+        // 同一实例作用域在写锁持有期间，后续写锁必须排队等待。
+        let blocked =
+            tokio::time::timeout(Duration::from_millis(40), config_write_lock_for(scope_a)).await;
+        assert!(blocked.is_err(), "同实例作用域写锁必须互斥排队");
+
+        drop(guard_a);
+        let acquired =
+            tokio::time::timeout(Duration::from_millis(200), config_write_lock_for(scope_a)).await;
+        assert!(acquired.is_ok(), "释放写锁后同实例作用域应立即获锁");
+
+        // 空作用域回落到 GLOBAL_CONFIG_SCOPE，与无参 config_write_lock 互斥。
+        let global_guard = config_write_lock().await;
+        let empty_blocked =
+            tokio::time::timeout(Duration::from_millis(40), config_write_lock_for("  ")).await;
+        assert!(
+            empty_blocked.is_err(),
+            "空作用域必须归一化到 __global__ 并与无参全局锁互斥"
+        );
+        drop(global_guard);
     }
 }

@@ -378,7 +378,10 @@ impl CodexHarness {
             .known_side(payload["threadId"].as_str().unwrap_or(""))
             .await
         {
-            return self.side_command(raw_action, &payload, authorization).await;
+            let Some(cmd) = action_kind else {
+                return Err(error(409, "此操作不适用于临时侧边会话"));
+            };
+            return self.side_command(cmd, &payload, authorization).await;
         }
         if action_kind == Some(CommandAction::PinThread)
             && let Some(result) = self.pin_native_thread(&payload, authorization).await?

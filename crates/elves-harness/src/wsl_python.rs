@@ -158,11 +158,22 @@ pub(crate) enum RunError {
     Io(#[from] std::io::Error),
 }
 
+/// 带授权守卫的并发管道执行错误分类：
+/// 明确区分“尚未向子进程写入任何字节前的授权/策略拒绝”与“提交后运行期失败（结果未知）”。
+#[derive(Debug)]
+pub(crate) enum GuardedRunError {
+    /// 授权核验或同步提交前失败，尚未向子进程 `stdin` 写入任何字节。
+    BeforeDispatch(anyhow::Error),
+    /// 授权已提交后在子进程写入、读取、超时或输出超限阶段失败。
+    AfterDispatch(RunError),
+}
+
 /// 并发驱动 `stdin` 写入、`stdout` 有界读取与 `stderr` 截断排空，并将全过程纳入超时保护：
 /// - 杜绝 Base64 脚本超过 Windows 64 KiB 管道缓冲时先同步 `write_all` 引发的死锁；
 /// - 写 `stdin` 容忍子进程提前退出导致的 `BrokenPipe` / `ERROR_NO_DATA (232)`，以继续采集真实 `stderr` 诊断与退出码；
-/// - `stdout` 超出 `max_stdout_bytes` 时立即中断返回 `RunError::StdoutLimitExceeded`，并经 `kill_on_drop` 清理子进程；
-/// - `stderr` 读取前 `max_stderr_bytes` 诊断字节后继续排空至 EOF，避免子进程写满 OS 管道阻塞退出。
+/// - `stdout` 超出 `max_stdout_bytes` 时立即中断返回 `RunError::StdoutLimitExceeded`，并显式强杀回收子进程；
+/// - `stderr` 读取前 `max_stderr_bytes` 诊断字节后继续排空至 EOF，避免子进程写满 OS 管道阻塞退出；
+/// - 超时或任一 I/O 失败时主动 `start_kill()` 并短等回收子进程，不依赖异步 `drop` 延迟清理。
 pub(crate) async fn run_child_with_stdin(
     mut child: tokio::process::Child,
     stdin_payload: Vec<u8>,
@@ -173,7 +184,7 @@ pub(crate) async fn run_child_with_stdin(
     let stdin = child.stdin.take();
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
-    tokio::time::timeout(timeout, async move {
+    let run_result = tokio::time::timeout(timeout, async {
         let write_fut = async move {
             if let Some(mut stream) = stdin {
                 match stream.write_all(&stdin_payload).await {
@@ -222,14 +233,69 @@ pub(crate) async fn run_child_with_stdin(
         let ((), stdout_bytes, stderr_bytes) =
             tokio::try_join!(write_fut, read_stdout_fut, read_stderr_fut)?;
         let status = child.wait().await.map_err(RunError::Io)?;
-        Ok(RunOutput {
+        Ok::<RunOutput, RunError>(RunOutput {
             status,
             stdout: stdout_bytes,
             stderr: stderr_bytes,
         })
     })
-    .await
-    .map_err(|_| RunError::Timeout(timeout))?
+    .await;
+    match run_result {
+        Ok(Ok(output)) => Ok(output),
+        Ok(Err(err)) => {
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
+            Err(err)
+        }
+        Err(_) => {
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
+            Err(RunError::Timeout(timeout))
+        }
+    }
+}
+
+/// 在 `ServiceDispatchGuard` 授权核验与同步提交通过后，再以并发有界管道驱动子进程 `stdin`/`stdout`/`stderr`：
+/// - 授权拒绝或只读策略拦截时返回 `GuardedRunError::BeforeDispatch`，子进程未收到任何输入字节并立即经 `kill_on_drop` 清理；
+/// - 一旦授权提交通过，所有后续写入、读取、超时或输出超限错误均归类为 `GuardedRunError::AfterDispatch`（结果未知），
+///   确保写操作不出现无超时 `stdin.write_all` 死锁或无界 `wait_with_output()` OOM。
+pub(crate) async fn run_child_with_guarded_stdin(
+    child: tokio::process::Child,
+    stdin_payload: Vec<u8>,
+    guard: &dyn crate::codex_service::ServiceDispatchGuard,
+    timeout: Duration,
+    max_stdout_bytes: usize,
+    max_stderr_bytes: usize,
+) -> Result<RunOutput, GuardedRunError> {
+    let permit = guard
+        .prepare_dispatch()
+        .await
+        .map_err(GuardedRunError::BeforeDispatch)?;
+    let (tx, rx) = tokio::sync::oneshot::channel::<Vec<u8>>();
+    let dispatched = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let queued = std::sync::Arc::clone(&dispatched);
+    let commit = permit.commit(Box::new(move || {
+        tx.send(stdin_payload)
+            .map_err(|_| anyhow::anyhow!("WSL Python 请求派发通道不可用"))?;
+        queued.store(true, std::sync::atomic::Ordering::Release);
+        Ok(())
+    }));
+    if let Err(err) = commit {
+        if dispatched.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(GuardedRunError::AfterDispatch(RunError::Io(
+                std::io::Error::other(err.to_string()),
+            )));
+        }
+        return Err(GuardedRunError::BeforeDispatch(err));
+    }
+    let payload = rx.await.map_err(|_| {
+        GuardedRunError::AfterDispatch(RunError::Io(std::io::Error::other(
+            "WSL Python 请求载荷通道已关闭",
+        )))
+    })?;
+    run_child_with_stdin(child, payload, timeout, max_stdout_bytes, max_stderr_bytes)
+        .await
+        .map_err(GuardedRunError::AfterDispatch)
 }
 
 fn is_likely_utf16le(bytes: &[u8]) -> bool {
@@ -315,16 +381,27 @@ mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
 
-    /// 直接走 `-c` 传递的嵌入式 `.py` 脚本在按最坏 Windows CRLF 折算后的 UTF-16 码元上限：
-    /// 远低于 Windows `CreateProcessW` 的 32,767 硬上限，为 `wsl.exe` 包装参数、发行版名与引号转义留足安全裕度。
-    const INLINE_PYTHON_CLI_UTF16_LIMIT: usize = 24_000;
-
-    /// 明确禁止再直接内联进 `-c` 参数的大型 WSL Python 脚本（必须经 `crate::wsl_python` `stdin` 传输）。
+    /// 全部必须经 `crate::wsl_python` `stdin` 传输的嵌入式 `.py` 脚本清单（禁止任何直接 `-c` 内联）。
     const REQUIRED_STDIN_TRANSPORT_SCRIPTS: &[&str] = &[
         "native_delete.py",
         "wsl_skill_store.py",
         "claude_usage_stats.py",
+        "claude_config_file.py",
+        "wsl_request_timing.py",
+        "wsl_mcp_file.py",
+        "wsl_discover.py",
     ];
+
+    fn is_test_only_rs_path(src_root: &Path, path: &Path) -> bool {
+        if path.file_name().and_then(|n| n.to_str()) == Some("tests.rs") {
+            return true;
+        }
+        let Ok(rel) = path.strip_prefix(src_root) else {
+            return false;
+        };
+        rel.components()
+            .any(|c| c.as_os_str().to_str() == Some("tests"))
+    }
 
     fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
         let Ok(entries) = fs::read_dir(dir) else {
@@ -519,6 +596,500 @@ mod tests {
         false
     }
 
+    /// 判断字节偏移 `pos` 处是否为 Rust 原始字符串（`r"..."` / `r#"..."#` / `br#"..."#`）起始，
+    /// 若是则返回结束偏移（独占）。
+    fn scan_raw_string_end(source: &str, pos: usize) -> Option<usize> {
+        let bytes = source.as_bytes();
+        let len = bytes.len();
+        let prefix_len = if pos + 1 < len && bytes[pos] == b'b' && bytes[pos + 1] == b'r' {
+            2
+        } else if pos < len && bytes[pos] == b'r' {
+            1
+        } else {
+            return None;
+        };
+        let prev_is_ident =
+            pos > 0 && (bytes[pos - 1].is_ascii_alphanumeric() || bytes[pos - 1] == b'_');
+        if prev_is_ident {
+            return None;
+        }
+        let mut j = pos + prefix_len;
+        let mut hashes = 0usize;
+        while j < len && bytes[j] == b'#' {
+            hashes += 1;
+            j += 1;
+        }
+        if j >= len || bytes[j] != b'"' {
+            return None;
+        }
+        j += 1;
+        while j < len {
+            if bytes[j] == b'"' {
+                let mut k = j + 1;
+                let mut matched = 0usize;
+                while matched < hashes && k < len && bytes[k] == b'#' {
+                    matched += 1;
+                    k += 1;
+                }
+                if matched == hashes {
+                    return Some(k);
+                }
+            }
+            let ch = source[j..].chars().next().unwrap();
+            j += ch.len_utf8();
+        }
+        Some(len)
+    }
+
+    /// 扫描普通双引号字符串字面量（或 `b"..."`）的结束偏移（独占）。
+    fn scan_quoted_string_end(source: &str, quote_pos: usize) -> usize {
+        let bytes = source.as_bytes();
+        let len = bytes.len();
+        let mut i = quote_pos + 1;
+        while i < len {
+            if bytes[i] == b'\\' && i + 1 < len {
+                i += 1;
+                let ch = source[i..].chars().next().unwrap();
+                i += ch.len_utf8();
+            } else if bytes[i] == b'"' {
+                return i + 1;
+            } else {
+                let ch = source[i..].chars().next().unwrap();
+                i += ch.len_utf8();
+            }
+        }
+        len
+    }
+
+    /// 扫描字符字面量 `'a'` / `'\''` 的结束偏移（独占），避免误将 `'\"'` 中的 `"` 当成字符串起始。
+    fn scan_char_literal_end(source: &str, quote_pos: usize) -> Option<usize> {
+        let bytes = source.as_bytes();
+        let len = bytes.len();
+        if quote_pos + 2 < len && bytes[quote_pos + 1] == b'\\' {
+            let mut j = quote_pos + 2;
+            let ch = source[j..].chars().next()?;
+            j += ch.len_utf8();
+            if j < len && bytes[j] == b'\'' {
+                return Some(j + 1);
+            }
+        } else if quote_pos + 1 < len && bytes[quote_pos + 1] != b'\'' {
+            let ch = source[quote_pos + 1..].chars().next()?;
+            let j = quote_pos + 1 + ch.len_utf8();
+            if j < len && bytes[j] == b'\'' {
+                return Some(j + 1);
+            }
+        }
+        None
+    }
+
+    /// 跳过已被剥离注释的源码中的 `#[cfg(test)]` 修饰项（支持 `mod tests { ... }`、`mod tests;`、
+    /// 单函数与单语句），确保静态门禁聚焦生产路径而不误报内嵌单元测试。
+    fn strip_cfg_test_items(stripped: &str) -> String {
+        let bytes = stripped.as_bytes();
+        let len = bytes.len();
+        let mut out = String::with_capacity(len);
+        let mut i = 0usize;
+        while i < len {
+            if let Some(end) = scan_raw_string_end(stripped, i) {
+                out.push_str(&stripped[i..end]);
+                i = end;
+                continue;
+            }
+            if bytes[i] == b'"' {
+                let end = scan_quoted_string_end(stripped, i);
+                out.push_str(&stripped[i..end]);
+                i = end;
+                continue;
+            }
+            if bytes[i] == b'\''
+                && let Some(end) = scan_char_literal_end(stripped, i)
+            {
+                out.push_str(&stripped[i..end]);
+                i = end;
+                continue;
+            }
+            if bytes[i] == b'#' && i + 1 < len && bytes[i + 1] == b'[' {
+                // 提取属性体直到匹配的 `]`
+                let mut attr_end = i + 2;
+                let mut bracket_depth = 1usize;
+                while attr_end < len && bracket_depth > 0 {
+                    if let Some(end) = scan_raw_string_end(stripped, attr_end) {
+                        attr_end = end;
+                    } else if bytes[attr_end] == b'"' {
+                        attr_end = scan_quoted_string_end(stripped, attr_end);
+                    } else if bytes[attr_end] == b'[' {
+                        bracket_depth += 1;
+                        attr_end += 1;
+                    } else if bytes[attr_end] == b']' {
+                        bracket_depth -= 1;
+                        attr_end += 1;
+                    } else {
+                        attr_end += 1;
+                    }
+                }
+                let attr_compact: String = stripped[i + 2..attr_end.saturating_sub(1)]
+                    .chars()
+                    .filter(|ch| !ch.is_whitespace())
+                    .collect();
+                if attr_compact == "cfg(test)" {
+                    let mut j = attr_end;
+                    // 跳过紧随其后的其余属性 `#[...]`
+                    loop {
+                        while j < len && bytes[j].is_ascii_whitespace() {
+                            j += 1;
+                        }
+                        if j + 1 < len && bytes[j] == b'#' && bytes[j + 1] == b'[' {
+                            j += 2;
+                            let mut d = 1usize;
+                            while j < len && d > 0 {
+                                if let Some(end) = scan_raw_string_end(stripped, j) {
+                                    j = end;
+                                } else if bytes[j] == b'"' {
+                                    j = scan_quoted_string_end(stripped, j);
+                                } else if bytes[j] == b'[' {
+                                    d += 1;
+                                    j += 1;
+                                } else if bytes[j] == b']' {
+                                    d -= 1;
+                                    j += 1;
+                                } else {
+                                    j += 1;
+                                }
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                    // 识别首个关键字判断是语句型（需到 `;` 结束）还是块型（遇 `{...}` 或 `;` 结束）。
+                    let kw_start = j;
+                    let mut kw_end = j;
+                    while kw_end < len
+                        && (bytes[kw_end].is_ascii_alphanumeric() || bytes[kw_end] == b'_')
+                    {
+                        kw_end += 1;
+                    }
+                    let first_kw = &stripped[kw_start..kw_end];
+                    let stmt_only = matches!(first_kw, "let" | "use" | "const" | "static" | "type");
+                    let mut paren = 0usize;
+                    let mut bracket = 0usize;
+                    let mut brace = 0usize;
+                    while j < len {
+                        if let Some(end) = scan_raw_string_end(stripped, j) {
+                            j = end;
+                            continue;
+                        }
+                        if bytes[j] == b'"' {
+                            j = scan_quoted_string_end(stripped, j);
+                            continue;
+                        }
+                        if bytes[j] == b'\''
+                            && let Some(end) = scan_char_literal_end(stripped, j)
+                        {
+                            j = end;
+                            continue;
+                        }
+                        match bytes[j] {
+                            b'(' => paren += 1,
+                            b')' => paren = paren.saturating_sub(1),
+                            b'[' => bracket += 1,
+                            b']' => bracket = bracket.saturating_sub(1),
+                            b'{' => brace += 1,
+                            b'}' => {
+                                brace = brace.saturating_sub(1);
+                                if !stmt_only && brace == 0 && paren == 0 && bracket == 0 {
+                                    j += 1;
+                                    break;
+                                }
+                            }
+                            b';' if brace == 0 && paren == 0 && bracket == 0 => {
+                                j += 1;
+                                break;
+                            }
+                            _ => {}
+                        }
+                        j += 1;
+                    }
+                    i = j;
+                    continue;
+                }
+            }
+            let ch = stripped[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+        out
+    }
+
+    #[derive(Debug)]
+    struct DirectPythonCSite {
+        rs_file: PathBuf,
+        arg_expr: String,
+    }
+
+    /// 提取紧跟在 `"-c"` 之后的实参表达式文本（支持 `args(["-c", EXPR])` 与 `.arg("-c").arg(EXPR)`）。
+    fn extract_dash_c_argument(code: &str, after_dash_c: usize) -> Option<String> {
+        let bytes = code.as_bytes();
+        let len = bytes.len();
+        let mut i = after_dash_c;
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= len {
+            return None;
+        }
+        let expr_start = if bytes[i] == b',' {
+            i + 1
+        } else if bytes[i] == b')' {
+            // 形态：`.arg("-c").arg(EXPR)`
+            let mut j = i + 1;
+            while j < len && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if !code[j..].starts_with(".arg") {
+                return None;
+            }
+            j += ".arg".len();
+            while j < len && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j >= len || bytes[j] != b'(' {
+                return None;
+            }
+            j + 1
+        } else {
+            return None;
+        };
+        let mut j = expr_start;
+        while j < len && bytes[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        let start = j;
+        let mut paren = 0usize;
+        let mut bracket = 0usize;
+        let mut brace = 0usize;
+        while j < len {
+            if let Some(end) = scan_raw_string_end(code, j) {
+                j = end;
+                continue;
+            }
+            if bytes[j] == b'"' {
+                j = scan_quoted_string_end(code, j);
+                continue;
+            }
+            if bytes[j] == b'\''
+                && let Some(end) = scan_char_literal_end(code, j)
+            {
+                j = end;
+                continue;
+            }
+            match bytes[j] {
+                b'(' => paren += 1,
+                b')' => {
+                    if paren == 0 && bracket == 0 && brace == 0 {
+                        break;
+                    }
+                    paren -= 1;
+                }
+                b'[' => bracket += 1,
+                b']' => {
+                    if paren == 0 && bracket == 0 && brace == 0 {
+                        break;
+                    }
+                    bracket -= 1;
+                }
+                b'{' => brace += 1,
+                b'}' => {
+                    if paren == 0 && bracket == 0 && brace == 0 {
+                        break;
+                    }
+                    brace -= 1;
+                }
+                b',' if paren == 0 && bracket == 0 && brace == 0 => break,
+                _ => {}
+            }
+            j += 1;
+        }
+        let expr = code[start..j].trim();
+        (!expr.is_empty()).then(|| expr.to_owned())
+    }
+
+    /// 识别 `python` / `python3` / `python3.x` 及带绝对或相对路径的解释器字面量（如 `/usr/bin/python3`、`python3.12`、`python.exe`）。
+    fn is_python_executable_literal(text: &str) -> bool {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let base = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
+        let lower = base.to_ascii_lowercase();
+        let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
+        if matches!(stem, "python" | "python3") {
+            return true;
+        }
+        stem.strip_prefix("python3.")
+            .is_some_and(|minor| !minor.is_empty() && minor.bytes().all(|b| b.is_ascii_digit()))
+    }
+
+    /// 判断去空白后的表达式是否属于受信任的 `wsl_python` 引导表达式：
+    /// 仅豁免显式调用 `build_stdin_bootstrap(`，或接收者处于 `wsl_python` / `CachedScript` / 全大写 `*SCRIPT*` 常量命名上下文的 `.bootstrap()`，
+    /// 拒绝任意未知对象（如 `fake.bootstrap()` / `evil.bootstrap()`）借同名方法绕过门禁。
+    fn is_trusted_bootstrap_expr(expr_compact: &str) -> bool {
+        if expr_compact.contains("build_stdin_bootstrap(") {
+            return true;
+        }
+        let Some(pos) = expr_compact.rfind(".bootstrap()") else {
+            return false;
+        };
+        let receiver = expr_compact[..pos].trim_end_matches(')');
+        if receiver.contains("wsl_python") || receiver.contains("CachedScript") {
+            return true;
+        }
+        let recv_ident = receiver
+            .rsplit(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
+            .next()
+            .unwrap_or("");
+        !recv_ident.is_empty()
+            && recv_ident.contains("SCRIPT")
+            && recv_ident
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+    }
+
+    fn is_wsl_python_bootstrap_arg(code: &str, dash_c_pos: usize, arg_expr: &str) -> bool {
+        let compact: String = arg_expr
+            .chars()
+            .filter(|ch| !ch.is_whitespace())
+            .collect();
+        if is_trusted_bootstrap_expr(&compact) {
+            return true;
+        }
+        let ident = compact.trim_start_matches('&');
+        let is_plain_ident = !ident.is_empty()
+            && ident
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            && !ident.as_bytes()[0].is_ascii_digit();
+        if !is_plain_ident {
+            return false;
+        }
+        let mut back_start = dash_c_pos.saturating_sub(600);
+        while back_start < dash_c_pos && !code.is_char_boundary(back_start) {
+            back_start += 1;
+        }
+        let prefix = &code[back_start..dash_c_pos];
+        let binding_pat = format!("let{ident}=");
+        let compact_prefix: String = prefix.chars().filter(|ch| !ch.is_whitespace()).collect();
+        if let Some(pos) = compact_prefix.rfind(&binding_pat) {
+            let rhs = &compact_prefix[pos + binding_pat.len()..];
+            let stmt = rhs.split(';').next().unwrap_or(rhs);
+            return is_trusted_bootstrap_expr(stmt);
+        }
+        false
+    }
+
+    /// 检查两个词法位置之间是否跨出了当前代码块闭合 `}`（净深度跌破 0）。
+    fn exits_enclosing_block(between: &str) -> bool {
+        let mut depth: isize = 0;
+        for b in between.bytes() {
+            match b {
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth < 0 {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// 扫描所有生产 `.rs` 文件中直接给 `python` / `python3` / `python3.x`（含绝对路径形态）传入 `"-c"`
+    /// 且实参并非受信任 `wsl_python` 引导表达式的调用点。
+    fn scan_direct_python_c_sites(src_root: &Path) -> Vec<DirectPythonCSite> {
+        let mut rs_files = Vec::new();
+        collect_rs_files(src_root, &mut rs_files);
+        rs_files.sort();
+
+        let self_file = src_root.join("wsl_python.rs");
+        let mut violations = Vec::new();
+        for rs_file in rs_files {
+            if rs_file == self_file || is_test_only_rs_path(src_root, &rs_file) {
+                continue;
+            }
+            let raw = fs::read_to_string(&rs_file)
+                .unwrap_or_else(|err| panic!("无法读取 {}: {err}", rs_file.display()));
+            let stripped = strip_rust_comments(&raw);
+            let prod = strip_cfg_test_items(&stripped);
+            // 先收集所有顶层（非原始字符串内部）双引号字面量的 (start, end, unquoted_text)。
+            let bytes = prod.as_bytes();
+            let len = bytes.len();
+            let mut string_tokens: Vec<(usize, usize, &str)> = Vec::new();
+            let mut i = 0usize;
+            while i < len {
+                if let Some(end) = scan_raw_string_end(&prod, i) {
+                    i = end;
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    let end = scan_quoted_string_end(&prod, i);
+                    if end >= i + 2 {
+                        string_tokens.push((i, end, &prod[i + 1..end - 1]));
+                    }
+                    i = end;
+                    continue;
+                }
+                if bytes[i] == b'\''
+                    && let Some(end) = scan_char_literal_end(&prod, i)
+                {
+                    i = end;
+                    continue;
+                }
+                i += 1;
+            }
+            for (idx, &(_py_start, py_end, text)) in string_tokens.iter().enumerate() {
+                if !is_python_executable_literal(text) {
+                    continue;
+                }
+                // 放宽查找范围至 1024 字节且最多 6 条同块语句（不跨当前代码块闭合 `}`），
+                // 防止在 `.env(...)` / 多参数链超过 260 字节后逃逸门禁。
+                for &(c_start, c_end, c_text) in &string_tokens[idx + 1..] {
+                    if c_start > py_end + 1024 {
+                        break;
+                    }
+                    let between = &prod[py_end..c_start];
+                    if exits_enclosing_block(between)
+                        || between.bytes().filter(|&b| b == b';').count() > 6
+                    {
+                        break;
+                    }
+                    if c_text != "-c" {
+                        continue;
+                    }
+                    // 仅识别实参位置的 `"-c"`（前一个非空白字符为 `,` / `[` / `(`），避免匹配比较运算 `== "-c"`。
+                    let prev_non_ws = prod[..c_start]
+                        .bytes()
+                        .rev()
+                        .find(|b| !b.is_ascii_whitespace());
+                    if !matches!(prev_non_ws, Some(b',' | b'[' | b'(')) {
+                        continue;
+                    }
+                    let Some(arg_expr) = extract_dash_c_argument(&prod, c_end) else {
+                        continue;
+                    };
+                    if !is_wsl_python_bootstrap_arg(&prod, c_start, &arg_expr) {
+                        violations.push(DirectPythonCSite {
+                            rs_file: rs_file.clone(),
+                            arg_expr,
+                        });
+                    }
+                    break;
+                }
+            }
+        }
+        violations
+    }
+
     fn scan_include_str_py_sites(src_root: &Path) -> Vec<IncludePySite> {
         let mut rs_files = Vec::new();
         collect_rs_files(src_root, &mut rs_files);
@@ -527,12 +1098,12 @@ mod tests {
         let self_file = src_root.join("wsl_python.rs");
         let mut sites = Vec::new();
         for rs_file in rs_files {
-            if rs_file == self_file {
+            if rs_file == self_file || is_test_only_rs_path(src_root, &rs_file) {
                 continue;
             }
             let raw = fs::read_to_string(&rs_file)
                 .unwrap_or_else(|err| panic!("无法读取 {}: {err}", rs_file.display()));
-            let stripped = strip_rust_comments(&raw);
+            let stripped = strip_cfg_test_items(&strip_rust_comments(&raw));
             let mut cursor = 0usize;
             while let Some(rel_idx) = stripped[cursor..].find("include_str!") {
                 let macro_start = cursor + rel_idx;
@@ -598,13 +1169,6 @@ mod tests {
             }
         }
         sites
-    }
-
-    /// 按最坏 Windows CRLF (`\r\n`) 行尾估算 `CreateProcessW` 命令行 UTF-16 码元数。
-    fn crlf_utf16_len(source: &str) -> usize {
-        let normalized = source.replace("\r\n", "\n");
-        let lf_count = normalized.bytes().filter(|&b| b == b'\n').count();
-        normalized.encode_utf16().count() + lf_count
     }
 
     /// 若本机存在可用的 Python 3 解释器则返回其命令名，严格走 `hidden_tokio_command`。
@@ -752,7 +1316,7 @@ mod tests {
             src_root.display()
         );
 
-        // 1) 确认三大脚本均已迁移到 `crate::wsl_python` `stdin` 传输，且绝无残留直接 `-c` 内联。
+        // 1) 确认全部已知嵌入式 `.py` 脚本均已迁移到 `crate::wsl_python` `stdin` 传输，且绝无残留直接 `-c` 内联。
         for required in REQUIRED_STDIN_TRANSPORT_SCRIPTS {
             let matching: Vec<&IncludePySite> = sites
                 .iter()
@@ -765,35 +1329,122 @@ mod tests {
             for site in matching {
                 assert!(
                     site.via_stdin_transport,
-                    "大型脚本 {}（位于 {}）禁止直接作为 `-c` 命令行参数传递，必须通过 `crate::wsl_python::CachedScript` 经 stdin 传输",
+                    "嵌入式脚本 {}（位于 {}）禁止直接作为 `-c` 命令行参数传递，必须通过 `crate::wsl_python::CachedScript` 经 stdin 传输",
                     site.py_rel_literal,
                     site.rs_file.display()
                 );
             }
         }
 
-        // 2) 其余仍直接走 `-c` 的内嵌 `.py` 脚本，即便按最坏 Windows CRLF 折算 UTF-16 长度也必须严格 <= 24,000。
+        // 2) 全量生产 `include_str!("*.py")` 均必须经 `crate::wsl_python` `stdin` 传输，零裸 `-c` 例外。
         for site in &sites {
-            if site.via_stdin_transport {
-                continue;
-            }
-            let py_source = fs::read_to_string(&site.py_path).unwrap_or_else(|err| {
-                panic!(
-                    "无法读取 {} 引用的嵌入式脚本 {}: {err}",
-                    site.rs_file.display(),
-                    site.py_path.display()
-                )
-            });
-            let utf16_crlf = crlf_utf16_len(&py_source);
             assert!(
-                utf16_crlf <= INLINE_PYTHON_CLI_UTF16_LIMIT,
-                "嵌入式脚本 {}（引用自 {}）按 Windows CRLF 折算长度已达 {utf16_crlf} UTF-16 码元，\
-                 超过安全门禁上限 {INLINE_PYTHON_CLI_UTF16_LIMIT}（逼近 CreateProcessW 32,767 硬上限）；\
-                 请迁移至 `crate::wsl_python::CachedScript` 经 stdin 传输",
+                site.via_stdin_transport,
+                "嵌入式脚本 {}（引用自 {}）禁止裸 include_str! 直接走 `-c`，必须通过 `crate::wsl_python::CachedScript` 经 stdin 传输",
                 site.py_path.display(),
                 site.rs_file.display()
             );
         }
+
+        // 3) 全量生产代码中禁止任何模块直接给 `python3 -c` / `python -c` 传入非 `wsl_python` 引导表达式的内联脚本或常量。
+        let direct_violations = scan_direct_python_c_sites(&src_root);
+        assert!(
+            direct_violations.is_empty(),
+            "检测到绕过 `crate::wsl_python` 直接向 `python3 -c` 传入内联脚本/非引导实参的调用点：{direct_violations:#?}"
+        );
+    }
+
+    #[test]
+    fn static_gate_blocks_direct_python_c_inline_scripts_and_allows_wsl_python_bootstrap() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        fs::write(
+            dir.path().join("allowed.rs"),
+            r##"
+fn ok_via_bootstrap() {
+    let mut command = make_cmd();
+    Claude::wsl_login_exec(&mut command, "python3");
+    let bootstrap = SCRIPT.bootstrap();
+    command.args(["-I", "-c", &bootstrap]);
+}
+fn ok_inline_bootstrap() {
+    let mut command = make_cmd();
+    command.args(["--exec", "python3", "-c", &crate::wsl_python::build_stdin_bootstrap("demo.py")]);
+}
+fn ok_raw_string_mention() {
+    const BODY: &str = r#"PY_RUNNERS = {"python", "python3"}; PY_REJECT = {"-c", "-m"}"#;
+    let _ = BODY;
+}
+#[cfg(test)]
+mod tests {
+    fn test_only_inline_python() {
+        let mut cmd = make_cmd();
+        cmd.args(["python3", "-c", "print('test only')"]);
+    }
+}
+"##,
+        )
+        .expect("write allowed.rs");
+        fs::write(
+            dir.path().join("forbidden.rs"),
+            r#"
+fn bad_const_script() {
+    let mut cmd = make_cmd();
+    cmd.args(["--exec", "python3", "-u", "-c", SCRIPT]);
+}
+fn bad_literal_script() {
+    let mut cmd = make_cmd();
+    cmd.arg("python3").arg("-c").arg("import sys; print(1)");
+}
+fn bad_login_exec_script() {
+    let mut cmd = make_cmd();
+    Claude::wsl_login_exec(&mut cmd, "python3");
+    cmd.args(["-c", INLINE_SCRIPT]);
+}
+fn bad_abs_path_python3() {
+    let mut cmd = make_cmd();
+    cmd.args(["/usr/bin/python3", "-c", ABS_PATH_SCRIPT]);
+}
+fn bad_versioned_python3_12() {
+    let mut cmd = make_cmd();
+    cmd.args(["/usr/local/bin/python3.12", "-u", "-c", PY312_SCRIPT]);
+}
+fn bad_long_gap_over_260_bytes() {
+    let mut cmd = make_cmd();
+    cmd.arg("python3");
+    cmd.env("ELVES_LONG_ENV_KEY_ONE", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    cmd.env("ELVES_LONG_ENV_KEY_TWO", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+    cmd.env("ELVES_LONG_ENV_KEY_THREE", "cccccccccccccccccccccccccccccccccccccccccccccccccccc");
+    cmd.env("ELVES_LONG_ENV_KEY_FOUR", "dddddddddddddddddddddddddddddddddddddddddddddddddddd");
+    cmd.args(["-c", FAR_SCRIPT]);
+}
+fn bad_untrusted_bootstrap_method() {
+    let mut cmd = make_cmd();
+    let boot = fake_helper.bootstrap();
+    cmd.args(["python3", "-c", &boot]);
+}
+fn bad_inline_untrusted_bootstrap() {
+    let mut cmd = make_cmd();
+    cmd.args(["python3", "-c", &evil.bootstrap()]);
+}
+"#,
+        )
+        .expect("write forbidden.rs");
+
+        let violations = scan_direct_python_c_sites(dir.path());
+        assert_eq!(
+            violations.len(),
+            8,
+            "应精准捕获全部 8 处绕过 wsl_python 的直接 python -c 调用，实际：{violations:#?}"
+        );
+        assert!(violations.iter().all(|v| v.rs_file.ends_with("forbidden.rs")));
+        assert!(violations.iter().any(|v| v.arg_expr == "SCRIPT"));
+        assert!(violations.iter().any(|v| v.arg_expr.contains("import sys")));
+        assert!(violations.iter().any(|v| v.arg_expr == "INLINE_SCRIPT"));
+        assert!(violations.iter().any(|v| v.arg_expr == "ABS_PATH_SCRIPT"));
+        assert!(violations.iter().any(|v| v.arg_expr == "PY312_SCRIPT"));
+        assert!(violations.iter().any(|v| v.arg_expr == "FAR_SCRIPT"));
+        assert!(violations.iter().any(|v| v.arg_expr == "&boot"));
+        assert!(violations.iter().any(|v| v.arg_expr == "&evil.bootstrap()"));
     }
 
     #[test]
@@ -1071,5 +1722,115 @@ fn tuple_closed_call() {
         .await
         .unwrap_err();
         assert!(matches!(err, RunError::Timeout(_)));
+    }
+
+    #[tokio::test]
+    async fn run_child_with_guarded_stdin_respects_guard_before_and_after_dispatch() {
+        use crate::codex_service::{ServiceDispatchGuard, ServiceDispatchPermit};
+
+        struct StubPermit {
+            allow_commit: bool,
+        }
+        impl ServiceDispatchPermit for StubPermit {
+            fn commit(
+                self: Box<Self>,
+                dispatch: Box<dyn FnOnce() -> anyhow::Result<()> + Send>,
+            ) -> anyhow::Result<()> {
+                if !self.allow_commit {
+                    anyhow::bail!("commit rejected");
+                }
+                dispatch()
+            }
+        }
+        struct StubGuard {
+            allow_prepare: bool,
+            allow_commit: bool,
+        }
+        #[async_trait::async_trait]
+        impl ServiceDispatchGuard for StubGuard {
+            async fn prepare_dispatch(&self) -> anyhow::Result<Box<dyn ServiceDispatchPermit>> {
+                if !self.allow_prepare {
+                    anyhow::bail!("prepare rejected");
+                }
+                Ok(Box::new(StubPermit {
+                    allow_commit: self.allow_commit,
+                }))
+            }
+        }
+
+        let Some(python) = detect_local_python3().await else {
+            return;
+        };
+
+        // 1) prepare_dispatch 拒绝 -> BeforeDispatch
+        let mut cmd = crate::process::hidden_tokio_command(python);
+        cmd.args(["-c", "import sys; sys.stdout.write(sys.stdin.read())"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        let err = run_child_with_guarded_stdin(
+            cmd.spawn().unwrap(),
+            b"secret".to_vec(),
+            &StubGuard {
+                allow_prepare: false,
+                allow_commit: true,
+            },
+            Duration::from_secs(5),
+            4096,
+            1024,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, GuardedRunError::BeforeDispatch(_)));
+
+        // 2) permit.commit 拒绝 -> BeforeDispatch（尚未写入）
+        let mut cmd = crate::process::hidden_tokio_command(python);
+        cmd.args(["-c", "import sys; sys.stdout.write(sys.stdin.read())"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        let err = run_child_with_guarded_stdin(
+            cmd.spawn().unwrap(),
+            b"secret".to_vec(),
+            &StubGuard {
+                allow_prepare: true,
+                allow_commit: false,
+            },
+            Duration::from_secs(5),
+            4096,
+            1024,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, GuardedRunError::BeforeDispatch(_)));
+
+        // 3) 授权通过 -> 正常并发执行返回 stdout
+        let mut cmd = crate::process::hidden_tokio_command(python);
+        cmd.args(["-c", &build_stdin_bootstrap("guarded_echo.py")])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        let payload = encode_script_and_stdin_payload(
+            "import sys; sys.stdout.write('ok:' + sys.stdin.read())",
+            b"hello",
+        );
+        let output = run_child_with_guarded_stdin(
+            cmd.spawn().unwrap(),
+            payload,
+            &StubGuard {
+                allow_prepare: true,
+                allow_commit: true,
+            },
+            Duration::from_secs(5),
+            4096,
+            1024,
+        )
+        .await
+        .expect("authorized guarded run should succeed");
+        assert!(output.status.success());
+        assert_eq!(decode_wsl_text(&output.stdout), "ok:hello");
     }
 }

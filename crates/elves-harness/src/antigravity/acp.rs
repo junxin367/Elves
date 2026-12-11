@@ -2354,6 +2354,33 @@ pub(super) fn is_rpc_timeout(failure: &anyhow::Error) -> bool {
     })
 }
 
+/// 精确匹配 `conversation not found` / `conversation "<id>" not found` / `conversation '<id>' not found`，
+/// 避免把含 `conversation` 与 `not found` 的普通资源 404（如附件/目录/模型缺失）误判为会话不存在并逐出健康连接。
+fn matches_conversation_not_found_phrase(lower: &str) -> bool {
+    if lower.contains("conversation not found") {
+        return true;
+    }
+    let mut rest = lower;
+    while let Some(pos) = rest.find("conversation ") {
+        let after = &rest[pos + "conversation ".len()..];
+        for quote in ['"', '\''] {
+            if let Some(quoted) = after.strip_prefix(quote)
+                && let Some(end) = quoted.find(quote)
+            {
+                let id = &quoted[..end];
+                if !id.is_empty()
+                    && !id.chars().any(char::is_whitespace)
+                    && quoted[end + 1..].starts_with(" not found")
+                {
+                    return true;
+                }
+            }
+        }
+        rest = after;
+    }
+    false
+}
+
 /// 识别官方 `agy acp` 返回的会话不存在错误（1.5.20/1.5.23 统一使用标准 JSON-RPC `-32002`，旧版可能返回 `trajectory not found`）。
 /// 绝不将上游模型/资源 HTTP 404（如 `-32603` + `statusCode: 404`）或 401 未认证误判为会话不存在，避免误杀健康连接。
 pub(super) fn is_session_not_found(failure: &anyhow::Error) -> bool {
@@ -2371,15 +2398,17 @@ pub(super) fn is_session_not_found(failure: &anyhow::Error) -> bool {
         let lower = e.message.to_ascii_lowercase();
         lower.contains("session not found")
             || lower.contains("trajectory not found")
-            || (lower.contains("conversation") && lower.contains("not found"))
+            || matches_conversation_not_found_phrase(&lower)
     })
 }
 
 fn map_acp_api_error(code: i64, upstream_status_code: Option<u16>, message: &str) -> ApiError {
     let lower = message.to_ascii_lowercase();
     // 下游 agy 未登录或上游 HTTP 401 统一映射为 424（backendAuthRequired），严禁输出 401，
-    // 防止远程/手机端/桌面端将其误判为 Elves 设备授权失效而退出登录。
+    // 防止远程/手机端/桌面端将其误判为 Elves 设备授权失效而退出登录；
+    // 且 `upstream_status_code == Some(401)` 必须优先于 `code == -32002`，避免未登录被误映射为 404 会话不存在。
     if code == -32000
+        || upstream_status_code == Some(401)
         || lower.contains("authentication required")
         || lower.contains("no browser is available here")
         || lower.contains("please sign in")
@@ -2401,9 +2430,6 @@ fn map_acp_api_error(code: i64, upstream_status_code: Option<u16>, message: &str
         return ApiError::new(400, message);
     }
     if let Some(http_code) = upstream_status_code {
-        if http_code == 401 {
-            return ApiError::backend_auth_required(message);
-        }
         return ApiError::new(http_code, message);
     }
     ApiError::new(503, message)
@@ -2411,3 +2437,57 @@ fn map_acp_api_error(code: i64, upstream_status_code: Option<u16>, message: &str
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod error_mapping_regression_tests {
+    use super::*;
+
+    #[test]
+    fn upstream_401_takes_precedence_over_32002_and_does_not_trigger_session_not_found() {
+        let err = map_acp_rpc_error(
+            -32002,
+            "Resource not found",
+            Some(&json!({"statusCode": 401})),
+        );
+        let api = err
+            .downcast_ref::<ApiError>()
+            .or_else(|| err.downcast_ref::<AcpRpcFailure>().map(|f| &f.api))
+            .expect("应产出 ApiError");
+        assert_eq!(api.status_code(), 424);
+        assert!(api.is_backend_auth_required());
+        assert!(needs_login(&err));
+        assert!(
+            !is_session_not_found(&err),
+            "upstream 401 即使伴随 -32002 也不得误判为 session_not_found"
+        );
+    }
+
+    #[test]
+    fn is_session_not_found_rejects_broad_conversation_resource_404_messages() {
+        for benign_404 in [
+            "file in conversation dir not found",
+            "conversation attachment image.png not found",
+            "model for conversation not found",
+            "conversation \"has space\" not found",
+        ] {
+            let err = anyhow::Error::new(ApiError::new(404, benign_404));
+            assert!(
+                !is_session_not_found(&err),
+                "普通资源 404 不得误判为会话不存在：{benign_404}"
+            );
+        }
+        for real_session_404 in [
+            "conversation not found",
+            "conversation \"abc-123\" not found",
+            "conversation 'abc_123' not found",
+            "session not found",
+            "trajectory not found",
+        ] {
+            let err = anyhow::Error::new(ApiError::new(404, real_session_404));
+            assert!(
+                is_session_not_found(&err),
+                "真实会话缺失 404 应被识别：{real_session_404}"
+            );
+        }
+    }
+}

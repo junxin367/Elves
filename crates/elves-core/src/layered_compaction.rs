@@ -83,7 +83,7 @@ const REMOTE_COMPACTION_V2_SYNTHETIC_PREFIX: &str = "elves-compaction-v2:";
 
 /// 旧版 URL-safe Base64 载荷前缀，仅用于解码历史会话里已写入的 compaction。
 ///
-/// v2 明文自 0.3.5 起启用。TODO(0.3.7): 再迭代两个版本后删除该兼容分支及 `base64` 解码依赖。
+/// v2 明文自 v0.1.3 起启用。计划退役基准：在 v0.3.0 或正式发版满 90 天后删除该 v1 Base64 兼容分支及对应解码依赖。
 const REMOTE_COMPACTION_V2_LEGACY_BASE64_PREFIX: &str = "elves-compaction-v1:";
 
 /// 本地压缩结构化载荷：较早历史摘要 + 原始保留尾部。
@@ -1329,7 +1329,7 @@ fn synthetic_remote_compaction_summary(encrypted_content: &str) -> Option<String
         }
         return Some(payload.to_string());
     }
-    // TODO(0.3.7): 兼容期结束后删除该 Base64 分支。
+    // 计划退役基准（v0.3.0 或正式发版满 90 天）：兼容期结束后删除该 v1 Base64 分支。
     let payload = encrypted_content.strip_prefix(REMOTE_COMPACTION_V2_LEGACY_BASE64_PREFIX)?;
     if payload.len() > MAX_REMOTE_COMPACTION_V2_SYNTHETIC_BYTES.saturating_mul(4) / 3 + 4 {
         return None;

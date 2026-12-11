@@ -34,82 +34,63 @@ pub enum SanitizeProfile {
     ClaudeCompat,
 }
 
-fn strip_object_internal_keys_with_groups(value: &mut Value, allowed_groups: &[&[&str]]) {
+/// 剥离单个对象顶层的内部 `_` 键（无 `unwrap()`，非对象时静默无操作）。
+pub fn strip_object_internal_keys(value: &mut Value, allowed: &[&str]) {
     let Some(object) = value.as_object_mut() else {
         return;
     };
-    object.retain(|key, _| {
-        !key.starts_with('_')
-            || allowed_groups
-                .iter()
-                .any(|group| group.contains(&key.as_str()))
-    });
+    object.retain(|key, _| !key.starts_with('_') || allowed.contains(&key.as_str()));
 }
 
-/// 剥离单个对象顶层的内部 `_` 键（无 `unwrap()`，非对象时静默无操作）。
-pub fn strip_object_internal_keys(value: &mut Value, allowed: &[&str]) {
-    strip_object_internal_keys_with_groups(value, &[allowed]);
+/// 第三方工具调用的自由结构入参对象（如 MCP / ACP `arguments`）可能包含合法的下划线业务键，
+/// Elves 内部控制键绝不注入该字段，因此递归清洗与守门断言统一保持其内部键原样不误伤。
+fn is_opaque_user_payload_key(key: &str) -> bool {
+    key == "arguments"
 }
 
-/// 统一清洗对外条目：
-/// - 覆盖 item 顶层；
-/// - 递归清理 `content[*]` 内的 `_nativePath` 等内部键（保留 `_meta`）；
-/// - 保留 `item._meta` 与 `result._meta` 不被误伤。
-pub fn sanitize_public_item(item: &mut Value, profile: SanitizeProfile) {
-    match profile {
-        SanitizeProfile::Strict => {
-            strip_object_internal_keys(item, PROTOCOL_PUBLIC_UNDERSCORE_KEYS);
-        }
-        SanitizeProfile::ClaudeCompat => {
-            strip_object_internal_keys_with_groups(
-                item,
-                &[
-                    PROTOCOL_PUBLIC_UNDERSCORE_KEYS,
-                    CLAUDE_PUBLIC_UNDERSCORE_ITEM_KEYS,
-                ],
-            );
-        }
-    }
-    if let Some(parts) = item.get_mut("content").and_then(Value::as_array_mut) {
-        for part in parts {
-            strip_object_internal_keys(part, PROTOCOL_PUBLIC_UNDERSCORE_KEYS);
-        }
+fn parent_pointer_of(pointer: &str) -> &str {
+    match pointer.rfind('/') {
+        Some(pos) => &pointer[..pos],
+        None => "",
     }
 }
 
-/// 统一清洗对外轮次（覆盖 turn 顶层及其 `items[*]`）。
-/// 调用方应先完成业务投影与装饰（如读取 `_nativeEditable`、消费 `_agySubagentNativeId` 生成 `agentThreadId`），
-/// 最后统一经本函数剥离内部键。
-pub fn sanitize_public_turn(turn: &mut Value, profile: SanitizeProfile) {
-    match profile {
-        SanitizeProfile::Strict => {
-            strip_object_internal_keys(turn, PROTOCOL_PUBLIC_UNDERSCORE_KEYS);
-        }
-        SanitizeProfile::ClaudeCompat => {
-            strip_object_internal_keys_with_groups(
-                turn,
-                &[
-                    PROTOCOL_PUBLIC_UNDERSCORE_KEYS,
-                    CLAUDE_PUBLIC_UNDERSCORE_TURN_KEYS,
-                ],
-            );
-        }
+fn is_array_element_under(parent_pointer: &str, array_key: &str) -> bool {
+    let mut parts = parent_pointer.rsplit('/');
+    let Some(last) = parts.next() else {
+        return false;
+    };
+    if last.is_empty() || !last.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
     }
-    if let Some(items) = turn.get_mut("items").and_then(Value::as_array_mut) {
-        for item in items {
-            sanitize_public_item(item, profile);
-        }
-    }
+    parts.next() == Some(array_key)
 }
 
-/// 统一清洗对外审批/提问请求（覆盖 Claude `_claude`、Codex `_generation` / `_generationIndex` 等）。
-pub fn sanitize_public_request(request: &mut Value) {
-    strip_object_internal_keys(request, PROTOCOL_PUBLIC_UNDERSCORE_KEYS);
+fn is_claude_turn_scope(parent_pointer: &str) -> bool {
+    if parent_pointer.contains("/items/")
+        || parent_pointer.contains("/content/")
+        || parent_pointer.contains("/requests/")
+        || parent_pointer.contains("/request/")
+        || parent_pointer.contains("/result/")
+    {
+        return false;
+    }
+    parent_pointer.is_empty()
+        || parent_pointer.ends_with("/turn")
+        || is_array_element_under(parent_pointer, "turns")
 }
 
-/// 统一清洗 Codex / Harness 对外广播事件帧顶层路由控制键（替代手写 `as_object_mut().unwrap().remove(...)`）。
-pub fn sanitize_public_frame(frame: &mut Value) {
-    strip_object_internal_keys(frame, PROTOCOL_PUBLIC_UNDERSCORE_KEYS);
+fn is_claude_item_scope(parent_pointer: &str) -> bool {
+    if parent_pointer.contains("/content/")
+        || parent_pointer.contains("/requests/")
+        || parent_pointer.contains("/request/")
+        || parent_pointer.contains("/result/")
+    {
+        return false;
+    }
+    parent_pointer.is_empty()
+        || parent_pointer.ends_with("/item")
+        || is_array_element_under(parent_pointer, "items")
 }
 
 fn key_allowed_at_pointer(pointer: &str, key: &str, profile: SanitizeProfile) -> bool {
@@ -121,21 +102,88 @@ fn key_allowed_at_pointer(pointer: &str, key: &str, profile: SanitizeProfile) ->
         return true;
     }
     if profile == SanitizeProfile::ClaudeCompat {
-        let in_items = pointer.contains("/items/");
-        let in_content = pointer.contains("/content/");
-        let in_requests = pointer.contains("/requests/");
-        if !in_items
-            && !in_content
-            && !in_requests
-            && CLAUDE_PUBLIC_UNDERSCORE_TURN_KEYS.contains(&key)
-        {
+        let parent = parent_pointer_of(pointer);
+        if CLAUDE_PUBLIC_UNDERSCORE_TURN_KEYS.contains(&key) && is_claude_turn_scope(parent) {
             return true;
         }
-        if !in_content && !in_requests && CLAUDE_PUBLIC_UNDERSCORE_ITEM_KEYS.contains(&key) {
+        if CLAUDE_PUBLIC_UNDERSCORE_ITEM_KEYS.contains(&key) && is_claude_item_scope(parent) {
             return true;
         }
     }
     false
+}
+
+/// 与 `assert_no_leaked_internal_keys_inner` 同构的深度递归清洗器：
+/// 保留白名单协议公开下划线键（`_meta`、`composerDraft.*._offset`/`_order`、以及 `ClaudeCompat` 对应层级的 8 个契约键）
+/// 与工具入参自由载荷（`arguments`），递归剥离其余所有嵌套对象中的内部 `_` 键。
+fn sanitize_value_inner(value: &mut Value, profile: SanitizeProfile, pointer: &str) {
+    match value {
+        Value::Object(map) => {
+            map.retain(|key, _| {
+                if !key.starts_with('_') {
+                    return true;
+                }
+                let child_pointer = if pointer.is_empty() {
+                    format!("/{key}")
+                } else {
+                    format!("{pointer}/{key}")
+                };
+                key_allowed_at_pointer(&child_pointer, key, profile)
+            });
+            for (key, child) in map.iter_mut() {
+                if is_opaque_user_payload_key(key) {
+                    continue;
+                }
+                let child_pointer = if pointer.is_empty() {
+                    format!("/{key}")
+                } else {
+                    format!("{pointer}/{key}")
+                };
+                sanitize_value_inner(child, profile, &child_pointer);
+            }
+        }
+        Value::Array(items) => {
+            for (index, child) in items.iter_mut().enumerate() {
+                let child_pointer = format!("{pointer}/{index}");
+                sanitize_value_inner(child, profile, &child_pointer);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// 统一深度递归清洗对外条目：
+/// - 覆盖 item 顶层、`content[*]`、`result` 及全部嵌套对象（保留 `item._meta`、`result._meta` 与 `arguments` 自由载荷）；
+/// - `ClaudeCompat` 下仅在条目顶层保留 `_nativePreview`，剥离嵌套对象中的内部 `_` 键。
+pub fn sanitize_public_item(item: &mut Value, profile: SanitizeProfile) {
+    sanitize_value_inner(item, profile, "/item");
+}
+
+/// 统一深度递归清洗对外轮次（覆盖 turn 顶层、`items[*]`、`content[*]`、`result` 及全部嵌套对象）。
+/// 调用方应先完成业务投影与装饰（如读取 `_nativeEditable`、消费 `_agySubagentNativeId` 生成 `agentThreadId`），
+/// 最后统一经本函数剥离内部键。
+pub fn sanitize_public_turn(turn: &mut Value, profile: SanitizeProfile) {
+    sanitize_value_inner(turn, profile, "/turn");
+}
+
+/// 统一深度递归清洗对外会话视图（覆盖 thread 顶层、`turns[*]`、`items[*]`、`requests[*]` 及全部嵌套对象）。
+pub fn sanitize_public_thread(thread: &mut Value, profile: SanitizeProfile) {
+    sanitize_value_inner(thread, profile, "/thread");
+}
+
+/// 统一深度递归清洗对外审批/提问请求（覆盖顶层与 `params` 等嵌套对象中的 `_claude`、`_generation` 等内部键）。
+pub fn sanitize_public_request(request: &mut Value) {
+    sanitize_value_inner(request, SanitizeProfile::Strict, "/request");
+}
+
+/// 按指定 `SanitizeProfile` 统一深度递归清洗对外广播事件帧（覆盖顶层路由键及 `params` 内的 `turn` / `turns` / `thread` / `item` / `request` / `requests`）。
+pub fn sanitize_public_frame_with_profile(frame: &mut Value, profile: SanitizeProfile) {
+    sanitize_value_inner(frame, profile, "/frame");
+}
+
+/// 统一深度递归清洗 Codex / AGY 等严格对外广播事件帧（等价于 `sanitize_public_frame_with_profile(frame, SanitizeProfile::Strict)`）。
+pub fn sanitize_public_frame(frame: &mut Value) {
+    sanitize_public_frame_with_profile(frame, SanitizeProfile::Strict);
 }
 
 fn assert_no_leaked_internal_keys_inner(value: &Value, profile: SanitizeProfile, pointer: &str) {
@@ -149,6 +197,9 @@ fn assert_no_leaked_internal_keys_inner(value: &Value, profile: SanitizeProfile,
                 };
                 if key.starts_with('_') && !key_allowed_at_pointer(&child_pointer, key, profile) {
                     panic!("检测到对外 JSON 泄漏内部键（profile={profile:?}）：{child_pointer}");
+                }
+                if is_opaque_user_payload_key(key) {
+                    continue;
                 }
                 assert_no_leaked_internal_keys_inner(child, profile, &child_pointer);
             }
@@ -389,9 +440,176 @@ mod tests {
             strip_object_internal_keys(&mut non_obj, PROTOCOL_PUBLIC_UNDERSCORE_KEYS);
             sanitize_public_item(&mut non_obj, SanitizeProfile::Strict);
             sanitize_public_turn(&mut non_obj, SanitizeProfile::ClaudeCompat);
+            sanitize_public_thread(&mut non_obj, SanitizeProfile::ClaudeCompat);
             sanitize_public_request(&mut non_obj);
             sanitize_public_frame(&mut non_obj);
+            sanitize_public_frame_with_profile(&mut non_obj, SanitizeProfile::ClaudeCompat);
         }
+    }
+
+    #[test]
+    fn recursive_sanitizers_close_nested_frame_thread_item_and_request_leaks_while_keeping_valid_payloads() {
+        // 1) 严格事件帧：深度剥离 params / item.result / turn / thread / request / requests 中的内部键，
+        //    同时保留 _meta、composerDraft.*._offset/_order 以及工具调用 arguments 自由结构载荷。
+        let mut frame = json!({
+            "method": "turn/completed",
+            "_generation": "g-1",
+            "params": {
+                "threadId": "codex-1",
+                "_internalParam": true,
+                "turn": {
+                    "id": "t-1",
+                    "_nativeUserId": "strict-must-strip",
+                    "_stopRequested": true,
+                    "items": [
+                        {
+                            "id": "call-1",
+                            "type": "mcpToolCall",
+                            "text": "contains _underscore_text",
+                            "arguments": { "_id": "doc-1", "__typename": "Item", "nested": { "_limit": 5 } },
+                            "result": {
+                                "text": "ok",
+                                "_meta": { "version": 2 },
+                                "_rawTrace": "must-strip"
+                            }
+                        }
+                    ]
+                },
+                "thread": {
+                    "id": "codex-1",
+                    "_internalThreadFlag": 1,
+                    "turns": [
+                        {
+                            "id": "t-0",
+                            "_metricsVersion": 2,
+                            "items": [
+                                {
+                                    "id": "u-0",
+                                    "content": [{ "type": "image", "url": "/img/1", "_nativePath": "/secret.png" }]
+                                }
+                            ]
+                        }
+                    ]
+                },
+                "request": { "id": "r-0", "params": { "_hidden": "x" }, "_generation": "g-1" },
+                "requests": [{ "id": "r-1", "_claude": { "secret": 1 }, "params": { "_token": "y" } }],
+                "queue": [
+                    {
+                        "id": "q-1",
+                        "composerDraft": {
+                            "skills": [{ "name": "demo", "_offset": 3, "_order": 1 }],
+                            "_internalDraft": true
+                        }
+                    }
+                ]
+            }
+        });
+        sanitize_public_frame(&mut frame);
+        assert_no_leaked_internal_keys(&frame, SanitizeProfile::Strict);
+        assert!(frame.get("_generation").is_none());
+        assert!(frame["params"].get("_internalParam").is_none());
+        assert!(frame["params"]["turn"].get("_nativeUserId").is_none());
+        assert!(frame["params"]["turn"].get("_stopRequested").is_none());
+        assert_eq!(frame["params"]["turn"]["items"][0]["text"], "contains _underscore_text");
+        assert_eq!(frame["params"]["turn"]["items"][0]["arguments"]["_id"], "doc-1");
+        assert_eq!(
+            frame["params"]["turn"]["items"][0]["arguments"]["nested"]["_limit"],
+            5
+        );
+        assert_eq!(frame["params"]["turn"]["items"][0]["result"]["_meta"]["version"], 2);
+        assert!(frame["params"]["turn"]["items"][0]["result"].get("_rawTrace").is_none());
+        assert!(frame["params"]["thread"].get("_internalThreadFlag").is_none());
+        assert!(
+            frame["params"]["thread"]["turns"][0]["items"][0]["content"][0]
+                .get("_nativePath")
+                .is_none()
+        );
+        assert!(frame["params"]["request"]["params"].get("_hidden").is_none());
+        assert!(frame["params"]["requests"][0].get("_claude").is_none());
+        assert!(frame["params"]["requests"][0]["params"].get("_token").is_none());
+        assert_eq!(
+            frame["params"]["queue"][0]["composerDraft"]["skills"][0]["_offset"],
+            3
+        );
+        assert_eq!(
+            frame["params"]["queue"][0]["composerDraft"]["skills"][0]["_order"],
+            1
+        );
+        assert!(frame["params"]["queue"][0]["composerDraft"].get("_internalDraft").is_none());
+
+        // 2) ClaudeCompat 事件帧与线程：仅在 turn / turns[*] 层保留 7 个契约键、在 item / items[*] 层保留 _nativePreview，
+        //    绝不放行顶层误挂的 _nativeUserId、result 中的 _nativePreview 或 requests 中的 _claude。
+        let mut claude_frame = json!({
+            "method": "claude/history/updated",
+            "_nativeUserId": "frame-top-must-strip",
+            "_targetDevice": "dev-1",
+            "params": {
+                "threadId": "claude-1",
+                "_nativePreview": "params-must-strip",
+                "turns": [
+                    {
+                        "id": "turn-c1",
+                        "_nativeUserId": "u-1",
+                        "_nativeDone": true,
+                        "_metricsRequests": [1],
+                        "items": [
+                            {
+                                "id": "a-1",
+                                "_nativePreview": true,
+                                "_nativeUserId": "item-must-strip",
+                                "result": { "_nativePreview": "result-must-strip", "_meta": { "ok": true } }
+                            }
+                        ]
+                    }
+                ],
+                "requests": [{ "id": "req-1", "_claude": { "raw": 1 }, "_nativeDone": true }]
+            }
+        });
+        sanitize_public_frame_with_profile(&mut claude_frame, SanitizeProfile::ClaudeCompat);
+        assert_no_leaked_internal_keys(&claude_frame, SanitizeProfile::ClaudeCompat);
+        assert!(claude_frame.get("_nativeUserId").is_none());
+        assert!(claude_frame.get("_targetDevice").is_none());
+        assert!(claude_frame["params"].get("_nativePreview").is_none());
+        assert_eq!(claude_frame["params"]["turns"][0]["_nativeUserId"], "u-1");
+        assert_eq!(claude_frame["params"]["turns"][0]["_nativeDone"], true);
+        assert!(claude_frame["params"]["turns"][0].get("_metricsRequests").is_none());
+        assert_eq!(claude_frame["params"]["turns"][0]["items"][0]["_nativePreview"], true);
+        assert!(claude_frame["params"]["turns"][0]["items"][0].get("_nativeUserId").is_none());
+        assert!(
+            claude_frame["params"]["turns"][0]["items"][0]["result"]
+                .get("_nativePreview")
+                .is_none()
+        );
+        assert_eq!(
+            claude_frame["params"]["turns"][0]["items"][0]["result"]["_meta"]["ok"],
+            true
+        );
+        assert!(claude_frame["params"]["requests"][0].get("_claude").is_none());
+        assert!(claude_frame["params"]["requests"][0].get("_nativeDone").is_none());
+
+        // 3) sanitize_public_thread 深度递归清洗 thread 顶层、turns、items 与 requests。
+        let mut thread = json!({
+            "id": "claude-thread-1",
+            "_internal": true,
+            "turns": [
+                {
+                    "id": "t-1",
+                    "_nativeDone": true,
+                    "_stopRequested": true,
+                    "items": [{ "id": "i-1", "_nativePreview": true, "_secret": 1 }]
+                }
+            ],
+            "requests": [{ "id": "r-1", "_claude": { "x": 1 }, "params": { "_inner": 2 } }]
+        });
+        sanitize_public_thread(&mut thread, SanitizeProfile::ClaudeCompat);
+        assert_no_leaked_internal_keys(&thread, SanitizeProfile::ClaudeCompat);
+        assert!(thread.get("_internal").is_none());
+        assert_eq!(thread["turns"][0]["_nativeDone"], true);
+        assert!(thread["turns"][0].get("_stopRequested").is_none());
+        assert_eq!(thread["turns"][0]["items"][0]["_nativePreview"], true);
+        assert!(thread["turns"][0]["items"][0].get("_secret").is_none());
+        assert!(thread["requests"][0].get("_claude").is_none());
+        assert!(thread["requests"][0]["params"].get("_inner").is_none());
     }
 
     #[test]

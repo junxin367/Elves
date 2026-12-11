@@ -1435,12 +1435,32 @@ impl Gateway {
             .to_ascii_lowercase()
             .contains("application/json");
         if ct_is_json && !looks_like_sse(&first_bytes) {
-            let mut full = first_bytes.to_vec();
-            while let Ok(Some(Ok(next_chunk))) =
-                tokio::time::timeout(ctx.idle_timeout, raw_stream.next()).await
+            let full = match collect_stream_body_with_timeout(
+                first_bytes,
+                raw_stream,
+                ctx.idle_timeout,
+            )
+            .await
             {
-                full.extend_from_slice(&next_chunk);
-            }
+                Ok(bytes) => bytes,
+                Err(StreamCollectError::Read(err)) => {
+                    return AttemptDisposition::Respond(json_error_response(
+                        502,
+                        "upstream_read_error",
+                        &format!("读取上游响应体失败：{err}"),
+                    ));
+                }
+                Err(StreamCollectError::Timeout(timeout)) => {
+                    return AttemptDisposition::Respond(json_error_response(
+                        504,
+                        "upstream_timeout",
+                        &format!(
+                            "读取上游响应体超过空闲超时（{}s）",
+                            timeout.as_secs()
+                        ),
+                    ));
+                }
+            };
             let final_bytes = if target.is_passthrough {
                 full.clone()
             } else {
@@ -1770,5 +1790,85 @@ impl Gateway {
             };
         }
         json_error_response(503, "no_viable_route", "所有上游渠道与协议均不可用")
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum StreamCollectError {
+    Read(String),
+    Timeout(Duration),
+}
+
+/// 将已读取首块的非流式 JSON 响应流完整收集至 EOF：
+/// 严禁吞掉中途读流 `Err` 或空闲 `timeout` 后返回截断 200 响应，必须显式返回错误供上层映射 502 / 504。
+async fn collect_stream_body_with_timeout<S, E>(
+    first_bytes: Bytes,
+    raw_stream: S,
+    idle_timeout: Duration,
+) -> Result<Vec<u8>, StreamCollectError>
+where
+    S: futures_util::Stream<Item = Result<Bytes, E>>,
+    E: std::fmt::Display,
+{
+    let mut raw_stream = std::pin::pin!(raw_stream);
+    let mut full = first_bytes.to_vec();
+    loop {
+        match tokio::time::timeout(idle_timeout, raw_stream.next()).await {
+            Ok(Some(Ok(next_chunk))) => {
+                full.extend_from_slice(&next_chunk);
+            }
+            Ok(Some(Err(err))) => {
+                return Err(StreamCollectError::Read(err.to_string()));
+            }
+            Ok(None) => return Ok(full),
+            Err(_) => return Err(StreamCollectError::Timeout(idle_timeout)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod collect_stream_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn collect_stream_body_returns_full_bytes_on_clean_eof() {
+        let stream = futures_util::stream::iter(vec![
+            Ok::<Bytes, &'static str>(Bytes::from_static(b"\"ok\":")),
+            Ok(Bytes::from_static(b"true}")),
+        ]);
+        let collected = collect_stream_body_with_timeout(
+            Bytes::from_static(b"{"),
+            stream,
+            Duration::from_secs(1),
+        )
+        .await
+        .expect("clean EOF should succeed");
+        assert_eq!(collected, br#"{"ok":true}"#);
+    }
+
+    #[tokio::test]
+    async fn collect_stream_body_surfaces_mid_stream_read_error() {
+        let stream = futures_util::stream::iter(vec![
+            Ok::<Bytes, &'static str>(Bytes::from_static(b"\"part\":1")),
+            Err("connection reset"),
+        ]);
+        let err = collect_stream_body_with_timeout(
+            Bytes::from_static(b"{"),
+            stream,
+            Duration::from_secs(1),
+        )
+        .await
+        .expect_err("mid-stream error must not return truncated 200 body");
+        assert_eq!(err, StreamCollectError::Read("connection reset".to_string()));
+    }
+
+    #[tokio::test]
+    async fn collect_stream_body_surfaces_idle_timeout() {
+        let stream = futures_util::stream::pending::<Result<Bytes, &'static str>>();
+        let timeout = Duration::from_millis(30);
+        let err = collect_stream_body_with_timeout(Bytes::from_static(b"{"), stream, timeout)
+            .await
+            .expect_err("idle timeout must return 504 error instead of truncated body");
+        assert_eq!(err, StreamCollectError::Timeout(timeout));
     }
 }

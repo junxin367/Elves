@@ -4358,6 +4358,33 @@ fn time_zone_from_probe(output: &str) -> Option<String> {
     environment.or_else(|| (!environment_present).then_some(localtime).flatten())
 }
 
+fn build_native_wsl_time_zone_command(config: &EnvConfig) -> tokio::process::Command {
+    // 时区补读同样是后台命令，不能因仅调用 sh/date 就遗漏 WSL 宿主的隐藏设置与 kill_on_drop 清理保护。
+    let mut command = crate::process::hidden_tokio_command("wsl.exe");
+    command
+        .args([
+            "--distribution",
+            &config.distribution,
+            "--user",
+            &config.user,
+            "--cd",
+            "~",
+            "--exec",
+            "/bin/bash",
+            "-lc",
+            "exec \"$@\"",
+            "--",
+            "sh",
+            "-c",
+            TIMEZONE_PROBE,
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    command
+}
+
 async fn native_wsl_time_zone(config: &EnvConfig) -> Option<String> {
     if config.is_local() || !cfg!(windows) {
         return None;
@@ -4365,28 +4392,18 @@ async fn native_wsl_time_zone(config: &EnvConfig) -> Option<String> {
     if super::wsl_lifecycle::check_wsl_backoff(&config.distribution).is_some() {
         return None;
     }
-    // 时区补读同样是后台命令，不能因仅调用 sh/date 就遗漏 WSL 宿主的隐藏设置。
-    let mut command = crate::process::hidden_tokio_command("wsl.exe");
-    command.args([
-        "--distribution",
-        &config.distribution,
-        "--user",
-        &config.user,
-        "--cd",
-        "~",
-        "--exec",
-        "/bin/bash",
-        "-lc",
-        "exec \"$@\"",
-        "--",
-        "sh",
-        "-c",
-        TIMEZONE_PROBE,
-    ]);
-    let output = tokio::time::timeout(TIMEZONE_PROBE_TIMEOUT, command.output())
-        .await
-        .ok()?
-        .ok()?;
+    let mut command = build_native_wsl_time_zone_command(config);
+    let child = command.spawn().ok()?;
+    // 复用有界并发读取与超时强杀回收，避免超时/取消后遗留 `wsl.exe` 子进程泄漏 VMBus 通道。
+    let output = crate::wsl_python::run_child_with_stdin(
+        child,
+        Vec::new(),
+        TIMEZONE_PROBE_TIMEOUT,
+        MAX_TIMEZONE_PROBE_BYTES,
+        4 * 1024,
+    )
+    .await
+    .ok()?;
     let stdout_text = super::wsl_lifecycle::decode_wsl_output(&output.stdout);
     let stderr_text = super::wsl_lifecycle::decode_wsl_output(&output.stderr);
     let wsl_err = super::wsl_lifecycle::extract_wsl_system_error(&output.stdout, &output.stderr);
@@ -4413,3 +4430,43 @@ async fn native_wsl_time_zone(config: &EnvConfig) -> Option<String> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod timezone_probe_command_tests {
+    use super::*;
+
+    #[test]
+    fn native_wsl_time_zone_command_uses_login_shell_and_kill_on_drop() {
+        let config = EnvConfig {
+            distribution: "wsl-cc-us".into(),
+            user: "junes".into(),
+            executable: "/home/junes/.local/bin/agy".into(),
+        };
+        let cmd = build_native_wsl_time_zone_command(&config);
+        assert_eq!(cmd.as_std().get_program(), "wsl.exe");
+        let args: Vec<String> = cmd
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            &args[..12],
+            [
+                "--distribution",
+                "wsl-cc-us",
+                "--user",
+                "junes",
+                "--cd",
+                "~",
+                "--exec",
+                "/bin/bash",
+                "-lc",
+                "exec \"$@\"",
+                "--",
+                "sh",
+            ]
+        );
+        assert_eq!(args[12], "-c");
+        assert_eq!(args[13], TIMEZONE_PROBE);
+    }
+}

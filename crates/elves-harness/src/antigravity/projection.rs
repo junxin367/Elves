@@ -910,7 +910,9 @@ pub(crate) fn apply_session_update(turn: &mut Value, update: &Value, now_ms: u64
                 // 官方 `agy acp`（sendStepUpdatesForGen）会将错误步骤格式化为 `\n⚠ %s\n` 经正文流下发，
                 // 此处先收尾前序进行中正文/思考项，再拆分为独立 error 项（不计入生成速率，回放帧不伪造时间）。
                 let skip_timestamps = turn["_agyReplayedWithoutTimestamps"] == true;
-                let items = ensure_items_array(turn);
+                let Some(items) = ensure_items_array(turn) else {
+                    return effect;
+                };
                 let end = timeline_end(items);
                 effect
                     .closed_items
@@ -936,7 +938,9 @@ pub(crate) fn apply_session_update(turn: &mut Value, update: &Value, now_ms: u64
                 turn["firstTokenAtMs"] = json!(now_ms);
                 effect.first_token_at_ms = Some(now_ms);
             }
-            let items = ensure_items_array(turn);
+            let Some(items) = ensure_items_array(turn) else {
+                return effect;
+            };
             let end = timeline_end(items);
             let append_existing = end > 0
                 && items[end - 1]["type"] == "agentMessage"
@@ -975,7 +979,9 @@ pub(crate) fn apply_session_update(turn: &mut Value, update: &Value, now_ms: u64
                 turn["firstTokenAtMs"] = json!(now_ms);
                 effect.first_token_at_ms = Some(now_ms);
             }
-            let items = ensure_items_array(turn);
+            let Some(items) = ensure_items_array(turn) else {
+                return effect;
+            };
             let end = timeline_end(items);
             let append_existing = end > 0
                 && items[end - 1]["type"] == "reasoning"
@@ -1033,7 +1039,9 @@ pub(crate) fn apply_session_update(turn: &mut Value, update: &Value, now_ms: u64
                     crate::generation_metrics::update_turn(turn, |timing| timing.boundary());
                 }
             }
-            let items = ensure_items_array(turn);
+            let Some(items) = ensure_items_array(turn) else {
+                return effect;
+            };
             let end = timeline_end(items);
             effect
                 .closed_items
@@ -1209,12 +1217,13 @@ pub(crate) fn apply_session_update_in_cooldown(
             if extract_acp_error_chunk(&text).is_some() {
                 return apply_session_update(turn, update, now_ms);
             }
-            let items = ensure_items_array(turn);
-            if items
-                .last()
-                .is_some_and(|item| item["type"] == "agentMessage")
+            let Some(items) = ensure_items_array(turn) else {
+                return effect;
+            };
+            if let Some(last) = items
+                .last_mut()
+                .filter(|item| item["type"] == "agentMessage")
             {
-                let last = items.last_mut().unwrap();
                 let mut current = last["text"].as_str().unwrap_or("").to_owned();
                 current.push_str(&text);
                 last["text"] = json!(current);
@@ -1254,9 +1263,13 @@ pub(crate) fn apply_session_update_in_cooldown(
             if text.is_empty() {
                 return effect;
             }
-            let items = ensure_items_array(turn);
-            if items.last().is_some_and(|item| item["type"] == "reasoning") {
-                let last = items.last_mut().unwrap();
+            let Some(items) = ensure_items_array(turn) else {
+                return effect;
+            };
+            if let Some(last) = items
+                .last_mut()
+                .filter(|item| item["type"] == "reasoning")
+            {
                 let mut current = last["content"]
                     .as_array()
                     .and_then(|arr| arr.first())
@@ -1296,11 +1309,13 @@ fn extract_acp_error_chunk(text: &str) -> Option<&str> {
     (!body.trim().is_empty()).then_some(body)
 }
 
-fn ensure_items_array(turn: &mut Value) -> &mut Vec<Value> {
-    if !turn["items"].is_array() {
-        turn["items"] = json!([]);
+fn ensure_items_array(turn: &mut Value) -> Option<&mut Vec<Value>> {
+    let map = turn.as_object_mut()?;
+    let entry = map.entry("items").or_insert_with(|| json!([]));
+    if !entry.is_array() {
+        *entry = json!([]);
     }
-    turn["items"].as_array_mut().unwrap()
+    entry.as_array_mut()
 }
 
 /// 返回当前轮次正式时间线的尾部索引（跳过末尾尚未被原生消费落盘的 `pendingSteering: true` 引导条目）。

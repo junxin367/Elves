@@ -565,7 +565,9 @@ pub(super) async fn save_instance_preferences_patch(
     if !expected.is_empty() && revision != expected {
         return Err(ApiError::new(409, "实例偏好已变化，请重新读取后再保存"));
     }
-    let instances = document["instances"].as_object_mut().unwrap();
+    let instances = document["instances"]
+        .as_object_mut()
+        .ok_or_else(|| ApiError::new(422, "实例偏好格式无效，未覆盖原文件"))?;
     let entry = instances
         .entry(instance)
         .or_insert_with(|| json!({}))
@@ -1291,7 +1293,9 @@ pub(super) fn update_claude_api_config_text(
     change_payload: &Value,
 ) -> Result<String, ApiError> {
     let mut document = native_document("claude", text)?;
-    let root = document.as_object_mut().unwrap();
+    let root = document
+        .as_object_mut()
+        .ok_or_else(|| ApiError::new(422, "Claude 配置格式无效，未覆盖原文件"))?;
     let url = change_payload["url"].as_str().unwrap_or_default().trim();
     let key = change_payload["key"].as_str().unwrap_or_default().trim();
     let auth_mode = change_payload["authMode"].as_str().unwrap_or("auth_token");
@@ -1453,7 +1457,7 @@ async fn api_settings_inner(
         ));
     }
 
-    let _serial = permissions::config_write_lock().await;
+    let _serial = permissions::config_lock_for(instance, write).await;
     let directory = &state.controller.state_dir;
     let (text, config_revision) = permissions::read_file(&target.path)?;
     let _document = native_document(&target.backend, &text)?;

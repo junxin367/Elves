@@ -68,8 +68,8 @@ pub(super) async fn antigravity_settings(
     )
     .await?;
 
-    // 读写锁隔离：只读切实例使用共享读锁互不阻塞，写操作使用独占写锁防止读写撕裂。
-    let _serial = permissions::config_lock(write).await;
+    // 按目标实例作用域隔离读写锁：与 permissions / mcp 共用同一把实例锁，只读共享、写独占且跨实例互不阻塞。
+    let _serial = permissions::config_lock_for(instance, write).await;
     let mut updated = false;
 
     if write {

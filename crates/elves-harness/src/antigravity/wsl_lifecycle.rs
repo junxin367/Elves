@@ -27,15 +27,22 @@ pub(crate) const WSL_CMD_TOKEN_ENV: &str = "ELVES_AGY_CMD_TOKEN";
 /// WSL 短命令单行优雅退出包装器（经 `/bin/bash -lc` 在目标登录环境运行，保留 `TZ`、`PATH` 与 `~`）：
 /// - 注入 `AGY_CLI_DISABLE_AUTO_UPDATE=true` 与本次唯一的 `ELVES_AGY_CMD_TOKEN`；
 /// - 使用 `setsid` 让目标命令运行在独立进程组，原样继承 `stdout`/`stderr` 不混入任何杂音；
-/// - 等待主进程结束并记录真实退出码；若无残留活进程立即返回（不额外 sleep）；
+/// - 兼容 BusyBox `grep`（不支持 `-a` 时自动回退 `-Fl`）；
+/// - 等待主进程结束并记录真实退出码；进程组活态判定过滤僵尸态 `Z`/`X` 避免空转，无残留活进程 0 延迟返回；
 /// - 若存在残留同组/同标记活进程，先发 `TERM` 最多等待 2.5s（每 50ms 检查，清空即刻退出），
 ///   仍顽固存活再发 `KILL` 并最多等待 0.5s 确认收敛，最终以主进程真实退出码退出 Linux；
 /// - 统一使用 POSIX 无 `SIG` 前缀信号名（`TERM` / `KILL`），避免在 `/bin/sh` (`dash`) 环境下 `kill -s SIGTERM` 报 `rc=2` 静默失效。
 const WSL_GRACEFUL_WRAPPER_SCRIPT: &str = concat!(
     r#"export AGY_CLI_DISABLE_AUTO_UPDATE=true ELVES_AGY_CMD_TOKEN="$1"; shift; g=0; "#,
+    r#"gf=-Fla; printf x | grep -Fla x >/dev/null 2>&1 || gf=-Fl; "#,
     r#"c(){ local s="$1" q st f a=0; "#,
-    r#"[ "$g" -gt 0 ] && kill -0 -- -"$g" 2>/dev/null && { a=1; [ "$s" != 0 ] && kill -s "$s" -- -"$g" 2>/dev/null || true; }; "#,
-    r#"for f in $(env -u ELVES_AGY_CMD_TOKEN grep -Fla "ELVES_AGY_CMD_TOKEN=$ELVES_AGY_CMD_TOKEN" /proc/[0-9]*/environ 2>/dev/null); do "#,
+    r#"if [ "$g" -gt 0 ] && kill -0 -- -"$g" 2>/dev/null; then "#,
+    r#"for f in /proc/[0-9]*/stat; do q="${f#/proc/}"; q="${q%/stat}"; "#,
+    r#"[ "$q" = "$$" ] || [ "$q" = "$PPID" ] && continue; "#,
+    r#"read -r st < "$f" 2>/dev/null || continue; set -- ${st##*) }; "#,
+    r#"[ "$3" = "$g" ] || continue; case "$1" in Z|X) continue;; esac; "#,
+    r#"a=1; [ "$s" != 0 ] && kill -s "$s" -- -"$g" 2>/dev/null || true; break; done; fi; "#,
+    r#"for f in $(env -u ELVES_AGY_CMD_TOKEN grep "$gf" "ELVES_AGY_CMD_TOKEN=$ELVES_AGY_CMD_TOKEN" /proc/[0-9]*/environ 2>/dev/null); do "#,
     r#"q="${f#/proc/}"; q="${q%/environ}"; [ "$q" = "$$" ] || [ "$q" = "$PPID" ] && continue; "#,
     r#"read -r st < "/proc/$q/stat" 2>/dev/null || continue; st="${st##*) }"; case "$st" in Z*|X*) continue;; esac; "#,
     r#"a=1; [ "$s" != 0 ] && kill -s "$s" "$q" 2>/dev/null || true; done; return $((1-a)); }; "#,
@@ -48,12 +55,13 @@ const WSL_GRACEFUL_WRAPPER_SCRIPT: &str = concat!(
 
 /// WSL 按专属环境变量精准清理单行脚本（`/bin/sh -c`，不依赖 Python，绝不误杀无关进程）：
 /// - 参数 `$1` 为环境变量名（如 `ELVES_AGY_CMD_TOKEN` 或 `ELVES_ACP_CONN_ID`），`$2` 为唯一值；
+/// - 兼容 BusyBox `grep`（不支持 `-a` 时自动回退 `-Fl`）；
 /// - 先对匹配到的非僵尸活进程（及其作为组长的进程组）发 POSIX `TERM`（严禁使用 `SIGTERM`，Ubuntu/Debian `dash` 下 `kill -s SIGTERM` 会报 `rc=2` 静默失效），最多等 1.5s；
 /// - 仍存活则发 POSIX `KILL` 并最多等 0.5s 确认离开活态。
 const WSL_ENV_CLEANUP_SCRIPT: &str = concat!(
-    r#"_k="$1"; _v="$2"; "#,
+    r#"_k="$1"; _v="$2"; _gf=-Fla; printf x | grep -Fla x >/dev/null 2>&1 || _gf=-Fl; "#,
     r#"c(){ _s="$1"; _a=0; "#,
-    r#"for _f in $(grep -Fla "$_k=$_v" /proc/[0-9]*/environ 2>/dev/null); do "#,
+    r#"for _f in $(grep "$_gf" "$_k=$_v" /proc/[0-9]*/environ 2>/dev/null); do "#,
     r#"_q="${_f#/proc/}"; _q="${_q%/environ}"; [ "$_q" = "$$" ] || [ "$_q" = "$PPID" ] && continue; "#,
     r#"read -r _st < "/proc/$_q/stat" 2>/dev/null || continue; set -- ${_st##*) }; case "$1" in Z|X) continue;; esac; "#,
     r#"_a=1; if [ "$_s" != 0 ]; then [ "$3" = "$_q" ] && kill -s "$_s" -- -"$_q" 2>/dev/null || true; kill -s "$_s" "$_q" 2>/dev/null || true; fi; "#,
@@ -63,6 +71,8 @@ const WSL_ENV_CLEANUP_SCRIPT: &str = concat!(
 );
 
 const WSL_CLEANUP_COMMAND_TIMEOUT: Duration = Duration::from_secs(4);
+const WSL_SYNC_CLEANUP_FALLBACK_TIMEOUT: Duration = Duration::from_millis(1200);
+const WSL_SYNC_CHILD_GRACEFUL_WAIT: Duration = Duration::from_millis(300);
 const WSL_CHILD_GRACEFUL_WAIT: Duration = Duration::from_millis(1500);
 const WSL_CHILD_KILL_WAIT: Duration = Duration::from_secs(2);
 const WSL_BACKOFF_BASE: Duration = Duration::from_secs(30);
@@ -771,6 +781,115 @@ impl WslCommandDropGuard {
     }
 }
 
+/// Tokio 运行时关闭或无运行时环境下的同步快速 Linux 侧 token 清理兜底（严格无窗口、有界等待不阻塞退出）。
+fn run_wsl_token_cleanup_sync(distribution: &str, user: &str, token: &str) {
+    if !cfg!(windows)
+        || distribution.is_empty()
+        || user.is_empty()
+        || !valid_env_value(token)
+    {
+        return;
+    }
+    let mut cmd = crate::process::hidden_command("wsl.exe");
+    cmd.args([
+        "--distribution",
+        distribution,
+        "--user",
+        user,
+        "--cd",
+        "~",
+        "--exec",
+        "/bin/sh",
+        "-c",
+        WSL_ENV_CLEANUP_SCRIPT,
+        "--",
+        WSL_CMD_TOKEN_ENV,
+        token,
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null());
+    let Ok(mut cleanup_child) = cmd.spawn() else {
+        return;
+    };
+    let deadline = Instant::now() + WSL_SYNC_CLEANUP_FALLBACK_TIMEOUT;
+    loop {
+        match cleanup_child.try_wait() {
+            Ok(Some(_)) | Err(_) => return,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = cleanup_child.kill();
+                    let _ = cleanup_child.wait();
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
+    }
+}
+
+/// 同步/快速兜底终止子进程与 `OptionalProcessJob`：
+/// 在无 Tokio 运行时或运行时关闭取消后台清理任务时，先快速尝试 Linux 侧 token 清理并短等 `wsl.exe` 自然退出，
+/// 最后再终止 `ProcessJob` 与 `child.start_kill()`，最大程度避免硬杀 `wslhost.exe` 导致 Linux 孤儿残留。
+fn sync_fallback_cleanup_child_and_job(
+    config: &EnvConfig,
+    token: Option<&str>,
+    child: &mut Child,
+    job: OptionalProcessJob,
+    run_linux_cleanup: bool,
+) {
+    if matches!(child.try_wait(), Ok(Some(_))) {
+        drop(job);
+        return;
+    }
+    if run_linux_cleanup
+        && !config.is_local()
+        && let Some(tok) = token.filter(|t| !t.is_empty())
+    {
+        run_wsl_token_cleanup_sync(&config.distribution, &config.user, tok);
+        let wait_deadline = Instant::now() + WSL_SYNC_CHILD_GRACEFUL_WAIT;
+        while Instant::now() < wait_deadline {
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                drop(job);
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    job.terminate();
+    let _ = child.start_kill();
+    drop(job);
+}
+
+/// 包裹交给 `handle.spawn` 的后台异步清理任务：若 Tokio 运行时正在关闭导致该任务未执行完即被取消 Drop，
+/// 由本 Guard 在任务销毁时立即触发同步快速兜底清理，防止 `child` / `job` 绕过清理逻辑泄漏。
+struct SpawnedCleanupFallbackGuard {
+    config: EnvConfig,
+    token: Option<String>,
+    child: Option<Child>,
+    job: Option<OptionalProcessJob>,
+    linux_cleanup_started: bool,
+}
+
+impl Drop for SpawnedCleanupFallbackGuard {
+    fn drop(&mut self) {
+        let Some(mut child) = self.child.take() else {
+            if let Some(job) = self.job.take() {
+                drop(job);
+            }
+            return;
+        };
+        let job = self.job.take().unwrap_or_default();
+        sync_fallback_cleanup_child_and_job(
+            &self.config,
+            self.token.as_deref(),
+            &mut child,
+            job,
+            !self.linux_cleanup_started,
+        );
+    }
+}
+
 impl Drop for WslCommandDropGuard {
     fn drop(&mut self) {
         let Some(mut child) = self.child.take() else {
@@ -784,16 +903,54 @@ impl Drop for WslCommandDropGuard {
         if !self.config.is_local()
             && let Ok(handle) = tokio::runtime::Handle::try_current()
         {
-            let config = self.config.clone();
-            let token = self.token.take();
+            let mut fallback = SpawnedCleanupFallbackGuard {
+                config: self.config.clone(),
+                token: self.token.take(),
+                child: Some(child),
+                job: Some(job),
+                linux_cleanup_started: false,
+            };
             handle.spawn(async move {
-                finalize_child_and_job(&config, token.as_deref(), &mut child, job, true).await;
+                let config = fallback.config.clone();
+                let token = fallback.token.clone();
+                if let Some(tok) = token.as_deref().filter(|t| !t.is_empty())
+                    && let Ok(cmd) =
+                        build_wsl_token_cleanup_command(&config.distribution, &config.user, tok)
+                {
+                    fallback.linux_cleanup_started = true;
+                    run_wsl_cleanup_command(cmd).await;
+                }
+                let exited = if let Some(child_ref) = fallback.child.as_mut() {
+                    tokio::time::timeout(WSL_CHILD_GRACEFUL_WAIT, child_ref.wait())
+                        .await
+                        .is_ok()
+                } else {
+                    true
+                };
+                if exited {
+                    fallback.child.take();
+                    if let Some(job) = fallback.job.take() {
+                        drop(job);
+                    }
+                    return;
+                }
+                if let Some(mut child) = fallback.child.take() {
+                    let job = fallback.job.take().unwrap_or_default();
+                    job.terminate();
+                    let _ = child.start_kill();
+                    let _ = tokio::time::timeout(WSL_CHILD_KILL_WAIT, child.wait()).await;
+                    drop(job);
+                }
             });
             return;
         }
-        job.terminate();
-        let _ = child.start_kill();
-        drop(job);
+        sync_fallback_cleanup_child_and_job(
+            &self.config,
+            self.token.as_deref(),
+            &mut child,
+            job,
+            true,
+        );
     }
 }
 
@@ -1123,6 +1280,29 @@ mod tests {
     fn wsl_command_drop_guard_is_send() {
         fn assert_send<T: Send>() {}
         assert_send::<WslCommandDropGuard>();
+        assert_send::<SpawnedCleanupFallbackGuard>();
+    }
+
+    #[test]
+    fn wrapper_and_cleanup_scripts_fallback_for_busybox_grep_and_ignore_zombies() {
+        assert!(
+            WSL_GRACEFUL_WRAPPER_SCRIPT.contains("gf=-Fla; printf x | grep -Fla x")
+                && WSL_GRACEFUL_WRAPPER_SCRIPT.contains("|| gf=-Fl;")
+                && WSL_GRACEFUL_WRAPPER_SCRIPT.contains(r#"grep "$gf""#),
+            "WSL_GRACEFUL_WRAPPER_SCRIPT 须兼容不支持 -a 的 BusyBox grep"
+        );
+        assert!(
+            WSL_GRACEFUL_WRAPPER_SCRIPT.contains("/proc/[0-9]*/stat")
+                && WSL_GRACEFUL_WRAPPER_SCRIPT.contains(r#"[ "$3" = "$g" ]"#)
+                && WSL_GRACEFUL_WRAPPER_SCRIPT.contains("case \"$1\" in Z|X) continue;; esac;"),
+            "WSL_GRACEFUL_WRAPPER_SCRIPT 须按 /proc/*/stat 过滤同进程组僵尸态 Z/X 避免空转"
+        );
+        assert!(
+            WSL_ENV_CLEANUP_SCRIPT.contains("_gf=-Fla; printf x | grep -Fla x")
+                && WSL_ENV_CLEANUP_SCRIPT.contains("|| _gf=-Fl;")
+                && WSL_ENV_CLEANUP_SCRIPT.contains(r#"grep "$_gf""#),
+            "WSL_ENV_CLEANUP_SCRIPT 须兼容不支持 -a 的 BusyBox grep"
+        );
     }
 
     #[test]

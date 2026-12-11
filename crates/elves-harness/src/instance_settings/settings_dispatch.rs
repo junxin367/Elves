@@ -225,7 +225,22 @@ async fn execute_codex_claude_settings(
     let model_settings =
         target.installed && matches!(section, "general" | "models") && !adapter_read_only;
     let directory = &state.controller.state_dir;
-    let mutates_config = matches!(operation, "save" | "resetMemories");
+    let mut updated = false;
+    if operation == "resetMemories" {
+        if target.backend != "codex" || section != "general" || instance != "codex:local" {
+            return Err(ApiError::new(400, "当前实例不支持删除 Codex 记忆"));
+        }
+        // 通过独立 Codex CLI app-server 的 memory/reset 清空本地记忆，不桥接 Codex App；
+        // 纯外部 RPC 调用不修改配置文件，严禁占用配置写锁临界区。
+        state
+            .controller
+            .engines
+            .harness
+            .reset_memories(authorization)
+            .await
+            .map_err(crate::authorization_error)?;
+        updated = true;
+    }
     let mut metadata = probe_codex_claude_metadata(
         state,
         target,
@@ -239,26 +254,12 @@ async fn execute_codex_claude_settings(
     )
     .await?;
 
-    // 读写锁隔离：只读切实例持有共享读锁（并发互不排队且避免与并发保存产生撕裂快照），
-    // save / resetMemories 写操作持有独占写锁。
-    let _serial = permissions::config_lock(mutates_config).await;
-    let (mut text, mut revision) = permissions::read_file(&target.path)?;
-    let mut document = native_document(&target.backend, &text)?;
-    let mut updated = false;
-    if operation == "resetMemories" {
-        if target.backend != "codex" || section != "general" || instance != "codex:local" {
-            return Err(ApiError::new(400, "当前实例不支持删除 Codex 记忆"));
-        }
-        // 通过独立 Codex CLI app-server 的 memory/reset 清空本地记忆，不桥接 Codex App。
-        state
-            .controller
-            .engines
-            .harness
-            .reset_memories(authorization)
-            .await
-            .map_err(crate::authorization_error)?;
-        updated = true;
-    } else if operation == "save" {
+    // 按目标实例作用域隔离配置写锁：仅包裹配置文件与偏好写入，不阻塞其他实例与本机 Skills/MCP；
+    // 纯外部 RPC 探测（resetMemories / 刷新 model_catalog / connection_view）一律移出写锁临界区。
+    if operation == "save" {
+        let _write_serial = permissions::config_lock_for(instance, true).await;
+        let (text, revision) = permissions::read_file(&target.path)?;
+        let document = native_document(&target.backend, &text)?;
         apply_codex_claude_save(
             state,
             target,
@@ -284,35 +285,45 @@ async fn execute_codex_claude_settings(
     {
         metadata.catalog = Some(model_catalog(state, instance, authorization, true).await?);
     }
-    if updated {
-        let (t, r) = permissions::read_file(&target.path)?;
-        document = native_document(&target.backend, &t)?;
-        text = t;
-        revision = r;
+
+    // 写锁已释放：以按实例隔离的共享读锁读取一致的配置文件与偏好快照并拼装视图，读完即刻放锁。
+    let (mut response, document, preference_entry) = {
+        let _read_serial = permissions::config_lock_for(instance, false).await;
+        let (text, revision) = permissions::read_file(&target.path)?;
+        let document = native_document(&target.backend, &text)?;
+        let (response, preference_entry) = build_codex_claude_response_locked(
+            state,
+            target,
+            directory,
+            instance,
+            section,
+            &document,
+            &revision,
+            &metadata.capabilities,
+            &metadata.native_features,
+            &metadata.capability_error,
+            metadata.catalog,
+            adapter_read_only,
+            model_settings,
+            updated,
+        )?;
+        (response, document, preference_entry)
+    };
+    if target.installed && section == "general" {
+        response["connection"] = api_config::connection_view(
+            state,
+            instance,
+            target,
+            &document,
+            &preference_entry,
+            req.can_configure_desktop_api,
+            adapter_read_only,
+            req.allow_account_probe,
+            force_reload,
+            false,
+        )
+        .await;
     }
-    let _ = &text;
-    let mut response = build_codex_claude_response_locked(
-        state,
-        target,
-        directory,
-        instance,
-        section,
-        &document,
-        &revision,
-        &metadata.capabilities,
-        &metadata.native_features,
-        &metadata.capability_error,
-        metadata.catalog,
-        adapter_read_only,
-        model_settings,
-        req.can_configure_desktop_api,
-        req.allow_account_probe,
-        force_reload,
-        updated,
-        authorization,
-    )
-    .await?;
-    drop(_serial);
     if let Some(probed) = metadata.probed_runtime {
         response["runtime"] =
             runtime::build_runtime_view(state, target, environment, instance, probed, 0).await;
@@ -1273,7 +1284,7 @@ fn build_codex_claude_cache_and_compaction_rows(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn build_codex_claude_response_locked(
+fn build_codex_claude_response_locked(
     state: &WebState,
     target: &ConfigFile,
     directory: &Path,
@@ -1287,13 +1298,10 @@ async fn build_codex_claude_response_locked(
     catalog: Option<Value>,
     adapter_read_only: bool,
     model_settings: bool,
-    can_configure_desktop_api: bool,
-    allow_account_probe: bool,
-    force_reload: bool,
     updated: bool,
-    authorization: &HarnessAuthorization,
-) -> Result<Value, ApiError> {
+) -> Result<(Value, Value), ApiError> {
     let (preference, preference_revision) = preferences(directory)?;
+    let preference_entry = preference["instances"][instance].clone();
     let mut values = match section {
         "general" => general_view(&target.backend, document)?,
         "models" => json!({
@@ -1308,9 +1316,7 @@ async fn build_codex_claude_response_locked(
         values["ultraReasoningEnabled"] = json!(ultra_enabled(directory, instance)?);
     }
     if model_settings {
-        values["hiddenModelIds"] = json!(hidden_model_ids(
-            &preference["instances"][instance]["hiddenModelIds"]
-        )?);
+        values["hiddenModelIds"] = json!(hidden_model_ids(&preference_entry["hiddenModelIds"])?);
     }
     let mut extra_settings = if target.installed {
         options::append_view(
@@ -1331,7 +1337,7 @@ async fn build_codex_claude_response_locked(
         extra_settings = build_codex_claude_cache_and_compaction_rows(
             target,
             document,
-            &preference["instances"][instance],
+            &preference_entry,
             catalog.as_ref(),
             adapter_read_only,
             &mut values,
@@ -1345,29 +1351,6 @@ async fn build_codex_claude_response_locked(
     } else {
         None
     };
-    let connection = if target.installed && section == "general" {
-        Some(
-            api_config::connection_view(
-                state,
-                instance,
-                target,
-                document,
-                &preference["instances"][instance],
-                can_configure_desktop_api,
-                adapter_read_only,
-                allow_account_probe,
-                force_reload,
-                false,
-            )
-            .await,
-        )
-    } else {
-        None
-    };
-    authorization
-        .check()
-        .await
-        .map_err(crate::authorization_error)?;
     let (settings_epoch, instance_revision) =
         state.controller.engines.shared_settings.instance_version();
     let mut response = json!({
@@ -1385,9 +1368,6 @@ async fn build_codex_claude_response_locked(
     if let Some(ws) = websocket_view {
         response["websocket"] = ws;
     }
-    if let Some(conn) = connection {
-        response["connection"] = conn;
-    }
     if let Some(mut catalog) = catalog {
         // 统一按同一锁视角下的当前原生配置与实例偏好叠加可见性标记，保证 settings.hiddenModelIds 与 models 一致。
         if target.backend == "claude" {
@@ -1403,7 +1383,7 @@ async fn build_codex_claude_response_locked(
         }
         response["models"] = catalog["data"].clone();
     }
-    Ok(response)
+    Ok((response, preference_entry))
 }
 
 async fn load_codex_claude_extension_inventory(
@@ -1459,8 +1439,11 @@ async fn load_codex_claude_extension_inventory(
             "由所选实例的 Claude CLI 返回；开关保存到该实例的 skillOverrides。"
         });
     } else if target.backend == "claude" && section == "mcp" {
-        inventory =
-            claude_mcp(state, target.claude_config.as_ref().unwrap(), authorization).await?;
+        let claude_config = target
+            .claude_config
+            .as_ref()
+            .ok_or_else(|| ApiError::new(409, "未检测到 Claude 实例运行配置"))?;
+        inventory = claude_mcp(state, claude_config, authorization).await?;
     }
     Ok(inventory)
 }

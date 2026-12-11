@@ -1223,12 +1223,13 @@ impl SideThread {
                         if !item["summary"].is_array() {
                             item["summary"] = json!([]);
                         }
-                        let summary = item["summary"].as_array_mut().unwrap();
-                        while summary.len() <= index {
-                            summary.push(json!(""));
+                        if let Some(summary) = item["summary"].as_array_mut() {
+                            while summary.len() <= index {
+                                summary.push(json!(""));
+                            }
+                            summary[index] =
+                                json!(format!("{}{delta}", summary[index].as_str().unwrap_or("")));
                         }
-                        summary[index] =
-                            json!(format!("{}{delta}", summary[index].as_str().unwrap_or("")));
                     }
                 }
                 if let Some(id) = params["turnId"].as_str() {
@@ -1804,12 +1805,17 @@ impl CodexHarness {
 
     pub(super) async fn side_command(
         &self,
-        action: &str,
+        action: crate::action::CommandAction,
         payload: &Value,
         authorization: &HarnessAuthorization,
     ) -> anyhow::Result<Value> {
+        use crate::action::CommandAction;
+
         let id = required(payload, "threadId")?;
-        if matches!(action, "markRead" | "closeSideThread") {
+        if matches!(
+            action,
+            CommandAction::MarkRead | CommandAction::CloseSideThread
+        ) {
             let permit = authorization.prepare_dispatch().await?;
             let mut projection = self.projection.write().await;
             let side = projection
@@ -1817,15 +1823,16 @@ impl CodexHarness {
                 .threads
                 .get(id)
                 .ok_or_else(|| error(409, "此会话不是服务创建的侧边会话"))?;
-            if action == "markRead" {
+            if action == CommandAction::MarkRead {
                 if side.closed {
                     return Err(error(410, "侧边会话已关闭，内容已释放"));
                 }
                 let parent = side.parent.clone();
                 // 已读只修改当前保留正文的标记，不依赖已过期的引擎连接，也不恢复临时会话。
                 return permit.commit(|| {
-                    let side = projection.sides.threads.get_mut(id).unwrap();
-                    if side.unread {
+                    if let Some(side) = projection.sides.threads.get_mut(id)
+                        && side.unread
+                    {
                         side.unread = false;
                         projection.side_changed(id);
                         projection.priority_runtime_changed();
@@ -1851,12 +1858,12 @@ impl CodexHarness {
             }
         }
         let generation = self.side_generation(id).await?;
+        // 穷尽匹配全部 CommandAction（禁止 `_ =>` 通配臂），新增写动作时强制显式决定临时侧边是否支持。
         match action {
-            "send" => self.send_side(id, payload, authorization).await,
-            "retryTurn" => self.retry_side(id, payload, authorization).await,
-            "rename" => self.rename_side(id, payload, authorization).await,
-            "removeQueued" | "pauseQueued" | "resumeQueued" | "reorderQueued"
-            | "beginQueuedEdit" | "editQueued" | "cancelQueuedEdit" | "dismissQueuedEdit" => {
+            CommandAction::Send => self.send_side(id, payload, authorization).await,
+            CommandAction::RetryTurn => self.retry_side(id, payload, authorization).await,
+            CommandAction::Rename => self.rename_side(id, payload, authorization).await,
+            CommandAction::Queue(queue_action) => {
                 if self
                     .projection
                     .read()
@@ -1868,14 +1875,19 @@ impl CodexHarness {
                 {
                     return Err(error(409, "此侧边会话正在关闭，不能修改队列"));
                 }
-                self.edit_queue(id, action, payload, authorization).await
+                self.edit_queue(id, queue_action.as_str(), payload, authorization)
+                    .await
             }
-            "steerQueued" => {
+            CommandAction::SteerQueued => {
                 let message_id = required(payload, "messageId")?;
-                let message = self.projection.read().await.sides.threads[id]
-                    .queue
-                    .queues
+                let message = self
+                    .projection
+                    .read()
+                    .await
+                    .sides
+                    .threads
                     .get(id)
+                    .and_then(|side| side.queue.queues.get(id))
                     .and_then(|queue| queue.iter().find(|message| message.id == message_id))
                     .cloned()
                     .ok_or_else(|| error(409, "队列消息已变化"))?;
@@ -1886,11 +1898,21 @@ impl CodexHarness {
                 self.dispatch_side_queued(id, &message, authorization, true)
                     .await?;
                 let mut response = self.queue(id).await;
-                if let Some((_, receipt)) = self.projection.read().await.sides.threads[id].sent.get(
-                    message.payload["clientUserMessageId"]
-                        .as_str()
-                        .unwrap_or(""),
-                ) {
+                if let Some((_, receipt)) = self
+                    .projection
+                    .read()
+                    .await
+                    .sides
+                    .threads
+                    .get(id)
+                    .and_then(|side| {
+                        side.sent.get(
+                            message.payload["clientUserMessageId"]
+                                .as_str()
+                                .unwrap_or(""),
+                        )
+                    })
+                {
                     for key in ["turnId", "nativeBridge", "executionTransport"] {
                         if let Some(value) = receipt.get(key) {
                             response[key] = value.clone();
@@ -1903,12 +1925,16 @@ impl CodexHarness {
                 response["clientUserMessageId"] = message.payload["clientUserMessageId"].clone();
                 Ok(response)
             }
-            "stop" | "closeSideThread" => {
+            CommandAction::Stop | CommandAction::CloseSideThread => {
                 // 用户主动停止只结束当前任务；尚未派发的侧边消息保持暂停，不能被迟到完成事件自动续发。
                 let permit = authorization.prepare_dispatch().await?;
                 let mut projection = self.projection.write().await;
                 permit.commit(|| {
-                    let side = projection.sides.threads.get_mut(id).unwrap();
+                    let side = projection
+                        .sides
+                        .threads
+                        .get_mut(id)
+                        .ok_or_else(|| error(410, "侧边会话已过期，不能恢复或重新执行"))?;
                     side.queue.pause_queue(id, "消息已暂停");
                     side.queue_revision += 1;
                     projection.side_changed(id);
@@ -1916,15 +1942,10 @@ impl CodexHarness {
                 })?;
                 drop(projection);
                 let active = self.projection.read().await.active.get(id).cloned();
-                if action == "closeSideThread" {
-                    self.projection
-                        .write()
-                        .await
-                        .sides
-                        .threads
-                        .get_mut(id)
-                        .unwrap()
-                        .closing = true;
+                if action == CommandAction::CloseSideThread
+                    && let Some(side) = self.projection.write().await.sides.threads.get_mut(id)
+                {
+                    side.closing = true;
                 }
                 if let Some(turn) = active {
                     self.runtime
@@ -1936,7 +1957,7 @@ impl CodexHarness {
                         )
                         .await?;
                 }
-                if action == "closeSideThread" {
+                if action == CommandAction::CloseSideThread {
                     let response = self
                         .runtime
                         .request_in_generation(
@@ -1962,14 +1983,32 @@ impl CodexHarness {
                 }
                 Ok(json!({"ok":true,"threadId":id}))
             }
-            "approve" | "answer" => {
+            CommandAction::Approve | CommandAction::Answer => {
                 if payload["method"] == "remote/requestUserInputAsync" {
                     return self.answer_side_async(id, payload, authorization).await;
                 }
-                self.respond(id, action, payload, authorization).await
+                self.respond(id, action.as_str(), payload, authorization)
+                    .await
             }
-            "compact" => self.compact(id, authorization).await,
-            _ => Err(error(409, "此操作不适用于临时侧边会话")),
+            CommandAction::Compact => self.compact(id, authorization).await,
+            CommandAction::EditMessage
+            | CommandAction::SetGoal
+            | CommandAction::UpdateGoal
+            | CommandAction::Create
+            | CommandAction::ForkThread
+            | CommandAction::DeleteThread
+            | CommandAction::WarmSession
+            | CommandAction::CreateSideThread
+            | CommandAction::MarkRead
+            | CommandAction::PinThread
+            | CommandAction::PinProject
+            | CommandAction::Sort
+            | CommandAction::SetPermissions
+            | CommandAction::SetFast
+            | CommandAction::StopBackgroundTask
+            | CommandAction::ReleaseExternalHolders => {
+                Err(error(409, "此操作不适用于临时侧边会话"))
+            }
         }
     }
 
@@ -2262,8 +2301,10 @@ impl CodexHarness {
                 .or_else(|| active.clone());
             let mut message = Queued::new(payload.clone(), authorization);
             // Fast 在实际派发时读取当前会话档位；队列本身不冻结模型、思考深度或 Fast。
-            for key in ["model", "reasoningEffort", "serviceTier"] {
-                message.payload.as_object_mut().unwrap().remove(key);
+            if let Some(obj) = message.payload.as_object_mut() {
+                for key in ["model", "reasoningEffort", "serviceTier"] {
+                    obj.remove(key);
+                }
             }
             if side
                 .queue
@@ -2396,8 +2437,10 @@ impl CodexHarness {
                 .and_then(|value| value["turnId"].as_str().map(str::to_owned))
                 .or_else(|| live_active.clone());
             let mut message = Queued::new(payload.clone(), authorization);
-            for key in ["model", "reasoningEffort", "serviceTier"] {
-                message.payload.as_object_mut().unwrap().remove(key);
+            if let Some(obj) = message.payload.as_object_mut() {
+                for key in ["model", "reasoningEffort", "serviceTier"] {
+                    obj.remove(key);
+                }
             }
             if side
                 .queue
@@ -2568,7 +2611,9 @@ impl CodexHarness {
                         // 窗口内原轮次刚结束：改走 turn/start，并完整补齐模型/深度、继承的原生权限与 Plan/Default 协作模式。
                         active = None;
                         method = "turn/start";
-                        params.as_object_mut().unwrap().remove("expectedTurnId");
+                        if let Some(obj) = params.as_object_mut() {
+                            obj.remove("expectedTurnId");
+                        }
                         for (from, to) in [
                             ("model", "model"),
                             ("reasoningEffort", "effort"),

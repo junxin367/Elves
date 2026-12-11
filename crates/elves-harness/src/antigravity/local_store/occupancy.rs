@@ -960,6 +960,11 @@ if require_exempt_hit:
 print(json.dumps(states))
 "#;
 
+/// 经 `crate::wsl_python::CachedScript` 短 `-c` 引导与 `stdin` 首行 Base64 传输，
+/// 杜绝无超时 `stdin.write_all` 死锁、无界 `wait_with_output()` OOM 与超时残留子进程。
+static WSL_OCCUPANCY_SCRIPT: crate::wsl_python::CachedScript =
+    crate::wsl_python::CachedScript::new("wsl_occupancy.py", WSL_OCCUPANCY_PYTHON_SCRIPT);
+
 /// 带 `require_exempt_hit` 选项的 WSL 占用探测：开启时要求目标会话至少被 1 个允许豁免的自家宿主握持 `.db` 句柄
 /// 且无任何外部占用才返回 `None`（未命中豁免进程则返回 `"unheld"`），供 `delete_permanently` 精确核验子智能体归属。
 pub(crate) async fn wsl_session_occupancy_detailed_with_exempt_mode(
@@ -982,7 +987,6 @@ pub(crate) async fn wsl_session_occupancy_detailed_with_exempt_mode(
     }
     // 用户要求列表显示占用；每批最多 128 个、各不超过 128 字符的 ID，避免超过 Windows 命令行长度，并只扫描一次 /proc。
     // 使用 LOCK_SH（共享锁）探测 presence/<id>.lock：与外部排他锁互斥，并发只读探测之间互不撞锁；不创建锁、不读取正文或凭据，失败保持未知。
-    const SCRIPT: &str = WSL_OCCUPANCY_PYTHON_SCRIPT;
     let exe_basename = executable
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -996,36 +1000,52 @@ pub(crate) async fn wsl_session_occupancy_detailed_with_exempt_mode(
         "requireExemptHit": require_exempt_hit,
     }))
     .ok()?;
-    let mut command = crate::process::hidden_tokio_command("wsl.exe");
-    command
-        .args([
-            "--distribution",
+    let mut command =
+        crate::wsl_python::build_wsl_python_command(&crate::wsl_python::WslPythonCommandOptions {
             distribution,
-            "--user",
             user,
-            "--exec",
-            "python3",
-            "-c",
-            SCRIPT,
-        ])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .kill_on_drop(true);
-    let mut child = command.spawn().ok()?;
-    if let Some(mut stdin) = child.stdin.take() {
-        use tokio::io::AsyncWriteExt;
-        let _ = stdin.write_all(&stdin_json).await;
-        let _ = stdin.shutdown().await;
-    }
-    let Ok(Ok(output)) =
-        tokio::time::timeout(std::time::Duration::from_secs(4), child.wait_with_output()).await
-    else {
+            cd: None,
+            login_shell: false,
+            python_args: &[],
+            script_label: WSL_OCCUPANCY_SCRIPT.label(),
+            capture_stderr: true,
+        });
+    let child = command.spawn().ok()?;
+    let stdin_payload = WSL_OCCUPANCY_SCRIPT.encode_payload(&stdin_json);
+    const MAX_OCCUPANCY_STDOUT_BYTES: usize = 256 * 1024;
+    const MAX_OCCUPANCY_STDERR_BYTES: usize = 4 * 1024;
+    let output = crate::wsl_python::run_child_with_stdin(
+        child,
+        stdin_payload,
+        std::time::Duration::from_secs(4),
+        MAX_OCCUPANCY_STDOUT_BYTES,
+        MAX_OCCUPANCY_STDERR_BYTES,
+    )
+    .await
+    .ok()?;
+    if !output.status.success() {
+        let wsl_err =
+            super::super::wsl_lifecycle::extract_wsl_system_error(&output.stdout, &output.stderr);
+        let stdout_decoded = super::super::wsl_lifecycle::decode_wsl_output(&output.stdout);
+        let stderr_decoded = super::super::wsl_lifecycle::decode_wsl_output(&output.stderr);
+        if wsl_err.is_some()
+            || super::super::wsl_lifecycle::is_wsl_service_resource_error(
+                &stdout_decoded,
+                output.status.code(),
+            )
+            || super::super::wsl_lifecycle::is_wsl_service_resource_error(
+                &stderr_decoded,
+                output.status.code(),
+            )
+        {
+            let detail = wsl_err
+                .or_else(|| (!stderr_decoded.is_empty()).then_some(stderr_decoded))
+                .or_else(|| (!stdout_decoded.is_empty()).then_some(stdout_decoded))
+                .unwrap_or_else(|| format!("wsl.exe 异常退出（{}）", output.status));
+            super::super::wsl_lifecycle::record_wsl_system_failure(distribution, &detail);
+        }
         return None;
-    };
-    output
-        .status
-        .success()
-        .then(|| serde_json::from_slice(&output.stdout).ok())
-        .flatten()
+    }
+    super::super::wsl_lifecycle::record_wsl_success(distribution);
+    serde_json::from_slice(&output.stdout).ok()
 }

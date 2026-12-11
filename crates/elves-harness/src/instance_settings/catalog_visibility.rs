@@ -381,7 +381,9 @@ pub(super) async fn save_preference(
     if revision != expected {
         return Err(ApiError::new(409, "实例偏好已变化，请重新读取后再保存"));
     }
-    let instances = document["instances"].as_object_mut().unwrap();
+    let instances = document["instances"]
+        .as_object_mut()
+        .ok_or_else(|| ApiError::new(422, "实例偏好格式无效，未覆盖原文件"))?;
     let entry = instances.entry(instance).or_insert_with(|| json!({}));
     let entry = entry
         .as_object_mut()

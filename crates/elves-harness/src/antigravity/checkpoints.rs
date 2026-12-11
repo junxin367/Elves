@@ -447,7 +447,9 @@ fn merge_evidence<'a>(
         if !turn["_agyCheckpoints"].is_array() {
             turn["_agyCheckpoints"] = json!([]);
         }
-        let events = turn["_agyCheckpoints"].as_array_mut().unwrap();
+        let Some(events) = turn["_agyCheckpoints"].as_array_mut() else {
+            continue;
+        };
         if let Some(old) = events.iter_mut().find(|i| i["id"] == cp.item["id"]) {
             if replace_checkpoint(old, cp, observed_duration) {
                 changed = true;
@@ -462,7 +464,9 @@ fn merge_evidence<'a>(
                 item["compactionDurationSource"] = json!("calculated");
             }
             events.push(item);
-            on_change(index, events.last().unwrap());
+            if let Some(last) = events.last() {
+                on_change(index, last);
+            }
             changed = true;
         }
     }

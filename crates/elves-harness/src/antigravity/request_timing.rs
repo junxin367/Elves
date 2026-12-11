@@ -230,8 +230,14 @@ struct WslCacheEntry {
 
 #[cfg(windows)]
 static WSL_CACHE: OnceLock<Mutex<HashMap<WslCacheKey, WslCacheEntry>>> = OnceLock::new();
+/// 经 `crate::wsl_python::CachedScript` 短 `-c` 引导与 `stdin` 首行 Base64 传输 17.7 KiB 计时查询脚本，
+/// 规避 Windows `CreateProcessW` 命令行长度限制与并发管道死锁。
 #[cfg(windows)]
-const WSL_REQUEST_TIMING_SCRIPT: &str = include_str!("wsl_request_timing.py");
+static WSL_REQUEST_TIMING_SCRIPT: crate::wsl_python::CachedScript =
+    crate::wsl_python::CachedScript::new(
+        "wsl_request_timing.py",
+        include_str!("wsl_request_timing.py"),
+    );
 
 #[cfg(windows)]
 fn is_unc_path(path: &Path) -> bool {
@@ -676,8 +682,6 @@ async fn read_wsl_paired(
     witnesses: &[Witness],
     current_turn_steps: &HashSet<u64>,
 ) -> Option<PairedSnapshot> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
     if !local_store::valid_native_id(id)
         || !local_store::valid_app_data_dir(&state.dir)
         || !crate::preferences::valid_distribution_name(&config.distribution)
@@ -759,68 +763,52 @@ async fn read_wsl_paired(
     }))
     .ok()?;
 
-    let mut command = crate::process::hidden_tokio_command("wsl.exe");
-    command
-        .args([
-            "--distribution",
-            &config.distribution,
-            "--user",
-            &config.user,
-            "--cd",
-            "~",
-            "--exec",
-            "python3",
-            "-c",
-            WSL_REQUEST_TIMING_SCRIPT,
-        ])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .kill_on_drop(true);
-    let mut child = command.spawn().ok()?;
-    let mut stdin = child.stdin.take()?;
-    let mut stdout = child.stdout.take()?;
-
-    let io_task = async move {
-        let write_fut = async {
-            let _ = stdin.write_all(&payload).await;
-            let _ = stdin.shutdown().await;
-            drop(stdin);
-        };
-        let read_fut = async {
-            let mut out = Vec::new();
-            let mut overflow = false;
-            let mut chunk = [0u8; 4096];
-            const MAX_BYTES: usize = 512 * 1024;
-            loop {
-                let n = stdout.read(&mut chunk).await?;
-                if n == 0 {
-                    break;
-                }
-                let room = MAX_BYTES.saturating_sub(out.len());
-                if room > 0 {
-                    out.extend_from_slice(&chunk[..n.min(room)]);
-                }
-                if n > room {
-                    overflow = true;
-                }
-            }
-            Ok::<_, std::io::Error>((out, overflow))
-        };
-        let (_, read_res) = tokio::join!(write_fut, read_fut);
-        let (out, overflow) = read_res?;
-        let status = child.wait().await?;
-        Ok::<_, std::io::Error>((status, out, overflow))
-    };
-
-    let (status, out_buf, overflow) =
-        match tokio::time::timeout(Duration::from_secs(4), io_task).await {
-            Ok(Ok(res)) => res,
-            _ => return None,
-        };
-    if overflow || !status.success() {
+    let mut command =
+        crate::wsl_python::build_wsl_python_command(&crate::wsl_python::WslPythonCommandOptions {
+            distribution: &config.distribution,
+            user: &config.user,
+            cd: Some("~"),
+            login_shell: false,
+            python_args: &[],
+            script_label: WSL_REQUEST_TIMING_SCRIPT.label(),
+            capture_stderr: true,
+        });
+    let child = command.spawn().ok()?;
+    let stdin_payload = WSL_REQUEST_TIMING_SCRIPT.encode_payload(&payload);
+    let output = crate::wsl_python::run_child_with_stdin(
+        child,
+        stdin_payload,
+        Duration::from_secs(4),
+        512 * 1024,
+        4 * 1024,
+    )
+    .await
+    .ok()?;
+    if !output.status.success() {
+        let wsl_err =
+            super::wsl_lifecycle::extract_wsl_system_error(&output.stdout, &output.stderr);
+        let stdout_decoded = super::wsl_lifecycle::decode_wsl_output(&output.stdout);
+        let stderr_decoded = super::wsl_lifecycle::decode_wsl_output(&output.stderr);
+        if wsl_err.is_some()
+            || super::wsl_lifecycle::is_wsl_service_resource_error(
+                &stdout_decoded,
+                output.status.code(),
+            )
+            || super::wsl_lifecycle::is_wsl_service_resource_error(
+                &stderr_decoded,
+                output.status.code(),
+            )
+        {
+            let detail = wsl_err
+                .or_else(|| (!stderr_decoded.is_empty()).then_some(stderr_decoded))
+                .or_else(|| (!stdout_decoded.is_empty()).then_some(stdout_decoded))
+                .unwrap_or_else(|| format!("wsl.exe 异常退出（{}）", output.status));
+            super::wsl_lifecycle::record_wsl_system_failure(&config.distribution, &detail);
+        }
         return None;
     }
+    super::wsl_lifecycle::record_wsl_success(&config.distribution);
+    let out_buf = output.stdout;
     let (snapshot, next_hints, next_fps) = parse_wsl_timing_paired(
         &out_buf,
         witnesses,

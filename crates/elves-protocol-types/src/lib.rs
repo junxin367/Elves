@@ -17,6 +17,7 @@ pub use item_ref::{ItemRef, TurnRef, value_status_str};
 pub use public_sanitize::{
     CLAUDE_PUBLIC_UNDERSCORE_ITEM_KEYS, CLAUDE_PUBLIC_UNDERSCORE_TURN_KEYS,
     PROTOCOL_PUBLIC_UNDERSCORE_KEYS, SanitizeProfile, assert_no_leaked_internal_keys,
-    sanitize_public_frame, sanitize_public_item, sanitize_public_request, sanitize_public_turn,
+    sanitize_public_frame, sanitize_public_frame_with_profile, sanitize_public_item,
+    sanitize_public_request, sanitize_public_thread, sanitize_public_turn,
     strip_object_internal_keys,
 };

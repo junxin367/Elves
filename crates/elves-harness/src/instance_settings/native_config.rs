@@ -496,7 +496,9 @@ fn update_claude_native(
     changes: &serde_json::Map<String, Value>,
 ) -> Result<String, ApiError> {
     let mut document = native_document(backend, text)?;
-    let root = document.as_object_mut().unwrap();
+    let root = document
+        .as_object_mut()
+        .ok_or_else(|| ApiError::new(422, "Claude 配置格式无效，未覆盖原文件"))?;
     if (changes.contains_key("autoCompactPercent")
         || changes.contains_key("contextWindow")
         || changes.contains_key("promptCacheTtl")

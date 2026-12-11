@@ -1,15 +1,15 @@
 //! 本机与 WSL 实例原生 MCP 配置文件的统一传输层。
 //!
-//! - 本机 Codex：复用 `permissions::CONFIG_WRITE` + `permissions::read_file` / `save_file`；
+//! - 本机 Codex：复用 `permissions::config_write_lock_for` + `permissions::read_file` / `save_file`；
 //! - 本机 Claude：复用与 `claude_local/trust.rs` 一致的 `.claude.json.lock` 目录锁 + 原子替换；
 //! - 本机 Antigravity：原子读写 `~/.gemini/config/mcp_config.json`；
-//! - WSL Claude 与 WSL Antigravity：共用单一嵌入式 `wsl_mcp_file.py`，经 `hidden_tokio_command("wsl.exe")`
-//!   在目标 WSL 用户内原子读写，保留 Linux `0600` 权限与 `.claude.json.lock`，绝不经 UNC 重建文件。
+//! - WSL Claude 与 WSL Antigravity：共用单一嵌入式 `wsl_mcp_file.py`，经 `crate::wsl_python`
+//!   （短 `-c` 引导 + `stdin` 并发有界管道 + 无窗口 `wsl.exe`）在目标 WSL 用户内原子读写，
+//!   保留 Linux `0600` 权限与 `.claude.json.lock`，绝不经 UNC 重建文件。
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use futures_util::future::join_all;
@@ -31,6 +31,10 @@ const CLAUDE_LOCK_WAIT: Duration = Duration::from_secs(5);
 const WSL_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const WSL_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 const WSL_MAX_STDOUT_BYTES: usize = 4 * 1024 * 1024;
+const WSL_MAX_STDERR_BYTES: usize = 8 * 1024;
+
+static WSL_MCP_FILE_SCRIPT: crate::wsl_python::CachedScript =
+    crate::wsl_python::CachedScript::new("wsl_mcp_file.py", include_str!("wsl_mcp_file.py"));
 
 fn backend_rank(backend: &str) -> u8 {
     match backend {
@@ -375,8 +379,8 @@ pub(crate) async fn write_instance_entry(
     }
     match target.backend.as_str() {
         "codex" => {
-            // 与 permissions / instance_settings 共用 CONFIG_WRITE 互斥锁，避免并发改写 config.toml。
-            let _guard = permissions::config_write_lock().await;
+            // 与 permissions / instance_settings 共用同实例作用域互斥锁，避免并发改写 config.toml 且不阻塞其他实例。
+            let _guard = permissions::config_write_lock_for(&target.id).await;
             let (text, current_rev) = permissions::read_file(&target.local_path)?;
             if current_rev != expected_revision {
                 return Err(McpError::revision_conflict(
@@ -412,8 +416,8 @@ pub(crate) async fn write_instance_entry(
             save_local_claude_json_async(target, id, server, expected_revision, authorization).await
         }
         "antigravity" => {
-            // 与 instance_settings 共用 CONFIG_WRITE 互斥锁，防止并发改写 mcp_config.json。
-            let _guard = permissions::config_write_lock().await;
+            // 与 instance_settings 共用同实例作用域互斥锁，防止并发改写 mcp_config.json 且不阻塞其他实例。
+            let _guard = permissions::config_write_lock_for(&target.id).await;
             let (text, current_rev) = permissions::read_file(&target.local_path)?;
             if current_rev != expected_revision {
                 return Err(McpError::revision_conflict(
@@ -666,24 +670,17 @@ async fn read_wsl_batch(
         return fail_all(McpError::new(400, "WSL 实例环境信息无效"));
     }
 
-    let mut command = crate::process::hidden_tokio_command("wsl.exe");
-    command
-        .args([
-            "--distribution",
-            &distribution,
-            "--user",
-            &user,
-            "--exec",
-            "python3",
-            "-u",
-            "-c",
-            include_str!("wsl_mcp_file.py"),
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-    let mut child = match command.spawn() {
+    let mut command =
+        crate::wsl_python::build_wsl_python_command(&crate::wsl_python::WslPythonCommandOptions {
+            distribution: &distribution,
+            user: &user,
+            cd: None,
+            login_shell: false,
+            python_args: &["-u"],
+            script_label: WSL_MCP_FILE_SCRIPT.label(),
+            capture_stderr: true,
+        });
+    let child = match command.spawn() {
         Ok(c) => c,
         Err(_) => {
             return fail_all(McpError::new(
@@ -710,32 +707,45 @@ async fn read_wsl_batch(
         "op": "readBatch",
         "targets": batch_targets,
     });
-    if let Some(mut stdin) = child.stdin.take() {
-        use tokio::io::AsyncWriteExt;
-        let payload = serde_json::to_vec(&req).unwrap_or_default();
-        let _ = stdin.write_all(&payload).await;
-        drop(stdin);
-    }
-    let output = match tokio::time::timeout(WSL_READ_TIMEOUT, child.wait_with_output()).await {
-        Ok(Ok(out)) => out,
-        Ok(Err(_)) => {
-            return fail_all(McpError::new(
-                503,
-                format!("无法读取 WSL 发行版 {distribution} 配置"),
-            ));
-        }
-        Err(_) => {
+    let stdin_payload =
+        WSL_MCP_FILE_SCRIPT.encode_payload(&serde_json::to_vec(&req).unwrap_or_default());
+    let output = match crate::wsl_python::run_child_with_stdin(
+        child,
+        stdin_payload,
+        WSL_READ_TIMEOUT,
+        WSL_MAX_STDOUT_BYTES,
+        WSL_MAX_STDERR_BYTES,
+    )
+    .await
+    {
+        Ok(out) => out,
+        Err(crate::wsl_python::RunError::Timeout(_)) => {
             return fail_all(McpError::new(
                 504,
                 format!("读取 WSL 发行版 {distribution} 配置超时"),
             ));
         }
+        Err(crate::wsl_python::RunError::StdoutLimitExceeded { .. }) => {
+            return fail_all(McpError::new(
+                503,
+                format!("WSL 发行版 {distribution} 返回的 MCP 配置超出大小上限"),
+            ));
+        }
+        Err(crate::wsl_python::RunError::Io(_)) => {
+            return fail_all(McpError::new(
+                503,
+                format!("无法读取 WSL 发行版 {distribution} 配置"),
+            ));
+        }
     };
-    if !output.status.success() || output.stdout.len() > WSL_MAX_STDOUT_BYTES {
-        return fail_all(McpError::new(
-            503,
-            format!("WSL 发行版 {distribution} 未运行或无法访问配置目录"),
-        ));
+    if !output.status.success() {
+        let diag = crate::wsl_python::summarize_wsl_diagnostic(&output.stderr, &output.stdout);
+        let msg = if diag.is_empty() {
+            format!("WSL 发行版 {distribution} 未运行或无法访问配置目录")
+        } else {
+            format!("WSL 发行版 {distribution} 未运行或无法访问配置目录（{diag}）")
+        };
+        return fail_all(McpError::new(503, msg));
     }
     let response: Value = match serde_json::from_slice(&output.stdout) {
         Ok(val) => val,
@@ -805,24 +815,17 @@ async fn write_wsl_instance(
         _ => return Err(McpError::new(400, "不支持的 WSL MCP 实例类型")),
     };
 
-    let mut command = crate::process::hidden_tokio_command("wsl.exe");
-    command
-        .args([
-            "--distribution",
-            &target.distribution,
-            "--user",
-            &target.user,
-            "--exec",
-            "python3",
-            "-u",
-            "-c",
-            include_str!("wsl_mcp_file.py"),
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-    let mut child = command.spawn().map_err(|_| {
+    let mut command =
+        crate::wsl_python::build_wsl_python_command(&crate::wsl_python::WslPythonCommandOptions {
+            distribution: &target.distribution,
+            user: &target.user,
+            cd: None,
+            login_shell: false,
+            python_args: &["-u"],
+            script_label: WSL_MCP_FILE_SCRIPT.label(),
+            capture_stderr: true,
+        });
+    let child = command.spawn().map_err(|_| {
         McpError::new(
             503,
             format!(
@@ -831,11 +834,6 @@ async fn write_wsl_instance(
             ),
         )
     })?;
-    let input = child
-        .stdin
-        .take()
-        .ok_or_else(|| McpError::new(503, "WSL MCP 写入通道不可用"))?;
-    let (writer, _) = crate::service_transport::spawn_writer(input, WSL_WRITE_TIMEOUT);
     let mut req = json!({
         "op": "write",
         "target": target.backend,
@@ -846,34 +844,38 @@ async fn write_wsl_instance(
     if target.backend == "claude" {
         req["claudeConfigDir"] = json!(target.claude_config_dir_override.as_deref().unwrap_or(""));
     }
-    let bytes = serde_json::to_vec(&req).unwrap_or_default();
-    let unknown = || {
-        McpError::outcome_unknown(format!(
-            "无法确认 {} 的 MCP 保存结果，请重新读取核对",
-            target.label
-        ))
+    let stdin_payload =
+        WSL_MCP_FILE_SCRIPT.encode_payload(&serde_json::to_vec(&req).unwrap_or_default());
+    let unknown = |detail: Option<String>| {
+        let msg = match detail.filter(|d| !d.is_empty()) {
+            Some(d) => format!("无法确认 {} 的 MCP 保存结果，请重新读取核对（{d}）", target.label),
+            None => format!("无法确认 {} 的 MCP 保存结果，请重新读取核对", target.label),
+        };
+        McpError::outcome_unknown(msg)
     };
-    crate::service_transport::guarded_write(&writer, bytes, Some(authorization), WSL_WRITE_TIMEOUT)
-        .await
-        .map_err(|failure| {
-            if failure
-                .downcast_ref::<crate::service_transport::DispatchFailure>()
-                .is_some_and(|f| f.dispatched)
-            {
-                unknown()
-            } else {
-                McpError::from(super::super::authorization_error(failure))
-            }
-        })?;
-    drop(writer);
-    let output = tokio::time::timeout(WSL_WRITE_TIMEOUT, child.wait_with_output())
-        .await
-        .map_err(|_| unknown())?
-        .map_err(|_| unknown())?;
-    if !output.status.success() || output.stdout.len() > WSL_MAX_STDOUT_BYTES {
-        return Err(unknown());
+    let output = match crate::wsl_python::run_child_with_guarded_stdin(
+        child,
+        stdin_payload,
+        authorization,
+        WSL_WRITE_TIMEOUT,
+        WSL_MAX_STDOUT_BYTES,
+        WSL_MAX_STDERR_BYTES,
+    )
+    .await
+    {
+        Ok(out) => out,
+        Err(crate::wsl_python::GuardedRunError::BeforeDispatch(failure)) => {
+            return Err(McpError::from(super::super::authorization_error(failure)));
+        }
+        Err(crate::wsl_python::GuardedRunError::AfterDispatch(err)) => {
+            return Err(unknown(Some(err.to_string())));
+        }
+    };
+    if !output.status.success() {
+        let diag = crate::wsl_python::summarize_wsl_diagnostic(&output.stderr, &output.stdout);
+        return Err(unknown((!diag.is_empty()).then_some(diag)));
     }
-    let response: Value = serde_json::from_slice(&output.stdout).map_err(|_| unknown())?;
+    let response: Value = serde_json::from_slice(&output.stdout).map_err(|_| unknown(None))?;
     if response["ok"] != true {
         let code = response["code"].as_u64().unwrap_or(503) as u16;
         let msg = response["message"]

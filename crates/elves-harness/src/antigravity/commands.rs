@@ -1788,120 +1788,124 @@ impl Antigravity {
                     if !turn["items"].is_array() {
                         turn["items"] = json!([]);
                     }
-                    let items = turn["items"].as_array_mut().unwrap();
-                    // 1) 竞态防护：若后台 handle_session_update 在本分支拿锁前已写入匹配的原生 ask_question 气泡，直接复用，绝不重复追加兜底项。
-                    let already_projected_native_idx = match &pending.kind {
-                        PendingRequestKind::Permission(mapped) => {
-                            let tool_item_id = format!("agy-tool-{}", mapped.tool_call_id);
-                            items.iter().rposition(|item| {
-                                item["id"] == tool_item_id
-                                    && item.get("questionAnswers").is_some_and(Value::is_array)
-                            })
-                        }
-                        PendingRequestKind::Form(_) => (!answer_titles.is_empty())
-                            .then(|| {
-                                items.iter().rposition(|item| {
-                                    item["type"] == "dynamicToolCall"
-                                        && item["source"] == "antigravity"
-                                        && item["tool"] == "ask_question"
-                                        && !item["id"]
-                                            .as_str()
-                                            .is_some_and(|s| s.starts_with("agy-question-reply-"))
-                                        && item
-                                            .get("questionAnswers")
-                                            .and_then(Value::as_array)
-                                            .is_some_and(|existing| {
-                                                projection::extract_question_titles_from_answers(
-                                                    existing,
-                                                ) == answer_titles
-                                            })
-                                })
-                            })
-                            .flatten(),
-                    };
-                    let mut should_persist = false;
-                    let updated_item = if let Some(native_idx) = already_projected_native_idx {
-                        items[native_idx].clone()
-                    } else {
-                        // 2) 仅匹配当前进行中且未绑定答案的 ask_question（优先按题干精准匹配），防止覆写同轮已跳过/失败的旧问答。
-                        let existing_idx = match &pending.kind {
+                    let persisted_update = turn["items"].as_array_mut().map(|items| {
+                        // 1) 竞态防护：若后台 handle_session_update 在本分支拿锁前已写入匹配的原生 ask_question 气泡，直接复用，绝不重复追加兜底项。
+                        let already_projected_native_idx = match &pending.kind {
                             PendingRequestKind::Permission(mapped) => {
                                 let tool_item_id = format!("agy-tool-{}", mapped.tool_call_id);
-                                items.iter().rposition(|item| item["id"] == tool_item_id)
-                            }
-                            PendingRequestKind::Form(_) => {
-                                let title_match = (!answer_titles.is_empty())
-                                    .then(|| {
-                                        items.iter().rposition(|item| {
-                                            item["type"] == "dynamicToolCall"
-                                                && item["source"] == "antigravity"
-                                                && item["tool"] == "ask_question"
-                                                && item["status"] == "inProgress"
-                                                && item.get("questionAnswers").is_none()
-                                                && projection::extract_question_titles_from_args(
-                                                    &item["arguments"],
-                                                ) == answer_titles
-                                        })
-                                    })
-                                    .flatten();
-                                title_match.or_else(|| {
-                                    let open_unscoped: Vec<usize> = items
-                                        .iter()
-                                        .enumerate()
-                                        .filter(|(_, item)| {
-                                            item["type"] == "dynamicToolCall"
-                                                && item["source"] == "antigravity"
-                                                && item["tool"] == "ask_question"
-                                                && item["status"] == "inProgress"
-                                                && item.get("questionAnswers").is_none()
-                                                && projection::extract_question_titles_from_args(
-                                                    &item["arguments"],
-                                                )
-                                                .is_empty()
-                                        })
-                                        .map(|(i, _)| i)
-                                        .collect();
-                                    (open_unscoped.len() == 1).then(|| open_unscoped[0])
+                                items.iter().rposition(|item| {
+                                    item["id"] == tool_item_id
+                                        && item.get("questionAnswers").is_some_and(Value::is_array)
                                 })
                             }
+                            PendingRequestKind::Form(_) => (!answer_titles.is_empty())
+                                .then(|| {
+                                    items.iter().rposition(|item| {
+                                        item["type"] == "dynamicToolCall"
+                                            && item["source"] == "antigravity"
+                                            && item["tool"] == "ask_question"
+                                            && !item["id"]
+                                                .as_str()
+                                                .is_some_and(|s| s.starts_with("agy-question-reply-"))
+                                            && item
+                                                .get("questionAnswers")
+                                                .and_then(Value::as_array)
+                                                .is_some_and(|existing| {
+                                                    projection::extract_question_titles_from_answers(
+                                                        existing,
+                                                    ) == answer_titles
+                                                })
+                                    })
+                                })
+                                .flatten(),
                         };
-                        should_persist = true;
-                        let completed_at = now_ms();
-                        if let Some(item_idx) = existing_idx {
-                            let item = &mut items[item_idx];
-                            item["type"] = json!("dynamicToolCall");
-                            item["source"] = json!("antigravity");
-                            item["tool"] = json!("ask_question");
-                            item["status"] = json!("completed");
-                            item["success"] = json!(true);
-                            if item.get("completedAtMs").is_none() {
-                                item["completedAtMs"] = json!(completed_at);
-                            }
-                            item["questionAnswers"] = json!(answers);
-                            item.clone()
+                        let mut should_persist = false;
+                        let updated_item = if let Some(native_idx) = already_projected_native_idx {
+                            items[native_idx].clone()
                         } else {
-                            let item = json!({
-                                "id": format!("agy-question-reply-{req_id}"),
-                                "type": "dynamicToolCall",
-                                "source": "antigravity",
-                                "tool": "ask_question",
-                                "status": "completed",
-                                "success": true,
-                                "completedAtMs": completed_at,
-                                "questionAnswers": answers,
-                            });
-                            items.push(item.clone());
-                            item
+                            // 2) 仅匹配当前进行中且未绑定答案的 ask_question（优先按题干精准匹配），防止覆写同轮已跳过/失败的旧问答。
+                            let existing_idx = match &pending.kind {
+                                PendingRequestKind::Permission(mapped) => {
+                                    let tool_item_id = format!("agy-tool-{}", mapped.tool_call_id);
+                                    items.iter().rposition(|item| item["id"] == tool_item_id)
+                                }
+                                PendingRequestKind::Form(_) => {
+                                    let title_match = (!answer_titles.is_empty())
+                                        .then(|| {
+                                            items.iter().rposition(|item| {
+                                                item["type"] == "dynamicToolCall"
+                                                    && item["source"] == "antigravity"
+                                                    && item["tool"] == "ask_question"
+                                                    && item["status"] == "inProgress"
+                                                    && item.get("questionAnswers").is_none()
+                                                    && projection::extract_question_titles_from_args(
+                                                        &item["arguments"],
+                                                    ) == answer_titles
+                                            })
+                                        })
+                                        .flatten();
+                                    title_match.or_else(|| {
+                                        let open_unscoped: Vec<usize> = items
+                                            .iter()
+                                            .enumerate()
+                                            .filter(|(_, item)| {
+                                                item["type"] == "dynamicToolCall"
+                                                    && item["source"] == "antigravity"
+                                                    && item["tool"] == "ask_question"
+                                                    && item["status"] == "inProgress"
+                                                    && item.get("questionAnswers").is_none()
+                                                    && projection::extract_question_titles_from_args(
+                                                        &item["arguments"],
+                                                    )
+                                                    .is_empty()
+                                            })
+                                            .map(|(i, _)| i)
+                                            .collect();
+                                        (open_unscoped.len() == 1).then(|| open_unscoped[0])
+                                    })
+                                }
+                            };
+                            should_persist = true;
+                            let completed_at = now_ms();
+                            if let Some(item_idx) = existing_idx {
+                                let item = &mut items[item_idx];
+                                item["type"] = json!("dynamicToolCall");
+                                item["source"] = json!("antigravity");
+                                item["tool"] = json!("ask_question");
+                                item["status"] = json!("completed");
+                                item["success"] = json!(true);
+                                if item.get("completedAtMs").is_none() {
+                                    item["completedAtMs"] = json!(completed_at);
+                                }
+                                item["questionAnswers"] = json!(answers);
+                                item.clone()
+                            } else {
+                                let item = json!({
+                                    "id": format!("agy-question-reply-{req_id}"),
+                                    "type": "dynamicToolCall",
+                                    "source": "antigravity",
+                                    "tool": "ask_question",
+                                    "status": "completed",
+                                    "success": true,
+                                    "completedAtMs": completed_at,
+                                    "questionAnswers": answers,
+                                });
+                                items.push(item.clone());
+                                item
+                            }
+                        };
+                        (should_persist, updated_item)
+                    });
+                    if let Some((should_persist, updated_item)) = persisted_update {
+                        if should_persist
+                            && let Err(err) = self.persist_locked(&mut saved, Some(id)).await
+                        {
+                            eprintln!(
+                                "[elves-harness] antigravity questionAnswers 持久化失败 ({id}): {err}"
+                            );
                         }
-                    };
-                    if should_persist
-                        && let Err(err) = self.persist_locked(&mut saved, Some(id)).await
-                    {
-                        eprintln!(
-                            "[elves-harness] antigravity questionAnswers 持久化失败 ({id}): {err}"
-                        );
+                        emitted = Some((turn_id, sanitize_emitted_item(updated_item)));
                     }
-                    emitted = Some((turn_id, sanitize_emitted_item(updated_item)));
                 }
             }
         }

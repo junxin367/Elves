@@ -199,15 +199,22 @@ impl HarnessController {
                 return Err(ApiError::new(409, "该 Codex 实例的执行接入尚未支持").into());
             }
         }
-        // Antigravity 子代理只允许只读动作：在附件落盘与路径映射之前拦截写请求，避免产生临时文件或返回 409。
-        if antigravity_thread
-            && let Some(id) = thread_id.as_deref()
-            && antigravity::Antigravity::is_subagent_id(id)
+        // Antigravity 与 Claude 子代理只允许只读动作：在附件落盘与路径映射之前拦截写请求，避免产生临时文件或返回 409。
+        if let Some(id) = thread_id.as_deref()
             && !matches!(action_kind, HarnessAction::Read(r) if r.allowed_for_subagent_preflight())
         {
-            return Err(
-                ApiError::new(403, "Antigravity 子代理仅支持只读查看，请返回主会话操作").into(),
-            );
+            if antigravity_thread && antigravity::Antigravity::is_subagent_id(id) {
+                return Err(ApiError::new(
+                    403,
+                    "Antigravity 子代理仅支持只读查看，请返回主会话操作",
+                )
+                .into());
+            }
+            if claude_thread && claude::Claude::is_subagent_id(id) {
+                return Err(
+                    ApiError::new(403, "Claude 子代理仅支持只读查看，请返回主会话操作").into(),
+                );
+            }
         }
         Ok(BackendTarget {
             instance_id,
@@ -652,7 +659,10 @@ impl HarnessController {
                         .command_action(*cmd, payload, authorization)
                         .await
                 }
-                HarnessAction::Read(_) | HarnessAction::Other(_) => {
+                HarnessAction::Read(_) => {
+                    Err(ApiError::new(409, "此只读操作不适用于 Antigravity 会话").into())
+                }
+                HarnessAction::Other(_) => {
                     self.engines
                         .antigravity
                         .command(action_kind.as_str(), payload, authorization)
@@ -811,7 +821,10 @@ impl HarnessController {
                         .command_action(*cmd, payload, authorization)
                         .await
                 }
-                HarnessAction::Read(_) | HarnessAction::Other(_) => {
+                HarnessAction::Read(_) => {
+                    Err(ApiError::new(409, "此只读操作不适用于 Claude 会话").into())
+                }
+                HarnessAction::Other(_) => {
                     self.engines
                         .claude
                         .command(action_kind.as_str(), payload, authorization)

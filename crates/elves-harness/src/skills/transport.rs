@@ -1306,8 +1306,8 @@ pub(crate) async fn write_instance_skill(
         .await;
     }
 
-    // 与 permissions / instance_settings 共用 CONFIG_WRITE 锁，串行化本机配置与目录写入。
-    let _guard = permissions::config_write_lock().await;
+    // 与 permissions / instance_settings / mcp 共用同实例作用域配置写锁，串行化该实例本机配置与目录写入且不阻塞其他实例。
+    let _guard = permissions::config_write_lock_for(&target.id).await;
 
     let target_for_scan = target.clone();
     let hint_for_scan = canonical_hint.cloned();

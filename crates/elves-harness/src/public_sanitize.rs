@@ -11,7 +11,10 @@ pub(crate) use elves_protocol_types::public_sanitize::*;
 mod tests {
     use serde_json::json;
 
-    use super::{SanitizeProfile, assert_no_leaked_internal_keys};
+    use super::{
+        SanitizeProfile, assert_no_leaked_internal_keys, sanitize_public_frame_with_profile,
+        sanitize_public_thread,
+    };
 
     #[test]
     fn assert_guard_allows_composer_draft_offset_and_session_metrics_cost_clears_billing_keys() {
@@ -21,6 +24,31 @@ mod tests {
             }
         });
         assert_no_leaked_internal_keys(&draft_envelope, SanitizeProfile::Strict);
+
+        let mut frame = json!({
+            "method": "turn/completed",
+            "_targetDevice": "dev-1",
+            "params": {
+                "threadId": "claude-1",
+                "turn": {
+                    "id": "t-1",
+                    "_nativeDone": true,
+                    "_stopRequested": true,
+                    "items": [{ "id": "i-1", "_nativePreview": true, "result": { "_secret": 1, "_meta": { "v": 1 } } }]
+                }
+            }
+        });
+        sanitize_public_frame_with_profile(&mut frame, SanitizeProfile::ClaudeCompat);
+        assert_no_leaked_internal_keys(&frame, SanitizeProfile::ClaudeCompat);
+        assert_eq!(frame["params"]["turn"]["_nativeDone"], true);
+        assert!(frame["params"]["turn"].get("_stopRequested").is_none());
+        assert!(frame["params"]["turn"]["items"][0]["result"].get("_secret").is_none());
+        assert_eq!(frame["params"]["turn"]["items"][0]["result"]["_meta"]["v"], 1);
+
+        let mut thread = json!({ "id": "t-1", "_internal": 1, "turns": [] });
+        sanitize_public_thread(&mut thread, SanitizeProfile::Strict);
+        assert_no_leaked_internal_keys(&thread, SanitizeProfile::Strict);
+        assert!(thread.get("_internal").is_none());
 
         let mut metrics = json!({ "source": "codex", "totalTokens": 100 });
         crate::session_metrics_cost::attach(

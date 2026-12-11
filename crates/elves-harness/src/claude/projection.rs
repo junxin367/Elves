@@ -450,7 +450,9 @@ pub(super) fn native_token_usage(messages: &[Value], initialization: &Value) -> 
             result["last"] = json!({"totalTokens":tokens});
             result["messageId"] = id;
             result["source"] = json!("claude-native-compaction");
-            result.as_object_mut().unwrap().remove("usedPercentage");
+            if let Some(obj) = result.as_object_mut() {
+                obj.remove("usedPercentage");
+            }
         }
         return result;
     }
@@ -1935,7 +1937,9 @@ pub(super) fn project_frame(turn: &mut Value, frame: &Value) -> Vec<Value> {
     let mut changes: Vec<Value> = Vec::new();
     if frame["type"] == "assistant" {
         let mut plan_calls = Vec::new();
-        let items = turn["items"].as_array_mut().unwrap();
+        let Some(items) = turn["items"].as_array_mut() else {
+            return changes;
+        };
         let message = frame["message"]["id"].as_str().unwrap_or("assistant");
         for (index, block) in frame["message"]["content"]
             .as_array()
@@ -2029,7 +2033,9 @@ pub(super) fn project_frame(turn: &mut Value, frame: &Value) -> Vec<Value> {
             if block["type"] != "tool_result" {
                 continue;
             }
-            let items = turn["items"].as_array_mut().unwrap();
+            let Some(items) = turn["items"].as_array_mut() else {
+                return changes;
+            };
             if let Some(item) = items.iter_mut().find(|i| i["id"] == block["tool_use_id"]) {
                 let call = item["toolCallAtMs"].as_u64();
                 let result = item["toolResultAtMs"]
@@ -2046,10 +2052,11 @@ pub(super) fn project_frame(turn: &mut Value, frame: &Value) -> Vec<Value> {
                 changes.push(item.clone());
             } else if let Some(item) = tools::observe_plan_result(turn, block, frame) {
                 // 失败的任务清单调用不改变计划，单独显示通用失败卡片保留原生报错。
-                let items = turn["items"].as_array_mut().unwrap();
-                match items.iter_mut().find(|old| old["id"] == item["id"]) {
-                    Some(old) => *old = item.clone(),
-                    None => items.push(item.clone()),
+                if let Some(items) = turn["items"].as_array_mut() {
+                    match items.iter_mut().find(|old| old["id"] == item["id"]) {
+                        Some(old) => *old = item.clone(),
+                        None => items.push(item.clone()),
+                    }
                 }
                 changes.push(item);
             }
@@ -2068,7 +2075,9 @@ pub(super) fn project_frame(turn: &mut Value, frame: &Value) -> Vec<Value> {
                 event["delta"]["text"].as_str()
             };
             if let Some(text) = text {
-                let items = turn["items"].as_array_mut().unwrap();
+                let Some(items) = turn["items"].as_array_mut() else {
+                    return changes;
+                };
                 let index = items.iter().position(|i| i["id"] == id).unwrap_or_else(|| {
                     items.push(if thinking {
                         json!({"id":id,"type":"reasoning","summary":[""],"status":"inProgress"})

@@ -417,7 +417,25 @@ impl HarnessController {
             return json!({"method":"remote/heartbeat","channelEpoch":event["channelEpoch"],
                 "channelSequence":event["channelSequence"]});
         }
-        crate::public_sanitize::sanitize_public_frame(&mut event);
+        let is_claude_event = event["method"]
+            .as_str()
+            .is_some_and(|method| method.starts_with("claude/"))
+            || event
+                .pointer("/params/threadId")
+                .and_then(Value::as_str)
+                .or_else(|| {
+                    event
+                        .pointer("/params/turn/threadId")
+                        .and_then(Value::as_str)
+                })
+                .or_else(|| event.pointer("/params/thread/id").and_then(Value::as_str))
+                .is_some_and(claude::Claude::owns_id);
+        let profile = if is_claude_event {
+            crate::public_sanitize::SanitizeProfile::ClaudeCompat
+        } else {
+            crate::public_sanitize::SanitizeProfile::Strict
+        };
+        crate::public_sanitize::sanitize_public_frame_with_profile(&mut event, profile);
         event
     }
 

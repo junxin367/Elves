@@ -828,27 +828,12 @@ pub(super) fn find_summary_children(
     }
 }
 
-/// WSL 内纯只读批量查询 `conversation_summaries.db` 中归属于 `root_parent_native_id` 的后代子会话树
-/// （单次无窗口 `python3` 调用完成最多 4 层 / 64 条 BFS），彻底避免 Windows 跨 9P 直接打开 WAL SQLite。
-/// 返回 `Some((tree, incomplete))`；命令超时/解析失败返回 `None`。
-pub(super) async fn wsl_find_summary_children(
-    distribution: &str,
-    user: &str,
-    root_parent_native_id: &str,
-) -> Option<(BTreeMap<String, Vec<(String, String, u64)>>, bool)> {
-    use tokio::io::AsyncReadExt;
-
-    if !cfg!(windows)
-        || !valid_native_id(root_parent_native_id)
-        || !super::super::preferences::valid_distribution_name(distribution)
-        || !valid_wsl_username(user)
-    {
-        return None;
-    }
-    if super::wsl_lifecycle::check_wsl_backoff(distribution).is_some() {
-        return None;
-    }
-    const SCRIPT: &str = r#"import collections, json, os, pathlib, re, sqlite3, stat, sys
+/// `wsl_find_summary_children` 经 `crate::wsl_python::CachedScript` 短 `-c` 引导与 `stdin` 首行 Base64 传输，
+/// 规避内联脚本直接塞入 `-c` 与 `.take(MAX_ERR_BYTES)` 后未排空 stderr 引发的管道阻塞。
+static WSL_SUMMARY_CHILDREN_SCRIPT: crate::wsl_python::CachedScript =
+    crate::wsl_python::CachedScript::new(
+        "wsl_summary_children.py",
+        r#"import collections, json, os, pathlib, re, sqlite3, stat, sys
 root_parent = sys.argv[1] if len(sys.argv) > 1 else ""
 ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 PRODUCTS = ("antigravity-cli", "antigravity", "antigravity-ide")
@@ -1006,67 +991,58 @@ finally:
             con.close()
         except Exception:
             pass
-"#;
-    let mut command = crate::process::hidden_tokio_command("wsl.exe");
-    command
-        .args([
-            "--distribution",
+"#,
+    );
+
+static WSL_DISCOVER_SCRIPT: crate::wsl_python::CachedScript =
+    crate::wsl_python::CachedScript::new("wsl_discover.py", include_str!("wsl_discover.py"));
+
+/// WSL 内纯只读批量查询 `conversation_summaries.db` 中归属于 `root_parent_native_id` 的后代子会话树
+/// （单次无窗口 `python3` 调用完成最多 4 层 / 64 条 BFS），彻底避免 Windows 跨 9P 直接打开 WAL SQLite。
+/// 返回 `Some((tree, incomplete))`；命令超时/解析失败返回 `None`。
+pub(super) async fn wsl_find_summary_children(
+    distribution: &str,
+    user: &str,
+    root_parent_native_id: &str,
+) -> Option<(BTreeMap<String, Vec<(String, String, u64)>>, bool)> {
+    if !cfg!(windows)
+        || !valid_native_id(root_parent_native_id)
+        || !super::super::preferences::valid_distribution_name(distribution)
+        || !valid_wsl_username(user)
+    {
+        return None;
+    }
+    if super::wsl_lifecycle::check_wsl_backoff(distribution).is_some() {
+        return None;
+    }
+    let mut command =
+        crate::wsl_python::build_wsl_python_command(&crate::wsl_python::WslPythonCommandOptions {
             distribution,
-            "--user",
             user,
-            "--cd",
-            "~",
-            "--exec",
-            "python3",
-            "-c",
-            SCRIPT,
-            root_parent_native_id,
-        ])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true);
-    let mut child = command.spawn().ok()?;
-    let mut stdout = child.stdout.take()?;
-    let mut stderr = child.stderr.take()?;
-    let read_io = async {
-        let mut out = Vec::new();
-        let mut err_buf = Vec::new();
-        let mut overflow = false;
-        const MAX_BYTES: usize = 512 * 1024;
-        const MAX_ERR_BYTES: usize = 16 * 1024;
-        let read_out = async {
-            let mut chunk = [0u8; 4096];
-            loop {
-                let n = stdout.read(&mut chunk).await?;
-                if n == 0 {
-                    break;
-                }
-                let room = MAX_BYTES.saturating_sub(out.len());
-                if room > 0 {
-                    out.extend_from_slice(&chunk[..n.min(room)]);
-                }
-                if n > room {
-                    overflow = true;
-                }
-            }
-            Ok::<_, std::io::Error>(())
-        };
-        let mut err_reader = (&mut stderr).take(MAX_ERR_BYTES as u64);
-        let (out_res, _err_res) = tokio::join!(read_out, err_reader.read_to_end(&mut err_buf));
-        out_res?;
-        let status = child.wait().await?;
-        Ok::<_, std::io::Error>((status, out, err_buf, overflow))
-    };
-    let (status, out_buf, err_buf, overflow) =
-        match tokio::time::timeout(std::time::Duration::from_secs(4), read_io).await {
-            Ok(Ok(res)) => res,
-            _ => {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-                return None;
-            }
-        };
+            cd: Some("~"),
+            login_shell: false,
+            python_args: &[],
+            script_label: WSL_SUMMARY_CHILDREN_SCRIPT.label(),
+            capture_stderr: true,
+        });
+    // 位置参数追加在 `-c <bootstrap>` 之后，保留 `sys.argv[1] == root_parent_native_id`。
+    command.arg(root_parent_native_id);
+    let child = command.spawn().ok()?;
+    const MAX_BYTES: usize = 512 * 1024;
+    const MAX_ERR_BYTES: usize = 16 * 1024;
+    let stdin_payload = WSL_SUMMARY_CHILDREN_SCRIPT.encode_payload(b"");
+    let output = crate::wsl_python::run_child_with_stdin(
+        child,
+        stdin_payload,
+        std::time::Duration::from_secs(4),
+        MAX_BYTES,
+        MAX_ERR_BYTES,
+    )
+    .await
+    .ok()?;
+    let status = output.status;
+    let out_buf = output.stdout;
+    let err_buf = output.stderr;
     if !status.success() {
         let wsl_err = super::wsl_lifecycle::extract_wsl_system_error(&out_buf, &err_buf);
         let stdout_decoded = super::wsl_lifecycle::decode_wsl_output(&out_buf);
@@ -1093,9 +1069,6 @@ finally:
         return None;
     }
     super::wsl_lifecycle::record_wsl_success(distribution);
-    if overflow {
-        return None;
-    }
     let parsed: Value = serde_json::from_slice(&out_buf).ok()?;
     let obj = parsed.get("children")?.as_object()?;
     let incomplete = parsed["incomplete"].as_bool().unwrap_or(false);
@@ -1148,8 +1121,6 @@ pub(crate) async fn discover_wsl_sessions(
     distribution: &str,
     user: &str,
 ) -> anyhow::Result<DiscoveryOutcome> {
-    use tokio::io::AsyncReadExt;
-
     anyhow::ensure!(cfg!(windows), "WSL Antigravity 实例需要 Windows WSL2");
     anyhow::ensure!(
         super::super::preferences::valid_distribution_name(distribution)
@@ -1162,63 +1133,41 @@ pub(crate) async fn discover_wsl_sessions(
             super::wsl_lifecycle::format_wsl_backoff_error(distribution, remaining, &last_err)
         );
     }
-    const SCRIPT: &str = include_str!("wsl_discover.py");
-    let mut command = crate::process::hidden_tokio_command("wsl.exe");
-    command
-        .args([
-            "--distribution",
+    let mut command =
+        crate::wsl_python::build_wsl_python_command(&crate::wsl_python::WslPythonCommandOptions {
             distribution,
-            "--user",
             user,
-            "--cd",
-            "~",
-            "--exec",
-            "python3",
-            "-c",
-            SCRIPT,
-        ])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true);
-    let mut child = command.spawn()?;
-    let mut stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| anyhow::anyhow!("WSL 只读发现 stdout 不可用"))?;
-    let mut stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| anyhow::anyhow!("WSL 只读发现 stderr 不可用"))?;
-
-    let read_io = async {
-        let mut out_buf = Vec::new();
-        let mut err_buf = Vec::new();
-        let mut out_reader = (&mut stdout).take((MAX_DISCOVERY_STDOUT_BYTES + 1) as u64);
-        let mut err_reader = (&mut stderr).take(MAX_DISCOVERY_STDERR_BYTES as u64);
-        let (out_res, err_res) = tokio::join!(
-            out_reader.read_to_end(&mut out_buf),
-            err_reader.read_to_end(&mut err_buf)
-        );
-        out_res?;
-        err_res?;
-        let status = child.wait().await?;
-        Ok::<_, anyhow::Error>((status, out_buf, err_buf))
+            cd: Some("~"),
+            login_shell: false,
+            python_args: &[],
+            script_label: WSL_DISCOVER_SCRIPT.label(),
+            capture_stderr: true,
+        });
+    let child = command.spawn()?;
+    let stdin_payload = WSL_DISCOVER_SCRIPT.encode_payload(b"");
+    let output = match crate::wsl_python::run_child_with_stdin(
+        child,
+        stdin_payload,
+        std::time::Duration::from_secs(8),
+        MAX_DISCOVERY_STDOUT_BYTES,
+        MAX_DISCOVERY_STDERR_BYTES,
+    )
+    .await
+    {
+        Ok(out) => out,
+        Err(crate::wsl_python::RunError::Timeout(_)) => {
+            anyhow::bail!("WSL Antigravity 只读会话发现超时");
+        }
+        Err(crate::wsl_python::RunError::StdoutLimitExceeded { .. }) => {
+            anyhow::bail!("WSL Antigravity 只读会话发现输出超过 4 MiB 上限");
+        }
+        Err(crate::wsl_python::RunError::Io(err)) => {
+            return Err(err.into());
+        }
     };
-    let (status, out_buf, err_buf) =
-        match tokio::time::timeout(std::time::Duration::from_secs(8), read_io).await {
-            Ok(Ok(res)) => res,
-            Ok(Err(err)) => {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-                return Err(err);
-            }
-            Err(_) => {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-                anyhow::bail!("WSL Antigravity 只读会话发现超时");
-            }
-        };
+    let status = output.status;
+    let out_buf = output.stdout;
+    let err_buf = output.stderr;
     if !status.success() {
         let wsl_err = super::wsl_lifecycle::extract_wsl_system_error(&out_buf, &err_buf);
         let stderr_text = super::wsl_lifecycle::decode_wsl_output(&err_buf);
@@ -1238,9 +1187,6 @@ pub(crate) async fn discover_wsl_sessions(
         anyhow::bail!("WSL Antigravity 只读会话发现失败：{detail}");
     }
     super::wsl_lifecycle::record_wsl_success(distribution);
-    if out_buf.len() > MAX_DISCOVERY_STDOUT_BYTES {
-        anyhow::bail!("WSL Antigravity 只读会话发现输出超过 4 MiB 上限");
-    }
     let parsed: Value = serde_json::from_slice(&out_buf)?;
     let raw_rows: Vec<Value> = parsed["sessions"].as_array().cloned().unwrap_or_default();
     let errors: Vec<String> = parsed["errors"]
