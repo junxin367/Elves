@@ -16,7 +16,8 @@ use serde_json::Value;
 use crate::blob_codec::DEFAULT_DEFER_OUTPUT_BYTES;
 use crate::schema::{SCHEMA_VERSION, with_savepoint};
 use crate::token_ledger::{
-    CoverageStatus, TokenLedgerEntry, mark_branch_inactive, upsert_token_entry,
+    CoverageStatus, TokenLedgerEntry, mark_branch_inactive, record_missing_usage_gap,
+    upsert_token_entry,
 };
 use crate::turn_store::{
     SessionMeta, UpsertTurnOptions, prune_turns_from, upsert_session_meta, upsert_turn,
@@ -24,6 +25,8 @@ use crate::turn_store::{
 
 /// 旧格式顶层会话级粗粒度兜底账本条目 ID。
 const LEGACY_SESSION_USAGE_ENTRY_ID: &str = "legacy-session-usage";
+/// 旧格式顶层会话级覆盖缺口条目 ID（存在顶层不完整标记时阻断聚合投影输出伪 `Complete`）。
+const LEGACY_SESSION_USAGE_GAP_ENTRY_ID: &str = "legacy-session-usage-gap";
 
 /// 旧版 `{id}.json` 惰性兼容导入结果报告。
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -198,10 +201,35 @@ pub fn import_legacy_session_json_with_threshold(
                 meta.updated_at_ms,
                 true,
                 session_usage,
+                false,
             )
         {
             upsert_token_entry(tx, &entry)?;
             imported_token_entries += 1;
+        }
+
+        // 顶层存在不完整覆盖标记（如 Antigravity `_agyUsageIncomplete` 或 `totalIncomplete`）时，
+        // 显式记录会话级缺失 usage 缺口，严格阻断聚合投影输出伪 `Complete`；补齐重导时仅清理活跃缺口。
+        let session_incomplete = legacy_json
+            .get("_agyUsageIncomplete")
+            .or_else(|| legacy_json.get("totalIncomplete"))
+            .or_else(|| legacy_json.get("usageIncomplete"))
+            .and_then(Value::as_bool)
+            == Some(true);
+        if session_incomplete {
+            record_missing_usage_gap(
+                tx,
+                &meta.session_id,
+                LEGACY_SESSION_USAGE_GAP_ENTRY_ID,
+                None,
+                &format!("legacy:{}:incomplete", meta.backend),
+                fallback_model,
+                meta.updated_at_ms,
+                true,
+            )?;
+            imported_token_entries += 1;
+        } else {
+            delete_token_entry(tx, &meta.session_id, LEGACY_SESSION_USAGE_GAP_ENTRY_ID)?;
         }
 
         // 最终回写精确的 `turn_count` 与 `legacy_source_mtime_ms`。
@@ -230,12 +258,15 @@ pub fn import_legacy_session_json_with_threshold(
 /// 同步单轮 Token 账本：
 /// - 单轮内优先采用细粒度 `_metricsRequests` / `spentRequests`，命中时不再写入粗粒度 `legacy-turn-{seq}-usage`，
 ///   彻底避免同轮 2x 双算；
+/// - 粗粒度轮次用量依次识别 `usage`、`tokenUsage` 与 Antigravity 真实生产字段 `_acpUsage`；
+/// - 若轮次携带 `_agyUsageIncomplete == true`（或 `usageIncomplete == true`），显式写入独立缺口条目
+///   `legacy-turn-{seq}-usage-gap`，在保留已观测真实消费的同时严格阻断聚合投影输出伪 `Complete`；
 /// - 同轮重导口径从粗粒度升级为细粒度时，仅删除当前活跃（`active_branch != 0`）的粗粒度合成行，
 ///   绝不物理删除 `active_branch == 0` 的已退役历史消费记录；
 /// - 同轮重导口径从细粒度退回粗粒度时，保留既有活跃细粒度真实请求明细，避免叠加双算与伪造覆盖；
-/// - 当该 `turn_seq` 被新轮替换（无论新轮是粗粒度、细粒度还是无 usage）或写入新粗粒度行前库中已存在
-///   不同轮 / `active_branch == 0` 的同名行时，一律先归档改名释放共享主键 `legacy-turn-{seq}-usage`，
-///   既保留历史真实总消费，又让 `latest_turn` 精准指向当前存活轮次。
+/// - 当该 `turn_seq` 被新轮替换（无论新轮是粗粒度、细粒度还是无 usage）或写入新粗粒度/缺口行前库中已存在
+///   不同轮 / `active_branch == 0` 的同名行时，一律先归档改名释放共享主键，
+///   既保留历史真实总消费与历史缺口，又让 `latest_turn` 精准指向当前存活轮次。
 #[allow(clippy::too_many_arguments)]
 fn sync_turn_token_usage(
     tx: &Connection,
@@ -250,6 +281,38 @@ fn sync_turn_token_usage(
 ) -> anyhow::Result<(bool, usize)> {
     let same_turn = prev_turn_id == Some(new_turn_id);
     let coarse_entry_id = format!("legacy-turn-{turn_seq}-usage");
+    let gap_entry_id = format!("legacy-turn-{turn_seq}-usage-gap");
+    let turn_incomplete = raw_turn
+        .get("_agyUsageIncomplete")
+        .or_else(|| raw_turn.get("usageIncomplete"))
+        .and_then(Value::as_bool)
+        == Some(true);
+
+    // 先处理同序号既有的不完整缺口行：换轮时归档为历史缺口，同轮补齐时仅删活跃缺口以允许恢复 Complete。
+    if !same_turn {
+        archive_turn_entry_if_present(
+            tx,
+            session_id,
+            turn_seq,
+            prev_turn_id,
+            &gap_entry_id,
+            "usage-gap",
+        )?;
+    } else {
+        if load_token_entry_active_branch(tx, session_id, &gap_entry_id)? == Some(false) {
+            archive_turn_entry_if_present(
+                tx,
+                session_id,
+                turn_seq,
+                None,
+                &gap_entry_id,
+                "usage-gap",
+            )?;
+        }
+        if !turn_incomplete {
+            delete_token_entry(tx, session_id, &gap_entry_id)?;
+        }
+    }
 
     let mut fine_entries = raw_turn
         .get("_metricsRequests")
@@ -279,28 +342,30 @@ fn sync_turn_token_usage(
         );
     }
 
-    if !fine_entries.is_empty() {
+    let (turn_has_usage, mut added_entries) = if !fine_entries.is_empty() {
         if same_turn {
             // 同轮从粗粒度升级为细粒度：仅清理当前活跃粗粒度合成行，绝不删除 active_branch == 0 的历史消费。
             delete_token_entry(tx, session_id, &coarse_entry_id)?;
             // 若旧库在同主键下残留 active_branch == 0 的历史退役行，顺手归档改名释放共享主键。
             if load_token_entry_active_branch(tx, session_id, &coarse_entry_id)? == Some(false) {
-                archive_coarse_turn_entry_if_present(
+                archive_turn_entry_if_present(
                     tx,
                     session_id,
                     turn_seq,
                     None,
                     &coarse_entry_id,
+                    "usage",
                 )?;
             }
         } else {
             // 旧轮被细粒度新轮替换：立即归档既有粗粒度行，绝不让已退役历史行继续占用共享主键。
-            archive_coarse_turn_entry_if_present(
+            archive_turn_entry_if_present(
                 tx,
                 session_id,
                 turn_seq,
                 prev_turn_id,
                 &coarse_entry_id,
+                "usage",
             )?;
         }
         // 将该轮此前活跃行先标为非活跃；本次仍在列的细粒度条目随后会通过 upsert 恢复为活跃，
@@ -309,14 +374,20 @@ fn sync_turn_token_usage(
         for entry in &fine_entries {
             upsert_token_entry(tx, entry)?;
         }
-        return Ok((true, fine_entries.len()));
-    }
+        (true, fine_entries.len())
+    } else {
+        let (raw_usage_val, from_acp_usage) =
+            if let Some(usage) = raw_turn.get("usage").filter(|v| v.is_object()) {
+                (Some(usage), false)
+            } else if let Some(usage) = raw_turn.get("tokenUsage").filter(|v| v.is_object()) {
+                (Some(usage), false)
+            } else if let Some(usage) = raw_turn.get("_acpUsage").filter(|v| v.is_object()) {
+                (Some(usage), true)
+            } else {
+                (None, false)
+            };
 
-    let coarse_entry = raw_turn
-        .get("usage")
-        .or_else(|| raw_turn.get("tokenUsage"))
-        .filter(|v| v.is_object())
-        .and_then(|usage_val| {
+        let coarse_entry = raw_usage_val.and_then(|usage_val| {
             parse_usage_object(
                 session_id,
                 coarse_entry_id.clone(),
@@ -326,50 +397,86 @@ fn sync_turn_token_usage(
                 updated_at_ms,
                 true,
                 usage_val,
+                from_acp_usage,
             )
         });
 
-    if let Some(entry) = coarse_entry {
-        if same_turn
-            && has_active_fine_entries_for_turn(tx, session_id, turn_seq, &coarse_entry_id)?
-        {
-            // 同轮此前已具备细粒度真实请求明细，重导若退回粗粒度则保留细粒度口径，绝不叠加 2x 双算。
-            return Ok((true, 0));
+        if let Some(entry) = coarse_entry {
+            if same_turn
+                && has_active_fine_entries_for_turn(
+                    tx,
+                    session_id,
+                    turn_seq,
+                    &coarse_entry_id,
+                    &gap_entry_id,
+                )?
+            {
+                // 同轮此前已具备细粒度真实请求明细，重导若退回粗粒度则保留细粒度口径，绝不叠加 2x 双算。
+                (true, 0)
+            } else {
+                // 写入新的粗粒度行 legacy-turn-{seq}-usage 前，只要库中已存在同名行且满足
+                // `!same_turn` 或既有行 `active_branch == 0`，一律无条件先归档改名，防止覆写已退役历史消费。
+                if let Some(existing_active) =
+                    load_token_entry_active_branch(tx, session_id, &coarse_entry_id)?
+                    && (!same_turn || !existing_active)
+                {
+                    let archive_turn_id = if same_turn { None } else { prev_turn_id };
+                    archive_turn_entry_if_present(
+                        tx,
+                        session_id,
+                        turn_seq,
+                        archive_turn_id,
+                        &coarse_entry_id,
+                        "usage",
+                    )?;
+                }
+                if !same_turn {
+                    deactivate_turn_ledger(tx, session_id, turn_seq)?;
+                }
+                upsert_token_entry(tx, &entry)?;
+                (true, 1)
+            }
+        } else {
+            if !same_turn {
+                // 旧轮被无 usage 新轮替换时，同步归档既有粗粒度行释放共享主键，避免后续同轮补齐 usage 时覆写历史账本。
+                archive_turn_entry_if_present(
+                    tx,
+                    session_id,
+                    turn_seq,
+                    prev_turn_id,
+                    &coarse_entry_id,
+                    "usage",
+                )?;
+                deactivate_turn_ledger(tx, session_id, turn_seq)?;
+            }
+            (false, 0)
         }
-        // 写入新的粗粒度行 legacy-turn-{seq}-usage 前，只要库中已存在同名行且满足
-        // `!same_turn` 或既有行 `active_branch == 0`，一律无条件先归档改名，防止覆写已退役历史消费。
-        if let Some(existing_active) =
-            load_token_entry_active_branch(tx, session_id, &coarse_entry_id)?
-            && (!same_turn || !existing_active)
-        {
-            let archive_turn_id = if same_turn { None } else { prev_turn_id };
-            archive_coarse_turn_entry_if_present(
-                tx,
-                session_id,
-                turn_seq,
-                archive_turn_id,
-                &coarse_entry_id,
-            )?;
-        }
-        if !same_turn {
-            deactivate_turn_ledger(tx, session_id, turn_seq)?;
-        }
-        upsert_token_entry(tx, &entry)?;
-        return Ok((true, 1));
-    }
+    };
 
-    if !same_turn {
-        // 旧轮被无 usage 新轮替换时，同步归档既有粗粒度行释放共享主键，避免后续同轮补齐 usage 时覆写历史账本。
-        archive_coarse_turn_entry_if_present(
+    if turn_incomplete {
+        let gap_model = raw_turn
+            .get("_acpUsage")
+            .or_else(|| raw_turn.get("usage"))
+            .or_else(|| raw_turn.get("tokenUsage"))
+            .and_then(|v| v.get("model"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(fallback_model);
+        let gap_source = format!("legacy:{backend}:incomplete");
+        record_missing_usage_gap(
             tx,
             session_id,
-            turn_seq,
-            prev_turn_id,
-            &coarse_entry_id,
+            &gap_entry_id,
+            Some(turn_seq),
+            &gap_source,
+            gap_model,
+            updated_at_ms,
+            true,
         )?;
-        deactivate_turn_ledger(tx, session_id, turn_seq)?;
+        added_entries += 1;
     }
-    Ok((false, 0))
+
+    Ok((turn_has_usage, added_entries))
 }
 
 fn load_stored_turn_id(
@@ -407,6 +514,7 @@ fn has_active_fine_entries_for_turn(
     session_id: &str,
     turn_seq: i64,
     coarse_entry_id: &str,
+    gap_entry_id: &str,
 ) -> anyhow::Result<bool> {
     let exists: i64 = tx
         .query_row(
@@ -416,8 +524,9 @@ fn has_active_fine_entries_for_turn(
                   AND turn_seq = ?2
                   AND active_branch != 0
                   AND entry_id != ?3
+                  AND entry_id != ?4
             )",
-            params![session_id, turn_seq, coarse_entry_id],
+            params![session_id, turn_seq, coarse_entry_id, gap_entry_id],
             |row| row.get(0),
         )
         .with_context(|| {
@@ -454,8 +563,9 @@ fn load_token_entry_active_branch(
     .with_context(|| format!("读取账本条目活跃状态失败：session={session_id}, entry={entry_id}"))
 }
 
-/// 缩容失活前，将 `turn_seq >= from_turn_seq` 范围内所有占用共享粗粒度主键 `legacy-turn-{seq}-usage`
-/// 的既有行统一归档改名并置 `active_branch = 0`，避免已退役记录滞留在共享主键上被后续新轮覆写。
+/// 缩容失活前，将 `turn_seq >= from_turn_seq` 范围内所有占用共享粗粒度主键
+/// `legacy-turn-{seq}-usage` 与缺口主键 `legacy-turn-{seq}-usage-gap` 的既有行统一归档改名并置
+/// `active_branch = 0`，避免已退役记录滞留在共享主键上被后续新轮覆写或误删。
 fn archive_coarse_turn_entries_from(
     tx: &Connection,
     session_id: &str,
@@ -472,7 +582,7 @@ fn archive_coarse_turn_entries_from(
                  WHERE l.session_id = ?1
                    AND l.turn_seq IS NOT NULL
                    AND l.turn_seq >= ?2
-                   AND l.entry_id LIKE 'legacy-turn-%-usage'
+                   AND (l.entry_id LIKE 'legacy-turn-%-usage' OR l.entry_id LIKE 'legacy-turn-%-usage-gap')
                  ORDER BY l.turn_seq ASC",
             )
             .with_context(|| {
@@ -496,26 +606,37 @@ fn archive_coarse_turn_entries_from(
 
     for (turn_seq, entry_id, prev_turn_id) in candidates {
         let expected_coarse_id = format!("legacy-turn-{turn_seq}-usage");
-        if entry_id != expected_coarse_id {
-            continue;
+        let expected_gap_id = format!("legacy-turn-{turn_seq}-usage-gap");
+        if entry_id == expected_coarse_id {
+            archive_turn_entry_if_present(
+                tx,
+                session_id,
+                turn_seq,
+                prev_turn_id.as_deref(),
+                &expected_coarse_id,
+                "usage",
+            )?;
+        } else if entry_id == expected_gap_id {
+            archive_turn_entry_if_present(
+                tx,
+                session_id,
+                turn_seq,
+                prev_turn_id.as_deref(),
+                &expected_gap_id,
+                "usage-gap",
+            )?;
         }
-        archive_coarse_turn_entry_if_present(
-            tx,
-            session_id,
-            turn_seq,
-            prev_turn_id.as_deref(),
-            &expected_coarse_id,
-        )?;
     }
     Ok(())
 }
 
-fn archive_coarse_turn_entry_if_present(
+fn archive_turn_entry_if_present(
     tx: &Connection,
     session_id: &str,
     turn_seq: i64,
     prev_turn_id: Option<&str>,
-    coarse_entry_id: &str,
+    entry_id: &str,
+    suffix_label: &str,
 ) -> anyhow::Result<()> {
     let exists: i64 = tx
         .query_row(
@@ -523,11 +644,11 @@ fn archive_coarse_turn_entry_if_present(
                 SELECT 1 FROM session_token_ledger
                 WHERE session_id = ?1 AND entry_id = ?2
             )",
-            params![session_id, coarse_entry_id],
+            params![session_id, entry_id],
             |row| row.get(0),
         )
         .with_context(|| {
-            format!("检查旧轮粗粒度账本条目失败：session={session_id}, entry={coarse_entry_id}")
+            format!("检查旧轮粗粒度账本条目失败：session={session_id}, entry={entry_id}")
         })?;
     if exists == 0 {
         return Ok(());
@@ -537,7 +658,7 @@ fn archive_coarse_turn_entry_if_present(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("retired");
-    let base_archive_id = format!("legacy-retired-turn-{turn_seq}-{turn_tag}-usage");
+    let base_archive_id = format!("legacy-retired-turn-{turn_seq}-{turn_tag}-{suffix_label}");
     let mut archive_id = base_archive_id.clone();
     let mut suffix = 2usize;
     while tx.query_row(
@@ -557,12 +678,10 @@ fn archive_coarse_turn_entry_if_present(
         "UPDATE session_token_ledger
          SET entry_id = ?3, active_branch = 0
          WHERE session_id = ?1 AND entry_id = ?2",
-        params![session_id, coarse_entry_id, archive_id],
+        params![session_id, entry_id, archive_id],
     )
     .with_context(|| {
-        format!(
-            "归档被新轮替换的旧粗粒度账本条目失败：session={session_id}, entry={coarse_entry_id}"
-        )
+        format!("归档被新轮替换的旧粗粒度账本条目失败：session={session_id}, entry={entry_id}")
     })?;
     Ok(())
 }
@@ -615,6 +734,7 @@ fn collect_metrics_requests(
                 recorded_at_ms,
                 active_branch,
                 payload,
+                false,
             ) {
                 entries.push(entry);
             }
@@ -640,6 +760,7 @@ fn collect_metrics_requests(
                 recorded_at_ms,
                 active_branch,
                 payload,
+                false,
             ) {
                 entries.push(entry);
             }
@@ -658,6 +779,7 @@ fn parse_usage_object(
     default_recorded_at_ms: i64,
     active_branch: bool,
     raw: &Value,
+    from_acp_usage: bool,
 ) -> Option<TokenLedgerEntry> {
     let obj = raw.as_object()?;
     let usage = obj
@@ -666,7 +788,7 @@ fn parse_usage_object(
         .and_then(Value::as_object)
         .unwrap_or(obj);
 
-    let input = first_u64(usage, &["inputTokens", "input_tokens", "promptTokens"]);
+    let raw_input = first_u64(usage, &["inputTokens", "input_tokens", "promptTokens"]);
     let cached = first_u64(
         usage,
         &[
@@ -701,6 +823,23 @@ fn parse_usage_object(
     );
     let explicit_total = first_u64(usage, &["totalTokens", "total_tokens"]);
 
+    // 对齐 Antigravity `transcript_metrics::input` 口径：
+    // - 来自本地转录合并的 `_acpUsage` 携带 `uncachedInputTokens`，此时 `inputTokens` 已含 `cachedReadTokens`；
+    // - 来自 ACP 原生 `prompt`/`usage-update` 的 `_acpUsage` 不含 `uncachedInputTokens`，`inputTokens` 与
+    //   `cachedReadTokens` 互斥（除非 `explicit_total == raw_input + output` 明确表明 `inputTokens` 已含缓存）。
+    let input = if from_acp_usage && !usage.contains_key("uncachedInputTokens") {
+        match (raw_input, cached) {
+            (Some(raw_in), Some(c))
+                if c > 0 && explicit_total != output.and_then(|o| raw_in.checked_add(o)) =>
+            {
+                Some(raw_in.saturating_add(c))
+            }
+            _ => raw_input,
+        }
+    } else {
+        raw_input
+    };
+
     let has_any_metric = input.is_some()
         || cached.is_some()
         || cache_creation.is_some()
@@ -712,8 +851,10 @@ fn parse_usage_object(
         .get("totalIncomplete")
         .or_else(|| usage.get("totalIncomplete"))
         .or_else(|| obj.get("incomplete"))
+        .or_else(|| usage.get("incomplete"))
         .and_then(Value::as_bool)
-        .unwrap_or(false);
+        .unwrap_or(false)
+        || (from_acp_usage && obj.get("promptScope").and_then(Value::as_str) == Some("unknown"));
 
     if !has_any_metric && !incomplete_flag {
         return None;
@@ -749,6 +890,7 @@ fn parse_usage_object(
     let recorded_at_ms = obj
         .get("recordedAtMs")
         .or_else(|| obj.get("timestampMs"))
+        .or_else(|| obj.get("lastObservedAtMs"))
         .and_then(Value::as_i64)
         .filter(|&v| v > 0)
         .unwrap_or(default_recorded_at_ms);

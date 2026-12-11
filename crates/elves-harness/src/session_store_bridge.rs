@@ -373,22 +373,35 @@ impl SessionStoreBridge {
     /// 【向后兼容双写镜像（计划保留至 `v0.3.0` 或正式发版满 90 天后评估切换为主存储并移除旧 `{id}.json` 兼容读；
     /// 已登记于 `docs/待跟进/架构优化方向索引.md`）】
     ///
-    /// 在 SQLite 写锁内核对 `latest_generation[session_id] == generation`：
-    /// 过时代次直接跳过返回 `Ok(false)`；否则单事务落盘全部 5 张表（含大输出压缩 Blob 与 Token 历史账本）。
-    pub(crate) async fn mirror_conversation_snapshot(
+    /// 在 `spawn_blocking` 内前置核对代次、构造载荷，并在 SQLite 写锁内再次原子核对
+    /// `latest_generation[session_id] == generation` 后单事务落盘全部 5 张表：
+    /// - 过时代次在 blocking 线程首步即返回 `Ok(false)`，零深拷贝且绝不阻塞 Tokio async worker；
+    /// - `build_payload()` 期间若发生更新的保存/删除，进入 `writer` 锁后的二次原子校验立即跳过，绝不覆盖新版本或复活已删会话。
+    pub(crate) async fn mirror_conversation_snapshot_lazy<F>(
         &self,
         generation: u64,
         meta: SessionMetaInput,
-        legacy_payload: Value,
-    ) -> anyhow::Result<bool> {
-        let inner = Arc::clone(&self.inner);
+        build_payload: F,
+    ) -> anyhow::Result<bool>
+    where
+        F: FnOnce() -> Option<Value> + Send + 'static,
+    {
+        let bridge = self.clone();
         tokio::task::spawn_blocking(move || {
-            let store = inner
+            if bridge.current_mirror_generation(&meta.session_id) != generation {
+                return Ok(false);
+            }
+            let Some(legacy_payload) = build_payload() else {
+                return Ok(false);
+            };
+            let store = bridge
+                .inner
                 .writer
                 .lock()
                 .map_err(|_| anyhow::anyhow!("会话存储写连接互斥锁已损坏"))?;
             let is_latest = {
-                let gens = inner
+                let gens = bridge
+                    .inner
                     .mirror_generations
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
@@ -402,6 +415,22 @@ impl SessionStoreBridge {
         })
         .await
         .map_err(|err| anyhow::anyhow!("会话存储快照镜像阻塞任务异常结束：{err}"))?
+    }
+
+    /// 【向后兼容双写镜像（计划保留至 `v0.3.0` 或正式发版满 90 天后评估切换为主存储并移除旧 `{id}.json` 兼容读；
+    /// 已登记于 `docs/待跟进/架构优化方向索引.md`）】
+    ///
+    /// 在 SQLite 写锁内核对 `latest_generation[session_id] == generation`：
+    /// 过时代次直接跳过返回 `Ok(false)`；否则单事务落盘全部 5 张表（含大输出压缩 Blob 与 Token 历史账本）。
+    #[allow(dead_code)]
+    pub(crate) async fn mirror_conversation_snapshot(
+        &self,
+        generation: u64,
+        meta: SessionMetaInput,
+        legacy_payload: Value,
+    ) -> anyhow::Result<bool> {
+        self.mirror_conversation_snapshot_lazy(generation, meta, move || Some(legacy_payload))
+            .await
     }
 
     /// 【向后兼容双写镜像（计划保留至 `v0.3.0` 或正式发版满 90 天后评估切换为主存储并移除旧 `{id}.json` 兼容读；
@@ -493,7 +522,9 @@ impl SessionStoreBridge {
     /// 已登记于 `docs/待跟进/架构优化方向索引.md`）】
     ///
     /// 延迟组装载荷的非阻塞快照镜像调度：调用方在持锁期间仅 O(1) 递增代次并克隆写时复制 `Arc`，
-    /// 载荷 JSON 构造与 SQLite 写盘全部推迟至后台任务；若调度前代次已过期则跳过组装直接退出。
+    /// 载荷 JSON 深拷贝构造（`build_payload`）与 SQLite 写盘全部在 `spawn_blocking` 内执行，
+    /// 绝不在 Tokio async worker 线程上递归深拷贝整会话 JSON；进入 blocking 线程首步与 `writer` 锁内双重核对代次，
+    /// 过时代次零深拷贝早退。
     pub(crate) fn schedule_mirror_snapshot_lazy<F>(
         &self,
         generation: u64,
@@ -507,15 +538,12 @@ impl SessionStoreBridge {
         };
         let bridge = self.clone();
         runtime.spawn(async move {
-            if bridge.current_mirror_generation(&meta.session_id) != generation {
+            let session_id = meta.session_id.clone();
+            if bridge.current_mirror_generation(&session_id) != generation {
                 return;
             }
-            let Some(legacy_payload) = build_payload() else {
-                return;
-            };
-            let session_id = meta.session_id.clone();
             if let Err(error) = bridge
-                .mirror_conversation_snapshot(generation, meta, legacy_payload)
+                .mirror_conversation_snapshot_lazy(generation, meta, build_payload)
                 .await
             {
                 diagnose_event(
@@ -1584,7 +1612,16 @@ mod tests {
                             "updatedAt": 1_700_000_015_000u64,
                             "pinned": false,
                             "unread": false,
-                            "deleted": false
+                            "deleted": false,
+                            // 注入单步上下文窗口占用 `tokenUsage`，反向验证导出载荷绝不会误把上下文占用塞入历史累计账本。
+                            "tokenUsage": {
+                                "last": {
+                                    "totalTokens": 999_999,
+                                    "inputTokens": 999_000,
+                                    "outputTokens": 999
+                                },
+                                "modelContextWindow": 1_000_000
+                            }
                         }
                     }
                 }),
@@ -1651,6 +1688,18 @@ mod tests {
                     "id": "agy-turn-0",
                     "status": "completed",
                     "createdAtMs": 1_700_000_011_000i64,
+                    "_agyUsageIncomplete": true,
+                    "_acpUsage": {
+                        "inputTokens": 250,
+                        "uncachedInputTokens": 200,
+                        "cachedReadTokens": 50,
+                        "outputTokens": 50,
+                        "thoughtTokens": 10,
+                        "totalTokens": 300,
+                        "model": "gemini-3-pro",
+                        "lastObservedAtMs": 1_700_000_011_500i64,
+                        "source": "transcript"
+                    },
                     "items": [
                         {
                             "id": "au-0",
@@ -1665,9 +1714,16 @@ mod tests {
                     "createdAtMs": 1_700_000_014_000i64,
                     "_agyPrivateKey": "must-be-stripped",
                     "_meta": { "keep": "ok" },
-                    "usage": {
+                    "_acpUsage": {
                         "inputTokens": 800,
-                        "outputTokens": 200
+                        "uncachedInputTokens": 500,
+                        "cachedReadTokens": 300,
+                        "outputTokens": 200,
+                        "thoughtTokens": 40,
+                        "totalTokens": 1_000,
+                        "model": "gemini-3-pro",
+                        "lastObservedAtMs": 1_700_000_014_500i64,
+                        "source": "transcript"
                     },
                     "items": [
                         {
@@ -1876,6 +1932,38 @@ mod tests {
         assert_eq!(agy_meta.backend, "antigravity");
         assert_eq!(agy_meta.turn_count, 2);
 
+        // 校验 Antigravity 真实生产 `_acpUsage` 与 `_agyUsageIncomplete` 精准入账：
+        // - `total` 汇总两轮真实 `_acpUsage`（300 + 1000 = 1300），绝不受 `tokenUsage.last` (999999) 污染；
+        // - `latest_turn` 非空且精准等于末轮 `_acpUsage`（1000，含 cachedReadTokens=300、thoughtTokens=40）；
+        // - `agy-turn-0` 的 `_agyUsageIncomplete=true` 写入缺口行，严格阻断伪 `Complete`（返回 `Partial`）。
+        let agy_usage = controller
+            .engines
+            .session_store
+            .project_token_usage(agy_thread.into())
+            .await
+            .unwrap();
+        assert_eq!(
+            agy_usage.coverage,
+            CoverageStatus::Partial,
+            "存在 `_agyUsageIncomplete=true` 轮次时绝不得输出伪 Complete"
+        );
+        assert_eq!(agy_usage.total.input_tokens, 1_050);
+        assert_eq!(agy_usage.total.cached_input_tokens, 350);
+        assert_eq!(agy_usage.total.output_tokens, 250);
+        assert_eq!(agy_usage.total.reasoning_tokens, 50);
+        assert_eq!(agy_usage.total.total_tokens, 1_300);
+        assert_eq!(
+            agy_usage.latest_turn,
+            Some(TokenUsageBreakdown {
+                input_tokens: 800,
+                cached_input_tokens: 300,
+                cache_creation_tokens: 0,
+                output_tokens: 200,
+                reasoning_tokens: 40,
+                total_tokens: 1_000,
+            })
+        );
+
         let agy_win: Value = client
             .post(format!("{origin}/api/read/turnsAround"))
             .header("Origin", &origin)
@@ -1917,5 +2005,367 @@ mod tests {
         assert_eq!(agy_hydrated["content"], json!(agy_huge));
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn claude_flush_mirrors_metadata_only_updates_and_persist_locked_mirrors_non_shared() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared_uuid = "aaaaaaaa-1111-4222-8333-444444444444";
+        let shared_id = format!("claude-{shared_uuid}");
+        let cold_uuid = "bbbbbbbb-1111-4222-8333-555555555555";
+        let cold_id = format!("claude-{cold_uuid}");
+        let non_shared_uuid = "cccccccc-1111-4222-8333-666666666666";
+        let non_shared_id = format!("claude-{non_shared_uuid}");
+
+        {
+            let db = crate::storage::Database::open(dir.path()).unwrap();
+            db.write(
+                crate::storage::Domain::Claude,
+                &json!({
+                    "conversations": {
+                        &shared_id: {
+                            "backend": "claude",
+                            "id": &shared_id,
+                            "nativeId": shared_uuid,
+                            "projectId": null,
+                            "cwd": "E:/workspace/demo",
+                            "linuxCwd": "/mnt/e/workspace/demo",
+                            "config": { "distribution": "", "user": "", "executable": "C:/bin/claude.exe" },
+                            "title": "共享会话初始标题",
+                            "model": "claude-sonnet-4-5",
+                            "effort": "high",
+                            "createdAt": 1_700_000_000_000u64,
+                            "updatedAt": 1_700_000_001_000u64,
+                            "pinned": false,
+                            "unread": false,
+                            "deleted": false,
+                            "resumed": true,
+                            "discovered": true,
+                            "lastTurnStatus": "inProgress",
+                            "turns": [],
+                            "shared": true,
+                            "spentRequests": {}
+                        },
+                        &cold_id: {
+                            "backend": "claude",
+                            "id": &cold_id,
+                            "nativeId": cold_uuid,
+                            "projectId": null,
+                            "cwd": "E:/workspace/demo",
+                            "linuxCwd": "/mnt/e/workspace/demo",
+                            "config": { "distribution": "", "user": "", "executable": "C:/bin/claude.exe" },
+                            "title": "未加载冷会话",
+                            "model": "claude-sonnet-4-5",
+                            "effort": "high",
+                            "createdAt": 1_700_000_000_000u64,
+                            "updatedAt": 1_700_000_001_000u64,
+                            "pinned": false,
+                            "unread": false,
+                            "deleted": false,
+                            "resumed": true,
+                            "discovered": true,
+                            "lastTurnStatus": "completed",
+                            "turns": [],
+                            "shared": true
+                        },
+                        &non_shared_id: {
+                            "backend": "claude",
+                            "id": &non_shared_id,
+                            "nativeId": non_shared_uuid,
+                            "projectId": null,
+                            "cwd": "E:/workspace/demo",
+                            "linuxCwd": "/mnt/e/workspace/demo",
+                            "config": { "distribution": "", "user": "", "executable": "C:/bin/claude.exe" },
+                            "title": "非共享旧版会话",
+                            "model": "claude-sonnet-4-5",
+                            "effort": "high",
+                            "createdAt": 1_700_000_000_000u64,
+                            "updatedAt": 1_700_000_001_000u64,
+                            "pinned": false,
+                            "unread": false,
+                            "deleted": false,
+                            "resumed": false,
+                            "discovered": false,
+                            "turns": [],
+                            "shared": false
+                        }
+                    }
+                }),
+            )
+            .unwrap();
+        }
+        let turns_dir = dir.path().join("claude-session-turns");
+        std::fs::create_dir_all(&turns_dir).unwrap();
+        std::fs::write(
+            turns_dir.join(format!("{shared_id}.json")),
+            serde_json::to_vec(&json!([
+                {
+                    "id": "shared-t0",
+                    "status": "completed",
+                    "createdAtMs": 1_700_000_000_500i64,
+                    "items": [{
+                        "id": "su-0",
+                        "type": "userMessage",
+                        "content": [{ "type": "text", "text": "共享首轮提问" }]
+                    }]
+                }
+            ]))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            turns_dir.join(format!("{cold_id}.json")),
+            serde_json::to_vec(&json!([
+                {
+                    "id": "cold-t0",
+                    "status": "completed",
+                    "items": [{
+                        "id": "cu-0",
+                        "type": "userMessage",
+                        "content": [{ "type": "text", "text": "冷会话历史" }]
+                    }]
+                }
+            ]))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let claude = crate::claude::Claude::new(dir.path()).unwrap();
+        let bridge = Arc::new(SessionStoreBridge::open_in_dir(dir.path()).unwrap());
+        claude.attach_session_store(Arc::clone(&bridge));
+
+        assert_eq!(claude.test_is_turns_loaded(&shared_id), Some(true));
+        assert_eq!(
+            claude.test_is_turns_loaded(&cold_id),
+            Some(false),
+            "冷会话启动后必须保持未加载状态"
+        );
+
+        // 路径 A-1：共享会话经 change_lazy 仅更新 spent_requests 与 title（完全不触碰 turns），
+        // 随后 flush() 必须将其镜像入 session-store.db 且绝不唤醒未加载冷会话读盘。
+        claude
+            .test_change_lazy_update_spent_and_title(
+                &shared_id,
+                "spent-req-1",
+                json!({ "inputTokens": 300, "outputTokens": 120 }),
+                Some("共享会话仅改元数据"),
+            )
+            .await
+            .unwrap();
+        claude.flush().await.unwrap();
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            let meta = bridge.get_session_meta(shared_id.clone()).await.unwrap();
+            let usage = bridge.project_token_usage(shared_id.clone()).await.unwrap();
+            if meta
+                .as_ref()
+                .is_some_and(|m| m.title == "共享会话仅改元数据")
+                && usage.total.total_tokens == 420
+            {
+                assert_eq!(usage.total.input_tokens, 300);
+                assert_eq!(usage.total.output_tokens, 120);
+                assert_eq!(usage.coverage, CoverageStatus::Complete);
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "路径 A-1：flush 未能镜像仅修改 spent_requests/title 的共享会话"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+        assert_eq!(
+            claude.test_is_turns_loaded(&cold_id),
+            Some(false),
+            "flush 绝不能唤醒未加载冷会话读盘"
+        );
+        assert_eq!(
+            bridge.get_session_meta(cold_id.clone()).await.unwrap(),
+            None
+        );
+
+        // 路径 A-2：change_lazy 再次更新 spent_requests 后，另一会话先调用 change() 顺带将主存档落盘
+        // （导致 flush 中 saved.prepare 返回 Ok(None)），后续 flush() 仍须补齐镜像不丢账。
+        claude
+            .test_change_lazy_update_spent_and_title(
+                &shared_id,
+                "spent-req-2",
+                json!({ "inputTokens": 500, "outputTokens": 80 }),
+                None,
+            )
+            .await
+            .unwrap();
+        claude
+            .test_change_conversation_title(&cold_id, "冷会话仅改标题")
+            .await
+            .unwrap();
+        claude.flush().await.unwrap();
+
+        let deadline_a2 = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            let usage = bridge.project_token_usage(shared_id.clone()).await.unwrap();
+            if usage.total.total_tokens == 1_000 {
+                assert_eq!(usage.total.input_tokens, 800);
+                assert_eq!(usage.total.output_tokens, 200);
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline_a2,
+                "路径 A-2：主存档被其他 change 顺带落盘后，flush 仍须补齐待镜像会话的 spent_requests"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+        assert_eq!(
+            claude.test_is_turns_loaded(&cold_id),
+            Some(false),
+            "冷会话仅改标题后也不得被唤醒读盘"
+        );
+
+        // 路径 B：非共享会话（shared == false）直接锁内修改 saved 后调 persist_locked（无 begin()、无侧文件），
+        // 必须通过快照对比纳入 mirror_ids 并实时镜像入 session-store.db。
+        claude
+            .test_persist_locked_non_shared(
+                &non_shared_id,
+                json!({
+                    "id": "ns-turn-0",
+                    "status": "completed",
+                    "createdAtMs": 1_700_000_002_000i64,
+                    "items": [{
+                        "id": "nsu-0",
+                        "type": "userMessage",
+                        "content": [{ "type": "text", "text": "非共享会话首轮问题" }]
+                    }]
+                }),
+                json!({ "inputTokens": 640, "outputTokens": 160, "totalTokens": 800 }),
+                "非共享会话已更新",
+            )
+            .await
+            .unwrap();
+
+        let deadline_b = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            let meta = bridge
+                .get_session_meta(non_shared_id.clone())
+                .await
+                .unwrap();
+            let usage = bridge
+                .project_token_usage(non_shared_id.clone())
+                .await
+                .unwrap();
+            if meta.as_ref().is_some_and(|m| m.title == "非共享会话已更新")
+                && usage.total.total_tokens == 800
+            {
+                assert_eq!(meta.unwrap().turn_count, 1);
+                let idx = bridge.list_user_index(non_shared_id.clone()).await.unwrap();
+                assert_eq!(idx.len(), 1);
+                assert_eq!(idx[0].user_preview, "非共享会话首轮问题");
+                assert_eq!(usage.total.input_tokens, 640);
+                assert_eq!(usage.total.output_tokens, 160);
+                assert_eq!(usage.coverage, CoverageStatus::Complete);
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline_b,
+                "路径 B：非共享会话 persist_locked 未能镜像入 session-store.db"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn mirror_snapshot_lazy_skips_build_payload_when_stale_and_runs_in_blocking() {
+        use std::sync::atomic::AtomicBool;
+
+        let bridge = SessionStoreBridge::new_in_memory().unwrap();
+        let session_id = "antigravity-lazy-blocking-guard";
+
+        // 1) 过时代次：进入 blocking 线程首步直接早退，build_payload 闭包绝不得被调用（零深拷贝）。
+        let g_stale = bridge.next_mirror_generation(session_id);
+        let g_latest = bridge.next_mirror_generation(session_id);
+        let stale_built = Arc::new(AtomicBool::new(false));
+        let stale_flag = Arc::clone(&stale_built);
+        let wrote = bridge
+            .mirror_conversation_snapshot_lazy(
+                g_stale,
+                sample_meta(session_id, "antigravity"),
+                move || {
+                    stale_flag.store(true, Ordering::SeqCst);
+                    Some(json!({ "turns": [sample_turn_with_output(0, "不应构造", "stale")] }))
+                },
+            )
+            .await
+            .unwrap();
+        assert!(!wrote, "过时代次必须返回 Ok(false)");
+        assert!(
+            !stale_built.load(Ordering::SeqCst),
+            "过时代次前置早退时绝不得调用 build_payload 执行深拷贝"
+        );
+
+        // 2) 正常代次：build_payload 在 blocking 线程执行（与当前 async worker 线程分离）并成功落盘。
+        let caller_thread = std::thread::current().id();
+        let built_on_other_thread = Arc::new(AtomicBool::new(false));
+        let thread_flag = Arc::clone(&built_on_other_thread);
+        let wrote_latest = bridge
+            .mirror_conversation_snapshot_lazy(
+                g_latest,
+                sample_meta(session_id, "antigravity"),
+                move || {
+                    thread_flag.store(
+                        std::thread::current().id() != caller_thread,
+                        Ordering::SeqCst,
+                    );
+                    Some(json!({
+                        "turns": [sample_turn_with_output(0, "blocking 构造", "ok")],
+                        "model": "gemini-3-pro"
+                    }))
+                },
+            )
+            .await
+            .unwrap();
+        assert!(wrote_latest, "当前最新代次应成功落盘");
+        assert!(
+            built_on_other_thread.load(Ordering::SeqCst),
+            "build_payload 必须在 spawn_blocking 线程而非当前 async worker 线程上执行"
+        );
+        assert_eq!(
+            bridge
+                .get_session_meta(session_id.into())
+                .await
+                .unwrap()
+                .expect("应已落盘")
+                .turn_count,
+            1
+        );
+
+        // 3) 若在 build_payload 构造期间另一方推进代次（如发生更新保存或删除），
+        //    进入 writer 锁后的二次原子校验必须跳过写盘，绝不覆写新状态。
+        let g_mid = bridge.next_mirror_generation(session_id);
+        let bridge_for_race = bridge.clone();
+        let mut race_meta = sample_meta(session_id, "antigravity");
+        race_meta.title = "竞态旧快照".into();
+        let wrote_race = bridge
+            .mirror_conversation_snapshot_lazy(g_mid, race_meta, move || {
+                // 模拟构造载荷期间另一方推进了更新代次。
+                let _ = bridge_for_race.next_mirror_generation(session_id);
+                Some(json!({
+                    "turns": [sample_turn_with_output(0, "竞态旧内容", "race")]
+                }))
+            })
+            .await
+            .unwrap();
+        assert!(
+            !wrote_race,
+            "build_payload 期间代次过期时，writer 锁内二次核对必须跳过写盘"
+        );
+        assert_eq!(
+            bridge
+                .get_session_meta(session_id.into())
+                .await
+                .unwrap()
+                .unwrap()
+                .title,
+            format!("标题-{session_id}"),
+            "竞态旧快照绝不得覆写既有元数据"
+        );
     }
 }

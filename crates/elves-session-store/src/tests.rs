@@ -1690,3 +1690,292 @@ fn with_savepoint_recovers_connection_after_body_error_and_release_failure() {
         .expect("恢复后的 upsert_turn 必须正常执行");
     assert_eq!(receipt.turn_id, "t-ok");
 }
+
+#[test]
+fn legacy_import_parses_agy_acp_usage_and_blocks_false_complete_on_incomplete_gaps() {
+    let store = SessionStore::open_in_memory().expect("打开内存库失败");
+    let make_agy_meta = |sid: &str, mtime: Option<i64>| {
+        let mut meta = SessionMeta::new(
+            sid,
+            "antigravity",
+            "antigravity:local",
+            format!("native-{sid}"),
+            format!("AGY {sid}"),
+            1_700_000_000_000,
+            1_700_000_010_000,
+        );
+        meta.legacy_source_mtime_ms = mtime;
+        meta
+    };
+
+    // 1. 生产真实 `_acpUsage`（transcript 含 uncachedInputTokens 口径 + 原生 prompt 互斥口径）
+    //    与 `_agyUsageIncomplete=true` 同存：真实消费全部精准入账、latest_turn 非空，
+    //    但缺口条目严格阻断伪 Complete（覆盖度必须为 Partial）。
+    let sid = "agy-acp-usage-and-gap";
+    let payload_v1 = json!({
+        "model": "gemini-3-pro",
+        "turns": [
+            {
+                "id": "agy-t0",
+                "status": "completed",
+                "_agyUsageIncomplete": true,
+                "_acpUsage": {
+                    "inputTokens": 250,
+                    "uncachedInputTokens": 200,
+                    "cachedReadTokens": 50,
+                    "outputTokens": 50,
+                    "thoughtTokens": 12,
+                    "totalTokens": 300,
+                    "model": "gemini-3-pro",
+                    "lastObservedAtMs": 1_700_000_001_234_i64,
+                    "source": "transcript"
+                },
+                "items": [{ "id": "u0", "type": "userMessage", "content": "第 0 轮" }]
+            },
+            {
+                "id": "agy-t1",
+                "status": "completed",
+                "_acpUsage": {
+                    // ACP 原生 prompt 互斥口径（无 uncachedInputTokens）：总输入 = 210 + 45 = 255，总计 = 255 + 25 = 280。
+                    "inputTokens": 210,
+                    "cachedReadTokens": 45,
+                    "outputTokens": 25,
+                    "thoughtTokens": 8,
+                    "totalTokens": 280,
+                    "model": "gemini-3-pro",
+                    "promptScope": "single",
+                    "source": "prompt"
+                },
+                "items": [{ "id": "u1", "type": "userMessage", "content": "第 1 轮" }]
+            }
+        ]
+    });
+    import_legacy_session_json(
+        store.connection(),
+        &make_agy_meta(sid, Some(1000)),
+        &payload_v1,
+    )
+    .expect("v1 导入失败");
+
+    let proj_v1 = store.project_token_usage(sid).expect("v1 投影失败");
+    assert_eq!(
+        proj_v1.coverage,
+        CoverageStatus::Partial,
+        "第 0 轮带 `_agyUsageIncomplete=true` 时严禁输出伪 Complete"
+    );
+    assert_eq!(proj_v1.total.input_tokens, 505);
+    assert_eq!(proj_v1.total.cached_input_tokens, 95);
+    assert_eq!(proj_v1.total.output_tokens, 75);
+    assert_eq!(proj_v1.total.reasoning_tokens, 20);
+    assert_eq!(proj_v1.total.total_tokens, 580);
+    assert_eq!(
+        proj_v1.latest_turn,
+        Some(TokenUsageBreakdown {
+            input_tokens: 255,
+            cached_input_tokens: 45,
+            cache_creation_tokens: 0,
+            output_tokens: 25,
+            reasoning_tokens: 8,
+            total_tokens: 280,
+        })
+    );
+    let entries_v1 = store.list_token_entries(sid).expect("读取账本失败");
+    assert!(
+        entries_v1.iter().any(|e| {
+            e.entry_id == "legacy-turn-0-usage-gap"
+                && e.coverage_status == CoverageStatus::Unknown
+                && e.total_tokens == 0
+                && e.active_branch
+        }),
+        "必须为 `_agyUsageIncomplete=true` 轮次写入独立缺口条目"
+    );
+    assert!(
+        entries_v1
+            .iter()
+            .any(|e| e.entry_id == "legacy-turn-0-usage" && e.recorded_at_ms == 1_700_000_001_234),
+        "`_acpUsage.lastObservedAtMs` 应映射到账本 recorded_at_ms"
+    );
+
+    // 2. 同轮晚到补齐：移除 `_agyUsageIncomplete` 并补全第 0 轮 `_acpUsage` 后，
+    //    活跃缺口行自动清理且整会话覆盖度自愈恢复为 Complete，同时绝不双算。
+    let payload_v2_healed = json!({
+        "model": "gemini-3-pro",
+        "turns": [
+            {
+                "id": "agy-t0",
+                "status": "completed",
+                "_acpUsage": {
+                    "inputTokens": 300,
+                    "uncachedInputTokens": 220,
+                    "cachedReadTokens": 80,
+                    "outputTokens": 60,
+                    "thoughtTokens": 15,
+                    "totalTokens": 360,
+                    "model": "gemini-3-pro",
+                    "source": "transcript"
+                },
+                "items": [{ "id": "u0", "type": "userMessage", "content": "第 0 轮" }]
+            },
+            {
+                "id": "agy-t1",
+                "status": "completed",
+                "_acpUsage": {
+                    "inputTokens": 210,
+                    "cachedReadTokens": 45,
+                    "outputTokens": 25,
+                    "thoughtTokens": 8,
+                    "totalTokens": 280,
+                    "model": "gemini-3-pro",
+                    "promptScope": "single",
+                    "source": "prompt"
+                },
+                "items": [{ "id": "u1", "type": "userMessage", "content": "第 1 轮" }]
+            }
+        ]
+    });
+    import_legacy_session_json(
+        store.connection(),
+        &make_agy_meta(sid, Some(2000)),
+        &payload_v2_healed,
+    )
+    .expect("v2 同轮补齐导入失败");
+
+    let proj_v2 = store.project_token_usage(sid).expect("v2 投影失败");
+    assert_eq!(
+        proj_v2.coverage,
+        CoverageStatus::Complete,
+        "同轮晚到补齐移除 `_agyUsageIncomplete` 后应恢复 Complete"
+    );
+    assert_eq!(proj_v2.total.total_tokens, 640);
+    assert_eq!(proj_v2.total.input_tokens, 555);
+    assert_eq!(proj_v2.total.cached_input_tokens, 125);
+    assert_eq!(proj_v2.total.output_tokens, 85);
+    assert_eq!(proj_v2.total.reasoning_tokens, 23);
+
+    // 3. 含 `_agyUsageIncomplete=true` 的旧轮被完整新轮替换时，旧缺口须归档为非活跃历史记录，
+    //    即使新轮完整，整会话历史投影仍不得输出伪 Complete（历史总消费确实存在过缺口）。
+    let sid_replaced = "agy-incomplete-replaced";
+    let incomplete_old = json!({
+        "model": "gemini-3-pro",
+        "turns": [
+            {
+                "id": "old-gap-turn",
+                "status": "completed",
+                "_agyUsageIncomplete": true,
+                "items": [{ "id": "ou0", "type": "userMessage", "content": "旧缺口轮" }]
+            }
+        ]
+    });
+    import_legacy_session_json(
+        store.connection(),
+        &make_agy_meta(sid_replaced, Some(1000)),
+        &incomplete_old,
+    )
+    .expect("旧缺口轮导入失败");
+    let proj_old = store
+        .project_token_usage(sid_replaced)
+        .expect("旧缺口投影失败");
+    assert_eq!(proj_old.coverage, CoverageStatus::Unknown);
+    assert_eq!(proj_old.latest_turn, None);
+
+    let replaced_new = json!({
+        "model": "gemini-3-pro",
+        "turns": [
+            {
+                "id": "new-complete-turn",
+                "status": "completed",
+                "_acpUsage": {
+                    "inputTokens": 400,
+                    "uncachedInputTokens": 300,
+                    "cachedReadTokens": 100,
+                    "outputTokens": 100,
+                    "totalTokens": 500,
+                    "source": "transcript"
+                },
+                "items": [{ "id": "nu0", "type": "userMessage", "content": "新完整轮" }]
+            }
+        ]
+    });
+    import_legacy_session_json(
+        store.connection(),
+        &make_agy_meta(sid_replaced, Some(2000)),
+        &replaced_new,
+    )
+    .expect("新完整轮替换导入失败");
+    let proj_replaced = store
+        .project_token_usage(sid_replaced)
+        .expect("替换后投影失败");
+    assert_eq!(
+        proj_replaced.coverage,
+        CoverageStatus::Partial,
+        "历史上存在缺口轮被替换后，整会话覆盖度仍须保持 Partial"
+    );
+    assert_eq!(proj_replaced.total.total_tokens, 500);
+    assert_eq!(
+        proj_replaced
+            .latest_turn
+            .expect("新完整轮 latest_turn 不应为空")
+            .total_tokens,
+        500
+    );
+
+    // 4. 同轮既有细粒度 `_metricsRequests` 又有 `_acpUsage` 时细粒度优先，绝不 2x 双算；
+    //    同时顶层 `_agyUsageIncomplete=true` 也能独立阻断伪 Complete，并在补齐重导后自动恢复。
+    let sid_top_gap = "agy-fine-priority-and-top-gap";
+    let with_top_gap = json!({
+        "model": "gemini-3-pro",
+        "_agyUsageIncomplete": true,
+        "turns": [
+            {
+                "id": "t0",
+                "status": "completed",
+                "_metricsRequests": {
+                    "req-1": { "inputTokens": 100, "outputTokens": 50, "totalTokens": 150 }
+                },
+                "_acpUsage": {
+                    "inputTokens": 100,
+                    "uncachedInputTokens": 100,
+                    "cachedReadTokens": 0,
+                    "outputTokens": 50,
+                    "totalTokens": 150,
+                    "source": "transcript"
+                },
+                "items": [{ "id": "u0", "type": "userMessage", "content": "细粒度优先测试" }]
+            }
+        ]
+    });
+    import_legacy_session_json(
+        store.connection(),
+        &make_agy_meta(sid_top_gap, Some(1000)),
+        &with_top_gap,
+    )
+    .expect("顶层缺口导入失败");
+    let proj_top_gap = store
+        .project_token_usage(sid_top_gap)
+        .expect("顶层缺口投影失败");
+    assert_eq!(
+        proj_top_gap.total.total_tokens, 150,
+        "细粒度 `_metricsRequests` 与 `_acpUsage` 共存时绝不得双算"
+    );
+    assert_eq!(
+        proj_top_gap.coverage,
+        CoverageStatus::Partial,
+        "顶层 `_agyUsageIncomplete=true` 必须阻断伪 Complete"
+    );
+
+    let without_top_gap = json!({
+        "model": "gemini-3-pro",
+        "turns": with_top_gap["turns"].clone()
+    });
+    import_legacy_session_json(
+        store.connection(),
+        &make_agy_meta(sid_top_gap, Some(2000)),
+        &without_top_gap,
+    )
+    .expect("清除顶层缺口重导失败");
+    let proj_top_healed = store
+        .project_token_usage(sid_top_gap)
+        .expect("清除顶层缺口投影失败");
+    assert_eq!(proj_top_healed.total.total_tokens, 150);
+    assert_eq!(proj_top_healed.coverage, CoverageStatus::Complete);
+}

@@ -2090,15 +2090,14 @@ impl Antigravity {
         )
     }
 
-    fn build_session_store_payload(model: &str, token_usage: &Value, turns: &[Value]) -> Value {
-        let mut payload = json!({
+    /// 构建镜像与惰性导入载荷：完整保留每轮 `_acpUsage` 与 `_agyUsageIncomplete` 供规范化账本提取；
+    /// 绝不把单步上下文占用 `c.token_usage` 写入顶层 `tokenUsage`（该字段仅表征上下文窗口占用，
+    /// 非历史累计总消耗，误入顶层兜底会导致单步值冒充历史总消费并在后续覆写丢账）。
+    fn build_session_store_payload(model: &str, turns: &[Value]) -> Value {
+        json!({
             "turns": turns,
             "model": model,
-        });
-        if token_usage.is_object() {
-            payload["tokenUsage"] = token_usage.clone();
-        }
-        payload
+        })
     }
 
     /// 【向后兼容双写镜像（计划保留至 `v0.3.0` 或正式发版满 90 天后评估切换为主存储并移除旧 `{id}.json` 兼容读；
@@ -2145,15 +2144,10 @@ impl Antigravity {
             let generation = bridge.next_mirror_generation(tid);
             let meta = Self::build_session_store_meta(c);
             let model = c.model.clone();
-            let token_usage = c.token_usage.clone();
             let turns = c.turns.clone();
             bridge.schedule_mirror_snapshot_lazy(generation, meta, move || {
                 let loaded = turns.loaded_slice()?;
-                Some(Self::build_session_store_payload(
-                    &model,
-                    &token_usage,
-                    loaded,
-                ))
+                Some(Self::build_session_store_payload(&model, loaded))
             });
         }
     }
@@ -2206,11 +2200,7 @@ impl Antigravity {
             .flatten()?
         };
         let meta = Self::build_session_store_meta(&conversation);
-        let payload = Self::build_session_store_payload(
-            &conversation.model,
-            &conversation.token_usage,
-            &turns,
-        );
+        let payload = Self::build_session_store_payload(&conversation.model, &turns);
         Some((meta, payload))
     }
 
