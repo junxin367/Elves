@@ -4477,6 +4477,10 @@ test("临时侧边关闭回执确认后清理对应标签，未确认关闭时�
   await c.finishRelatedOperationViaReceipt(record, { ok: true, threadId: record.threadId,
     parentThreadId: "main", closed: false });
   assert.equal(closed.length, 0);
+  assert.equal(record.state, "unknown");
+  assert.equal(record.terminalUnknown, true);
+  assert.match(record.message || "", /回执内容无效/);
+  assert.equal(c.relatedThreadOperations.has(c.relatedOperationKey(record)), true);
   // 确认关闭（closed: true, ephemeral: true）后清理对应标签且不切换主会话
   record.state = "pending";
   c.relatedThreadOperations.set(c.relatedOperationKey(record), record);
@@ -4621,8 +4625,13 @@ test("持久侧边关闭的迟到回执绑定原主会话，关闭隐藏标签�
       // 关闭原主会话 main 的隐藏标签 saved-side，不影响当前 other 上下文
       tools.closeThread("saved-side", "side", "main");
       assert.equal(disposedPaneCount, 1);
-      // 更换授权后再次调用 closeThread("other-side", "side", "other")（旧主会话已切换授权）不得误关当前新授权的标签
+      // 更换授权后、尚未 updateContext 清空旧 contexts 前调用 closeThread("other-side", "side", "other")
+      // 必须命中 authorizationKey !== authorizationIdentity() 跨授权守卫，不得关闭旧授权标签
       ctxState = { ...ctxState, deviceId: "new-device" };
+      const beforeGuard = disposedPaneCount;
+      tools.closeThread("other-side", "side", "other");
+      assert.equal(disposedPaneCount, beforeGuard, "跨授权调用 closeThread 必须命中授权守卫");
+      // updateContext 切换授权后，旧主会话的关闭回执同样不得误关当前新授权的同名标签
       tools.updateContext();
       tools.openSideThread({ id: "saved-side", title: "新授权侧边", parentThreadId: "other" });
       const before = disposedPaneCount;
