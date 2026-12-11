@@ -1463,7 +1463,7 @@ export function fitFloatingApprovalArea(root, { containerTop = 0, clearWhenEmpty
 
 /**
  * 基于 core/action-guards.js 统一评估输入区操作门禁，供发送区、+ 菜单与定时弹窗共享同一份门禁真相源。
- * 保留 typeof 探测兜底，确保旧 vm 源码切片辅助（scripts/harness-source.mjs）剥离 import 时零回归。
+ * 保留 typeof 探测作为局部 mock 或未注入 core/action-guards.js 时的防御性降级兜底。
  *
  * @param {import("../../core/action-guards.js").ActionGuardInput | null | undefined} snapshot
  * @returns {import("../../core/action-guards.js").ComposerGuardEvaluation | null}
@@ -1844,7 +1844,7 @@ export function resolveEffectiveSessionSendMode({
       restrictedReason: steerGuard.reason
     };
   }
-  // 兼容 scripts/harness-source.mjs 剥离 import 后的旧 vm 测试路径：保留等价受限降级规则。
+  // 局部 mock 或未注入 core/action-guards.js 时的防御性降级兜底：保留等价受限降级规则。
   if (compacting) {
     return {
       preferred,

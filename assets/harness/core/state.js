@@ -119,8 +119,7 @@ export let session = null;
 /** @type {SidebarState | null} */
 export let sidebar = null;
 
-// 所有模块级状态 setter 均实时同步写入 coreStateStore，彻底消除旧变量与响应式 Store 之间的脏快照脱节；
-// 既有 VM 测试辅助 scripts/harness-source.mjs 已在显式 setter 映射表中登记以下 7 个 setter，保持 100% 兼容。
+// 所有模块级状态 setter 均实时同步写入 coreStateStore，彻底消除旧变量与响应式 Store 之间的脏快照脱节。
 /**
  * @param {SessionState | null} value
  * @returns {SessionState | null}

@@ -550,7 +550,7 @@ export function createSessionSendController({
       }));
       return guard.allowed ? "" : guard.reason;
     }
-    // 兼容旧 vm 源码切片剥离 import 后的侧边目标兜底规则。
+    // 局部 mock 或未注入 core/action-guards.js 时的侧边目标防御性降级兜底规则。
     const t = activeThread();
     if (!supportsSessionGoalComposer(t, { creating: creatingNow(), fixedThread: capabilities.fixedThread === true })) {
       return "当前会话不支持目标模式";

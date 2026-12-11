@@ -98,12 +98,9 @@ export function renderToolOutput(details, item, { streaming = false, streamKey =
   }
   const existingBody = details.querySelector(":scope > .tool-body");
   const hasHydrate = typeof onHydrate === "function";
-  // ARCH-005 首批生产接入：统一经 core/object-capabilities.js::describeToolOutputPipeline 解析
-  // Phase 3 deferOutput 存根（{ deferred: true, blobId, byteLen, preview }）与常规工具输出；
-  // 下方回退分支仅保留给剥离 import 的历史 harness-ui-state VM 源码切片测试，待 Phase 4 迁出至原生 ESM 后退役。
-  const pipeline = typeof describeToolOutputPipeline === "function"
-    ? describeToolOutputPipeline(item, { streaming, canHydrate: hasHydrate })
-    : null;
+  // ARCH-005 生产接入：统一经 core/object-capabilities.js::describeToolOutputPipeline 解析
+  // Phase 3 deferOutput 存根（{ deferred: true, blobId, byteLen, preview }）与常规工具输出。
+  const pipeline = describeToolOutputPipeline(item, { streaming, canHydrate: hasHydrate });
 
   if (pipeline?.mode === "deferred") {
     const prev = existingBody?._toolOutputState;
@@ -259,23 +256,8 @@ export function renderToolOutput(details, item, { streaming = false, streamKey =
     return;
   }
   // 原命令卡与任务详情共用已确认的最终输出；初次转后台的启动回执不冒充最终 stdout。
-  const finalBackground = pipeline
-    ? pipeline.isFinalBackground
-    : (item.type === "commandExecution" && typeof item.backgroundOutput === "string");
-  let text;
-  if (pipeline) {
-    text = pipeline.fullText;
-  } else {
-    const content = item.type === "commandExecution" ? (finalBackground ? item.backgroundOutput : item.aggregatedOutput || item.output || "")
-      : item.type === "reasoning" ? [item.summary, item.content].flatMap(value => Array.isArray(value) ? value.map(entry => entry.text || entry) : [value || ""]).join("\n\n")
-      : item.type === "fileChange" ? (item.changes || []).map(change => {
-        const diffText = typeof change?.diff === "string" ? change.diff
-          : (typeof change?.patch === "string" ? change.patch : (typeof change?.content === "string" ? change.content : ""));
-        return `${change?.path || ""}\n${diffText}`;
-      }).join("\n\n")
-      : item.type === "error" ? item.message : JSON.stringify(item, null, 2);
-    text = typeof content === "string" ? content : JSON.stringify(content ?? "");
-  }
+  const finalBackground = pipeline.isFinalBackground;
+  const text = pipeline.fullText;
 
   // 思考过程展开态（3A 零 UI 变化）：原位复用 .tool-body 与 .reasoning-output，
   // 保留已展开的 shown 分页量、划词选区与滚动条位置，并接入平滑吐字与增量分块渐显。

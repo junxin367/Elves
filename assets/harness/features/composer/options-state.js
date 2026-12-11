@@ -52,8 +52,7 @@ export function setRemoteFastWriting(value) { return remoteFastWriting = value; 
 // 用户要求 Fast 复用模型目录和会话详情；这里只协调尚未完成的保存，不另建模型能力或会话开关缓存。
 export const remoteFastWrites = new Map();
 // 按实例 contextKey 隔离的模型目录运行态注册表，消除主/侧跨后端或跨实例双开时全局单槽 models/modelDefaults 串用；
-// 原有全局 models/modelDefaults/modelsLoadedAt/modelsPromise/modelLoadError 保留为主面板当前实例的实时镜像，
-// 并保持 setter 单行声明以兼容 scripts/harness-source.mjs 自动装配扫描。
+// 原有全局 models/modelDefaults/modelsLoadedAt/modelsPromise/modelLoadError 保留为主面板当前实例的实时镜像。
 export const modelCatalogByKey = new Map();
 export function ensureModelCatalogEntry(key) {
   const targetKey = key || "codex";

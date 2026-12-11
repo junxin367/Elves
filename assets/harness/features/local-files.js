@@ -184,26 +184,6 @@ function independentFileWindowSupported() {
     && (typeof matchMedia !== "function" || matchMedia("(min-width:761px)").matches);
 }
 
-// 用户要求（UI-005）：会话正文、文件列表与变更列表右键菜单按真实文件能力隐藏不适用项（不再置灰占位），
-// 保持菜单顺序不变，且复制区上方所有打开项都隐藏时不留悬空分隔线。
-// 优先采用后端 /api/workspace/file-capabilities 的内容与存在性实测结果；仅在旧服务或慢网兜底时使用本地推断表。
-const FILE_MENU_HTML_EXTS = new Set(["html", "htm", "xhtml"]);
-// 用户要求文件预览增加 ICO 格式支持，本地兜底能力推断表同步将 ico 归入光栅图片而非不支持二进制。
-const FILE_MENU_RASTER_EXTS = new Set(["png", "jpg", "jpeg", "gif", "webp", "ico"]);
-const FILE_MENU_OFFICE_PREVIEW_EXTS = new Set(["xlsx", "xlsm", "xltx", "ods", "docx", "odt", "pptx"]);
-const FILE_MENU_MEDIA_PREVIEW_EXTS = new Set([
-  "mp4", "m4v", "mov", "webm", "ogv", "ogg", "oga", "opus", "mp3", "m4a", "aac", "wav", "flac"
-]);
-const FILE_MENU_UNSUPPORTED_BINARY_EXTS = new Set([
-  "xls", "doc", "ppt", "7z", "rar", "tar", "gz", "bz2", "xz",
-  "dwg", "dxf", "psd", "ai", "sketch", "fig",
-  "sqlite", "sqlite3", "db", "exe", "dll", "msi",
-  "mkv", "avi", "wmv", "bmp", "avif",
-  "wasm", "pyc", "so", "dylib", "bin", "apk", "ipa", "dmg", "iso"
-]);
-const FILE_MENU_ANDROID_MAX_BROWSER_BYTES = 4 * 1024 * 1024;
-const FILE_MENU_PDF_MAX_PREVIEW_BYTES = 32 * 1024 * 1024;
-const FILE_MENU_LARGE_BINARY_MAX_PREVIEW_BYTES = 64 * 1024 * 1024;
 // 用户要求优化会话右键菜单「引用」项判断速度：将文件能力缓存延长至 15s（与 paths-exist 对齐），
 // 并结合在途请求复用与右键前预热，让菜单弹出时直接命中完整能力；授权或会话变更由 invalidateFileMenuCapabilities 清空。
 const FILE_MENU_CAPABILITY_CACHE_TTL_MS = 15000;
@@ -216,99 +196,19 @@ const FILE_PATHS_EXIST_BATCH_LIMIT = 64;
 const FILE_PATHS_EXIST_MAX_PATH_BYTES = 16 * 1024;
 const FILE_PATHS_EXIST_MAX_BATCH_BYTES = 192 * 1024;
 
-function extractFileMenuExtension(path) {
-  const clean = String(path || "").trim()
-    .replace(/(?::[1-9]\d*(?::[1-9]\d*)?|#L[1-9]\d*(?:C\d+)?(?:-L?\d+(?:C\d+)?)?)$/u, "")
-    .replaceAll("\\", "/");
-  const name = clean.split("/").at(-1) || "";
-  const dot = name.lastIndexOf(".");
-  return dot > 0 && dot < name.length - 1 ? name.slice(dot + 1).toLowerCase() : "";
-}
-
+// 用户要求（UI-005）：会话正文、文件列表与变更列表右键菜单按真实文件能力隐藏不适用项（不再置灰占位），
+// 保持菜单顺序不变，且复制区上方所有打开项都隐藏时不留悬空分隔线；优先采用后端 /api/workspace/file-capabilities
+// 实测结果，本地兜底能力推断（含 ICO 光栅图片支持与各端尺寸/格式白名单）已统一收口至 core/object-capabilities.js。
 export function inferFallbackFileMenuCapabilities({ path = "", kind = "file", status = "", size = null } = {}) {
-  // ARCH-005 单源委托：生产与原生 ESM 环境统一由 core/object-capabilities.js 推算文件/目录/变更兜底能力；
-  // 下列回退分支仅保留给剥离 import 的历史 harness-ui-state VM 源码切片测试，待 Phase 4 全部迁出至原生 ESM 后退役。
-  if (typeof inferWorkspaceTargetFallbackCapabilities === "function") {
-    const inferred = inferWorkspaceTargetFallbackCapabilities({ path, kind, status, size });
-    return {
-      exists: inferred.exists,
-      canPreview: inferred.canPreview,
-      canOpenBrowserDesktop: inferred.canOpenBrowserDesktop,
-      canOpenBrowserAndroid: inferred.canOpenBrowserAndroid,
-      canReveal: inferred.canReveal,
-      canOpenIn: inferred.canOpenIn,
-      openInCategory: inferred.openInCategory
-    };
-  }
-  if (kind === "directory") {
-    return {
-      exists: true,
-      canPreview: true,
-      canOpenBrowserDesktop: false,
-      canOpenBrowserAndroid: false,
-      canReveal: false,
-      canOpenIn: false,
-      openInCategory: "none"
-    };
-  }
-  const isChange = kind === "change";
-  const deleted = isChange && ["D", "DELETED"].includes(String(status || "").toUpperCase());
-  const exists = !deleted;
-  const ext = extractFileMenuExtension(path);
-  const hasSize = Number.isFinite(size);
-  const over4MiB = hasSize && size > FILE_MENU_ANDROID_MAX_BROWSER_BYTES;
-  const isHtml = FILE_MENU_HTML_EXTS.has(ext);
-  const isRaster = FILE_MENU_RASTER_EXTS.has(ext);
-  const isSvg = ext === "svg";
-  const isPdf = ext === "pdf";
-  const isOffice = FILE_MENU_OFFICE_PREVIEW_EXTS.has(ext);
-  const isZip = ext === "zip";
-  const isMedia = FILE_MENU_MEDIA_PREVIEW_EXTS.has(ext);
-  const isUnsupportedBinary = FILE_MENU_UNSUPPORTED_BINARY_EXTS.has(ext);
-  const svgWithinBudget = !hasSize || (size > 0 && size <= FILE_MENU_ANDROID_MAX_BROWSER_BYTES);
-
-  let canPreview;
-  if (isChange) {
-    // 变更页仅支持文本或图片差异（每侧 <= 4 MiB），已删除的文本/图片仍可读 Git 旧侧；其余二进制均无差异预览。
-    if (over4MiB) canPreview = false;
-    else if (isSvg) canPreview = svgWithinBudget;
-    else if (isHtml || isRaster) canPreview = true;
-    else if (isPdf || isOffice || isZip || isMedia || isUnsupportedBinary) canPreview = false;
-    else canPreview = true;
-  } else if (!exists || isUnsupportedBinary) {
-    canPreview = false;
-  } else if (isSvg) {
-    canPreview = svgWithinBudget;
-  } else if (isPdf) {
-    canPreview = !hasSize || size <= FILE_MENU_PDF_MAX_PREVIEW_BYTES;
-  } else if (isOffice || isRaster) {
-    canPreview = !hasSize || size <= FILE_MENU_LARGE_BINARY_MAX_PREVIEW_BYTES;
-  } else {
-    canPreview = true;
-  }
-
-  // 用户确认 UI-005 推荐白名单：「浏览器打开」仅对 HTML、支持图片（含安全 SVG）全端显示，PDF 仅非 Android 端显示；
-  // 桌面端高分辨率大位图（>64 MiB）不经后端像素解码仍可浏览器打开；Android /api/workspace/view 硬限制 4 MiB，超限隐藏。
-  const canOpenBrowserDesktop = exists && (
-    isHtml
-    || (isRaster && (!hasSize || size > 0))
-    || (isSvg && svgWithinBudget)
-    || isPdf
-  );
-  const canOpenBrowserAndroid = exists && !over4MiB && (
-    isHtml
-    || (isRaster && (!hasSize || size > 0))
-    || (isSvg && svgWithinBudget)
-  );
-  const isNonText = isRaster || isPdf || isOffice || isZip || isMedia || isUnsupportedBinary;
+  const inferred = inferWorkspaceTargetFallbackCapabilities({ path, kind, status, size });
   return {
-    exists,
-    canPreview,
-    canOpenBrowserDesktop,
-    canOpenBrowserAndroid,
-    canReveal: exists,
-    canOpenIn: exists,
-    openInCategory: !exists ? "none" : isNonText ? "nonText" : "text"
+    exists: inferred.exists,
+    canPreview: inferred.canPreview,
+    canOpenBrowserDesktop: inferred.canOpenBrowserDesktop,
+    canOpenBrowserAndroid: inferred.canOpenBrowserAndroid,
+    canReveal: inferred.canReveal,
+    canOpenIn: inferred.canOpenIn,
+    openInCategory: inferred.openInCategory
   };
 }
 
@@ -815,140 +715,45 @@ export function buildFileContextMenuOptions({
   onCopyFullPath = null,
   onCopyRelativePath = null
 } = {}) {
-  // ARCH-005 首批生产接入：正文链接、文件树与变更列表右键菜单统一经 core/object-capabilities.js
-  // 的对象能力描述器生成声明式菜单项，100% 保持 UI-005 既有顺序、图标、文案、分隔线与跨端裁剪；
-  // 下方分支仅作为剥离 import 的历史 harness-ui-state VM 源码切片测试兼容兜底，待 Phase 4 迁出至原生 ESM 后退役。
-  if (typeof buildWorkspaceTargetMenuDescriptors === "function") {
-    return buildWorkspaceTargetMenuDescriptors(
-      {
-        path: path || relativePath || fullPath,
-        fullPath,
-        relativePath,
-        kind,
-        status,
-        size,
-        capabilities
-      },
-      {
-        valid,
-        readOnly,
-        android,
-        canOpenFile,
-        showIndependentWindow,
-        canOpenIndependentWindow,
-        canOpenBrowser,
-        supportsOpenIn: Boolean(opening),
-        supportsRevealInExplorer: Boolean(opening),
-        openInDisabled: Boolean(opening?.disabled),
-        opening,
-        canQuote: Boolean(canQuoteFile),
-        normalizeRelativePath: typeof normalizeWorkspaceRelativePath === "function"
-          ? normalizeWorkspaceRelativePath : null
-      },
-      {
-        onOpenFile,
-        onOpenIndependentWindow,
-        onOpenBrowser,
-        renderRevealIcon: () => applicationIcon("fileManager"),
-        onQuote: onQuoteFile,
-        onCopyPath: value => (onCopyFullPath ? onCopyFullPath(value) : void copyText(value)),
-        onCopyRelativePath: value => (onCopyRelativePath ? onCopyRelativePath(value) : void copyText(value)),
-        preserveInvalidItems: true
-      }
-    );
-  }
-  const resolved = capabilities || inferFallbackFileMenuCapabilities({
-    path: path || relativePath || fullPath,
-    kind,
-    status,
-    size
-  });
-  const openItems = [];
-  if (resolved.canPreview && canOpenFile && typeof onOpenFile === "function") {
-    openItems.push({
-      value: "openFile", label: "打开文件", icon: "folder",
-      disabled: !valid,
-      action: () => onOpenFile?.()
-    });
-  }
-  if (showIndependentWindow && resolved.canPreview
-      && (!valid || canOpenIndependentWindow) && typeof onOpenIndependentWindow === "function") {
-    openItems.push({
-      value: "openPreviewWindow", label: "独立窗口打开", icon: "window",
-      disabled: !valid,
-      action: () => onOpenIndependentWindow?.()
-    });
-  }
-  // 非 Android 端调用宿主机 /api/workspace/open-browser 会触发写操作只读校验（403），故只读端隐藏；
-  // Android 端走只读 /api/workspace/view（需已有会话 threadId 且 <= 4 MiB），新建页无 threadId 直接隐藏而非置灰。
-  const browserAllowedByFormat = android
-    ? resolved.canOpenBrowserAndroid
-    : (!readOnly && resolved.canOpenBrowserDesktop);
-  if (browserAllowedByFormat && (!valid || canOpenBrowser) && typeof onOpenBrowser === "function") {
-    openItems.push({
-      value: "openBrowser", label: "浏览器打开", icon: "globe",
-      disabled: !valid,
-      action: () => onOpenBrowser?.()
-    });
-  }
-  if (opening && resolved.canReveal && (!valid || !opening.disabled)) {
-    openItems.push({
-      value: "revealFile", label: "在 File Explorer 打开",
-      renderIcon: () => applicationIcon("fileManager"),
-      disabled: !valid || opening.disabled,
-      action: () => (typeof opening.revealFile === "function"
-        ? opening.revealFile()
-        : opening.openTarget({ target: "fileManager" }))
-    });
-  }
-  if (opening && resolved.canOpenIn && resolved.openInCategory !== "none" && (!valid || !opening.disabled)) {
-    openItems.push({
-      ...opening,
-      value: "openIn",
-      label: "打开方式",
-      icon: "window",
-      disabled: !valid || opening.disabled
-    });
-  }
-  // OPT-011：可写工作区文件/目录（必须有合法工作区内相对路径，项目外文件不开放整文件引用）新增「引用此文件/目录到输入框」，
-  // 优先采用后端权威返回的工作区根相对路径（解决 Git 子目录会话基准错位与目录/文件区分），不拷贝磁盘副本。
-  const quoteSourcePath = capabilities?.outsideWorkspace === true
-    ? ""
-    : (capabilities?.workspaceRelativePath || relativePath || "");
-  const normalizedRelPath = quoteSourcePath
-    ? (typeof normalizeWorkspaceRelativePath === "function"
-      ? normalizeWorkspaceRelativePath(quoteSourcePath)
-      : String(quoteSourcePath).replaceAll("\\", "/").replace(/^\.\/+/, ""))
-    : "";
-  const isDirectoryTarget = capabilities?.kind === "directory" || kind === "directory";
-  if (canQuoteFile && !readOnly && resolved.exists && normalizedRelPath && typeof onQuoteFile === "function") {
-    openItems.push({
-      value: "quoteFile",
-      label: isDirectoryTarget ? "引用此目录到输入框" : "引用此文件到输入框",
-      icon: "quote",
-      disabled: !valid,
-      action: () => onQuoteFile(normalizedRelPath, { isDirectory: isDirectoryTarget })
-    });
-  }
-  const copyItems = [];
-  if (fullPath) {
-    copyItems.push({
-      value: "copyPath", label: "复制路径", icon: "copy",
-      disabled: !valid,
-      action: () => onCopyFullPath ? onCopyFullPath(fullPath) : void copyText(fullPath)
-    });
-  }
-  if (relativePath) {
-    copyItems.push({
-      value: "copyRelativePath", label: "复制相对路径", icon: "copy",
-      disabled: !valid,
-      action: () => onCopyRelativePath ? onCopyRelativePath(relativePath) : void copyText(relativePath)
-    });
-  }
-  if (openItems.length > 0 && copyItems.length > 0) {
-    copyItems[0].separatorBefore = true;
-  }
-  return [...openItems, ...copyItems];
+  // ARCH-005 单源委托：正文链接、文件树与变更列表右键菜单统一经 core/object-capabilities.js
+  // 的对象能力描述器生成声明式菜单项，100% 保持 UI-005 既有顺序、图标、文案、分隔线与跨端裁剪。
+  return buildWorkspaceTargetMenuDescriptors(
+    {
+      path: path || relativePath || fullPath,
+      fullPath,
+      relativePath,
+      kind,
+      status,
+      size,
+      capabilities
+    },
+    {
+      valid,
+      readOnly,
+      android,
+      canOpenFile,
+      showIndependentWindow,
+      canOpenIndependentWindow,
+      canOpenBrowser,
+      supportsOpenIn: Boolean(opening),
+      supportsRevealInExplorer: Boolean(opening),
+      openInDisabled: Boolean(opening?.disabled),
+      opening,
+      canQuote: Boolean(canQuoteFile),
+      normalizeRelativePath: typeof normalizeWorkspaceRelativePath === "function"
+        ? normalizeWorkspaceRelativePath : null
+    },
+    {
+      onOpenFile,
+      onOpenIndependentWindow,
+      onOpenBrowser,
+      renderRevealIcon: () => applicationIcon("fileManager"),
+      onQuote: onQuoteFile,
+      onCopyPath: value => (onCopyFullPath ? onCopyFullPath(value) : void copyText(value)),
+      onCopyRelativePath: value => (onCopyRelativePath ? onCopyRelativePath(value) : void copyText(value)),
+      preserveInvalidItems: true
+    }
+  );
 }
 
 export function localFileReferenceActions({ openFile, getThread = null, getThreadId = null, getParentThreadId = null } = {}) {

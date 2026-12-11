@@ -69,7 +69,7 @@ export function scheduledMessagesSupported() {
 // ARCH-003 / UI-010 单源门禁：主会话定时发送的打开弹窗与确认时间优先直接复用 composer.js::buildMainComposerGuardSnapshot，
 // 并统一经 core/action-guards.js 的 canScheduleMessage 判定（含 deleting、instanceEnabled、activity?.busy/stopping 与完整只读态），
 // 确保在「删除锁定 / 实例停用 / 额度受限 + 存在排队消息 / 队列暂停 / 正在运行」等场景下与 + 菜单、发送控制器保持 100% 一致；
-// 保留 typeof 探测兜底，确保旧 vm 切片测试（scripts/harness-source.mjs）剥离 import 时零回归。
+// 保留 typeof 探测作为局部 mock 或未注入 core/action-guards.js 时的防御性降级兜底。
 function buildMainScheduleGuardSnapshot(overrides = {}) {
   if (typeof buildMainComposerGuardSnapshot === "function") {
     return buildMainComposerGuardSnapshot({
@@ -139,7 +139,7 @@ export function evaluateMainScheduleGuard(overrides = {}) {
   if (typeof canScheduleMessage === "function") {
     return canScheduleMessage(snapshot);
   }
-  // 兼容旧 vm 源码切片测试剥离 import 后的等价兜底（规则与 core/action-guards.js 保持一致）。
+  // 局部 mock 或未注入 core/action-guards.js 时的防御性降级兜底（规则与 core/action-guards.js 保持一致）。
   if (!snapshot.supportsScheduled) {
     return { allowed: false, code: "scheduled_unsupported", reason: "当前服务暂不支持定时发送" };
   }

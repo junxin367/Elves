@@ -170,7 +170,7 @@ export function createSessionAuxController({
     if (typeof canScheduleMessage === "function") {
       return canScheduleMessage(snapshot);
     }
-    // 兼容旧 vm 源码切片剥离 import 后的等价兜底，确保不与核心规则分叉。
+    // 局部 mock 或未注入 core/action-guards.js 时的防御性降级兜底，确保不与核心规则分叉。
     if (!snapshot.supportsScheduled) {
       return { allowed: false, code: "scheduled_unsupported", reason: "当前服务暂不支持定时发送" };
     }
