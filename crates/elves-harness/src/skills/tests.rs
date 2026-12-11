@@ -2,10 +2,14 @@ use std::collections::BTreeMap;
 
 use serde_json::json;
 
+use super::antigravity_junction::{
+    AntigravityExcludeOp, ManagedJunctionManifest, ManagedJunctionRecord,
+    SkippedJunctionLogTracker, expand_entry_path_key, plan_antigravity_skills_json_update,
+};
 use super::frontmatter::{parse_skill_frontmatter, split_skill_md, update_skill_md_fields};
 use super::link::{
     create_dir_link, ensure_instance_link, is_link_or_reparse, link_points_to,
-    remove_instance_entry, remove_link_only, windows_path_to_wsl,
+    remove_instance_entry, remove_link_only, windows_normalized_path_key, windows_path_to_wsl,
 };
 use super::model::{
     NativeSkillEntry, NativeSkillsSnapshot, SkillBundle, SkillEntry, SkillRegistryDocument,
@@ -833,4 +837,1101 @@ fn skills_config_inline_table_and_malformed_exclude_handling() {
             .unwrap()
             .is_none()
     );
+}
+
+#[test]
+fn antigravity_junction_path_helpers_normalize_and_reject_roots() {
+    assert_eq!(
+        windows_normalized_path_key(r"\\?\C:\Users\Demo\.local\share\Ego\"),
+        "c:/users/demo/.local/share/ego"
+    );
+    assert_eq!(
+        windows_normalized_path_key(r"\??\C:/Users/demo/.local/share/ego"),
+        "c:/users/demo/.local/share/ego"
+    );
+    assert_eq!(windows_normalized_path_key(r"D:\"), "d:/");
+
+    #[cfg(windows)]
+    {
+        use std::path::Path;
+
+        use super::link::{resolve_link_hop_path, split_resolved_skill_parent};
+
+        let link = Path::new(r"C:\Users\demo\.agents\skills\ego-browser");
+        assert_eq!(
+            resolve_link_hop_path(link, Path::new(r"\??\C:\Users\demo\ext\ego-browser")),
+            Some(std::path::PathBuf::from(r"C:\Users\demo\ext\ego-browser"))
+        );
+        assert_eq!(
+            resolve_link_hop_path(link, Path::new(r"..\..\ext\.\ego-browser")),
+            Some(std::path::PathBuf::from(r"C:\Users\demo\ext\ego-browser"))
+        );
+        assert_eq!(
+            resolve_link_hop_path(link, Path::new(r"\shared\skills\ego-browser")),
+            Some(std::path::PathBuf::from(r"C:\shared\skills\ego-browser"))
+        );
+        assert_eq!(
+            resolve_link_hop_path(
+                link,
+                Path::new(r"\??\Volume{12345678-1234-1234-1234-1234567890ab}\")
+            ),
+            None
+        );
+        assert_eq!(resolve_link_hop_path(link, Path::new(r"C:rel\skill")), None);
+
+        let split = split_resolved_skill_parent(Path::new(
+            r"\\?\C:\Users\demo\.local\share\ego\active_version_dir\ego-skills\ego-browser",
+        ))
+        .unwrap();
+        assert_eq!(
+            split.parent_path,
+            r"C:\Users\demo\.local\share\ego\active_version_dir\ego-skills"
+        );
+        assert_eq!(split.folder_name, "ego-browser");
+
+        let root_child = split_resolved_skill_parent(Path::new(r"D:\direct-skill")).unwrap();
+        assert_eq!(root_child.parent_path, r"D:\");
+        assert_eq!(root_child.folder_name, "direct-skill");
+
+        assert_eq!(
+            split_resolved_skill_parent(Path::new(r"D:\")),
+            Err("missing_parent_or_root_path")
+        );
+    }
+}
+
+#[test]
+fn antigravity_junction_plan_merges_same_parent_handles_alias_and_preserves_manual_entries() {
+    let home = std::path::Path::new(r"C:\Users\demo");
+    let canonical_root = std::path::Path::new(r"C:\Users\demo\.agents\skills");
+    let orig = "\u{feff}{\r\n  \"inherits\": \"./base.json\",\r\n  \"customMeta\": 42,\r\n  \"entries\": [\r\n    {\r\n      \"path\": \"~/.codex/skills\"\r\n    },\r\n    {\r\n      \"path\": \"~/.local/share/manual-all\"\r\n    },\r\n    {\r\n      \"path\": \"C:/Users/Demo/ext/partial\",\r\n      \"include_only\": [\r\n        \"user-only\"\r\n      ]\r\n    }\r\n  ]\r\n}\r\n";
+
+    let mut observed = BTreeMap::new();
+    // 1. 同父目录两个技能（其中 my-ego 为异名联接，指向实体目录 ego-browser）
+    observed.insert(
+        "my-ego".into(),
+        ManagedJunctionRecord {
+            parent_path: r"C:\Users\demo\.local\share\ego\active_version_dir\ego-skills".into(),
+            folder_name: "ego-browser".into(),
+        },
+    );
+    observed.insert(
+        "ego-sibling".into(),
+        ManagedJunctionRecord {
+            parent_path: r"c:/users/demo/.local/share/ego/active_version_dir/ego-skills/".into(),
+            folder_name: "alpha-helper".into(),
+        },
+    );
+    // 2. 已被用户手工全目录 `entries`（含 `~` 展开）覆盖 -> 不重复写入、不接管
+    observed.insert(
+        "covered-manual".into(),
+        ManagedJunctionRecord {
+            parent_path: r"C:\Users\demo\.local\share\manual-all".into(),
+            folder_name: "covered-folder".into(),
+        },
+    );
+    // 3. 用户手工条目 `partial` 仅含 `user-only`，未覆盖 `extra-junc` -> 保留用户条目不动，独立新建托管条目
+    observed.insert(
+        "extra-junc".into(),
+        ManagedJunctionRecord {
+            parent_path: r"C:\Users\demo\ext\partial".into(),
+            folder_name: "extra-junc".into(),
+        },
+    );
+    // 4. 父目录本身就是 `~/.agents/skills/` -> 官方原生直扫，跳过桥接
+    observed.insert(
+        "self-agents".into(),
+        ManagedJunctionRecord {
+            parent_path: r"C:\Users\demo\.agents\skills".into(),
+            folder_name: "plain-target".into(),
+        },
+    );
+
+    let empty_manifest = ManagedJunctionManifest::default();
+    let step1 = plan_antigravity_skills_json_update(
+        orig,
+        AntigravityExcludeOp::Keep,
+        &observed,
+        &empty_manifest,
+        Some(home),
+        Some(canonical_root),
+    )
+    .unwrap();
+    let json1 = step1.updated_skills_json.expect("should add managed entries");
+    let manifest1 = step1.updated_manifest.expect("should update manifest");
+    assert!(json1.starts_with('\u{feff}'));
+    assert!(json1.contains("\r\n"));
+    assert!(manifest1.skills.contains_key("my-ego"));
+    assert!(manifest1.skills.contains_key("ego-sibling"));
+    assert!(manifest1.skills.contains_key("extra-junc"));
+    assert!(!manifest1.skills.contains_key("covered-manual"));
+    assert!(!manifest1.skills.contains_key("self-agents"));
+
+    let doc1: serde_json::Value = serde_json::from_str(json1.trim_start_matches('\u{feff}')).unwrap();
+    assert_eq!(doc1["inherits"], json!("./base.json"));
+    assert_eq!(doc1["customMeta"], json!(42));
+    let entries1 = doc1["entries"].as_array().unwrap();
+    // 原 3 条用户手工条目 + 1 条合并后的 ego-skills 托管条目 + 1 条独立 partial 托管条目 = 5 条
+    assert_eq!(entries1.len(), 5);
+    assert_eq!(entries1[0], json!({ "path": "~/.codex/skills" }));
+    assert_eq!(entries1[1], json!({ "path": "~/.local/share/manual-all" }));
+    assert_eq!(
+        entries1[2],
+        json!({ "path": "C:/Users/Demo/ext/partial", "include_only": ["user-only"] })
+    );
+    // 验证只写官方标准字段 `path` / `include_only`，无任何私有字段，且同父目录去重排序归并
+    let ego_entry = entries1
+        .iter()
+        .find(|e| {
+            e["path"]
+                .as_str()
+                .is_some_and(|p| p.to_ascii_lowercase().contains("active_version_dir"))
+        })
+        .unwrap();
+    assert_eq!(ego_entry.as_object().unwrap().len(), 2);
+    assert_eq!(
+        ego_entry["include_only"],
+        json!(["alpha-helper", "ego-browser"])
+    );
+
+    // 幂等零写盘：无变化再次对账返回 (None, None)
+    let idempotent = plan_antigravity_skills_json_update(
+        &json1,
+        AntigravityExcludeOp::Keep,
+        &observed,
+        &manifest1,
+        Some(home),
+        Some(canonical_root),
+    )
+    .unwrap();
+    assert!(idempotent.updated_skills_json.is_none());
+    assert!(idempotent.updated_manifest.is_none());
+
+    // 异名联接关闭：写入顶层 `exclude: ["my-ego"]` 并从托管条目移除 `ego-browser`，保留同父目录 `alpha-helper`
+    let step2 = plan_antigravity_skills_json_update(
+        &json1,
+        AntigravityExcludeOp::Exclude("my-ego"),
+        &observed,
+        &manifest1,
+        Some(home),
+        Some(canonical_root),
+    )
+    .unwrap();
+    let json2 = step2
+        .updated_skills_json
+        .expect("should exclude and trim include_only");
+    let manifest2 = step2.updated_manifest.expect("should drop my-ego from manifest");
+    assert!(!manifest2.skills.contains_key("my-ego"));
+    assert!(manifest2.skills.contains_key("ego-sibling"));
+    let doc2: serde_json::Value = serde_json::from_str(json2.trim_start_matches('\u{feff}')).unwrap();
+    assert_eq!(doc2["exclude"], json!(["my-ego"]));
+    let ego_entry2 = doc2["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| {
+            e["path"]
+                .as_str()
+                .is_some_and(|p| p.to_ascii_lowercase().contains("active_version_dir"))
+        })
+        .unwrap();
+    assert_eq!(ego_entry2["include_only"], json!(["alpha-helper"]));
+
+    // 重新启用 `my-ego`：清除顶层 `exclude` 并恢复托管 `include_only`
+    let step3 = plan_antigravity_skills_json_update(
+        &json2,
+        AntigravityExcludeOp::Clear("my-ego"),
+        &observed,
+        &manifest2,
+        Some(home),
+        Some(canonical_root),
+    )
+    .unwrap();
+    let json3 = step3.updated_skills_json.expect("should restore my-ego");
+    let manifest3 = step3.updated_manifest.expect("should re-add my-ego");
+    let doc3: serde_json::Value = serde_json::from_str(json3.trim_start_matches('\u{feff}')).unwrap();
+    assert!(doc3.get("exclude").is_none());
+    assert!(manifest3.skills.contains_key("my-ego"));
+
+    // 模拟用户在 Elves 托管条目 `include_only` 中手工追加了 `"manual-extra"`：
+    // 删除 `my-ego` 与卸载 `ego-sibling` 后，托管项收回但保留用户手工追加的 `"manual-extra"`。
+    let mut doc3_user_edit = doc3.clone();
+    for item in doc3_user_edit["entries"].as_array_mut().unwrap() {
+        if item["path"]
+            .as_str()
+            .is_some_and(|p| p.to_ascii_lowercase().contains("active_version_dir"))
+        {
+            item["include_only"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!("manual-extra"));
+        }
+    }
+    let json3_user = serde_json::to_string_pretty(&doc3_user_edit).unwrap();
+    let mut observed_after_uninstall = observed.clone();
+    observed_after_uninstall.remove("ego-sibling");
+    observed_after_uninstall.remove("extra-junc");
+    // `my-ego` 仍在 observed 中（模拟 handle_delete 先清理实例、后删源目录的时序），通过 `Delete("my-ego")` 立即收回
+    let step4 = plan_antigravity_skills_json_update(
+        &json3_user,
+        AntigravityExcludeOp::Delete("my-ego"),
+        &observed_after_uninstall,
+        &manifest3,
+        Some(home),
+        Some(canonical_root),
+    )
+    .unwrap();
+    let json4 = step4.updated_skills_json.expect("should reclaim deleted/uninstalled");
+    let manifest4 = step4.updated_manifest.expect("manifest should become empty");
+    assert!(manifest4.skills.is_empty());
+    let doc4: serde_json::Value = serde_json::from_str(&json4).unwrap();
+    let entries4 = doc4["entries"].as_array().unwrap();
+    // `extra-junc` 独立托管条目变空已整条移除，用户手工 `partial` 条目完好保留；
+    // `ego-skills` 条目中只剩用户手工追加的 `"manual-extra"`。
+    assert_eq!(entries4.len(), 4);
+    assert_eq!(
+        entries4[2],
+        json!({ "path": "C:/Users/Demo/ext/partial", "include_only": ["user-only"] })
+    );
+    assert_eq!(entries4[3]["include_only"], json!(["manual-extra"]));
+
+    // 多别名指向同一 `(parent, folder)`：关闭其一不移出 `include_only`，全关后整条移除并清理空 `entries` 键
+    let mut shared_obs = BTreeMap::new();
+    shared_obs.insert(
+        "alias-a".into(),
+        ManagedJunctionRecord {
+            parent_path: r"D:\shared-ext".into(),
+            folder_name: "real-skill".into(),
+        },
+    );
+    shared_obs.insert(
+        "alias-b".into(),
+        ManagedJunctionRecord {
+            parent_path: r"D:\shared-ext".into(),
+            folder_name: "real-skill".into(),
+        },
+    );
+    let s_add = plan_antigravity_skills_json_update(
+        "",
+        AntigravityExcludeOp::Keep,
+        &shared_obs,
+        &ManagedJunctionManifest::default(),
+        Some(home),
+        Some(canonical_root),
+    )
+    .unwrap();
+    let s_json1 = s_add.updated_skills_json.unwrap();
+    let s_man1 = s_add.updated_manifest.unwrap();
+    let s_doc1: serde_json::Value = serde_json::from_str(&s_json1).unwrap();
+    assert_eq!(s_doc1["entries"][0]["include_only"], json!(["real-skill"]));
+
+    let s_off_a = plan_antigravity_skills_json_update(
+        &s_json1,
+        AntigravityExcludeOp::Exclude("alias-a"),
+        &shared_obs,
+        &s_man1,
+        Some(home),
+        Some(canonical_root),
+    )
+    .unwrap();
+    let s_json2 = s_off_a.updated_skills_json.unwrap();
+    let s_man2 = s_off_a.updated_manifest.unwrap();
+    let s_doc2: serde_json::Value = serde_json::from_str(&s_json2).unwrap();
+    assert_eq!(s_doc2["exclude"], json!(["alias-a"]));
+    assert_eq!(
+        s_doc2["entries"][0]["include_only"],
+        json!(["real-skill"]),
+        "alias-b 仍启用时不得移出共享目标目录"
+    );
+
+    let s_off_b = plan_antigravity_skills_json_update(
+        &s_json2,
+        AntigravityExcludeOp::Exclude("alias-b"),
+        &shared_obs,
+        &s_man2,
+        Some(home),
+        Some(canonical_root),
+    )
+    .unwrap();
+    let s_json3 = s_off_b.updated_skills_json.unwrap();
+    let s_doc3: serde_json::Value = serde_json::from_str(&s_json3).unwrap();
+    assert!(
+        s_doc3.get("entries").is_none(),
+        "最后一个托管条目清空后应整条移除并删除空 entries 键"
+    );
+    assert_eq!(s_doc3["exclude"], json!(["alias-a", "alias-b"]));
+
+    // 负向边界：非法 JSON / 非对象根 / 非数组 entries 均报错；空白且无外部 Junction 零写盘
+    assert!(
+        plan_antigravity_skills_json_update(
+            "{invalid json",
+            AntigravityExcludeOp::Keep,
+            &BTreeMap::new(),
+            &ManagedJunctionManifest::default(),
+            None,
+            None,
+        )
+        .is_err()
+    );
+    assert!(
+        plan_antigravity_skills_json_update(
+            "[]",
+            AntigravityExcludeOp::Keep,
+            &BTreeMap::new(),
+            &ManagedJunctionManifest::default(),
+            None,
+            None,
+        )
+        .is_err()
+    );
+    assert!(
+        plan_antigravity_skills_json_update(
+            r#"{"entries":"not-an-array"}"#,
+            AntigravityExcludeOp::Keep,
+            &BTreeMap::new(),
+            &ManagedJunctionManifest::default(),
+            None,
+            None,
+        )
+        .is_err()
+    );
+    let empty_noop = plan_antigravity_skills_json_update(
+        "",
+        AntigravityExcludeOp::Keep,
+        &BTreeMap::new(),
+        &ManagedJunctionManifest::default(),
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(empty_noop.updated_skills_json.is_none());
+    assert!(empty_noop.updated_manifest.is_none());
+}
+
+#[cfg(windows)]
+#[test]
+fn antigravity_junction_windows_real_filesystem_multihop_and_errors() {
+    use super::link::{
+        create_raw_windows_junction_for_test, is_windows_ntfs_junction,
+        resolve_windows_ntfs_junction_parent,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let agents_skills = dir.path().join(".agents").join("skills");
+    std::fs::create_dir_all(&agents_skills).unwrap();
+
+    // 1. 普通实体目录：精确放过
+    let plain_bundle = sample_bundle("---\nname: Plain\ndescription: Plain\n---\n\nBody\n", &[]);
+    write_canonical_bundle(&agents_skills, "plain-dir", &plain_bundle).unwrap();
+    assert!(!is_windows_ntfs_junction(&agents_skills.join("plain-dir")));
+    assert_eq!(
+        resolve_windows_ntfs_junction_parent(&agents_skills.join("plain-dir")),
+        Ok(None)
+    );
+
+    // 2. 标准目录符号链接（若当前 Windows 权限允许创建 mklink /D）：精确放过 IO_REPARSE_TAG_SYMLINK
+    let symlink_target = dir.path().join("symlink-src").join("std-sym");
+    super::registry::write_dir_bundle_atomic(
+        &dir.path().join("symlink-src"),
+        "std-sym",
+        &plain_bundle,
+    )
+    .unwrap();
+    let symlink_path = agents_skills.join("std-sym");
+    if std::os::windows::fs::symlink_dir(&symlink_target, &symlink_path).is_ok() {
+        assert!(is_link_or_reparse(&symlink_path));
+        assert!(
+            !is_windows_ntfs_junction(&symlink_path),
+            "标准目录符号链接（0xA000000C）不得被误判为 NTFS Directory Junction"
+        );
+        assert_eq!(resolve_windows_ntfs_junction_parent(&symlink_path), Ok(None));
+    }
+
+    // 3. 复现 ego lite 三层联接链：保留中间 `active_version_dir` 稳定升级联接，严禁击穿为 `0.6.4.33`
+    let versioned_root = dir.path().join("app").join("0.6.4.33");
+    let versioned_ego_parent = versioned_root.join("ego-skills");
+    let ego_bundle = sample_bundle(
+        "---\nname: ego-browser\ndescription: Ego Browser\n---\n\nRun ego\n",
+        &[],
+    );
+    super::registry::write_dir_bundle_atomic(&versioned_ego_parent, "ego-browser", &ego_bundle)
+        .unwrap();
+
+    let ego_share = dir.path().join(".local").join("share").join("ego");
+    std::fs::create_dir_all(&ego_share).unwrap();
+    let active_version_dir = ego_share.join("active_version_dir");
+    create_raw_windows_junction_for_test(&versioned_root, &active_version_dir).unwrap();
+
+    // 第 1 跳联接指向 `active_version_dir\ego-skills\ego-browser`（字面保留 active_version_dir）
+    let mid_ego_link = ego_share.join("ego-skills-entry");
+    let target_via_active = active_version_dir.join("ego-skills").join("ego-browser");
+    create_raw_windows_junction_for_test(&target_via_active, &mid_ego_link).unwrap();
+
+    // 第 0 跳联接位于 `~/.agents/skills/ego-browser`
+    let agents_ego_link = agents_skills.join("ego-browser");
+    create_raw_windows_junction_for_test(&mid_ego_link, &agents_ego_link).unwrap();
+
+    assert!(is_windows_ntfs_junction(&agents_ego_link));
+    let resolved = resolve_windows_ntfs_junction_parent(&agents_ego_link)
+        .unwrap()
+        .expect("should resolve multi-hop NTFS Junction");
+    assert_eq!(resolved.folder_name, "ego-browser");
+    assert_eq!(
+        windows_normalized_path_key(&resolved.parent_path),
+        windows_normalized_path_key(&active_version_dir.join("ego-skills").to_string_lossy())
+    );
+    assert!(
+        !resolved.parent_path.contains("0.6.4.33"),
+        "逐跳解析必须停在首个实体目录，不得用 canonicalize 击穿 active_version_dir：{:?}",
+        resolved.parent_path
+    );
+
+    // 4. 断链 NTFS Junction -> Err("broken_link")
+    let broken_link = agents_skills.join("broken-junc");
+    create_raw_windows_junction_for_test(&dir.path().join("missing-target"), &broken_link).unwrap();
+    assert_eq!(
+        resolve_windows_ntfs_junction_parent(&broken_link),
+        Err("broken_link")
+    );
+
+    // 5. 缺少 SKILL.md -> Err("missing_skill_md")
+    let empty_target = dir.path().join("no-md-parent").join("no-md-skill");
+    std::fs::create_dir_all(&empty_target).unwrap();
+    let no_md_link = agents_skills.join("no-md-junc");
+    create_dir_link(&empty_target, &no_md_link).unwrap();
+    assert_eq!(
+        resolve_windows_ntfs_junction_parent(&no_md_link),
+        Err("missing_skill_md")
+    );
+
+    // 6. 循环联接（A -> B -> A）-> Err("cycle_detected")
+    let cycle_a = agents_skills.join("cycle-a");
+    let cycle_b = dir.path().join("cycle-b");
+    create_raw_windows_junction_for_test(&cycle_b, &cycle_a).unwrap();
+    create_raw_windows_junction_for_test(&cycle_a, &cycle_b).unwrap();
+    assert_eq!(
+        resolve_windows_ntfs_junction_parent(&cycle_a),
+        Err("cycle_detected")
+    );
+
+    // 7. 超过 16 跳限制（17 跳）-> Err("max_hops_exceeded")
+    let deep_root = dir.path().join("deep-chain");
+    std::fs::create_dir_all(&deep_root).unwrap();
+    let deep_real = deep_root.join("real-target");
+    super::registry::write_dir_bundle_atomic(&deep_root, "real-target", &plain_bundle).unwrap();
+    let mut next_target = deep_real;
+    for i in (1..=16).rev() {
+        let hop = deep_root.join(format!("hop-{i}"));
+        create_raw_windows_junction_for_test(&next_target, &hop).unwrap();
+        next_target = hop;
+    }
+    let deep_start = agents_skills.join("deep-17");
+    create_raw_windows_junction_for_test(&next_target, &deep_start).unwrap();
+    assert_eq!(
+        resolve_windows_ntfs_junction_parent(&deep_start),
+        Err("max_hops_exceeded")
+    );
+
+    // 显式清理循环联接后再由 tempdir 清理
+    let _ = remove_link_only(&cycle_a);
+    let _ = remove_link_only(&cycle_b);
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn antigravity_junction_windows_sync_reconcile_zero_write_and_recovery() {
+    use super::antigravity_junction::{
+        load_manifest, manifest_path, reconcile_local_antigravity_junctions_best_effort,
+        sync_local_antigravity_skills_sync,
+    };
+    use super::link::create_raw_windows_junction_for_test;
+
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = dir.path().join("elves-state");
+    let fake_home = dir.path().join("fake-home");
+    let agents_skills = fake_home.join(".agents").join("skills");
+    let gemini_root = fake_home.join(".gemini");
+    let skills_json_path = gemini_root.join("config").join("skills.json");
+    std::fs::create_dir_all(&agents_skills).unwrap();
+    std::fs::create_dir_all(skills_json_path.parent().unwrap()).unwrap();
+
+    // 初始写入含 UTF-8 BOM、CRLF、inherits 与用户手工 `~/.codex/skills` 的 skills.json
+    let orig_skills_json = "\u{feff}{\r\n  \"inherits\": \"./corp.json\",\r\n  \"entries\": [\r\n    {\r\n      \"path\": \"~/.codex/skills\"\r\n    }\r\n  ]\r\n}\r\n";
+    std::fs::write(&skills_json_path, orig_skills_json).unwrap();
+
+    // 准备 1 个普通目录 + 2 个同父目录外部 Junction（其中一个异名联接，且经 active_version_dir 穿透）
+    let plain_bundle = sample_bundle("---\nname: Plain\ndescription: Plain\n---\n\nBody\n", &[]);
+    write_canonical_bundle(&agents_skills, "plain-local", &plain_bundle).unwrap();
+
+    let version_v1 = dir.path().join("vendor").join("1.0.0");
+    let v1_skills = version_v1.join("skills");
+    super::registry::write_dir_bundle_atomic(&v1_skills, "ego-browser", &plain_bundle).unwrap();
+    super::registry::write_dir_bundle_atomic(&v1_skills, "helper-real", &plain_bundle).unwrap();
+
+    let active_link = dir.path().join("vendor").join("active_version_dir");
+    create_raw_windows_junction_for_test(&version_v1, &active_link).unwrap();
+
+    let ego_via_active = active_link.join("skills").join("ego-browser");
+    let helper_via_active = active_link.join("skills").join("helper-real");
+    create_raw_windows_junction_for_test(&ego_via_active, &agents_skills.join("ego-browser"))
+        .unwrap();
+    create_raw_windows_junction_for_test(&helper_via_active, &agents_skills.join("my-helper"))
+        .unwrap();
+
+    // 1. 宿主准备前首次幂等对账：应写入归并后的托管 entry 与托管清单
+    let changed1 =
+        reconcile_local_antigravity_junctions_best_effort(&state_dir, &gemini_root, None).await;
+    assert!(changed1, "首次对账应写入新增外部 Junction 托管条目");
+
+    let text1 = std::fs::read_to_string(&skills_json_path).unwrap();
+    assert!(text1.starts_with('\u{feff}'));
+    assert!(text1.contains("\r\n"));
+    let doc1: serde_json::Value = serde_json::from_str(text1.trim_start_matches('\u{feff}')).unwrap();
+    assert_eq!(doc1["inherits"], json!("./corp.json"));
+    let entries1 = doc1["entries"].as_array().unwrap();
+    assert_eq!(entries1.len(), 2);
+    assert_eq!(entries1[0], json!({ "path": "~/.codex/skills" }));
+    assert_eq!(entries1[1]["include_only"], json!(["ego-browser", "helper-real"]));
+    assert!(
+        entries1[1]["path"]
+            .as_str()
+            .unwrap()
+            .contains("active_version_dir")
+    );
+    assert!(!entries1[1]["path"].as_str().unwrap().contains("1.0.0"));
+
+    let manifest1 = load_manifest(&state_dir);
+    assert_eq!(manifest1.skills.len(), 2);
+    assert_eq!(manifest1.skills["my-helper"].folder_name, "helper-real");
+    assert!(manifest_path(&state_dir).is_file());
+
+    // 2. 二次幂等对账：无差异必须严格零写盘
+    let mtime_before = std::fs::metadata(&skills_json_path)
+        .unwrap()
+        .modified()
+        .unwrap();
+    let changed2 =
+        reconcile_local_antigravity_junctions_best_effort(&state_dir, &gemini_root, None).await;
+    assert!(!changed2, "无差异再次对账必须零写盘返回 false");
+    assert_eq!(
+        std::fs::metadata(&skills_json_path)
+            .unwrap()
+            .modified()
+            .unwrap(),
+        mtime_before
+    );
+    assert_eq!(std::fs::read_to_string(&skills_json_path).unwrap(), text1);
+
+    // 3. 关闭异名联接 `my-helper`：同时写入顶层 `exclude: ["my-helper"]` 并移出 `helper-real`，保留 `ego-browser`
+    let wrote_disable = sync_local_antigravity_skills_sync(
+        &state_dir,
+        &skills_json_path,
+        Some(&agents_skills),
+        Some(&fake_home),
+        AntigravityExcludeOp::Exclude("my-helper"),
+    )
+    .unwrap();
+    assert!(wrote_disable);
+    let text2 = std::fs::read_to_string(&skills_json_path).unwrap();
+    let doc2: serde_json::Value = serde_json::from_str(text2.trim_start_matches('\u{feff}')).unwrap();
+    assert_eq!(doc2["exclude"], json!(["my-helper"]));
+    assert_eq!(doc2["entries"][1]["include_only"], json!(["ego-browser"]));
+    assert!(!load_manifest(&state_dir).skills.contains_key("my-helper"));
+
+    // 4. 外部卸载 `ego-browser`（只移除 Junction 链接）：对账自动回收并整条删除空托管 entry，保留用户手工条目
+    remove_link_only(&agents_skills.join("ego-browser")).unwrap();
+    let changed3 =
+        reconcile_local_antigravity_junctions_best_effort(&state_dir, &gemini_root, None).await;
+    assert!(changed3);
+    let text3 = std::fs::read_to_string(&skills_json_path).unwrap();
+    let doc3: serde_json::Value = serde_json::from_str(text3.trim_start_matches('\u{feff}')).unwrap();
+    assert_eq!(doc3["entries"], json!([{ "path": "~/.codex/skills" }]));
+    assert!(load_manifest(&state_dir).skills.is_empty());
+
+    // 5. 外部重新安装并指向新父目录 `vendor-v2/ego-v2`：对账自动接入新父目录
+    let v2_parent = dir.path().join("vendor-v2");
+    super::registry::write_dir_bundle_atomic(&v2_parent, "ego-v2", &plain_bundle).unwrap();
+    create_raw_windows_junction_for_test(
+        &v2_parent.join("ego-v2"),
+        &agents_skills.join("ego-browser"),
+    )
+    .unwrap();
+    let changed4 =
+        reconcile_local_antigravity_junctions_best_effort(&state_dir, &gemini_root, None).await;
+    assert!(changed4);
+    let text4 = std::fs::read_to_string(&skills_json_path).unwrap();
+    let doc4: serde_json::Value = serde_json::from_str(text4.trim_start_matches('\u{feff}')).unwrap();
+    assert_eq!(doc4["entries"].as_array().unwrap().len(), 2);
+    assert_eq!(doc4["entries"][1]["include_only"], json!(["ego-v2"]));
+
+    // 6. 用户手改坏 `skills.json` 语法：对账降级放行（返回 false）、不覆盖坏文件、不阻塞
+    std::fs::write(&skills_json_path, "{broken-json").unwrap();
+    let changed_bad =
+        reconcile_local_antigravity_junctions_best_effort(&state_dir, &gemini_root, None).await;
+    assert!(!changed_bad);
+    assert_eq!(
+        std::fs::read_to_string(&skills_json_path).unwrap(),
+        "{broken-json"
+    );
+}
+
+#[test]
+fn antigravity_junction_expand_path_folds_dot_segments_and_dedups_skip_logs() {
+    let home = std::path::Path::new(r"C:\Users\demo");
+
+    // 1. `~` 展开 + `.` / `..` 词法折叠 + 盘符根与 UNC 根保护（纯字符串跨平台）
+    assert_eq!(
+        expand_entry_path_key("~/ext/./sub/..", Some(home)),
+        "c:/users/demo/ext"
+    );
+    assert_eq!(
+        expand_entry_path_key(r"~\ext\a\..\b\.", Some(home)),
+        "c:/users/demo/ext/b"
+    );
+    assert_eq!(
+        expand_entry_path_key(r"C:\ext\a\..\b\", Some(home)),
+        "c:/ext/b"
+    );
+    assert_eq!(
+        expand_entry_path_key(r"C:\..\..\foo\.\bar", Some(home)),
+        "c:/foo/bar"
+    );
+    assert_eq!(expand_entry_path_key(r"D:\a\..", Some(home)), "d:/");
+    assert_eq!(
+        expand_entry_path_key(r"\\?\UNC\Server\Share\a\..\b\.", Some(home)),
+        "//server/share/b"
+    );
+    assert_eq!(
+        expand_entry_path_key(r"\\Server\Share\..\..\sub", Some(home)),
+        "//server/share/sub"
+    );
+
+    // 2. 用户手工条目包含 `~/ext/./sub/..` 或 `C:\ext\a\..\b` 时必须精准识别已覆盖，绝不重复写入
+    let manual_skills_json = r#"{
+  "entries": [
+    { "path": "~/ext/./sub/.." },
+    { "path": "C:\\ext\\a\\..\\b", "include_only": ["tool-b"] }
+  ]
+}
+"#;
+    let mut observed = BTreeMap::new();
+    observed.insert(
+        "skill-a".into(),
+        ManagedJunctionRecord {
+            parent_path: r"C:\Users\demo\ext".into(),
+            folder_name: "skill-a".into(),
+        },
+    );
+    observed.insert(
+        "skill-b".into(),
+        ManagedJunctionRecord {
+            parent_path: r"C:\ext\b".into(),
+            folder_name: "tool-b".into(),
+        },
+    );
+    let outcome = plan_antigravity_skills_json_update(
+        manual_skills_json,
+        AntigravityExcludeOp::Keep,
+        &observed,
+        &ManagedJunctionManifest::default(),
+        Some(home),
+        None,
+    )
+    .unwrap();
+    assert!(
+        outcome.updated_skills_json.is_none(),
+        "含 . / .. 的用户手工 entries 已覆盖目标父目录，不得重复写入"
+    );
+    assert!(outcome.updated_manifest.is_none());
+
+    // 3. 进程内跳过诊断日志去重：同 (skill_id, reason) 只报一次，原因变化重报，恢复后清除记忆
+    let mut tracker = SkippedJunctionLogTracker::default();
+    let scope = "c:/users/demo/.agents/skills";
+    assert_eq!(
+        tracker.update_and_collect_new(scope, &[("broken-a".into(), "broken_link")]),
+        vec![("broken-a".into(), "broken_link")]
+    );
+    assert!(
+        tracker
+            .update_and_collect_new(scope, &[("broken-a".into(), "broken_link")])
+            .is_empty(),
+        "重复扫描相同跳过原因不得刷屏"
+    );
+    assert_eq!(
+        tracker.update_and_collect_new(scope, &[("broken-a".into(), "missing_skill_md")]),
+        vec![("broken-a".into(), "missing_skill_md")],
+        "跳过原因发生变化时应重新记录一次"
+    );
+    assert!(tracker.update_and_collect_new(scope, &[]).is_empty());
+    assert_eq!(
+        tracker.update_and_collect_new(scope, &[("broken-a".into(), "broken_link")]),
+        vec![("broken-a".into(), "broken_link")],
+        "恢复正常后再次异常应重新记录"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn antigravity_junction_manifest_failure_rolls_back_skills_json_or_reports_outcome_unknown() {
+    use super::antigravity_junction::{
+        manifest_path, sync_local_antigravity_skills_sync,
+        sync_local_antigravity_skills_with_hooks_for_test,
+        sync_local_antigravity_skills_with_manifest_hook_for_test,
+    };
+    use super::link::create_raw_windows_junction_for_test;
+    use super::model::SkillError;
+
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = dir.path().join("state");
+    let fake_home = dir.path().join("home");
+    let agents_skills = fake_home.join(".agents").join("skills");
+    let gemini_cfg = fake_home.join(".gemini").join("config");
+    let skills_json_path = gemini_cfg.join("skills.json");
+    std::fs::create_dir_all(&agents_skills).unwrap();
+    std::fs::create_dir_all(&gemini_cfg).unwrap();
+
+    let bundle = sample_bundle("---\nname: Ego\ndescription: Ego\n---\n\nBody\n", &[]);
+    let ext_parent = dir.path().join("ext-parent");
+    super::registry::write_dir_bundle_atomic(&ext_parent, "ego-browser", &bundle).unwrap();
+    create_raw_windows_junction_for_test(
+        &ext_parent.join("ego-browser"),
+        &agents_skills.join("ego-browser"),
+    )
+    .unwrap();
+
+    // 1. 原 skills.json 已存在，把目标清单路径预先占为不可覆盖的目录 -> manifest 落盘失败后必须将 skills.json 恢复为原文
+    let orig_text = "\u{feff}{\r\n  \"inherits\": \"./base.json\"\r\n}\r\n";
+    std::fs::write(&skills_json_path, orig_text).unwrap();
+    std::fs::create_dir_all(manifest_path(&state_dir)).unwrap();
+
+    let err_existing = sync_local_antigravity_skills_sync(
+        &state_dir,
+        &skills_json_path,
+        Some(&agents_skills),
+        Some(&fake_home),
+        AntigravityExcludeOp::Keep,
+    )
+    .unwrap_err();
+    assert!(
+        !err_existing.outcome_unknown,
+        "补偿回滚成功时不应误报 outcomeUnknown"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&skills_json_path).unwrap(),
+        orig_text,
+        "manifest 写入失败后必须原子回滚 skills.json 原始内容"
+    );
+
+    // 2. 原 skills.json 不存在，manifest 落盘失败后必须移除刚创建的新 skills.json
+    std::fs::remove_file(&skills_json_path).unwrap();
+    let err_missing = sync_local_antigravity_skills_sync(
+        &state_dir,
+        &skills_json_path,
+        Some(&agents_skills),
+        Some(&fake_home),
+        AntigravityExcludeOp::Keep,
+    )
+    .unwrap_err();
+    assert!(!err_missing.outcome_unknown);
+    assert!(
+        !skills_json_path.exists(),
+        "原 skills.json 不存在时，回滚必须删除刚创建的文件"
+    );
+
+    // 3. 仅更新 manifest（skills.json 无变更）且 manifest 写入失败 -> 直接返回明确错误（非 outcomeUnknown）
+    let state_only_manifest = dir.path().join("state-only-manifest");
+    std::fs::create_dir_all(&state_only_manifest).unwrap();
+    let stale_manifest = ManagedJunctionManifest {
+        version: 1,
+        skills: BTreeMap::from([(
+            "gone-skill".into(),
+            ManagedJunctionRecord {
+                parent_path: r"D:\gone".into(),
+                folder_name: "gone-skill".into(),
+            },
+        )]),
+    };
+    std::fs::write(
+        manifest_path(&state_only_manifest),
+        serde_json::to_string_pretty(&stale_manifest).unwrap(),
+    )
+    .unwrap();
+    let empty_agents = dir.path().join("empty-agents");
+    std::fs::create_dir_all(&empty_agents).unwrap();
+    std::fs::write(&skills_json_path, orig_text).unwrap();
+    let err_manifest_only = sync_local_antigravity_skills_with_hooks_for_test(
+        &state_only_manifest,
+        &skills_json_path,
+        Some(&empty_agents),
+        Some(&fake_home),
+        AntigravityExcludeOp::Keep,
+        |_, _| Err(SkillError::new(503, "模拟清单写入失败")),
+        |_, _, _, _| panic!("未改写 skills.json 时不应触发回滚"),
+    )
+    .unwrap_err();
+    assert!(!err_manifest_only.outcome_unknown);
+    assert_eq!(std::fs::read_to_string(&skills_json_path).unwrap(), orig_text);
+
+    // 4. skills.json 已落盘、manifest 失败且回滚也失败 -> 必须返回 outcome_unknown 强制触发读缓存失效
+    let state_rb_fail = dir.path().join("state-rb-fail");
+    let err_rb_fail = sync_local_antigravity_skills_with_hooks_for_test(
+        &state_rb_fail,
+        &skills_json_path,
+        Some(&agents_skills),
+        Some(&fake_home),
+        AntigravityExcludeOp::Keep,
+        |_, _| Err(SkillError::new(503, "模拟清单写入失败")),
+        |_, _, _, _| Err("模拟回滚失败".into()),
+    )
+    .unwrap_err();
+    assert!(err_rb_fail.outcome_unknown);
+    assert_eq!(err_rb_fail.error_code, Some("outcomeUnknown"));
+
+    // 5. 回滚前 `skills.json` 被外部并发修改（已存在场景）：CAS 校验拒绝覆盖外部写入并返回 outcomeUnknown
+    let state_ext_conflict = dir.path().join("state-ext-conflict");
+    std::fs::write(&skills_json_path, orig_text).unwrap();
+    let external_edit = "{\n  \"inherits\": \"./external-concurrent-edit.json\"\n}\n";
+    let skills_json_for_closure = skills_json_path.clone();
+    let err_ext_existing = sync_local_antigravity_skills_with_manifest_hook_for_test(
+        &state_ext_conflict,
+        &skills_json_path,
+        Some(&agents_skills),
+        Some(&fake_home),
+        AntigravityExcludeOp::Keep,
+        move |_, _| {
+            std::fs::write(&skills_json_for_closure, external_edit).unwrap();
+            Err(SkillError::new(503, "模拟清单写入失败"))
+        },
+    )
+    .unwrap_err();
+    assert!(err_ext_existing.outcome_unknown);
+    assert_eq!(err_ext_existing.error_code, Some("outcomeUnknown"));
+    assert_eq!(
+        std::fs::read_to_string(&skills_json_path).unwrap(),
+        external_edit,
+        "CAS 回滚必须拒绝覆盖外部并发写入的 skills.json"
+    );
+
+    // 6. 回滚前刚新建的 `skills.json` 被外部并发修改（原不存在场景）：CAS 校验拒绝误删并返回 outcomeUnknown
+    let state_ext_new_conflict = dir.path().join("state-ext-new-conflict");
+    std::fs::remove_file(&skills_json_path).unwrap();
+    let skills_json_for_new = skills_json_path.clone();
+    let err_ext_new = sync_local_antigravity_skills_with_manifest_hook_for_test(
+        &state_ext_new_conflict,
+        &skills_json_path,
+        Some(&agents_skills),
+        Some(&fake_home),
+        AntigravityExcludeOp::Keep,
+        move |_, _| {
+            std::fs::write(&skills_json_for_new, external_edit).unwrap();
+            Err(SkillError::new(503, "模拟清单写入失败"))
+        },
+    )
+    .unwrap_err();
+    assert!(err_ext_new.outcome_unknown);
+    assert_eq!(err_ext_new.error_code, Some("outcomeUnknown"));
+    assert_eq!(
+        std::fs::read_to_string(&skills_json_path).unwrap(),
+        external_edit,
+        "新建后遭外部改写的 skills.json 不得被回滚误删"
+    );
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn antigravity_junction_write_instance_skill_local_integration() {
+    use super::antigravity_junction::load_manifest;
+    use super::link::create_raw_windows_junction_for_test;
+    use super::transport::{SkillSyncAction, write_instance_skill};
+
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = dir.path().join("elves-state");
+    let fake_home = dir.path().join("fake-home");
+    let agents_skills = fake_home.join(".agents").join("skills");
+    let gemini_cfg = fake_home.join(".gemini").join("config");
+    let agy_local_skills = gemini_cfg.join("skills");
+    let skills_json_path = gemini_cfg.join("skills.json");
+    std::fs::create_dir_all(&agents_skills).unwrap();
+    std::fs::create_dir_all(&gemini_cfg).unwrap();
+    std::fs::write(
+        &skills_json_path,
+        "{\n  \"entries\": [\n    { \"path\": \"~/.codex/skills\" }\n  ]\n}\n",
+    )
+    .unwrap();
+
+    // 构造 active_version_dir 下的两个外部 Junction（含异名联接 `my-ego -> ego-browser`）
+    let bundle_ego = sample_bundle("---\nname: Ego\ndescription: Ego\n---\n\nRun ego\n", &[]);
+    let bundle_extra = sample_bundle(
+        "---\nname: Extra\ndescription: Extra\n---\n\nRun extra\n",
+        &[],
+    );
+    let version_dir = dir.path().join("vendor").join("2.0.0");
+    let version_skills = version_dir.join("ego-skills");
+    super::registry::write_dir_bundle_atomic(&version_skills, "ego-browser", &bundle_ego).unwrap();
+    super::registry::write_dir_bundle_atomic(&version_skills, "extra-tool", &bundle_extra).unwrap();
+    let active_dir = dir.path().join("vendor").join("active_version_dir");
+    create_raw_windows_junction_for_test(&version_dir, &active_dir).unwrap();
+    create_raw_windows_junction_for_test(
+        &active_dir.join("ego-skills").join("ego-browser"),
+        &agents_skills.join("my-ego"),
+    )
+    .unwrap();
+    create_raw_windows_junction_for_test(
+        &active_dir.join("ego-skills").join("extra-tool"),
+        &agents_skills.join("ego-extra"),
+    )
+    .unwrap();
+
+    // 使用隔离临时 state_dir 初始化 HarnessController 与本机桌面授权
+    let controller = crate::HarnessController::new(state_dir.clone()).unwrap();
+    controller
+        .auth
+        .desktop_running
+        .store(true, std::sync::atomic::Ordering::Release);
+    let device = crate::Device {
+        id: "test-desktop".into(),
+        name: "Test Desktop".into(),
+        token_hash: "test-token-hash".into(),
+        created_at_ms: 1,
+        expires_at_ms: u64::MAX,
+        last_seen_at_ms: 1,
+        key_id: crate::desktop::DEVICE_KEY_ID.into(),
+        public_origin: None,
+        client_id_hash: String::new(),
+    };
+    *controller.auth.desktop_device.lock().await = Some(device.clone());
+    let auth = controller.authorization(device, Some("skillsSettings"));
+
+    let target = SkillTarget {
+        id: "antigravity:local".into(),
+        name: "Antigravity".into(),
+        backend: "antigravity".into(),
+        label: "Antigravity".into(),
+        environment_id: "local".into(),
+        distribution: String::new(),
+        user: String::new(),
+        is_wsl: false,
+        hidden_in_sidebar: false,
+        skills_dir_display: agents_skills.to_string_lossy().into_owned(),
+        local_skills_dir: agy_local_skills,
+        config_file_path: Some(skills_json_path.clone()),
+        claude_config_dir_override: None,
+        reads_agents_skills: true,
+        canonical_agents_skills_dir: Some(agents_skills.clone()),
+    };
+
+    let (doc, _, resolved_paths) =
+        super::registry::scan_canonical_store_with_paths(&agents_skills).unwrap();
+    let hint = CanonicalScanHint {
+        canonical_root: agents_skills.clone(),
+        doc,
+        resolved_paths,
+    };
+    let (rev0, _) = scan_local_instance_with_hint(&target, Some(&hint)).unwrap();
+
+    // 1. 经 write_instance_skill(Link / Clear) 触发同步：合并写入两个外部 Junction 到托管 entries
+    let my_ego_dir = agents_skills.join("my-ego");
+    let w1 = write_instance_skill(
+        &target,
+        "my-ego",
+        SkillSyncAction::Link {
+            canonical_dir: &my_ego_dir,
+            skill_name: "Ego",
+            converge_local_copy: false,
+        },
+        &rev0,
+        &auth,
+        Some(&hint),
+    )
+    .await
+    .unwrap();
+    let doc1: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&skills_json_path).unwrap()).unwrap();
+    assert_eq!(doc1["entries"].as_array().unwrap().len(), 2);
+    assert_eq!(doc1["entries"][0], json!({ "path": "~/.codex/skills" }));
+    assert_eq!(
+        doc1["entries"][1]["include_only"],
+        json!(["ego-browser", "extra-tool"])
+    );
+    assert!(
+        doc1["entries"][1]["path"]
+            .as_str()
+            .unwrap()
+            .contains("active_version_dir")
+    );
+    assert!(!doc1["entries"][1]["path"].as_str().unwrap().contains("2.0.0"));
+    assert_eq!(load_manifest(&state_dir).skills.len(), 2);
+
+    // 2. 经 write_instance_skill(Disable + write_disable_override=true) 关闭异名联接 `my-ego`：
+    //    同时写顶层 exclude 并移出托管 `ego-browser`，保留同父目录 `extra-tool`
+    let w2 = write_instance_skill(
+        &target,
+        "my-ego",
+        SkillSyncAction::Disable {
+            canonical_dir: Some(&my_ego_dir),
+            skill_name: Some("Ego"),
+            write_disable_override: true,
+        },
+        &w1.revision,
+        &auth,
+        Some(&hint),
+    )
+    .await
+    .unwrap();
+    let snap2 = w2.snapshot.as_ref().unwrap();
+    assert!(!snap2.entries["my-ego"].enabled);
+    assert!(snap2.entries["ego-extra"].enabled);
+    let doc2: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&skills_json_path).unwrap()).unwrap();
+    assert_eq!(doc2["exclude"], json!(["my-ego"]));
+    assert_eq!(doc2["entries"][1]["include_only"], json!(["extra-tool"]));
+    assert!(!load_manifest(&state_dir).skills.contains_key("my-ego"));
+
+    // 3. 重新启用 `my-ego`：清除顶层 exclude 并恢复托管 `ego-browser`
+    let w3 = write_instance_skill(
+        &target,
+        "my-ego",
+        SkillSyncAction::Link {
+            canonical_dir: &my_ego_dir,
+            skill_name: "Ego",
+            converge_local_copy: false,
+        },
+        &w2.revision,
+        &auth,
+        Some(&hint),
+    )
+    .await
+    .unwrap();
+    let snap3 = w3.snapshot.as_ref().unwrap();
+    assert!(snap3.entries["my-ego"].enabled);
+    let doc3: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&skills_json_path).unwrap()).unwrap();
+    assert!(doc3.get("exclude").is_none());
+    assert_eq!(
+        doc3["entries"][1]["include_only"],
+        json!(["ego-browser", "extra-tool"])
+    );
+
+    // 4. 经 write_instance_skill(Disable + write_disable_override=false) 模拟全局删除前清理：
+    //    即便源目录 `~/.agents/skills/my-ego` 尚未移除，也立即从托管 entries 与清单收回且不写 exclude
+    let _w4 = write_instance_skill(
+        &target,
+        "my-ego",
+        SkillSyncAction::Disable {
+            canonical_dir: Some(&my_ego_dir),
+            skill_name: Some("Ego"),
+            write_disable_override: false,
+        },
+        &w3.revision,
+        &auth,
+        Some(&hint),
+    )
+    .await
+    .unwrap();
+    let doc4: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&skills_json_path).unwrap()).unwrap();
+    assert!(doc4.get("exclude").is_none());
+    assert_eq!(doc4["entries"][1]["include_only"], json!(["extra-tool"]));
+    assert!(!load_manifest(&state_dir).skills.contains_key("my-ego"));
+    assert!(load_manifest(&state_dir).skills.contains_key("ego-extra"));
 }

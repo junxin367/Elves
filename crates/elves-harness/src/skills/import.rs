@@ -149,6 +149,7 @@ async fn write_imported_bundles_atomic(
 }
 
 async fn converge_imported_instances(
+    state_dir: &Path,
     live: &LiveSkillsState,
     prepared: &[(String, String, SkillBundle)],
     doc_imported: SkillRegistryDocument,
@@ -191,8 +192,18 @@ async fn converge_imported_instances(
                 })
                 .collect();
             if pending_for_inst.is_empty() {
+                // OPT-015：即使本机 Antigravity 无待收敛副本，也借导入写路径执行一次幂等外部 Junction 对账（无差异零写盘）。
+                if snap.target.id == "antigravity:local" {
+                    super::antigravity_junction::reconcile_local_antigravity_under_registry_lock(
+                        state_dir,
+                        &snap.target,
+                    )
+                    .await;
+                }
                 return;
             }
+            let inst_lock = skills_store().instance_lock(&snap.target.id);
+            let _inst_guard = inst_lock.lock().await;
             let mut rev = if snap.reads_agents_skills {
                 refresh_instance_revision(&snap.target, Some(hint_ref))
                     .await
@@ -280,7 +291,14 @@ pub(super) async fn handle_import(
     )
     .await?;
 
-    converge_imported_instances(&live, &prepared, doc_imported, &authorization).await;
+    converge_imported_instances(
+        &state.controller.state_dir,
+        &live,
+        &prepared,
+        doc_imported,
+        &authorization,
+    )
+    .await;
 
     notify_skills_mutated(&state, true).await;
 

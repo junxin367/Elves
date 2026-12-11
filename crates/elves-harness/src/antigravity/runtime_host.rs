@@ -225,6 +225,41 @@ impl Antigravity {
         }
     }
 
+    /// OPT-015：Windows 本机 `antigravity:local` 宿主准备与指纹计算前执行幂等快速对账，
+    /// 将 `~/.agents/skills/` 下已启用的外部 NTFS Directory Junction 真实父目录同步到 `~/.gemini/config/skills.json`。
+    /// - 仅作用于 Windows 本机实例（WSL 使用原生 Linux 软链，官方 `agy` 已原生识别）；
+    /// - 无差异零写盘；对账失败仅记诊断日志并放行，绝不阻塞会话启动；
+    /// - 单测环境仅在显式配置隔离 `test_gemini_root` 时触发，绝不触碰本机真实配置。
+    async fn reconcile_local_junction_skills_before_host_prepare(
+        &self,
+        config: &EnvConfig,
+        gemini_root: Option<&Path>,
+    ) {
+        if !cfg!(windows) || !config.is_local() {
+            return;
+        }
+        #[cfg(test)]
+        if self
+            .test_gemini_root
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .is_none()
+        {
+            return;
+        }
+        let Some(root) = gemini_root.filter(|p| p.is_absolute()) else {
+            return;
+        };
+        let _ =
+            crate::skills::antigravity_junction::reconcile_local_antigravity_junctions_best_effort(
+                &self.directory,
+                root,
+                None,
+            )
+            .await;
+    }
+
     /// 已完成进程启动、`initialize` 与 `authenticate` 握手但尚未绑定具体会话（未触碰任何 `.db` 或 `presence/*.lock`）
     /// 的预热多路复用 ACP 宿主，供 `/rewind` 期间并行预热并在回退完成后直接接棒入池执行 `session/resume` 或 `session/new`。
     pub(super) async fn prewarm_acp_client(
@@ -241,6 +276,8 @@ impl Antigravity {
             auto_compact_override,
             effective_cwd,
         ) = self.resolve_host_launch_spec(c, create_new).await?;
+        self.reconcile_local_junction_skills_before_host_prepare(&c.config, gemini_root.as_deref())
+            .await;
         let bundle = self
             .spawn_ready_host_bundle(
                 c,
@@ -277,6 +314,10 @@ impl Antigravity {
         ) = self
             .resolve_host_launch_spec(c, intent.create_new())
             .await?;
+        // OPT-015：在指纹计算与复用/冷启动前先完成本机外部 NTFS Junction 幂等对账，
+        // 若 `skills.json` 发生增量更新，紧随的指纹比对会自然感知并温和 Draining 旧宿主换代。
+        self.reconcile_local_junction_skills_before_host_prepare(&c.config, gemini_root.as_deref())
+            .await;
         // 用户要求（2026-12-08，方案 A）：每次获取宿主前做毫秒级只读元数据指纹比对，
         // 若磁盘上 Skills 或 MCP 配置已变动，先温和 Draining 旧宿主（不打断运行中父会话）再按需拉起最新宿主。
         let skills_mcp_fingerprint = if let Some(root) = gemini_root.clone() {

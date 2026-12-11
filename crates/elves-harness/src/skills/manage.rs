@@ -255,6 +255,8 @@ async fn sync_upsert_instances(
     let mut failed_instances = Vec::new();
 
     let link_outcomes = join_all(link_targets.iter().map(|snap| async move {
+        let inst_lock = skills_store().instance_lock(&snap.target.id);
+        let _inst_guard = inst_lock.lock().await;
         let effective_rev = effective_post_write_revision(snap, post_write_hint).await;
         let res = write_instance_skill(
             &snap.target,
@@ -273,6 +275,8 @@ async fn sync_upsert_instances(
     }));
 
     let disable_outcomes = join_all(disable_targets.iter().map(|snap| async move {
+        let inst_lock = skills_store().instance_lock(&snap.target.id);
+        let _inst_guard = inst_lock.lock().await;
         let effective_rev = effective_post_write_revision(snap, post_write_hint).await;
         let res = write_instance_skill(
             &snap.target,
@@ -409,6 +413,19 @@ pub(super) async fn handle_upsert(
         resolved_paths: updated_resolved,
     };
 
+    let agy_local_touched = plan
+        .link_targets
+        .iter()
+        .chain(plan.disable_targets.iter())
+        .any(|s| s.target.id == "antigravity:local");
+    let agy_local_reconcile_target = (!agy_local_touched).then(|| {
+        live.snapshots
+            .iter()
+            .find(|s| s.available && s.target.id == "antigravity:local")
+            .map(|s| s.target.clone())
+    })
+    .flatten();
+
     let (synced_instances, skipped_offline, failed_instances) = sync_upsert_instances(
         req.mode,
         req.id,
@@ -419,6 +436,15 @@ pub(super) async fn handle_upsert(
         plan,
     )
     .await;
+
+    // OPT-015：编辑（update）直读型 Skill 等未进入 `write_instance_skill` 的本机写路径，顺带执行幂等对账（无差异零写盘）。
+    if let Some(agy_target) = agy_local_reconcile_target {
+        super::antigravity_junction::reconcile_local_antigravity_under_registry_lock(
+            &state.controller.state_dir,
+            &agy_target,
+        )
+        .await;
+    }
 
     notify_skills_mutated(&state, true).await;
 
@@ -467,6 +493,8 @@ async fn clean_delete_instances(
 ) -> (Vec<String>, Vec<Value>) {
     // 先并发清理各在线实例中的软链/Junction 与残留禁用项，避免留下悬空断链或孤立禁用配置。
     let clean_results = join_all(to_clean.into_iter().map(|snap| async move {
+        let inst_lock = skills_store().instance_lock(&snap.target.id);
+        let _inst_guard = inst_lock.lock().await;
         let res = write_instance_skill(
             &snap.target,
             id,

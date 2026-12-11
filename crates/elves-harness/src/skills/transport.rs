@@ -21,6 +21,7 @@ use base64::Engine as _;
 use futures_util::future::join_all;
 use serde_json::{Value, json};
 
+use super::antigravity_junction::{AntigravityExcludeOp, sync_local_antigravity_skills_sync};
 use super::link::{
     ensure_instance_link, is_link_or_reparse, link_points_to, normalized_path_key,
     read_link_target, remove_instance_entry, windows_path_to_wsl,
@@ -803,7 +804,7 @@ pub(crate) fn parse_antigravity_skill_excludes(
     (keys.into_iter().collect(), tag)
 }
 
-fn format_json_preserving_original_style(
+pub(super) fn format_json_preserving_original_style(
     original: &str,
     doc: &Value,
 ) -> Result<String, SkillError> {
@@ -821,6 +822,7 @@ fn format_json_preserving_original_style(
 
 /// 向 Antigravity `~/.gemini/config/skills.json` 顶层 `exclude` 幂等追加 Skill 目录标识 `id`，
 /// 无损保留文件中已有的 `entries`、`inherits` 及其他未知字段与原换行/BOM 风格。
+#[cfg(test)]
 pub(crate) fn set_antigravity_skill_excluded_json(
     skills_json_text: &str,
     id: &str,
@@ -879,6 +881,7 @@ pub(crate) fn set_antigravity_skill_excluded_json(
 
 /// 从 Antigravity `~/.gemini/config/skills.json` 顶层 `exclude` 移除 Skill 目录标识 `id`（清空后删除 `exclude` 键），
 /// 无损保留文件中已有的 `entries`、`inherits` 及其他未知字段。
+#[cfg(test)]
 pub(crate) fn clear_antigravity_skill_excluded_json(
     skills_json_text: &str,
     id: &str,
@@ -1323,6 +1326,7 @@ pub(crate) async fn write_instance_skill(
         ));
     }
 
+    let state_dir_owned = authorization.controller.state_dir.clone();
     let target_owned = target.clone();
     let hint_owned = canonical_hint.cloned();
     let id_owned = id.to_owned();
@@ -1388,12 +1392,15 @@ pub(crate) async fn write_instance_skill(
                 } => {
                     if target_owned.reads_agents_skills {
                         // 直读 `~/.agents/skills/` 的实例（本机 Codex / 本机 Antigravity）无需创建冗余 Junction：
-                        // 清理对应禁用项，移除指向源目录的旧冗余链接，仅在导入/编辑收敛时清理旧实体副本。
+                        // 清理对应禁用项（本机 Antigravity 同步对账外部 NTFS Junction 托管 `entries`），
+                        // 移除指向源目录的旧冗余链接，仅在导入/编辑收敛时清理旧实体副本。
                         if let Err(err) = clear_local_stale_override(
+                            &state_dir_owned,
                             &target_owned,
                             &id_owned,
                             &skill_name,
                             Some(&canonical_dir),
+                            false,
                         ) {
                             return Ok(Err(err));
                         }
@@ -1414,10 +1421,12 @@ pub(crate) async fn write_instance_skill(
                             return Ok(Err(err));
                         }
                         if let Err(err) = clear_local_stale_override(
+                            &state_dir_owned,
                             &target_owned,
                             &id_owned,
                             &skill_name,
                             Some(&canonical_dir),
+                            false,
                         ) {
                             return Ok(Err(err));
                         }
@@ -1520,26 +1529,30 @@ pub(crate) async fn write_instance_skill(
                                     }
                                 }
                                 "antigravity" => {
-                                    if let Err(err) =
-                                        write_local_antigravity_excluded(&target_owned, &id_owned)
-                                    {
+                                    if let Err(err) = write_local_antigravity_excluded(
+                                        &state_dir_owned,
+                                        &target_owned,
+                                        &id_owned,
+                                    ) {
                                         return Ok(Err(err));
                                     }
                                 }
                                 _ => {}
                             }
                         } else {
-                            // 全局删除 Skill：清理实例残留链接/副本及配置文件中的禁用/排除项。
+                            // 全局删除 Skill：清理实例残留链接/副本及配置文件中的禁用/排除项与外部 Junction 托管条目。
                             if let Err(err) =
                                 remove_instance_entry(&target_owned.local_skills_dir, &id_owned)
                             {
                                 return Ok(Err(err));
                             }
                             if let Err(err) = clear_local_stale_override(
+                                &state_dir_owned,
                                 &target_owned,
                                 &id_owned,
                                 skill_name_str,
                                 effective_canonical.as_deref(),
+                                true,
                             ) {
                                 return Ok(Err(err));
                             }
@@ -1614,26 +1627,54 @@ fn write_local_codex_disabled_overrides(
     Ok(())
 }
 
-fn write_local_antigravity_excluded(target: &SkillTarget, id: &str) -> Result<(), SkillError> {
-    let Some(cfg_path) = &target.config_file_path else {
-        return Ok(());
-    };
-    let (text, cfg_rev) = permissions::read_file(cfg_path).map_err(SkillError::from)?;
-    if let Some(updated) = set_antigravity_skill_excluded_json(&text, id)? {
-        save_config_file(cfg_path, &updated, &cfg_rev)?;
-    }
-    Ok(())
-}
-
-fn clear_local_stale_override(
+fn write_local_antigravity_excluded(
+    state_dir: &Path,
     target: &SkillTarget,
     id: &str,
-    skill_name: &str,
-    canonical_skill_dir: Option<&Path>,
 ) -> Result<(), SkillError> {
     let Some(cfg_path) = &target.config_file_path else {
         return Ok(());
     };
+    // OPT-015：关闭本机 Antigravity Skill 时原子写入顶层 `exclude: [id]` 并移出外部 Junction 托管 `entries`，
+    // 即使 `<id>` 与目标实体目录名 `<folder_name>` 不一致也能立即停用且不误伤同父目录其他技能。
+    let _ = sync_local_antigravity_skills_sync(
+        state_dir,
+        cfg_path,
+        target.canonical_agents_skills_dir.as_deref(),
+        None,
+        AntigravityExcludeOp::Exclude(id),
+    )?;
+    Ok(())
+}
+
+fn clear_local_stale_override(
+    state_dir: &Path,
+    target: &SkillTarget,
+    id: &str,
+    skill_name: &str,
+    canonical_skill_dir: Option<&Path>,
+    deleting_skill: bool,
+) -> Result<(), SkillError> {
+    let Some(cfg_path) = &target.config_file_path else {
+        return Ok(());
+    };
+    if target.backend == "antigravity" {
+        // OPT-015：启用或全局删除本机 Antigravity Skill 时原子清除顶层 `exclude` 并对账外部 Junction 托管 `entries`；
+        // 全局删除阶段（`deleting_skill == true`）在移除源目录前即收回托管记录，杜绝残留幽灵条目。
+        let op = if deleting_skill {
+            AntigravityExcludeOp::Delete(id)
+        } else {
+            AntigravityExcludeOp::Clear(id)
+        };
+        let _ = sync_local_antigravity_skills_sync(
+            state_dir,
+            cfg_path,
+            target.canonical_agents_skills_dir.as_deref(),
+            None,
+            op,
+        )?;
+        return Ok(());
+    }
     let (text, cfg_rev) = permissions::read_file(cfg_path).map_err(SkillError::from)?;
     match target.backend.as_str() {
         "codex" => {
@@ -1664,11 +1705,6 @@ fn clear_local_stale_override(
                 keys.push(skill_name);
             }
             if let Some(updated) = clear_claude_disabled_override_json(&text, &keys)? {
-                save_config_file(cfg_path, &updated, &cfg_rev)?;
-            }
-        }
-        "antigravity" => {
-            if let Some(updated) = clear_antigravity_skill_excluded_json(&text, id)? {
                 save_config_file(cfg_path, &updated, &cfg_rev)?;
             }
         }

@@ -3,9 +3,27 @@
 //! - Unix 使用标准符号链接（symlink）；
 //! - 提供链接目标解析、路径规范化比对、安全移除链接（绝不删除源目录）与 Windows -> WSL `/mnt/<drive>/...` 转换。
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use super::model::SkillError;
+
+/// Windows NTFS Directory Junction 重解析点标签（`IO_REPARSE_TAG_MOUNT_POINT`），
+/// 严格区别于标准目录符号链接 `IO_REPARSE_TAG_SYMLINK`（`0xA000_000C`）。
+#[cfg(windows)]
+pub(crate) const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+
+/// OPT-015：逐跳展开外部 NTFS Directory Junction 的最大跳数上限，防止循环联接或异常深链。
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) const MAX_JUNCTION_RESOLVE_HOPS: usize = 16;
+
+/// OPT-015：Windows 外部 NTFS Directory Junction 逐跳解析后的实体父目录与目录名。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ResolvedJunctionTarget {
+    /// 实体技能目录所在的规范化绝对父目录（保留如 `active_version_dir` 等中间切换联接）。
+    pub parent_path: String,
+    /// 落点实体技能目录名（写入 `skills.json` `entries[].include_only`）。
+    pub folder_name: String,
+}
 
 /// 判断路径自身是否为符号链接或 Windows 重解析点（含 NTFS Directory Junction）。
 pub(crate) fn is_link_or_reparse(path: &Path) -> bool {
@@ -40,6 +58,248 @@ pub(crate) fn normalized_path_key(raw: &str) -> String {
         trimmed.to_ascii_lowercase()
     } else {
         trimmed.to_owned()
+    }
+}
+
+/// 生成按 Windows NTFS 语义可比对的规范路径键（统一正斜杠、去除扩展前缀与非根尾斜杠并转小写）。
+/// 供 OPT-015 `skills.json` 路径比对与跨平台纯函数测试统一使用。
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn windows_normalized_path_key(raw: &str) -> String {
+    let stripped = strip_windows_prefix(raw).replace('\\', "/");
+    let trimmed = if stripped.len() > 3 || !stripped.ends_with(":/") {
+        stripped.trim_end_matches('/')
+    } else {
+        stripped.as_str()
+    };
+    trimmed.to_ascii_lowercase()
+}
+
+/// 纯词法规范化路径（去除 `\\?\` / `\??\` 前缀并折叠 `.` / `..`），严禁调用 `fs::canonicalize`，
+/// 避免击穿类似 `active_version_dir` 的中间版本切换联接。
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn lexical_normalize_path(path: &Path) -> PathBuf {
+    let cleaned = strip_windows_prefix(&path.to_string_lossy());
+    let mut out = PathBuf::new();
+    let mut has_root = false;
+    let mut normal_depth: usize = 0;
+    for comp in Path::new(&cleaned).components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => {
+                out.push(comp.as_os_str());
+                has_root = true;
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if normal_depth > 0 {
+                    out.pop();
+                    normal_depth -= 1;
+                } else if !has_root {
+                    out.push(comp.as_os_str());
+                }
+            }
+            Component::Normal(seg) => {
+                out.push(seg);
+                normal_depth += 1;
+            }
+        }
+    }
+    out
+}
+
+/// 将单跳 `fs::read_link` 目标结合当前链接路径解析为词法规范化的下一跳路径。
+/// 规范处理 `\\?\` / `\??\`、相对目标与盘符根相对目标，并拒绝 `\??\Volume{...}` 卷挂载点。
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn resolve_link_hop_path(current_link: &Path, raw_target: &Path) -> Option<PathBuf> {
+    let raw_lossy = raw_target.to_string_lossy();
+    let trimmed_raw = raw_lossy.trim();
+    if trimmed_raw.is_empty() {
+        return None;
+    }
+    let lower_raw = trimmed_raw.to_ascii_lowercase();
+    if lower_raw.starts_with(r"\??\volume{") || lower_raw.starts_with(r"\\?\volume{") {
+        return None;
+    }
+    let cleaned = strip_windows_prefix(trimmed_raw);
+    if cleaned.is_empty() {
+        return None;
+    }
+    let target_path = PathBuf::from(&cleaned);
+    if target_path.is_absolute() {
+        return Some(lexical_normalize_path(&target_path));
+    }
+    let mut comps = target_path.components();
+    match comps.next() {
+        // 拒绝歧义的盘符当前工作目录相对路径（如 `C:foo`）。
+        Some(Component::Prefix(_)) => return None,
+        // 处理 Windows 盘符根相对路径（如 `\Users\demo\skill`）。
+        Some(Component::RootDir) => {
+            if let Some(Component::Prefix(prefix)) =
+                lexical_normalize_path(current_link).components().next()
+            {
+                let combined = format!("{}{}", prefix.as_os_str().to_string_lossy(), cleaned);
+                return Some(lexical_normalize_path(Path::new(&combined)));
+            }
+            return None;
+        }
+        _ => {}
+    }
+    let parent = current_link.parent()?;
+    Some(lexical_normalize_path(&parent.join(&target_path)))
+}
+
+/// 从已落地的实体技能目录拆出规范化 `(parent_path, folder_name)`；排除磁盘根或无父目录路径。
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn split_resolved_skill_parent(
+    resolved_dir: &Path,
+) -> Result<ResolvedJunctionTarget, &'static str> {
+    let normalized = lexical_normalize_path(resolved_dir);
+    if !normalized.is_absolute() {
+        return Err("target_not_absolute");
+    }
+    let Some(folder_os) = normalized.file_name() else {
+        return Err("missing_parent_or_root_path");
+    };
+    let Some(folder_name) = folder_os
+        .to_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !matches!(*s, "." | ".."))
+    else {
+        return Err("invalid_folder_name");
+    };
+    let Some(parent) = normalized.parent() else {
+        return Err("missing_parent_or_root_path");
+    };
+    let raw_parent = strip_windows_prefix(&parent.to_string_lossy());
+    if raw_parent.is_empty() {
+        return Err("missing_parent_or_root_path");
+    }
+    let is_root_only = parent.parent().is_none();
+    let parent_path = if is_root_only {
+        raw_parent
+    } else {
+        raw_parent.trim_end_matches(['\\', '/']).to_owned()
+    };
+    if parent_path.is_empty() {
+        return Err("missing_parent_or_root_path");
+    }
+    Ok(ResolvedJunctionTarget {
+        parent_path,
+        folder_name: folder_name.to_owned(),
+    })
+}
+
+/// OPT-015：精确判断路径自身是否为 Windows NTFS Directory Junction（`IO_REPARSE_TAG_MOUNT_POINT = 0xA0000003`）。
+/// 明确放过普通实体目录与标准目录符号链接（`IO_REPARSE_TAG_SYMLINK = 0xA000000C`）；非 Windows 返回 `false`。
+pub(crate) fn is_windows_ntfs_junction(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+        use std::mem::size_of;
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO,
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
+            FILE_SHARE_READ, FILE_SHARE_WRITE, FileAttributeTagInfo, GetFileInformationByHandleEx,
+        };
+
+        let Ok(meta) = fs::symlink_metadata(path) else {
+            return false;
+        };
+        let attrs = meta.file_attributes();
+        if (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) == 0 || (attrs & FILE_ATTRIBUTE_DIRECTORY.0) == 0
+        {
+            return false;
+        }
+        let Ok(file) = fs::OpenOptions::new()
+            .access_mode(0)
+            .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0 | FILE_SHARE_DELETE.0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0 | FILE_FLAG_BACKUP_SEMANTICS.0)
+            .open(path)
+        else {
+            return false;
+        };
+        let mut info = FILE_ATTRIBUTE_TAG_INFO::default();
+        let queried = unsafe {
+            GetFileInformationByHandleEx(
+                HANDLE(file.as_raw_handle()),
+                FileAttributeTagInfo,
+                (&mut info as *mut FILE_ATTRIBUTE_TAG_INFO).cast::<c_void>(),
+                size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+            )
+        };
+        if queried.is_err() {
+            return false;
+        }
+        (info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0
+            && (info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0
+            && info.ReparseTag == IO_REPARSE_TAG_MOUNT_POINT
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+/// OPT-015：对命中的 Windows NTFS Directory Junction 执行逐跳 `fs::read_link` 展开（上限 16 跳防环），
+/// 在首个自身 `symlink_metadata` 不含 `FILE_ATTRIBUTE_REPARSE_POINT`（或仅为透明云盘/压缩占位）的实体目录停止。
+///
+/// 需求约束（OPT-015）：
+/// - 严禁调用 `fs::canonicalize`，防止击穿类似 `active_version_dir` 的升级切换联接；
+/// - 仅命中 `IO_REPARSE_TAG_MOUNT_POINT`，普通目录与标准符号链接直接返回 `Ok(None)`；
+/// - 校验落点为存在 `SKILL.md` 的目录且具备合法父目录；断链、循环联接、无父目录或缺少 `SKILL.md` 返回 `Err(reason)`。
+pub(crate) fn resolve_windows_ntfs_junction_parent(
+    link_path: &Path,
+) -> Result<Option<ResolvedJunctionTarget>, &'static str> {
+    #[cfg(windows)]
+    {
+        use std::collections::HashSet;
+        use std::os::windows::fs::MetadataExt;
+        use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+
+        if !is_windows_ntfs_junction(link_path) {
+            return Ok(None);
+        }
+
+        let mut current = lexical_normalize_path(link_path);
+        let mut visited = HashSet::new();
+        visited.insert(windows_normalized_path_key(&current.to_string_lossy()));
+
+        for _hop in 0..MAX_JUNCTION_RESOLVE_HOPS {
+            let raw_target = fs::read_link(&current).map_err(|_| "read_link_failed")?;
+            let next =
+                resolve_link_hop_path(&current, &raw_target).ok_or("invalid_link_target")?;
+            let next_key = windows_normalized_path_key(&next.to_string_lossy());
+            if !visited.insert(next_key) {
+                return Err("cycle_detected");
+            }
+            let meta = fs::symlink_metadata(&next).map_err(|_| "broken_link")?;
+            let has_reparse_attr = (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0;
+            // OPT-015：在首个自身不含重解析点属性的实体目录立即停止（同时兼容透明云盘/WOF/DEDUP 实体目录），
+            // 严禁调用 fs::canonicalize 以免把父路径里的 active_version_dir 等切换联接写死为版本号目录。
+            if !has_reparse_attr || !is_link_or_reparse(&next) {
+                if !meta.is_dir() {
+                    return Err("target_not_directory");
+                }
+                let skill_md = next.join("SKILL.md");
+                let has_skill_md = fs::symlink_metadata(&skill_md)
+                    .is_ok_and(|m| m.is_file() && !is_link_or_reparse(&skill_md));
+                if !has_skill_md {
+                    return Err("missing_skill_md");
+                }
+                return split_resolved_skill_parent(&next).map(Some);
+            }
+            current = next;
+        }
+        Err("max_hops_exceeded")
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = link_path;
+        Ok(None)
     }
 }
 
@@ -271,6 +531,22 @@ pub(crate) fn ensure_instance_link(
 
 #[cfg(windows)]
 fn create_windows_junction(target_dir: &Path, link_path: &Path) -> Result<(), SkillError> {
+    let abs_target = fs::canonicalize(target_dir).unwrap_or_else(|_| target_dir.to_path_buf());
+    create_windows_junction_raw(&abs_target, link_path)
+}
+
+/// 仅限 Windows 单测调用：按调用方给定的精确路径（不经 `canonicalize`）写入 NTFS Directory Junction，
+/// 用于复现 `active_version_dir` 多跳联接链、断链与循环联接测试场景，不拉起任何子进程。
+#[cfg(all(test, windows))]
+pub(crate) fn create_raw_windows_junction_for_test(
+    raw_target: &Path,
+    link_path: &Path,
+) -> Result<(), SkillError> {
+    create_windows_junction_raw(raw_target, link_path)
+}
+
+#[cfg(windows)]
+fn create_windows_junction_raw(target_path: &Path, link_path: &Path) -> Result<(), SkillError> {
     use std::ffi::c_void;
     use std::os::windows::ffi::OsStrExt;
     use windows::Win32::Foundation::CloseHandle;
@@ -282,10 +558,8 @@ fn create_windows_junction(target_dir: &Path, link_path: &Path) -> Result<(), Sk
     use windows::core::PCWSTR;
 
     const FSCTL_SET_REPARSE_POINT: u32 = 0x0009_00A4;
-    const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
 
-    let abs_target = fs::canonicalize(target_dir).unwrap_or_else(|_| target_dir.to_path_buf());
-    let clean_target = strip_windows_prefix(&abs_target.to_string_lossy()).replace('/', "\\");
+    let clean_target = strip_windows_prefix(&target_path.to_string_lossy()).replace('/', "\\");
     let print_name = if clean_target.len() > 3 {
         clean_target.trim_end_matches('\\').to_owned()
     } else {

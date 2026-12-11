@@ -4,7 +4,8 @@
 //! - `~/.agents/skills/` 直接作为唯一权威源目录，实时扫描生成规范列表与 CAS 修订号，与 `harness.db` 隔离；
 //! - 原生直接读取 `~/.agents/skills/` 的实例同样支持独立开关，绝不锁定控件：
 //!   - 本机 Codex：直接读取 `~/.agents/skills/`，通过 `<codex_home>/config.toml` `[[skills.config]]` 启停（不建冗余 Junction）；
-//!   - 本机 Antigravity：直接读取 `~/.agents/skills/`，通过 `~/.gemini/config/skills.json` 顶层 `exclude` 启停（无损保留 `entries`/`inherits`）；
+//!   - 本机 Antigravity：直接读取 `~/.agents/skills/`，通过 `~/.gemini/config/skills.json` 顶层 `exclude` 启停（无损保留 `entries`/`inherits`），
+//!     Windows 下对 `~/.agents/skills/` 中外部 NTFS Directory Junction 自动经独立托管清单向标准 `entries`/`include_only` 幂等桥接与回收（OPT-015）；
 //!   - 共享宿主机 `.agents` 的 WSL Antigravity（如 `~/.agents -> /mnt/c/.../.agents`）：同步识别并通过 WSL `~/.gemini/config/skills.json` 顶层 `exclude` 启停；
 //! - 其余实例（本机 Claude、WSL Claude、独立 WSL Antigravity）通过目录链接接入（Windows NTFS Junction / WSL Linux 软链），关闭仅移除链接不删源文件；
 //! - 严格区分本机可写管理、远程脱敏切换与只读访问，写操作完成后失效 Codex/Claude/Antigravity 技能缓存并广播
@@ -23,6 +24,7 @@ use serde_json::{Value, json};
 use super::extension_store::{ExtensionStoreCoordinator, sorted_sidebar_key, with_snapshot_seq};
 use super::{RejectReason, WebState, authorized, preferences};
 
+pub(crate) mod antigravity_junction;
 pub(crate) mod frontmatter;
 mod import;
 pub(crate) mod link;
