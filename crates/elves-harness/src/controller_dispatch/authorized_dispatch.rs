@@ -679,6 +679,58 @@ impl HarnessController {
         Ok(value)
     }
 
+    /// 【向后兼容惰性导入（计划保留至 `v0.3.0` 或正式发版满 90 天后评估切换为主存储并移除旧 `{id}.json` 兼容读；
+    /// 已登记于 `docs/待跟进/架构优化方向索引.md`）】
+    ///
+    /// 当升级前的旧 Claude / Antigravity 会话首次访问规范化只读端点且尚未落入 `session-store.db` 时，
+    /// 从对应后端只读导出规范化快照并幂等导入全部 5 张表（含自动拆离大输出与 Token 历史账本）；
+    /// 全程通过镜像代次水位保护，防止与并发保存或删除乱序覆盖、更不会复活已删除会话。
+    async fn ensure_session_store_imported(
+        &self,
+        action: &str,
+        thread_id: &str,
+    ) -> Result<(), ApiError> {
+        if self
+            .engines
+            .session_store
+            .get_session_meta(thread_id.to_owned())
+            .await
+            .map_err(|error| session_store_read_error(action, thread_id, error))?
+            .is_some()
+        {
+            return Ok(());
+        }
+
+        let seen_generation = self
+            .engines
+            .session_store
+            .current_mirror_generation(thread_id);
+
+        let exported = if claude::Claude::owns_id(thread_id) {
+            self.engines
+                .claude
+                .export_session_store_snapshot(thread_id)
+                .await
+        } else if antigravity::Antigravity::owns_id(thread_id) {
+            self.engines
+                .antigravity
+                .export_session_store_snapshot(thread_id)
+                .await
+        } else {
+            None
+        };
+
+        if let Some((meta, legacy_payload)) = exported {
+            let _ = self
+                .engines
+                .session_store
+                .lazy_import_if_missing(seen_generation, meta, legacy_payload)
+                .await
+                .map_err(|error| session_store_read_error(action, thread_id, error))?;
+        }
+        Ok(())
+    }
+
     /// 受鉴权只读分发：`POST /api/read/turnIndex`（及 Read-Over-WS `turnIndex`）。
     /// 仅查 `session_turn_index` 轻目录，无记录返回空数组，绝不触碰正文与大输出 Blob 表。
     pub(crate) async fn read_turn_index(
@@ -688,6 +740,8 @@ impl HarnessController {
     ) -> Result<Value, ApiError> {
         let thread_id = parse_session_store_thread_id(payload)?.to_owned();
         authorization.check().await.map_err(authorization_error)?;
+        self.ensure_session_store_imported("turnIndex", &thread_id)
+            .await?;
         let entries = self
             .engines
             .session_store
@@ -714,6 +768,8 @@ impl HarnessController {
         let before = parse_turns_around_half_window(payload, "before")?;
         let after = parse_turns_around_half_window(payload, "after")?;
         authorization.check().await.map_err(authorization_error)?;
+        self.ensure_session_store_imported("turnsAround", &thread_id)
+            .await?;
 
         let mut window = if let Some(tid) = turn_id {
             match self
@@ -805,6 +861,8 @@ impl HarnessController {
         let thread_id = parse_session_store_thread_id(payload)?.to_owned();
         let blob_id = parse_session_store_non_empty_id(&payload["blobId"], "blobId")?.to_owned();
         authorization.check().await.map_err(authorization_error)?;
+        self.ensure_session_store_imported("hydrateOutput", &thread_id)
+            .await?;
         let content = self
             .engines
             .session_store

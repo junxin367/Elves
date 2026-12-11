@@ -672,6 +672,8 @@ impl HarnessController {
         let session_store = Arc::new(session_store_bridge::SessionStoreBridge::open_in_dir(
             &state_dir,
         )?);
+        claude.attach_session_store(session_store.clone());
+        antigravity.attach_session_store(session_store.clone());
         let controller = Arc::new(Self {
             _storage: storage,
             engines: runtime_contexts::EngineRegistry {

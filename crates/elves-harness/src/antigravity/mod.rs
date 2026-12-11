@@ -38,7 +38,7 @@ mod transcript_metrics;
 pub(crate) mod usage;
 pub(crate) mod wsl_lifecycle;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
@@ -943,6 +943,8 @@ pub(crate) struct Antigravity {
     /// 按 `(instance_id, native_id, source)` 对 `harness.antigravity_external_occupancy` 诊断日志做 30s 节流。
     occupancy_log_throttle: std::sync::Mutex<HashMap<(String, String, &'static str), Instant>>,
     controller: OnceLock<Weak<HarnessController>>,
+    /// 独立规范化会话存储桥接（Phase 3 双写镜像；通过 `attach_session_store` 挂载以保持 `Antigravity::new` 签名兼容）。
+    session_store: OnceLock<Arc<crate::session_store_bridge::SessionStoreBridge>>,
     accepting: AtomicBool,
     lifecycle_gate: RwLock<()>,
     epoch: String,
@@ -1199,6 +1201,7 @@ impl Antigravity {
             read_occupancy_inflight: std::sync::Mutex::new(HashMap::new()),
             occupancy_log_throttle: std::sync::Mutex::new(HashMap::new()),
             controller: OnceLock::new(),
+            session_store: OnceLock::new(),
             accepting: AtomicBool::new(true),
             lifecycle_gate: RwLock::new(()),
             epoch: format!("antigravity-{}", uuid::Uuid::new_v4()),
@@ -1218,6 +1221,14 @@ impl Antigravity {
             #[cfg(test)]
             test_rewind_override: std::sync::Mutex::new(None),
         }))
+    }
+
+    /// 挂载独立规范化会话存储桥接（Phase 3 双写镜像；不改动 `Antigravity::new` 签名以保持既有单测兼容）。
+    pub(crate) fn attach_session_store(
+        &self,
+        bridge: Arc<crate::session_store_bridge::SessionStoreBridge>,
+    ) {
+        let _ = self.session_store.set(bridge);
     }
 
     pub(crate) fn attach(self: &Arc<Self>, controller: Weak<HarnessController>) {
@@ -2053,9 +2064,154 @@ impl Antigravity {
                 json!({"error":format!("{failure:#}"),"dispatchPaused":true}),
             );
         } else {
+            let prev_snapshot = self.session_store.get().map(|_| self.saved.read_snapshot());
             self.saved.publish(saved);
+            if let Some(prev_snapshot) = prev_snapshot {
+                self.schedule_session_store_mirrors(&prev_snapshot, saved, touched_turn_id);
+            }
         }
         result
+    }
+
+    fn build_session_store_meta(c: &Conversation) -> crate::session_store_bridge::SessionMetaInput {
+        let backend = if c.backend.is_empty() {
+            "antigravity"
+        } else {
+            c.backend.as_str()
+        };
+        crate::session_store_bridge::SessionMetaInput::new(
+            c.id.clone(),
+            backend,
+            c.config.instance_id(),
+            c.native_id.clone(),
+            c.title.clone(),
+            i64::try_from(c.created_at).unwrap_or(i64::MAX),
+            i64::try_from(c.updated_at).unwrap_or(i64::MAX),
+        )
+    }
+
+    fn build_session_store_payload(model: &str, token_usage: &Value, turns: &[Value]) -> Value {
+        let mut payload = json!({
+            "turns": turns,
+            "model": model,
+        });
+        if token_usage.is_object() {
+            payload["tokenUsage"] = token_usage.clone();
+        }
+        payload
+    }
+
+    /// 【向后兼容双写镜像（计划保留至 `v0.3.0` 或正式发版满 90 天后评估切换为主存储并移除旧 `{id}.json` 兼容读；
+    /// 已登记于 `docs/待跟进/架构优化方向索引.md`）】
+    ///
+    /// 在 `persist_locked` 落盘成功并 `publish` 后调用：对本次新标删（或移除）的会话调度级联删除，
+    /// 对 `touched_turn_id` 对应存活且正文已加载的会话以 COW `Arc` 非阻塞调度快照镜像，
+    /// 绝不在持有 `saved` 锁期间等待 SQLite I/O，也绝不唤醒未加载的冷会话侧文件。
+    fn schedule_session_store_mirrors(
+        &self,
+        prev: &SavedStore,
+        current: &SavedStore,
+        touched_turn_id: Option<&str>,
+    ) {
+        let Some(bridge) = self.session_store.get() else {
+            return;
+        };
+        let mut delete_ids = BTreeSet::new();
+        for (id, old) in &prev.conversations {
+            if !old.deleted
+                && !Self::is_subagent_id(id)
+                && current.conversations.get(id).is_none_or(|c| c.deleted)
+            {
+                delete_ids.insert(id.clone());
+            }
+        }
+        if let Some(tid) = touched_turn_id
+            && !Self::is_subagent_id(tid)
+            && current.conversations.get(tid).is_none_or(|c| c.deleted)
+        {
+            delete_ids.insert(tid.to_owned());
+        }
+        for id in &delete_ids {
+            let generation = bridge.next_mirror_generation(id);
+            bridge.schedule_mirror_delete(generation, id.clone());
+        }
+        if let Some(tid) = touched_turn_id
+            && !Self::is_subagent_id(tid)
+            && !delete_ids.contains(tid)
+            && let Some(c) = current.conversations.get(tid)
+            && !c.deleted
+            && c.turns.loaded_slice().is_some()
+        {
+            let generation = bridge.next_mirror_generation(tid);
+            let meta = Self::build_session_store_meta(c);
+            let model = c.model.clone();
+            let token_usage = c.token_usage.clone();
+            let turns = c.turns.clone();
+            bridge.schedule_mirror_snapshot_lazy(generation, meta, move || {
+                let loaded = turns.loaded_slice()?;
+                Some(Self::build_session_store_payload(
+                    &model,
+                    &token_usage,
+                    loaded,
+                ))
+            });
+        }
+    }
+
+    /// 【向后兼容惰性导入（计划保留至 `v0.3.0` 或正式发版满 90 天后评估切换为主存储并移除旧 `{id}.json` 兼容读；
+    /// 已登记于 `docs/待跟进/架构优化方向索引.md`）】
+    ///
+    /// 只读导出单个存活 Antigravity 会话的规范化快照供首次访问只读端点时按需导入 `session-store.db`：
+    /// 内存已加载时直接读取发布快照，冷会话在 `spawn_blocking` 中只读侧文件并做纯内存归一化，
+    /// 绝不改写内存或磁盘旧状态。
+    pub(crate) async fn export_session_store_snapshot(
+        &self,
+        thread_id: &str,
+    ) -> Option<(crate::session_store_bridge::SessionMetaInput, Value)> {
+        if !Self::owns_id(thread_id)
+            || Self::is_subagent_id(thread_id)
+            || thread_id.contains(['/', '\\'])
+            || self.deletions.confirmed_thread(thread_id)
+        {
+            return None;
+        }
+        let conversation = {
+            let snapshot = self.saved.read_snapshot();
+            let c = snapshot.conversations.get(thread_id)?;
+            if c.deleted {
+                return None;
+            }
+            c.clone()
+        };
+        let turns = if let Some(loaded) = conversation.turns.loaded_slice() {
+            loaded.to_vec()
+        } else {
+            let path = self
+                .directory
+                .join(TURNS_DIR)
+                .join(format!("{}.json", conversation.id));
+            let native_id = conversation.native_id.clone();
+            tokio::task::spawn_blocking(move || match std::fs::read(&path) {
+                Ok(bytes) => serde_json::from_slice::<Vec<Value>>(&bytes)
+                    .ok()
+                    .map(|mut turns| {
+                        let _ = normalize_loaded_turns(&mut turns, &native_id);
+                        turns
+                    }),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Some(Vec::new()),
+                Err(_) => None,
+            })
+            .await
+            .ok()
+            .flatten()?
+        };
+        let meta = Self::build_session_store_meta(&conversation);
+        let payload = Self::build_session_store_payload(
+            &conversation.model,
+            &conversation.token_usage,
+            &turns,
+        );
+        Some((meta, payload))
     }
 
     async fn conversation(&self, id: &str) -> anyhow::Result<Conversation> {

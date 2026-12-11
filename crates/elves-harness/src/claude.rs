@@ -1,5 +1,5 @@
 //! Claude 会话只转交原版 CLI 的输入输出；账号、工具和上下文由指定 WSL 中的 Claude 管理。
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -625,6 +625,18 @@ struct Saved {
     conversations: Conversations,
 }
 
+/// Claude 会话写盘成功后待非阻塞镜像至 `session-store.db` 的单会话负载（仅持 COW `Turns` 引用，零锁内深拷贝）。
+enum ClaudePendingMirror {
+    Delete(String),
+    Snapshot {
+        meta: crate::session_store_bridge::SessionMetaInput,
+        model: String,
+        token_usage: Value,
+        spent_requests: BTreeMap<String, Value>,
+        turns: Turns,
+    },
+}
+
 struct Channel {
     live: AtomicBool,
     generation: String,
@@ -869,6 +881,8 @@ pub(super) struct Claude {
     /// 启动从磁盘加载时已 `resumed` 但正文侧文件缺失/损坏重建为空的会话集合，用于阻止首帧重建历史被误当作新回合触发命名。
     history_baseline_pending: std::sync::Mutex<std::collections::HashSet<String>>,
     controller: OnceLock<Weak<HarnessController>>,
+    /// 独立规范化会话存储桥接（Phase 3 双写镜像；通过 `attach_session_store` 挂载以保持 `Claude::new` 签名兼容）。
+    session_store: OnceLock<Arc<crate::session_store_bridge::SessionStoreBridge>>,
     epoch: String,
     request_revision: AtomicU64,
     // 自身的弱引用：合并落盘任务只持弱引用，服务释放后不再续命。
@@ -994,9 +1008,18 @@ impl Claude {
             observed: Mutex::new(HashMap::new()),
             history_baseline_pending: std::sync::Mutex::new(history_baseline_pending),
             controller: OnceLock::new(),
+            session_store: OnceLock::new(),
             epoch: format!("claude-{}", uuid::Uuid::new_v4()),
             request_revision: AtomicU64::new(0),
         }))
+    }
+
+    /// 挂载独立规范化会话存储桥接（Phase 3 双写镜像；不改动 `Claude::new` 签名以保持既有单测兼容）。
+    pub(crate) fn attach_session_store(
+        &self,
+        bridge: Arc<crate::session_store_bridge::SessionStoreBridge>,
+    ) {
+        let _ = self.session_store.set(bridge);
     }
 
     pub fn attach(self: &Arc<Self>, controller: Weak<HarnessController>) {
@@ -1663,9 +1686,12 @@ impl Claude {
             }
         };
         match self.write_locked(&mut saved).await {
-            Ok(()) => {
+            Ok(mirror_ids) => {
                 saved.conversations.commit();
                 self.saved.publish(&saved);
+                let mirrors = self.claim_session_store_mirrors(&saved, &mirror_ids);
+                drop(saved);
+                self.spawn_session_store_mirrors(mirrors);
                 Ok(value)
             }
             Err((failure, marks)) => {
@@ -1700,9 +1726,12 @@ impl Claude {
             return Ok((value, false));
         }
         match self.write_locked(&mut saved).await {
-            Ok(()) => {
+            Ok(mirror_ids) => {
                 saved.conversations.commit();
                 self.saved.publish(&saved);
+                let mirrors = self.claim_session_store_mirrors(&saved, &mirror_ids);
+                drop(saved);
+                self.spawn_session_store_mirrors(mirrors);
                 Ok((value, true))
             }
             Err((failure, marks)) => {
@@ -1719,8 +1748,10 @@ impl Claude {
     async fn persist_locked(&self, saved: &mut Saved) -> anyhow::Result<()> {
         self.saved.suppress_drop_publish();
         match self.write_locked(saved).await {
-            Ok(()) => {
+            Ok(mirror_ids) => {
                 self.saved.publish(saved);
+                let mirrors = self.claim_session_store_mirrors(saved, &mirror_ids);
+                self.spawn_session_store_mirrors(mirrors);
                 Ok(())
             }
             Err((failure, marks)) => {
@@ -1736,14 +1767,16 @@ impl Claude {
     async fn write_locked(
         &self,
         saved: &mut Saved,
-    ) -> Result<(), (anyhow::Error, Option<store::Marks>)> {
+    ) -> Result<BTreeSet<String>, (anyhow::Error, Option<store::Marks>)> {
         let touched = saved.conversations.touched_ids();
         let prepared = saved
             .prepare(&self.directory, Some(&touched))
             .map_err(|failure| (failure, None))?;
         let Some(prepared) = prepared else {
-            return Ok(());
+            return Ok(BTreeSet::new());
         };
+        let mut mirror_ids = touched;
+        mirror_ids.extend(Self::sidecar_conversation_ids(&prepared.files));
         let outcome = match self.writer.submit(prepared.files).await {
             Ok(outcome) => outcome,
             Err(_) => Err(anyhow::anyhow!("Claude 会话存档写入任务已退出")),
@@ -1751,7 +1784,7 @@ impl Claude {
         match outcome {
             Ok(()) => {
                 saved.finish(&prepared.marks, true);
-                Ok(())
+                Ok(mirror_ids)
             }
             Err(failure) => Err((failure, Some(prepared.marks))),
         }
@@ -1807,29 +1840,230 @@ impl Claude {
     /// 立即写出全部尚未落盘的改动（合并落盘任务、服务退出和测试共用）。
     pub(super) async fn flush(&self) -> anyhow::Result<()> {
         let started = Instant::now();
-        let (receiver, marks) = {
+        let (receiver, marks, sidecar_ids) = {
             let mut saved = self.saved.lock().await;
             self.saved.suppress_drop_publish();
             let Some(prepared) = saved.prepare(&self.directory, None)? else {
                 return Ok(());
             };
+            let sidecar_ids: BTreeSet<String> = Self::sidecar_conversation_ids(&prepared.files)
+                .into_iter()
+                .collect();
             // 在锁内提交写入顺序，锁外等待完成；等待期间其他请求照常读写。
-            (self.writer.submit(prepared.files), prepared.marks)
+            (
+                self.writer.submit(prepared.files),
+                prepared.marks,
+                sidecar_ids,
+            )
         };
         let outcome = match receiver.await {
             Ok(outcome) => outcome,
             Err(_) => Err(anyhow::anyhow!("Claude 会话存档写入任务已退出")),
         };
-        {
+        let mirrors = {
             let mut saved = self.saved.lock().await;
             self.saved.suppress_drop_publish();
             saved.finish(&marks, outcome.is_ok());
-        }
+            if outcome.is_ok() {
+                self.claim_session_store_mirrors(&saved, &sidecar_ids)
+            } else {
+                Vec::new()
+            }
+        };
+        self.spawn_session_store_mirrors(mirrors);
         self.flush_cost_ms.store(
             started.elapsed().as_millis().min(u64::MAX as u128) as u64,
             Ordering::Relaxed,
         );
         outcome
+    }
+
+    /// 提取本次批量写出文件中属于 `claude-session-turns/<id>.json` 正文侧文件的会话 ID。
+    fn sidecar_conversation_ids(files: &[(PathBuf, Vec<u8>)]) -> Vec<String> {
+        files
+            .iter()
+            .filter_map(|(path, _)| {
+                if path.parent()?.file_name()?.to_str()? != "claude-session-turns" {
+                    return None;
+                }
+                let stem = path.file_stem()?.to_str()?;
+                (Self::owns_id(stem) && !Self::is_subagent_id(stem)).then(|| stem.to_owned())
+            })
+            .collect()
+    }
+
+    /// 计算规范小写 UUID Claude 会话的正文侧文件路径（仅只读导出使用，不触碰写入逻辑）。
+    fn turns_sidecar_path(directory: &Path, id: &str) -> Option<PathBuf> {
+        let uuid = id.strip_prefix("claude-")?;
+        (uuid::Uuid::parse_str(uuid).ok()?.hyphenated().to_string() == uuid).then(|| {
+            directory
+                .join("claude-session-turns")
+                .join(format!("{id}.json"))
+        })
+    }
+
+    fn build_session_store_meta(c: &Conversation) -> crate::session_store_bridge::SessionMetaInput {
+        let backend = if c.backend.is_empty() {
+            "claude"
+        } else {
+            c.backend.as_str()
+        };
+        crate::session_store_bridge::SessionMetaInput::new(
+            c.id.clone(),
+            backend,
+            c.config.instance_id(),
+            c.native_id.clone(),
+            c.title.clone(),
+            i64::try_from(c.created_at).unwrap_or(i64::MAX),
+            i64::try_from(c.updated_at).unwrap_or(i64::MAX),
+        )
+    }
+
+    fn build_session_store_payload(
+        model: &str,
+        token_usage: &Value,
+        spent_requests: &BTreeMap<String, Value>,
+        turns: &[Value],
+    ) -> Value {
+        let mut payload = json!({
+            "turns": turns,
+            "model": model,
+        });
+        if token_usage.is_object() {
+            payload["tokenUsage"] = token_usage.clone();
+        }
+        if !spent_requests.is_empty() {
+            payload["spentRequests"] = json!(spent_requests);
+        }
+        payload
+    }
+
+    /// 【向后兼容双写镜像（计划保留至 `v0.3.0` 或正式发版满 90 天后评估切换为主存储并移除旧 `{id}.json` 兼容读；
+    /// 已登记于 `docs/待跟进/架构优化方向索引.md`）】
+    ///
+    /// 在持有 `saved` 写锁且 `publish` 已完成后调用：仅为已触碰/刚写盘的会话 O(1) 分配单调镜像代次并克隆
+    /// COW `Turns` 引用（零深拷贝、绝不唤醒冷会话读盘、绝不触碰 SQLite），将实际序列化与写盘交由锁外后台任务。
+    fn claim_session_store_mirrors(
+        &self,
+        saved: &Saved,
+        candidate_ids: &BTreeSet<String>,
+    ) -> Vec<(u64, ClaudePendingMirror)> {
+        let Some(bridge) = self.session_store.get() else {
+            return Vec::new();
+        };
+        if candidate_ids.is_empty() {
+            return Vec::new();
+        }
+        let mut claimed = Vec::with_capacity(candidate_ids.len());
+        for id in candidate_ids {
+            if Self::is_subagent_id(id) {
+                continue;
+            }
+            match saved.conversations.get(id) {
+                None => {
+                    let generation = bridge.next_mirror_generation(id);
+                    claimed.push((generation, ClaudePendingMirror::Delete(id.clone())));
+                }
+                Some(c) if c.deleted => {
+                    let generation = bridge.next_mirror_generation(id);
+                    claimed.push((generation, ClaudePendingMirror::Delete(id.clone())));
+                }
+                Some(c) => {
+                    if c.turns.loaded_slice().is_none() {
+                        continue;
+                    }
+                    let generation = bridge.next_mirror_generation(id);
+                    claimed.push((
+                        generation,
+                        ClaudePendingMirror::Snapshot {
+                            meta: Self::build_session_store_meta(c),
+                            model: c.model.clone(),
+                            token_usage: c.token_usage.clone(),
+                            spent_requests: c.spent_requests.clone(),
+                            turns: c.turns.clone(),
+                        },
+                    ));
+                }
+            }
+        }
+        claimed
+    }
+
+    /// 非阻塞调度已分配代次的镜像任务（锁外调用，失败仅记 `session_store.mirror-failed` 诊断日志）。
+    fn spawn_session_store_mirrors(&self, mirrors: Vec<(u64, ClaudePendingMirror)>) {
+        let Some(bridge) = self.session_store.get() else {
+            return;
+        };
+        for (generation, item) in mirrors {
+            match item {
+                ClaudePendingMirror::Delete(session_id) => {
+                    bridge.schedule_mirror_delete(generation, session_id);
+                }
+                ClaudePendingMirror::Snapshot {
+                    meta,
+                    model,
+                    token_usage,
+                    spent_requests,
+                    turns,
+                } => {
+                    bridge.schedule_mirror_snapshot_lazy(generation, meta, move || {
+                        let loaded = turns.loaded_slice()?;
+                        Some(Self::build_session_store_payload(
+                            &model,
+                            &token_usage,
+                            &spent_requests,
+                            loaded,
+                        ))
+                    });
+                }
+            }
+        }
+    }
+
+    /// 【向后兼容惰性导入（计划保留至 `v0.3.0` 或正式发版满 90 天后评估切换为主存储并移除旧 `{id}.json` 兼容读；
+    /// 已登记于 `docs/待跟进/架构优化方向索引.md`）】
+    ///
+    /// 只读导出单个存活 Claude 会话的规范化快照供首次访问只读端点时按需导入 `session-store.db`：
+    /// 内存已加载时直接读取发布快照，冷会话在 `spawn_blocking` 中只读侧文件，绝不改写内存或磁盘旧状态。
+    pub(crate) async fn export_session_store_snapshot(
+        &self,
+        thread_id: &str,
+    ) -> Option<(crate::session_store_bridge::SessionMetaInput, Value)> {
+        if !Self::owns_id(thread_id)
+            || Self::is_subagent_id(thread_id)
+            || self.deletions.confirmed_thread(thread_id)
+        {
+            return None;
+        }
+        let conversation = {
+            let snapshot = self.saved.read_snapshot();
+            let c = snapshot.get(thread_id)?;
+            if c.deleted {
+                return None;
+            }
+            c.clone()
+        };
+        let turns = if let Some(loaded) = conversation.turns.loaded_slice() {
+            loaded.to_vec()
+        } else {
+            let path = Self::turns_sidecar_path(&self.directory, &conversation.id)?;
+            tokio::task::spawn_blocking(move || match std::fs::read(&path) {
+                Ok(bytes) => serde_json::from_slice::<Vec<Value>>(&bytes).ok(),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Some(Vec::new()),
+                Err(_) => None,
+            })
+            .await
+            .ok()
+            .flatten()?
+        };
+        let meta = Self::build_session_store_meta(&conversation);
+        let payload = Self::build_session_store_payload(
+            &conversation.model,
+            &conversation.token_usage,
+            &conversation.spent_requests,
+            &turns,
+        );
+        Some((meta, payload))
     }
 
     fn publish(&self, event: Value) {
