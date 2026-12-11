@@ -11,6 +11,14 @@ use super::super::{ApiError, now_ms};
 use super::{Antigravity, Conversation, error, local_store};
 use crate::item_ref::{ItemRef, TurnRef};
 
+mod discovery;
+
+#[allow(unused_imports)]
+pub(super) use discovery::{MAX_DESCENDANT_COUNT, MAX_DESCENDANT_DEPTH};
+use discovery::ScanLimits;
+#[cfg(test)]
+use discovery::scan_parent_subagents_with_limits;
+
 // ID 最长 18（前缀）+48（父原生 ID）+2（双下划线分隔符）+48（子原生 ID）=116 字符；
 // 实际 AGY 原生 UUID 为 36 字符（总长 92 字符，去前缀后 80 字符），严格满足前端
 // `antigravityThreadId`（前缀后 <=100 字符）与 `validRelatedThreadId`（总长 <=120 字符）。
@@ -18,8 +26,6 @@ const PREFIX: &str = "antigravity-agent-";
 const SEP: &str = "__";
 const MAX_SUBAGENT_THREAD_ID_LEN: usize = 112;
 const MAX_SEGMENT_LEN: usize = 48;
-const MAX_DESCENDANT_DEPTH: usize = 4;
-const MAX_DESCENDANT_COUNT: usize = 64;
 const CREATED_SUBAGENT_MARKER: &str = "Created the following subagent:";
 const SYSTEM_ENVELOPE: &str = "The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.";
 
@@ -1816,6 +1822,7 @@ struct ChildTranscriptSummary {
     had_corrupt_lines: bool,
     step0_sender: Option<String>,
     parent_message_count: u32,
+    sender_message_counts: BTreeMap<String, u32>,
     first_step_ts_ms: u64,
     last_step_ts_ms: u64,
     mtime_ms: u64,
@@ -1898,6 +1905,11 @@ fn inspect_child_transcript(
             if summary.step0_sender.is_none() {
                 summary.step0_sender = Some(sender.clone());
             }
+            summary
+                .sender_message_counts
+                .entry(sender.clone())
+                .and_modify(|cnt| *cnt = cnt.saturating_add(1))
+                .or_insert(1);
             if sender == expected_parent_native_id {
                 summary.parent_message_count = summary.parent_message_count.saturating_add(1);
             }
@@ -2169,29 +2181,7 @@ fn needs_occupancy_check(
     if parent_active {
         return false;
     }
-    if rec
-        .killed_at_ms
-        .is_some_and(|k| k >= rec.last_activation_ms)
-        || rec.spawn_failed
-    {
-        return false;
-    }
-    if parent_reply_covers_latest_activation(rec).is_some() {
-        return false;
-    }
-    if summary_covers_latest_activation(rec, summary)
-        && ((summary.last_step_type == "PLANNER_RESPONSE"
-            && summary.last_step_status == "DONE"
-            && !summary.last_step_has_tools)
-            || summary.last_step_type == "ERROR_MESSAGE"
-            || matches!(
-                summary.last_step_status.as_str(),
-                "ERROR" | "FAILED" | "CANCELED" | "CANCELLED" | "INTERRUPTED"
-            ))
-    {
-        return false;
-    }
-    true
+    !discovery::is_confirmed_terminal_after_scan(rec, summary)
 }
 
 fn evaluate_child_status(
@@ -2373,6 +2363,7 @@ fn scan_parent_subagents(
     )
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn scan_parent_subagents_with_options(
     root_parent_thread_id: &str,
     root_parent_native_id: &str,
@@ -2382,365 +2373,16 @@ fn scan_parent_subagents_with_options(
     is_local: bool,
     preloaded_summary_children: Option<&BTreeMap<String, Vec<(String, String, u64)>>>,
 ) -> ScannedDiscovery {
-    let mut initial_order: Vec<String> = Vec::new();
-    let mut initial_map: BTreeMap<String, DiscoveredSubagent> = BTreeMap::new();
-    let mut rewound_child_ids: HashSet<String> = HashSet::new();
-    let mut workflow_events: Vec<(u64, bool)> = Vec::new();
-    let mut has_run_workflow = false;
-    for turn in parent_turns {
-        let turn_ts = turn["turnStartedAtMs"]
-            .as_u64()
-            .or_else(|| turn["createdAt"].as_u64())
-            .unwrap_or(0);
-        if let Some(items) = turn["items"].as_array() {
-            for item in items {
-                if item["type"] == "dynamicToolCall"
-                    && item["tool"].as_str() == Some("run_workflow")
-                {
-                    has_run_workflow = true;
-                    let ts = item["startedAtMs"].as_u64().unwrap_or(turn_ts);
-                    workflow_events.push((ts, true));
-                }
-            }
-        }
-    }
-    let mut complete = true;
-    let mut error: Option<String> = None;
-    let mut needs_wsl_workflow_discovery = false;
-
-    // 先从父会话本地转录提取全历史（含更早轮次），再合并内存实时轮次（覆盖尚未落盘的最新子智能体）。
-    match gemini_root {
-        None => {
-            note_incomplete(
-                &mut complete,
-                &mut error,
-                "无法定位此 AGY 实例的本地转录目录，子智能体列表可能不完整",
-            );
-        }
-        Some(root) => match local_store::probe_local_transcript_file(root, root_parent_native_id) {
-            local_store::TranscriptProbe::NotFound => {}
-            local_store::TranscriptProbe::TooLarge => {
-                note_incomplete(
-                    &mut complete,
-                    &mut error,
-                    "主会话本地转录超过 32 MiB 读取上限，子智能体列表可能不完整",
-                );
-            }
-            local_store::TranscriptProbe::Found(path, _, _) => match std::fs::read_to_string(&path)
-            {
-                Err(_) => {
-                    note_incomplete(
-                        &mut complete,
-                        &mut error,
-                        "读取主会话本地转录失败，子智能体列表可能不完整",
-                    );
-                }
-                Ok(text) => {
-                    let mut observer = SubagentObserver::default();
-                    let mut dummy_turns = Vec::new();
-                    let mut had_corrupt = false;
-                    // 与本地转录历史投影一致采用 collect_transcript_branches，/rewind 后不再列出被回退分支的幽灵子代理，
-                    // 同时记录失效分支的子代理 ID 与 run_workflow 时间点，防止后续合并摘要库子会话时把已回退子代理复活。
-                    let branches = local_store::collect_transcript_branches(&text);
-                    for row in branches.active {
-                        let Some((_, entry)) = row else {
-                            had_corrupt = true;
-                            observer.interrupt();
-                            continue;
-                        };
-                        let ts_ms = entry["created_at"]
-                            .as_str()
-                            .and_then(|ts| chrono::DateTime::parse_from_rfc3339(ts).ok())
-                            .and_then(|dt| u64::try_from(dt.timestamp_millis()).ok())
-                            .unwrap_or(0);
-                        if entry["type"] == "PLANNER_RESPONSE"
-                            && entry["tool_calls"].as_array().is_some_and(|calls| {
-                                calls.iter().any(|call| {
-                                    call["name"].as_str().map(str::trim) == Some("run_workflow")
-                                })
-                            })
-                        {
-                            has_run_workflow = true;
-                            workflow_events.push((ts_ms, true));
-                        }
-                        observer.observe(root_parent_native_id, &entry, ts_ms, &mut dummy_turns);
-                    }
-                    for rewound_branch in branches.rewound {
-                        let mut rewound_obs = SubagentObserver::default();
-                        let mut rewound_dummy = Vec::new();
-                        let mut branch_ts = 0u64;
-                        for row in rewound_branch {
-                            let Some((_, entry)) = row else {
-                                rewound_obs.interrupt();
-                                continue;
-                            };
-                            let ts_ms = entry["created_at"]
-                                .as_str()
-                                .and_then(|ts| chrono::DateTime::parse_from_rfc3339(ts).ok())
-                                .and_then(|dt| u64::try_from(dt.timestamp_millis()).ok())
-                                .unwrap_or(0);
-                            if ts_ms > 0 {
-                                branch_ts = if branch_ts == 0 {
-                                    ts_ms
-                                } else {
-                                    branch_ts.min(ts_ms)
-                                };
-                            }
-                            if entry["type"] == "PLANNER_RESPONSE"
-                                && entry["tool_calls"].as_array().is_some_and(|calls| {
-                                    calls.iter().any(|call| {
-                                        call["name"].as_str().map(str::trim) == Some("run_workflow")
-                                    })
-                                })
-                            {
-                                workflow_events
-                                    .push((if ts_ms > 0 { ts_ms } else { branch_ts }, false));
-                            }
-                            rewound_obs.observe(
-                                root_parent_native_id,
-                                &entry,
-                                ts_ms,
-                                &mut rewound_dummy,
-                            );
-                        }
-                        for rec in rewound_obs.into_discovered() {
-                            rewound_child_ids.insert(rec.native_id);
-                        }
-                    }
-                    if had_corrupt {
-                        note_incomplete(
-                            &mut complete,
-                            &mut error,
-                            "主会话本地转录包含无法解析的记录，子智能体列表可能不完整",
-                        );
-                    }
-                    for rec in observer.into_discovered() {
-                        if !initial_map.contains_key(&rec.native_id) {
-                            initial_order.push(rec.native_id.clone());
-                        }
-                        initial_map
-                            .entry(rec.native_id.clone())
-                            .and_modify(|existing| existing.merge_from(rec.clone()))
-                            .or_insert(rec);
-                    }
-                }
-            },
-        },
-    }
-
-    for rec in collect_from_turns(root_parent_native_id, parent_turns) {
-        if !initial_map.contains_key(&rec.native_id) {
-            initial_order.push(rec.native_id.clone());
-        }
-        initial_map
-            .entry(rec.native_id.clone())
-            .and_modify(|existing| existing.merge_from(rec.clone()))
-            .or_insert(rec);
-    }
-
-    let lookup_summary_children = |parent_id: &str,
-                                   needs_wsl: &mut bool,
-                                   complete: &mut bool,
-                                   error: &mut Option<String>|
-     -> Vec<(String, String, u64)> {
-        if let Some(preloaded) = preloaded_summary_children {
-            return preloaded.get(parent_id).cloned().unwrap_or_default();
-        }
-        if !is_local {
-            *needs_wsl = true;
-            return Vec::new();
-        }
-        match gemini_root {
-            Some(root) => {
-                let res = local_store::find_summary_children(root, parent_id);
-                if res.incomplete {
-                    note_incomplete(
-                        complete,
-                        error,
-                        "部分摘要库暂时不可读，Workflow 子智能体列表可能不完整",
-                    );
-                }
-                res.children
-            }
-            None => Vec::new(),
-        }
-    };
-
-    // agy 1.5.22 将 `run_workflow` 子会话通过 `parent_conversation_id` 关联到父会话摘要库；
-    // 当活跃父会话包含 `run_workflow` 调用时，只读补齐未在 `invoke_subagent` 出现且未被 `/rewind` 回退的 workflow 子会话。
-    // 注意：workflow 子代理的 started_at_ms / last_activation_ms 置 0，仅保留 fallback_updated_at_ms 作为缺转录兜底，
-    // 避免摘要库晚于末步落盘的 last_modified_time 破坏 summary_covers_latest_activation 或令耗时恒为 0ms。
-    if has_run_workflow {
-        for (child_native, title, updated_at_ms) in lookup_summary_children(
-            root_parent_native_id,
-            &mut needs_wsl_workflow_discovery,
-            &mut complete,
-            &mut error,
-        ) {
-            if !valid_segment(&child_native)
-                || child_native == root_parent_native_id
-                || initial_map.contains_key(&child_native)
-                || rewound_child_ids.contains(&child_native)
-            {
-                continue;
-            }
-            let display_name = if !title.trim().is_empty() {
-                title
-            } else {
-                "Workflow 子智能体".to_owned()
-            };
-            initial_order.push(child_native.clone());
-            initial_map.insert(
-                child_native.clone(),
-                DiscoveredSubagent {
-                    native_id: child_native,
-                    parent_native_id: root_parent_native_id.to_owned(),
-                    name: display_name,
-                    type_name: "workflow".to_owned(),
-                    requested_model: String::new(),
-                    started_at_ms: 0,
-                    last_activation_ms: 0,
-                    fallback_updated_at_ms: updated_at_ms,
-                    activation_count: 1,
-                    last_reply_ms: None,
-                    reply_count: 0,
-                    killed_at_ms: None,
-                    spawn_failed: false,
-                },
-            );
-        }
-    }
-
-    let mut visited: HashSet<String> = HashSet::new();
-    visited.insert(root_parent_native_id.to_owned());
-
-    let mut queue: std::collections::VecDeque<(DiscoveredSubagent, usize)> = initial_order
-        .into_iter()
-        .filter_map(|k| initial_map.remove(&k))
-        .map(|rec| (rec, 0usize))
-        .collect();
-
-    let mut entries = Vec::new();
-    while let Some((rec, depth)) = queue.pop_front() {
-        if entries.len() >= MAX_DESCENDANT_COUNT || !visited.insert(rec.native_id.clone()) {
-            continue;
-        }
-        let Some(tid) = child_id(root_parent_thread_id, &rec.native_id) else {
-            continue;
-        };
-        let parent_tid = if rec.parent_native_id == root_parent_native_id {
-            root_parent_thread_id.to_owned()
-        } else {
-            child_id(root_parent_thread_id, &rec.parent_native_id)
-                .unwrap_or_else(|| root_parent_thread_id.to_owned())
-        };
-        let mut summary = gemini_root
-            .map(|root| inspect_child_transcript(root, &rec.native_id, &rec.parent_native_id))
-            .unwrap_or_default();
-
-        if rec.type_name == "workflow" {
-            // 摘要库残留行或空会话在父空闲后若仍无在盘转录文件，点击详情会直接 404，不展示为幽灵子代理。
-            if matches!(summary.probe, ChildTranscriptProbe::NotFound) && !parent_active {
-                continue;
-            }
-            if depth == 0 {
-                let child_ts = if summary.first_step_ts_ms > 0 {
-                    summary.first_step_ts_ms
-                } else if summary.last_step_ts_ms > 0 {
-                    summary.last_step_ts_ms
-                } else {
-                    rec.fallback_updated_at_ms
-                };
-                if is_workflow_child_rewound(child_ts, &workflow_events) {
-                    continue;
-                }
-            }
-        }
-
-        match summary.probe {
-            ChildTranscriptProbe::TooLarge => {
-                note_incomplete(
-                    &mut complete,
-                    &mut error,
-                    "部分子智能体本地转录超过 32 MiB 读取上限，状态或嵌套后代可能不完整",
-                );
-            }
-            ChildTranscriptProbe::ReadError => {
-                note_incomplete(
-                    &mut complete,
-                    &mut error,
-                    "读取部分子智能体本地转录失败，状态或嵌套后代可能不完整",
-                );
-            }
-            ChildTranscriptProbe::Found if summary.had_corrupt_lines => {
-                note_incomplete(
-                    &mut complete,
-                    &mut error,
-                    "部分子智能体本地转录包含无法解析的记录，状态可能不完整",
-                );
-            }
-            _ => {}
-        }
-
-        if depth + 1 < MAX_DESCENDANT_DEPTH {
-            for nested in std::mem::take(&mut summary.nested_children) {
-                if !visited.contains(&nested.native_id) {
-                    queue.push_back((nested, depth + 1));
-                }
-            }
-            if rec.type_name == "workflow" {
-                for (child_native, title, updated_at_ms) in lookup_summary_children(
-                    &rec.native_id,
-                    &mut needs_wsl_workflow_discovery,
-                    &mut complete,
-                    &mut error,
-                ) {
-                    if valid_segment(&child_native)
-                        && !visited.contains(&child_native)
-                        && !rewound_child_ids.contains(&child_native)
-                    {
-                        queue.push_back((
-                            DiscoveredSubagent {
-                                native_id: child_native,
-                                parent_native_id: rec.native_id.clone(),
-                                name: if !title.trim().is_empty() {
-                                    title
-                                } else {
-                                    "Workflow 子智能体".to_owned()
-                                },
-                                type_name: "workflow".to_owned(),
-                                requested_model: String::new(),
-                                started_at_ms: 0,
-                                last_activation_ms: 0,
-                                fallback_updated_at_ms: updated_at_ms,
-                                activation_count: 1,
-                                last_reply_ms: None,
-                                reply_count: 0,
-                                killed_at_ms: None,
-                                spawn_failed: false,
-                            },
-                            depth + 1,
-                        ));
-                    }
-                }
-            }
-        }
-        let needs_occupancy = needs_occupancy_check(&rec, &summary, parent_active);
-        entries.push(ScannedSubagent {
-            thread_id: tid,
-            parent_thread_id: parent_tid,
-            rec,
-            summary,
-            needs_occupancy,
-        });
-    }
-
-    ScannedDiscovery {
-        entries,
-        complete,
-        error,
-        needs_wsl_workflow_discovery,
-    }
+    discovery::scan_parent_subagents_with_limits(
+        root_parent_thread_id,
+        root_parent_native_id,
+        parent_turns,
+        gemini_root,
+        parent_active,
+        is_local,
+        preloaded_summary_children,
+        ScanLimits::DEFAULT,
+    )
 }
 
 fn finalize_scanned_subagents(
@@ -2879,6 +2521,16 @@ impl Antigravity {
         c: &Conversation,
         gemini_root_override: Option<PathBuf>,
     ) -> anyhow::Result<ResolvedDiscovery> {
+        self.discover_resolved_subagents_with_limits(c, gemini_root_override, ScanLimits::DEFAULT)
+            .await
+    }
+
+    async fn discover_resolved_subagents_with_limits(
+        &self,
+        c: &Conversation,
+        gemini_root_override: Option<PathBuf>,
+        limits: ScanLimits,
+    ) -> anyhow::Result<ResolvedDiscovery> {
         struct SubagentInflightGuard<'a> {
             map: &'a std::sync::Mutex<
                 std::collections::HashMap<String, (u64, tokio::sync::watch::Receiver<bool>)>,
@@ -3006,7 +2658,7 @@ impl Antigravity {
         let scan_parent_id = parent_id.clone();
         let scan_parent_native = parent_native_id.clone();
         let mut scanned = tokio::task::spawn_blocking(move || {
-            scan_parent_subagents_with_options(
+            discovery::scan_parent_subagents_with_limits(
                 &scan_parent_id,
                 &scan_parent_native,
                 &parent_turns,
@@ -3014,6 +2666,7 @@ impl Antigravity {
                 parent_active,
                 is_local,
                 None,
+                limits,
             )
         })
         .await?;
@@ -3025,17 +2678,20 @@ impl Antigravity {
                 &c.config.distribution,
                 &c.config.user,
                 &c.native_id,
+                limits.max_count,
+                limits.max_depth,
             )
             .await
             {
-                Some((wsl_children, wsl_incomplete)) => {
-                    if !wsl_children.is_empty() {
+                Some(wsl_res) => {
+                    if !wsl_res.tree.is_empty() {
                         let parent_turns = c.turns.clone();
                         let scan_root = gemini_root.clone();
                         let scan_parent_id = parent_id.clone();
                         let scan_parent_native = parent_native_id.clone();
+                        let wsl_children = wsl_res.tree;
                         scanned = tokio::task::spawn_blocking(move || {
-                            scan_parent_subagents_with_options(
+                            discovery::scan_parent_subagents_with_limits(
                                 &scan_parent_id,
                                 &scan_parent_native,
                                 &parent_turns,
@@ -3043,15 +2699,19 @@ impl Antigravity {
                                 parent_active,
                                 false,
                                 Some(&wsl_children),
+                                limits,
                             )
                         })
                         .await?;
                     }
-                    if wsl_incomplete {
+                    if wsl_res.incomplete {
                         note_incomplete(
                             &mut scanned.complete,
                             &mut scanned.error,
-                            "部分 WSL 摘要库暂时不可读，Workflow 子智能体列表可能不完整",
+                            wsl_res.incomplete_reason.unwrap_or_else(|| {
+                                "部分 WSL 摘要库暂时不可读，Workflow 子智能体列表可能不完整"
+                                    .to_owned()
+                            }),
                         );
                     }
                 }
@@ -3121,6 +2781,16 @@ impl Antigravity {
                         discovery: result.clone(),
                     },
                 );
+            }
+        } else if use_cache {
+            // AGY-014：不完整/截断扫描结果绝不写入完整发现缓存，同时驱逐同会话已过时的旧完整缓存，
+            // 防止后续状态回切导致陈旧的完整快照被误复用。
+            let mut cache = self.subagent_discovery_cache.lock().await;
+            if cache
+                .get(&c.id)
+                .is_some_and(|existing| existing.scan_seq < scan_seq)
+            {
+                cache.remove(&c.id);
             }
         }
         drop(_inflight_guard);
@@ -3232,6 +2902,16 @@ impl Antigravity {
         id: &str,
         gemini_root_override: Option<PathBuf>,
     ) -> anyhow::Result<Value> {
+        self.related_threads_impl_with_limits(id, gemini_root_override, ScanLimits::DEFAULT)
+            .await
+    }
+
+    async fn related_threads_impl_with_limits(
+        &self,
+        id: &str,
+        gemini_root_override: Option<PathBuf>,
+        limits: ScanLimits,
+    ) -> anyhow::Result<Value> {
         if parse_id(id).is_some() {
             // 与 Claude 一致：子智能体详情沿用只读子视图，列表入口归于主会话，不开放侧边会话写入口。
             return Ok(json!({
@@ -3281,7 +2961,7 @@ impl Antigravity {
         let expected_sig = turns_subagent_signature(&c.turns);
         let expected_active = c.active();
         let discovery = self
-            .discover_resolved_subagents(&c, gemini_root_override)
+            .discover_resolved_subagents_with_limits(&c, gemini_root_override, limits)
             .await?;
         // 仅在完整核对成功（discovery.complete == true）且会话状态未并发变更时同步回写正文卡片，
         // 防止 WSL 占用查询超时或读盘失败把运行中子代理误写死为 interrupted 并落盘。

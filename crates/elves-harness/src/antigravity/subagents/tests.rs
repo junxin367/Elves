@@ -2202,3 +2202,1097 @@ fn discovers_run_workflow_children_from_summary_db_while_excluding_rewound_subag
     let orphan_disc = obs_orphan_reply.into_discovered();
     assert!(parent_reply_covers_latest_activation(&orphan_disc[0]).is_some());
 }
+
+fn agy_test_ts(secs: u64) -> String {
+    chrono::DateTime::from_timestamp(1_797_000_000 + secs as i64, 0)
+        .unwrap()
+        .to_rfc3339()
+}
+
+fn agy_test_uuid(tag: u32, idx: usize) -> String {
+    format!("{tag:08x}-0000-4000-8000-{idx:012}")
+}
+
+fn make_test_parent_conversation(
+    parent_tid: &str,
+    parent_native: &str,
+    cwd: &Path,
+    active: bool,
+) -> Conversation {
+    Conversation {
+        backend: "antigravity".to_owned(),
+        id: parent_tid.to_owned(),
+        native_id: parent_native.to_owned(),
+        project_id: Value::Null,
+        cwd: cwd.to_string_lossy().into_owned(),
+        linux_cwd: String::new(),
+        config: EnvConfig::default(),
+        title: "AGY-014 Test Parent".to_owned(),
+        model: "gemini-4-neon".to_owned(),
+        effort: "xhigh".to_owned(),
+        permission_mode: None,
+        permission_revision: 0,
+        available_modes: Vec::new(),
+        created_at: 1_797_000_000_000,
+        updated_at: 1_797_000_001_000,
+        pinned: false,
+        unread: false,
+        deleted: false,
+        discovered: false,
+        history_loaded: true,
+        local_transcript_mtime_ms: 0,
+        local_transcript_len: 0,
+        local_projection_version: super::super::TRANSCRIPT_PROJECTION_VERSION,
+        observed_checkpoint_step: None,
+        observed_usage_step: None,
+        edit_history_head: "agy-head-014".to_owned(),
+        token_usage: Value::Null,
+        goal: Value::Null,
+        supports_native_goal: None,
+        supports_native_fork: None,
+        supports_native_fork_history: None,
+        supports_native_side: None,
+        forked_from: None,
+        side: None,
+        remote_queue: crate::antigravity::queue::AntigravityQueue::default(),
+        active_turn_id: active.then(|| "agy-turn-live".to_owned()),
+        passive_wakeup: Default::default(),
+        compaction: json!({ "state": "idle" }),
+        compaction_model_restore: None,
+        superseded_native_ids: Vec::new(),
+        rewound_transcript_len: None,
+        last_turn_outcome: Value::Null,
+        turns: Vec::new().into(),
+    }
+}
+
+fn write_parent_spawns(
+    root: &Path,
+    parent_native: &str,
+    children: &[(String, String, u64, bool)],
+    extra_run_workflow: bool,
+) {
+    let mut rows = vec![json!({
+        "step_index": 0,
+        "source": "USER",
+        "type": "USER_INPUT",
+        "status": "DONE",
+        "created_at": agy_test_ts(0),
+        "content": "<USER_REQUEST>批量派发子智能体</USER_REQUEST>"
+    })];
+    let mut step = 1u64;
+    if extra_run_workflow {
+        rows.push(json!({
+            "step_index": step,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": agy_test_ts(1),
+            "tool_calls": [{ "name": "run_workflow", "args": { "Description": "workflow check" } }]
+        }));
+        step += 1;
+    }
+    for (child_native, role, spawn_sec, has_reply) in children {
+        rows.push(json!({
+            "step_index": step,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": agy_test_ts(*spawn_sec),
+            "model": "gemini-4-neon-xhigh",
+            "tool_calls": [{
+                "name": "invoke_subagent",
+                "args": { "Role": format!("\"{role}\""), "TypeName": "\"research\"" }
+            }]
+        }));
+        step += 1;
+        rows.push(json!({
+            "step_index": step,
+            "source": "MODEL",
+            "type": "GENERIC",
+            "status": "DONE",
+            "created_at": agy_test_ts(*spawn_sec),
+            "content": format!("Created the following subagent:\n{{\"conversationId\":\"{child_native}\"}}")
+        }));
+        step += 1;
+        if *has_reply {
+            let reply_ts = agy_test_ts(spawn_sec.saturating_add(1));
+            rows.push(json!({
+                "step_index": step,
+                "source": "SYSTEM",
+                "type": "SYSTEM_MESSAGE",
+                "status": "DONE",
+                "created_at": reply_ts,
+                "content": envelope(&reply_ts, child_native, "任务已完成")
+            }));
+            step += 1;
+        }
+    }
+    write_jsonl(root, parent_native, "transcript.jsonl", &rows);
+}
+
+fn write_child_transcript_state(
+    root: &Path,
+    parent_native: &str,
+    child_native: &str,
+    start_sec: u64,
+    completed: bool,
+    nested_children: &[(String, String, u64, bool)],
+) {
+    let start_ts = agy_test_ts(start_sec);
+    let mut rows = vec![json!({
+        "step_index": 0,
+        "source": "SYSTEM",
+        "type": "SYSTEM_MESSAGE",
+        "status": "DONE",
+        "created_at": start_ts,
+        "content": envelope(&start_ts, parent_native, "执行子任务")
+    })];
+    let mut step = 1u64;
+    for (nested_id, role, nested_sec, has_reply) in nested_children {
+        rows.push(json!({
+            "step_index": step,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": agy_test_ts(*nested_sec),
+            "model": "gemini-4-neon-xhigh",
+            "tool_calls": [{
+                "name": "invoke_subagent",
+                "args": { "Role": format!("\"{role}\""), "TypeName": "\"research\"" }
+            }]
+        }));
+        step += 1;
+        rows.push(json!({
+            "step_index": step,
+            "source": "MODEL",
+            "type": "GENERIC",
+            "status": "DONE",
+            "created_at": agy_test_ts(*nested_sec),
+            "content": format!("Created the following subagent:\n{{\"conversationId\":\"{nested_id}\"}}")
+        }));
+        step += 1;
+        if *has_reply {
+            let reply_ts = agy_test_ts(nested_sec.saturating_add(1));
+            rows.push(json!({
+                "step_index": step,
+                "source": "SYSTEM",
+                "type": "SYSTEM_MESSAGE",
+                "status": "DONE",
+                "created_at": reply_ts,
+                "content": envelope(&reply_ts, nested_id, "子任务完成")
+            }));
+            step += 1;
+        }
+    }
+    if completed {
+        rows.push(json!({
+            "step_index": step,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": agy_test_ts(start_sec.saturating_add(2)),
+            "model": "gemini-4-neon-high",
+            "content": "完成"
+        }));
+    } else {
+        rows.push(json!({
+            "step_index": step,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": agy_test_ts(start_sec.saturating_add(2)),
+            "model": "gemini-4-neon-high",
+            "tool_calls": [{ "name": "read_file", "args": { "Path": "src/lib.rs" } }]
+        }));
+    }
+    write_jsonl(root, child_native, "transcript.jsonl", &rows);
+}
+
+#[tokio::test]
+async fn agy_014_default_limits_discover_63_64_65_and_100_subagents_without_truncation() {
+    assert_eq!(MAX_DESCENDANT_COUNT, 2048);
+    assert_eq!(MAX_DESCENDANT_DEPTH, 16);
+
+    for total in [63usize, 64, 65, 100] {
+        let dir = tempfile::tempdir().unwrap();
+        let gemini_root = dir.path().join("gemini-root");
+        let parent_native = agy_test_uuid(0x0140 + total as u32, 0);
+        let parent_tid = format!("antigravity-{parent_native}");
+
+        let mut children = Vec::with_capacity(total);
+        for i in 1..=total {
+            let child_id_str = agy_test_uuid(0x0140 + total as u32, i);
+            let sec = (i as u64) * 10;
+            write_child_transcript_state(&gemini_root, &parent_native, &child_id_str, sec, true, &[]);
+            children.push((child_id_str, format!("Worker {i}"), sec, true));
+        }
+        write_parent_spawns(&gemini_root, &parent_native, &children, false);
+
+        let service = Antigravity::new(dir.path()).unwrap();
+        {
+            let mut saved = service.saved.lock().await;
+            saved.conversations.insert(
+                parent_tid.clone(),
+                make_test_parent_conversation(&parent_tid, &parent_native, dir.path(), false),
+            );
+        }
+
+        let related = service
+            .related_threads_impl(&parent_tid, Some(gemini_root))
+            .await
+            .unwrap();
+        assert_eq!(related["ok"], true);
+        assert_eq!(
+            related["subagentsComplete"], true,
+            "total={total} 应全量扫描且标记完整"
+        );
+        assert!(
+            related.get("subagentsError").is_none(),
+            "total={total} 不应出现截断或读取错误"
+        );
+        assert!(related["subagents"].as_array().unwrap().is_empty());
+        assert_eq!(related["completedSubagentCount"], total);
+        let completed = related["completedSubagents"].as_array().unwrap();
+        assert_eq!(completed.len(), total);
+        let actual_ids: Vec<&str> = completed
+            .iter()
+            .map(|item| item["nativeId"].as_str().unwrap())
+            .collect();
+        let expected_ids: Vec<&str> = children.iter().map(|(id, _, _, _)| id.as_str()).collect();
+        assert_eq!(actual_ids, expected_ids, "未超限时应保持原生发现顺序");
+    }
+}
+
+#[tokio::test]
+async fn agy_014_64_completed_plus_65th_active_returns_all_with_active_visible() {
+    let dir = tempfile::tempdir().unwrap();
+    let gemini_root = dir.path().join("gemini-root");
+    let parent_native = agy_test_uuid(0x0141, 0);
+    let parent_tid = format!("antigravity-{parent_native}");
+
+    let mut children = Vec::with_capacity(65);
+    for i in 1..=64 {
+        let cid = agy_test_uuid(0x0141, i);
+        let sec = (i as u64) * 10;
+        write_child_transcript_state(&gemini_root, &parent_native, &cid, sec, true, &[]);
+        children.push((cid, format!("Done Worker {i}"), sec, true));
+    }
+    let active_65 = agy_test_uuid(0x0141, 65);
+    write_child_transcript_state(&gemini_root, &parent_native, &active_65, 700, false, &[]);
+    children.push((active_65.clone(), "Active Worker 65".to_owned(), 700, false));
+    write_parent_spawns(&gemini_root, &parent_native, &children, false);
+
+    let service = Antigravity::new(dir.path()).unwrap();
+    {
+        let mut saved = service.saved.lock().await;
+        saved.conversations.insert(
+            parent_tid.clone(),
+            make_test_parent_conversation(&parent_tid, &parent_native, dir.path(), true),
+        );
+    }
+
+    let related = service
+        .related_threads_impl(&parent_tid, Some(gemini_root))
+        .await
+        .unwrap();
+    assert_eq!(related["subagentsComplete"], true);
+    assert!(related.get("subagentsError").is_none());
+    assert_eq!(related["completedSubagentCount"], 64);
+    assert_eq!(related["completedSubagents"].as_array().unwrap().len(), 64);
+    let active = related["subagents"].as_array().unwrap();
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0]["nativeId"], active_65);
+    assert_eq!(active[0]["name"], "Active Worker 65");
+    assert_eq!(active[0]["status"], "active");
+}
+
+#[test]
+fn agy_014_custom_max_count_exact_boundary_deduplicates_and_reports_truncation() {
+    let dir = tempfile::tempdir().unwrap();
+    let gemini_root = dir.path().join("gemini-root");
+    let parent_native = agy_test_uuid(0x0142, 0);
+    let parent_tid = format!("antigravity-{parent_native}");
+    let c1 = agy_test_uuid(0x0142, 1);
+    let c2 = agy_test_uuid(0x0142, 2);
+    let c3 = agy_test_uuid(0x0142, 3);
+    let c4 = agy_test_uuid(0x0142, 4);
+    let ghost_wf = agy_test_uuid(0x0142, 99);
+
+    // c1 内部重复引用 c2 及回指 parent_native，验证去重与防环不会误报数量超限。
+    write_child_transcript_state(
+        &gemini_root,
+        &parent_native,
+        &c1,
+        10,
+        true,
+        &[
+            (c2.clone(), "Dup C2".to_owned(), 11, true),
+            (parent_native.clone(), "Cycle Parent".to_owned(), 12, true),
+        ],
+    );
+    write_child_transcript_state(&gemini_root, &parent_native, &c2, 20, true, &[]);
+    write_child_transcript_state(&gemini_root, &parent_native, &c3, 30, true, &[]);
+    write_parent_spawns(
+        &gemini_root,
+        &parent_native,
+        &[
+            (c1.clone(), "Worker 1".to_owned(), 10, true),
+            (c2.clone(), "Worker 2".to_owned(), 20, true),
+            (c3.clone(), "Worker 3".to_owned(), 30, true),
+        ],
+        true,
+    );
+
+    // 内存轮次也包含 c1 重复引用，且摘要库附带一条无盘文件幽灵 workflow（父空闲时会被过滤）。
+    let parent_turns = vec![json!({
+        "id": "t-dup",
+        "turnStartedAtMs": 1_797_000_010_000u64,
+        "items": [{
+            "id": "card-c1",
+            "type": "collabAgentToolCall",
+            "displayName": "Worker 1",
+            "status": "completed",
+            "_agySubagentNativeId": c1
+        }]
+    })];
+    let mut preloaded = BTreeMap::new();
+    preloaded.insert(
+        parent_native.clone(),
+        vec![(ghost_wf.clone(), "Ghost Workflow".to_owned(), 1u64)],
+    );
+
+    let limits = ScanLimits {
+        max_count: 3,
+        max_depth: 4,
+    };
+    let exact = scan_parent_subagents_with_limits(
+        &parent_tid,
+        &parent_native,
+        &parent_turns,
+        Some(&gemini_root),
+        false,
+        false,
+        Some(&preloaded),
+        limits,
+    );
+    assert_eq!(exact.entries.len(), 3);
+    assert!(
+        exact.complete,
+        "恰好 3 个唯一有效条目（含重复引用、自环与被过滤幽灵 workflow）不得误报超限: {:?}",
+        exact.error
+    );
+    assert!(exact.error.is_none());
+
+    // 当 3 个有效条目均无父回信且时间戳晚于幽灵 workflow 时，3 个有效条目会先填满 max_count=3，
+    // 队列末尾的幽灵 workflow 在满额后出队并被过滤，仍不得误报数量超限。
+    write_parent_spawns(
+        &gemini_root,
+        &parent_native,
+        &[
+            (c1.clone(), "Worker 1".to_owned(), 10, false),
+            (c2.clone(), "Worker 2".to_owned(), 20, false),
+            (c3.clone(), "Worker 3".to_owned(), 30, false),
+        ],
+        true,
+    );
+    let exact_at_capacity_ghost = scan_parent_subagents_with_limits(
+        &parent_tid,
+        &parent_native,
+        &[],
+        Some(&gemini_root),
+        false,
+        false,
+        Some(&preloaded),
+        limits,
+    );
+    assert_eq!(exact_at_capacity_ghost.entries.len(), 3);
+    assert!(
+        exact_at_capacity_ghost.complete,
+        "满额后队列仅剩被过滤的幽灵 workflow 时不得误报数量超限: {:?}",
+        exact_at_capacity_ghost.error
+    );
+    assert!(exact_at_capacity_ghost.error.is_none());
+    let _ = ghost_wf;
+
+    // 新增第 4 个真实唯一子智能体：必须严格截断为 3 条且标记 complete=false 并提供清晰中文原因。
+    write_child_transcript_state(&gemini_root, &parent_native, &c4, 40, true, &[]);
+    write_parent_spawns(
+        &gemini_root,
+        &parent_native,
+        &[
+            (c1, "Worker 1".to_owned(), 10, true),
+            (c2, "Worker 2".to_owned(), 20, true),
+            (c3, "Worker 3".to_owned(), 30, true),
+            (c4, "Worker 4".to_owned(), 40, true),
+        ],
+        false,
+    );
+    let overflow = scan_parent_subagents_with_limits(
+        &parent_tid,
+        &parent_native,
+        &[],
+        Some(&gemini_root),
+        false,
+        true,
+        None,
+        limits,
+    );
+    assert_eq!(overflow.entries.len(), 3);
+    assert!(!overflow.complete, "第 4 个有效新候选被截断时绝不能伪报完整");
+    let err = overflow
+        .error
+        .as_deref()
+        .expect("数量截断必须携带清晰中文提示");
+    assert!(
+        err.contains("3") && err.contains("未完整"),
+        "错误提示应包含上限与未完整说明: {err}"
+    );
+}
+
+#[test]
+fn agy_014_custom_max_depth_reports_deep_truncation_without_false_positives() {
+    let dir = tempfile::tempdir().unwrap();
+    let gemini_root = dir.path().join("gemini-root");
+    let parent_native = agy_test_uuid(0x0143, 0);
+    let parent_tid = format!("antigravity-{parent_native}");
+    let c1 = agy_test_uuid(0x0143, 1);
+    let g1 = agy_test_uuid(0x0143, 2);
+    let gg1 = agy_test_uuid(0x0143, 3);
+
+    // 1) 两层链 parent -> c1 (depth 0) -> g1 (depth 1)，g1 无更深后代：max_depth=2 时应完整无误报。
+    write_parent_spawns(
+        &gemini_root,
+        &parent_native,
+        &[(c1.clone(), "L0".to_owned(), 10, true)],
+        false,
+    );
+    write_child_transcript_state(
+        &gemini_root,
+        &parent_native,
+        &c1,
+        10,
+        true,
+        &[(g1.clone(), "L1".to_owned(), 20, true)],
+    );
+    write_child_transcript_state(&gemini_root, &c1, &g1, 20, true, &[]);
+
+    let depth_limit = ScanLimits {
+        max_count: 16,
+        max_depth: 2,
+    };
+    let ok_depth = scan_parent_subagents_with_limits(
+        &parent_tid,
+        &parent_native,
+        &[],
+        Some(&gemini_root),
+        false,
+        true,
+        None,
+        depth_limit,
+    );
+    assert_eq!(ok_depth.entries.len(), 2);
+    assert!(
+        ok_depth.complete,
+        "最深层叶子无更深后代时不应误报深度超限: {:?}",
+        ok_depth.error
+    );
+    assert!(ok_depth.error.is_none());
+
+    // 2) g1 继续派生 gg1 (depth 2)：在 max_depth=2 下必须如实标记不完整并说明深度上限。
+    write_child_transcript_state(
+        &gemini_root,
+        &c1,
+        &g1,
+        20,
+        true,
+        &[(gg1.clone(), "L2 Deep".to_owned(), 30, true)],
+    );
+    write_child_transcript_state(&gemini_root, &g1, &gg1, 30, true, &[]);
+    let deep_truncated = scan_parent_subagents_with_limits(
+        &parent_tid,
+        &parent_native,
+        &[],
+        Some(&gemini_root),
+        false,
+        true,
+        None,
+        depth_limit,
+    );
+    assert_eq!(deep_truncated.entries.len(), 2);
+    assert!(!deep_truncated.complete, "存在超深层后代被跳过时必须标记不完整");
+    let err = deep_truncated
+        .error
+        .as_deref()
+        .expect("深度截断必须携带清晰中文说明");
+    assert!(
+        err.contains("2") && err.contains("深度"),
+        "深度超限提示应包含层数与深度说明: {err}"
+    );
+
+    // 3) 共享浅层节点：parent 直接引用 c1 与 shared（均 depth 0），同时 c1 也引用 shared；
+    //    在 max_depth=1 下，shared 已通过 depth 0 完整访问，绝不应误报深度截断。
+    let shared_parent = agy_test_uuid(0x0144, 0);
+    let shared_parent_tid = format!("antigravity-{shared_parent}");
+    let sc1 = agy_test_uuid(0x0144, 1);
+    let shared = agy_test_uuid(0x0144, 2);
+    write_parent_spawns(
+        &gemini_root,
+        &shared_parent,
+        &[
+            (sc1.clone(), "Active L0".to_owned(), 10, false),
+            (shared.clone(), "Shared Done L0".to_owned(), 20, true),
+        ],
+        false,
+    );
+    write_child_transcript_state(
+        &gemini_root,
+        &shared_parent,
+        &sc1,
+        10,
+        false,
+        &[(shared.clone(), "Shared Ref".to_owned(), 15, true)],
+    );
+    write_child_transcript_state(&gemini_root, &shared_parent, &shared, 20, true, &[]);
+    let shared_scan = scan_parent_subagents_with_limits(
+        &shared_parent_tid,
+        &shared_parent,
+        &[],
+        Some(&gemini_root),
+        true,
+        true,
+        None,
+        ScanLimits {
+            max_count: 16,
+            max_depth: 1,
+        },
+    );
+    assert_eq!(shared_scan.entries.len(), 2);
+    assert!(
+        shared_scan.complete,
+        "共享浅层节点已完整收录时不应误报深度截断: {:?}",
+        shared_scan.error
+    );
+    assert!(shared_scan.error.is_none());
+}
+
+#[tokio::test]
+async fn agy_014_count_guardrail_protects_active_subagent_over_older_completed_entries() {
+    let limits = ScanLimits {
+        max_count: 3,
+        max_depth: 4,
+    };
+
+    // 场景 A：前 4 个均已向父回信完成，第 5 个排在最后且仍在运行中；触发 max_count=3 时必须保住运行中项。
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let gemini_root = dir.path().join("gemini-root");
+        let parent_native = agy_test_uuid(0x0145, 0);
+        let parent_tid = format!("antigravity-{parent_native}");
+
+        let mut children = Vec::new();
+        for i in 1..=4 {
+            let cid = agy_test_uuid(0x0145, i);
+            let sec = (i as u64) * 10;
+            write_child_transcript_state(&gemini_root, &parent_native, &cid, sec, true, &[]);
+            children.push((cid, format!("Old Done {i}"), sec, true));
+        }
+        let live_last = agy_test_uuid(0x0145, 5);
+        write_child_transcript_state(&gemini_root, &parent_native, &live_last, 50, false, &[]);
+        children.push((live_last.clone(), "Tail Active".to_owned(), 50, false));
+        write_parent_spawns(&gemini_root, &parent_native, &children, false);
+
+        let service = Antigravity::new(dir.path()).unwrap();
+        {
+            let mut saved = service.saved.lock().await;
+            saved.conversations.insert(
+                parent_tid.clone(),
+                make_test_parent_conversation(&parent_tid, &parent_native, dir.path(), true),
+            );
+        }
+
+        let related = service
+            .related_threads_impl_with_limits(&parent_tid, Some(gemini_root), limits)
+            .await
+            .unwrap();
+        assert_eq!(related["subagentsComplete"], false);
+        assert!(
+            related["subagentsError"]
+                .as_str()
+                .is_some_and(|s| s.contains("3"))
+        );
+        let active = related["subagents"].as_array().unwrap();
+        assert_eq!(active.len(), 1, "活跃子智能体绝不能被旧完成项挤出");
+        assert_eq!(active[0]["nativeId"], live_last);
+        assert_eq!(active[0]["status"], "active");
+        let completed = related["completedSubagents"].as_array().unwrap();
+        assert_eq!(completed.len(), 2);
+        assert_eq!(related["completedSubagentCount"], 2);
+    }
+
+    // 场景 B：4 个均无父回信，最早创建的 c1 仍在运行中，后续 c2/c3/c4 仅在子转录中已完成；
+    // 有界活跃抢救置换必须保住最早的长寿命活跃项 c1，并踢出最旧已完成项 c2。
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let gemini_root = dir.path().join("gemini-root");
+        let parent_native = agy_test_uuid(0x0146, 0);
+        let parent_tid = format!("antigravity-{parent_native}");
+
+        let c1_live = agy_test_uuid(0x0146, 1);
+        let c2_done = agy_test_uuid(0x0146, 2);
+        let c3_done = agy_test_uuid(0x0146, 3);
+        let c4_done = agy_test_uuid(0x0146, 4);
+
+        write_child_transcript_state(&gemini_root, &parent_native, &c1_live, 10, false, &[]);
+        write_child_transcript_state(&gemini_root, &parent_native, &c2_done, 20, true, &[]);
+        write_child_transcript_state(&gemini_root, &parent_native, &c3_done, 30, true, &[]);
+        write_child_transcript_state(&gemini_root, &parent_native, &c4_done, 40, true, &[]);
+        write_parent_spawns(
+            &gemini_root,
+            &parent_native,
+            &[
+                (c1_live.clone(), "Long Live".to_owned(), 10, false),
+                (c2_done.clone(), "Silent Done 2".to_owned(), 20, false),
+                (c3_done.clone(), "Silent Done 3".to_owned(), 30, false),
+                (c4_done.clone(), "Silent Done 4".to_owned(), 40, false),
+            ],
+            false,
+        );
+
+        let service = Antigravity::new(dir.path()).unwrap();
+        {
+            let mut saved = service.saved.lock().await;
+            saved.conversations.insert(
+                parent_tid.clone(),
+                make_test_parent_conversation(&parent_tid, &parent_native, dir.path(), true),
+            );
+        }
+
+        let related = service
+            .related_threads_impl_with_limits(&parent_tid, Some(gemini_root), limits)
+            .await
+            .unwrap();
+        assert_eq!(related["subagentsComplete"], false);
+        assert!(
+            related["subagentsError"]
+                .as_str()
+                .is_some_and(|s| s.contains("3"))
+        );
+        let active = related["subagents"].as_array().unwrap();
+        assert_eq!(active.len(), 1, "无父回信场景下最早的长寿命活跃项也应被抢救保留");
+        assert_eq!(active[0]["nativeId"], c1_live);
+        let completed = related["completedSubagents"].as_array().unwrap();
+        assert_eq!(completed.len(), 2);
+        assert_eq!(related["completedSubagentCount"], 2);
+        let completed_ids: Vec<&str> = completed
+            .iter()
+            .map(|item| item["nativeId"].as_str().unwrap())
+            .collect();
+        assert_eq!(completed_ids, vec![c3_done.as_str(), c4_done.as_str()]);
+    }
+}
+
+#[tokio::test]
+async fn agy_014_truncated_discovery_never_caches_as_complete_and_evicts_stale_cache() {
+    let dir = tempfile::tempdir().unwrap();
+    let gemini_root = dir.path().join("gemini-root");
+    let parent_native = agy_test_uuid(0x0147, 0);
+    let parent_tid = format!("antigravity-{parent_native}");
+    let c1 = agy_test_uuid(0x0147, 1);
+    let c2 = agy_test_uuid(0x0147, 2);
+    let c3 = agy_test_uuid(0x0147, 3);
+
+    write_child_transcript_state(&gemini_root, &parent_native, &c1, 10, true, &[]);
+    write_child_transcript_state(&gemini_root, &parent_native, &c2, 20, true, &[]);
+    write_parent_spawns(
+        &gemini_root,
+        &parent_native,
+        &[
+            (c1.clone(), "Worker 1".to_owned(), 10, true),
+            (c2.clone(), "Worker 2".to_owned(), 20, true),
+        ],
+        false,
+    );
+
+    let service = Antigravity::new(dir.path()).unwrap();
+    *service.test_gemini_root.lock().unwrap() = Some(gemini_root.clone());
+    {
+        let mut saved = service.saved.lock().await;
+        saved.conversations.insert(
+            parent_tid.clone(),
+            make_test_parent_conversation(&parent_tid, &parent_native, dir.path(), false),
+        );
+    }
+
+    let limits = ScanLimits {
+        max_count: 2,
+        max_depth: 4,
+    };
+
+    // 1) 恰好 2 条完整结果允许写入 subagent_discovery_cache。
+    let first = service
+        .related_threads_impl_with_limits(&parent_tid, None, limits)
+        .await
+        .unwrap();
+    assert_eq!(first["subagentsComplete"], true);
+    assert_eq!(first["completedSubagentCount"], 2);
+    assert!(
+        service
+            .subagent_discovery_cache
+            .lock()
+            .await
+            .contains_key(&parent_tid),
+        "完整发现结果应写入缓存"
+    );
+
+    // 2) 父转录新增第 3 条触及上限：必须返回 subagentsComplete=false、不写缓存且驱逐旧完整缓存。
+    write_child_transcript_state(&gemini_root, &parent_native, &c3, 30, true, &[]);
+    write_parent_spawns(
+        &gemini_root,
+        &parent_native,
+        &[
+            (c1, "Worker 1".to_owned(), 10, true),
+            (c2, "Worker 2".to_owned(), 20, true),
+            (c3, "Worker 3".to_owned(), 30, true),
+        ],
+        false,
+    );
+    let second = service
+        .related_threads_impl_with_limits(&parent_tid, None, limits)
+        .await
+        .unwrap();
+    assert_eq!(second["subagentsComplete"], false);
+    assert!(
+        second["subagentsError"]
+            .as_str()
+            .is_some_and(|s| s.contains("2"))
+    );
+    assert!(
+        !service
+            .subagent_discovery_cache
+            .lock()
+            .await
+            .contains_key(&parent_tid),
+        "截断结果绝不得写入完整缓存，且应驱逐同会话已过时的旧完整缓存"
+    );
+}
+
+#[test]
+fn agy_014_combined_count_depth_enqueued_truncation_zero_depth_ghost_and_bfs_order() {
+    // 1) 数量 + 深度联合截断：节点 target_x 先在深层记入 depth_skipped_ids，后从浅层入队进入 enqueued，
+    //    但在出堆前因 max_count 提前结束循环（不在 visited）→ 必须同时报数量与深度联合截断，不得漏报。
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let gemini_root = dir.path().join("gemini-root");
+        let parent_native = agy_test_uuid(0x0148, 0);
+        let parent_tid = format!("antigravity-{parent_native}");
+        let live_a = agy_test_uuid(0x0148, 1);
+        let live_a1 = agy_test_uuid(0x0148, 2);
+        let mid_b = agy_test_uuid(0x0148, 3);
+        let done_c = agy_test_uuid(0x0148, 4);
+        let target_x = agy_test_uuid(0x0148, 5);
+
+        write_parent_spawns(
+            &gemini_root,
+            &parent_native,
+            &[
+                (live_a.clone(), "Live A".to_owned(), 50, false),
+                (mid_b.clone(), "Mid B".to_owned(), 40, false),
+                (done_c.clone(), "Done C".to_owned(), 30, true),
+            ],
+            false,
+        );
+        // live_a (depth 0, live, t=50) -> live_a1 (depth 1, live, t=60) -> target_x (depth 2，触及 max_depth=2)
+        write_child_transcript_state(
+            &gemini_root,
+            &parent_native,
+            &live_a,
+            50,
+            false,
+            &[(live_a1.clone(), "Live A1".to_owned(), 60, false)],
+        );
+        write_child_transcript_state(
+            &gemini_root,
+            &live_a,
+            &live_a1,
+            60,
+            false,
+            &[(target_x.clone(), "Deep Target X".to_owned(), 65, true)],
+        );
+        // mid_b (depth 0, live, t=40) 也以 depth 1 引用 target_x（t=5，已回信），使其在满额前进入 enqueued 但未出堆。
+        write_child_transcript_state(
+            &gemini_root,
+            &parent_native,
+            &mid_b,
+            40,
+            false,
+            &[(target_x.clone(), "Shallow Target X".to_owned(), 5, true)],
+        );
+        write_child_transcript_state(&gemini_root, &parent_native, &done_c, 30, true, &[]);
+        write_child_transcript_state(&gemini_root, &mid_b, &target_x, 5, true, &[]);
+
+        let combined = scan_parent_subagents_with_limits(
+            &parent_tid,
+            &parent_native,
+            &[],
+            Some(&gemini_root),
+            true,
+            true,
+            None,
+            ScanLimits {
+                max_count: 3,
+                max_depth: 2,
+            },
+        );
+        assert_eq!(combined.entries.len(), 3);
+        assert!(!combined.complete);
+        let err = combined
+            .error
+            .as_deref()
+            .expect("数量与深度联合截断必须提供清晰中文提示");
+        assert!(
+            err.contains("3") && err.contains("2") && err.contains("深度") && err.contains("未完整"),
+            "仅在 enqueued 未进入 visited 的深层节点必须仍触发联合截断提示: {err}"
+        );
+    }
+
+    // 2) 参数化 max_depth == 0 时，无盘幽灵 workflow 必须先被过滤，绝不得误报深度截断。
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let gemini_root = dir.path().join("gemini-root");
+        let parent_native = agy_test_uuid(0x0149, 0);
+        let parent_tid = format!("antigravity-{parent_native}");
+        let ghost_wf = agy_test_uuid(0x0149, 99);
+
+        write_parent_spawns(&gemini_root, &parent_native, &[], true);
+        let mut preloaded = BTreeMap::new();
+        preloaded.insert(
+            parent_native.clone(),
+            vec![(ghost_wf, "Ghost WF".to_owned(), 1_797_000_010_000u64)],
+        );
+        let scan_zero = scan_parent_subagents_with_limits(
+            &parent_tid,
+            &parent_native,
+            &[],
+            Some(&gemini_root),
+            false,
+            false,
+            Some(&preloaded),
+            ScanLimits {
+                max_count: 16,
+                max_depth: 0,
+            },
+        );
+        assert!(scan_zero.entries.is_empty());
+        assert!(
+            scan_zero.complete,
+            "max_depth=0 下仅含无盘幽灵 workflow 不应误报深度截断: {:?}",
+            scan_zero.error
+        );
+        assert!(scan_zero.error.is_none());
+    }
+
+    // 3) 深度 >= 2 跨分支确定性 origin_order：即便后发现的 branch_1 及其子孙因活跃优先级更早出堆，
+    //    未超限时最终顺序仍须严格保持原生 BFS 顺序 [b0, b1, b0_c, b1_c, b0_g, b1_g]。
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let gemini_root = dir.path().join("gemini-root");
+        let parent_native = agy_test_uuid(0x014a, 0);
+        let parent_tid = format!("antigravity-{parent_native}");
+        let b0 = agy_test_uuid(0x014a, 1);
+        let b1 = agy_test_uuid(0x014a, 2);
+        let b0_c = agy_test_uuid(0x014a, 3);
+        let b1_c = agy_test_uuid(0x014a, 4);
+        let b0_g = agy_test_uuid(0x014a, 5);
+        let b1_g = agy_test_uuid(0x014a, 6);
+
+        write_parent_spawns(
+            &gemini_root,
+            &parent_native,
+            &[
+                (b0.clone(), "Branch 0 Done".to_owned(), 10, true),
+                (b1.clone(), "Branch 1 Live".to_owned(), 50, false),
+            ],
+            false,
+        );
+        write_child_transcript_state(
+            &gemini_root,
+            &parent_native,
+            &b0,
+            10,
+            true,
+            &[(b0_c.clone(), "B0 Child".to_owned(), 12, true)],
+        );
+        write_child_transcript_state(
+            &gemini_root,
+            &b0,
+            &b0_c,
+            12,
+            true,
+            &[(b0_g.clone(), "B0 Grand".to_owned(), 14, true)],
+        );
+        write_child_transcript_state(&gemini_root, &b0_c, &b0_g, 14, true, &[]);
+
+        write_child_transcript_state(
+            &gemini_root,
+            &parent_native,
+            &b1,
+            50,
+            false,
+            &[(b1_c.clone(), "B1 Child".to_owned(), 52, false)],
+        );
+        write_child_transcript_state(
+            &gemini_root,
+            &b1,
+            &b1_c,
+            52,
+            false,
+            &[(b1_g.clone(), "B1 Grand".to_owned(), 54, false)],
+        );
+        write_child_transcript_state(&gemini_root, &b1_c, &b1_g, 54, false, &[]);
+
+        let ordered = scan_parent_subagents_with_limits(
+            &parent_tid,
+            &parent_native,
+            &[],
+            Some(&gemini_root),
+            true,
+            true,
+            None,
+            ScanLimits {
+                max_count: 16,
+                max_depth: 4,
+            },
+        );
+        assert!(ordered.complete, "{:?}", ordered.error);
+        let actual: Vec<&str> = ordered
+            .entries
+            .iter()
+            .map(|e| e.rec.native_id.as_str())
+            .collect();
+        assert_eq!(
+            actual,
+            vec![
+                b0.as_str(),
+                b1.as_str(),
+                b0_c.as_str(),
+                b1_c.as_str(),
+                b0_g.as_str(),
+                b1_g.as_str(),
+            ],
+            "深度 >= 2 跨分支未超限时必须严格保持确定性原生 BFS 发现顺序"
+        );
+    }
+}
+
+#[test]
+fn agy_014_dag_shared_descendant_relaxes_depth_parent_and_bfs_order() {
+    // 复现 DAG 共享子孙场景：
+    // parent -> A (depth 0, 已完成) -> X (depth 1) -> Y (depth 2 < max_depth=3)
+    // parent -> B (depth 0, 运行中) -> B1 (depth 1, 运行中) -> X (depth 2)
+    // 即便 B/B1 先出堆在 depth=2 提前访问了 X（触发 depth+1 >= 3），A 出堆后必须把 X 松弛回 depth=1、
+    // 修正 parent_thread_id 为 A、补展开 Y，最终返回 [A, B, X, B1, Y] 且 complete == true 不误报深度截断。
+    let dir = tempfile::tempdir().unwrap();
+    let gemini_root = dir.path().join("gemini-root");
+    let parent_native = agy_test_uuid(0x014b, 0);
+    let parent_tid = format!("antigravity-{parent_native}");
+    let a = agy_test_uuid(0x014b, 1);
+    let b = agy_test_uuid(0x014b, 2);
+    let b1 = agy_test_uuid(0x014b, 3);
+    let x = agy_test_uuid(0x014b, 4);
+    let y = agy_test_uuid(0x014b, 5);
+
+    write_parent_spawns(
+        &gemini_root,
+        &parent_native,
+        &[
+            (a.clone(), "Finished A".to_owned(), 10, true),
+            (b.clone(), "Live B".to_owned(), 50, false),
+        ],
+        false,
+    );
+    write_child_transcript_state(
+        &gemini_root,
+        &parent_native,
+        &a,
+        10,
+        true,
+        &[(x.clone(), "Shared X via A".to_owned(), 12, true)],
+    );
+    write_child_transcript_state(
+        &gemini_root,
+        &parent_native,
+        &b,
+        50,
+        false,
+        &[(b1.clone(), "Live B1".to_owned(), 52, false)],
+    );
+    write_child_transcript_state(
+        &gemini_root,
+        &b,
+        &b1,
+        52,
+        false,
+        &[(x.clone(), "Shared X via B1".to_owned(), 54, false)],
+    );
+    write_child_transcript_state(
+        &gemini_root,
+        &a,
+        &x,
+        12,
+        true,
+        &[(y.clone(), "Child Y of X".to_owned(), 14, true)],
+    );
+    write_child_transcript_state(&gemini_root, &x, &y, 14, true, &[]);
+
+    let scanned = scan_parent_subagents_with_limits(
+        &parent_tid,
+        &parent_native,
+        &[],
+        Some(&gemini_root),
+        true,
+        true,
+        None,
+        ScanLimits {
+            max_count: 16,
+            max_depth: 3,
+        },
+    );
+    assert!(
+        scanned.complete,
+        "共享子孙 X 经更浅路径 A 松弛后应补展开 Y 且不得误报深度截断: {:?}",
+        scanned.error
+    );
+    assert!(scanned.error.is_none());
+    let actual_ids: Vec<&str> = scanned
+        .entries
+        .iter()
+        .map(|e| e.rec.native_id.as_str())
+        .collect();
+    assert_eq!(
+        actual_ids,
+        vec![a.as_str(), b.as_str(), x.as_str(), b1.as_str(), y.as_str()],
+        "整体顺序必须严格还原为原生 BFS 顺序 [A, B, X, B1, Y]"
+    );
+    let x_entry = scanned
+        .entries
+        .iter()
+        .find(|e| e.rec.native_id == x)
+        .expect("应包含共享节点 X");
+    assert_eq!(
+        x_entry.parent_thread_id,
+        child_id(&parent_tid, &a).unwrap(),
+        "共享节点 X 的父归属必须修正为更浅路径父节点 A"
+    );
+    assert_eq!(x_entry.rec.parent_native_id, a);
+    assert_eq!(
+        x_entry.summary.parent_message_count, 1,
+        "共享节点 X 换父回 A 后，summary.parent_message_count 也应同步为新父 A 的消息计数"
+    );
+    let y_entry = scanned
+        .entries
+        .iter()
+        .find(|e| e.rec.native_id == y)
+        .expect("经松弛补展开后必须包含合法深度 2 的 Y");
+    assert_eq!(y_entry.parent_thread_id, child_id(&parent_tid, &x).unwrap());
+}

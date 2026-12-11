@@ -605,25 +605,48 @@ fn summary_child_has_on_disk_files(gemini_root: &Path, owner: &str, cid: &str) -
 pub(super) struct SummaryChildrenLookup {
     pub children: Vec<(String, String, u64)>,
     pub incomplete: bool,
+    pub incomplete_reason: Option<String>,
 }
 
 /// 只读查询本机 `conversation_summaries.db` 中归属于 `parent_native_id` 的直接子会话（供 `agy 1.5.22` `run_workflow` 等
 /// 通过 `parent_conversation_id` 关联到父会话的工作子代理发现使用）。
 /// 绝不修改数据库，严格复用 `discover_product_sessions` 的 `-wal`/`-shm` 旁路安全校验与 `app_data_dir` + 在盘文件校验，
-/// 跳过无本地文件的残留幽灵行；若存在非空摘要库却因锁库或读异常失败，返回 `incomplete = true` 避免不完整结果写入缓存；
+/// 跳过无本地文件的残留幽灵行；若存在非空摘要库却因锁库、读异常或超过安全数量上限而未完整返回，
+/// 必须返回 `incomplete = true` 与具体原因，避免不完整结果静默截断或写入缓存；
 /// WSL 实例必须走 `wsl_find_summary_children`，禁止经 Windows 9P 直接打开 WAL SQLite。
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn find_summary_children(
     gemini_root: &Path,
     parent_native_id: &str,
+) -> SummaryChildrenLookup {
+    find_summary_children_with_limit(
+        gemini_root,
+        parent_native_id,
+        super::subagents::MAX_DESCENDANT_COUNT,
+    )
+}
+
+/// AGY-014：支持参数化数量上限的本机摘要库直接子会话只读查询（默认与 `subagents::MAX_DESCENDANT_COUNT` = 2048 对齐）。
+/// 逐行流式过滤非法 ID、跨产品库重复项及无盘幽灵行后，仅当真实在盘的唯一子会话超出 `max_children`
+/// 或原始候选行触及安全扫描上限时，严格置 `incomplete = true` 并填写具体中文原因。
+pub(super) fn find_summary_children_with_limit(
+    gemini_root: &Path,
+    parent_native_id: &str,
+    max_children: usize,
 ) -> SummaryChildrenLookup {
     if !gemini_root.is_absolute() || !valid_native_id(parent_native_id) {
         return SummaryChildrenLookup {
             children: Vec::new(),
             incomplete: false,
+            incomplete_reason: None,
         };
     }
+    let raw_row_cap: i64 =
+        i64::try_from(max_children.saturating_mul(8).max(4096)).unwrap_or(i64::MAX - 1);
     let mut by_id: BTreeMap<String, (String, u64)> = BTreeMap::new();
-    let mut incomplete = false;
+    let mut read_incomplete = false;
+    let mut truncated_by_limit = false;
+    let mut raw_scan_overflow = false;
     for product in DISCOVERY_PRODUCTS {
         let (db_path, meta) = match safe_descendant_path_checked(
             gemini_root,
@@ -632,7 +655,7 @@ pub(super) fn find_summary_children(
             Ok(Some(found)) => found,
             Ok(None) => continue,
             Err(_) => {
-                incomplete = true;
+                read_incomplete = true;
                 continue;
             }
         };
@@ -672,11 +695,11 @@ pub(super) fn find_summary_children(
             }
         }
         if sidecar_unsafe {
-            incomplete = true;
+            read_incomplete = true;
             continue;
         }
         let Ok(uri) = sqlite_discovery_uri(&db_path, !has_active_wal_or_shm) else {
-            incomplete = true;
+            read_incomplete = true;
             continue;
         };
         let Ok(conn) = rusqlite::Connection::open_with_flags(
@@ -685,7 +708,7 @@ pub(super) fn find_summary_children(
                 | rusqlite::OpenFlags::SQLITE_OPEN_URI
                 | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
         ) else {
-            incomplete = true;
+            read_incomplete = true;
             continue;
         };
         let _ = conn.busy_timeout(std::time::Duration::from_millis(300));
@@ -713,7 +736,7 @@ pub(super) fn find_summary_children(
             Err(_) => pragma_failed = true,
         }
         if pragma_failed {
-            incomplete = true;
+            read_incomplete = true;
             continue;
         }
         if !cols.contains("conversation_id") || !cols.contains("parent_conversation_id") {
@@ -744,25 +767,34 @@ pub(super) fn find_summary_children(
              FROM conversation_summaries \
              WHERE parent_conversation_id = ?1 \
              ORDER BY {lmt_expr} DESC \
-             LIMIT 64"
+             LIMIT ?2"
         );
         let Ok(mut stmt) = conn.prepare(&sql) else {
-            incomplete = true;
+            read_incomplete = true;
             continue;
         };
-        let Ok(mut rows) = stmt.query(rusqlite::params![parent_native_id]) else {
-            incomplete = true;
+        let Ok(mut rows) = stmt.query(rusqlite::params![
+            parent_native_id,
+            raw_row_cap.saturating_add(1)
+        ]) else {
+            read_incomplete = true;
             continue;
         };
+        let mut raw_seen: i64 = 0;
         loop {
             let row = match rows.next() {
                 Ok(Some(row)) => row,
                 Ok(None) => break,
                 Err(_) => {
-                    incomplete = true;
+                    read_incomplete = true;
                     break;
                 }
             };
+            raw_seen = raw_seen.saturating_add(1);
+            if raw_seen > raw_row_cap {
+                raw_scan_overflow = true;
+                break;
+            }
             let Ok(cid_ref) = row.get_ref(0) else {
                 continue;
             };
@@ -802,19 +834,35 @@ pub(super) fn find_summary_children(
                     .and_then(|dt| u64::try_from(dt.timestamp_millis()).ok())
                     .unwrap_or(0)
             };
-            by_id
-                .entry(cid)
-                .and_modify(|(existing_title, existing_ts)| {
-                    if ts_ms >= *existing_ts {
-                        *existing_ts = ts_ms;
-                        if !title.is_empty() {
-                            *existing_title = title.clone();
-                        }
-                    } else if existing_title.is_empty() && !title.is_empty() {
-                        *existing_title = title.clone();
+            if let Some((existing_title, existing_ts)) = by_id.get_mut(&cid) {
+                if ts_ms >= *existing_ts {
+                    *existing_ts = ts_ms;
+                    if !title.is_empty() {
+                        *existing_title = title;
                     }
-                })
-                .or_insert((title, ts_ms));
+                } else if existing_title.is_empty() && !title.is_empty() {
+                    *existing_title = title;
+                }
+            } else if by_id.len() < max_children {
+                by_id.insert(cid, (title, ts_ms));
+            } else {
+                // 发现超过 max_children 的真实在盘唯一子会话：标记不完整且不提前 break（仍受 raw_row_cap 保护），
+                // 允许后续行合并更新已有 ID 的较新时间或非空标题，并按 (ts_ms, Reverse(cid)) 确定性保留全局最优条目。
+                truncated_by_limit = true;
+                if max_children > 0
+                    && let Some((oldest_id, oldest_ts)) = by_id
+                        .iter()
+                        .min_by(|(a_id, (_, a_ts)), (b_id, (_, b_ts))| {
+                            a_ts.cmp(b_ts).then_with(|| b_id.cmp(a_id))
+                        })
+                        .map(|(k, (_, ts))| (k.clone(), *ts))
+                    && (ts_ms, std::cmp::Reverse(cid.as_str()))
+                        > (oldest_ts, std::cmp::Reverse(oldest_id.as_str()))
+                {
+                    by_id.remove(&oldest_id);
+                    by_id.insert(cid, (title, ts_ms));
+                }
+            }
         }
     }
     let mut out: Vec<(String, String, u64)> = by_id
@@ -822,23 +870,54 @@ pub(super) fn find_summary_children(
         .map(|(cid, (title, ts_ms))| (cid, title, ts_ms))
         .collect();
     out.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+    let incomplete = read_incomplete || truncated_by_limit || raw_scan_overflow;
+    let incomplete_reason = if truncated_by_limit {
+        Some(format!(
+            "摘要库中 Workflow 子智能体数量超过安全扫描上限（{max_children} 个），列表未完整显示"
+        ))
+    } else if raw_scan_overflow {
+        Some("摘要库候选记录超过安全扫描上限，Workflow 子智能体列表可能不完整".to_owned())
+    } else if read_incomplete {
+        Some("部分摘要库暂时不可读，Workflow 子智能体列表可能不完整".to_owned())
+    } else {
+        None
+    };
     SummaryChildrenLookup {
         children: out,
         incomplete,
+        incomplete_reason,
     }
 }
 
 /// `wsl_find_summary_children` 经 `crate::wsl_python::CachedScript` 短 `-c` 引导与 `stdin` 首行 Base64 传输，
 /// 规避内联脚本直接塞入 `-c` 与 `.take(MAX_ERR_BYTES)` 后未排空 stderr 引发的管道阻塞。
-static WSL_SUMMARY_CHILDREN_SCRIPT: crate::wsl_python::CachedScript =
-    crate::wsl_python::CachedScript::new(
-        "wsl_summary_children.py",
-        r#"import collections, json, os, pathlib, re, sqlite3, stat, sys
+/// AGY-014：默认安全上限与 Rust 侧 `subagents::discovery` 统一为 `2048` 条 / `16` 层，支持位置参数传入自定义上限；
+/// 任一数量或深度上限被真实在盘新候选触发时严格置 `incomplete = True` 并回传细粒度截断标志，严禁静默截断。
+const WSL_SUMMARY_CHILDREN_SCRIPT_SOURCE: &str = r#"import collections, datetime, json, os, pathlib, re, sqlite3, stat, sys
 root_parent = sys.argv[1] if len(sys.argv) > 1 else ""
+max_count = 2048
+max_depth = 16
+if len(sys.argv) > 2:
+    try:
+        max_count = max(0, min(int(sys.argv[2]), 100000))
+    except ValueError:
+        pass
+if len(sys.argv) > 3:
+    try:
+        max_depth = max(0, min(int(sys.argv[3]), 64))
+    except ValueError:
+        pass
 ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 PRODUCTS = ("antigravity-cli", "antigravity", "antigravity-ide")
 if not ID_RE.match(root_parent):
-    print(json.dumps({"children": {}, "incomplete": False}))
+    print(json.dumps({
+        "children": {},
+        "incomplete": False,
+        "truncatedByCount": False,
+        "truncatedByDepth": False,
+        "rawScanOverflow": False,
+        "hadReadError": False,
+    }))
     sys.exit(0)
 home = os.path.expanduser("~")
 gemini_root = os.path.realpath(os.path.join(home, ".gemini"))
@@ -853,6 +932,50 @@ def to_str(v):
     if v is None or isinstance(v, (bytes, bytearray)):
         return ""
     return v if isinstance(v, str) else str(v)
+
+def parse_ts_ms(raw):
+    s = raw.strip()
+    if not s:
+        return 0
+    if s.isdigit():
+        num = int(s)
+        ms = num if num >= 100_000_000_000 else num * 1000
+        return ms if ms > 0 else 0
+    if len(s) > 10 and s[10] in (" ", "t", "T"):
+        s = s[:10] + "T" + s[11:]
+    if len(s) > 11 and s[10] == "T":
+        parts = s[11:].split()
+        if parts:
+            time_core = parts[0]
+            if len(parts) > 1 and parts[1].startswith(("+", "-")):
+                s = s[:10] + "T" + time_core + parts[1]
+            else:
+                s = s[:10] + "T" + time_core
+        time_part = s[11:]
+        if time_part.endswith(("Z", "z")):
+            s = s[:-1] + "+00:00"
+        else:
+            tz_pos = max(time_part.rfind("+"), time_part.rfind("-"))
+            if tz_pos >= 0:
+                tz = time_part[tz_pos:]
+                if len(tz) == 5 and tz[1:].isdigit():
+                    s = s[:11 + tz_pos + 3] + ":" + s[11 + tz_pos + 3:]
+                elif len(tz) == 3 and tz[1:].isdigit():
+                    s = s + ":00"
+            else:
+                s = s + "+00:00"
+        m_frac = re.match(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})\.(\d+)([+-]\d{2}:\d{2})$", s)
+        if m_frac:
+            frac = (m_frac.group(2)[:6]).ljust(6, "0")
+            s = f"{m_frac.group(1)}.{frac}{m_frac.group(3)}"
+    try:
+        dt = datetime.datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        ms = int(dt.timestamp() * 1000)
+        return ms if dt.year > 1 and ms > 0 else 0
+    except Exception:
+        return 0
 
 def has_on_disk(owner, cid):
     try:
@@ -939,72 +1062,279 @@ try:
             a_col = "app_data_dir" if "app_data_dir" in cols else "''"
             sql = (f"SELECT conversation_id, {t_col}, {p_col}, {m_col}, {a_col} "
                    f"FROM conversation_summaries WHERE parent_conversation_id = ? "
-                   f"ORDER BY {m_col} DESC LIMIT 64")
-            conns.append((product, con, sql))
+                   f"ORDER BY {m_col} DESC LIMIT ?")
+            parents_with_children = None
+            try:
+                parents_with_children = {
+                    to_str(r[0])
+                    for r in con.execute(
+                        "SELECT DISTINCT parent_conversation_id FROM conversation_summaries "
+                        "WHERE COALESCE(parent_conversation_id, '') != ''"
+                    ).fetchall()
+                    if r and r[0] is not None
+                }
+            except Exception:
+                had_error = True
+                parents_with_children = None
+            conns.append((product, con, sql, parents_with_children))
         except Exception:
             had_error = True
             continue
 
+    raw_row_cap = max(max_count * 8, 4096)
     tree = {}
     visited = {root_parent}
     queue = collections.deque([(root_parent, 0)])
     total = 0
-    while queue and total < 64:
+    truncated_by_count = False
+    raw_scan_overflow = False
+    depth_skipped_ids = set()
+    depth_skipped_overflow = False
+    depth_skipped_cap = max_count + 64
+
+    while queue:
         parent_id, depth = queue.popleft()
-        if depth >= 4:
+        if depth >= max_depth:
+            if not depth_skipped_overflow:
+                found_deep = False
+                for product, con, sql, parents_with_children in conns:
+                    if parents_with_children is not None and parent_id not in parents_with_children:
+                        continue
+                    try:
+                        cur = con.execute(sql, (parent_id, raw_row_cap + 1))
+                        raw_seen = 0
+                        for cid, title, preview, lmt, declared in cur:
+                            raw_seen += 1
+                            if raw_seen > raw_row_cap:
+                                raw_scan_overflow = True
+                                break
+                            cid = to_str(cid)
+                            if not ID_RE.match(cid) or cid == parent_id or cid in visited:
+                                continue
+                            declared = to_str(declared).strip()
+                            owner = product if not declared else (declared if declared in PRODUCTS else None)
+                            if owner is None or not has_on_disk(owner, cid):
+                                continue
+                            if len(depth_skipped_ids) < depth_skipped_cap:
+                                depth_skipped_ids.add(cid)
+                            else:
+                                depth_skipped_overflow = True
+                            found_deep = True
+                            break
+                    except Exception:
+                        had_error = True
+                        continue
+                    if found_deep:
+                        break
             continue
+
+        if total >= max_count:
+            if truncated_by_count:
+                continue
+            for product, con, sql, parents_with_children in conns:
+                if parents_with_children is not None and parent_id not in parents_with_children:
+                    continue
+                try:
+                    cur = con.execute(sql, (parent_id, raw_row_cap + 1))
+                    raw_seen = 0
+                    for cid, title, preview, lmt, declared in cur:
+                        raw_seen += 1
+                        if raw_seen > raw_row_cap:
+                            raw_scan_overflow = True
+                            break
+                        cid = to_str(cid)
+                        if not ID_RE.match(cid) or cid == parent_id or cid in visited:
+                            continue
+                        declared = to_str(declared).strip()
+                        owner = product if not declared else (declared if declared in PRODUCTS else None)
+                        if owner is None or not has_on_disk(owner, cid):
+                            continue
+                        truncated_by_count = True
+                        break
+                except Exception:
+                    had_error = True
+                    continue
+                if truncated_by_count:
+                    break
+            continue
+
         found = {}
-        for product, con, sql in conns:
+        remaining = max_count - total
+        for product, con, sql, parents_with_children in conns:
+            if parents_with_children is not None and parent_id not in parents_with_children:
+                continue
             try:
-                rows = con.execute(sql, (parent_id,)).fetchall()
+                cur = con.execute(sql, (parent_id, raw_row_cap + 1))
+                raw_seen = 0
+                for cid, title, preview, lmt, declared in cur:
+                    raw_seen += 1
+                    if raw_seen > raw_row_cap:
+                        raw_scan_overflow = True
+                        break
+                    cid = to_str(cid)
+                    if not ID_RE.match(cid) or cid == parent_id or cid in visited:
+                        continue
+                    declared = to_str(declared).strip()
+                    owner = product if not declared else (declared if declared in PRODUCTS else None)
+                    if owner is None or not has_on_disk(owner, cid):
+                        continue
+                    t = (to_str(title).strip() or to_str(preview).strip())[:512]
+                    m = to_str(lmt)[:128]
+                    ts_ms = parse_ts_ms(m)
+                    prev = found.get(cid)
+                    if prev is None:
+                        found[cid] = {"id": cid, "title": t, "lastModifiedTime": m, "tsMs": ts_ms}
+                    elif ts_ms >= prev["tsMs"]:
+                        found[cid] = {
+                            "id": cid,
+                            "title": t or prev["title"],
+                            "lastModifiedTime": m if (ts_ms > prev["tsMs"] or m >= prev["lastModifiedTime"]) else prev["lastModifiedTime"],
+                            "tsMs": ts_ms,
+                        }
+                    elif not prev["title"] and t:
+                        prev["title"] = t
             except Exception:
                 had_error = True
                 continue
-            for cid, title, preview, lmt, declared in rows:
-                cid = to_str(cid)
-                if not ID_RE.match(cid) or cid == parent_id:
-                    continue
-                declared = to_str(declared).strip()
-                owner = product if not declared else (declared if declared in PRODUCTS else None)
-                if owner is None or not has_on_disk(owner, cid):
-                    continue
-                t = (to_str(title).strip() or to_str(preview).strip())[:512]
-                m = to_str(lmt)[:128]
-                prev = found.get(cid)
-                if prev is None or m >= prev["lastModifiedTime"]:
-                    found[cid] = {"id": cid, "title": t or (prev["title"] if prev else ""), "lastModifiedTime": m}
-                elif not prev["title"] and t:
-                    prev["title"] = t
         if found:
             items = list(found.values())
-            tree[parent_id] = items
+            items.sort(key=lambda item: item["id"])
+            items.sort(key=lambda item: item["tsMs"], reverse=True)
+            kept = []
             for item in items:
                 cid = item["id"]
-                if cid not in visited and total < 64:
+                if cid in visited:
+                    continue
+                if len(kept) < remaining and total < max_count:
                     visited.add(cid)
                     total += 1
+                    kept.append({
+                        "id": cid,
+                        "title": item["title"],
+                        "lastModifiedTime": item["lastModifiedTime"],
+                    })
                     queue.append((cid, depth + 1))
-    print(json.dumps({"children": tree, "incomplete": had_error}, ensure_ascii=False))
+                else:
+                    truncated_by_count = True
+                    break
+            if kept:
+                tree[parent_id] = kept
+    truncated_by_depth = depth_skipped_overflow or any(cid not in visited for cid in depth_skipped_ids)
+    incomplete = had_error or truncated_by_count or truncated_by_depth or raw_scan_overflow
+    print(json.dumps({
+        "children": tree,
+        "incomplete": incomplete,
+        "truncatedByCount": truncated_by_count,
+        "truncatedByDepth": truncated_by_depth,
+        "rawScanOverflow": raw_scan_overflow,
+        "hadReadError": had_error,
+    }, ensure_ascii=False))
 finally:
-    for _, con, _ in conns:
+    for _, con, _, _ in conns:
         try:
             con.close()
         except Exception:
             pass
-"#,
+"#;
+
+static WSL_SUMMARY_CHILDREN_SCRIPT: crate::wsl_python::CachedScript =
+    crate::wsl_python::CachedScript::new(
+        "wsl_summary_children.py",
+        WSL_SUMMARY_CHILDREN_SCRIPT_SOURCE,
     );
 
 static WSL_DISCOVER_SCRIPT: crate::wsl_python::CachedScript =
     crate::wsl_python::CachedScript::new("wsl_discover.py", include_str!("wsl_discover.py"));
 
+/// WSL 摘要库子会话树读取上限：支持 2048 条含完整中文标题（最长 512 字符）的 JSON 输出，触顶必标记不完整。
+const WSL_SUMMARY_CHILDREN_MAX_BYTES: usize = 4 * 1024 * 1024;
+
+pub(super) struct WslSummaryChildrenResult {
+    pub tree: BTreeMap<String, Vec<(String, String, u64)>>,
+    pub incomplete: bool,
+    pub incomplete_reason: Option<String>,
+}
+
+fn parse_wsl_summary_children_output(
+    out_buf: &[u8],
+    max_count: usize,
+    max_depth: usize,
+) -> Option<WslSummaryChildrenResult> {
+    let parsed: Value = serde_json::from_slice(out_buf).ok()?;
+    let obj = parsed.get("children")?.as_object()?;
+    let truncated_by_count = parsed["truncatedByCount"].as_bool().unwrap_or(false);
+    let truncated_by_depth = parsed["truncatedByDepth"].as_bool().unwrap_or(false);
+    let raw_scan_overflow = parsed["rawScanOverflow"].as_bool().unwrap_or(false);
+    let had_read_error = parsed["hadReadError"].as_bool().unwrap_or(false);
+    let incomplete = parsed["incomplete"].as_bool().unwrap_or(false)
+        || truncated_by_count
+        || truncated_by_depth
+        || raw_scan_overflow
+        || had_read_error;
+    let mut tree: BTreeMap<String, Vec<(String, String, u64)>> = BTreeMap::new();
+    for (parent_id, entries) in obj {
+        if !valid_native_id(parent_id) {
+            continue;
+        }
+        let mut list = Vec::new();
+        for item in entries.as_array().into_iter().flatten() {
+            let Some(cid) = item["id"].as_str().filter(|id| valid_native_id(id)) else {
+                continue;
+            };
+            let title = truncate_chars(
+                item["title"].as_str().unwrap_or(""),
+                MAX_DISCOVERY_TITLE_CHARS,
+            );
+            let raw_lmt = item["lastModifiedTime"].as_str().unwrap_or("");
+            let ts_ms = {
+                let norm = normalize_summary_timestamp(raw_lmt);
+                chrono::DateTime::parse_from_rfc3339(&norm)
+                    .ok()
+                    .and_then(|dt| u64::try_from(dt.timestamp_millis()).ok())
+                    .unwrap_or(0)
+            };
+            list.push((cid.to_owned(), title, ts_ms));
+        }
+        list.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+        tree.insert(parent_id.clone(), list);
+    }
+    let incomplete_reason = if truncated_by_count && truncated_by_depth {
+        Some(format!(
+            "WSL 摘要库中 Workflow 子智能体数量和嵌套深度均超过安全扫描上限（{max_count} 个 / {max_depth} 层），列表未完整显示"
+        ))
+    } else if truncated_by_count {
+        Some(format!(
+            "WSL 摘要库中 Workflow 子智能体数量超过安全扫描上限（{max_count} 个），列表未完整显示"
+        ))
+    } else if truncated_by_depth {
+        Some(format!(
+            "WSL 摘要库中 Workflow 子智能体嵌套超过安全深度上限（{max_depth} 层），部分深层后代未完整显示"
+        ))
+    } else if raw_scan_overflow {
+        Some("WSL 摘要库候选记录超过安全扫描上限，Workflow 子智能体列表可能不完整".to_owned())
+    } else if incomplete {
+        Some("部分 WSL 摘要库暂时不可读，Workflow 子智能体列表可能不完整".to_owned())
+    } else {
+        None
+    };
+    Some(WslSummaryChildrenResult {
+        tree,
+        incomplete,
+        incomplete_reason,
+    })
+}
+
 /// WSL 内纯只读批量查询 `conversation_summaries.db` 中归属于 `root_parent_native_id` 的后代子会话树
-/// （单次无窗口 `python3` 调用完成最多 4 层 / 64 条 BFS），彻底避免 Windows 跨 9P 直接打开 WAL SQLite。
-/// 返回 `Some((tree, incomplete))`；命令超时/解析失败返回 `None`。
+/// （单次无窗口 `python3` 调用完成最多 `max_depth` 层 / `max_count` 条 BFS，默认 16 层 / 2048 条），
+/// 彻底避免 Windows 跨 9P 直接打开 WAL SQLite；触及数量、深度或 4 MiB 输出上限时严格返回 `incomplete = true`。
+/// 命令超时/启动或解析失败返回 `None`。
 pub(super) async fn wsl_find_summary_children(
     distribution: &str,
     user: &str,
     root_parent_native_id: &str,
-) -> Option<(BTreeMap<String, Vec<(String, String, u64)>>, bool)> {
+    max_count: usize,
+    max_depth: usize,
+) -> Option<WslSummaryChildrenResult> {
     if !cfg!(windows)
         || !valid_native_id(root_parent_native_id)
         || !super::super::preferences::valid_distribution_name(distribution)
@@ -1025,21 +1355,37 @@ pub(super) async fn wsl_find_summary_children(
             script_label: WSL_SUMMARY_CHILDREN_SCRIPT.label(),
             capture_stderr: true,
         });
-    // 位置参数追加在 `-c <bootstrap>` 之后，保留 `sys.argv[1] == root_parent_native_id`。
-    command.arg(root_parent_native_id);
+    // 位置参数追加在 `-c <bootstrap>` 之后，保留 `sys.argv[1..=3] == (root_parent, max_count, max_depth)`。
+    command.args([
+        root_parent_native_id,
+        &max_count.to_string(),
+        &max_depth.to_string(),
+    ]);
     let child = command.spawn().ok()?;
-    const MAX_BYTES: usize = 512 * 1024;
     const MAX_ERR_BYTES: usize = 16 * 1024;
     let stdin_payload = WSL_SUMMARY_CHILDREN_SCRIPT.encode_payload(b"");
-    let output = crate::wsl_python::run_child_with_stdin(
+    let output = match crate::wsl_python::run_child_with_stdin(
         child,
         stdin_payload,
-        std::time::Duration::from_secs(4),
-        MAX_BYTES,
+        std::time::Duration::from_secs(6),
+        WSL_SUMMARY_CHILDREN_MAX_BYTES,
         MAX_ERR_BYTES,
     )
     .await
-    .ok()?;
+    {
+        Ok(output) => output,
+        Err(crate::wsl_python::RunError::StdoutLimitExceeded { limit }) => {
+            return Some(WslSummaryChildrenResult {
+                tree: BTreeMap::new(),
+                incomplete: true,
+                incomplete_reason: Some(format!(
+                    "WSL 摘要库子智能体输出超过 {} MiB 安全上限，Workflow 子智能体列表未完整显示",
+                    (limit / (1024 * 1024)).max(1)
+                )),
+            });
+        }
+        Err(_) => return None,
+    };
     let status = output.status;
     let out_buf = output.stdout;
     let err_buf = output.stderr;
@@ -1069,37 +1415,7 @@ pub(super) async fn wsl_find_summary_children(
         return None;
     }
     super::wsl_lifecycle::record_wsl_success(distribution);
-    let parsed: Value = serde_json::from_slice(&out_buf).ok()?;
-    let obj = parsed.get("children")?.as_object()?;
-    let incomplete = parsed["incomplete"].as_bool().unwrap_or(false);
-    let mut result: BTreeMap<String, Vec<(String, String, u64)>> = BTreeMap::new();
-    for (parent_id, entries) in obj {
-        if !valid_native_id(parent_id) {
-            continue;
-        }
-        let mut list = Vec::new();
-        for item in entries.as_array().into_iter().flatten() {
-            let Some(cid) = item["id"].as_str().filter(|id| valid_native_id(id)) else {
-                continue;
-            };
-            let title = truncate_chars(
-                item["title"].as_str().unwrap_or(""),
-                MAX_DISCOVERY_TITLE_CHARS,
-            );
-            let raw_lmt = item["lastModifiedTime"].as_str().unwrap_or("");
-            let ts_ms = {
-                let norm = normalize_summary_timestamp(raw_lmt);
-                chrono::DateTime::parse_from_rfc3339(&norm)
-                    .ok()
-                    .and_then(|dt| u64::try_from(dt.timestamp_millis()).ok())
-                    .unwrap_or(0)
-            };
-            list.push((cid.to_owned(), title, ts_ms));
-        }
-        list.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
-        result.insert(parent_id.clone(), list);
-    }
-    Some((result, incomplete))
+    parse_wsl_summary_children_output(&out_buf, max_count, max_depth)
 }
 
 pub(super) fn valid_wsl_username(user: &str) -> bool {

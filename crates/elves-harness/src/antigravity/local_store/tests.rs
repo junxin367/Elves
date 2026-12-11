@@ -3329,3 +3329,613 @@ print(json.dumps(failures))
         "WSL 命令行匹配契约存在不符用例: {failures}"
     );
 }
+
+fn agy_summary_test_ts(secs: u64) -> String {
+    chrono::DateTime::from_timestamp(1_797_100_000 + secs as i64, 0)
+        .unwrap()
+        .to_rfc3339()
+}
+
+fn agy_summary_test_uuid(tag: u32, idx: usize) -> String {
+    format!("{tag:08x}-0000-4000-8000-{idx:012}")
+}
+
+fn create_summary_db_table(db_path: &Path) -> rusqlite::Connection {
+    if let Some(parent) = db_path.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    let conn = rusqlite::Connection::open(db_path).unwrap();
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS conversation_summaries (
+            conversation_id TEXT PRIMARY KEY,
+            parent_conversation_id TEXT,
+            title TEXT,
+            preview TEXT,
+            last_modified_time TEXT,
+            app_data_dir TEXT
+        )",
+        [],
+    )
+    .unwrap();
+    conn
+}
+
+fn touch_summary_child_disk(gemini_root: &Path, product: &str, cid: &str) {
+    let conv_dir = gemini_root.join(product).join("conversations");
+    std::fs::create_dir_all(&conv_dir).unwrap();
+    std::fs::write(conv_dir.join(format!("{cid}.pb")), b"ok").unwrap();
+}
+
+#[test]
+fn agy_014_find_summary_children_supports_over_64_and_reports_limit_truncation() {
+    // 1) 80 个在盘子会话超过历史 LIMIT 64，应全量返回且 incomplete == false。
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let gemini_root = dir.path().join(".gemini");
+        let parent_id = agy_summary_test_uuid(0x014a, 0);
+        let conn = create_summary_db_table(
+            &gemini_root
+                .join("antigravity-cli")
+                .join("conversation_summaries.db"),
+        );
+        for i in 1..=80usize {
+            let cid = agy_summary_test_uuid(0x014a, i);
+            touch_summary_child_disk(&gemini_root, "antigravity-cli", &cid);
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, '', ?4, 'antigravity-cli')",
+                rusqlite::params![cid, parent_id, format!("WF {i}"), agy_summary_test_ts(i as u64)],
+            )
+            .unwrap();
+        }
+        drop(conn);
+
+        let res = find_summary_children(&gemini_root, &parent_id);
+        assert!(
+            !res.incomplete,
+            "80 个在盘子会话不得被 64 截断或误报不完整: {:?}",
+            res.incomplete_reason
+        );
+        assert!(res.incomplete_reason.is_none());
+        assert_eq!(res.children.len(), 80);
+        assert_eq!(res.children[0].0, agy_summary_test_uuid(0x014a, 80));
+        assert_eq!(res.children[79].0, agy_summary_test_uuid(0x014a, 1));
+    }
+
+    // 2) 参数化小上限 max_children=3：精确过滤无盘幽灵与跨产品重复行，仅真实超限时报错并保留最新 3 条。
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let gemini_root = dir.path().join(".gemini");
+        let parent_id = agy_summary_test_uuid(0x014b, 0);
+        let c1 = agy_summary_test_uuid(0x014b, 1);
+        let c2 = agy_summary_test_uuid(0x014b, 2);
+        let c3 = agy_summary_test_uuid(0x014b, 3);
+        let c4_newer = agy_summary_test_uuid(0x014b, 4);
+
+        let cli_conn = create_summary_db_table(
+            &gemini_root
+                .join("antigravity-cli")
+                .join("conversation_summaries.db"),
+        );
+        for (idx, cid) in [(10u64, &c1), (20, &c2), (30, &c3)] {
+            touch_summary_child_disk(&gemini_root, "antigravity-cli", cid);
+            cli_conn
+                .execute(
+                    "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, '', ?4, 'antigravity-cli')",
+                    rusqlite::params![cid, parent_id, format!("CLI {idx}"), agy_summary_test_ts(idx)],
+                )
+                .unwrap();
+        }
+        // 插入 3 条无盘幽灵行，均不应计入上限或误报超限。
+        for g in 101..=103usize {
+            let gid = agy_summary_test_uuid(0x014b, g);
+            cli_conn
+                .execute(
+                    "INSERT INTO conversation_summaries VALUES (?1, ?2, 'Ghost', '', ?3, 'antigravity-cli')",
+                    rusqlite::params![gid, parent_id, agy_summary_test_ts(90 + g as u64)],
+                )
+                .unwrap();
+        }
+        drop(cli_conn);
+
+        // 另一产品库存在 c2 的跨库重复副本，不应误报超限。
+        let app_conn = create_summary_db_table(
+            &gemini_root
+                .join("antigravity")
+                .join("conversation_summaries.db"),
+        );
+        app_conn
+            .execute(
+                "INSERT INTO conversation_summaries VALUES (?1, ?2, 'CLI 20 dup', '', ?3, 'antigravity-cli')",
+                rusqlite::params![c2, parent_id, agy_summary_test_ts(25)],
+            )
+            .unwrap();
+        drop(app_conn);
+
+        let exact = find_summary_children_with_limit(&gemini_root, &parent_id, 3);
+        assert_eq!(exact.children.len(), 3);
+        assert!(
+            !exact.incomplete,
+            "3 条有效 + 幽灵行 + 跨库重复行不得误报超限: {:?}",
+            exact.incomplete_reason
+        );
+        assert!(exact.incomplete_reason.is_none());
+
+        // 在第二产品库追加第 4 条更新时间戳的在盘子会话：必报 incomplete=true 且保留最新 3 条（置换最旧 c1）。
+        touch_summary_child_disk(&gemini_root, "antigravity", &c4_newer);
+        let app_conn = create_summary_db_table(
+            &gemini_root
+                .join("antigravity")
+                .join("conversation_summaries.db"),
+        );
+        app_conn
+            .execute(
+                "INSERT INTO conversation_summaries VALUES (?1, ?2, 'Newer 4', '', ?3, 'antigravity')",
+                rusqlite::params![c4_newer, parent_id, agy_summary_test_ts(200)],
+            )
+            .unwrap();
+        drop(app_conn);
+
+        let overflow = find_summary_children_with_limit(&gemini_root, &parent_id, 3);
+        assert_eq!(overflow.children.len(), 3);
+        assert!(overflow.incomplete, "第 4 条真实在盘子会话必须触发 incomplete");
+        let reason = overflow
+            .incomplete_reason
+            .as_deref()
+            .expect("数量超限必须返回清晰中文原因");
+        assert!(
+            reason.contains("3") && reason.contains("未完整"),
+            "原因应包含上限与未完整提示: {reason}"
+        );
+        let kept_ids: Vec<&str> = overflow.children.iter().map(|(id, _, _)| id.as_str()).collect();
+        assert_eq!(
+            kept_ids,
+            vec![c4_newer.as_str(), c3.as_str(), c2.as_str()],
+            "跨产品库超限时应保留全局最新的 3 条"
+        );
+    }
+
+    // 3) 跨产品库满额后不提前 break：即使第二库首行因跨时区字符串排序靠前但实际时间更旧，
+    //    仍须继续扫描并合并已有 ID 的非空标题/较新时间，同时同秒下按 cid 字典序确定性置换。
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let gemini_root = dir.path().join(".gemini");
+        let parent_id = agy_summary_test_uuid(0x014f, 0);
+        let c0_tie = "0000014f-0000-4000-8000-000000000001".to_owned();
+        let c1_tie = "0000014f-0000-4000-8000-000000000002".to_owned();
+        let c2_blank = "0000014f-0000-4000-8000-000000000003".to_owned();
+        let c3_top = "0000014f-0000-4000-8000-000000000004".to_owned();
+        let c_tz_older = "0000014f-0000-4000-8000-000000000009".to_owned();
+
+        let cli_conn = create_summary_db_table(
+            &gemini_root
+                .join("antigravity-cli")
+                .join("conversation_summaries.db"),
+        );
+        for (cid, title, ts) in [
+            (&c3_top, "Top 3", "2026-12-12T02:00:30Z"),
+            (&c2_blank, "", "2026-12-12T02:00:20Z"),
+            (&c1_tie, "Tie 1", "2026-12-12T02:00:10Z"),
+        ] {
+            touch_summary_child_disk(&gemini_root, "antigravity-cli", cid);
+            cli_conn
+                .execute(
+                    "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, '', ?4, 'antigravity-cli')",
+                    rusqlite::params![cid, parent_id, title, ts],
+                )
+                .unwrap();
+        }
+        drop(cli_conn);
+
+        let app_conn = create_summary_db_table(
+            &gemini_root
+                .join("antigravity")
+                .join("conversation_summaries.db"),
+        );
+        // 首行 +08:00 字符串大于 02:00:35Z，在 SQLite DESC 中排最前，但实际 UTC=02:00:09Z 比 c1_tie 旧；
+        // 若满额后提前 break，将丢失后续对 c3_top 的时间更新、对 c2_blank 的标题补全与同秒 c0_tie 的确定性置换。
+        for (cid, title, ts, owner) in [
+            (&c_tz_older, "Older TZ", "2026-12-12T10:00:09+08:00", "antigravity"),
+            (&c3_top, "Top 3 Updated", "2026-12-12T02:00:35Z", "antigravity-cli"),
+            (&c0_tie, "Tie Winner", "2026-12-12T02:00:10Z", "antigravity"),
+            (&c2_blank, "Recovered Title", "2026-12-12T02:00:05Z", "antigravity-cli"),
+        ] {
+            touch_summary_child_disk(&gemini_root, owner, cid);
+            app_conn
+                .execute(
+                    "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, '', ?4, ?5)",
+                    rusqlite::params![cid, parent_id, title, ts, owner],
+                )
+                .unwrap();
+        }
+        drop(app_conn);
+
+        let res = find_summary_children_with_limit(&gemini_root, &parent_id, 3);
+        assert!(res.incomplete);
+        assert_eq!(res.children.len(), 3);
+        let ids: Vec<&str> = res.children.iter().map(|(id, _, _)| id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![c3_top.as_str(), c2_blank.as_str(), c0_tie.as_str()],
+            "同秒下字典序更小的 c0_tie 应确定性置换 c1_tie"
+        );
+        assert_eq!(res.children[0].1, "Top 3 Updated");
+        assert_eq!(
+            res.children[1].1, "Recovered Title",
+            "满额后不提前 break，应合并补全已有 ID 的非空标题"
+        );
+    }
+}
+
+fn run_wsl_summary_children_script_in_temp_home(
+    fake_home: &Path,
+    parent_id: &str,
+    max_count: usize,
+    max_depth: usize,
+) -> (Value, WslSummaryChildrenResult) {
+    let py = if cfg!(windows) { "python" } else { "python3" };
+    let mut child = crate::process::hidden_command(py)
+        .args([
+            "-c",
+            &WSL_SUMMARY_CHILDREN_SCRIPT.bootstrap(),
+            parent_id,
+            &max_count.to_string(),
+            &max_depth.to_string(),
+        ])
+        .env("HOME", fake_home)
+        .env("USERPROFILE", fake_home)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("启动 Python 执行生产 WSL_SUMMARY_CHILDREN_SCRIPT 失败");
+    {
+        use std::io::Write as _;
+        let mut stdin = child.stdin.take().unwrap();
+        stdin
+            .write_all(&WSL_SUMMARY_CHILDREN_SCRIPT.encode_payload(b""))
+            .unwrap();
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "WSL_SUMMARY_CHILDREN_SCRIPT 执行失败: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let raw: Value = serde_json::from_slice(&output.stdout).expect("脚本输出应为合法 JSON");
+    let parsed = parse_wsl_summary_children_output(&output.stdout, max_count, max_depth)
+        .expect("parse_wsl_summary_children_output 应成功解析生产脚本输出");
+    (raw, parsed)
+}
+
+#[test]
+fn agy_014_wsl_summary_children_script_and_parser_cover_over_64_and_guardrails() {
+    assert_eq!(WSL_SUMMARY_CHILDREN_MAX_BYTES, 4 * 1024 * 1024);
+
+    // 1) 70 个在盘子会话在默认 2048/16 护栏下全量返回且不标记不完整。
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let gemini_root = dir.path().join(".gemini");
+        let parent_id = agy_summary_test_uuid(0x014c, 0);
+        let conn = create_summary_db_table(
+            &gemini_root
+                .join("antigravity-cli")
+                .join("conversation_summaries.db"),
+        );
+        for i in 1..=70usize {
+            let cid = agy_summary_test_uuid(0x014c, i);
+            touch_summary_child_disk(&gemini_root, "antigravity-cli", &cid);
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, '', ?4, 'antigravity-cli')",
+                rusqlite::params![cid, parent_id, format!("WSL WF {i}"), agy_summary_test_ts(i as u64)],
+            )
+            .unwrap();
+        }
+        drop(conn);
+
+        let (raw, parsed) = run_wsl_summary_children_script_in_temp_home(
+            dir.path(),
+            &parent_id,
+            super::super::subagents::MAX_DESCENDANT_COUNT,
+            super::super::subagents::MAX_DESCENDANT_DEPTH,
+        );
+        assert_eq!(raw["incomplete"], false);
+        assert_eq!(raw["truncatedByCount"], false);
+        assert_eq!(raw["truncatedByDepth"], false);
+        assert!(!parsed.incomplete);
+        assert!(parsed.incomplete_reason.is_none());
+        assert_eq!(parsed.tree.get(&parent_id).map(Vec::len), Some(70));
+    }
+
+    // 2) 参数化小上限 max_count=3, max_depth=4：
+    //    先测恰好 3 条 + 幽灵 + 跨库重复不误报；再挂 1 条在盘嵌套孙节点（第 4 条），必报 truncatedByCount。
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let gemini_root = dir.path().join(".gemini");
+        let parent_id = agy_summary_test_uuid(0x014d, 0);
+        let c1 = agy_summary_test_uuid(0x014d, 1);
+        let c2 = agy_summary_test_uuid(0x014d, 2);
+        let c3 = agy_summary_test_uuid(0x014d, 3);
+        let g3 = agy_summary_test_uuid(0x014d, 4);
+        let ghost = agy_summary_test_uuid(0x014d, 99);
+
+        let cli_conn = create_summary_db_table(
+            &gemini_root
+                .join("antigravity-cli")
+                .join("conversation_summaries.db"),
+        );
+        for (sec, cid) in [(10u64, &c1), (20, &c2), (30, &c3)] {
+            touch_summary_child_disk(&gemini_root, "antigravity-cli", cid);
+            cli_conn
+                .execute(
+                    "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, '', ?4, 'antigravity-cli')",
+                    rusqlite::params![cid, parent_id, format!("W {sec}"), agy_summary_test_ts(sec)],
+                )
+                .unwrap();
+        }
+        cli_conn
+            .execute(
+                "INSERT INTO conversation_summaries VALUES (?1, ?2, 'Ghost', '', ?3, 'antigravity-cli')",
+                rusqlite::params![ghost, parent_id, agy_summary_test_ts(80)],
+            )
+            .unwrap();
+        drop(cli_conn);
+
+        let app_conn = create_summary_db_table(
+            &gemini_root
+                .join("antigravity")
+                .join("conversation_summaries.db"),
+        );
+        app_conn
+            .execute(
+                "INSERT INTO conversation_summaries VALUES (?1, ?2, 'Dup C2', '', ?3, 'antigravity-cli')",
+                rusqlite::params![c2, parent_id, agy_summary_test_ts(22)],
+            )
+            .unwrap();
+        drop(app_conn);
+
+        let (raw_ok, parsed_ok) =
+            run_wsl_summary_children_script_in_temp_home(dir.path(), &parent_id, 3, 4);
+        assert_eq!(raw_ok["incomplete"], false);
+        assert!(!parsed_ok.incomplete);
+        assert_eq!(parsed_ok.tree.get(&parent_id).map(Vec::len), Some(3));
+
+        // 挂载第 4 个真实在盘节点到 c3 下：即使 total 已达 3，队列中的 c3 仍须检测出溢出子节点。
+        touch_summary_child_disk(&gemini_root, "antigravity-cli", &g3);
+        let cli_conn = create_summary_db_table(
+            &gemini_root
+                .join("antigravity-cli")
+                .join("conversation_summaries.db"),
+        );
+        cli_conn
+            .execute(
+                "INSERT INTO conversation_summaries VALUES (?1, ?2, 'Nested 4th', '', ?3, 'antigravity-cli')",
+                rusqlite::params![g3, c3, agy_summary_test_ts(40)],
+            )
+            .unwrap();
+        drop(cli_conn);
+
+        let (raw_over, parsed_over) =
+            run_wsl_summary_children_script_in_temp_home(dir.path(), &parent_id, 3, 4);
+        assert_eq!(raw_over["incomplete"], true);
+        assert_eq!(raw_over["truncatedByCount"], true);
+        assert_eq!(raw_over["truncatedByDepth"], false);
+        assert!(parsed_over.incomplete);
+        let reason = parsed_over
+            .incomplete_reason
+            .as_deref()
+            .expect("WSL 数量截断必须产出原因");
+        assert!(reason.contains("3") && reason.contains("未完整"));
+    }
+
+    // 3) 参数化深度 max_depth=2 与共享浅层节点验证。
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let gemini_root = dir.path().join(".gemini");
+        let parent_id = agy_summary_test_uuid(0x014e, 0);
+        let c1 = agy_summary_test_uuid(0x014e, 1);
+        let g1 = agy_summary_test_uuid(0x014e, 2);
+        let gg1 = agy_summary_test_uuid(0x014e, 3);
+        for cid in [&c1, &g1] {
+            touch_summary_child_disk(&gemini_root, "antigravity-cli", cid);
+        }
+        let conn = create_summary_db_table(
+            &gemini_root
+                .join("antigravity-cli")
+                .join("conversation_summaries.db"),
+        );
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES (?1, ?2, 'L1', '', ?3, 'antigravity-cli')",
+            rusqlite::params![c1, parent_id, agy_summary_test_ts(10)],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES (?1, ?2, 'L2', '', ?3, 'antigravity-cli')",
+            rusqlite::params![g1, c1, agy_summary_test_ts(20)],
+        )
+        .unwrap();
+        drop(conn);
+
+        let (raw_exact, parsed_exact) =
+            run_wsl_summary_children_script_in_temp_home(dir.path(), &parent_id, 16, 2);
+        assert_eq!(raw_exact["incomplete"], false);
+        assert!(!parsed_exact.incomplete);
+
+        // 追加第 3 层真实在盘节点 gg1：max_depth=2 必须置 truncatedByDepth=true。
+        touch_summary_child_disk(&gemini_root, "antigravity-cli", &gg1);
+        let conn = create_summary_db_table(
+            &gemini_root
+                .join("antigravity-cli")
+                .join("conversation_summaries.db"),
+        );
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES (?1, ?2, 'L3', '', ?3, 'antigravity-cli')",
+            rusqlite::params![gg1, g1, agy_summary_test_ts(30)],
+        )
+        .unwrap();
+        drop(conn);
+
+        let (raw_deep, parsed_deep) =
+            run_wsl_summary_children_script_in_temp_home(dir.path(), &parent_id, 16, 2);
+        assert_eq!(raw_deep["incomplete"], true);
+        assert_eq!(raw_deep["truncatedByDepth"], true);
+        assert!(parsed_deep.incomplete);
+        let reason = parsed_deep
+            .incomplete_reason
+            .as_deref()
+            .expect("WSL 深度截断必须产出原因");
+        assert!(reason.contains("2") && reason.contains("深度"));
+    }
+
+    // 3.5) WSL 跨产品库满额后不提前 break：命中 new_in_conn >= remaining 后仍继续扫描并补全 found 中已有条目的标题。
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let gemini_root = dir.path().join(".gemini");
+        let parent_id = agy_summary_test_uuid(0x0150, 0);
+        let c1 = agy_summary_test_uuid(0x0150, 1);
+        let c2 = agy_summary_test_uuid(0x0150, 2);
+        let x1 = agy_summary_test_uuid(0x0150, 3);
+        let x2 = agy_summary_test_uuid(0x0150, 4);
+        let x3 = agy_summary_test_uuid(0x0150, 5);
+
+        let cli_conn = create_summary_db_table(
+            &gemini_root
+                .join("antigravity-cli")
+                .join("conversation_summaries.db"),
+        );
+        for (cid, title, sec) in [(&c1, "", 40u64), (&c2, "C2", 30u64)] {
+            touch_summary_child_disk(&gemini_root, "antigravity-cli", cid);
+            cli_conn
+                .execute(
+                    "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, '', ?4, 'antigravity-cli')",
+                    rusqlite::params![cid, parent_id, title, agy_summary_test_ts(sec)],
+                )
+                .unwrap();
+        }
+        drop(cli_conn);
+
+        let app_conn = create_summary_db_table(
+            &gemini_root
+                .join("antigravity")
+                .join("conversation_summaries.db"),
+        );
+        for (cid, title, sec, owner) in [
+            (&x1, "X1", 25u64, "antigravity"),
+            (&x2, "X2", 22u64, "antigravity"),
+            (&x3, "X3", 15u64, "antigravity"),
+            (&c1, "WSL Merged Title", 10u64, "antigravity-cli"),
+        ] {
+            touch_summary_child_disk(&gemini_root, owner, cid);
+            app_conn
+                .execute(
+                    "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, '', ?4, ?5)",
+                    rusqlite::params![cid, parent_id, title, agy_summary_test_ts(sec), owner],
+                )
+                .unwrap();
+        }
+        drop(app_conn);
+
+        let (raw_merge, parsed_merge) =
+            run_wsl_summary_children_script_in_temp_home(dir.path(), &parent_id, 2, 4);
+        assert_eq!(raw_merge["incomplete"], true);
+        assert_eq!(raw_merge["truncatedByCount"], true);
+        assert!(parsed_merge.incomplete);
+        let list = parsed_merge.tree.get(&parent_id).unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].0, c1);
+        assert_eq!(
+            list[0].1, "WSL Merged Title",
+            "WSL 满额后不得提前 break，后续行应补全 found 中已有条目的非空标题"
+        );
+    }
+
+    // 3.6) WSL 混用 +08:00 与 Z 时区且触发 max_count=2：按解析后的 UTC 毫秒与 cid 升序精确保留全局最新 2 条。
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let gemini_root = dir.path().join(".gemini");
+        let parent_id = agy_summary_test_uuid(0x0151, 0);
+        let c_tz_old_1 = "00000151-0000-4000-8000-000000000008".to_owned();
+        let c_tz_old_2 = "00000151-0000-4000-8000-000000000009".to_owned();
+        let c_utc_tie_a = "00000151-0000-4000-8000-000000000001".to_owned();
+        let c_utc_tie_b = "00000151-0000-4000-8000-000000000002".to_owned();
+        let c_utc_latest = "00000151-0000-4000-8000-000000000003".to_owned();
+
+        let conn = create_summary_db_table(
+            &gemini_root
+                .join("antigravity-cli")
+                .join("conversation_summaries.db"),
+        );
+        // 两条 +08:00 字符串在 SQLite DESC 排最前，但实际 UTC (02:00:01Z / 02:00:02Z) 均晚于 03:00Z/04:00Z 更早；
+        // 必须保留 UTC 最新的 c_utc_latest (04:00Z) 与同毫秒字典序更小的 c_utc_tie_a (03:00Z)。
+        for (cid, title, lmt) in [
+            (&c_tz_old_1, "TZ Old 1", "2026-12-12T10:00:01+08:00"),
+            (&c_tz_old_2, "TZ Old 2", "2026-12-12T10:00:02+08:00"),
+            (&c_utc_tie_b, "UTC Tie B", "2026-12-12T03:00:00Z"),
+            (&c_utc_tie_a, "UTC Tie A", "2026-12-12T11:00:00+08:00"),
+            (&c_utc_latest, "UTC Latest", "2026-12-12T04:00:00Z"),
+        ] {
+            touch_summary_child_disk(&gemini_root, "antigravity-cli", cid);
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, '', ?4, 'antigravity-cli')",
+                rusqlite::params![cid, parent_id, title, lmt],
+            )
+            .unwrap();
+        }
+        drop(conn);
+
+        let (raw_tz, parsed_tz) =
+            run_wsl_summary_children_script_in_temp_home(dir.path(), &parent_id, 2, 4);
+        assert_eq!(raw_tz["incomplete"], true);
+        assert_eq!(raw_tz["truncatedByCount"], true);
+        assert!(parsed_tz.incomplete);
+        let list = parsed_tz.tree.get(&parent_id).unwrap();
+        let ids: Vec<&str> = list.iter().map(|(id, _, _)| id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![c_utc_latest.as_str(), c_utc_tie_a.as_str()],
+            "WSL 混用 +08:00 与 Z 时区超限时必须按 UTC 毫秒降序、同毫秒 cid 升序精确保留 Top-2"
+        );
+    }
+
+    // 4) 纯 Rust 解析器全部分支校验（同时触发数量+深度、rawScanOverflow、仅读异常、非法 JSON）。
+    let both = parse_wsl_summary_children_output(
+        br#"{"children":{},"incomplete":true,"truncatedByCount":true,"truncatedByDepth":true,"rawScanOverflow":false,"hadReadError":false}"#,
+        2048,
+        16,
+    )
+    .unwrap();
+    assert!(both.incomplete);
+    let both_reason = both.incomplete_reason.unwrap();
+    assert!(both_reason.contains("2048") && both_reason.contains("16"));
+
+    let raw_overflow = parse_wsl_summary_children_output(
+        br#"{"children":{},"incomplete":true,"truncatedByCount":false,"truncatedByDepth":false,"rawScanOverflow":true,"hadReadError":false}"#,
+        2048,
+        16,
+    )
+    .unwrap();
+    assert!(raw_overflow.incomplete);
+    assert!(
+        raw_overflow
+            .incomplete_reason
+            .as_deref()
+            .is_some_and(|s| s.contains("候选记录超过安全扫描上限")),
+        "rawScanOverflow 应映射到与本机对称的中文原因: {:?}",
+        raw_overflow.incomplete_reason
+    );
+
+    let read_err = parse_wsl_summary_children_output(
+        br#"{"children":{},"incomplete":true,"truncatedByCount":false,"truncatedByDepth":false,"rawScanOverflow":false,"hadReadError":true}"#,
+        2048,
+        16,
+    )
+    .unwrap();
+    assert!(read_err.incomplete);
+    assert!(
+        read_err
+            .incomplete_reason
+            .as_deref()
+            .is_some_and(|s| s.contains("不可读"))
+    );
+
+    assert!(parse_wsl_summary_children_output(b"{not-json", 2048, 16).is_none());
+}

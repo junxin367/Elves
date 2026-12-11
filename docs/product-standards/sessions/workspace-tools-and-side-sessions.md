@@ -116,7 +116,9 @@ WSL 配置通过所属用户的原生文件操作原子更新，保留原文件�
 
 生命周期按原生 `ephemeral` 属性区分：明确为临时的子智能体读取原生内存历史；非临时子智能体可走普通历史分页。不能把所有子智能体统一当作临时，也不能为了打开已失效的临时子智能体另建会话。
 
-Antigravity 子智能体同样复用上述只读列表、正文入口和右侧标签面板（实现见 [`antigravity/subagents.rs`](../../../crates/elves-harness/src/antigravity/subagents.rs)）：身份绑定到所属主会话与实例（`antigravity-agent-<parent>__<child>`），识别仅依据父会话原生 `invoke_subagent` 创建回执或子转录 Step 0 的 `sender=<父会话ID>` 归属信封，不扫描普通文本里的任意 UUID。查看详情与分页历史只读本地已落盘转录，将父会话派发/追问的 `<SYSTEM_MESSAGE>` 投影为只读用户轮次；全部写操作入口返回 `403`。
+Antigravity 子智能体同样复用上述只读列表、正文入口和右侧标签面板（实现见 [`antigravity/subagents.rs`](../../../crates/elves-harness/src/antigravity/subagents.rs) 与 [`antigravity/subagents/discovery.rs`](../../../crates/elves-harness/src/antigravity/subagents/discovery.rs)）：身份绑定到所属主会话与实例（`antigravity-agent-<parent>__<child>`），识别仅依据父会话原生 `invoke_subagent` 创建回执或子转录 Step 0 的 `sender=<父会话ID>` 归属信封，不扫描普通文本里的任意 UUID。查看详情与分页历史只读本地已落盘转录，将父会话派发/追问的 `<SYSTEM_MESSAGE>` 投影为只读用户轮次；全部写操作入口返回 `403`。
+
+Antigravity 后代列表扫描默认安全护栏为单会话最多 `2048` 个子智能体、最大嵌套深度 `16` 层（配合已访问集合防环；本机与 WSL 的 `run_workflow` 摘要库子会话查询同步采用同一 `2048` 条 / `16` 层安全护栏，WSL 摘要树输出上限为 `4 MiB`）；仅在去重、合法性校验与已回退/无盘幽灵 Workflow 过滤之后仍存在真实有效新候选触及数量、深度或输出字节上限时，必须将响应 `subagentsComplete` 置为 `false` 并填写明确的 `subagentsError` 中文提示（严禁静默截断伪报完整），同时不将该不完整快照写入完整发现缓存并驱逐同会话已过时的旧完整缓存；极端触及数量上限时优先保留父侧未见终态的活跃项及最新激活项，并通过有界抢救置换防止旧已完成项挤出正在运行的子智能体（当置换淘汰旧终态中间父节点时，返回结果仍保持平铺列表可用且不误弃活跃后代），未超限时按原生发现相对顺序全量返回。`completedSubagentCount` 始终与实际返回的 `completedSubagents.length` 保持严格一致。
 
 ## 侧边会话
 
