@@ -1,40 +1,19 @@
 import assert from "node:assert/strict";
 import "./harness-test-safety.mjs";
-import { existsSync } from "node:fs";
-import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import http from "node:http";
-import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { spawnHidden } from "./hidden-process.mjs";
+import {
+  findHeadlessBrowserExecutable,
+  launchHeadlessBrowserProcess,
+} from "./harness-browser-launcher.mjs";
 
 const REPO_ROOT = path.resolve(import.meta.dirname, "..");
 const HARNESS_ROOT = path.join(REPO_ROOT, "assets", "harness");
 
 async function findChromiumExecutable() {
-  const candidates = [
-    process.env.ELVES_TEST_BROWSER,
-    "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
-    "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
-    "C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe",
-    "/usr/bin/chromium",
-    "/usr/bin/chromium-browser",
-    "/usr/bin/google-chrome",
-  ].filter(Boolean);
-  for (const file of candidates) {
-    if (existsSync(file)) return file;
-  }
-  const pwRoot = process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, "ms-playwright") : "";
-  if (pwRoot && existsSync(pwRoot)) {
-    const dirs = (await readdir(pwRoot)).filter(name => name.startsWith("chromium-")).sort().reverse();
-    for (const dir of dirs) {
-      const exe = path.join(pwRoot, dir, "chrome-win", "chrome.exe");
-      if (existsSync(exe)) return exe;
-      const exe64 = path.join(pwRoot, dir, "chrome-win64", "chrome.exe");
-      if (existsSync(exe64)) return exe64;
-    }
-  }
-  return null;
+  return findHeadlessBrowserExecutable();
 }
 
 class CdpClient {
@@ -142,36 +121,15 @@ test("真实无头 Chromium 验收：中文输入法上屏直接触发项目搜�
     return;
   }
   const { server, baseUrl } = await startFixtureServer();
-  const userDataDir = await mkdtemp(path.join(os.tmpdir(), "elves-menu-search-ime-"));
-  const chrome = spawnHidden(executable, [
-    "--headless=new",
-    "--disable-gpu",
-    "--no-sandbox",
-    "--remote-debugging-port=0",
-    `--user-data-dir=${userDataDir}`,
-    "about:blank"
-  ], { stdio: ["ignore", "pipe", "pipe"] });
-
-  let wsEndpoint = "";
-  let stderrBuf = "";
-  chrome.stderr.on("data", chunk => {
-    stderrBuf += String(chunk);
-    const match = stderrBuf.match(/DevTools listening on (ws:\/\/[^\s]+)/);
-    if (match) wsEndpoint = match[1];
-  });
-  const deadline = Date.now() + 15000;
-  while (!wsEndpoint && Date.now() < deadline) {
-    await new Promise(r => setTimeout(r, 80));
-  }
-  assert.ok(wsEndpoint, `未能获取 Chromium CDP 端点: ${stderrBuf}`);
-
-  const listUrl = wsEndpoint.replace(/^ws:/, "http:").replace(/\/devtools\/browser\/.*$/, "/json/list");
-  const pages = await (await fetch(listUrl)).json();
-  const target = pages.find(p => p.type === "page" && p.webSocketDebuggerUrl);
-  assert.ok(target, "未找到可用页面目标");
-  const cdp = new CdpClient(target.webSocketDebuggerUrl);
+  let browser = null;
+  let cdp = null;
 
   try {
+    browser = await launchHeadlessBrowserProcess({
+      executablePath: executable,
+      prefix: "elves-menu-search-ime-",
+    });
+    cdp = new CdpClient(browser.pageWsUrl);
     await cdp.send("Page.enable");
     await cdp.send("Runtime.enable");
     await cdp.send("Page.navigate", { url: `${baseUrl}/__menu-search-ime-fixture.html` });
@@ -275,9 +233,8 @@ test("真实无头 Chromium 验收：中文输入法上屏直接触发项目搜�
     assert.deepEqual(modelResult, ["GPT 5.4"], "普通模型菜单仍应支持按 searchText 搜索");
     assert.deepEqual(cdp.exceptions, [], `页面运行期不得出现未捕获异常: ${cdp.exceptions.join("; ")}`);
   } finally {
-    await cdp.close();
-    try { chrome.kill(); } catch {}
+    if (cdp) await cdp.close();
+    if (browser) await browser.close();
     server.close();
-    await rm(userDataDir, { recursive: true, force: true }).catch(() => {});
   }
 });

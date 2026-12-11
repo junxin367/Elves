@@ -1,0 +1,469 @@
+// 统一的无头浏览器测试启动原语（TEST-001 根治方案）：
+//
+// 背景与双层防线约束（必须保留，不得回退为直接拉起系统 Chrome + 空白配置目录）：
+// 1. 在非域控且设置了本地密码的 Windows 主机上，完整 Chrome / Edge（含 Playwright 完整版 Chromium）启动空白
+//    --user-data-dir 时，chrome/browser/password_manager/password_manager_util_win.cc 中的 CheckBlankPasswordWithPrefs
+//    因 Local State 缺少 password_manager.os_password_last_changed 缓存，会调用
+//    LogonUser(username, ".", "", LOGON32_LOGON_INTERACTIVE) 探测空密码，每次启动都会产生 Windows 安全日志 4625
+//    认证失败事件；自动化测试短时间连续启动 >= 10 次即会触发 4740 本地账户锁定。
+// 2. 第一道防线：优先选用隔离的 Playwright chrome-headless-shell 二进制（纯 headless 壳，不编译进 password_manager
+//    与 LogonUserW），其次 Playwright 隔离 chromium，最后才兜底系统 Chrome / Edge（确保 CI windows-latest 可运行）。
+// 3. 第二道防线：每次创建独立临时 --user-data-dir 时，在启动浏览器前预置最小干净 Local State
+//    （password_manager.os_password_blank=false 及大于当前系统时间的 Windows epoch 微秒级 os_password_last_changed），
+//    使完整 Chrome / Edge / Playwright Chromium 命中缓存（need_recheck=false），完全跳过 LogonUser 探空密码，
+//    同时保持每次测试完全隔离，绝不读写或共享用户真实浏览器配置目录。
+// 4. 所有子进程统一通过 scripts/hidden-process.mjs 的 spawnHidden 无窗口启动（遵循 AGENTS.md 后台无闪窗强制约束）。
+
+import { existsSync } from "node:fs";
+import { mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { spawnHidden } from "./hidden-process.mjs";
+
+// Windows FILETIME 纪元（1601-01-01T00:00:00Z）相对 Unix 纪元（1970-01-01T00:00:00Z）的毫秒偏移量，
+// 与 Chromium base::Time::kTimeTToMicrosecondsOffset（11644473600000000LL 微秒）精确一致。
+export const WINDOWS_EPOCH_OFFSET_MS = 11644473600000n;
+
+// 预置的 os_password_last_changed 相对当前时间向未来偏移 24 小时，确保严格大于
+// NetUserGetInfo 计算的 last_changed = Now() - usri1_password_age（age >= 0），
+// 且保持为合法常规时间戳范围，避免使用 INT64_MAX 触发未来版本范围校验或算术溢出。
+export const LOCAL_STATE_FUTURE_SKEW_MS = 86400000n;
+
+function extractTrailingRevision(dirName) {
+  const match = String(dirName || "").match(/-(\d+)$/);
+  return match ? Number(match[1]) : -1;
+}
+
+function sortPlaywrightRevisionDirs(dirNames) {
+  return [...dirNames].sort((a, b) => {
+    const revDiff = extractTrailingRevision(b) - extractTrailingRevision(a);
+    if (revDiff !== 0) return revDiff;
+    return b.localeCompare(a);
+  });
+}
+
+function getPlaywrightCacheRoots({ env = process.env, platform = process.platform, homeDir = os.homedir() } = {}) {
+  const roots = [];
+  const configured = typeof env.PLAYWRIGHT_BROWSERS_PATH === "string" ? env.PLAYWRIGHT_BROWSERS_PATH.trim() : "";
+  if (configured && configured !== "0") {
+    roots.push(configured);
+  }
+  if (platform === "win32") {
+    if (env.LOCALAPPDATA) {
+      roots.push(path.join(env.LOCALAPPDATA, "ms-playwright"));
+    }
+  } else if (platform === "darwin") {
+    if (homeDir) {
+      roots.push(path.join(homeDir, "Library", "Caches", "ms-playwright"));
+    }
+  } else if (homeDir) {
+    roots.push(path.join(homeDir, ".cache", "ms-playwright"));
+  }
+  return [...new Set(roots)];
+}
+
+function getHeadlessShellRelativePaths(platform) {
+  if (platform === "win32") {
+    return [
+      path.join("chrome-headless-shell-win64", "chrome-headless-shell.exe"),
+      path.join("chrome-headless-shell-win32", "chrome-headless-shell.exe"),
+      path.join("chrome-win", "headless_shell.exe"),
+    ];
+  }
+  if (platform === "darwin") {
+    return [
+      path.join("chrome-headless-shell-mac-arm64", "chrome-headless-shell"),
+      path.join("chrome-headless-shell-mac-x64", "chrome-headless-shell"),
+      path.join("chrome-mac", "headless_shell"),
+    ];
+  }
+  return [
+    path.join("chrome-headless-shell-linux64", "chrome-headless-shell"),
+    path.join("chrome-linux", "headless_shell"),
+  ];
+}
+
+function getPlaywrightChromiumRelativePaths(platform) {
+  if (platform === "win32") {
+    return [
+      path.join("chrome-win64", "chrome.exe"),
+      path.join("chrome-win", "chrome.exe"),
+    ];
+  }
+  if (platform === "darwin") {
+    return [
+      path.join("chrome-mac-arm64", "Chromium.app", "Contents", "MacOS", "Chromium"),
+      path.join("chrome-mac", "Chromium.app", "Contents", "MacOS", "Chromium"),
+    ];
+  }
+  return [
+    path.join("chrome-linux64", "chrome"),
+    path.join("chrome-linux", "chrome"),
+  ];
+}
+
+function getSystemBrowserCandidates(platform) {
+  if (platform === "win32") {
+    return [
+      "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+      "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe",
+      "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
+      "C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe",
+    ];
+  }
+  if (platform === "darwin") {
+    return [
+      "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+      "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+      "/Applications/Chromium.app/Contents/MacOS/Chromium",
+    ];
+  }
+  return [
+    "/usr/bin/chromium",
+    "/usr/bin/chromium-browser",
+    "/usr/bin/google-chrome",
+  ];
+}
+
+/**
+ * 判断可执行文件是否为 Playwright / Chromium 专用 chrome-headless-shell 精简壳。
+ * headless-shell 自身即处于纯无头模式，不传 --headless=new 且不包含完整 Chrome 密码管理器。
+ */
+export function isHeadlessShellExecutable(exePath) {
+  const base = path.basename(String(exePath || "")).toLowerCase();
+  return base.includes("headless-shell") || base.includes("headless_shell");
+}
+
+/**
+ * 构造预置在隔离临时 user-data-dir 中的最小干净 Local State JSON。
+ * Chromium PrefService::GetInt64 经由 base::ValueToInt64 读取十进制字符串，因此 os_password_last_changed 必须为字符串类型。
+ */
+export function buildSafeLocalState(nowMs = Date.now()) {
+  const normalizedMs = Number.isFinite(nowMs) ? Math.trunc(nowMs) : Date.now();
+  const safeLastChangedMicros =
+    (BigInt(normalizedMs) + WINDOWS_EPOCH_OFFSET_MS + LOCAL_STATE_FUTURE_SKEW_MS) * 1000n;
+  return {
+    password_manager: {
+      os_password_blank: false,
+      os_password_last_changed: safeLastChangedMicros.toString(),
+    },
+  };
+}
+
+/**
+ * 创建隔离临时 --user-data-dir 并预置防空密码探测的 Local State。
+ */
+export async function prepareIsolatedUserDataDir(prefix = "elves-headless-", {
+  baseTmpDir = os.tmpdir(),
+  nowMs = Date.now(),
+} = {}) {
+  const userDataDir = await mkdtemp(path.join(baseTmpDir, prefix));
+  await writeFile(
+    path.join(userDataDir, "Local State"),
+    JSON.stringify(buildSafeLocalState(nowMs)),
+    "utf8",
+  );
+  return userDataDir;
+}
+
+/**
+ * 按安全优先级查找无头测试浏览器：
+ * 1. 显式环境变量 ELVES_TEST_BROWSER；
+ * 2. Playwright 缓存中的 chrome-headless-shell（无密码管理器/无 LogonUserW，首选）；
+ * 3. Playwright 缓存中的隔离完整 Chromium；
+ * 4. 系统安装的 Chrome / Edge / Chromium（受 Local State 预置第二道防线保护，用于 CI 兜底）。
+ */
+export async function findHeadlessBrowserExecutable({
+  env = process.env,
+  platform = process.platform,
+  homeDir = os.homedir(),
+  pathExists = existsSync,
+  readDirEntries = readdir,
+} = {}) {
+  const override = typeof env.ELVES_TEST_BROWSER === "string" ? env.ELVES_TEST_BROWSER.trim() : "";
+  if (override && pathExists(override)) {
+    return override;
+  }
+
+  const pwRoots = getPlaywrightCacheRoots({ env, platform, homeDir });
+
+  // 第 1 优先级：Playwright chrome-headless-shell
+  const headlessRelPaths = getHeadlessShellRelativePaths(platform);
+  for (const pwRoot of pwRoots) {
+    if (!pwRoot || !pathExists(pwRoot)) continue;
+    let names = [];
+    try {
+      names = await readDirEntries(pwRoot);
+    } catch {
+      continue;
+    }
+    const dirs = sortPlaywrightRevisionDirs(
+      names.filter(name => name.startsWith("chromium_headless_shell-")),
+    );
+    for (const dir of dirs) {
+      for (const rel of headlessRelPaths) {
+        const exe = path.join(pwRoot, dir, rel);
+        if (pathExists(exe)) return exe;
+      }
+    }
+  }
+
+  // 第 2 优先级：Playwright 隔离完整 Chromium
+  const chromiumRelPaths = getPlaywrightChromiumRelativePaths(platform);
+  for (const pwRoot of pwRoots) {
+    if (!pwRoot || !pathExists(pwRoot)) continue;
+    let names = [];
+    try {
+      names = await readDirEntries(pwRoot);
+    } catch {
+      continue;
+    }
+    const dirs = sortPlaywrightRevisionDirs(
+      names.filter(name => name.startsWith("chromium-")),
+    );
+    for (const dir of dirs) {
+      for (const rel of chromiumRelPaths) {
+        const exe = path.join(pwRoot, dir, rel);
+        if (pathExists(exe)) return exe;
+      }
+    }
+  }
+
+  // 第 3 优先级：系统浏览器兜底（受 Local State 预置保护，保障无 Playwright 缓存环境与 CI 正常执行）
+  for (const file of getSystemBrowserCandidates(platform)) {
+    if (pathExists(file)) return file;
+  }
+
+  return null;
+}
+
+/**
+ * 生成安全的无头浏览器启动参数，自动区分 chrome-headless-shell 与完整 Chrome / Edge。
+ */
+export function buildHeadlessBrowserArgs({
+  executablePath,
+  userDataDir,
+  windowSize = "",
+  noSandbox = true,
+  extraArgs = [],
+  startUrl = "about:blank",
+}) {
+  const headlessShell = isHeadlessShellExecutable(executablePath);
+  const args = [];
+  if (!headlessShell) {
+    args.push("--headless=new");
+  }
+  args.push("--disable-gpu");
+  if (noSandbox) {
+    args.push("--no-sandbox");
+  }
+  args.push("--disable-background-networking");
+  if (!headlessShell) {
+    args.push(
+      "--no-first-run",
+      "--no-default-browser-check",
+      "--disable-extensions",
+      "--disable-sync",
+      "--password-store=basic",
+      "--use-mock-keychain",
+    );
+  }
+  args.push("--remote-debugging-port=0");
+  if (windowSize) {
+    args.push(`--window-size=${windowSize}`);
+  }
+  args.push(`--user-data-dir=${userDataDir}`);
+  for (const item of extraArgs) {
+    if (item) args.push(String(item));
+  }
+  if (startUrl) {
+    args.push(startUrl);
+  }
+  return args;
+}
+
+async function removeUserDataDirWithRetry(userDataDir) {
+  const delays = [0, 80, 200, 400];
+  for (const delayMs of delays) {
+    if (delayMs > 0) {
+      await new Promise(resolve => setTimeout(resolve, delayMs));
+    }
+    try {
+      await rm(userDataDir, { recursive: true, force: true });
+      return;
+    } catch {
+      // Windows 上浏览器进程退出瞬间偶发 EBUSY/EPERM，短退避重试
+    }
+  }
+}
+
+async function closeBrowserGracefully(wsBrowserUrl, proc) {
+  if (proc.exitCode !== null || proc.killed) return;
+
+  const waitForExit = timeoutMs => new Promise(resolve => {
+    if (proc.exitCode !== null) {
+      resolve(true);
+      return;
+    }
+    let settled = false;
+    const done = exited => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      proc.off("exit", onExit);
+      resolve(exited);
+    };
+    const onExit = () => done(true);
+    const timer = setTimeout(() => done(false), timeoutMs);
+    proc.once("exit", onExit);
+  });
+
+  if (wsBrowserUrl) {
+    let ws = null;
+    try {
+      ws = new WebSocket(wsBrowserUrl);
+      await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error("Browser.close ws open timeout")), 600);
+        ws.addEventListener("open", () => {
+          clearTimeout(timer);
+          resolve();
+        }, { once: true });
+        ws.addEventListener("error", err => {
+          clearTimeout(timer);
+          reject(err);
+        }, { once: true });
+      });
+      ws.send(JSON.stringify({ id: 1, method: "Browser.close" }));
+    } catch {
+      // 忽略优雅关闭发送失败，回退强制终止
+    } finally {
+      try { ws?.close(); } catch {}
+    }
+    const exitedCleanly = await waitForExit(1200);
+    if (exitedCleanly) return;
+  }
+
+  try { proc.kill(); } catch {}
+  await waitForExit(1500);
+}
+
+async function discoverPageTarget(debuggingPort, timeoutMs = 4000) {
+  const deadline = Date.now() + timeoutMs;
+  let lastTargets = [];
+  while (Date.now() < deadline) {
+    try {
+      const resp = await fetch(`http://127.0.0.1:${debuggingPort}/json/list`);
+      if (resp.ok) {
+        const targets = await resp.json();
+        if (Array.isArray(targets)) {
+          lastTargets = targets;
+          const pageTarget = targets.find(item => item.type === "page" && item.webSocketDebuggerUrl)
+            || targets.find(item => item.webSocketDebuggerUrl);
+          if (pageTarget?.webSocketDebuggerUrl) {
+            return pageTarget;
+          }
+        }
+      }
+    } catch {
+      // DevTools HTTP 端口刚监听时短暂重试
+    }
+    await new Promise(resolve => setTimeout(resolve, 60));
+  }
+  throw new Error(`未找到可用无头浏览器页面 CDP 目标（port=${debuggingPort}，targets=${JSON.stringify(lastTargets)}）`);
+}
+
+/**
+ * 启动受双层防线保护的无头浏览器进程，并返回已就绪的 CDP 端点与幂等 close() 句柄。
+ */
+export async function launchHeadlessBrowserProcess({
+  executablePath = "",
+  prefix = "elves-headless-",
+  windowSize = "",
+  noSandbox = true,
+  extraArgs = [],
+  timeoutMs = 15000,
+} = {}) {
+  const resolvedExe = executablePath || await findHeadlessBrowserExecutable();
+  if (!resolvedExe) {
+    throw new Error("未检测到可用的无头浏览器（chrome-headless-shell / Chromium / Chrome / Edge）");
+  }
+
+  const userDataDir = await prepareIsolatedUserDataDir(prefix);
+  const args = buildHeadlessBrowserArgs({
+    executablePath: resolvedExe,
+    userDataDir,
+    windowSize,
+    noSandbox,
+    extraArgs,
+  });
+
+  const proc = spawnHidden(resolvedExe, args, { stdio: ["ignore", "pipe", "pipe"] });
+  let closed = false;
+  let wsBrowserUrl = "";
+
+  const onProcessExit = () => {
+    try {
+      if (proc.exitCode === null) proc.kill();
+    } catch {}
+  };
+  process.once("exit", onProcessExit);
+
+  const close = async () => {
+    if (closed) return;
+    closed = true;
+    process.off("exit", onProcessExit);
+    await closeBrowserGracefully(wsBrowserUrl, proc);
+    await removeUserDataDirWithRetry(userDataDir);
+  };
+
+  try {
+    wsBrowserUrl = await new Promise((resolve, reject) => {
+      let output = "";
+      let settled = false;
+      const finish = (fn, value) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        proc.stderr?.off("data", onData);
+        proc.stdout?.off("data", onData);
+        proc.off("error", onError);
+        proc.off("exit", onExit);
+        fn(value);
+      };
+      const onData = chunk => {
+        output += chunk.toString("utf8");
+        const match = output.match(/DevTools listening on (ws:\/\/[^\s]+)/);
+        if (match) {
+          finish(resolve, match[1]);
+        }
+      };
+      const onError = err => finish(reject, err);
+      const onExit = code => finish(reject, new Error(`无头浏览器提前退出（code=${code}）：\n${output}`));
+      const timer = setTimeout(
+        () => finish(reject, new Error(`无头浏览器启动超时（${timeoutMs}ms）：\n${output}`)),
+        timeoutMs,
+      );
+      proc.stderr?.on("data", onData);
+      proc.stdout?.on("data", onData);
+      proc.once("error", onError);
+      proc.once("exit", onExit);
+    });
+
+    const debuggingPort = Number(new URL(wsBrowserUrl).port);
+    const pageTarget = await discoverPageTarget(debuggingPort);
+    return {
+      executablePath: resolvedExe,
+      isHeadlessShell: isHeadlessShellExecutable(resolvedExe),
+      proc,
+      userDataDir,
+      wsBrowserUrl,
+      debuggingPort,
+      pageTarget,
+      pageWsUrl: pageTarget.webSocketDebuggerUrl,
+      close,
+    };
+  } catch (err) {
+    await close();
+    throw err;
+  }
+}

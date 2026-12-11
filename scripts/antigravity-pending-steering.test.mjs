@@ -2,40 +2,19 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
-import { existsSync } from "node:fs";
-import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
-import os from "node:os";
+import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { withHarnessMocks } from "./harness-esm-loader.mjs";
-import { spawnHidden } from "./hidden-process.mjs";
+import {
+  findHeadlessBrowserExecutable,
+  launchHeadlessBrowserProcess,
+} from "./harness-browser-launcher.mjs";
 
 const repoRoot = path.resolve(import.meta.dirname, "..");
 const assetRoot = path.join(repoRoot, "assets/harness");
 
 async function findChromiumExecutable() {
-  const candidates = [
-    process.env.ELVES_TEST_BROWSER,
-    "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
-    "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
-    "C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe",
-    "/usr/bin/chromium",
-    "/usr/bin/chromium-browser",
-    "/usr/bin/google-chrome",
-  ].filter(Boolean);
-  for (const file of candidates) {
-    if (existsSync(file)) return file;
-  }
-  const pwRoot = process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, "ms-playwright") : "";
-  if (pwRoot && existsSync(pwRoot)) {
-    const dirs = (await readdir(pwRoot)).filter(name => name.startsWith("chromium-")).sort().reverse();
-    for (const dir of dirs) {
-      for (const rel of ["chrome-win/chrome.exe", "chrome-win64/chrome.exe"]) {
-        const exe = path.join(pwRoot, dir, rel);
-        if (existsSync(exe)) return exe;
-      }
-    }
-  }
-  return null;
+  return findHeadlessBrowserExecutable();
 }
 
 class CdpClient {
@@ -98,39 +77,24 @@ class CdpClient {
 }
 
 async function launchHeadlessBrowser(exe) {
-  const userDataDir = await mkdtemp(path.join(os.tmpdir(), "elves-steer-dom-"));
-  const proc = spawnHidden(exe, [
-    "--headless=new",
-    "--disable-gpu",
-    "--no-first-run",
-    "--no-default-browser-check",
-    "--remote-debugging-port=0",
-    `--user-data-dir=${userDataDir}`,
-    "about:blank",
-  ], { stdio: ["ignore", "pipe", "pipe"] });
-  const wsUrl = await new Promise((resolve, reject) => {
-    let stderr = "";
-    const timer = setTimeout(() => reject(new Error(`启动无头浏览器超时：${stderr}`)), 15000);
-    proc.stderr.on("data", chunk => {
-      stderr += String(chunk);
-      const match = stderr.match(/DevTools listening on (ws:\/\/[^\s]+)/);
-      if (match) { clearTimeout(timer); resolve(match[1]); }
-    });
-    proc.once("exit", code => { clearTimeout(timer); reject(new Error(`浏览器提前退出(${code})：${stderr}`)); });
+  const launched = await launchHeadlessBrowserProcess({
+    executablePath: exe,
+    prefix: "elves-steer-dom-",
   });
-  const port = new URL(wsUrl).port;
-  const targets = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
-  const pageTarget = targets.find(t => t.type === "page") || targets[0];
-  const cdp = new CdpClient(pageTarget.webSocketDebuggerUrl);
-  await cdp.send("Page.enable");
-  await cdp.send("Runtime.enable");
+  const cdp = new CdpClient(launched.pageWsUrl);
+  try {
+    await cdp.send("Page.enable");
+    await cdp.send("Runtime.enable");
+  } catch (err) {
+    cdp.close();
+    await launched.close();
+    throw err;
+  }
   return {
     cdp,
     async close() {
       cdp.close();
-      proc.kill();
-      await new Promise(resolve => proc.once("exit", resolve));
-      await rm(userDataDir, { recursive: true, force: true }).catch(() => {});
+      await launched.close();
     },
   };
 }

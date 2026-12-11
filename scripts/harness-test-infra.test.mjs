@@ -3,7 +3,7 @@
 
 import test from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { inspect } from "node:util";
@@ -24,9 +24,19 @@ import {
   summarizeSafeAssertValue,
 } from "./harness-test-safety.mjs";
 import { execFileHidden } from "./hidden-process.mjs";
+import {
+  buildHeadlessBrowserArgs,
+  buildSafeLocalState,
+  findHeadlessBrowserExecutable,
+  isHeadlessShellExecutable,
+  LOCAL_STATE_FUTURE_SKEW_MS,
+  prepareIsolatedUserDataDir,
+  WINDOWS_EPOCH_OFFSET_MS,
+} from "./harness-browser-launcher.mjs";
 import { loadHarnessCss, normalizePrelude, normalizeSelector, parseCss, stripCssComments } from "./harness-css-helper.mjs";
 import {
   BROWSER_FIXTURE_SHARED_UI_SERVE_CEILINGS,
+  BROWSER_LAUNCHER_GUARD_EXEMPT_PATHS,
   checkTestHygiene,
   checkTestHygieneEntries,
   countTestHygieneDebt,
@@ -1335,3 +1345,172 @@ test("harness-esm-loader：vendor 有状态第三方库严格按 loader 实例�
     loaderMock.dispose();
   }
 });
+
+// ---------------------------------------------------------------------------
+// 5. TEST-001 统一无头浏览器启动原语与防绕过门禁单测
+// ---------------------------------------------------------------------------
+
+test("harness-browser-launcher：Local State 预置格式与 Chromium ValueToInt64/Windows 纪元微秒严格对齐", async () => {
+  const fixedNowMs = 1796992500000;
+  const state = buildSafeLocalState(fixedNowMs);
+  assert.equal(state.password_manager.os_password_blank, false, "生产预置必须标记 os_password_blank=false");
+  assert.equal(
+    typeof state.password_manager.os_password_last_changed,
+    "string",
+    "Chromium PrefService::GetInt64 经由 base::ValueToInt64 要求十进制字符串",
+  );
+  assert.match(state.password_manager.os_password_last_changed, /^\d+$/);
+
+  const expectedMicros = (BigInt(fixedNowMs) + WINDOWS_EPOCH_OFFSET_MS + LOCAL_STATE_FUTURE_SKEW_MS) * 1000n;
+  const nowWinMicros = (BigInt(fixedNowMs) + WINDOWS_EPOCH_OFFSET_MS) * 1000n;
+  const seededMicros = BigInt(state.password_manager.os_password_last_changed);
+  assert.equal(seededMicros, expectedMicros);
+  assert.ok(seededMicros > nowWinMicros, "预置时间戳必须严格大于当前系统时间，保证 last_changed <= pref_last_changed 恒成立");
+
+  const tempRoot = mkdtempSync(join(tmpdir(), "elves-launcher-unit-"));
+  try {
+    const profileDir = await prepareIsolatedUserDataDir("case-", { baseTmpDir: tempRoot, nowMs: fixedNowMs });
+    assert.ok(existsSync(profileDir));
+    const parsed = JSON.parse(readFileSync(join(profileDir, "Local State"), "utf8"));
+    assert.deepEqual(parsed, state, "隔离临时配置目录在启动浏览器前必须已写入干净 Local State");
+  } finally {
+    rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test("harness-browser-launcher：优先 Playwright chrome-headless-shell 且按数字版本倒序，其次 Playwright Chromium，最后系统浏览器兜底", async () => {
+  const pwRoot = join("C:\\Users\\demo\\AppData\\Local", "ms-playwright");
+  const hsOld = join(pwRoot, "chromium_headless_shell-999", "chrome-headless-shell-win64", "chrome-headless-shell.exe");
+  const hsNew = join(pwRoot, "chromium_headless_shell-1234", "chrome-headless-shell-win64", "chrome-headless-shell.exe");
+  const pwChrome = join(pwRoot, "chromium-1234", "chrome-win64", "chrome.exe");
+  const sysChrome = "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe";
+  const sysEdge = "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe";
+  const customExe = "D:\\tools\\custom-chromium\\chrome.exe";
+
+  const makeMockFs = existingList => {
+    const existing = new Set(existingList);
+    return {
+      pathExists: p => existing.has(p),
+      readDirEntries: async dir => (dir === pwRoot
+        ? ["chromium_headless_shell-999", "chromium_headless_shell-1234", "chromium-1234"]
+        : []),
+    };
+  };
+
+  // 1) 显式环境变量覆盖最高优先
+  assert.equal(
+    await findHeadlessBrowserExecutable({
+      env: { ELVES_TEST_BROWSER: customExe, LOCALAPPDATA: "C:\\Users\\demo\\AppData\\Local" },
+      platform: "win32",
+      ...makeMockFs([customExe, pwRoot, hsNew, hsOld, pwChrome, sysChrome, sysEdge]),
+    }),
+    customExe,
+  );
+
+  // 2) 未覆盖时首选 chrome-headless-shell，且按数字版本号 1234 > 999 而非字典序 "999" > "1234"
+  assert.equal(
+    await findHeadlessBrowserExecutable({
+      env: { LOCALAPPDATA: "C:\\Users\\demo\\AppData\\Local" },
+      platform: "win32",
+      ...makeMockFs([pwRoot, hsNew, hsOld, pwChrome, sysChrome, sysEdge]),
+    }),
+    hsNew,
+  );
+
+  // 3) 无 headless-shell 时次选 Playwright 隔离完整 Chromium，而非直接拉起系统 Chrome
+  assert.equal(
+    await findHeadlessBrowserExecutable({
+      env: { LOCALAPPDATA: "C:\\Users\\demo\\AppData\\Local" },
+      platform: "win32",
+      ...makeMockFs([pwRoot, pwChrome, sysChrome, sysEdge]),
+    }),
+    pwChrome,
+  );
+
+  // 4) 无 Playwright 缓存时（例如 CI windows-latest）回退系统浏览器
+  assert.equal(
+    await findHeadlessBrowserExecutable({
+      env: { LOCALAPPDATA: "C:\\Users\\demo\\AppData\\Local" },
+      platform: "win32",
+      ...makeMockFs([sysChrome, sysEdge]),
+    }),
+    sysChrome,
+  );
+});
+
+test("harness-browser-launcher：自动区分 chrome-headless-shell 与完整 Chrome/Edge 启动参数", () => {
+  const hsPath = "C:\\ms-playwright\\chromium_headless_shell-1234\\chrome-headless-shell-win64\\chrome-headless-shell.exe";
+  const chromePath = "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe";
+  assert.equal(isHeadlessShellExecutable(hsPath), true);
+  assert.equal(isHeadlessShellExecutable(chromePath), false);
+
+  const hsArgs = buildHeadlessBrowserArgs({
+    executablePath: hsPath,
+    userDataDir: "C:\\tmp\\u1",
+    windowSize: "1280,860",
+  });
+  assert.equal(hsArgs.includes("--headless=new"), false, "chrome-headless-shell 本身即无头壳，不得传 --headless=new");
+  assert.ok(hsArgs.includes("--remote-debugging-port=0"));
+  assert.ok(hsArgs.includes("--window-size=1280,860"));
+  assert.ok(hsArgs.includes("--user-data-dir=C:\\tmp\\u1"));
+
+  const fullArgs = buildHeadlessBrowserArgs({
+    executablePath: chromePath,
+    userDataDir: "C:\\tmp\\u2",
+    windowSize: "1280,900",
+  });
+  assert.ok(fullArgs.includes("--headless=new"));
+  assert.ok(fullArgs.includes("--no-first-run"));
+  assert.ok(fullArgs.includes("--disable-sync"));
+  assert.ok(fullArgs.includes("--password-store=basic"));
+  assert.ok(fullArgs.includes("--use-mock-keychain"));
+  assert.ok(fullArgs.includes("--window-size=1280,900"));
+  assert.ok(fullArgs.includes("--user-data-dir=C:\\tmp\\u2"));
+});
+
+test("harness-test-hygiene：TEST-001 浏览器启动收口门禁拦截绕过启动并放行统一原语与注释说明", () => {
+  assert.ok(HYGIENE_INFRA_WHITELIST.has("scripts/harness-browser-launcher.mjs"));
+  assert.ok(BROWSER_LAUNCHER_GUARD_EXEMPT_PATHS.has("scripts/harness-browser-launcher.mjs"));
+
+  const bypassErrors = checkTestHygieneEntries([
+    [
+      "scripts/bad-browser.test.mjs",
+      [
+        'import assert from "node:assert/strict";',
+        'import "./harness-test-safety.mjs";',
+        'const exe = "C:\\\\Program Files\\\\Google\\\\Chrome\\\\Application\\\\chrome.exe";',
+        'const args = ["--headless=new", `--user-data-dir=${dir}`, "--remote-debugging-port=0"];',
+        'assert.ok(exe && args.length);',
+      ].join("\n"),
+    ],
+  ]);
+  assert.equal(bypassErrors.length, 1);
+  assert.match(bypassErrors[0], /harness-browser-launcher\.mjs/);
+  assert.match(bypassErrors[0], /TEST-001/);
+
+  // 即使文件在 HYGIENE_INFRA_WHITELIST 内，只要不在 BROWSER_LAUNCHER_GUARD_EXEMPT_PATHS，也必须被拦截
+  const infraBypassErrors = checkTestHygieneEntries([
+    [
+      "scripts/harness-resources.mjs",
+      'const flag = "--user-data-dir=/tmp/bad";',
+    ],
+  ]);
+  assert.equal(infraBypassErrors.length, 1);
+  assert.match(infraBypassErrors[0], /TEST-001/);
+
+  // 注释提及旧参数且代码走统一启动原语应零误报通过
+  const safeErrors = checkTestHygieneEntries([
+    [
+      "scripts/good-browser.test.mjs",
+      [
+        "// 禁止手写 --user-data-dir 或 chrome.exe，统一走 harness-browser-launcher.mjs",
+        'import assert from "node:assert/strict";',
+        'import "./harness-test-safety.mjs";',
+        'import { findHeadlessBrowserExecutable, launchHeadlessBrowserProcess } from "./harness-browser-launcher.mjs";',
+        "assert.ok(findHeadlessBrowserExecutable && launchHeadlessBrowserProcess);",
+      ].join("\n"),
+    ],
+  ]);
+  assert.deepEqual(safeErrors, []);
+});
+

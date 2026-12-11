@@ -12,10 +12,12 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
 import { existsSync } from "node:fs";
-import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
-import os from "node:os";
+import { readFile } from "node:fs/promises";
 import path from "node:path";
-import { spawnHidden } from "./hidden-process.mjs";
+import {
+  findHeadlessBrowserExecutable,
+  launchHeadlessBrowserProcess,
+} from "./harness-browser-launcher.mjs";
 import { loadHarnessCss } from "./harness-css-helper.mjs";
 import { withHarnessMocks } from "./harness-esm-loader.mjs";
 import { marked, Marked, Renderer } from "../assets/harness/vendor/marked.esm.js";
@@ -1784,29 +1786,7 @@ test("[OPT-011 第 3 轮回归] 队列编辑 fast/permissions-saving 拦截、se
 });
 
 async function findChromiumExecutable() {
-  const candidates = [
-    process.env.ELVES_TEST_BROWSER,
-    "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
-    "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
-    "C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe",
-    "/usr/bin/chromium",
-    "/usr/bin/chromium-browser",
-    "/usr/bin/google-chrome",
-  ].filter(Boolean);
-  for (const file of candidates) {
-    if (existsSync(file)) return file;
-  }
-  const pwRoot = process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, "ms-playwright") : "";
-  if (pwRoot && existsSync(pwRoot)) {
-    const dirs = (await readdir(pwRoot)).filter(name => name.startsWith("chromium-")).sort().reverse();
-    for (const dir of dirs) {
-      const exe = path.join(pwRoot, dir, "chrome-win", "chrome.exe");
-      if (existsSync(exe)) return exe;
-      const exe64 = path.join(pwRoot, dir, "chrome-win64", "chrome.exe");
-      if (existsSync(exe64)) return exe64;
-    }
-  }
-  return null;
+  return findHeadlessBrowserExecutable();
 }
 
 class CdpClient {
@@ -1942,36 +1922,15 @@ test("[OPT-011 真实无头 Chromium 端到端验收] 划词工具条、弹性�
     return;
   }
   const { server, baseUrl } = await startHarnessStaticServer();
-  const userDataDir = await mkdtemp(path.join(os.tmpdir(), "elves-opt011-cdp-"));
-  const chrome = spawnHidden(executable, [
-    "--headless=new",
-    "--disable-gpu",
-    "--no-sandbox",
-    "--remote-debugging-port=0",
-    `--user-data-dir=${userDataDir}`,
-    "about:blank"
-  ], { stdio: ["ignore", "pipe", "pipe"] });
-
-  let wsEndpoint = "";
-  const deadline = Date.now() + 15000;
-  let stderrBuf = "";
-  chrome.stderr.on("data", chunk => {
-    stderrBuf += String(chunk);
-    const match = stderrBuf.match(/DevTools listening on (ws:\/\/[^\s]+)/);
-    if (match) wsEndpoint = match[1];
-  });
-  while (!wsEndpoint && Date.now() < deadline) {
-    await new Promise(r => setTimeout(r, 80));
-  }
-  assert.ok(wsEndpoint, `未能获取 Chromium CDP 端点: ${stderrBuf}`);
-
-  const listUrl = wsEndpoint.replace(/^ws:/, "http:").replace(/\/devtools\/browser\/.*$/, "/json/list");
-  const pages = await (await fetch(listUrl)).json();
-  const target = pages.find(p => p.type === "page" && p.webSocketDebuggerUrl);
-  assert.ok(target, "未找到可用页面目标");
-  const cdp = new CdpClient(target.webSocketDebuggerUrl);
+  let browser = null;
+  let cdp = null;
 
   try {
+    browser = await launchHeadlessBrowserProcess({
+      executablePath: executable,
+      prefix: "elves-opt011-cdp-",
+    });
+    cdp = new CdpClient(browser.pageWsUrl);
     await cdp.send("Page.enable");
     await cdp.send("Runtime.enable");
     await cdp.send("Emulation.setDeviceMetricsOverride", {
@@ -2753,10 +2712,9 @@ test("[OPT-011 真实无头 Chromium 端到端验收] 划词工具条、弹性�
 
     assert.deepEqual(cdp.exceptions, [], `真实浏览器执行期间不应出现未捕获 JS 异常: ${cdp.exceptions.join("; ")}`);
   } finally {
-    await cdp.close();
-    try { chrome.kill(); } catch {}
+    if (cdp) await cdp.close();
+    if (browser) await browser.close();
     server.close();
-    await rm(userDataDir, { recursive: true, force: true }).catch(() => {});
   }
 });
 
@@ -2835,41 +2793,16 @@ test("[OPT-011 真实无头 Chromium 焦点回归] 划词引用后先清旧选�
     return;
   }
   const { server, baseUrl } = await startHarnessStaticServer();
-  const userDataDir = await mkdtemp(path.join(os.tmpdir(), "elves-quote-focus-e2e-"));
-  const chrome = spawnHidden(chromeExe, [
-    "--headless=new",
-    "--disable-gpu",
-    "--no-first-run",
-    "--no-default-browser-check",
-    "--remote-debugging-port=0",
-    `--user-data-dir=${userDataDir}`,
-    "--window-size=1280,900",
-    "about:blank"
-  ], { stdio: ["ignore", "pipe", "pipe"] });
-
-  const wsUrl = await new Promise((resolve, reject) => {
-    let stderr = "";
-    const timer = setTimeout(() => reject(new Error(`等待 Chrome DevTools 超时: ${stderr}`)), 12000);
-    chrome.stderr.on("data", chunk => {
-      stderr += String(chunk);
-      const match = stderr.match(/DevTools listening on (ws:\/\/[^\s]+)/);
-      if (match) {
-        clearTimeout(timer);
-        resolve(match[1]);
-      }
-    });
-    chrome.once("exit", code => {
-      clearTimeout(timer);
-      reject(new Error(`Chrome 提前退出 code=${code}: ${stderr}`));
-    });
-  });
-
-  const listRes = await fetch(wsUrl.replace(/^ws:/, "http:").replace(/\/devtools\/browser\/.*$/, "/json/list"));
-  const targets = await listRes.json();
-  const page = targets.find(entry => entry.type === "page");
-  const cdp = new CdpClient(page.webSocketDebuggerUrl);
+  let browser = null;
+  let cdp = null;
 
   try {
+    browser = await launchHeadlessBrowserProcess({
+      executablePath: chromeExe,
+      prefix: "elves-quote-focus-e2e-",
+      windowSize: "1280,900",
+    });
+    cdp = new CdpClient(browser.pageWsUrl);
     await cdp.send("Page.enable");
     await cdp.send("Runtime.enable");
     await cdp.send("Page.navigate", { url: `${baseUrl}/__quote-fixture.html` });
@@ -3028,10 +2961,9 @@ test("[OPT-011 真实无头 Chromium 焦点回归] 划词引用后先清旧选�
 
     assert.deepEqual(cdp.exceptions, [], `执行期间不应出现未捕获 JS 异常: ${cdp.exceptions.join("; ")}`);
   } finally {
-    await cdp.close();
-    try { chrome.kill(); } catch {}
+    if (cdp) await cdp.close();
+    if (browser) await browser.close();
     server.close();
-    await rm(userDataDir, { recursive: true, force: true }).catch(() => {});
   }
 });
 
@@ -3201,41 +3133,16 @@ test("[OPT-011 真实无头 Chromium 行内短引用 E2E 回归] 短引用插光
     return;
   }
   const { server, baseUrl } = await startHarnessStaticServer();
-  const userDataDir = await mkdtemp(path.join(os.tmpdir(), "elves-inline-quote-e2e-"));
-  const chrome = spawnHidden(chromeExe, [
-    "--headless=new",
-    "--disable-gpu",
-    "--no-first-run",
-    "--no-default-browser-check",
-    "--remote-debugging-port=0",
-    `--user-data-dir=${userDataDir}`,
-    "--window-size=1280,900",
-    "about:blank"
-  ], { stdio: ["ignore", "pipe", "pipe"] });
-
-  const wsUrl = await new Promise((resolve, reject) => {
-    let stderr = "";
-    const timer = setTimeout(() => reject(new Error(`等待 Chrome DevTools 超时: ${stderr}`)), 12000);
-    chrome.stderr.on("data", chunk => {
-      stderr += String(chunk);
-      const match = stderr.match(/DevTools listening on (ws:\/\/[^\s]+)/);
-      if (match) {
-        clearTimeout(timer);
-        resolve(match[1]);
-      }
-    });
-    chrome.once("exit", code => {
-      clearTimeout(timer);
-      reject(new Error(`Chrome 提前退出 code=${code}: ${stderr}`));
-    });
-  });
-
-  const listRes = await fetch(wsUrl.replace(/^ws:/, "http:").replace(/\/devtools\/browser\/.*$/, "/json/list"));
-  const targets = await listRes.json();
-  const page = targets.find(entry => entry.type === "page");
-  const cdp = new CdpClient(page.webSocketDebuggerUrl);
+  let browser = null;
+  let cdp = null;
 
   try {
+    browser = await launchHeadlessBrowserProcess({
+      executablePath: chromeExe,
+      prefix: "elves-inline-quote-e2e-",
+      windowSize: "1280,900",
+    });
+    cdp = new CdpClient(browser.pageWsUrl);
     await cdp.send("Page.enable");
     await cdp.send("Runtime.enable");
     await cdp.send("Page.navigate", { url: `${baseUrl}/__quote-fixture.html` });
@@ -3525,9 +3432,8 @@ test("[OPT-011 真实无头 Chromium 行内短引用 E2E 回归] 短引用插光
     assert.ok(inlineAndWidthResult.fBubbleW <= 340, `含长 @文件提及的 .user-bubble 不得被未截断文本撑大（旧 bug 为 ~578px），实际=${inlineAndWidthResult.fBubbleW}`);
     assert.deepEqual(cdp.exceptions, [], `执行期间不应出现未捕获 JS 异常: ${cdp.exceptions.join("; ")}`);
   } finally {
-    await cdp.close();
-    try { chrome.kill(); } catch {}
+    if (cdp) await cdp.close();
+    if (browser) await browser.close();
     server.close();
-    await rm(userDataDir, { recursive: true, force: true }).catch(() => {});
   }
 });

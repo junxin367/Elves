@@ -5,7 +5,9 @@
 //    既有文件不得突破历史上限。后续分批迁移清零时逐步调低并删除对应基线条目；
 // 3. 全仓 scripts/**/*.{mjs,js}（仅豁免 scripts/harness-test-safety.mjs 自身）凡经由任意静态/动态/CJS/builtin 方式导入 node:assert，
 //    均必须顶层静态导入解析至 scripts/harness-test-safety.mjs 或 scripts/harness-esm-loader.mjs 的合法路径，
-//    从全 AST 静态门禁端杜绝 Node 22 AssertionError/myersDiff 在循环模拟 DOM 或超长文本上触发 O(N²) 堆外 OOM。
+//    从全 AST 静态门禁端杜绝 Node 22 AssertionError/myersDiff 在循环模拟 DOM 或超长文本上触发 O(N²) 堆外 OOM；
+// 4. 全仓 scripts/**/*.{mjs,js}（仅豁免统一启动原语与门禁测试）禁止绕过 scripts/harness-browser-launcher.mjs
+//    直接声明浏览器可执行路径或 --user-data-dir / --headless=new / --remote-debugging-port 参数（TEST-001 防 Windows 账户锁定守卫）。
 
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { posix, relative, resolve } from "node:path";
@@ -38,6 +40,7 @@ function requireTypeScript(explicitPackageJson = "") {
 
 // 基础设施与门禁脚本白名单（相对于仓库根目录的 POSIX 路径）
 export const HYGIENE_INFRA_WHITELIST = new Set([
+  "scripts/harness-browser-launcher.mjs",
   "scripts/harness-css-helper.mjs",
   "scripts/harness-esm-loader.mjs",
   "scripts/harness-test-hygiene.mjs",
@@ -310,6 +313,13 @@ const SAFE_ASSERT_GUARD_TARGETS = new Set([
   "scripts/harness-test-safety.mjs",
   "scripts/harness-esm-loader.mjs",
 ]);
+// TEST-001 浏览器启动收口守卫：仅允许统一启动原语自身与门禁/基建自测文件包含原始浏览器路径或启动参数字面量。
+export const BROWSER_LAUNCHER_GUARD_EXEMPT_PATHS = new Set([
+  "scripts/harness-browser-launcher.mjs",
+  "scripts/harness-test-hygiene.mjs",
+  "scripts/harness-test-infra.test.mjs",
+]);
+const DIRECT_BROWSER_LAUNCH_RE = /(?:(?:^|[\\/])(?:chrome|msedge|chrome-headless-shell|headless_shell)\.exe(?=$|[\s"'`])|Google\\Chrome\\Application|Microsoft\\Edge\\Application|\/usr\/bin\/(?:chromium|chromium-browser|google-chrome)\b|--user-data-dir(?:=|$)|--headless=(?:new|old)\b|--remote-debugging-port(?:=|$))/i;
 const NODE_ASSERT_SPECIFIERS = new Set([
   "node:assert",
   "node:assert/strict",
@@ -765,9 +775,22 @@ function scanDirectStyleCssReadsAst(ts, raw, filePath = "inline.mjs") {
 
   let importsNodeAssert = false;
   let importsSafeAssertGuard = false;
+  let directBrowserLaunchCount = 0;
   const assertLoaderAliases = collectAssertLoaderAliases(ts, sourceFile);
 
   function visit(node) {
+    if (
+      ts.isStringLiteral(node)
+      || ts.isNoSubstitutionTemplateLiteral(node)
+      || ts.isTemplateHead(node)
+      || ts.isTemplateMiddle(node)
+      || ts.isTemplateTail(node)
+    ) {
+      if (DIRECT_BROWSER_LAUNCH_RE.test(node.text)) {
+        directBrowserLaunchCount++;
+      }
+    }
+
     if (ts.isImportDeclaration(node) && node.moduleSpecifier) {
       // 1) 静态 ImportDeclaration（同时严格校验安全守卫静态导入的仓库相对路径）
       const spec = getConstantStringValue(ts, node.moduleSpecifier);
@@ -842,6 +865,7 @@ function scanDirectStyleCssReadsAst(ts, raw, filePath = "inline.mjs") {
     directSharedUiFixtureReads,
     importsNodeAssert,
     importsSafeAssertGuard,
+    directBrowserLaunchCount,
   };
 }
 
@@ -864,6 +888,7 @@ export function countTestHygieneDebt(source, options = {}) {
     directSharedUiFixtureReads,
     importsNodeAssert,
     importsSafeAssertGuard,
+    directBrowserLaunchCount,
   } = scanDirectStyleCssReadsAst(ts, raw, filePath);
   return {
     harnessSourceImports,
@@ -874,6 +899,7 @@ export function countTestHygieneDebt(source, options = {}) {
     directNonSharedStyleCssReadCount: directStyleCssReads - directSharedUiFixtureReads,
     importsNodeAssert,
     importsSafeAssertGuard,
+    directBrowserLaunchCount,
   };
 }
 
@@ -912,7 +938,8 @@ export function checkTestHygieneEntries(entries, {
     const relPath = normalizeRelPath(rawRel);
     const isInfraWhitelisted = whitelist.has(relPath);
     const isSafetySelf = relPath === SAFE_ASSERT_GUARD_SELF_PATH;
-    if (isInfraWhitelisted && isSafetySelf) continue;
+    const isBrowserLauncherExempt = BROWSER_LAUNCHER_GUARD_EXEMPT_PATHS.has(relPath);
+    if (isInfraWhitelisted && isSafetySelf && isBrowserLauncherExempt) continue;
 
     const {
       vmAndHarnessSourceCount,
@@ -921,12 +948,21 @@ export function checkTestHygieneEntries(entries, {
       directNonSharedStyleCssReadCount,
       importsNodeAssert,
       importsSafeAssertGuard,
+      directBrowserLaunchCount,
     } = countTestHygieneDebt(source, { filePath: relPath, tsPackageJson });
 
     // node:assert 安全守卫检查覆盖全仓 scripts/**/*.{mjs,js}，从 HYGIENE_INFRA_WHITELIST 解耦，仅豁免 harness-test-safety.mjs 自身。
     if (!isSafetySelf && importsNodeAssert && !importsSafeAssertGuard) {
       errors.push(
         `${relPath}: 使用 node:assert 的脚本必须静态导入 scripts/harness-test-safety.mjs（或经由 scripts/harness-esm-loader.mjs 自动接入），以防 Node 22 myersDiff 触发 O(N²) 堆外 OOM`
+      );
+    }
+
+    // TEST-001 浏览器启动收口守卫：同样从 HYGIENE_INFRA_WHITELIST 解耦，防止任何脚本绕过 harness-browser-launcher.mjs
+    // 直接启动系统 Chrome + 空白 --user-data-dir 触发 Windows 4625/4740 本地账户锁定。
+    if (!isBrowserLauncherExempt && directBrowserLaunchCount > 0) {
+      errors.push(
+        `${relPath}: 禁止绕过 scripts/harness-browser-launcher.mjs 直接声明浏览器可执行路径或 --user-data-dir / --headless / --remote-debugging-port 参数（检测到 ${directBrowserLaunchCount} 处），请统一复用 findHeadlessBrowserExecutable / launchHeadlessBrowserProcess（TEST-001 防 Windows 账户锁定守卫）`
       );
     }
 
