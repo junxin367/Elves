@@ -6,9 +6,11 @@ export function nativeMessageSentAtMs(item) {
   return Number.isFinite(value) && value > 0 ? value : null;
 }
 
-// 严守仓库分层约束（root 层不得依赖 core/）：
-// 生产渲染链路由 features/conversation/history-view.js 注入 core/object-capabilities.js::describeMessageObject；
-// 未注入独立调用时走下方与 describeMessageObject 语义等价的纯 root 兜底实现（待本文件迁入 features/ 后退役）。
+// 严守仓库分层门禁（scripts/check-harness-assets.mjs 禁止 root 层反向依赖 core/）：
+// - 生产渲染链路统一由 features/conversation/history-view.js 注入 core/object-capabilities.js::describeMessageObject 作为唯一真源；
+// - 下方 fallbackDescribeMessage 仅用于未注入 describeMessage 时的独立单测或外部直调降级兜底，
+//   其能力裁决语义（含空消息不可复制、待审批请求禁用分支、三后端编辑/分支差异）须与 core/object-capabilities.js::describeMessageObject 严格同步；
+// - 退役条件：待 assets/harness/message-actions.js 从 root 层迁入 features/ 后，直接静态导入 describeMessageObject 并删除本降级实现。
 function fallbackDescribeMessage(message, env) {
   const m = message && typeof message === "object" ? message : {};
   const e = env && typeof env === "object" ? env : {};
@@ -121,6 +123,7 @@ function fallbackDescribeMessage(message, env) {
     || stopping
     || pending
     || compacting
+    || hasPendingRequests
     || editingMessage
     || editingQueuedMessage
     || (backend === "antigravity" && turnInProgress);
@@ -153,28 +156,16 @@ export function messageActionState({
     || restEnv.messageEditReady !== undefined
     || restEnv.forkHistorySupported !== undefined;
   const explicitTurnId = typeof turnId === "string" && turnId ? turnId : null;
-  const effectiveTurnId = explicitTurnId
-    ?? (hasCapabilityEnv
-      ? (typeof item?.turnId === "string" && item.turnId
-        ? item.turnId
-        : (typeof metadata?.turnId === "string" && metadata.turnId ? metadata.turnId : null))
-      : null);
+  const itemTurnId = typeof item?.turnId === "string" && item.turnId
+    ? item.turnId
+    : (typeof metadata?.turnId === "string" && metadata.turnId ? metadata.turnId : null);
+  // 无论是否传入 backend/capabilities，均保留原消息携带的 item.turnId / messageMetadata.turnId，
+  // 避免未传 capability env 时误清空 turnId 导致可分支助手消息被漏判。
+  const effectiveTurnId = explicitTurnId ?? itemTurnId;
 
-  const baseMessage = item && typeof item === "object" ? item : {};
-  const messageForDescriptor = {
-    ...baseMessage,
-    hasCopyableContent: typeof baseMessage.hasCopyableContent === "boolean"
-      ? baseMessage.hasCopyableContent
-      : true,
-    ...(effectiveTurnId
-      ? {}
-      : {
-        turnId: null,
-        ...(metadata && typeof metadata === "object"
-          ? { messageMetadata: { ...metadata, turnId: undefined } }
-          : {})
-      })
-  };
+  // 不强行覆写 hasCopyableContent 或清空 turnId：将原消息正文/能力字段完整交由 describeMessageObject / fallbackDescribeMessage 裁决，
+  // 防止空文本消息（text: ""）被误判为 canCopy: true。
+  const messageForDescriptor = item && typeof item === "object" ? item : {};
   const env = {
     ...restEnv,
     readOnly,
@@ -182,7 +173,7 @@ export function messageActionState({
     completed,
     streaming: typeof restEnv.streaming === "boolean"
       ? restEnv.streaming
-      : (completed ? false : (baseMessage.streaming === true || baseMessage.status === "inProgress" || baseMessage.status === "running")),
+      : (completed ? false : (messageForDescriptor.streaming === true || messageForDescriptor.status === "inProgress" || messageForDescriptor.status === "running")),
     ...(typeof isLastUserMessage === "boolean" ? { isLastUserMessage } : {}),
     ...(typeof editSupported === "boolean"
       ? { editSupported }
@@ -209,7 +200,7 @@ export function messageActionState({
     canEdit: Boolean(descriptor?.canEdit),
     canFork,
     forkDisabled: resolvedForkDisabled,
-    forkTurnId: effectiveTurnId,
+    forkTurnId: canFork ? effectiveTurnId : explicitTurnId,
     sentAtMs: descriptor?.sentAtMs ?? nativeMessageSentAtMs(item),
     messageId: typeof metadata?.messageId === "string" ? metadata.messageId : null,
     turnId: typeof metadata?.turnId === "string" ? metadata.turnId : null

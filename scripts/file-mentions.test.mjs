@@ -1013,3 +1013,113 @@ test("[第 2 轮架构收敛回归] WSL UNC 气泡属性保留与安全边界、
   assert.match(parenHtml, /data-file-mention-path="src\/app" data-file-mention-dir="false"/);
   assert.match(parenHtml, /<\/a>\)\//, "闭合括号与后续斜杠必须留在原文中不被芯片吞并");
 });
+
+test("[R1-P1] ARCH-005 local-files.js：目录链接禁止误放行「打开文件」与独立文件预览窗口，普通文件正常放行", async () => {
+  const capturedMenus = [];
+  const noop = () => {};
+  const mockPopupTrigger = {};
+  const createEl = (tag, cls = "", attrs = {}) => {
+    const listeners = new Map();
+    return {
+      tagName: tag.toUpperCase(),
+      className: cls,
+      dataset: { ...(attrs.dataset || {}) },
+      attributes: { ...(attrs.attributes || {}) },
+      getAttribute(k) { return this.attributes[k] ?? null; },
+      hasAttribute(k) { return Object.hasOwn(this.attributes, k); },
+      closest(sel) {
+        if (sel.includes("local-file-link") && cls.includes("local-file-link")) return this;
+        return null;
+      },
+      addEventListener(type, fn) { listeners.set(type, fn); },
+      removeEventListener(type) { listeners.delete(type); },
+      dispatch(type, event) { return listeners.get(type)?.(event); },
+      isConnected: true,
+      getBoundingClientRect: () => ({ left: 10, top: 10, right: 90, bottom: 30, width: 80, height: 20 })
+    };
+  };
+
+  await withHarnessMocks(
+    {
+      "platform.js": {
+        desktopWindowBridge: () => ({ openWorkspacePreviewWindow: () => true }),
+        isAndroidContainer: () => false,
+        openAndroidBrowser: () => false
+      },
+      "workspace-preview.js": { openWorkspacePreviewWindow: noop },
+      "ui/clipboard.js": { copyText: async () => true },
+      "ui/notice.js": { notice: noop },
+      "ui/popup.js": {
+        activePopup: null,
+        cancelPendingPopup: noop,
+        openDeferredPopup: ({ trigger, resolveOptions } = {}) => {
+          const opts = typeof resolveOptions === "function" ? resolveOptions() : trigger?.menuOptions || [];
+          capturedMenus.push(opts || []);
+          mockPopupTrigger.trigger = trigger;
+        },
+        openPopup: trigger => {
+          capturedMenus.push(trigger?.menuOptions || []);
+          mockPopupTrigger.trigger = trigger;
+        }
+      },
+      "core/pane-registry.js": {
+        readMainSessionState: () => ({
+          selectedId: "t-dir-1",
+          creating: false,
+          thread: { id: "t-dir-1", cwd: "E:/repo", projectId: "p-1" }
+        })
+      },
+      "core/state.js": {
+        pageLeaving: false,
+        session: { transport: "desktop", device: { id: "dev-1" }, capabilities: {} }
+      },
+      "features/api.js": { api: async () => ({ ok: true }) },
+      "features/session/capabilities.js": { privateInputScope: () => "scope-1" },
+      "features/session/open-in.js": {
+        applicationIcon: () => null,
+        fileOpenInMenu: () => ({ disabled: true, submenu: async () => [] })
+      },
+      "features/quotes/selection.js": {
+        resolveTargetWritablePane: () => ({
+          composer: { canInsertFileMention: () => true, insertFileMention: () => ({ ok: true }) }
+        })
+      },
+      "features/session/related-state.js": { relatedSessionView: null }
+    },
+    async loader => {
+      const { localFileReferenceActions } = await loader.importModule("features/local-files.js");
+      const actions = localFileReferenceActions({ openFile: noop });
+
+      // 1) 目录链接（data-file-mention-dir="true"，capabilities 为 null 兜底阶段）不得放行 openFile / 独立窗口
+      const dirLink = createEl("a", "local-file-link", {
+        dataset: { localFilePath: "src/components", fileMentionDir: "true" },
+        attributes: { "data-local-file-path": "src/components", "data-file-mention-dir": "true" }
+      });
+      actions.openContextMenu(dirLink, "src/components", null, { x: 20, y: 20 });
+      const dirMenu = capturedMenus.at(-1) || [];
+      assert.equal(dirMenu.some(item => item.label === "打开文件"), false, "目录链接严禁误放行「打开文件」");
+      assert.equal(dirMenu.some(item => item.label === "独立窗口打开"), false, "目录链接严禁误放行独立文件预览窗口");
+      assert.equal(dirMenu.some(item => item.label === "引用此目录到输入框"), true, "目录链接应保留「引用此目录到输入框」");
+
+      // 1b) 服务端 capabilities 显式声明 kind: "directory" 时同样不得放行 openFile / 独立窗口
+      const serverDirMenu = actions.getMenuOptions("src/components", null, {
+        kind: "directory",
+        workspaceRelativePath: "src/components",
+        outsideWorkspace: false
+      });
+      assert.equal(serverDirMenu.some(item => item.label === "打开文件"), false, "服务端声明为目录时严禁放行「打开文件」");
+      assert.equal(serverDirMenu.some(item => item.label === "独立窗口打开"), false, "服务端声明为目录时严禁放行独立窗口");
+
+      // 2) 普通文件链接（data-file-mention-dir="false"）正常放行 openFile 与独立窗口打开
+      const fileLink = createEl("a", "local-file-link", {
+        dataset: { localFilePath: "src/app.js", fileMentionDir: "false" },
+        attributes: { "data-local-file-path": "src/app.js", "data-file-mention-dir": "false" }
+      });
+      actions.openContextMenu(fileLink, "src/app.js", null, { x: 20, y: 20 });
+      const fileMenu = capturedMenus.at(-1) || [];
+      assert.equal(fileMenu.some(item => item.label === "打开文件"), true, "普通文件链接必须正常提供「打开文件」");
+      assert.equal(fileMenu.some(item => item.label === "独立窗口打开"), true, "普通文件链接在桌面端应提供独立窗口打开");
+    },
+    { globals: { document: { hidden: false, createElement: tag => createEl(tag) }, window: {} } }
+  );
+});

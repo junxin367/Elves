@@ -8,6 +8,7 @@ import { normalizeBackgroundTasks } from "../../background-tasks.js";
 import { formatReasoningEffortLabel } from "../../display-labels.js";
 import { isAndroidContainer } from "../../platform.js";
 import { loadModels } from "../../core/actions.js";
+import * as actionGuards from "../../core/action-guards.js";
 import { connected, pageLeaving, session } from "../../core/state.js";
 import { element } from "../../ui/dom.js";
 import { icon } from "../../ui/icons.js";
@@ -214,7 +215,9 @@ export function deriveComposerSnapshot(ctx, prepared) {
     backend, instanceId, active, activity, activeSubmission
   } = prepared;
 
-  const sessionTypeEnabled = sessionInstanceEnabled(instanceId);
+  const sessionTypeEnabled = typeof actionGuards.resolveInstanceEnabledFlag === "function"
+    ? actionGuards.resolveInstanceEnabledFlag(instanceId, sessionInstanceEnabled)
+    : sessionInstanceEnabled(instanceId) !== false;
   // 切换会话/新建会话时 onRebind 会清空面板级 state.sending；切回仍在发送/同步中的原会话或同一新建目标时，
   // 由按归属隔离的 activeSubmission 驱动“发送中…”/“同步中…”与加载按钮展示，绝不跨会话串态。
   const busySending = state.sending || Boolean(activeSubmission) || !!activity?.busy;
@@ -453,39 +456,77 @@ export function deriveComposerSnapshot(ctx, prepared) {
   // applyComposerSnapshot 触发 inlineStagedImages 时会同步置位 attachments.isLoading()；
   // 纯推导阶段提前合入该条件，确保当帧 blockedBy 严格保持 "images-loading"。
   const attachmentsLoading = attachments.isLoading() || (!inputAttachmentsDisabled && canAutoInlineStagedImages);
-  const blockedBy = !sessionTypeEnabled && action !== "stop" ? "backend-disabled"
-    : editingMsg ? "message-edit"
-    : editingQueued?.state === "starting" || editingQueued?.hydrating ? "queue-edit-loading"
-    : deleting ? "delete"
-    : busySending ? "busy"
-    : busyStopping ? "stopping"
-    // 保存档位仅防止新消息抢先提交，停止当前任务无需等待 Fast/权限请求。
-    : action !== "stop" && permissionsBtn?.dataset?.saving === "true" ? "permissions-saving"
-    : action !== "stop" && sendController.isFastWriting() ? "fast-saving"
-    : action !== "stop" && compactionSendReason
-      ? (compaction?.deviceId && compaction.deviceId !== session?.device?.id ? "compaction-scope"
-        : compaction?.state === "unknown" ? "compaction-unknown"
-        : compaction?.state === "pending" && !compaction.acknowledged && !compaction.nativeConfirmed
-          ? "compaction-pending" : "compaction-unsupported")
-    : !(typeof paneOnline === "boolean" ? paneOnline : connected) ? "offline"
-    : !scheduling && backend === "claude" && !claudeNativeQ && active && action !== "stop" ? "claude-running"
-    // 历史会话已保存当前模型时可直接续发；没有完整目录也不能强制用户先打开模型选择器。
-    : backend === "claude" && !(typeof paneCatalog === "object" && paneCatalog ? paneCatalog.loadedAt : modelsLoadedAt) && !(t?.model || (!fixedThread && currentThreadDisplay()?.model)) && action !== "stop" ? "claude-models"
-    : readOnly || closed ? "read-only"
-    : unsupportedImages ? "images-unsupported"
-    : unsupportedFiles ? "files-unsupported"
-    : unsupportedProjectless ? "project-required"
-    : goalReason ? "goal"
-    : action !== "stop" && typeof activeQuoteConflict === "string" && activeQuoteConflict ? "quotes-conflict"
-    : attachmentsLoading ? "images-loading"
-    : action !== "stop" && hasPendingReceipt ? "pending-receipt"
-    : action !== "stop" && (typeof hasSendableInput === "boolean" ? !hasSendableInput : (!effectivePrompt && !hasAttachments)) ? "empty"
-    : !creating && (!id || t?.id !== id) ? "thread-not-loaded"
-    : "ready";
+  const compactionBlockedState = compactionSendReason
+    ? (compaction?.deviceId && compaction.deviceId !== session?.device?.id ? "compaction-scope"
+      : compaction?.state === "unknown" ? "compaction-unknown"
+      : compaction?.state === "pending" && !compaction.acknowledged && !compaction.nativeConfirmed
+        ? "compaction-pending" : "compaction-unsupported")
+    : "";
+  // 历史会话已保存当前模型时可直接续发；没有完整目录也不能强制用户先打开模型选择器。
+  const claudeModelsReady = backend !== "claude"
+    || Boolean(typeof paneCatalog === "object" && paneCatalog ? paneCatalog.loadedAt : modelsLoadedAt)
+    || Boolean(t?.model || (!fixedThread && currentThreadDisplay()?.model));
+  const supportsQueueNow = backend === "claude"
+    ? Boolean(claudeNativeQ)
+    : (typeof t?.capabilities?.queue === "boolean" ? t.capabilities.queue : true);
+  // ARCH-003 单源收口：发送按钮禁用态（blockedBy）统一交由 core/action-guards.js::resolveComposerBlockedState 裁决，
+  // 消除输入区视图层禁用态与 canSendMainComposerMessage() / sendSessionMessage() 之间的语义分裂。
+  const rawBlockedGuardSnapshot = {
+    thread: t,
+    threadId: id || null,
+    connected: Boolean(typeof paneOnline === "boolean" ? paneOnline : connected),
+    instanceEnabled: sessionTypeEnabled,
+    readOnly: Boolean(readOnly),
+    closed: Boolean(closed),
+    ownedElsewhere: Boolean(ownedElsewhere),
+    deleting: Boolean(deleting),
+    creating: Boolean(creating),
+    hasThread: Boolean(!creating && id && t?.id === id),
+    backend,
+    running: Boolean(active),
+    compacting: Boolean(compacting || compactingActive),
+    busySending: Boolean(busySending),
+    busyStopping: Boolean(busyStopping),
+    pendingReceipt: Boolean(hasPendingReceipt),
+    quotaLimited: Boolean(t?.quotaLimited),
+    // goalReason 已由 sendController.goalComposerReason({ submitting: true }) 完整经 canStartGoal 校验；
+    // 通过 goalBlocked 透传避免局部未传 supportsGoal 时产生二次冲突。
+    goalMode: false,
+    scheduling: Boolean(scheduling),
+    scheduledAtMs: null,
+    editingMessage: Boolean(editingMsg),
+    editingQueued: Boolean(editingQueued),
+    editingQueuedLoading: Boolean(editingQueued?.state === "starting" || editingQueued?.hydrating),
+    hasDraft: Boolean(typeof hasSendableInput === "boolean" ? hasSendableInput : (effectivePrompt || hasAttachments)),
+    hasQuoteGoalConflict: Boolean(typeof activeQuoteConflict === "string" && activeQuoteConflict),
+    claudeModelsReady,
+    supportsQueue: supportsQueueNow,
+    supportsScheduled: Boolean(scheduling) || session?.capabilities?.scheduledMessages === true,
+    supportsSendMode: session?.capabilities?.sessionSendMode === true,
+    attachmentsLoading: Boolean(attachmentsLoading),
+    permissionsSaving: permissionsBtn?.dataset?.saving === "true",
+    fastSaving: Boolean(sendController.isFastWriting())
+  };
+  const blockedGuardSnapshot = typeof actionGuards.buildComposerGuardSnapshot === "function"
+    ? actionGuards.buildComposerGuardSnapshot(rawBlockedGuardSnapshot)
+    : rawBlockedGuardSnapshot;
+  const blockedState = typeof actionGuards.resolveComposerBlockedState === "function"
+    ? actionGuards.resolveComposerBlockedState(blockedGuardSnapshot, {
+        action,
+        compactionBlockedState,
+        unsupportedImages: Boolean(unsupportedImages),
+        unsupportedFiles: Boolean(unsupportedFiles),
+        unsupportedProjectless: Boolean(unsupportedProjectless),
+        goalBlocked: Boolean(goalReason),
+        allowQueuedEditSubmit: Boolean(editingQueued && editingQueued.state !== "starting" && !editingQueued.hydrating)
+      })
+    : { blockedBy: "ready", guard: null };
+  const blockedBy = blockedState.blockedBy;
 
   if (blockedBy === "quotes-conflict") sendTitle = typeof activeQuoteConflict === "string" ? activeQuoteConflict : "";
   else if (blockedBy === "offline") sendTitle = "连接中断，恢复连接后可发送";
   else if (blockedBy === "delete") sendTitle = "此会话正在删除或待核对删除结果，可在侧栏菜单核对";
+  else if (blockedBy === "quota-limited" && blockedState.guard?.reason) sendTitle = blockedState.guard.reason;
 
   const promptDisabled = !sessionTypeEnabled || (typeof promptReadOnly === "boolean" ? promptReadOnly : readOnly) || closed || deleting || !!editingMsg
     || (editing && (busySending || hasPendingReceipt))

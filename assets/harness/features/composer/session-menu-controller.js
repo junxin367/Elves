@@ -5,7 +5,7 @@
 import { composerLocalInputsSupported } from "../../attachments.js";
 import { formatReasoningEffortLabel } from "../../display-labels.js";
 import { closeComposerMenus, loadModels, loadPaneSkillChoices, loadSkillChoices } from "../../core/actions.js";
-import { evaluateComposerGuards } from "../../core/action-guards.js";
+import * as actionGuards from "../../core/action-guards.js";
 import { closeOverlaysForOwner, pathContainsNode, registerOverlay } from "../../core/overlay-coordinator.js";
 import { conversationPaneFromNode } from "../../core/pane-registry.js";
 import { connected, nativeConnectionVersion, session } from "../../core/state.js";
@@ -1826,8 +1826,10 @@ export function createSessionMenuController({
     const editing = Boolean(editingMsg || activeQueuedEdit);
     const readOnly = Boolean(isReadOnly());
     const instanceId = activePaneInstanceId();
-    // 与 core/action-guards.js:408 统一三态口径：仅 sessionInstanceEnabled 显式返回 false 时判定停用。
-    const enabled = !instanceId || typeof sessionInstanceEnabled !== "function" || sessionInstanceEnabled(instanceId) !== false;
+    // 统一经 core/action-guards.js::resolveInstanceEnabledFlag 判定三态启用，仅明确返回 false 时停用。
+    const enabled = typeof actionGuards.resolveInstanceEnabledFlag === "function"
+      ? actionGuards.resolveInstanceEnabledFlag(instanceId, sessionInstanceEnabled)
+      : (!instanceId || typeof sessionInstanceEnabled !== "function" || sessionInstanceEnabled(instanceId) !== false);
     const backend = activePaneBackend();
     const usage = contextUsage(t?.tokenUsage);
     const goalReason = state.selectedGoal ? "" : goalComposerReason();
@@ -1857,7 +1859,13 @@ export function createSessionMenuController({
       : (typeof sendController !== "undefined" && typeof sendController?.evaluateActionGuards === "function"
         ? overrides => sendController.evaluateActionGuards(overrides)
         : null);
-    const guardSnapshot = {
+    const isTemporarySideThread = Boolean(
+      t && (capabilities.fixedThread === true || t.serviceSide === true || typeof t.ephemeral === "boolean") && t.ephemeral !== false
+    );
+    const supportsQueue = backend === "claude"
+      ? Boolean(typeof claudeNativeQueue === "function" ? claudeNativeQueue(t, backend) : true)
+      : (typeof t?.capabilities?.queue === "boolean" ? t.capabilities.queue : true);
+    const rawGuardSnapshot = {
       thread: t,
       threadId: id || null,
       connected: Boolean(paneOnline),
@@ -1883,13 +1891,19 @@ export function createSessionMenuController({
       editingMessage: editingMsg,
       editingQueued: Boolean(activeQueuedEdit),
       editingQueuedLoading: Boolean(activeQueuedEdit?.state === "starting" || activeQueuedEdit?.hydrating),
+      isTemporarySideThread,
+      supportsSendMode: session?.capabilities?.sessionSendMode === true,
+      supportsQueue,
       supportsScheduled: scheduledSupported,
       supportsGoal: goalVisible,
       attachmentsLoading: Boolean(attachments?.isLoading?.())
     };
+    const guardSnapshot = typeof actionGuards.buildComposerGuardSnapshot === "function"
+      ? actionGuards.buildComposerGuardSnapshot(rawGuardSnapshot)
+      : rawGuardSnapshot;
     const resolvedGuards = guardEvaluator
       ? guardEvaluator({ scheduledAtMs: null, supportsScheduled: scheduledSupported, supportsGoal: goalVisible })
-      : (typeof evaluateComposerGuards === "function" ? evaluateComposerGuards(guardSnapshot) : null);
+      : (typeof actionGuards.evaluateComposerGuards === "function" ? actionGuards.evaluateComposerGuards(guardSnapshot) : null);
     // 仅在旧 VM 源码切片剥离 import（无 action-guards.js 运行时）时退回等价离散判定，确保历史 harness-ui-state 用例零回归。
     const fallbackScheduledDisabled = resolvedGuards
       ? null

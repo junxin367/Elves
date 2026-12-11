@@ -11,6 +11,7 @@ import {
   closeComposerMenus, loadSidebar, mutate, reloadThread, renderMessages, scheduleMessages, selectThread,
   updateComposer
 } from "../../core/actions.js";
+import * as actionGuards from "../../core/action-guards.js";
 import {
   getMainConversationPane, getMainPaneComposer, getMainPaneRef,
   readMainComposerState, readMainSessionState
@@ -602,10 +603,34 @@ export function applyAcceptedMessageEdit({
 }
 export function beginMessageEdit(threadId, item) {
   const { selectedId, thread } = readMainSessionState();
-  const metadata = item.messageMetadata;
-  if (threadId !== selectedId || thread?.id !== threadId || metadata?.editable !== true
-      || threadReadOnly(threadId) || !threadSentMessageEditAllowed(threadId)
-      || !connected || busy || stopping || pending || compactionLocked() || isActiveThread()) return;
+  const metadata = item?.messageMetadata;
+  // ARCH-003 单源门禁：由 core/action-guards.js::canEditLastMessage 统一裁决编辑前置条件
+  // （含会话归属、可编辑标记、只读/断线、运行/压缩、待审批请求与忙态），消除与动作栏的判定漂移；
+  // 已处于编辑态时仍保留下方“回焦当前编辑器”的用户体验。
+  const editGuard = typeof actionGuards.canEditLastMessage === "function"
+    ? actionGuards.canEditLastMessage({
+        thread,
+        threadId: threadId || null,
+        connected: Boolean(connected),
+        readOnly: Boolean(threadReadOnly(threadId)),
+        creating: false,
+        hasThread: Boolean(threadId && threadId === selectedId && thread?.id === threadId),
+        supportsEdit: Boolean(threadSentMessageEditAllowed(threadId)),
+        isLastUserMessageEditable: metadata?.editable === true,
+        running: Boolean(isActiveThread()),
+        compacting: Boolean(compactionLocked()),
+        editingMessage: false,
+        editingQueued: false,
+        busySending: Boolean(busy),
+        busyStopping: Boolean(stopping),
+        pendingReceipt: Boolean(pending)
+      })
+    : {
+        allowed: !(threadId !== selectedId || thread?.id !== threadId || metadata?.editable !== true
+          || threadReadOnly(threadId) || !threadSentMessageEditAllowed(threadId)
+          || !connected || busy || stopping || pending || compactionLocked() || isActiveThread())
+      };
+  if (!editGuard.allowed) return;
   if (editingMessage || editingQueuedMessage) {
     if (editingMessage?.input) editingMessage.input.focus();
     else focusPromptEditor(getMainPaneRef("prompt"), { intent: "user-edit" });

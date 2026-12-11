@@ -464,7 +464,7 @@ if (!preloadSync.ok) {
 }
 
 // 校验延迟按需模块依赖闭包：
-// 1. 设置页等 5 个动态入口的“非首屏静态依赖闭包”必须与 core/lazy-page.js 的 preloadDeps 及 sw.js deferredResourcePaths 严格对齐；
+// 1. 设置页、正文 Markdown 渲染器、Mermaid 等 7 个动态入口的“非首屏静态依赖闭包”必须与 core/lazy-page.js 的 preloadDeps 及 sw.js deferredResourcePaths 严格对齐；
 // 2. 防止后续向延迟子模块新增静态 import 后漏配预检或 SW 列表，导致离线/弱网下首次进入污染 ES Module Map。
 {
   const deferredEntries = [
@@ -473,6 +473,8 @@ if (!preloadSync.ok) {
     { entry: "features/remote-access.js", preloadConst: null },
     { entry: "features/composer/prompt-optimization.js", preloadConst: null },
     { entry: "features/desktop-update.js", preloadConst: null },
+    { entry: "markdown-renderer.js", preloadConst: null },
+    { entry: "vendor/mermaid.esm.js", preloadConst: null },
   ];
   const deferredClosureOf = entry => {
     const visited = new Set();
@@ -525,7 +527,7 @@ if (!preloadSync.ok) {
         }
       }
     } else if (!preloadConst) {
-      // 其余 4 个延迟入口当前无额外独占子模块；若未来新增独占静态依赖，须同步补充 preloadDeps 并在门禁登记。
+      // 其余 6 个延迟入口当前无额外独占子模块；若未来新增独占静态依赖，须同步补充 preloadDeps 并在门禁登记。
       const extra = [...deps].filter(path => path !== `/${entry}`).sort();
       if (extra.length) {
         errors.push(`assets/harness/${entry}: 新增独占延迟依赖 ${extra.join("、")}，请为其 loadDeferredModule/mountLazyPage 调用补充 preloadDeps 并在 check-harness-assets.mjs 登记`);

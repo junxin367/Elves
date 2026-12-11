@@ -1,5 +1,6 @@
 // 持久主会话分支：仅由回复下方 ⋯ → 分支到新聊天触发（输入区 /fork 已统一移除），使用原生分支和可靠回执，不自动发送消息。
 import { closeComposerMenus, loadSidebar, mutate, selectThread, updateComposer } from "../../core/actions.js";
+import * as actionGuards from "../../core/action-guards.js";
 import { getMainPaneRef, readMainSessionState } from "../../core/pane-registry.js";
 import { busy, connected, session, stopping } from "../../core/state.js";
 import { pending } from "./pending-state.js";
@@ -8,23 +9,51 @@ import { focusPromptEditor } from "../composer/prompt-editor.js";
 import { privateInputScope, threadForkAllowed, validRelatedThreadId } from "../session/capabilities.js";
 
 export function forkAvailable(id = readMainSessionState().selectedId) {
-  if (!threadForkAllowed(id) || !connected || busy || stopping || pending) return false;
+  if (!threadForkAllowed(id)) return false;
   const main = readMainSessionState();
-  const thread = main.thread;
-  if (!thread || thread.id !== id || thread.backend !== "antigravity") return true;
-  // 用户要求（2026-12-07）：Antigravity `session/fork` 由独立 ACP 进程从磁盘快照分支，
-  // 运行中、压缩中或存在待处理审批/问答时不可分支，保持与服务端 409 校验一致。
-  const statusType = typeof thread.status === "string" ? thread.status : thread.status?.type;
-  if (["active", "inProgress", "running", "waiting"].includes(statusType)) return false;
-  if (thread.passiveActiveTurnId) return false;
-  if (["pending", "running", "unknown"].includes(thread.compaction?.state)) return false;
-  if (Array.isArray(thread.requests) && thread.requests.length > 0) return false;
-  if (main.turns && typeof main.turns.values === "function") {
+  const thread = main.thread && main.thread.id === id ? main.thread : null;
+  const isAntigravity = thread?.backend === "antigravity";
+  const statusType = typeof thread?.status === "string" ? thread.status : thread?.status?.type;
+  let hasInProgressTurn = false;
+  if (isAntigravity && main.turns && typeof main.turns.values === "function") {
     for (const turn of main.turns.values()) {
-      if (turn?.status === "inProgress") return false;
+      if (turn?.status === "inProgress") { hasInProgressTurn = true; break; }
     }
   }
-  return true;
+  // 用户要求（2026-12-07）：Antigravity `session/fork` 由独立 ACP 进程从磁盘快照分支，
+  // 运行中、被动唤醒、压缩中或存在待处理审批/问答时不可分支，保持与服务端 409 校验一致；
+  // Codex 主会话允许在运行中从已结束历史回复分支（由消息动作栏按轮次终态控制）。
+  // ARCH-003 单源门禁：统一经 core/action-guards.js::canForkOrRewind 裁决，消除 0 调用死抽象。
+  const running = isAntigravity
+    ? (["active", "inProgress", "running", "waiting"].includes(statusType)
+      || Boolean(thread?.passiveActiveTurnId)
+      || hasInProgressTurn)
+    : false;
+  const compacting = isAntigravity
+    ? ["pending", "running", "unknown"].includes(thread?.compaction?.state)
+    : false;
+  const hasPendingRequests = isAntigravity
+    ? (Array.isArray(thread?.requests) && thread.requests.length > 0)
+    : false;
+  if (typeof actionGuards.canForkOrRewind === "function") {
+    return actionGuards.canForkOrRewind({
+      thread,
+      threadId: id || null,
+      connected: Boolean(connected),
+      readOnly: Boolean(session?.readOnly === true || thread?.readOnly === true),
+      creating: false,
+      hasThread: Boolean(id),
+      supportsFork: true,
+      hasForkTarget: true,
+      running,
+      compacting,
+      hasPendingRequests,
+      busySending: Boolean(busy),
+      busyStopping: Boolean(stopping),
+      pendingReceipt: Boolean(pending)
+    }).allowed;
+  }
+  return Boolean(connected && !busy && !stopping && !pending && !running && !compacting && !hasPendingRequests);
 }
 export function validForkResult(result, sourceId) {
   return result?.ok === true && result.status === "created" && result.sourceThreadId === sourceId

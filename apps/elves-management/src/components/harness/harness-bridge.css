@@ -1,9 +1,15 @@
-/* 代理管理器与 Harness 公共 UI 组件主题变量桥接层：
- * 公共组件样式本体由 vite.config.ts 从 assets/harness/style.css 实时提取（virtual:harness-ui-components.css），
- * 此处仅将代理管理器的浅/深色 HSL 令牌映射到 Harness 组件变量，并补充纯图标按钮与宿主容器适配。 */
+/* 代理管理器与 Harness 公共 UI 组件主题变量桥接层（ARCH-007）：
+ * 公共组件样式本体由 vite.config.ts 从 assets/harness/styles/shared-ui.css 唯一真源读取并包裹进
+ * Tailwind v4 对齐的 @layer components（virtual:harness-ui-components.css）；
+ * 本文件在同层 @layer components 尾部完成浅/深色 HSL 令牌映射、纯图标按钮与宿主容器适配，
+ * 避免压制 Tailwind @layer utilities 或反压共享组件专用焦点样式，仅指针模式全局焦点抑制置于未分层尾段。 */
 
+@layer theme, base, components, utilities;
+
+@layer components {
 :root,
 .dark {
+  --safe-area-top: 0px;
   --ui-font-family: Inter, "Segoe UI", "Microsoft YaHei", system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
   --ui-font-weight: 400;
   --radius-control: 8px;
@@ -31,6 +37,7 @@
   --menu-divider: hsl(var(--border));
   --text: hsl(var(--foreground));
   --text-secondary: color-mix(in srgb, hsl(var(--foreground)) 78%, hsl(var(--muted-foreground)));
+  /* 独立语义色（合法 <color>），专供 shared-ui.css 全部 color: var(--muted) 消费；代理管理器背景三元组已改用 --surface-muted。 */
   --muted: hsl(var(--muted-foreground));
   --focus-ring: hsl(var(--ring));
   --danger: hsl(var(--destructive));
@@ -88,6 +95,7 @@
   --menu-divider: hsl(var(--border));
   --text: hsl(var(--foreground));
   --text-secondary: color-mix(in srgb, hsl(var(--foreground)) 74%, hsl(var(--muted-foreground)));
+  /* 同上：浅色主题下 --muted 保持合法 <color>，与 @layer theme 的 --surface-muted 三元组解耦。 */
   --muted: hsl(var(--muted-foreground));
   --focus-ring: hsl(var(--ring));
   --danger: hsl(var(--destructive));
@@ -260,6 +268,7 @@ body.modal-open .screen {
   ):is(:focus, :focus-visible)
 ) {
   outline: none;
+}
 }
 
 /* 代理管理页指针模式下保留弹窗关闭后的真实 DOM 回焦顺序（DESIGN.md 86/112），

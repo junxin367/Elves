@@ -538,7 +538,7 @@
    统一引用 --motion-* 动效 Token（220ms 先快后慢微缩放轻落弹入 / 165ms 先慢后快微缩上收弹出）；
    使用独立 translate/scale 属性，保留 transform:translateX(-50%) 水平居中。 */
 #notice{
-  position:fixed;inset:auto;top:max(24px,calc(12px + var(--safe-area-top)));bottom:auto;left:50%;transform:translateX(-50%);
+  position:fixed;inset:auto;top:max(24px,calc(12px + var(--safe-area-top, 0px)));bottom:auto;left:50%;transform:translateX(-50%);
   margin:0;padding:12px 16px;border:1px solid var(--notice-border);border-radius:12px;
   max-width:calc(100% - 30px);max-height:var(--popup-max-height);overflow:auto;
   background:var(--notice-bg);color:var(--notice-text);font-size:0.85714rem;line-height:1.5;
@@ -554,5 +554,5 @@
   background:var(--notice-error-bg);color:var(--notice-error-text);
   border-color:var(--notice-error-border)
 }
-@media(max-width:760px){#notice{top:max(16px,calc(10px + var(--safe-area-top)));padding:8px 10px}}
+@media(max-width:760px){#notice{top:max(16px,calc(10px + var(--safe-area-top, 0px)));padding:8px 10px}}
 /* @harness-shared-ui:end notice */

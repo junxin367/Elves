@@ -833,17 +833,19 @@ export function localFileReferenceActions({ openFile, getThread = null, getThrea
       }
       return "file";
     })();
+    const isDirectoryTarget = fallbackKind === "directory" || capabilities?.kind === "directory";
     // 用户要求（UI-005）：按真实文件能力与场景隐藏不适用项，保持固定顺序；
+    // 目录链接禁止误放行「打开文件」或独立文件预览窗口；
     // 浏览器打开沿用 Android 内置/其他端系统默认浏览器，复制均不附加行号，旧会话/授权的操作不得借用当前身份。
     return buildFileContextMenuOptions({
       valid: owns(owner),
       path,
       kind: fallbackKind,
       capabilities,
-      canOpenFile: typeof openFile === "function",
+      canOpenFile: !isDirectoryTarget && typeof openFile === "function",
       onOpenFile: () => preview(path, line, owner),
       showIndependentWindow,
-      canOpenIndependentWindow: owns(owner) && !!resolvedPreview,
+      canOpenIndependentWindow: !isDirectoryTarget && owns(owner) && !!resolvedPreview,
       onOpenIndependentWindow: () => {
         const resolved = resolvePreviewTarget(path, line, owner);
         if (!resolved || !independentFileWindowSupported()) return;

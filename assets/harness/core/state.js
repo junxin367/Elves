@@ -127,19 +127,20 @@ export let sidebar = null;
 export function setSession(value) {
   session = value;
   const sessionRecord = /** @type {(SessionState & { serverVersion?: string, appVersion?: string, version?: string }) | null} */ (value);
+  // 清空会话（null）或切换到未携带版本字段的新会话时，必须显式清零旧 serverVersion/appVersion，防止跨会话残留过期版本号。
+  const nextServerVersion = typeof sessionRecord?.serverVersion === "string"
+    ? sessionRecord.serverVersion
+    : (typeof sessionRecord?.version === "string" ? sessionRecord.version : "");
+  const nextAppVersion = typeof sessionRecord?.appVersion === "string"
+    ? sessionRecord.appVersion
+    : "";
   /** @type {CoreRuntimeStatePatch} */
   const patch = {
     readOnly: Boolean(value?.readOnly === true || value?.device?.readOnly === true),
-    deviceId: typeof value?.device?.id === "string" ? value.device.id : ""
+    deviceId: typeof value?.device?.id === "string" ? value.device.id : "",
+    serverVersion: nextServerVersion,
+    appVersion: nextAppVersion
   };
-  if (typeof sessionRecord?.serverVersion === "string") {
-    patch.serverVersion = sessionRecord.serverVersion;
-  } else if (typeof sessionRecord?.version === "string") {
-    patch.serverVersion = sessionRecord.version;
-  }
-  if (typeof sessionRecord?.appVersion === "string") {
-    patch.appVersion = sessionRecord.appVersion;
-  }
   coreStateStore.patchState(patch, "setSession");
   return session;
 }
@@ -285,9 +286,36 @@ function createInitialCoreRuntimeState() {
 
 // ARCH-003 响应式核心运行时状态 Store：
 // 追踪连接态、传输层在线态、页面可见性、主导航路由、侧栏快照与版本信息，支持单调 revision 与细粒度切片订阅；
-// 全部模块级 setter（含 7 个既有 setXxx 与 setTransportConnected）均实时同步写入本 Store，保障单真相源。
+// 全部模块级 setter（含 7 个既有 setXxx 与 setTransportConnected）均实时同步写入本 Store，保障单真相源；
+// core/ 层严守零顶层 DOM 监听副作用边界，页面可见性与导航路由分别由 features/shell.js 与 features/main-navigation.js 经显式 setter 同步。
 /** @type {import("./store.js").Store<CoreRuntimeState>} */
 export const coreStateStore = createStore(createInitialCoreRuntimeState());
+
+/**
+ * 显式同步页面可见性至 coreStateStore。
+ *
+ * @param {boolean} value
+ * @param {unknown} [meta]
+ * @returns {boolean}
+ */
+export function setPageVisible(value, meta = "setPageVisible") {
+  const next = Boolean(value);
+  coreStateStore.patchState({ pageVisible: next }, meta);
+  return next;
+}
+
+/**
+ * 显式同步当前激活的主导航视图路由至 coreStateStore。
+ *
+ * @param {string} value
+ * @param {unknown} [meta]
+ * @returns {string}
+ */
+export function setActiveRoute(value, meta = "setActiveRoute") {
+  const next = typeof value === "string" && value.trim() ? value.trim() : "sessions";
+  coreStateStore.patchState({ activeRoute: next }, meta);
+  return next;
+}
 
 /**
  * 从当前模块级共享变量与 session 元信息采集核心状态镜像，确保通过旧单行 setter 写入后也能无损收敛到 Store。

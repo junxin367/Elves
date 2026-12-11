@@ -10,10 +10,12 @@ import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 
 import { withHarnessMocks } from "./harness-esm-loader.mjs";
+import { loadHarnessCss, parseCss } from "./harness-css-helper.mjs";
 import { createStore, shallowEqual } from "../assets/harness/core/store.js";
 import {
   ACTION_GUARD_CODES,
   SCHEDULE_MAX_WINDOW_MS,
+  buildComposerGuardSnapshot,
   canEditLastMessage,
   canForkOrRewind,
   canQueueMessage,
@@ -23,7 +25,9 @@ import {
   canSteerRunningTurn,
   canStopTurn,
   evaluateComposerGuards,
-  normalizeActionGuardSnapshot
+  normalizeActionGuardSnapshot,
+  resolveComposerBlockedState,
+  resolveInstanceEnabledFlag
 } from "../assets/harness/core/action-guards.js";
 import {
   buildComposerAddMenuOptions,
@@ -319,7 +323,7 @@ test("core/store：重入 setState/patchState/reset 通过 trampoline 严格按�
     { rev: 4, prev: 3, next: 0 }
   ]);
 
-  // 异常安全：监听器内重入 setState 后抛错，trampoline 队列与 notifying 锁必须复位，不得卡死后续写入
+  // 异常安全：监听器内重入 setState 后抛错，受控异常隔离必须继续派发队列中已提交的 n=2 并复位 notifying 锁，最后抛出原始异常
   const throwingStore = createStore({ n: 0 });
   const afterThrowLog = [];
   let shouldThrow = true;
@@ -334,7 +338,7 @@ test("core/store：重入 setState/patchState/reset 通过 trampoline 严格按�
   assert.throws(() => throwingStore.setState({ n: 1 }), /listener-boom/);
   assert.equal(throwingStore.getState().n, 2);
   throwingStore.setState({ n: 3 });
-  assert.deepEqual(afterThrowLog, [3], "抛错后 trampoline 锁释放，后续写入恢复正常通知");
+  assert.deepEqual(afterThrowLog, [2, 3], "受控异常隔离须继续派发队列中已提交的 n=2，并释放锁恢复后续写入通知");
 });
 
 test("core/store：subscribeSelector 在 fireImmediately 回调内重入 setState 后同步 prevSlice，不吞掉后续回切变更", () => {
@@ -382,6 +386,8 @@ test("core/action-guards：正常空闲态组合矩阵与 evaluateComposerGuards
     connected: true,
     hasThread: true,
     hasDraft: true,
+    isLastUserMessageEditable: true,
+    hasForkTarget: true,
     backend: "codex"
   };
   const evaluated = evaluateComposerGuards(snapshot);
@@ -548,7 +554,9 @@ test("core/action-guards：运行态、压缩态、未完成 /goal、无草稿�
     hasThread: true,
     backend: "codex",
     running: true,
-    hasDraft: true
+    hasDraft: true,
+    isLastUserMessageEditable: true,
+    hasForkTarget: true
   });
   assert.equal(runningCodex.send.allowed, true);
   assert.equal(runningCodex.queue.allowed, true);
@@ -614,7 +622,9 @@ test("core/action-guards：运行态、压缩态、未完成 /goal、无草稿�
     connected: true,
     hasThread: true,
     hasDraft: false,
-    running: false
+    running: false,
+    isLastUserMessageEditable: true,
+    hasForkTarget: true
   });
   assert.equal(emptyDraft.send.code, ACTION_GUARD_CODES.EMPTY_DRAFT);
   assert.equal(emptyDraft.queue.code, ACTION_GUARD_CODES.EMPTY_DRAFT);
@@ -995,7 +1005,19 @@ function makeMiniEl(tag = "div", className = "", text = "") {
         for (const n of names) if (n) cur.add(n);
         el.className = [...cur].join(" ");
       },
-      toggle() {},
+      remove(...names) {
+        const cur = new Set(String(el.className || "").split(/\s+/).filter(Boolean));
+        for (const n of names) cur.delete(n);
+        el.className = [...cur].join(" ");
+      },
+      toggle(name, force) {
+        const cur = new Set(String(el.className || "").split(/\s+/).filter(Boolean));
+        const shouldAdd = force === undefined ? !cur.has(name) : Boolean(force);
+        if (shouldAdd) cur.add(name);
+        else cur.delete(name);
+        el.className = [...cur].join(" ");
+        return shouldAdd;
+      },
       contains(name) { return String(el.className || "").split(/\s+/).includes(name); }
     },
     append(...nodes) { el.children.push(...nodes.filter(Boolean)); },
@@ -1008,6 +1030,7 @@ function makeMiniEl(tag = "div", className = "", text = "") {
     removeEventListener(type) { listeners.delete(type); },
     focus() {},
     closest() { return null; },
+    contains() { return false; },
     showModal() { el.open = true; },
     close() { el.open = false; listeners.get("close")?.(); },
     remove() { el.isConnected = false; }
@@ -3952,5 +3975,885 @@ test("[Fix Wave 3 · StructFix-2] 跨语言防漂移契约：list-state.js 与 s
         );
       }
     }
+  );
+});
+
+// ---------------------------------------------------------------------------
+// 11. Round 1 审查全量架构修复正负向回归（ARCH-003 / ARCH-005 / ARCH-007）
+// ---------------------------------------------------------------------------
+
+test("[R1-P0] related.js：collectStyleSheetCssText 递归展开 @import / @layer / @media、防循环与跨源兜底", async () => {
+  const noop = () => {};
+  const adoptedSheets = [];
+  const docBody = makeMiniEl("body");
+  const conversationEl = makeMiniEl("div", "conversation");
+  conversationEl.querySelectorAll = () => [];
+  conversationEl.cloneNode = () => {
+    const copy = makeMiniEl("div", "conversation");
+    copy.querySelectorAll = () => [];
+    copy.addEventListener = noop;
+    copy.removeEventListener = noop;
+    return copy;
+  };
+  const workspaceEl = makeMiniEl("div", "workspace related-session-view");
+  workspaceEl.querySelector = sel => (sel === ".conversation" ? conversationEl : null);
+  workspaceEl.cloneNode = () => {
+    const copy = makeMiniEl("div", "workspace related-session-view");
+    copy.removeAttribute = noop;
+    return copy;
+  };
+  const sharedChildSheet = {
+    cssRules: [
+      { cssText: ".ui-button { color: var(--text); }" }
+    ]
+  };
+  const layoutChildSheet = {
+    cssRules: [
+      { cssText: "@keyframes related-session-exit { from { opacity: 1; } to { opacity: 0; } }" },
+      { cssText: ".workspace.related-session-exiting > .conversation { animation: related-session-exit 165ms forwards; }" }
+    ]
+  };
+  const crossOriginSheet = {
+    get cssRules() {
+      throw new DOMException("SecurityError", "SecurityError");
+    }
+  };
+  const cycleSheet = { cssRules: [] };
+  const rootSheet = {
+    cssRules: [
+      { cssText: "@layer reset, tokens, base, components, layout, features, overrides;" },
+      { type: 3, href: "./styles/shared-ui.css", layerName: "components", styleSheet: sharedChildSheet, cssText: '@import "./styles/shared-ui.css" layer(components);' },
+      { type: 3, href: "./styles/layout.css", layerName: null, media: { mediaText: "screen" }, styleSheet: layoutChildSheet, cssText: '@import "./styles/layout.css" screen;' },
+      { type: 3, href: "https://cdn.example.com/x.css", layerName: null, styleSheet: crossOriginSheet, cssText: '@import "https://cdn.example.com/x.css";' },
+      { type: 3, href: "./cycle.css", layerName: "", styleSheet: cycleSheet, cssText: '@import "./cycle.css" layer;' }
+    ]
+  };
+  cycleSheet.cssRules.push(
+    { type: 3, href: "./style.css", layerName: null, styleSheet: rootSheet },
+    { cssText: ".anon-rule { display: block; }" }
+  );
+
+  class MockCSSStyleSheet {
+    replaceSync(text) {
+      this.replacedText = text;
+    }
+  }
+  class MockShadowRoot {}
+  MockShadowRoot.prototype.adoptedStyleSheets = [];
+
+  const mockDocument = {
+    hidden: false,
+    documentElement: { dataset: { theme: "dark" } },
+    body: docBody,
+    querySelector: sel => {
+      if (sel === ".workspace") return workspaceEl;
+      if (sel === 'link[rel="stylesheet"][href$="/style.css"]') return { sheet: rootSheet };
+      return null;
+    }
+  };
+
+  await withHarnessMocks(
+    {
+      "platform.js": { isAndroidContainer: () => false },
+      "ui/button.js": { createButton: () => makeMiniEl("button") },
+      "ui/dialog.js": { confirmAction: async () => true },
+      "ui/dom.js": {
+        $: sel => mockDocument.querySelector(sel),
+        element: (tag, cls, text) => {
+          const el = makeMiniEl(tag, cls, text);
+          el.attachShadow = () => {
+            const shadow = {
+              set adoptedStyleSheets(sheets) { adoptedSheets.push(...sheets); },
+              append() {}
+            };
+            return shadow;
+          };
+          return el;
+        }
+      },
+      "ui/icons.js": { icon: () => makeMiniEl("span") },
+      "ui/motion.js": { MOTION_EXIT_FALLBACK_MS: 205 },
+      "ui/mobile-screen.js": {
+        acquireWorkspaceInertLock: noop,
+        clearMobileScreenRoutes: s => s,
+        enterMobileScreen: noop,
+        exitMobileScreen: noop,
+        hasTopModalOrPopup: () => false,
+        releaseWorkspaceInertLock: noop,
+        trapMobileScreenTabFocus: noop
+      },
+      "ui/notice.js": { notice: noop },
+      "ui/popup.js": { closePopup: noop },
+      "core/actions.js": {
+        closeComposerMenus: noop,
+        mutate: async () => ({}),
+        reloadThread: async () => ({}),
+        renderMessages: noop,
+        renderSidebar: noop,
+        retryConnectionRecovery: noop,
+        selectThread: async () => {},
+        showWelcome: noop,
+        updateComposer: noop
+      },
+      "core/pane-registry.js": {
+        conversationPaneFromNode: () => null,
+        getMainConversationPane: () => null,
+        getMainPaneRef: () => null,
+        readMainSessionState: () => ({ selectedId: "t1", thread: null, creating: false, selectionVersion: 1 })
+      },
+      "core/state.js": { connected: true, pageLeaving: false, session: null, sidebar: null },
+      "core/stores.js": { readCache: { remove: async () => {} }, transcriptCache: { remove: noop } },
+      "core/util.js": { randomId: () => "id-1" },
+      "features/api.js": { api: async () => ({}), operationErrorState: () => "failed", receiptResultState: () => "ok" },
+      "features/composer/model-choice.js": { currentEffort: () => "", currentModelId: () => "" },
+      "features/composer/options-state.js": { permissionWrites: new Map() },
+      "features/composer/send-state.js": { pendingFeedbackReady: () => false },
+      "features/conversation/live-store.js": { removeLiveThreadStore: noop },
+      "features/conversation/selection-state.js": {
+        relatedSelectionVersion: 0,
+        setRelatedReturnTranscript: noop,
+        setRelatedSelectionVersion: noop,
+        setSuppressAutomaticNewChat: noop,
+        syncThreadHash: noop
+      },
+      "features/messages/user-content.js": { markVisibleThreadRead: async () => {} },
+      "features/session/capabilities.js": {
+        antigravityThreadId: () => false,
+        normalizeRelatedView: () => null,
+        privateInputScope: () => "scope",
+        sideThreadsEnabled: () => false,
+        subagentsEnabled: () => false,
+        threadOwnedElsewhere: () => false,
+        threadReadOnly: () => false,
+        validRelatedThreadId: () => true
+      },
+      "features/session/related-state.js": {
+        conversationHistoryPosition: () => 0,
+        persistRelatedOperations: noop,
+        relatedBackPending: false,
+        relatedExitTransition: null,
+        relatedHistoryKey: "k",
+        relatedNavigationOwner: "o",
+        relatedOperationKey: () => "",
+        relatedOperationStorageKey: "op",
+        relatedOperationTimer: null,
+        relatedSessionCheckTimer: null,
+        relatedSessionView: null,
+        relatedThreadOperations: new Map(),
+        relatedThreadViews: new Map(),
+        restoringTransientHistory: null,
+        sessionMenuIsOpen: () => false,
+        setRelatedBackPending: noop,
+        setRelatedExitTransition: noop,
+        setRelatedOperationTimer: noop,
+        setRelatedSessionCheckTimer: noop,
+        setRelatedSessionView: noop,
+        setRestoringTransientHistory: noop,
+        setSideCreationView: noop,
+        setTransientHistoryView: noop,
+        sideCreationHistoryKey: "sk",
+        sideCreationView: null,
+        stopRelatedSessionTimers: noop,
+        syncSideThreadUnread: noop,
+        threadSideCapabilities: new Map(),
+        threadSubagentCapabilities: new Map(),
+        transientHistoryView: null
+      },
+      "features/session/side-panel.js": { syncSideThreadPresence: noop },
+      "features/session/thread-cache.js": {
+        discardPersistentThreadDisplay: noop,
+        readScope: null,
+        threadDisplayKey: id => id,
+        threadDisplays: new Map()
+      },
+      "features/session/thread-display.js": { syncRelatedModelDisplay: noop },
+      "features/shell-state.js": {
+        sessionMenu: null,
+        sessionTools: null,
+        setSessionMenu: noop,
+        syncRelatedSidebarLayout: noop
+      },
+      "features/sidebar/actions.js": { filterSideThreadSidebar: () => false },
+      "features/sidebar/list-state.js": {
+        applySidebarThreadOwnership: () => false,
+        markSidebarThreadReadLocally: noop,
+        sidebarReadRefreshSuppressions: new Set()
+      }
+    },
+    async loader => {
+      const relatedMod = await loader.importModule("features/session/related.js");
+      const collected = relatedMod.collectStyleSheetCssText(rootSheet);
+      assert.match(collected, /@layer reset, tokens, base, components, layout, features, overrides;/);
+      assert.match(collected, /@layer components \{\n\.ui-button \{ color: var\(--text\); \}\n\}/);
+      assert.match(collected, /@media screen \{\n@keyframes related-session-exit/);
+      assert.match(collected, /@layer \{\n\.anon-rule \{ display: block; \}\n\}/);
+      assert.doesNotMatch(collected, /@import\b/, "递归展开后不得残留任何会被 replaceSync 丢弃的 @import");
+
+      const transition = relatedMod.prepareRelatedSessionExit();
+      assert.ok(transition, "存在有效展开规则时必须成功创建退场过渡快照");
+      assert.equal(adoptedSheets.length, 1);
+      assert.match(adoptedSheets[0].replacedText, /@keyframes related-session-exit/);
+      assert.doesNotMatch(adoptedSheets[0].replacedText, /@import\b/);
+      clearTimeout(transition.timer);
+    },
+    {
+      globals: {
+        document: mockDocument,
+        matchMedia: () => ({ matches: false }),
+        getComputedStyle: () => ({ transform: "none", opacity: "1" }),
+        CSSStyleSheet: MockCSSStyleSheet,
+        ShadowRoot: MockShadowRoot,
+        HTMLInputElement: class {},
+        HTMLTextAreaElement: class {},
+        HTMLSelectElement: class {}
+      }
+    }
+  );
+});
+
+test("[R1-P1] ARCH-007：#notice 安全区回退与代理管理器 Tailwind v4 @layer components 对齐", async () => {
+  const css = loadHarnessCss();
+  const desktopTop = css.getDeclarationValue("#notice", "top", { media: null });
+  const mobileTop = css.getDeclarationValue("#notice", "top", { media: "(max-width: 760px)" });
+  assert.equal(desktopTop, "max(24px,calc(12px + var(--safe-area-top, 0px)))");
+  assert.equal(mobileTop, "max(16px,calc(10px + var(--safe-area-top, 0px)))");
+
+  const repoRoot = resolve(import.meta.dirname, "..");
+  const viteConfigSrc = await readFile(resolve(repoRoot, "apps/elves-management/vite.config.ts"), "utf8");
+  assert.match(viteConfigSrc, /@layer theme, base, components, utilities;\\n@layer components \{/);
+
+  const mgmtStylesSrc = await readFile(resolve(repoRoot, "apps/elves-management/src/styles.css"), "utf8");
+  const mgmtStylesParsed = parseCss(mgmtStylesSrc, { source: "apps/elves-management/src/styles.css" });
+  const firstLayer = mgmtStylesParsed.getAtRules("layer")[0];
+  assert.equal(firstLayer?.prelude, "theme, base, components, utilities");
+
+  const bridgeSrc = await readFile(resolve(repoRoot, "apps/elves-management/src/components/harness/harness-bridge.css"), "utf8");
+  assert.doesNotMatch(bridgeSrc, /assets\/harness\/style\.css/, "harness-bridge.css 须清理指向旧 style.css 的过期注释");
+  assert.match(bridgeSrc, /assets\/harness\/styles\/shared-ui\.css/);
+  assert.match(bridgeSrc, /@layer components\s*\{/);
+  assert.match(bridgeSrc, /--safe-area-top:\s*0px/);
+});
+
+test("[R1-P1] ARCH-003：action-guards 残缺快照收紧、editingQueued/pendingRequests 补齐与 resolveComposerBlockedState 单源一致", () => {
+  // 1) 残缺空快照不再偏乐观
+  const emptySnap = normalizeActionGuardSnapshot({});
+  assert.equal(emptySnap.hasThread, false);
+  assert.equal(emptySnap.isLastUserMessageEditable, false);
+  assert.equal(emptySnap.hasForkTarget, false);
+  assert.equal(canSendMessage({}).code, ACTION_GUARD_CODES.THREAD_NOT_LOADED);
+  assert.equal(canEditLastMessage({ hasThread: true }).code, ACTION_GUARD_CODES.NOT_EDITABLE);
+  assert.equal(canForkOrRewind({ hasThread: true }).code, ACTION_GUARD_CODES.FORK_TARGET_MISSING);
+
+  // 2) checkSendMessage 补齐 editingQueued 与 claudeModelsReady 拦截
+  assert.equal(
+    canSendMessage({ hasThread: true, hasDraft: true, editingQueued: true }).code,
+    ACTION_GUARD_CODES.EDITING
+  );
+  assert.equal(
+    canSendMessage({ hasThread: true, hasDraft: true, backend: "claude", claudeModelsReady: false }).code,
+    ACTION_GUARD_CODES.CLAUDE_MODELS_LOADING
+  );
+
+  // 3) checkForkOrRewind 补齐 hasPendingRequests 与 editingMessage/editingQueued 拦截
+  assert.equal(
+    canForkOrRewind({ hasThread: true, hasForkTarget: true, hasPendingRequests: true }).code,
+    ACTION_GUARD_CODES.PENDING_REQUESTS
+  );
+  assert.equal(
+    canForkOrRewind({ hasThread: true, hasForkTarget: true, editingMessage: true }).code,
+    ACTION_GUARD_CODES.EDITING
+  );
+  assert.equal(
+    canForkOrRewind({ hasThread: true, hasForkTarget: true, editingQueued: true }).code,
+    ACTION_GUARD_CODES.EDITING
+  );
+
+  // 4) resolveInstanceEnabledFlag 与 buildComposerGuardSnapshot 三态一致
+  assert.equal(resolveInstanceEnabledFlag("", () => false), true);
+  assert.equal(resolveInstanceEnabledFlag("codex:local", () => undefined), true);
+  assert.equal(resolveInstanceEnabledFlag("codex:local", () => true), true);
+  assert.equal(resolveInstanceEnabledFlag("codex:local", () => false), false);
+  const built = buildComposerGuardSnapshot({ thread: { id: "t-1", quotaLimited: true }, hasDraft: true });
+  assert.equal(built.hasThread, true);
+  assert.equal(built.quotaLimited, true);
+
+  // 5) resolveComposerBlockedState 与 canSendMessage 同源
+  const claudeBlocked = resolveComposerBlockedState({
+    hasThread: true,
+    hasDraft: true,
+    backend: "claude",
+    claudeModelsReady: false
+  });
+  assert.equal(claudeBlocked.blockedBy, "claude-models");
+  assert.equal(claudeBlocked.disabled, true);
+
+  const quotaBlocked = resolveComposerBlockedState({
+    hasThread: true,
+    hasDraft: true,
+    quotaLimited: true
+  });
+  assert.equal(quotaBlocked.blockedBy, "quota-limited");
+  assert.equal(quotaBlocked.disabled, true);
+
+  const queuedEditReady = resolveComposerBlockedState(
+    { hasThread: true, hasDraft: true, editingQueued: true, compacting: true },
+    { allowQueuedEditSubmit: true }
+  );
+  assert.equal(queuedEditReady.blockedBy, "ready");
+  assert.equal(queuedEditReady.disabled, false);
+
+  const queuedEditOffline = resolveComposerBlockedState(
+    { hasThread: true, hasDraft: true, editingQueued: true, connected: false },
+    { allowQueuedEditSubmit: true }
+  );
+  assert.equal(queuedEditOffline.blockedBy, "offline");
+  assert.equal(queuedEditOffline.disabled, true);
+});
+
+test("[R1-P1] session-send-controller：真实 quotaLimited 拦截即时发送且放行定时发送，队列编辑态禁止跳过断线/只读门禁", async () => {
+  const notices = [];
+  let isConnected = true;
+  let readOnlyFlag = false;
+  let queuedEditSubmits = 0;
+  let activeQueuedEdit = null;
+  let selectedScheduledAt = null;
+  const submitted = [];
+  const thread = {
+    id: "t-quota-1",
+    backend: "antigravity",
+    quotaLimited: true,
+    status: { type: "idle" },
+    capabilities: { queue: true, supportsSteering: false, goalComposer: true }
+  };
+  const promptEl = makeMiniEl("div", "prompt-editor");
+  promptEl.value = "发送测试";
+  promptEl.setRangeText = () => {};
+
+  await withHarnessMocks(
+    {
+      "channels.js": { validateRemoteReceipt: r => r },
+      "diagnostics.js": { recordDiagnostic() {} },
+      "permissions.js": { permissionModeKnown: () => false },
+      "platform.js": { isAndroidContainer: () => false },
+      "recovery-store.js": { recoveryStorageMessage: () => "" },
+      "core/actions.js": {
+        applyQueuedSendResult: () => false,
+        closeComposerMenus() {},
+        loadModels: async () => [],
+        loadSidebar: async () => {},
+        mutate: async (action, payload) => {
+          submitted.push({ action, payload });
+          return { ok: true, threadId: payload.threadId };
+        },
+        resolvePending: async () => {},
+        selectThread: async () => {}
+      },
+      "core/lazy-page.js": { loadDeferredModule: async () => ({}) },
+      "core/pane-registry.js": {
+        readMainSessionState: () => ({ selectedId: thread.id, thread, creating: false, selectionToken: "tok" })
+      },
+      "core/stores.js": { recoveryStore: { put: async () => {}, remove: async () => {} } },
+      "core/util.js": { randomId: () => "rid-q" },
+      "ui/dom.js": {
+        $: () => null,
+        element: (tag, cls, text) => makeMiniEl(tag, cls, text),
+        button: (text, _label, _action, cls) => makeMiniEl("button", cls, text)
+      },
+      "ui/dialog.js": { confirmAction: async () => true },
+      "ui/notice.js": { notice: (msg, err) => notices.push({ msg, err }) },
+      "ui/tooltip.js": { composerTooltips: { clearContent() {}, update() {} } },
+      "features/api.js": { api: async () => ({ ok: true }) },
+      "features/conversation/compaction.js": {
+        compactContextForThread: async () => {},
+        compactionInProgress: () => false,
+        compactionLocked: () => false,
+        compactionModelChoice: () => null,
+        compactionQueueSendReason: () => "",
+        currentCompaction: () => null
+      },
+      "features/conversation/history-state.js": { clearThreadInlineError() {}, setThreadInlineError() {} },
+      "features/conversation/pending-state.js": { pending: null, reportMutationError() {} },
+      "features/conversation/pending-store.js": { savePending() {} },
+      "features/conversation/receipt-context.js": {
+        beginReceiptActivity: () => () => {},
+        captureReceiptOwner: payload => ({ payload }),
+        receiptActivityForPayload: () => null,
+        receiptActivityForThread: () => null,
+        receiptInView: () => false,
+        receiptNotice: (_owner, msg, err) => notices.push({ msg, err: Boolean(err) }),
+        receiptOwnerKey: p => JSON.stringify(p)
+      },
+      "features/conversation/receipt-registry.js": {
+        receiptById: () => null,
+        receiptForPayload: () => null,
+        retryReceipt() {}
+      },
+      "features/conversation/session-model.js": { isVersionedQueueSnapshot: () => false },
+      "features/conversation/stream-pacer.js": { flushStreamPacer() {} },
+      "features/conversation/turn-error.js": { isRetryableTurnError: () => false },
+      "features/goal/composer.js": { antigravityUnsupportedGoalControl: () => "", goalComposerReason: () => "" },
+      "features/goal/composer-submission.js": { applyGoalComposerReceipt: async () => {} },
+      "features/goal/state.js": { goalComposerRecoveries: new Map() },
+      "features/messages/message-edit.js": { editingMessage: null, setEditingMessage() {} },
+      "features/messages/user-content.js": { messageCopyText: () => "" },
+      "features/queue/queue.js": { isQueuedSendResult: () => false },
+      "features/queue/queued-edit.js": {
+        submitQueuedMessageEdit: async () => { queuedEditSubmits += 1; return true; }
+      },
+      "features/queue/sent-display.js": { confirmSendDisplay() {}, finishSendDisplay() {}, rememberSendDisplay: () => null },
+      "features/queue/state.js": {
+        get editingQueuedMessage() { return activeQueuedEdit; },
+        getPaneEditingQueuedMessage: () => activeQueuedEdit,
+        queuedEdits: new Map()
+      },
+      "features/session/action-capabilities.js": { antigravityCommandSupported: () => true, claudeCommandSupported: () => true },
+      "features/session/capabilities.js": {
+        backendCapability: () => true,
+        backendConnected: () => isConnected,
+        claudeNativeQueue: () => true,
+        privateInputScope: () => "scope-q",
+        threadReadOnly: () => readOnlyFlag
+      },
+      "features/session/instances.js": {
+        conversationInstanceId: () => "antigravity:local",
+        sessionInstanceEnabled: () => true
+      },
+      "features/session/thread-cache.js": { currentThreadDisplay: () => null },
+      "features/session/thread-display.js": { rememberThreadDisplay() {} },
+      "features/settings/shared-state.js": { sharedSettingsState: { settings: { sessionSendMode: "queue" } } },
+      "features/sidebar/deletion-state.js": { threadDeleted: () => false, threadDeletionLocked: () => false },
+      "features/composer/creation-state.js": { codexCreationDefaultsState: null, creationProject: "" },
+      "features/composer/draft-restore.js": { recoverFailedInput: async () => {} },
+      "features/composer/drafts.js": {
+        deleteDraft() {},
+        failedInputRecoveries: new Map(),
+        inputDraftEmpty: () => false,
+        isNewDraftKey: () => false,
+        matchingDraft: () => false,
+        newDraftKey: () => "$new",
+        persistInputDraft: async () => {},
+        persistQueuedEditDraft: async () => {},
+        persistQueuedEdits() {},
+        persistSmallInputRecoveries() {},
+        queueAnchorDrafts: new Map(),
+        recoveryGeneration: 0,
+        rememberQueuedMessageEdit() {},
+        sameQueueInsertBeforeIds: () => true,
+        scheduledMessageDrafts: new Map(),
+        storeDraft() {},
+        storedDraft: () => null,
+        submittedDrafts: new WeakMap()
+      },
+      "features/composer/input-content.js": {
+        composerInputContent: draft => ({ prompt: draft.text, images: [], files: [], quotes: [], composerDraft: draft })
+      },
+      "features/composer/metrics.js": { tokenCount: () => "0" },
+      "features/composer/model-catalog.js": {
+        modelContext: () => ({}),
+        modelForId: () => null,
+        readModelCatalogForInstance: () => ({ models: [], defaults: {}, loadedAt: Date.now(), error: "" }),
+        rememberRemoteFastPreference() {}
+      },
+      "features/composer/new-chat-settings.js": {
+        codexCreationDefaultsKey: () => "",
+        loadCodexCreationDefaults: async () => ({}),
+        newAntigravityPermissionMode: () => "default",
+        newChatPreferenceScope: () => "",
+        newClaudePermissionMode: () => "configured",
+        newCodexPermissionMode: () => "default",
+        rememberedNewChatModel: () => null,
+        rememberedNewChatSettings: () => null,
+        selectCreatedThread: async () => {}
+      },
+      "features/composer/options-state.js": {
+        draftPermissionBackends: new Map(),
+        draftPermissionChoices: new Map(),
+        getModelSettingsVersion: () => 0,
+        instancePermissionCatalogs: new Map(),
+        modelDefaults: {},
+        modelLoadError: "",
+        modelSettingsVersion: 0,
+        models: [],
+        modelsLoadedAt: 1,
+        remoteFastWrites: new Map(),
+        remoteFastWriting: null,
+        selectedDraftFast: false,
+        setRemoteFastState() {},
+        setRemoteFastWriting() {},
+        setSelectedDraftFast() {}
+      },
+      "features/composer/permissions.js": { loadInstancePermissionCatalog: async () => {} },
+      "features/composer/prompt-editor.js": {
+        composerPrompt: text => text,
+        focusPromptEditor() {},
+        promptPlainText: el => el?.value || "",
+        resizeEditorInput() {},
+        sameSkills: () => true,
+        syncSelectedSkillsFromPrompt() {},
+        writePromptContent() {}
+      },
+      "features/composer/prompt-optimization-state.js": {
+        cancelPromptOptimizationForScope() {},
+        clampPromptOptimizationFileMentions: x => x,
+        clampPromptOptimizationInlineQuotes: x => x,
+        clampPromptOptimizationSkills: x => x,
+        normalizePromptOptimizationText: x => x,
+        promptOptimizationHosts: new Set(),
+        promptOptimizationScopeKey: () => "",
+        promptOptimizationSignature: () => "",
+        promptOptimizations: new Map(),
+        prunePromptOptimizations() {},
+        registerPromptOptimizationHost: () => () => {}
+      },
+      "features/composer/scheduled-message.js": {
+        reloadScheduledMessages: async () => {},
+        submitScheduledMessage: async payload => {
+          submitted.push({ action: "createScheduledMessage", payload });
+          return { ok: true };
+        }
+      },
+      "features/composer/scheduled-state.js": { scheduledTimeLabel: () => "今天 17:06" },
+      "features/composer/send-state.js": {
+        claudeGiveUpDelayMs: 180_000,
+        pendingFeedbackReady: () => false,
+        prepareClaudeProjectCreation: async () => true,
+        sendSyncSatisfied: () => true
+      },
+      "features/composer/send-timing.js": { beginSendTiming: () => null },
+      "features/composer/skill-catalog.js": { catalogUsable: () => true }
+    },
+    async loader => {
+      const stateMod = await loader.importModule("core/state.js");
+      stateMod.setConnected(true);
+      stateMod.setSession({
+        device: { id: "dev-q" },
+        readOnly: false,
+        capabilities: { scheduledMessages: true, sessionSendMode: true, queueSendRecovery: true }
+      });
+      const { createSessionSendController } = await loader.importModule("features/composer/session-send-controller.js");
+      const state = {
+        selectedSkills: [],
+        selectedFileMentions: [],
+        selectedInlineQuotes: [],
+        quotedReferences: [],
+        selectedGoal: null,
+        get selectedScheduledAt() { return selectedScheduledAt; },
+        set selectedScheduledAt(v) { selectedScheduledAt = v; },
+        sending: false,
+        stopping: false,
+        sendingPayload: null,
+        sendingSubmission: null,
+        selectedModel: "",
+        selectedEffort: "",
+        modelChoiceVersion: 0
+      };
+      let activeThreadRunning = false;
+      const ctrl = createSessionSendController({
+        pane: {
+          primaryMain: true,
+          bindingEpoch: 1,
+          state: { thread, turns: new Map(), bindingToken: "tok", goalVersion: 0 },
+          isActiveThread: () => activeThreadRunning,
+          reloadThread: async () => {},
+          scheduleMessages() {}
+        },
+        capabilities: { queuedEdit: true, allowEdit: true, allowCreating: false },
+        getThreadId: () => thread.id,
+        isCreating: () => false,
+        getOwnerScope: () => "scope-q",
+        getDraftKey: () => thread.id,
+        dom: {
+          prompt: promptEl,
+          optimizeBtn: makeMiniEl("button"),
+          fastBtn: makeMiniEl("button"),
+          ownershipRetryBtn: makeMiniEl("button"),
+          ownershipReleaseBtn: makeMiniEl("button"),
+          permissionsBtn: makeMiniEl("button"),
+          projectSelect: null
+        },
+        state,
+        attachments: {
+          snapshot: () => [],
+          hasAttachments: () => false,
+          isLoading: () => false,
+          imagesPayload: () => [],
+          localInputsPayload: () => [],
+          stagedImageConversionNote: () => "",
+          clear() {},
+          setAttachments() {}
+        },
+        isDisposed: () => false,
+        isScopeValid: () => true,
+        isReadOnly: () => readOnlyFlag,
+        activeThread: () => thread,
+        activePaneBackend: () => "antigravity",
+        activePaneInstanceId: () => "antigravity:local",
+        effectiveModelId: () => "m1",
+        effectiveEffort: () => "",
+        canTakeFocus: () => false,
+        updateComposer() {},
+        renderPendingArea() {},
+        loadScheduledMessages() {}
+      });
+
+      // 1) quotaLimited=true 下普通即时发送必须被拦截并提示额度受限，不发请求
+      await ctrl.sendMessage();
+      assert.equal(submitted.length, 0);
+      assert.match(notices.at(-1)?.msg || "", /额度受限/);
+
+      // 2) quotaLimited=true + 合法未来定时时间：放行提交定时消息
+      notices.length = 0;
+      selectedScheduledAt = Date.now() + 20 * 60_000;
+      await ctrl.sendMessage();
+      assert.equal(submitted.length, 1);
+      assert.equal(submitted[0].action, "createScheduledMessage");
+
+      // 3) 队列编辑态断线/只读不得无条件短路调用 submitQueuedMessageEdit
+      selectedScheduledAt = null;
+      activeQueuedEdit = { state: "editing", threadId: thread.id, editId: "qe-1" };
+      isConnected = false;
+      stateMod.setConnected(false);
+      await ctrl.sendMessage();
+      assert.equal(queuedEditSubmits, 0, "断线时队列编辑不得绕过门禁提交");
+
+      isConnected = true;
+      stateMod.setConnected(true);
+      readOnlyFlag = true;
+      await ctrl.sendMessage();
+      assert.equal(queuedEditSubmits, 0, "只读时队列编辑不得绕过门禁提交");
+
+      readOnlyFlag = false;
+      await ctrl.sendMessage();
+      assert.equal(queuedEditSubmits, 1, "在线可写时队列编辑应正常放行提交");
+
+      // 4) ARCH-003 排队入队终审路径真实接入 canQueueMessage：
+      //    运行中显式 sendMode="queue" 且 capabilities.queue=false 时必须拦截；capabilities.queue=true 时放行并携带 sendMode="queue"。
+      activeQueuedEdit = null;
+      notices.length = 0;
+      submitted.length = 0;
+      thread.quotaLimited = false;
+      thread.capabilities = { queue: false, supportsSteering: true };
+      activeThreadRunning = true;
+      await ctrl.sendMessage();
+      assert.equal(submitted.length, 0, "运行中显式入队但会话不支持队列时必须被 canQueueMessage 拦截");
+      assert.match(notices.at(-1)?.msg || "", /暂不支持消息排队/);
+
+      thread.capabilities = { queue: true, supportsSteering: true };
+      await ctrl.sendMessage();
+      assert.equal(submitted.length, 1, "运行中会话支持队列时 canQueueMessage 放行并派发入队消息");
+      assert.equal(submitted[0].action, "send");
+      assert.equal(submitted[0].payload?.sendMode, "queue");
+      ctrl.dispose();
+    },
+    { globals: { document: { hidden: false } } }
+  );
+});
+
+test("[R1-P1] core/state.js：零顶层 DOM 监听副作用、setSession 清空旧版本与 main-navigation 真实同步 activeRoute", async () => {
+  const docListeners = new Map();
+  const mockDoc = {
+    hidden: false,
+    documentElement: { dataset: {} },
+    activeElement: null,
+    addEventListener(type, fn) {
+      if (!docListeners.has(type)) docListeners.set(type, []);
+      docListeners.get(type).push(fn);
+    },
+    removeEventListener(type, fn) {
+      const list = docListeners.get(type);
+      if (!list) return;
+      const idx = list.indexOf(fn);
+      if (idx >= 0) list.splice(idx, 1);
+    }
+  };
+  const noop = () => {};
+  await withHarnessMocks(
+    {
+      "ui/dom.js": {
+        $: () => null,
+        element: (tag, cls, text) => makeMiniEl(tag, cls, text),
+        button: (text, _label, action, cls) => Object.assign(makeMiniEl("button", cls, text), { onclick: action })
+      },
+      "ui/icons.js": { icon: name => makeMiniEl("span", `icon-${name}`) },
+      "ui/motion.js": { MOTION_ENTER_FALLBACK_MS: 280, waitForMotionEnd: () => ({ cancel: noop }) },
+      "ui/popup.js": { closePopup: noop, openPopup: noop, togglePopup: noop },
+      "diagnostics.js": { recordDiagnostic: noop },
+      "core/lazy-page.js": { loadDeferredModule: async () => ({ mountDesktopUpdateControl: () => noop }) },
+      "platform.js": { isAndroidContainer: () => false },
+      "features/approval-deck.js": {
+        cancelAllQuestionAutoAdvance: noop,
+        closeAllApprovalDeckOverlays: noop,
+        restoreAllComposerFocusApprovalDecks: noop
+      }
+    },
+    async loader => {
+      const stateMod = await loader.importModule("core/state.js");
+      assert.equal(docListeners.size, 0, "core/state.js 模块导入时严禁挂接顶层 document 事件监听");
+
+      stateMod.setSession({
+        transport: "desktop",
+        device: { id: "dev-v1" },
+        serverVersion: "1.2.3",
+        appVersion: "1.2.3-web",
+        capabilities: { desktopRemoteAccess: true }
+      });
+      assert.equal(stateMod.getCoreState().serverVersion, "1.2.3");
+      assert.equal(stateMod.getCoreState().appVersion, "1.2.3-web");
+
+      // 清空会话必须清除旧版本号
+      stateMod.setSession(null);
+      assert.equal(stateMod.getCoreState().deviceId, "");
+      assert.equal(stateMod.getCoreState().serverVersion, "");
+      assert.equal(stateMod.getCoreState().appVersion, "");
+
+      // 切到未携带版本的新会话同样清除旧版本号
+      stateMod.setSession({ device: { id: "dev-v2" }, serverVersion: "2.0.0", appVersion: "2.0.0-web" });
+      stateMod.setSession({ transport: "desktop", device: { id: "dev-v3" }, capabilities: { desktopRemoteAccess: true } });
+      assert.equal(stateMod.getCoreState().deviceId, "dev-v3");
+      assert.equal(stateMod.getCoreState().serverVersion, "");
+      assert.equal(stateMod.getCoreState().appVersion, "");
+
+      // 显式 setPageVisible 与 setActiveRoute 真实同步
+      assert.equal(stateMod.getCoreState().pageVisible, true);
+      assert.equal(stateMod.setPageVisible(false, "visibilitychange"), false);
+      assert.equal(stateMod.getCoreState().pageVisible, false);
+      assert.equal(stateMod.setPageVisible(true, "visibilitychange"), true);
+      assert.equal(stateMod.getCoreState().pageVisible, true);
+
+      // 真实挂载 features/main-navigation.js 并切页，验证 activeRoute 随视图切换实时同步
+      const navMod = await loader.importModule("features/main-navigation.js");
+      const sidebar = makeMiniEl("aside");
+      const workspace = makeMiniEl("div", "workspace");
+      workspace.querySelector = sel => (sel === "#session-sidebar" ? sidebar : null);
+      workspace.before = noop;
+      const mounted = navMod.mountMainNavigation({
+        workspace,
+        openSettings: () => noop,
+        openScheduledTasks: () => noop,
+        openRemoteAccess: () => noop,
+        logout: noop,
+        onConversationVisibility: noop
+      });
+      assert.equal(stateMod.getCoreState().activeRoute, "conversation");
+      assert.equal(mounted.choose("scheduled"), true);
+      assert.equal(stateMod.getCoreState().activeRoute, "scheduled");
+      assert.equal(mounted.choose("remoteAccess"), true);
+      assert.equal(stateMod.getCoreState().activeRoute, "remoteAccess");
+      assert.equal(mounted.choose("settings"), true);
+      assert.equal(stateMod.getCoreState().activeRoute, "settings");
+      assert.equal(mounted.choose("conversation"), true);
+      assert.equal(stateMod.getCoreState().activeRoute, "conversation");
+      navMod.disposeMainNavigation();
+    },
+    {
+      globals: {
+        document: mockDoc,
+        window: { addEventListener: noop, removeEventListener: noop },
+        __ELVES_CLIENT__: { open: noop },
+        matchMedia: () => ({ matches: false, addEventListener: noop, removeEventListener: noop })
+      }
+    }
+  );
+});
+
+test("[R1-P2] core/store.js：多订阅者异常隔离保留剩余派发与 AggregateError，batch 抛错通知异常不静默吞错", () => {
+  // 1) L1 抛错不得阻塞 L2 收到 rev 1 和队列里的 rev 2
+  const store = createStore({ n: 0 });
+  const l2Events = [];
+  store.subscribe((next) => {
+    if (next.n === 1) {
+      store.setState({ n: 2 });
+      throw new Error("l1-boom");
+    }
+  });
+  store.subscribe((next) => {
+    l2Events.push(next.n);
+  });
+  assert.throws(() => store.setState({ n: 1 }), /l1-boom/);
+  assert.deepEqual(l2Events, [1, 2], "L1 抛错后 L2 仍须完整收到本轮 rev 1 与已入队的 rev 2");
+
+  // 2) 多订阅者同轮抛错统一抛出 AggregateError
+  const multiErrStore = createStore({ v: 0 });
+  const l3Calls = [];
+  multiErrStore.subscribe(() => { throw new Error("err-a"); });
+  multiErrStore.subscribe(() => { throw new Error("err-b"); });
+  multiErrStore.subscribe(next => l3Calls.push(next.v));
+  assert.throws(
+    () => multiErrStore.setState({ v: 1 }),
+    err => err instanceof AggregateError && err.errors.length === 2
+  );
+  assert.deepEqual(l3Calls, [1], "前两个订阅者均抛错时第三个订阅者仍须正常执行");
+
+  // 3) batch 业务抛错 + 订阅者抛错：保留原始业务异常且通过 onNotificationError 上报通知异常，不静默吞错
+  const reported = [];
+  const batchStore = createStore(
+    { step: 0 },
+    { onNotificationError: (notifyErr, origErr) => reported.push({ notifyErr, origErr }) }
+  );
+  const healthyEvents = [];
+  batchStore.subscribe(() => { throw new Error("notify-boom"); });
+  batchStore.subscribe(next => healthyEvents.push(next.step));
+  assert.throws(() => {
+    batchStore.batch(() => {
+      batchStore.setState({ step: 1 });
+      throw new Error("batch-body-boom");
+    });
+  }, /batch-body-boom/);
+  assert.deepEqual(healthyEvents, [1], "batch 抛错后的健康订阅者仍应收到已提交状态");
+  assert.equal(reported.length, 1, "batch 抛错后的订阅者异常绝不得静默吞掉");
+  assert.match(reported[0].notifyErr.message, /notify-boom/);
+  assert.match(reported[0].origErr.message, /batch-body-boom/);
+});
+
+test("[R1-P1] ARCH-003：fork.js::forkAvailable 真实经由 core/action-guards.js::canForkOrRewind 裁决", async () => {
+  let connected = true;
+  let readOnly = false;
+  let currentThread = { id: "t-agy", backend: "antigravity", status: { type: "idle" }, requests: [] };
+  const noop = () => {};
+
+  await withHarnessMocks(
+    {
+      "ui/dom.js": { $: () => null },
+      "core/actions.js": { closeComposerMenus: noop, loadSidebar: async () => {}, mutate: async () => ({}), selectThread: async () => {}, updateComposer: noop },
+      "core/pane-registry.js": {
+        getMainPaneRef: () => null,
+        readMainSessionState: () => ({ selectedId: currentThread.id, thread: currentThread, turns: new Map() })
+      },
+      "features/conversation/pending-state.js": { pending: null },
+      "features/conversation/receipt-context.js": { receiptNotice: noop },
+      "features/composer/prompt-editor.js": { focusPromptEditor: noop },
+      "features/session/capabilities.js": {
+        privateInputScope: () => "scope-1",
+        threadForkAllowed: () => true,
+        validRelatedThreadId: () => true
+      }
+    },
+    async loader => {
+      const stateMod = await loader.importModule("core/state.js");
+      stateMod.setConnected(true);
+      stateMod.setSession({ device: { id: "d1" }, readOnly: false });
+      const { forkAvailable } = await loader.importModule("features/conversation/fork.js");
+
+      // 空闲且联网可读写：允许分支
+      assert.equal(forkAvailable("t-agy"), true);
+
+      // Antigravity 存在待处理审批请求：被 canForkOrRewind 拦截
+      currentThread = { id: "t-agy", backend: "antigravity", status: { type: "idle" }, requests: [{ id: "req-1" }] };
+      assert.equal(forkAvailable("t-agy"), false, "Antigravity 存在待处理审批时必须禁用分支");
+
+      // Antigravity 运行中：拦截
+      currentThread = { id: "t-agy", backend: "antigravity", status: { type: "running" }, requests: [] };
+      assert.equal(forkAvailable("t-agy"), false, "Antigravity 运行中必须禁用分支");
+
+      // Codex 运行中允许从历史终态回复分支（不因 running 拦截），但离线/只读仍由 canForkOrRewind 拦截
+      currentThread = { id: "t-codex", backend: "codex", status: { type: "running" }, requests: [] };
+      assert.equal(forkAvailable("t-codex"), true, "Codex 运行中允许分支（由消息终态控制）");
+      stateMod.setConnected(false);
+      assert.equal(forkAvailable("t-codex"), false, "离线时必须由 canForkOrRewind 拦截分支");
+      stateMod.setConnected(true);
+      stateMod.setSession({ device: { id: "d1" }, readOnly: true });
+      assert.equal(forkAvailable("t-codex"), false, "只读会话必须由 canForkOrRewind 拦截分支");
+    },
+    { globals: { document: { hidden: false } } }
   );
 });

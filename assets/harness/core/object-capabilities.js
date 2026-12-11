@@ -1233,6 +1233,7 @@ export function describeMessageObject(message, env) {
     || stopping
     || pending
     || compacting
+    || hasPendingRequests
     || editingMessage
     || editingQueuedMessage
     || (backend === "antigravity" && turnInProgress);
@@ -1263,6 +1264,8 @@ export function describeMessageObject(message, env) {
       disabledReasons.fork = "当前会话为只读模式，不可创建分支";
     } else if (!connected) {
       disabledReasons.fork = "连接中断，恢复连接后可创建分支";
+    } else if (hasPendingRequests) {
+      disabledReasons.fork = "存在待处理的审批或提问，请先处理后再分支";
     } else if (editingMessage || editingQueuedMessage) {
       disabledReasons.fork = "请先完成或取消当前消息编辑";
     } else if (busy || stopping || pending || compacting || turnInProgress) {
@@ -1915,10 +1918,11 @@ function extractDeferredStub(item) {
   if (!item || typeof item !== "object" || Array.isArray(item)) return null;
   const obj = /** @type {{ [key: string]: unknown }} */ (item);
 
-  // commandExecution 同时存在已补水字符串 backgroundOutput 与早期 deferred aggregatedOutput 时，
-  // 必须优先展示已补水的最终 backgroundOutput。
+  // commandExecution 同时存在已补水的非空有效字符串 backgroundOutput 与早期 deferred aggregatedOutput 时，
+  // 必须优先展示已补水的最终 backgroundOutput；若 backgroundOutput 为空串/纯空白占位，则继续检查其余延迟存根，
+  // 避免 backgroundOutput === "" 误屏蔽 aggregatedOutput 的延迟水合（若无任何延迟存根，扫描结束后自然返回 null）。
   if (obj.type === "commandExecution") {
-    if (typeof obj.backgroundOutput === "string") {
+    if (typeof obj.backgroundOutput === "string" && obj.backgroundOutput.trim().length > 0) {
       return null;
     }
     if (isDeferredToolOutputStub(obj.backgroundOutput)) {

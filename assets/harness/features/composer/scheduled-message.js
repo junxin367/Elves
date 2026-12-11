@@ -10,7 +10,7 @@ import { icon } from "../../ui/icons.js";
 import { activePopup, closePopup, openPopup, renderPopup, togglePopup } from "../../ui/popup.js";
 import { notice } from "../../ui/notice.js";
 import { closeComposerMenus, mutate, renderSidebar, updateComposer } from "../../core/actions.js";
-import { ACTION_GUARD_CODES, canScheduleMessage } from "../../core/action-guards.js";
+import * as actionGuards from "../../core/action-guards.js";
 import {
   canMainPaneTakeFocus, getConversationPanesForThread, getMainConversationPane, getMainPaneAttachments, getMainPaneRef,
   readMainComposerState, readMainSessionState
@@ -101,15 +101,15 @@ function buildMainScheduleGuardSnapshot(overrides = {}) {
     || (typeof conversationInstanceId === "function"
       ? conversationInstanceId(thread || (selectedId ? { id: selectedId } : (creating && backend ? { backend } : null)))
       : "");
-  const instanceEnabled = !instanceId
-    || typeof sessionInstanceEnabled !== "function"
-    || sessionInstanceEnabled(instanceId) !== false;
+  const instanceEnabled = typeof actionGuards.resolveInstanceEnabledFlag === "function"
+    ? actionGuards.resolveInstanceEnabledFlag(instanceId, sessionInstanceEnabled)
+    : (!instanceId || typeof sessionInstanceEnabled !== "function" || sessionInstanceEnabled(instanceId) !== false);
   const activity = !creating && targetId && typeof receiptActivityForThread === "function"
     ? receiptActivityForThread(targetId)
     : null;
   const editingQueued = typeof editingQueuedMessage !== "undefined" ? editingQueuedMessage : null;
   const editingMsg = typeof editingMessage !== "undefined" ? editingMessage : null;
-  return {
+  const rawSnapshot = {
     thread,
     threadId: selectedId || null,
     supportsScheduled: scheduledMessagesSupported(),
@@ -129,15 +129,17 @@ function buildMainScheduleGuardSnapshot(overrides = {}) {
     busySending: Boolean(composerState?.sending || busy || activity?.busy),
     busyStopping: Boolean(composerState?.stopping || stopping || activity?.stopping),
     pendingReceipt: Boolean(pending),
-    attachmentsLoading: getMainPaneAttachments()?.isLoading?.() === true,
-    ...overrides
+    attachmentsLoading: getMainPaneAttachments()?.isLoading?.() === true
   };
+  return typeof actionGuards.buildComposerGuardSnapshot === "function"
+    ? actionGuards.buildComposerGuardSnapshot(rawSnapshot, overrides)
+    : { ...rawSnapshot, ...overrides };
 }
 
 export function evaluateMainScheduleGuard(overrides = {}) {
   const snapshot = buildMainScheduleGuardSnapshot(overrides);
-  if (typeof canScheduleMessage === "function") {
-    return canScheduleMessage(snapshot);
+  if (typeof actionGuards.canScheduleMessage === "function") {
+    return actionGuards.canScheduleMessage(snapshot);
   }
   // 局部 mock 或未注入 core/action-guards.js 时的防御性降级兜底（规则与 core/action-guards.js 保持一致）。
   if (!snapshot.supportsScheduled) {
@@ -296,9 +298,8 @@ export function getScheduledMessageDialog() {
 export function openScheduledMessagePicker() {
   const guard = evaluateMainScheduleGuard({ scheduledAtMs: null });
   if (!guard.allowed) {
-    const unsupportedCode = typeof ACTION_GUARD_CODES !== "undefined"
-      ? ACTION_GUARD_CODES.SCHEDULED_UNSUPPORTED
-      : "scheduled_unsupported";
+    const unsupportedCode = actionGuards.ACTION_GUARD_CODES?.SCHEDULED_UNSUPPORTED
+      || "scheduled_unsupported";
     if (guard.code !== unsupportedCode && guard.reason) {
       notice(guard.reason, true);
     }

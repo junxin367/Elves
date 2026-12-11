@@ -21,6 +21,133 @@ const title = r => r?.name || r?.command || (/shell|bash|command/.test(r?.kind) 
 // 用户要求任务列表与详情耗时均走同一格式化工具（紧凑英文 d/h/m/s），不添加“耗时”前缀。
 const seconds = ms => formatDurationMs(ms, { precision: "seconds", fallback: "" });
 const elapsedTime = row => Number.isFinite(row.elapsedMs)?row.elapsedMs:Number.isFinite(row.completedAtMs)&&Number.isFinite(row.startedAtMs)?row.completedAtMs-row.startedAtMs:null;
+
+// 严守仓库分层门禁（scripts/check-harness-assets.mjs 禁止 root 层反向依赖 core/）：
+// - ARCH-005 统一能力描述器优先使用由上层注入的 core/object-capabilities.js::describeTaskObject 与 buildTaskActionDescriptors；
+// - 未注入独立调用时走下方与 describeTaskObject / buildTaskActionDescriptors 语义等价的纯 root 降级实现；
+// - 退役条件：待 assets/harness/task-views.js 迁入 features/ 后直接静态导入 core/object-capabilities.js 并删除本降级实现。
+function normalizeStopReceiptStateForDescriptor(row, stopState) {
+  if (stopState?.label === "正在请求停止") return "requesting";
+  if (stopState?.label === "已请求停止") return "requested";
+  if (stopState?.label === "停止结果待核对") return "unknown";
+  return row?.stopRequested === true ? "requested" : "none";
+}
+
+function normalizeTaskInputForDescriptor(row, stopState) {
+  const r = row && typeof row === "object" ? row : {};
+  return {
+    ...r,
+    canStop: r.canStop === true,
+    token: typeof r.token === "string" ? r.token : "",
+    stopReceiptState: normalizeStopReceiptStateForDescriptor(r, stopState)
+  };
+}
+
+function fallbackDescribeTaskObject(task, env) {
+  const t = task && typeof task === "object" ? task : {};
+  const e = env && typeof env === "object" ? env : {};
+  const id = typeof t.id === "string" ? t.id.trim() : "";
+  const rawStatus = typeof t.status === "string" ? t.status.trim().toLowerCase() : "unknown";
+  const isTerminal = ended(rawStatus) || rawStatus === "canceled" || rawStatus === "error" || rawStatus === "interrupted";
+  const isRunning = rawStatus === "running" || rawStatus === "inprogress" || rawStatus === "active" || rawStatus === "waiting";
+  const isUnknown = !isTerminal && !isRunning;
+  const summaryOnly = t.summaryOnly === true || id.startsWith("summary:");
+  const rawReceipt = typeof t.stopReceiptState === "string" ? t.stopReceiptState : (t.stopRequested ? "requested" : "none");
+  const stopReceiptState = isTerminal ? "none" : rawReceipt;
+  const stopOutcomeUnknown = stopReceiptState === "unknown";
+  const stopPending = stopReceiptState === "requesting" || stopReceiptState === "requested" || stopOutcomeUnknown;
+  const stopLabel = stopReceiptState === "requesting"
+    ? "正在请求停止"
+    : stopReceiptState === "requested"
+      ? "已请求停止"
+      : stopOutcomeUnknown
+        ? "结果待确认"
+        : "停止任务";
+  const readOnly = e.readOnly === true;
+  const connected = e.connected !== false;
+  const sessionAvailable = e.sessionAvailable !== false;
+  const readFailed = e.readFailed === true || Boolean(typeof e.readReason === "string" && e.readReason.trim());
+  const supportsStop = e.supportsStop !== false;
+  const hasStopToken = t.token === undefined ? true : Boolean(typeof t.token === "string" && t.token.trim());
+  const canStop = Boolean(
+    isRunning && !isTerminal && !isUnknown && !summaryOnly && !stopPending
+    && supportsStop && t.canStop === true && sessionAvailable && !readOnly && connected && !readFailed && hasStopToken
+  );
+  const canOpenDetail = Boolean(id) && !summaryOnly && e.supportsOpenDetail !== false;
+  const hasOutputText = (typeof t.output === "string" && t.output.length > 0)
+    || (typeof t.summary === "string" && t.summary.length > 0);
+  const canCopyOutput = e.supportsCopyOutput !== false && hasOutputText;
+  return {
+    id,
+    title: title(t),
+    status: rawStatus,
+    isRunning,
+    isTerminal,
+    isUnknown,
+    statusLabel: states[rawStatus] || states.unknown,
+    stopReceiptState,
+    stopLabel,
+    stopPending,
+    stopOutcomeUnknown,
+    canStop,
+    canRetry: false,
+    canOpenDetail,
+    canCopyOutput,
+    disabledReasons: {}
+  };
+}
+
+function fallbackBuildTaskActionDescriptors(task, env, handlers, describeFn = fallbackDescribeTaskObject) {
+  const t = task && typeof task === "object" ? task : {};
+  const h = handlers && typeof handlers === "object" ? handlers : {};
+  const descriptor = describeFn(t, env);
+  const includeDisabled = h.includeDisabled === true;
+  const actions = [];
+  if (typeof h.onOpenDetail === "function" && (descriptor.canOpenDetail || includeDisabled)) {
+    actions.push({
+      value: "openDetail",
+      label: "查看详情",
+      icon: "eye",
+      disabled: !descriptor.canOpenDetail,
+      action: () => h.onOpenDetail?.(t)
+    });
+  }
+  const showStop = descriptor.canStop || (!descriptor.isTerminal && descriptor.stopPending) || includeDisabled;
+  if (showStop && (typeof h.onStop === "function" || descriptor.stopPending || includeDisabled)) {
+    actions.push({
+      value: "stop",
+      label: descriptor.stopLabel,
+      icon: "stop",
+      variant: "danger-soft",
+      danger: true,
+      loading: descriptor.stopReceiptState === "requesting",
+      disabled: !descriptor.canStop,
+      ...(typeof h.onStop === "function" ? { action: () => h.onStop?.(t) } : {})
+    });
+  }
+  if (typeof h.onCopyOutput === "function" && (descriptor.canCopyOutput || includeDisabled)) {
+    const outputText = typeof t.output === "string" && t.output.length > 0
+      ? t.output
+      : (typeof t.summary === "string" ? t.summary : "");
+    actions.push({
+      value: "copyOutput",
+      label: "复制输出",
+      icon: "copy",
+      disabled: !descriptor.canCopyOutput,
+      action: () => h.onCopyOutput?.(outputText, t)
+    });
+  }
+  return actions;
+}
+
+export function resolveTaskViewActions(task, env, handlers = {}, { describeTask = null, buildTaskActions = null } = {}) {
+  const describeFn = typeof describeTask === "function" ? describeTask : fallbackDescribeTaskObject;
+  const descriptor = describeFn(task, env);
+  const actions = typeof buildTaskActions === "function"
+    ? buildTaskActions(task, env, handlers)
+    : fallbackBuildTaskActionDescriptors(task, env, handlers, describeFn);
+  return { descriptor, actions };
+}
 let detailSequence=0;
 function facts(row, status, started) {
   const line=element("div","task-facts");
@@ -159,7 +286,7 @@ function mountTaskDetail(section,note,onStop,owned) {
     name.textContent=name.title=content.textContent="";entries.clear();positions.clear();selected=null;copy.disabled=true;
   }
   clear();
-  return {clear,setLoading,remember,paint(row,{state,canStop,output,caption,cut}){
+  return {clear,setLoading,remember,paint(row,{state,canStop,stopAction=null,output,caption,cut}){
     skeleton.hidden=true;summary.hidden=viewer.hidden=false;name.textContent=title(row);name.title=title(row);
     status.className=`task-state task-${Object.hasOwn(states,row.status)?row.status:"unknown"}`;
     // 停止请求回执不能覆盖原生状态；自然完成仍是“已完成”，不能显示为“已停止”。
@@ -177,17 +304,20 @@ function mountTaskDetail(section,note,onStop,owned) {
     }else{fullDate.textContent=shortDate.textContent=time.textContent="";stamp.removeAttribute("datetime");stamp.removeAttribute("aria-label");stamp.title="";}
     left.title=[status.textContent,duration.textContent,valid?`${stamp.title} 开始`:""].filter(Boolean).join(" | ");
     const requested=!ended(row.status)&&(state || row.stopRequested);
-    action.hidden=ended(row.status)||!canStop&&!requested;
-    const label=state?.label || (row.stopRequested?"已请求停止":"停止任务");
-    const requestingStop=state?.label==="正在请求停止";
+    const hasStopAction = stopAction ? true : (!ended(row.status) && (canStop || requested));
+    action.hidden = !hasStopAction;
+    const accessibleLabel = state?.label || (row.stopRequested ? "已请求停止" : (stopAction?.label || "停止任务"));
+    const requestingStop = stopAction ? stopAction.loading === true : state?.label === "正在请求停止";
+    const stopDisabled = stopAction ? stopAction.disabled === true : (!canStop || !!requested);
+    const displayLabel = stopAction?.label || (accessibleLabel === "停止结果待核对" ? "结果待确认" : accessibleLabel);
     if (requestingStop) {
       setButtonLabel(action,"停止任务");
-      setButtonLoading(action,true,{busyLabel:label,disabled:true});
+      setButtonLoading(action,true,{busyLabel:accessibleLabel,disabled:true});
     } else {
-      setButtonLabel(action,label==="停止结果待核对"?"结果待确认":label);
-      setButtonLoading(action,false,{disabled:!canStop||!!requested});
+      setButtonLabel(action,displayLabel);
+      setButtonLoading(action,false,{disabled:stopDisabled});
     }
-    action.title=label;action.setAttribute("aria-label",label);
+    action.title=accessibleLabel;action.setAttribute("aria-label",accessibleLabel);
     exit.hidden=!ended(row.status)||!Number.isInteger(row.exitCode);
     exitValue.textContent=exit.hidden?"":String(row.exitCode);exit.title=exit.hidden?"":`退出码 ${row.exitCode}`;
     exit.setAttribute("aria-label",exit.title);exitLabel.hidden=exitValue.textContent.length>6;
@@ -232,7 +362,7 @@ export function mountTaskLauncher(host, context, choose) {
   return {open:update, updateContext:update, setVisible(visible){if(visible)update();}, dispose(){section.remove();}};
 }
 
-export function mountTaskView(host,{item,getContext,read,stop,pending,openTask}) {
+export function mountTaskView(host,{item,getContext,read,stop,pending,openTask,describeTask=null,buildTaskActions=null}) {
   const id=getContext().threadId, task=item.taskId, isDetail=!!task;
   const section=element("div",isDetail?"task-view task-detail":"task-view"),body=element("div","task-view-body");
   const note=element("p","task-view-note muted"); note.setAttribute("role","status");
@@ -254,7 +384,36 @@ export function mountTaskView(host,{item,getContext,read,stop,pending,openTask})
   const recordNodes=new Map();
   const scope=()=>{const c=getContext();return JSON.stringify([c.deviceId,c.cacheScope,c.threadId,c.connectionVersion]);};
   function owned(){return !disposed && visible && !document.hidden && getContext().threadId===id;}
-  function writable(){const c=getContext();return owned()&&scope()===lastIdentity&&c.connected===true&&!c.readOnly&&!readFailed&&!readReason&&typeof stop==="function"&&latest?.status==="running"&&!latest.stopRequested&&latest?.canStop===true&&!!latest?.token;}
+  function resolveDetailTaskActions(row = latest) {
+    if (!row) return { descriptor: null, actions: [], stopAction: null };
+    const c = getContext();
+    const stopState = pending.get(key());
+    const taskInput = normalizeTaskInputForDescriptor(row, stopState);
+    const taskEnv = {
+      readOnly: Boolean(c.readOnly),
+      connected: c.connected === true,
+      sessionAvailable: owned() && scope() === lastIdentity,
+      readFailed: Boolean(readFailed || readReason),
+      readReason,
+      supportsStop: typeof stop === "function",
+      supportsRetry: false,
+      supportsOpenDetail: false
+    };
+    const resolved = resolveTaskViewActions(
+      taskInput,
+      taskEnv,
+      { onStop: typeof stop === "function" ? () => void stopOne() : null },
+      { describeTask, buildTaskActions }
+    );
+    return {
+      ...resolved,
+      stopAction: resolved.actions.find(entry => entry.value === "stop") || null
+    };
+  }
+  function writable(){
+    const { stopAction } = resolveDetailTaskActions(latest);
+    return Boolean(stopAction && !stopAction.disabled);
+  }
   function key(){return JSON.stringify([id,task,latest?.token]);}
   function noteText(s){const text=s||"";if(note.textContent!==text)note.textContent=text;note.hidden=!text;}
   function setHeadingSync(active){headingStatus?.classList?.toggle?.("is-visible",Boolean(active));}
@@ -283,10 +442,11 @@ export function mountTaskView(host,{item,getContext,read,stop,pending,openTask})
     const output=hasOutput?row.output:liveOutput?.text;
     const live=!readFailed&&!readReason&&!row.outputError&&getContext().connected===true&&row.status==="running"&&row.outputKind==="live";
     const caption=live?"实时输出":hasOutput&&row.outputKind==="final"?"输出":output!==undefined?"最近输出":"输出";
+    const { stopAction } = resolveDetailTaskActions(row);
     // 在错误提示或名称改变可用高度前记录阅读位置，避免提示出现时误判用户已离开输出底部。
     detail?.remember();
     noteText([readReason,row.outputError,!ended(row.status)&&state?.error,stopFailure].filter(Boolean).join("\n"));
-    detail?.paint(row,{state,canStop:writable(),output,caption,cut:hasOutput?row.outputTruncated===true:liveOutput?.truncated===true});
+    detail?.paint(row,{state,canStop:Boolean(stopAction && !stopAction.disabled),stopAction,output,caption,cut:hasOutput?row.outputTruncated===true:liveOutput?.truncated===true});
   }
   function unavailable(reason){
     readFailed=true;readReason=reason;
@@ -341,12 +501,23 @@ export function mountTaskView(host,{item,getContext,read,stop,pending,openTask})
       const rowSig=JSON.stringify([r.status,title(r),elapsedTime(r),r.completedAtMs,r.exitCode]);
       let entry=recordNodes.get(r.id);
       if(!entry){
-        const nextEntry={name:title(r),rowSig,button:null};
-        nextEntry.button=button("",nextEntry.name,()=>{if(owned())openTask({id:r.id,name:nextEntry.name});},"task-record");
+        const nextEntry={name:title(r),row:r,rowSig,button:null};
+        nextEntry.button=button("",nextEntry.name,()=>{
+          if(!owned())return;
+          const { actions } = resolveTaskViewActions(
+            normalizeTaskInputForDescriptor(nextEntry.row, null),
+            { supportsOpenDetail: true, supportsStop: false, supportsRetry: false, supportsCopyOutput: false },
+            { onOpenDetail: () => openTask({ id: nextEntry.row.id, name: nextEntry.name }) },
+            { describeTask, buildTaskActions }
+          );
+          const openAction = actions.find(a => a.value === "openDetail");
+          if (openAction && !openAction.disabled) openAction.action?.();
+        },"task-record");
         updateRecordButton(nextEntry,r);
         recordNodes.set(r.id,nextEntry);
         entry=nextEntry;
       }else if(entry.rowSig!==rowSig){
+        entry.row=r;
         entry.rowSig=rowSig;
         updateRecordButton(entry,r);
       }

@@ -35,6 +35,11 @@ import {
   type SettingsResult,
   type Status,
 } from "./management-screens";
+// 样式加载顺序与 Tailwind v4 层序（@layer theme, base, components, utilities）严格对齐：
+// 1) styles.css 声明层序与 Tailwind theme/base/utilities；
+// 2) virtual:harness-ui-components.css 将 Harness shared-ui.css 纳入 @layer components（位于 utilities 之前）；
+// 3) harness-bridge.css 在 @layer components 尾部映射主题变量与组件桥接，并在未分层尾段保留指针焦点抑制；
+// 4) management.css 承载管理页未分层业务覆写。
 import "./styles.css";
 import "virtual:harness-ui-components.css";
 import "./components/harness/harness-bridge.css";

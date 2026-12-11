@@ -176,6 +176,63 @@ export function finishRelatedSessionExit() {
   sessionTools?.onRelatedExitFinished?.();
   transition.resolve();
 }
+// ARCH-007 样式分层兼容：style.css 已拆分为 @layer + 5 条 @import "./styles/*.css"，
+// 浏览器 CSSStyleSheet.prototype.replaceSync() 会静默丢弃所有 @import 规则；
+// 深度优先递归展开全部同源 CSSImportRule（保留 layer(name)/匿名 layer、supports 与 media 条件），
+// 防止关联会话退场快照 Shadow DOM 丢失 7 层样式、主题变量或 @keyframes related-session-exit 导致动画卡死。
+export function collectStyleSheetCssText(sheet, visited = new Set()) {
+  if (!sheet || visited.has(sheet)) return "";
+  visited.add(sheet);
+  let rules;
+  try {
+    rules = sheet.cssRules;
+  } catch {
+    return "";
+  }
+  if (!rules) return "";
+  const chunks = [];
+  for (const rule of rules) {
+    if (!rule) continue;
+    const isImportRule = (typeof CSSImportRule === "function" && rule instanceof CSSImportRule)
+      || rule.type === 3
+      || ("styleSheet" in rule && typeof rule.href === "string");
+    if (isImportRule) {
+      let importedSheet = null;
+      try {
+        importedSheet = rule.styleSheet || null;
+      } catch {
+        importedSheet = null;
+      }
+      if (!importedSheet) continue;
+      let importedCss = collectStyleSheetCssText(importedSheet, visited);
+      if (!importedCss) continue;
+      const layerName = typeof rule.layerName === "string"
+        ? rule.layerName.trim()
+        : (rule.layerName === undefined && typeof rule.cssText === "string"
+          ? (rule.cssText.match(/\blayer\s*\(\s*([^)]*)\s*\)/i)?.[1]?.trim() ?? null)
+          : null);
+      if (layerName !== null) {
+        importedCss = layerName
+          ? `@layer ${layerName} {\n${importedCss}\n}`
+          : `@layer {\n${importedCss}\n}`;
+      }
+      const supportsText = typeof rule.supportsText === "string" ? rule.supportsText.trim() : "";
+      if (supportsText) {
+        importedCss = `@supports (${supportsText}) {\n${importedCss}\n}`;
+      }
+      const mediaText = typeof rule.media?.mediaText === "string" ? rule.media.mediaText.trim() : "";
+      if (mediaText && mediaText.toLowerCase() !== "all") {
+        importedCss = `@media ${mediaText} {\n${importedCss}\n}`;
+      }
+      chunks.push(importedCss);
+      continue;
+    }
+    if (typeof rule.cssText === "string" && rule.cssText) {
+      chunks.push(rule.cssText);
+    }
+  }
+  return chunks.join("\n");
+}
 export function prepareRelatedSessionExit() {
   finishRelatedSessionExit();
   const workspace = $(".workspace"), conversation = workspace?.querySelector(".conversation");
@@ -186,8 +243,10 @@ export function prepareRelatedSessionExit() {
   try {
     const sheet = document.querySelector('link[rel="stylesheet"][href$="/style.css"]')?.sheet;
     if (!sheet) return null;
+    const cssText = collectStyleSheetCssText(sheet);
+    if (!cssText) return null;
     style = new CSSStyleSheet();
-    style.replaceSync([...sheet.cssRules].map(rule => rule.cssText).join("\n"));
+    style.replaceSync(cssText);
   } catch { return null; }
   const layer = element("div", "related-session-exit-layer");
   layer.inert = true; layer.setAttribute("aria-hidden", "true");

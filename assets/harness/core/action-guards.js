@@ -48,7 +48,8 @@ export const ACTION_GUARD_CODES = Object.freeze({
   UNFINISHED_GOAL: "unfinished_goal",
   GOAL_RECOVERY_UNKNOWN: "goal_recovery_unknown",
   NOT_EDITABLE: "not_editable",
-  FORK_TARGET_MISSING: "fork_target_missing"
+  FORK_TARGET_MISSING: "fork_target_missing",
+  CLAUDE_MODELS_LOADING: "claude_models_loading"
 });
 
 /**
@@ -85,6 +86,10 @@ export const ACTION_GUARD_CODES = Object.freeze({
  * @property {Array<{ resolved?: boolean }>} [requests]
  * @property {string | null} [activeTurnId]
  * @property {string | null} [passiveActiveTurnId]
+ * @property {boolean} [quotaLimited]
+ * @property {unknown} [editableMessage]
+ * @property {boolean} [messageEditReady]
+ * @property {{ state?: string } | null} [compaction]
  * @property {{
  *   queue?: boolean,
  *   supportsSteering?: boolean,
@@ -138,6 +143,8 @@ export const ACTION_GUARD_CODES = Object.freeze({
  * @property {boolean} [hasQuoteGoalConflict]
  * @property {boolean} [isLastUserMessageEditable]
  * @property {boolean} [hasForkTarget]
+ * @property {string | null} [forkTurnId]
+ * @property {boolean} [claudeModelsReady]
  * @property {boolean} [isSideThread]
  * @property {boolean} [isTemporarySideThread]
  * @property {boolean} [isSubagent]
@@ -195,6 +202,7 @@ export const ACTION_GUARD_CODES = Object.freeze({
  * @property {boolean} hasQuoteGoalConflict
  * @property {boolean} isLastUserMessageEditable
  * @property {boolean} hasForkTarget
+ * @property {boolean} claudeModelsReady
  * @property {boolean} isSideThread
  * @property {boolean} isTemporarySideThread
  * @property {boolean} isSubagent
@@ -300,8 +308,36 @@ function hasThreadUnfinishedGoal(thread) {
 }
 
 /**
+ * 统一的实例启用三态解析辅助（仅当明确返回 false 时视为已停用），
+ * 消除 composer / send-controller / menu-controller / scheduled-message 之间 truthy 与 `!== false` 的语义分裂。
+ *
+ * @param {string | null | undefined} instanceId
+ * @param {((id: string) => unknown) | null | undefined} checkInstanceEnabled
+ * @returns {boolean}
+ */
+export function resolveInstanceEnabledFlag(instanceId, checkInstanceEnabled) {
+  if (!instanceId || typeof checkInstanceEnabled !== "function") return true;
+  return checkInstanceEnabled(instanceId) !== false;
+}
+
+/**
+ * 统一的输入区门禁快照构造入口：合并上下文基础字段与局部覆写并立即规范化为不可变 ActionGuardSnapshot，
+ * 避免各输入区控制器各自手写快照对象时遗漏字段或引入布尔口径漂移。
+ *
+ * @param {ActionGuardInput | null | undefined} [context]
+ * @param {ActionGuardInput | null | undefined} [overrides]
+ * @returns {ActionGuardSnapshot}
+ */
+export function buildComposerGuardSnapshot(context = {}, overrides = {}) {
+  const base = context && typeof context === "object" ? context : {};
+  const patch = overrides && typeof overrides === "object" ? overrides : {};
+  return normalizeActionGuardSnapshot({ ...base, ...patch });
+}
+
+/**
  * 将原始输入对象归一化为结构完整、不可变的 ActionGuardSnapshot。
- * 显式传入的布尔字段始终优先于 thread 推导值，便于单测和各业务入口按需覆写。
+ * 显式传入的布尔字段始终优先于 thread 推导值，便于单测和各业务入口按需覆写；
+ * 缺少明确标识的残缺快照对 hasThread / isLastUserMessageEditable / hasForkTarget 统一采用安全默认 false。
  *
  * @param {ActionGuardInput | ActionGuardSnapshot | null | undefined} [input]
  * @returns {ActionGuardSnapshot}
@@ -314,7 +350,7 @@ export function normalizeActionGuardSnapshot(input) {
   const creating = raw.creating === true;
   const hasThread = typeof raw.hasThread === "boolean"
     ? raw.hasThread
-    : (thread ? Boolean(thread.id) : (typeof raw.threadId === "string" ? raw.threadId.length > 0 : !creating));
+    : (thread ? Boolean(thread.id) : (typeof raw.threadId === "string" && raw.threadId.trim().length > 0));
 
   const isSubagent = typeof raw.isSubagent === "boolean"
     ? raw.isSubagent
@@ -403,6 +439,16 @@ export function normalizeActionGuardSnapshot(input) {
     ? raw.supportsCompact
     : (typeof thread?.capabilities?.compact === "boolean" ? thread.capabilities.compact : true);
 
+  const quotaLimited = typeof raw.quotaLimited === "boolean"
+    ? raw.quotaLimited
+    : thread?.quotaLimited === true;
+  const isLastUserMessageEditable = typeof raw.isLastUserMessageEditable === "boolean"
+    ? raw.isLastUserMessageEditable
+    : Boolean(thread && (thread.editableMessage || thread.messageEditReady === true));
+  const hasForkTarget = typeof raw.hasForkTarget === "boolean"
+    ? raw.hasForkTarget
+    : (typeof raw.forkTurnId === "string" && raw.forkTurnId.trim().length > 0);
+
   return Object.freeze({
     connected: raw.connected !== false,
     instanceEnabled: raw.instanceEnabled !== false,
@@ -420,7 +466,7 @@ export function normalizeActionGuardSnapshot(input) {
     busyStopping: raw.busyStopping === true,
     pendingReceipt: raw.pendingReceipt === true,
     hasPendingRequests,
-    quotaLimited: raw.quotaLimited === true,
+    quotaLimited,
     hasQueuedMessages,
     queuePaused,
     queuedCount,
@@ -436,8 +482,9 @@ export function normalizeActionGuardSnapshot(input) {
     editingQueuedLoading: raw.editingQueuedLoading === true,
     hasDraft,
     hasQuoteGoalConflict: raw.hasQuoteGoalConflict === true,
-    isLastUserMessageEditable: raw.isLastUserMessageEditable !== false,
-    hasForkTarget: raw.hasForkTarget !== false,
+    isLastUserMessageEditable,
+    hasForkTarget,
+    claudeModelsReady: raw.claudeModelsReady !== false,
     isSideThread,
     isTemporarySideThread,
     isSubagent,
@@ -744,6 +791,9 @@ function checkSendMessage(s) {
   if (s.editingQueuedLoading) {
     return deny(ACTION_GUARD_CODES.QUEUE_EDIT_LOADING, "正在加载队列消息，请稍候");
   }
+  if (s.editingQueued) {
+    return deny(ACTION_GUARD_CODES.EDITING, "请先完成消息或队列编辑");
+  }
   if (s.busySending) {
     return deny(ACTION_GUARD_CODES.BUSY, "正在发送中，请稍候");
   }
@@ -761,6 +811,9 @@ function checkSendMessage(s) {
   }
   if (s.pendingReceipt) {
     return deny(ACTION_GUARD_CODES.PENDING_RECEIPT, "请先核对上次提交回执");
+  }
+  if (s.backend === "claude" && !s.claudeModelsReady) {
+    return deny(ACTION_GUARD_CODES.CLAUDE_MODELS_LOADING, "正在读取 Claude 模型目录，请稍候");
   }
   if (s.hasQuoteGoalConflict) {
     return deny(ACTION_GUARD_CODES.QUOTES_CONFLICT, "目标模式暂不支持附带引用，请先清空引用或取消目标模式");
@@ -884,6 +937,12 @@ function checkForkOrRewind(s) {
   if (s.running || s.compacting) {
     return deny(ACTION_GUARD_CODES.TURN_IN_PROGRESS, "请等待当前执行或压缩完成后再分支");
   }
+  if (s.hasPendingRequests) {
+    return deny(ACTION_GUARD_CODES.PENDING_REQUESTS, "存在待处理的审批或提问，请先处理后再分支");
+  }
+  if (s.editingMessage || s.editingQueued || s.editingQueuedLoading) {
+    return deny(ACTION_GUARD_CODES.EDITING, "请先完成消息或队列编辑");
+  }
   if (s.busySending || s.busyStopping || s.pendingReceipt) {
     return deny(ACTION_GUARD_CODES.BUSY, "请等待当前操作完成后再分支");
   }
@@ -988,5 +1047,147 @@ export function evaluateComposerGuards(snapshot) {
     editLastMessage: checkEditLastMessage(normalized),
     startGoal: checkStartGoal(normalized),
     forkOrRewind: checkForkOrRewind(normalized)
+  });
+}
+
+/**
+ * 视图层输入区发送按钮禁用态（blockedBy）唯一裁决入口（ARCH-003）：
+ * 将原散落在 composer-view-model.js 的手写禁用判定链收口至 core/action-guards.js，
+ * 与 canSendMessage / canStopTurn 保持严格同源，同时保留既有的 blockedBy 诊断枚举值与优先级。
+ *
+ * @typedef {Object} ComposerBlockedStateOptions
+ * @property {"send" | "stop" | "sending"} [action]
+ * @property {string} [compactionBlockedState]
+ * @property {boolean} [unsupportedImages]
+ * @property {boolean} [unsupportedFiles]
+ * @property {boolean} [unsupportedProjectless]
+ * @property {boolean} [goalBlocked]
+ * @property {boolean} [allowQueuedEditSubmit]
+ *
+ * @typedef {Object} ComposerBlockedStateResult
+ * @property {string} blockedBy
+ * @property {boolean} disabled
+ * @property {ActionGuardResult} guard
+ * @property {ActionGuardSnapshot} snapshot
+ *
+ * @param {ActionGuardInput | ActionGuardSnapshot | null | undefined} input
+ * @param {ComposerBlockedStateOptions} [options]
+ * @returns {ComposerBlockedStateResult}
+ */
+export function resolveComposerBlockedState(input, options = {}) {
+  const s = normalizeActionGuardSnapshot(input);
+  const action = options?.action === "stop" || options?.action === "sending" ? options.action : "send";
+  const isStopAction = action === "stop";
+  const compactionBlockedState = typeof options?.compactionBlockedState === "string"
+    ? options.compactionBlockedState
+    : "";
+  const unsupportedImages = options?.unsupportedImages === true;
+  const unsupportedFiles = options?.unsupportedFiles === true;
+  const unsupportedProjectless = options?.unsupportedProjectless === true;
+  const goalBlocked = options?.goalBlocked === true;
+  const allowQueuedEditSubmit = options?.allowQueuedEditSubmit === true;
+
+  const evalSnapshot = allowQueuedEditSubmit && s.editingQueued && !s.editingQueuedLoading
+    ? /** @type {ActionGuardSnapshot} */ ({
+        ...s,
+        editingQueued: false,
+        goalMode: false,
+        scheduling: false,
+        scheduledAtMs: null,
+        running: false,
+        compacting: false,
+        quotaLimited: false
+      })
+    : (!isStopAction && !compactionBlockedState && !s.goalMode && s.compacting
+      // 非停止/非目标场景下，压缩是否阻塞发送已由上层 compactionQueueSendReason -> compactionBlockedState 权威裁决；
+      // 当 compactionBlockedState 为空时不应再由 checkSendMessage 因 compacting 误报 running_unsupported。
+      ? /** @type {ActionGuardSnapshot} */ ({ ...s, compacting: false })
+      : s);
+  const guard = isStopAction ? checkStopTurn(s) : checkSendMessage(evalSnapshot);
+
+  let blockedBy = "ready";
+  if (!isStopAction && !s.instanceEnabled) {
+    blockedBy = "backend-disabled";
+  } else if (s.editingMessage) {
+    blockedBy = "message-edit";
+  } else if (s.editingQueuedLoading) {
+    blockedBy = "queue-edit-loading";
+  } else if (s.deleting) {
+    blockedBy = "delete";
+  } else if (s.busySending) {
+    blockedBy = "busy";
+  } else if (s.busyStopping) {
+    blockedBy = "stopping";
+  } else if (!isStopAction && s.permissionsSaving) {
+    blockedBy = "permissions-saving";
+  } else if (!isStopAction && s.fastSaving) {
+    blockedBy = "fast-saving";
+  } else if (!isStopAction && compactionBlockedState) {
+    blockedBy = compactionBlockedState;
+  } else if (!s.connected) {
+    blockedBy = "offline";
+  } else if (!isStopAction && !s.scheduling && s.backend === "claude" && !s.supportsQueue && s.running) {
+    blockedBy = "claude-running";
+  } else if (!isStopAction && s.backend === "claude" && !s.claudeModelsReady) {
+    blockedBy = "claude-models";
+  } else if (s.readOnly || s.closed || s.ownedElsewhere || s.isSubagent) {
+    blockedBy = "read-only";
+  } else if (unsupportedImages) {
+    blockedBy = "images-unsupported";
+  } else if (unsupportedFiles) {
+    blockedBy = "files-unsupported";
+  } else if (unsupportedProjectless) {
+    blockedBy = "project-required";
+  } else if (goalBlocked) {
+    blockedBy = "goal";
+  } else if (!isStopAction && s.hasQuoteGoalConflict) {
+    blockedBy = "quotes-conflict";
+  } else if (s.attachmentsLoading) {
+    blockedBy = "images-loading";
+  } else if (!isStopAction && s.pendingReceipt) {
+    blockedBy = "pending-receipt";
+  } else if (!isStopAction && !s.hasDraft) {
+    blockedBy = "empty";
+  } else if (!s.creating && !s.hasThread) {
+    blockedBy = "thread-not-loaded";
+  } else if (!guard.allowed) {
+    switch (guard.code) {
+      case ACTION_GUARD_CODES.QUOTA_LIMITED:
+        blockedBy = "quota-limited";
+        break;
+      case ACTION_GUARD_CODES.EDITING:
+        blockedBy = "editing";
+        break;
+      case ACTION_GUARD_CODES.CLAUDE_MODELS_LOADING:
+        blockedBy = "claude-models";
+        break;
+      case ACTION_GUARD_CODES.RUNNING_UNSUPPORTED:
+        blockedBy = "claude-running";
+        break;
+      case ACTION_GUARD_CODES.OFFLINE:
+        blockedBy = "offline";
+        break;
+      case ACTION_GUARD_CODES.READ_ONLY:
+      case ACTION_GUARD_CODES.OWNED_ELSEWHERE:
+        blockedBy = "read-only";
+        break;
+      case ACTION_GUARD_CODES.DELETING:
+        blockedBy = "delete";
+        break;
+      case ACTION_GUARD_CODES.THREAD_NOT_LOADED:
+      case ACTION_GUARD_CODES.THREAD_REQUIRED:
+        blockedBy = "thread-not-loaded";
+        break;
+      default:
+        blockedBy = guard.code;
+        break;
+    }
+  }
+
+  return Object.freeze({
+    blockedBy,
+    disabled: blockedBy !== "ready",
+    guard,
+    snapshot: s
   });
 }

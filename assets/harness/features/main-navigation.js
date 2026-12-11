@@ -7,7 +7,7 @@ import { MOTION_ENTER_FALLBACK_MS, waitForMotionEnd } from "../ui/motion.js";
 import { closePopup, openPopup, togglePopup } from "../ui/popup.js";
 import { recordDiagnostic } from "../diagnostics.js";
 import { loadDeferredModule } from "../core/lazy-page.js";
-import { session } from "../core/state.js";
+import * as coreState from "../core/state.js";
 import { isAndroidContainer } from "../platform.js";
 import {
   cancelAllQuestionAutoAdvance,
@@ -61,11 +61,13 @@ export function mountMainNavigation({ workspace, openSettings, openScheduledTask
     workspace.inert = false;
   }
   let settingsFrom = "conversation", disposeSettings = null, disposeScheduled = null, disposeRemoteAccess = null;
-  const desktopHost = isElvesClient() && session?.transport === "desktop";
+  // ARCH-003：主导航挂载时将当前激活视图路由真实同步至 coreStateStore。
+  coreState.setActiveRoute?.(current, "main-navigation-init");
+  const desktopHost = isElvesClient() && coreState.session?.transport === "desktop";
   const items = mainNavigationItems.filter(item => {
     if (item.id === "conversation") return true;
     if (!desktopHost) return false;
-    if (item.id === "remoteAccess") return session?.capabilities?.desktopRemoteAccess !== false;
+    if (item.id === "remoteAccess") return coreState.session?.capabilities?.desktopRemoteAccess !== false;
     return true;
   });
   const controls = new Map();
@@ -132,6 +134,7 @@ export function mountMainNavigation({ workspace, openSettings, openScheduledTask
     }
     if (id === "settings") settingsFrom = current;
     current = id;
+    coreState.setActiveRoute?.(current, "main-navigation");
     for (const [page, control] of controls) {
       control.classList.toggle("selected", page === current);
       if (page === current) control.setAttribute("aria-current", "page");

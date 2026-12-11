@@ -7,14 +7,7 @@ import { isCommandSkillPath } from "../../skill-path.js";
 import { recordDiagnostic } from "../../diagnostics.js";
 import { permissionModeKnown } from "../../permissions.js";
 import { applyQueuedSendResult, loadModels, loadSidebar, mutate, resolvePending, selectThread } from "../../core/actions.js";
-import {
-  ACTION_GUARD_CODES,
-  canScheduleMessage,
-  canSendMessage,
-  canStartGoal,
-  canStopTurn,
-  evaluateComposerGuards
-} from "../../core/action-guards.js";
+import * as actionGuards from "../../core/action-guards.js";
 import { loadDeferredModule } from "../../core/lazy-page.js";
 import { readMainSessionState } from "../../core/pane-registry.js";
 import { connected, nativeConnectionVersion, pageLeaving, session } from "../../core/state.js";
@@ -203,11 +196,22 @@ export function createSessionSendController({
     const selectedScheduledAt = !state.selectedGoal && Number.isSafeInteger(state.selectedScheduledAt) && state.selectedScheduledAt > 0
       ? state.selectedScheduledAt
       : null;
-    return {
+    const draftText = typeof promptPlainText === "function"
+      ? promptPlainText(prompt)
+      : (typeof prompt?.value === "string" ? prompt.value : "");
+    const hasAttachments = Boolean(attachments?.hasAttachments?.());
+    const hasQuotes = Boolean(
+      (Array.isArray(state.quotedReferences) && state.quotedReferences.length > 0)
+      || (Array.isArray(state.selectedInlineQuotes) && state.selectedInlineQuotes.length > 0)
+    );
+    const instanceEnabled = typeof actionGuards.resolveInstanceEnabledFlag === "function"
+      ? actionGuards.resolveInstanceEnabledFlag(instanceId, sessionInstanceEnabled)
+      : (!instanceId || typeof sessionInstanceEnabled !== "function" || sessionInstanceEnabled(instanceId) !== false);
+    const rawSnapshot = {
       thread: t,
       threadId: id || null,
       connected: Boolean(isPaneOnlineNow()),
-      instanceEnabled: !instanceId || sessionInstanceEnabled(instanceId),
+      instanceEnabled,
       readOnly: Boolean(isReadOnly()),
       ownedElsewhere: Boolean(t && isThreadOwnedElsewhere(t)),
       deleting: !wasCreating && Boolean(id && (threadDeletionLocked(id) || threadDeleted(id))),
@@ -227,6 +231,9 @@ export function createSessionSendController({
       editingMessage: editingMsg,
       editingQueued: Boolean(activeQueuedEdit),
       editingQueuedLoading: Boolean(activeQueuedEdit?.state === "starting" || activeQueuedEdit?.hydrating),
+      draftText,
+      hasAttachments,
+      hasQuotes,
       isTemporarySideThread,
       supportsSendMode: session?.capabilities?.sessionSendMode === true,
       supportsQueue,
@@ -235,14 +242,16 @@ export function createSessionSendController({
       attachmentsLoading: Boolean(attachments?.isLoading?.()),
       permissionsSaving: permissionsBtn?.dataset?.saving === "true",
       fastSaving: Boolean(isFastWritingNow()),
-      goalRecoveryUnknown: Boolean(id && goalComposerRecoveries.get(id)?.recoveryState === "unknown"),
-      ...overrides
+      goalRecoveryUnknown: Boolean(id && goalComposerRecoveries.get(id)?.recoveryState === "unknown")
     };
+    return typeof actionGuards.buildComposerGuardSnapshot === "function"
+      ? actionGuards.buildComposerGuardSnapshot(rawSnapshot, overrides)
+      : { ...rawSnapshot, ...overrides };
   }
 
   function evaluateActionGuards(overrides = {}) {
-    if (typeof evaluateComposerGuards !== "function") return null;
-    return evaluateComposerGuards(buildComposerGuardSnapshot(overrides));
+    if (typeof actionGuards.evaluateComposerGuards !== "function") return null;
+    return actionGuards.evaluateComposerGuards(buildComposerGuardSnapshot(overrides));
   }
 
   function focusPromptEndIfAllowed(selectEnd = true) {
@@ -535,8 +544,8 @@ export function createSessionSendController({
     if (capabilities.fullGoalControls === true) {
       const mainReason = mainGoalComposerReason({ submitting });
       if (mainReason) return mainReason;
-      if (typeof canStartGoal === "function" && typeof buildComposerGuardSnapshot === "function") {
-        const guard = canStartGoal(buildComposerGuardSnapshot({
+      if (typeof actionGuards.canStartGoal === "function" && typeof buildComposerGuardSnapshot === "function") {
+        const guard = actionGuards.canStartGoal(buildComposerGuardSnapshot({
           scheduling: ignoreScheduleConflict ? false : Boolean(state.selectedScheduledAt),
           compacting: Boolean((submitting || paneBackend === "antigravity") && id && compactionLocked(id))
         }));
@@ -544,8 +553,8 @@ export function createSessionSendController({
       }
       return "";
     }
-    if (typeof canStartGoal === "function" && typeof buildComposerGuardSnapshot === "function") {
-      const guard = canStartGoal(buildComposerGuardSnapshot({
+    if (typeof actionGuards.canStartGoal === "function" && typeof buildComposerGuardSnapshot === "function") {
+      const guard = actionGuards.canStartGoal(buildComposerGuardSnapshot({
         scheduling: ignoreScheduleConflict ? false : Boolean(state.selectedScheduledAt)
       }));
       return guard.allowed ? "" : guard.reason;
@@ -1453,14 +1462,67 @@ export function createSessionSendController({
     const backend = activePaneBackend();
     const instanceId = activePaneInstanceId();
     // 用户要求未启用类型不可发起新输入；打开旧深链仍可查看历史，不会因此停止原生正在执行的任务。
-    if (instanceId && !sessionInstanceEnabled(instanceId)) return;
+    if (!(typeof actionGuards.resolveInstanceEnabledFlag === "function"
+      ? actionGuards.resolveInstanceEnabledFlag(instanceId, sessionInstanceEnabled)
+      : (!instanceId || sessionInstanceEnabled(instanceId) !== false))) return;
     if (!wasCreating && (threadDeletionLocked(id) || threadDeleted(id))) return;
     if (isFastWritingNow()) { notice("正在保存 Fast 设置，请稍后再发送"); return; }
     if (permissionsBtn?.dataset?.saving === "true") { notice("正在保存权限，请稍后发送"); return; }
     const readActiveQueuedEdit = () => (capabilities.queuedEdit === true
       ? (typeof getPaneEditingQueuedMessage === "function" ? getPaneEditingQueuedMessage(pane) : editingQueuedMessage)
       : null);
-    if (readActiveQueuedEdit()) {
+    if (capabilities.allowEdit === true && editingMessage) return;
+    const activity = id ? receiptActivityForThread(id)
+      : (wasCreating && typeof receiptActivityForPayload === "function"
+        ? receiptActivityForPayload({ backend, instanceId, projectId: creationProject })
+        : null);
+    const isOnlineNow = () => (typeof pane !== "undefined" && !pane.primaryMain && typeof backendConnected === "function" && typeof activePaneBackend === "function"
+      ? backendConnected(activePaneBackend()) : connected);
+    const notifyPreSendBlock = guard => {
+      const codes = actionGuards.ACTION_GUARD_CODES || null;
+      if (guard.code === (codes?.PENDING_RECEIPT || "pending_receipt")) {
+        notice("上次操作结果尚未确认，请先核对回执后再发送。", true);
+      } else if (guard.code === (codes?.ATTACHMENTS_LOADING || "attachments_loading")) {
+        notice("附件正在读取，请稍候再发送");
+      } else if (guard.code === (codes?.FAST_SAVING || "fast_saving")) {
+        notice("正在保存 Fast 设置，请稍后再发送");
+      } else if (guard.code === (codes?.PERMISSIONS_SAVING || "permissions_saving")) {
+        notice("正在保存权限，请稍后发送");
+      } else if (guard.code === (codes?.QUOTA_LIMITED || "quota_limited")) {
+        notice(guard.reason || "当前额度受限，暂无法立即发送", true);
+      }
+    };
+    const activeQueuedEdit = readActiveQueuedEdit();
+    if (activeQueuedEdit) {
+      // 队列编辑提交同样必须通过连接、只读、实例启用、删除锁定与加载/忙态门禁，严禁无条件短路跳过环境校验。
+      const queuedEditGuard = typeof actionGuards.canSendMessage === "function" && typeof buildComposerGuardSnapshot === "function"
+        ? actionGuards.canSendMessage(buildComposerGuardSnapshot({
+            creating: wasCreating,
+            hasDraft: true,
+            editingQueued: false,
+            goalMode: false,
+            scheduling: false,
+            scheduledAtMs: null,
+            quotaLimited: false,
+            running: false,
+            compacting: false
+          }))
+        : null;
+      if (queuedEditGuard) {
+        if (!queuedEditGuard.allowed) {
+          notifyPreSendBlock(queuedEditGuard);
+          return;
+        }
+      } else {
+        if ((!wasCreating && !t) || isReadOnly() || state.sending || state.stopping
+            || activity?.busy || activity?.stopping || !isOnlineNow()
+            || activeQueuedEdit?.state === "starting" || activeQueuedEdit?.hydrating) return;
+        if (hasPendingReceipt()) {
+          notice("上次操作结果尚未确认，请先核对回执后再发送。", true);
+          return;
+        }
+        if (attachments.isLoading()) { notice("附件正在读取，请稍候再发送"); return; }
+      }
       const startEpoch = pane.bindingEpoch;
       const startThreadId = id;
       const cleared = await submitQueuedMessageEdit(pane);
@@ -1472,37 +1534,21 @@ export function createSessionSendController({
       }
       return;
     }
-    if (capabilities.allowEdit === true && editingMessage) return;
-    const activity = id ? receiptActivityForThread(id)
-      : (wasCreating && typeof receiptActivityForPayload === "function"
-        ? receiptActivityForPayload({ backend, instanceId, projectId: creationProject })
-        : null);
-    const isOnlineNow = () => (typeof pane !== "undefined" && !pane.primaryMain && typeof backendConnected === "function" && typeof activePaneBackend === "function"
-      ? backendConnected(activePaneBackend()) : connected);
-    const preSendGuard = typeof canSendMessage === "function" && typeof buildComposerGuardSnapshot === "function"
-      ? canSendMessage(buildComposerGuardSnapshot({
+    // 保留真实 thread?.quotaLimited 与当前定时态 scheduling（仅将具体时间窗留到下方 scheduleGuard 精确提示），
+    // 确保额度受限时立即发送被拦截、而定时发送继续放行至时间窗口校验。
+    const preSendGuard = typeof actionGuards.canSendMessage === "function" && typeof buildComposerGuardSnapshot === "function"
+      ? actionGuards.canSendMessage(buildComposerGuardSnapshot({
           creating: wasCreating,
           hasDraft: true,
           goalMode: false,
-          scheduling: false,
           scheduledAtMs: null,
-          quotaLimited: false,
           running: false,
           compacting: false
         }))
       : null;
     if (preSendGuard) {
       if (!preSendGuard.allowed) {
-        const codes = typeof ACTION_GUARD_CODES !== "undefined" ? ACTION_GUARD_CODES : null;
-        if (preSendGuard.code === (codes?.PENDING_RECEIPT || "pending_receipt")) {
-          notice("上次操作结果尚未确认，请先核对回执后再发送。", true);
-        } else if (preSendGuard.code === (codes?.ATTACHMENTS_LOADING || "attachments_loading")) {
-          notice("附件正在读取，请稍候再发送");
-        } else if (preSendGuard.code === (codes?.FAST_SAVING || "fast_saving")) {
-          notice("正在保存 Fast 设置，请稍后再发送");
-        } else if (preSendGuard.code === (codes?.PERMISSIONS_SAVING || "permissions_saving")) {
-          notice("正在保存权限，请稍后发送");
-        }
+        notifyPreSendBlock(preSendGuard);
         return;
       }
     } else {
@@ -1638,8 +1684,8 @@ export function createSessionSendController({
     if (scheduledAt) {
       // UI-010 单源收口：已选定时芯片提交前统一经 core/action-guards.js 的 canScheduleMessage 校验，
       // 额度受限、排队/暂停或运行中均允许提交定时消息，仅对非法时间窗口、非已有会话、目标互斥与编辑态拦截。
-      const scheduleGuard = typeof canScheduleMessage === "function" && typeof buildComposerGuardSnapshot === "function"
-        ? canScheduleMessage(buildComposerGuardSnapshot({
+      const scheduleGuard = typeof actionGuards.canScheduleMessage === "function" && typeof buildComposerGuardSnapshot === "function"
+        ? actionGuards.canScheduleMessage(buildComposerGuardSnapshot({
             creating: wasCreating,
             goalMode,
             scheduling: true,
@@ -1705,8 +1751,8 @@ export function createSessionSendController({
     const compactionSendReason = compacting && !scheduledAt && !goalMode ? compactionQueueSendReason(id) : "";
     const supportsSteerNow = !(backend === "antigravity" && t?.capabilities?.supportsSteering === false)
       && (backend !== "claude" || claudeNativeQueue(t, backend));
-    const finalSendGuard = typeof canSendMessage === "function" && typeof buildComposerGuardSnapshot === "function"
-      ? canSendMessage(buildComposerGuardSnapshot({
+    const finalSendGuard = typeof actionGuards.canSendMessage === "function" && typeof buildComposerGuardSnapshot === "function"
+      ? actionGuards.canSendMessage(buildComposerGuardSnapshot({
           creating: wasCreating,
           goalMode,
           scheduling: Boolean(scheduledAt),
@@ -1717,13 +1763,13 @@ export function createSessionSendController({
           supportsSteer: supportsSteerNow,
           requireDraftForSchedule: Boolean(scheduledAt),
           // 压缩期间的专属提示由下方 compactionSendReason 处理；目标模式压缩限制已在 resolveGoalComposerBlockReason 校验。
-          compacting: goalMode ? compacting : false,
-          quotaLimited: false
+          // 不再硬编码 quotaLimited: false，真实透传 thread?.quotaLimited，使普通发送按额度门禁拦截、定时发送自动委托 checkScheduleMessage 放行。
+          compacting: goalMode ? compacting : false
         }))
       : null;
     if (finalSendGuard) {
       if (!finalSendGuard.allowed) {
-        const codes = typeof ACTION_GUARD_CODES !== "undefined" ? ACTION_GUARD_CODES : null;
+        const codes = actionGuards.ACTION_GUARD_CODES || null;
         const isEmptyDraft = finalSendGuard.code === (codes?.EMPTY_DRAFT || "empty_draft");
         const isThreadNotLoaded = finalSendGuard.code === (codes?.THREAD_NOT_LOADED || "thread_not_loaded");
         if (!isThreadNotLoaded && finalSendGuard.reason) {
@@ -1757,6 +1803,25 @@ export function createSessionSendController({
       ? ((typeof sharedSettingsState !== "undefined" ? sharedSettingsState.settings?.sessionSendMode : "queue") === "steer" ? "steer" : "queue")
       : "";
     const activeSteerSubmission = requestedSendMode === "steer" && wasActiveOnSend && !(typeof compacting !== "undefined" && compacting);
+    // ARCH-003：排队入队路径（压缩期 queueOnly、显式 sendMode="queue" 运行中入队或非 steer 运行中入队）
+    // 统一经 core/action-guards.js::canQueueMessage 终审校验，消除 0 调用死抽象并保持对外行为一致。
+    const willQueueSubmission = !wasCreating && !goalMode && !scheduledAt
+      && (queueOnly || (wasActiveOnSend && (requestedSendMode === "queue" || (!activeSteerSubmission && !supportsSteerNow))));
+    if (willQueueSubmission && typeof actionGuards.canQueueMessage === "function" && typeof buildComposerGuardSnapshot === "function") {
+      const queueGuard = actionGuards.canQueueMessage(buildComposerGuardSnapshot({
+        creating: false,
+        goalMode: false,
+        scheduling: false,
+        scheduledAtMs: null,
+        hasDraft: hasDraftContent,
+        supportsSteer: supportsSteerNow,
+        compacting
+      }));
+      if (!queueGuard.allowed) {
+        if (queueGuard.reason) notice(queueGuard.reason, true);
+        return;
+      }
+    }
     const model = state.selectedModel || rememberedModel?.model
       || (state.selectedEffort || nativeCodexDefaults || (wasCreating && selectedDraftFast) ? effectiveModelId() : "");
     const effort = state.selectedEffort || (rememberedModel || nativeCodexDefaults ? effectiveEffort() : "");
@@ -2107,8 +2172,8 @@ export function createSessionSendController({
     const activity = id ? receiptActivityForThread(id) : null;
     const paneOnline = typeof pane !== "undefined" && !pane.primaryMain && typeof backendConnected === "function" && typeof activePaneBackend === "function"
       ? backendConnected(activePaneBackend()) : connected;
-    const stopGuard = typeof canStopTurn === "function" && typeof buildComposerGuardSnapshot === "function"
-      ? canStopTurn(buildComposerGuardSnapshot({
+    const stopGuard = typeof actionGuards.canStopTurn === "function" && typeof buildComposerGuardSnapshot === "function"
+      ? actionGuards.canStopTurn(buildComposerGuardSnapshot({
           creating: false,
           compacting: Boolean(id && compactionInProgress(currentCompaction(id), id))
         }))

@@ -1,7 +1,9 @@
+/* 显式锁定 Tailwind v4 与共享组件桥接的 4 层级联顺序：确保 @layer components 始终位于 @layer base 之后、@layer utilities 之前。 */
+@layer theme, base, components, utilities;
 @import "tailwindcss";
 @import "./remote-access.css";
 
-@theme {
+@theme inline {
   --color-background: hsl(var(--background));
   --color-foreground: hsl(var(--foreground));
   --color-card: hsl(var(--card));
@@ -12,7 +14,7 @@
   --color-primary-foreground: hsl(var(--primary-foreground));
   --color-secondary: hsl(var(--secondary));
   --color-secondary-foreground: hsl(var(--secondary-foreground));
-  --color-muted: hsl(var(--muted));
+  --color-muted: hsl(var(--surface-muted));
   --color-muted-foreground: hsl(var(--muted-foreground));
   --color-accent: hsl(var(--accent));
   --color-accent-foreground: hsl(var(--accent-foreground));
@@ -23,108 +25,117 @@
   --color-ring: hsl(var(--ring));
 }
 
-:root,
-.dark {
-  --background: 0 0% 9.4%;
-  --foreground: 0 0% 94%;
-  --card: 0 0% 13%;
-  --card-foreground: 0 0% 94%;
-  --popover: 0 0% 12.5%;
-  --popover-foreground: 0 0% 94%;
-  --primary: 151 72% 53%;
-  --primary-foreground: 150 42% 8%;
-  --secondary: 0 0% 18%;
-  --secondary-foreground: 0 0% 94%;
-  --muted: 0 0% 16%;
-  --muted-foreground: 0 0% 64%;
-  --accent: 220 6% 24%;
-  --accent-foreground: 0 0% 94%;
-  --destructive: 0 72% 44%;
-  --destructive-foreground: 0 0% 98%;
-  --border: 0 0% 19%;
-  --input: 0 0% 18%;
-  --ring: 151 72% 53%;
-  --shell-bg: 0 0% 9.4%;
-  --sidebar-bg: 220 8% 14%;
-  --sidebar-muted: 220 6% 24%;
-  --sidebar-border: 220 5% 19%;
-  --surface-raised: 0 0% 15.5%;
-  --surface-sunken: 0 0% 12%;
-  --brand-accent: 151 72% 53%;
+/* 代理管理器原始 HSL 三元组主题变量位于 Tailwind v4 @layer theme；
+ * 表面弱背景三元组独立命名为 --surface-muted，避免与 harness-bridge.css（@layer components）提供给 shared-ui.css 的合法 <color> 令牌 --muted 冲突。 */
+@layer theme {
+  :root,
+  .dark {
+    --background: 0 0% 9.4%;
+    --foreground: 0 0% 94%;
+    --card: 0 0% 13%;
+    --card-foreground: 0 0% 94%;
+    --popover: 0 0% 12.5%;
+    --popover-foreground: 0 0% 94%;
+    --primary: 151 72% 53%;
+    --primary-foreground: 150 42% 8%;
+    --secondary: 0 0% 18%;
+    --secondary-foreground: 0 0% 94%;
+    --surface-muted: 0 0% 16%;
+    --muted-foreground: 0 0% 64%;
+    --accent: 220 6% 24%;
+    --accent-foreground: 0 0% 94%;
+    --destructive: 0 72% 44%;
+    --destructive-foreground: 0 0% 98%;
+    --border: 0 0% 19%;
+    --input: 0 0% 18%;
+    --ring: 151 72% 53%;
+    --shell-bg: 0 0% 9.4%;
+    --sidebar-bg: 220 8% 14%;
+    --sidebar-muted: 220 6% 24%;
+    --sidebar-border: 220 5% 19%;
+    --surface-raised: 0 0% 15.5%;
+    --surface-sunken: 0 0% 12%;
+    --brand-accent: 151 72% 53%;
+  }
+
+  .light {
+    --background: 0 0% 98%;
+    --foreground: 220 13% 13%;
+    --card: 0 0% 100%;
+    --card-foreground: 220 13% 13%;
+    --popover: 0 0% 100%;
+    --popover-foreground: 220 13% 13%;
+    --primary: 151 64% 36%;
+    --primary-foreground: 0 0% 100%;
+    --secondary: 220 14% 96%;
+    --secondary-foreground: 220 13% 13%;
+    --surface-muted: 220 14% 96%;
+    --muted-foreground: 220 9% 46%;
+    --accent: 220 12% 92%;
+    --accent-foreground: 220 13% 13%;
+    --destructive: 0 72% 44%;
+    --destructive-foreground: 0 0% 98%;
+    --border: 220 13% 88%;
+    --input: 220 13% 88%;
+    --ring: 151 64% 36%;
+    --shell-bg: 220 20% 96%;
+    --sidebar-bg: 220 15% 92%;
+    --sidebar-muted: 220 12% 86%;
+    --sidebar-border: 220 13% 82%;
+    --surface-raised: 0 0% 100%;
+    --surface-sunken: 220 20% 96%;
+    --brand-accent: 151 64% 36%;
+  }
+
+  :root {
+    /* 用户要求管理页与 Harness 共用外观：primary 默认色、实色选中控件及文字选区分别继承；自定义按钮另用 managed-button。 */
+    --control-accent: var(--brand-accent);
+    --control-accent-foreground: var(--primary-foreground);
+    --managed-selection: var(--accent);
+    --managed-selection-text: var(--foreground);
+    --motion-fast: 120ms;
+    --motion-normal: 180ms;
+    --motion-slow: 240ms;
+    --motion-ease: cubic-bezier(0.22, 1, 0.36, 1);
+    --z-topbar: 200;
+    --z-floating-menu: 1000;
+    --z-modal: 20000;
+    --z-tooltip: 20100;
+    --z-toast: 2147483647;
+  }
 }
 
-.light {
-  --background: 0 0% 98%;
-  --foreground: 220 13% 13%;
-  --card: 0 0% 100%;
-  --card-foreground: 220 13% 13%;
-  --popover: 0 0% 100%;
-  --popover-foreground: 220 13% 13%;
-  --primary: 151 64% 36%;
-  --primary-foreground: 0 0% 100%;
-  --secondary: 220 14% 96%;
-  --secondary-foreground: 220 13% 13%;
-  --muted: 220 14% 96%;
-  --muted-foreground: 220 9% 46%;
-  --accent: 220 12% 92%;
-  --accent-foreground: 220 13% 13%;
-  --destructive: 0 72% 44%;
-  --destructive-foreground: 0 0% 98%;
-  --border: 220 13% 88%;
-  --input: 220 13% 88%;
-  --ring: 151 64% 36%;
-  --shell-bg: 220 20% 96%;
-  --sidebar-bg: 220 15% 92%;
-  --sidebar-muted: 220 12% 86%;
-  --sidebar-border: 220 13% 82%;
-  --surface-raised: 0 0% 100%;
-  --surface-sunken: 220 20% 96%;
-  --brand-accent: 151 64% 36%;
-}
+@layer base {
+  :root {
+    background: hsl(var(--background));
+    color: hsl(var(--foreground));
+    color-scheme: dark;
+    font-family:
+      Inter, "Segoe UI", "Microsoft YaHei", system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+    font-size: 14px;
+  }
 
-:root {
-  /* 用户要求管理页与 Harness 共用外观：primary 默认色、实色选中控件及文字选区分别继承；自定义按钮另用 managed-button。 */
-  --control-accent: var(--brand-accent);
-  --control-accent-foreground: var(--primary-foreground);
-  --managed-selection: var(--accent);
-  --managed-selection-text: var(--foreground);
-  background: hsl(var(--background));
-  color: hsl(var(--foreground));
-  color-scheme: dark;
-  --motion-fast: 120ms;
-  --motion-normal: 180ms;
-  --motion-slow: 240ms;
-  --motion-ease: cubic-bezier(0.22, 1, 0.36, 1);
-  --z-topbar: 200;
-  --z-floating-menu: 1000;
-  --z-modal: 20000;
-  --z-tooltip: 20100;
-  --z-toast: 2147483647;
-  font-family:
-    Inter, "Segoe UI", "Microsoft YaHei", system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
-  font-size: 14px;
-}
+  :root.light {
+    color-scheme: light;
+  }
 
-:root.light {
-  color-scheme: light;
-}
+  * {
+    box-sizing: border-box;
+  }
 
-* {
-  box-sizing: border-box;
-}
-
-button,
-a,
-input,
-textarea,
-select {
-  transition:
-    background-color var(--motion-fast) var(--motion-ease),
-    border-color var(--motion-fast) var(--motion-ease),
-    box-shadow var(--motion-fast) var(--motion-ease),
-    color var(--motion-fast) var(--motion-ease),
-    opacity var(--motion-fast) var(--motion-ease),
-    transform var(--motion-fast) var(--motion-ease);
+  button,
+  a,
+  input,
+  textarea,
+  select {
+    transition:
+      background-color var(--motion-fast) var(--motion-ease),
+      border-color var(--motion-fast) var(--motion-ease),
+      box-shadow var(--motion-fast) var(--motion-ease),
+      color var(--motion-fast) var(--motion-ease),
+      opacity var(--motion-fast) var(--motion-ease),
+      transform var(--motion-fast) var(--motion-ease);
+  }
 }
 
 body {
@@ -1939,7 +1950,7 @@ body {
   padding: 12px;
   border: 1px solid hsl(var(--border));
   border-radius: 8px;
-  background: hsl(var(--muted) / 0.28);
+  background: hsl(var(--surface-muted) / 0.28);
 }
 
 .relay-remote-compaction-copy {
@@ -1988,7 +1999,7 @@ body {
   padding: 12px;
   border: 1px solid hsl(var(--border));
   border-radius: 8px;
-  background: hsl(var(--muted) / 0.28);
+  background: hsl(var(--surface-muted) / 0.28);
 }
 
 .relay-subagent-options {
@@ -2070,7 +2081,7 @@ body {
   padding: 12px;
   border: 1px solid hsl(var(--border));
   border-radius: 8px;
-  background: hsl(var(--muted) / 0.28);
+  background: hsl(var(--surface-muted) / 0.28);
 }
 
 .relay-websocket-status {
@@ -2391,7 +2402,7 @@ body {
   gap: 8px;
   border: 1px solid hsl(var(--border));
   border-radius: 8px;
-  background: hsl(var(--muted) / 0.26);
+  background: hsl(var(--surface-muted) / 0.26);
   color: hsl(var(--muted-foreground));
   padding: 0 9px;
   transition:
@@ -2465,13 +2476,13 @@ body {
 }
 
 .remote-context-install-item.installed {
-  background: hsl(var(--muted) / 0.22);
+  background: hsl(var(--surface-muted) / 0.22);
 }
 
 .remote-context-install-item.installed:hover,
 .remote-context-install-item.installed:focus-within {
   border-color: hsl(var(--border));
-  background: hsl(var(--muted) / 0.26);
+  background: hsl(var(--surface-muted) / 0.26);
   box-shadow: none;
 }
 
@@ -2615,7 +2626,7 @@ body {
   justify-content: space-between;
   gap: 10px;
   border-bottom: 1px solid hsl(var(--border) / 0.72);
-  background: hsl(var(--muted) / 0.28);
+  background: hsl(var(--surface-muted) / 0.28);
   padding: 7px 12px;
 }
 
@@ -2720,7 +2731,7 @@ body {
   min-width: 72px;
   max-width: 100%;
   border-radius: 999px;
-  background: hsl(var(--muted) / 0.42);
+  background: hsl(var(--surface-muted) / 0.42);
   padding: 2px 8px;
   color: hsl(var(--foreground));
   font-size: 12px;
@@ -2783,7 +2794,7 @@ body {
   flex: 0 0 auto;
   border: 1px solid hsl(var(--border) / 0.7);
   border-radius: 999px;
-  background: hsl(var(--muted) / 0.42);
+  background: hsl(var(--surface-muted) / 0.42);
   padding: 3px 8px;
   color: hsl(var(--foreground));
   font-size: 11px;
@@ -3443,7 +3454,7 @@ body {
   overflow: hidden;
   height: 8px;
   border-radius: 999px;
-  background: hsl(var(--muted));
+  background: hsl(var(--surface-muted));
 }
 
 .provider-sync-progress-fill {
@@ -5835,7 +5846,7 @@ body {
   position: relative;
   height: 120px;
   overflow: hidden;
-  background: repeating-conic-gradient(hsl(var(--muted)) 0% 25%, transparent 0% 50%) 50% / 16px 16px;
+  background: repeating-conic-gradient(hsl(var(--surface-muted)) 0% 25%, transparent 0% 50%) 50% / 16px 16px;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -6168,6 +6179,8 @@ body {
 
 /* 用户要求管理页表单与普通按钮分色：开关、复选框和选区沿用 Harness 原强调色，不继承自定义按钮色。 */
 ::selection{background:hsl(var(--managed-selection));color:hsl(var(--managed-selection-text))}
-input[type="checkbox"],input[type="radio"]{accent-color:hsl(var(--control-accent))}
+@layer base {
+  input[type="checkbox"],input[type="radio"]{accent-color:hsl(var(--control-accent))}
+}
 :is(.context-enabled-switch,.codex-update-toggle).active .context-switch-track{background:hsl(var(--control-accent))}
 :is(.context-enabled-switch,.codex-update-toggle).active .context-switch-thumb{background:hsl(var(--control-accent-foreground))}

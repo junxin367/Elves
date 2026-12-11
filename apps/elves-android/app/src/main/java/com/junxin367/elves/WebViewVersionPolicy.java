@@ -26,34 +26,105 @@ final class WebViewVersionPolicy {
 
     private static final Pattern VERSION_MAJOR_PATTERN =
         Pattern.compile("^\\s*([0-9]{1,5})(?:\\.[0-9]+|\\s*$)");
+    // 兼容带后缀的包版本串（如 "124.0.6367.82-beta"、"98.0.4758.101 (arm64)"），提取纯点分数字版本供统一诊断上报。
+    private static final Pattern DIAGNOSTIC_VERSION_PATTERN =
+        Pattern.compile("^\\s*([0-9]{1,5}(?:\\.[0-9]+){1,4})(?=$|[\\s\\-_+(/])");
     // 左侧收紧为行首或空白/左括号/分号边界，拒绝 My-Chrome/、Vendor/Chrome/ 等连字符或斜杠伪 token，
     // 保留右侧边界与 [50, 500] 合法主版本区间回退扫描。
     private static final Pattern UA_CHROME_MAJOR_PATTERN =
         Pattern.compile("(?<=^|[\\s(;])Chrome/([0-9]{1,5})(?:\\.[0-9]+)*(?=$|[\\s;)/])");
+    private static final Pattern UA_CHROME_VERSION_PATTERN =
+        Pattern.compile("(?<=^|[\\s(;])Chrome/(([0-9]{1,5})(?:\\.[0-9]+)*)(?=$|[\\s;)/])");
+
+    static final class DetectionResult {
+        final int chromiumMajor;
+        final String diagnosticVersion;
+
+        DetectionResult(int chromiumMajor, String diagnosticVersion) {
+            this.chromiumMajor = chromiumMajor;
+            this.diagnosticVersion = (diagnosticVersion == null || diagnosticVersion.isEmpty())
+                ? "unknown" : diagnosticVersion;
+        }
+    }
 
     private WebViewVersionPolicy() {}
 
-    static int detectChromiumMajor(Context context) {
+    static DetectionResult detect(Context context) {
         if (context == null) {
-            return UNKNOWN_MAJOR;
+            return new DetectionResult(UNKNOWN_MAJOR, "unknown");
         }
+        String packageVersionName = null;
         try {
             PackageInfo info = WebViewCompat.getCurrentWebViewPackage(context);
             if (info != null) {
-                int major = parsePlausibleMajor(info.versionName);
-                if (major != UNKNOWN_MAJOR) {
-                    return major;
-                }
+                packageVersionName = info.versionName;
             }
         } catch (Throwable ignored) {
             // 某些定制 ROM 或缺少 WebView 包时回退 User-Agent 探测，绝不引起启动崩溃。
         }
+        String userAgent = null;
         try {
-            String userAgent = WebSettings.getDefaultUserAgent(context);
-            return parseChromeMajorFromUserAgent(userAgent);
+            userAgent = WebSettings.getDefaultUserAgent(context);
         } catch (Throwable ignored) {
-            return UNKNOWN_MAJOR;
+            // UA 读取失败时回退 PackageInfo 版本，绝不引起启动崩溃。
         }
+        int major = resolveChromiumMajor(userAgent, packageVersionName);
+        String diagnosticVersion = resolveDiagnosticVersion(packageVersionName, userAgent);
+        return new DetectionResult(major, diagnosticVersion);
+    }
+
+    static int detectChromiumMajor(Context context) {
+        return detect(context).chromiumMajor;
+    }
+
+    // 优先校验 User-Agent 中由 Chromium 引擎自身上报的 Chrome/<major>，
+    // 避免 OEM 定制 APK versionName 恰好落入 [50, 500] 区间时短路跳过 UA 导致误判或漏判；
+    // 仅当 UA 不可用或不含合法 Chrome/<major> 时回退解析 PackageInfo.versionName。
+    static int resolveChromiumMajor(String userAgent, String packageVersionName) {
+        int uaMajor = parseChromeMajorFromUserAgent(userAgent);
+        if (uaMajor != UNKNOWN_MAJOR) {
+            return uaMajor;
+        }
+        return parsePlausibleMajor(packageVersionName);
+    }
+
+    // 统一诊断 webViewVersion 口径：与主版本检测同源，优先采用 UA 中的 Chrome/<ver>，
+    // 缺失时回退 PackageInfo.versionName（兼容带 -beta/_oem/(arm64) 等后缀的版本串）。
+    static String resolveDiagnosticVersion(String packageVersionName, String userAgent) {
+        String uaVersion = parseChromeVersionFromUserAgent(userAgent);
+        if (uaVersion != null) {
+            return uaVersion;
+        }
+        String pkgVersion = parseDiagnosticPackageVersion(packageVersionName);
+        return pkgVersion != null ? pkgVersion : "unknown";
+    }
+
+    static String parseChromeVersionFromUserAgent(String userAgent) {
+        if (userAgent == null || userAgent.isEmpty()) {
+            return null;
+        }
+        Matcher matcher = UA_CHROME_VERSION_PATTERN.matcher(userAgent);
+        while (matcher.find()) {
+            int major = normalizePlausibleMajor(matcher.group(2));
+            if (major != UNKNOWN_MAJOR) {
+                return matcher.group(1);
+            }
+        }
+        return null;
+    }
+
+    static String parseDiagnosticPackageVersion(String versionName) {
+        if (versionName == null || versionName.isEmpty()) {
+            return null;
+        }
+        Matcher matcher = DIAGNOSTIC_VERSION_PATTERN.matcher(versionName);
+        if (!matcher.find()) {
+            return null;
+        }
+        String candidate = matcher.group(1);
+        int dotIdx = candidate.indexOf('.');
+        String majorPart = dotIdx > 0 ? candidate.substring(0, dotIdx) : candidate;
+        return normalizePlausibleMajor(majorPart) != UNKNOWN_MAJOR ? candidate : null;
     }
 
     static int parsePlausibleMajor(String versionName) {

@@ -5,6 +5,7 @@ import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.ActivityNotFoundException;
 import android.content.ClipData;
+import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageInfo;
 import android.graphics.Bitmap;
@@ -74,6 +75,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
 
@@ -87,8 +89,9 @@ public final class MainActivity extends Activity {
     private static final long READY_TIMEOUT_MS = 15_000L;
     private static final long UPDATE_CHECK_INTERVAL_MS = 15L * 60L * 1000L;
     private static final long MAX_ATTACHMENT_BYTES = 512L * 1024L * 1024L;
-    // 2026-12-10 用户拍板 Android WebView 最低基线 Chromium 99+：进程内仅提醒一次，不反复打断也不阻断降级展示。
-    private static volatile boolean legacyWebViewWarningShown;
+    // 2026-12-10 用户拍板 Android WebView 最低基线 Chromium 99+：仅在用户明确确认/关闭提示（或降级 Toast 已弹出）后置位，
+    // 横竖屏旋转导致 Activity 重建期间不得提前置位以免提示丢失，且绝不阻断降级展示。
+    private static volatile boolean legacyWebViewWarningAcknowledged;
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final ExecutorService background = Executors.newSingleThreadExecutor();
@@ -105,7 +108,7 @@ public final class MainActivity extends Activity {
     private NotificationController notifications;
     private DiagnosticsStore diagnostics;
     private String diagnosticsOrigin = "";
-    private String webViewVersion = "unknown";
+    private volatile String webViewVersion = "unknown";
     private FrameLayout root;
     private volatile WebView webView;
     private ResourceStore.Snapshot snapshot;
@@ -114,7 +117,9 @@ public final class MainActivity extends Activity {
     private TextView resourceStatus;
     private Runnable readyTimeout;
     private AlertDialog legacyWebViewDialog;
-    private Runnable legacyWebViewWarningTask;
+    private volatile Runnable legacyWebViewWarningTask;
+    private Runnable legacyWebViewDecorTask;
+    private boolean dismissingLegacyWebViewForDestroy;
     private boolean pageReady;
     private boolean pageAuthenticated;
     private NotificationPublisher.OpenTarget pendingNotificationOpen;
@@ -168,12 +173,13 @@ public final class MainActivity extends Activity {
             "phase", "create", "sdk", Build.VERSION.SDK_INT,
             "webViewVersion", webViewVersion, "network", diagnosticsNetwork()
         ));
-        maybeWarnLegacyWebView();
         root = new FrameLayout(this);
         root.setBackgroundColor(getColor(R.color.login_background));
         installWindowInsetsListener(root);
         setContentView(root);
         root.requestApplyInsets();
+        // 将 WebView 完整检测（含 UA 联合校验）延后到首帧挂载后异步执行，避免阻塞 setContentView 冷启动。
+        scheduleLegacyWebViewCheck();
         appUpdates = new AppUpdateController(this);
         notifications = new NotificationController(this, this::handleNotificationAuthorizationLost);
         ambientLight = new AmbientLightController(this, this::publishAmbientLight);
@@ -2571,46 +2577,85 @@ public final class MainActivity extends Activity {
         }
     }
 
+    // 轻量读取包版本作启动期初始值（兼容带后缀版本串）；完整 UA 联合口径由首帧后异步检测刷新。
     private static String readWebViewVersion() {
         try {
             PackageInfo info = WebView.getCurrentWebViewPackage();
-            String version = info == null ? "" : info.versionName;
-            return version != null && version.matches("[0-9]+(?:\\.[0-9]+){1,4}")
-                ? version : "unknown";
+            String version = info == null ? null : info.versionName;
+            return WebViewVersionPolicy.resolveDiagnosticVersion(version, null);
         } catch (RuntimeException ignored) {
             return "unknown";
         }
     }
 
     // 2026-12-10 用户拍板 Android WebView 最低基线 Chromium 99+（支持 CSS @layer 分层样式）：
-    // 启动时轻量检测系统 WebView 主版本，低于 99 时弹出非阻塞中文提示，不崩溃、不阻断后续登录与降级渲染。
-    private void maybeWarnLegacyWebView() {
-        int major = WebViewVersionPolicy.detectChromiumMajor(this);
-        if (!WebViewVersionPolicy.isBelowBaseline(major)) {
-            return;
+    // 在首帧挂载后通过后台单线程执行 UA + PackageInfo 联合探测，绝不阻塞 onCreate/setContentView 冷启动；
+    // 同步统一诊断 webViewVersion 口径，并在低于基线且用户尚未确认时切主线程弹出非阻塞中文提示。
+    private void scheduleLegacyWebViewCheck() {
+        Window window = getWindow();
+        View decor = window != null ? window.getDecorView() : null;
+        if (legacyWebViewDecorTask != null && decor != null) {
+            decor.removeCallbacks(legacyWebViewDecorTask);
+            legacyWebViewDecorTask = null;
         }
-        diagnostic("native.lifecycle", DiagnosticsPolicy.fields(
-            "phase", "create",
-            "reason", "unsupported",
-            "webViewVersion", webViewVersion
-        ));
-        if (legacyWebViewWarningShown) {
-            return;
+        final Context appContext = getApplicationContext();
+        final Runnable kickoff = new Runnable() {
+            @Override
+            public void run() {
+                if (legacyWebViewDecorTask == this) {
+                    legacyWebViewDecorTask = null;
+                }
+                if (isFinishing() || isDestroyed()) {
+                    return;
+                }
+                try {
+                    background.execute(() -> {
+                        WebViewVersionPolicy.DetectionResult result = WebViewVersionPolicy.detect(appContext);
+                        if (!"unknown".equals(result.diagnosticVersion)) {
+                            webViewVersion = result.diagnosticVersion;
+                        }
+                        if (!WebViewVersionPolicy.isBelowBaseline(result.chromiumMajor)) {
+                            return;
+                        }
+                        maybeWarnLegacyWebView(result.chromiumMajor, result.diagnosticVersion);
+                    });
+                } catch (RejectedExecutionException ignored) {
+                    // Activity 正在销毁导致后台池已关闭，安全忽略。
+                }
+            }
+        };
+        if (decor != null) {
+            legacyWebViewDecorTask = kickoff;
+            decor.post(kickoff);
+        } else {
+            legacyWebViewDecorTask = kickoff;
+            mainHandler.post(kickoff);
         }
-        // 避免在 post 前过早置位 legacyWebViewWarningShown：若 Activity 在回调执行前销毁，
-        // 保持未提示状态以免整进程永久漏提示；同时托管弹窗与回调生命周期，防止窗口泄漏。
-        if (legacyWebViewWarningTask != null) {
-            mainHandler.removeCallbacks(legacyWebViewWarningTask);
-            legacyWebViewWarningTask = null;
-        }
+    }
+
+    private void maybeWarnLegacyWebView(int major, String resolvedVersion) {
+        final String reportedVersion = (resolvedVersion != null && !"unknown".equals(resolvedVersion))
+            ? resolvedVersion : webViewVersion;
         final String message = WebViewVersionPolicy.buildUpgradeNotice(major);
         final Runnable task = new Runnable() {
             @Override
             public void run() {
-                if (legacyWebViewWarningTask == this) {
-                    legacyWebViewWarningTask = null;
+                if (legacyWebViewWarningTask != this) {
+                    return;
                 }
-                if (legacyWebViewWarningShown || isFinishing() || isDestroyed()) {
+                legacyWebViewWarningTask = null;
+                if (isFinishing() || isDestroyed()) {
+                    return;
+                }
+                diagnostic("native.lifecycle", DiagnosticsPolicy.fields(
+                    "phase", "create",
+                    "reason", "unsupported",
+                    "webViewVersion", reportedVersion
+                ));
+                if (legacyWebViewWarningAcknowledged) {
+                    return;
+                }
+                if (legacyWebViewDialog != null && legacyWebViewDialog.isShowing()) {
                     return;
                 }
                 AlertDialog dialog = null;
@@ -2619,17 +2664,23 @@ public final class MainActivity extends Activity {
                         .setTitle("建议升级系统 WebView")
                         .setMessage(message)
                         .setCancelable(true)
-                        .setPositiveButton("我知道了", null)
+                        .setPositiveButton("我知道了", (d, which) -> legacyWebViewWarningAcknowledged = true)
+                        .setOnCancelListener(d -> legacyWebViewWarningAcknowledged = true)
                         .create();
                     final AlertDialog created = dialog;
                     created.setOnDismissListener(d -> {
                         if (legacyWebViewDialog == created) {
                             legacyWebViewDialog = null;
                         }
+                        // 仅当用户主动确认/关闭时标记已确认；横竖屏旋转等销毁重建触发 dismissLegacyWebViewWarning()
+                        // 时保持未确认状态，使重建后的新 Activity 自动恢复提示。
+                        if (!dismissingLegacyWebViewForDestroy) {
+                            legacyWebViewWarningAcknowledged = true;
+                        }
                     });
+                    dismissingLegacyWebViewForDestroy = false;
                     legacyWebViewDialog = created;
                     created.show();
-                    legacyWebViewWarningShown = true;
                     return;
                 } catch (Throwable ignored) {
                     if (legacyWebViewDialog == dialog) {
@@ -2647,17 +2698,32 @@ public final class MainActivity extends Activity {
                 }
                 try {
                     Toast.makeText(getApplicationContext(), message, Toast.LENGTH_LONG).show();
-                    legacyWebViewWarningShown = true;
+                    legacyWebViewWarningAcknowledged = true;
                 } catch (Throwable ignored) {
                     // 兜底提示同样失败时不置位，允许后续启动重试且绝不引起崩溃。
                 }
             }
         };
+        Runnable previous = legacyWebViewWarningTask;
         legacyWebViewWarningTask = task;
+        if (previous != null) {
+            mainHandler.removeCallbacks(previous);
+        }
         mainHandler.post(task);
     }
 
     private void dismissLegacyWebViewWarning() {
+        dismissingLegacyWebViewForDestroy = true;
+        Runnable decorTask = legacyWebViewDecorTask;
+        legacyWebViewDecorTask = null;
+        if (decorTask != null) {
+            Window window = getWindow();
+            View decor = window != null ? window.getDecorView() : null;
+            if (decor != null) {
+                decor.removeCallbacks(decorTask);
+            }
+            mainHandler.removeCallbacks(decorTask);
+        }
         Runnable pendingTask = legacyWebViewWarningTask;
         legacyWebViewWarningTask = null;
         if (pendingTask != null) {

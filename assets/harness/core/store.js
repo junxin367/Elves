@@ -93,7 +93,11 @@ function toSnapshot(value, shouldFreeze) {
 
 /**
  * @template S
- * @typedef {{ equals?: (a: S, b: S) => boolean, freeze?: boolean }} StoreOptions
+ * @typedef {{
+ *   equals?: (a: S, b: S) => boolean,
+ *   freeze?: boolean,
+ *   onNotificationError?: (error: unknown, originalError: unknown) => void
+ * }} StoreOptions
  */
 
 /**
@@ -136,6 +140,9 @@ function toSnapshot(value, shouldFreeze) {
 export function createStore(initialState, options = {}) {
   const equals = typeof options?.equals === "function" ? options.equals : shallowEqual;
   const shouldFreeze = options?.freeze !== false;
+  const onNotificationError = typeof options?.onNotificationError === "function"
+    ? options.onNotificationError
+    : null;
 
   /** @type {S} */
   const initialSnapshot = toSnapshot(initialState, shouldFreeze);
@@ -179,6 +186,8 @@ export function createStore(initialState, options = {}) {
     if (notifying) return;
     notifying = true;
     let head = 0;
+    /** @type {unknown[]} */
+    const listenerErrors = [];
     try {
       while (head < pendingNotifications.length) {
         const item = pendingNotifications[head];
@@ -191,12 +200,27 @@ export function createStore(initialState, options = {}) {
           // 回归防护（P1-1）：订阅代次门禁，确保在回调重入 setState 后动态注册的新订阅者
           // 绝不会收到注册前或注册当下已提交的旧版本事件，消除跨版本倒退抖动。
           if (item.context.revision <= entry.minRevision) continue;
-          entry.listener(item.nextState, item.prevState, item.context);
+          try {
+            entry.listener(item.nextState, item.prevState, item.context);
+          } catch (error) {
+            // 受控异常隔离：单个订阅者抛错不中断同轮剩余订阅者，也不丢弃 pendingNotifications 中已提交的后续版本，
+            // 全部派发结束后统一上报首个或聚合异常。
+            listenerErrors.push(error);
+          }
         }
       }
     } finally {
       pendingNotifications.length = 0;
       notifying = false;
+    }
+    if (listenerErrors.length === 1) {
+      throw listenerErrors[0];
+    }
+    if (listenerErrors.length > 1) {
+      throw new AggregateError(
+        listenerErrors,
+        `Store 通知期间有 ${listenerErrors.length} 个订阅者抛出异常`
+      );
     }
   }
 
@@ -367,10 +391,13 @@ export function createStore(initialState, options = {}) {
     }
     batchDepth += 1;
     let threw = false;
+    /** @type {unknown} */
+    let batchError = undefined;
     try {
       return fn();
     } catch (error) {
       threw = true;
+      batchError = error;
       throw error;
     } finally {
       batchDepth -= 1;
@@ -392,11 +419,19 @@ export function createStore(initialState, options = {}) {
             meta: lastMeta
           };
           if (threw) {
-            // 事务抛错前已提交的状态变更仍需同步订阅者，但不得覆盖事务体原始异常。
+            // 事务抛错前已提交的状态变更仍需同步订阅者；既不得覆盖事务体原始异常，也不得静默吞掉订阅者异常。
             try {
               notify(currentState, startState, context);
-            } catch {
-              // 保留原始业务异常向外传播
+            } catch (notifyError) {
+              if (onNotificationError) {
+                try {
+                  onNotificationError(notifyError, batchError);
+                } catch {
+                  // 防止诊断回调本身二次抛错覆写事务体原始异常
+                }
+              } else if (typeof console !== "undefined" && typeof console.error === "function") {
+                console.error("[core/store] batch 事务抛错后派发订阅通知失败：", notifyError);
+              }
             }
           } else {
             notify(currentState, startState, context);

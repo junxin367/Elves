@@ -5,12 +5,7 @@
 import { $ } from "../../ui/dom.js";
 import { activePopup } from "../../ui/popup.js";
 import { nestedVerticalScrollCanConsume } from "../../ui/scroll-follow.js";
-import {
-  canScheduleMessage,
-  canSendMessage,
-  canStartGoal,
-  evaluateComposerGuards
-} from "../../core/action-guards.js";
+import * as actionGuards from "../../core/action-guards.js";
 import {
   getMainConversationPane, getMainPaneComposer, getMainPaneRef, readMainComposerState, readMainSessionState
 } from "../../core/pane-registry.js";
@@ -92,9 +87,9 @@ export function buildMainComposerGuardSnapshot(overrides = {}) {
     || (typeof conversationInstanceId === "function"
       ? conversationInstanceId(thread || (selectedId ? { id: selectedId } : (creating && backend ? { backend } : null)))
       : "");
-  const instanceEnabled = !instanceId
-    || typeof sessionInstanceEnabled !== "function"
-    || sessionInstanceEnabled(instanceId) !== false;
+  const instanceEnabled = typeof actionGuards.resolveInstanceEnabledFlag === "function"
+    ? actionGuards.resolveInstanceEnabledFlag(instanceId, sessionInstanceEnabled)
+    : (!instanceId || typeof sessionInstanceEnabled !== "function" || sessionInstanceEnabled(instanceId) !== false);
   const deleting = !creating && Boolean(selectedId && (
     (typeof threadDeletionLocked === "function" && threadDeletionLocked(selectedId))
     || (typeof threadDeleted === "function" && threadDeleted(selectedId))
@@ -119,6 +114,7 @@ export function buildMainComposerGuardSnapshot(overrides = {}) {
     ? composerState.selectedScheduledAt
     : null;
   const promptEl = getMainPaneRef("prompt");
+  const permissionsBtn = getMainPaneRef("permissionsBtn");
   const draftText = typeof promptEl?.value === "string"
     ? promptEl.value
     : (typeof promptEl?.textContent === "string" ? promptEl.textContent : "");
@@ -130,7 +126,7 @@ export function buildMainComposerGuardSnapshot(overrides = {}) {
   const editingQueued = typeof editingQueuedMessage !== "undefined" ? editingQueuedMessage : null;
   const editingMsg = typeof editingMessage !== "undefined" ? editingMessage : null;
   const pendingReceipt = Boolean(typeof pending !== "undefined" && pending && receiptInView(pending));
-  return {
+  const rawSnapshot = {
     thread,
     threadId: selectedId || null,
     connected: Boolean(connected),
@@ -157,21 +153,24 @@ export function buildMainComposerGuardSnapshot(overrides = {}) {
     hasAttachments,
     hasQuotes,
     attachmentsLoading: mainComposer?.attachments?.isLoading?.() === true,
+    permissionsSaving: permissionsBtn?.dataset?.saving === "true",
     supportsScheduled: session?.capabilities?.scheduledMessages === true,
-    supportsSendMode: session?.capabilities?.sessionSendMode === true,
-    ...overrides
+    supportsSendMode: session?.capabilities?.sessionSendMode === true
   };
+  return typeof actionGuards.buildComposerGuardSnapshot === "function"
+    ? actionGuards.buildComposerGuardSnapshot(rawSnapshot, overrides)
+    : { ...rawSnapshot, ...overrides };
 }
 
 export function evaluateMainComposerGuards(overrides = {}) {
-  if (typeof evaluateComposerGuards !== "function") return null;
-  return evaluateComposerGuards(buildMainComposerGuardSnapshot(overrides));
+  if (typeof actionGuards.evaluateComposerGuards !== "function") return null;
+  return actionGuards.evaluateComposerGuards(buildMainComposerGuardSnapshot(overrides));
 }
 
 export function canScheduleMainComposerMessage(overrides = {}) {
   const snapshot = buildMainComposerGuardSnapshot(overrides);
-  if (typeof canScheduleMessage === "function") {
-    return canScheduleMessage(snapshot);
+  if (typeof actionGuards.canScheduleMessage === "function") {
+    return actionGuards.canScheduleMessage(snapshot);
   }
   return {
     // 与 core/action-guards.js:408 保持三态口径一致：仅明确为 false 时视为实例停用。
@@ -187,8 +186,8 @@ export function canScheduleMainComposerMessage(overrides = {}) {
 
 export function canSendMainComposerMessage(overrides = {}) {
   const snapshot = buildMainComposerGuardSnapshot(overrides);
-  if (typeof canSendMessage === "function") {
-    return canSendMessage(snapshot);
+  if (typeof actionGuards.canSendMessage === "function") {
+    return actionGuards.canSendMessage(snapshot);
   }
   return {
     allowed: Boolean(snapshot.connected && !snapshot.readOnly && (snapshot.creating || snapshot.hasThread)),
@@ -199,8 +198,8 @@ export function canSendMainComposerMessage(overrides = {}) {
 
 export function canStartMainComposerGoal(overrides = {}) {
   const snapshot = buildMainComposerGuardSnapshot(overrides);
-  if (typeof canStartGoal === "function") {
-    return canStartGoal(snapshot);
+  if (typeof actionGuards.canStartGoal === "function") {
+    return actionGuards.canStartGoal(snapshot);
   }
   return {
     allowed: Boolean(snapshot.connected && !snapshot.readOnly && !snapshot.scheduling
