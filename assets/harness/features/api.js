@@ -13,6 +13,14 @@ import { threadActionReadOnly } from "./session/capabilities.js";
 import { currentChannelMeasurements, markMessageChannelUnavailable } from "./session/connection-state.js";
 import { threadDeleted, threadDeletionLocked } from "./sidebar/deletion-state.js";
 
+const THREAD_READ_ERROR_PATHS = new Set([
+  "/api/read/thread",
+  "/api/read/history",
+  "/api/read/turnIndex",
+  "/api/read/turnsAround",
+  "/api/read/hydrateOutput",
+]);
+
 export function operationErrorState(error) {
   // 用户要求明确失败不再出现回执确认。原生明确未知优先，HTTP 状态码不能覆盖已派发的证据。
   const state = error?.operationState || error?.approvalState;
@@ -117,7 +125,7 @@ export async function api(path, body, id, signal, { resourcePriority = "foregrou
     const buildRemoteError = (status, payloadResult, contentType = "application/json") => Object.assign(
       new Error(typeof payloadResult?.message === "string" && payloadResult.message || `HTTP ${status}`), {
         code: status,
-        ...(["/api/read/thread", "/api/read/history"].includes(path) && typeof body?.threadId === "string"
+        ...(THREAD_READ_ERROR_PATHS.has(path) && typeof body?.threadId === "string"
           ? { readThreadId: body.threadId,
             readThreadScope: typeof deviceId === "string" ? JSON.stringify([deviceId, deviceCreatedAtMs]) : null } : {}),
         remoteApplicationError: payloadResult?.ok === false && typeof payloadResult.message === "string"
@@ -269,4 +277,67 @@ export function promoteReadPriority(request, resourcePriority) {
       typeof REQUEST_PRIORITY === "object" ? REQUEST_PRIORITY.P2 : 2
     );
   }
+}
+
+/**
+ * 读取指定会话的轻量化轮次目录索引（走统一 Read-Over-WS + HTTP 回退与 P0 交互读优先级）。
+ *
+ * @param {string} threadId
+ * @param {{ signal?: AbortSignal | null, resourcePriority?: string, isSidePanel?: boolean }} [opts]
+ * @returns {Promise<{ ok: boolean, threadId: string, entries: unknown[] }>}
+ */
+export function readTurnIndex(threadId, opts = {}) {
+  const normalizedThreadId = typeof threadId === "string" ? threadId.trim() : "";
+  if (!normalizedThreadId) {
+    return Promise.reject(Object.assign(new Error("会话 ID 无效"), { code: 400, notSubmitted: true }));
+  }
+  const { signal = null, ...apiOpts } = opts && typeof opts === "object" ? opts : {};
+  return api("/api/read/turnIndex", { threadId: normalizedThreadId }, null, signal, apiOpts);
+}
+
+/**
+ * 按 `turnSeq` 或 `turnId` 双向窗口定位轻量轮次（供虚拟列表锚点跳定位与分离窗口翻页）。
+ *
+ * @param {string} threadId
+ * @param {{ turnSeq?: number, turnId?: string, before?: number, after?: number }} [params]
+ * @param {{ signal?: AbortSignal | null, resourcePriority?: string, isSidePanel?: boolean }} [opts]
+ * @returns {Promise<{ ok: boolean, threadId: string, anchorTurnSeq: number | null, turns: unknown[], hasOlder: boolean, hasNewer: boolean, totalTurns: number }>}
+ */
+export function readTurnsAround(threadId, params = {}, opts = {}) {
+  const normalizedThreadId = typeof threadId === "string" ? threadId.trim() : "";
+  if (!normalizedThreadId) {
+    return Promise.reject(Object.assign(new Error("会话 ID 无效"), { code: 400, notSubmitted: true }));
+  }
+  const input = params && typeof params === "object" ? params : {};
+  const body = { threadId: normalizedThreadId };
+  if (Number.isInteger(input.turnSeq) && input.turnSeq >= 0) body.turnSeq = input.turnSeq;
+  if (typeof input.turnId === "string" && input.turnId.trim()) body.turnId = input.turnId.trim();
+  if (body.turnSeq === undefined && body.turnId === undefined) {
+    return Promise.reject(Object.assign(new Error("turnsAround 必须提供 turnSeq 或 turnId"), { code: 400, notSubmitted: true }));
+  }
+  if (Number.isInteger(input.before) && input.before >= 0) body.before = input.before;
+  if (Number.isInteger(input.after) && input.after >= 0) body.after = input.after;
+  const { signal = null, ...apiOpts } = opts && typeof opts === "object" ? opts : {};
+  return api("/api/read/turnsAround", body, null, signal, apiOpts);
+}
+
+/**
+ * 按 `(threadId, blobId)` 按需解压拉取被 `deferOutput` 拆离的完整工具输出正文。
+ *
+ * @param {string} threadId
+ * @param {string} blobId
+ * @param {{ signal?: AbortSignal | null, resourcePriority?: string, isSidePanel?: boolean }} [opts]
+ * @returns {Promise<{ ok: boolean, threadId: string, blobId: string, content: string }>}
+ */
+export function hydrateToolOutput(threadId, blobId, opts = {}) {
+  const normalizedThreadId = typeof threadId === "string" ? threadId.trim() : "";
+  const normalizedBlobId = typeof blobId === "string" ? blobId.trim() : "";
+  if (!normalizedThreadId) {
+    return Promise.reject(Object.assign(new Error("会话 ID 无效"), { code: 400, notSubmitted: true }));
+  }
+  if (!normalizedBlobId) {
+    return Promise.reject(Object.assign(new Error("blobId 参数无效"), { code: 400, notSubmitted: true }));
+  }
+  const { signal = null, ...apiOpts } = opts && typeof opts === "object" ? opts : {};
+  return api("/api/read/hydrateOutput", { threadId: normalizedThreadId, blobId: normalizedBlobId }, null, signal, apiOpts);
 }

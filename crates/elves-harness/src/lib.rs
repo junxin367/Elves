@@ -954,6 +954,25 @@ impl HarnessController {
         self.attach_history_images_for_thread(inferred.as_deref(), value);
     }
 
+    fn attach_turn_images_for_thread(&self, turn: &mut Value, thread_id: Option<&str>) {
+        // 兼容 history 扁平轮次（turn.items）与 turnsAround 的 StoredTurn 形态（turn.payload.items）。
+        if let Some(items) = turn.get_mut("items").and_then(Value::as_array_mut) {
+            for item in items {
+                self.attach_item_images_for_thread(item, thread_id);
+            }
+            return;
+        }
+        if let Some(items) = turn
+            .get_mut("payload")
+            .and_then(|payload| payload.get_mut("items"))
+            .and_then(Value::as_array_mut)
+        {
+            for item in items {
+                self.attach_item_images_for_thread(item, thread_id);
+            }
+        }
+    }
+
     fn attach_history_images_for_thread(&self, thread_id: Option<&str>, value: &mut Value) {
         let resolved = thread_id
             .filter(|id| !id.is_empty())
@@ -964,14 +983,24 @@ impl HarnessController {
             self.engines.quote_refs.ensure_thread_loaded(tid);
         }
         if value.get("scope").and_then(Value::as_str) == Some("items") {
-            for item in value["data"].as_array_mut().into_iter().flatten() {
+            for item in value
+                .get_mut("data")
+                .and_then(Value::as_array_mut)
+                .into_iter()
+                .flatten()
+            {
                 self.attach_item_images_for_thread(item, resolved.as_deref());
             }
             return;
         }
-        for turn in value["data"].as_array_mut().into_iter().flatten() {
-            for item in turn["items"].as_array_mut().into_iter().flatten() {
-                self.attach_item_images_for_thread(item, resolved.as_deref());
+        for key in ["data", "turns"] {
+            for turn in value
+                .get_mut(key)
+                .and_then(Value::as_array_mut)
+                .into_iter()
+                .flatten()
+            {
+                self.attach_turn_images_for_thread(turn, resolved.as_deref());
             }
         }
     }

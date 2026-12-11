@@ -98,6 +98,9 @@ function settleFastPathScroll(root, {
 }
 
 function buildPaneFastPathItemCtx(pane, prefix) {
+  const onHydrate = typeof pane?.onHydrate === "function"
+    ? pane.onHydrate
+    : (typeof pane?.paneRef?.onHydrate === "function" ? pane.paneRef.onHydrate : null);
   return {
     mode: pane.mode,
     threadId: pane.threadId,
@@ -105,6 +108,7 @@ function buildPaneFastPathItemCtx(pane, prefix) {
     thread: pane.thread,
     streamKeyPrefix: prefix,
     markdownOptions: pane.markdownOptions || null,
+    ...(onHydrate ? { onHydrate } : {}),
     pane: pane.paneRef || pane
   };
 }
@@ -376,6 +380,9 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
   const streamKeyPrefix = pane.streamKeyPrefix || "";
   const isThreadRunning = () => pane.isActiveThread();
   const isCompactionLocked = () => pane.compactionLocked();
+  const onHydrate = typeof pane?.onHydrate === "function"
+    ? pane.onHydrate
+    : (typeof pane?.paneRef?.onHydrate === "function" ? pane.paneRef.onHydrate : null);
   const itemCtx = {
     mode: pane.mode,
     threadId: activeThreadId,
@@ -383,6 +390,7 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
     thread: activeThread,
     streamKeyPrefix,
     markdownOptions: pane.markdownOptions || null,
+    ...(onHydrate ? { onHydrate } : {}),
     pane: pane.paneRef || pane
   };
   const activityCtx = {

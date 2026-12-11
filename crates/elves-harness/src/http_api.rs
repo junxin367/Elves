@@ -2016,13 +2016,13 @@ pub(super) async fn execute_read_value(
     let post_started = Instant::now();
     let needs_images = matches!(
         action.as_str(),
-        "history" | "thread" | "queue" | "queueEdit" | "sendState"
+        "history" | "turnsAround" | "thread" | "queue" | "queueEdit" | "sendState"
     );
     if needs_images {
         let controller_clone = controller.clone();
         let action_clone = action.clone();
         let history_thread_id = payload["threadId"].as_str().map(str::to_owned);
-        // 将历史图片/内联文件元信息探测（含 symlink_metadata 与图片解码）及引用旁路按需加载放入 blocking 池，
+        // 将历史/窗口轮次的图片/内联文件元信息探测（含 symlink_metadata 与图片解码）及引用旁路按需加载放入 blocking 池，
         // 避免在 Tokio async worker 线程上执行同步文件 I/O 阻塞其他并发切换请求。
         value = tokio::task::spawn_blocking(move || {
             if let Some(tid) = history_thread_id.as_deref().filter(|s| !s.is_empty()) {
@@ -2031,7 +2031,7 @@ pub(super) async fn execute_read_value(
                     .quote_refs
                     .ensure_thread_loaded(tid);
             }
-            if action_clone == "history" {
+            if action_clone == "history" || action_clone == "turnsAround" {
                 controller_clone
                     .attach_history_images_for_thread(history_thread_id.as_deref(), &mut value);
             } else {

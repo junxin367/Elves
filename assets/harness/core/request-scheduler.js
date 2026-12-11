@@ -1,5 +1,5 @@
 // 统一前端请求优先级调度器与在途只读去重：
-// - P0（核心读取 thread/history、用户主动写操作、会话鉴权/回执）：直通不排队，且在途时暂停低优 P2/P3 新派发让路；
+// - P0（核心读取 thread/history/turnIndex/turnsAround/hydrateOutput、用户主动写操作、会话鉴权/回执）：直通不排队，且在途时暂停低优 P2/P3 新派发让路；
 // - P1（当前会话必要辅助：定时消息、权限、模型、队列、Fast）：核心之后派发；
 // - P2（界面辅助：关联会话、open-in、skills、侧栏、统计、额度）：HTTP 降级路径限并发 <= 2（侧边 iframe <= 1）；
 // - P3（后台低优与轮询）：空闲时派发；
@@ -16,6 +16,9 @@ export const REQUEST_PRIORITY = Object.freeze({
 const P0_PATHS = new Set([
   "/api/read/thread",
   "/api/read/history",
+  "/api/read/turnIndex",
+  "/api/read/turnsAround",
+  "/api/read/hydrateOutput",
   "/api/session",
 ]);
 const P1_PATHS = new Set([

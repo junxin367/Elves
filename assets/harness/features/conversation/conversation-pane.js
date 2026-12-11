@@ -17,6 +17,7 @@ import {
   isElementLayoutVisible, markTrackedScrollersHiddenIn, restoreTrackedScrollersIn
 } from "../../ui/scroll-follow.js";
 import { createStateBlock } from "../../ui/state-block.js";
+import { isDeferredToolOutputStub } from "../../core/object-capabilities.js";
 import { getOpenOverlaySnapshot } from "../../core/overlay-coordinator.js";
 import {
   getPaneDispatchErrors, isWorkspaceVisible, registerConversationPane, registerMainConversationPane,
@@ -24,6 +25,7 @@ import {
 } from "../../core/pane-registry.js";
 import { connected, pageLeaving, session, transportConnected } from "../../core/state.js";
 import { randomId } from "../../core/util.js";
+import { hydrateToolOutput } from "../api.js";
 import { sendSyncSatisfied } from "../composer/send-state.js";
 import { skillScopeKey } from "../composer/skill-catalog.js";
 import { replaceAsyncQuestions, replaceBlockingRequests } from "../approval-state.js";
@@ -63,6 +65,204 @@ import { mountTaskPlanScroll, taskPlanScrollHandled } from "./task-plan-scroll.j
 function statusTypeOf(status) {
   const value = status?.status || status;
   return typeof value === "string" ? value : value?.type || "";
+}
+
+const DEFERRED_HYDRATE_TOP_FIELDS = Object.freeze([
+  "deferredOutput",
+  "backgroundOutput",
+  "aggregatedOutput",
+  "output",
+  "stdout",
+  "stderr",
+  "diff",
+  "content"
+]);
+const DEFERRED_HYDRATE_TOP_FIELD_SET = new Set(DEFERRED_HYDRATE_TOP_FIELDS);
+const DEFERRED_HYDRATE_CHANGE_FIELDS = Object.freeze(["diff", "patch", "content"]);
+const DEFERRED_HYDRATE_CHANGE_FIELD_RE = /^changes\[(\d+)\]\.(diff|patch|content)$/;
+
+function readDeferredBlobId(value) {
+  if (!isDeferredToolOutputStub(value)) return "";
+  if (typeof value.blobId === "string" && value.blobId.trim()) return value.blobId.trim();
+  if (typeof value.blob_id === "string" && value.blob_id.trim()) return value.blob_id.trim();
+  return "";
+}
+
+function normalizeHydrateRequests(payload) {
+  if (!payload || typeof payload !== "object") return [];
+  const rawList = Array.isArray(payload.blobs) && payload.blobs.length > 0
+    ? payload.blobs
+    : [payload];
+  const entries = [];
+  for (const raw of rawList) {
+    if (!raw || typeof raw !== "object") continue;
+    const blobId = typeof raw.blobId === "string" && raw.blobId.trim()
+      ? raw.blobId.trim()
+      : (typeof raw.blob_id === "string" && raw.blob_id.trim() ? raw.blob_id.trim() : "");
+    if (!blobId) continue;
+    const fieldName = typeof raw.fieldName === "string" ? raw.fieldName.trim() : "";
+    entries.push({ blobId, fieldName });
+  }
+  return entries;
+}
+
+function itemContainsAnyDeferredBlobId(item, blobIdSet) {
+  if (!item || typeof item !== "object" || !blobIdSet?.size) return false;
+  for (const field of DEFERRED_HYDRATE_TOP_FIELDS) {
+    const id = readDeferredBlobId(item[field]);
+    if (id && blobIdSet.has(id)) return true;
+  }
+  if (Array.isArray(item.changes)) {
+    for (const change of item.changes) {
+      if (!change || typeof change !== "object") continue;
+      for (const field of DEFERRED_HYDRATE_CHANGE_FIELDS) {
+        const id = readDeferredBlobId(change[field]);
+        if (id && blobIdSet.has(id)) return true;
+      }
+    }
+  }
+  return false;
+}
+
+function findTurnAndItemForHydration(turnsMap, { turnId = "", itemId = "", item = null, blobIds = null } = {}) {
+  const candidates = [];
+  if (turnId && turnsMap.has(turnId)) candidates.push(turnsMap.get(turnId));
+  for (const turn of turnsMap.values()) {
+    if (!turn || (turnId && turn.id === turnId)) continue;
+    candidates.push(turn);
+  }
+  for (const turn of candidates) {
+    const items = Array.isArray(turn?.items) ? turn.items : [];
+    if (!items.length) continue;
+    if (itemId) {
+      const idx = items.findIndex(entry => entry && entry.id != null && String(entry.id) === itemId);
+      if (idx >= 0) return { turn, itemIndex: idx, currentItem: items[idx] };
+    }
+    if (item) {
+      const idx = items.indexOf(item);
+      if (idx >= 0) return { turn, itemIndex: idx, currentItem: items[idx] };
+    }
+    if (blobIds?.size) {
+      const idx = items.findIndex(entry => itemContainsAnyDeferredBlobId(entry, blobIds));
+      if (idx >= 0) return { turn, itemIndex: idx, currentItem: items[idx] };
+    }
+  }
+  return null;
+}
+
+function assignTopLevelHydratedField(nextItem, fieldName, hydratedText) {
+  if (fieldName === "deferredOutput") {
+    delete nextItem.deferredOutput;
+    if (nextItem.type === "commandExecution") {
+      if (isDeferredToolOutputStub(nextItem.output) && typeof nextItem.aggregatedOutput === "string") {
+        nextItem.output = hydratedText;
+      } else {
+        nextItem.aggregatedOutput = hydratedText;
+      }
+    } else {
+      nextItem.output = hydratedText;
+    }
+    return;
+  }
+  nextItem[fieldName] = hydratedText;
+  // commandExecution 的常规展示管线优先读取 backgroundOutput/aggregatedOutput/output；
+  // 当仅 stdout/stderr 为延迟存根且三者为空时，同步填充 output 保证补水后可立即渲染正文。
+  if (nextItem.type === "commandExecution" && (fieldName === "stdout" || fieldName === "stderr")) {
+    const hasPrimaryOutput = typeof nextItem.backgroundOutput === "string"
+      || (typeof nextItem.aggregatedOutput === "string" && nextItem.aggregatedOutput.length > 0)
+      || (typeof nextItem.output === "string" && nextItem.output.length > 0);
+    if (!hasPrimaryOutput && !isDeferredToolOutputStub(nextItem.aggregatedOutput) && !isDeferredToolOutputStub(nextItem.output)) {
+      nextItem.output = hydratedText;
+    }
+  }
+}
+
+function applyHydratedOutputsToItem(sourceItem, entries, contentByBlobId) {
+  const nextItem = { ...sourceItem };
+  let nextChanges = null;
+  const ensureNextChanges = () => {
+    if (!nextChanges && Array.isArray(sourceItem?.changes)) {
+      nextChanges = sourceItem.changes.slice();
+    }
+    return nextChanges;
+  };
+  for (const entry of entries) {
+    if (!contentByBlobId.has(entry.blobId)) continue;
+    const hydratedText = contentByBlobId.get(entry.blobId);
+    const changeMatch = entry.fieldName ? entry.fieldName.match(DEFERRED_HYDRATE_CHANGE_FIELD_RE) : null;
+    if (changeMatch) {
+      const changeIdx = Number(changeMatch[1]);
+      const changeField = changeMatch[2];
+      const list = ensureNextChanges();
+      if (list && changeIdx >= 0 && changeIdx < list.length && list[changeIdx] && typeof list[changeIdx] === "object") {
+        list[changeIdx] = { ...list[changeIdx], [changeField]: hydratedText };
+        continue;
+      }
+    }
+    if (entry.fieldName && DEFERRED_HYDRATE_TOP_FIELD_SET.has(entry.fieldName)) {
+      assignTopLevelHydratedField(nextItem, entry.fieldName, hydratedText);
+      continue;
+    }
+    // 未指定 fieldName 或字段路径不匹配时，按 blobId 精确扫描并替换对应的延迟存根。
+    let matched = false;
+    for (const field of DEFERRED_HYDRATE_TOP_FIELDS) {
+      if (readDeferredBlobId(nextItem[field]) === entry.blobId) {
+        assignTopLevelHydratedField(nextItem, field, hydratedText);
+        matched = true;
+      }
+    }
+    if (Array.isArray(sourceItem?.changes)) {
+      const list = ensureNextChanges();
+      for (let idx = 0; idx < list.length; idx++) {
+        const change = list[idx];
+        if (!change || typeof change !== "object") continue;
+        let updatedChange = null;
+        for (const field of DEFERRED_HYDRATE_CHANGE_FIELDS) {
+          if (readDeferredBlobId(change[field]) === entry.blobId) {
+            if (!updatedChange) updatedChange = { ...change };
+            updatedChange[field] = hydratedText;
+            matched = true;
+          }
+        }
+        if (updatedChange) list[idx] = updatedChange;
+      }
+    }
+    if (!matched) {
+      assignTopLevelHydratedField(
+        nextItem,
+        nextItem.type === "commandExecution" ? "aggregatedOutput" : "output",
+        hydratedText
+      );
+    }
+  }
+  // 清理同 item 上仍引用本次已补水 blobId 的其他重复存根字段，避免重绘后再次命中 deferred 分支。
+  for (const field of DEFERRED_HYDRATE_TOP_FIELDS) {
+    const id = readDeferredBlobId(nextItem[field]);
+    if (id && contentByBlobId.has(id)) {
+      assignTopLevelHydratedField(nextItem, field, contentByBlobId.get(id));
+    }
+  }
+  const activeChanges = nextChanges || (Array.isArray(sourceItem?.changes) ? sourceItem.changes : null);
+  if (activeChanges) {
+    for (let idx = 0; idx < activeChanges.length; idx++) {
+      const change = activeChanges[idx];
+      if (!change || typeof change !== "object") continue;
+      let updatedChange = null;
+      for (const field of DEFERRED_HYDRATE_CHANGE_FIELDS) {
+        const id = readDeferredBlobId(change[field]);
+        if (id && contentByBlobId.has(id)) {
+          if (!updatedChange) updatedChange = { ...change };
+          updatedChange[field] = contentByBlobId.get(id);
+        }
+      }
+      if (updatedChange) {
+        const list = ensureNextChanges();
+        if (list) list[idx] = updatedChange;
+      }
+    }
+  }
+  if (nextChanges) nextItem.changes = nextChanges;
+  return nextItem;
 }
 
 function createSkeletonPlaceholder() {
@@ -787,6 +987,79 @@ export function createSessionPanel({
     return createSkeletonPlaceholder();
   }
 
+  async function handleHydrateToolOutput(payload) {
+    const targetThreadId = currentThreadId();
+    const expectedEpoch = state.bindingEpoch;
+    const expectedScope = activeScope();
+    if (disposed || !targetThreadId || !expectedScope || !isScopeValid()) {
+      return { hydrated: false, stale: true };
+    }
+    const entries = normalizeHydrateRequests(payload);
+    if (!entries.length) {
+      throw new Error("缺少可加载的输出标识");
+    }
+    const uniqueBlobIds = [...new Set(entries.map(entry => entry.blobId))];
+    const contentByBlobId = new Map();
+    const isStillCurrent = () => !disposed
+      && isScopeValid()
+      && currentThreadId() === targetThreadId
+      && state.bindingEpoch === expectedEpoch
+      && activeScope() === expectedScope;
+    try {
+      await Promise.all(uniqueBlobIds.map(async blobId => {
+        const response = await hydrateToolOutput(targetThreadId, blobId, {
+          isSidePanel: paneMode !== "main"
+        });
+        if (typeof response?.content !== "string") {
+          throw new Error("服务端未返回有效的完整输出内容");
+        }
+        contentByBlobId.set(blobId, response.content);
+      }));
+    } catch (error) {
+      if (!isStillCurrent()) return { hydrated: false, stale: true };
+      throw error;
+    }
+    if (!isStillCurrent()) {
+      return { hydrated: false, stale: true };
+    }
+    const blobIdSet = new Set(uniqueBlobIds);
+    const matched = findTurnAndItemForHydration(state.turns, {
+      turnId: typeof payload?.turnId === "string" ? payload.turnId : "",
+      itemId: typeof payload?.itemId === "string"
+        ? payload.itemId
+        : (payload?.item?.id != null ? String(payload.item.id) : ""),
+      item: payload?.item || null,
+      blobIds: blobIdSet
+    });
+    if (!matched) {
+      return { hydrated: false, stale: true };
+    }
+    const { turn: targetTurn, itemIndex, currentItem } = matched;
+    const nextItem = applyHydratedOutputsToItem(currentItem, entries, contentByBlobId);
+    const nextItems = (targetTurn.items || []).slice();
+    nextItems[itemIndex] = nextItem;
+    const nextTurn = { ...targetTurn, items: nextItems };
+    state.turns.set(targetTurn.id, nextTurn);
+    const nextVer = ++state.messageVersion;
+    state.turnVersions.set(targetTurn.id, nextVer);
+    const itemKey = `${targetTurn.id}:${nextItem.id ?? itemIndex}`;
+    state.itemVersions.set(itemKey, nextVer);
+    dataController.syncLiveStore({
+      broadcast: true,
+      touchTurns: [targetTurn.id],
+      touchItems: [itemKey]
+    });
+    schedulePaneMessages(true);
+    return {
+      hydrated: true,
+      threadId: targetThreadId,
+      turnId: targetTurn.id,
+      itemId: nextItem.id ?? null,
+      item: nextItem,
+      hydratedBlobIds: uniqueBlobIds
+    };
+  }
+
   function buildRenderContext() {
     const id = currentThreadId();
     return {
@@ -814,6 +1087,7 @@ export function createSessionPanel({
       widthAnchor,
       streamKeyPrefix,
       markdownOptions,
+      onHydrate: handleHydrateToolOutput,
       nativeDialog: state.thread?.nativeDialog ?? null,
       isActiveThread: isPaneActiveThread,
       isReadOnly: isPaneReadOnly,
@@ -1875,6 +2149,7 @@ export function createSessionPanel({
     },
     renderMessages: (keep = true) => doRenderMessages(keep),
     markdownOptions,
+    onHydrate: handleHydrateToolOutput,
     scheduleMessages: (keep = true) => schedulePaneMessages(keep),
     scheduleHistoryLoad: (visibleItems = false) => schedulePaneHistoryLoad(visibleItems),
     scheduleStreamItemUpdate: (turnId, item) => scheduleStreamItemUpdateFor(buildRenderContext(), turnId, item),

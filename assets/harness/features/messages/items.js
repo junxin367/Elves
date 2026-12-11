@@ -314,7 +314,31 @@ export function renderItem(item, previous, inActivity = false, running = false, 
       details.replaceChildren(summary);
     }
   }
-  const outputOptions = { streaming: active, streamKey, ...(mdBase ? { markdownOptions: mdBase } : {}) };
+  const hydrateHandler = typeof ctx?.onHydrate === "function"
+    ? payload => {
+      const currentItem = payload?.item || details._toolOutputItem || item;
+      const itemId = currentItem?.id != null ? String(currentItem.id) : (item?.id != null ? String(item.id) : "");
+      const suffix = itemId ? `:${itemId}` : "";
+      const resolvedTurnId = typeof ctx.turnId === "string" && ctx.turnId
+        ? ctx.turnId
+        : (suffix && typeof itemKey === "string" && itemKey.endsWith(suffix)
+          ? itemKey.slice(0, -suffix.length)
+          : (typeof itemKey === "string" && itemKey.includes(":") ? itemKey.slice(0, itemKey.indexOf(":")) : ""));
+      return ctx.onHydrate({
+        ...(payload && typeof payload === "object" ? payload : {}),
+        turnId: resolvedTurnId || payload?.turnId || "",
+        itemId: itemId || payload?.itemId || "",
+        itemKey: itemKey || payload?.itemKey || "",
+        item: currentItem
+      });
+    }
+    : null;
+  const outputOptions = {
+    streaming: active,
+    streamKey,
+    ...(mdBase ? { markdownOptions: mdBase } : {}),
+    ...(hydrateHandler ? { onHydrate: hydrateHandler } : {})
+  };
   details._toolOutputItem = item;
   details._toolOutputOptions = outputOptions;
   details.ontoggle = () => {
