@@ -323,7 +323,7 @@ export function renderItem(item, previous, inActivity = false, running = false, 
         ? ctx.turnId
         : (suffix && typeof itemKey === "string" && itemKey.endsWith(suffix)
           ? itemKey.slice(0, -suffix.length)
-          : (typeof itemKey === "string" && itemKey.includes(":") ? itemKey.slice(0, itemKey.indexOf(":")) : ""));
+          : (typeof itemKey === "string" && itemKey.includes(":") ? itemKey.slice(0, itemKey.lastIndexOf(":")) : ""));
       return ctx.onHydrate({
         ...(payload && typeof payload === "object" ? payload : {}),
         turnId: resolvedTurnId || payload?.turnId || "",

@@ -61,6 +61,10 @@ import {
   clearStreamPacer, flushStreamPacer, registerStreamPacerListener, seedStreamPacerFromTurns, unregisterStreamPacerListener
 } from "./stream-pacer.js";
 import { mountTaskPlanScroll, taskPlanScrollHandled } from "./task-plan-scroll.js";
+import { createUserMessageNav } from "./user-message-nav.js";
+import {
+  WINDOW_MODES, collectSelectionPinnedTurnIds, createWindowedTranscriptController
+} from "./windowed-transcript.js";
 
 function statusTypeOf(status) {
   const value = status?.status || status;
@@ -508,6 +512,7 @@ export function createSessionPanel({
     set followMessages(value) {
       initialFollowMessages = value !== false;
       scrollFollow?.setFollow(initialFollowMessages);
+      if (initialFollowMessages) releaseLiveTailAnchorPin({ scheduleSync: true });
     },
     get historyScrollTop() { return scrollFollow ? scrollFollow.lastTop : initialHistoryScrollTop; },
     set historyScrollTop(value) {
@@ -539,10 +544,27 @@ export function createSessionPanel({
     notifiedFastMode: undefined,
     knownTurnCount: null,
     sideHistoryVersion: null,
+    windowHasOlder: false,
+    windowHasNewer: false,
+    windowTotalTurns: null,
     pendingRenderDirty: false,
     pendingScrollKeep: true
   };
   root.dataset.bindingEpoch = String(state.bindingEpoch);
+
+  const windowController = createWindowedTranscriptController();
+  const windowSpacers = new Map();
+  let windowSyncFrame = null;
+  let windowSyncReason = "";
+  let shrinkBackfillCount = 0;
+  let inShrinkBackfillFrame = false;
+  let lastWindowPlan = null;
+  let lastRenderedTurnList = [];
+  let pendingJumpTargetTurnId = null;
+  let pendingJumpTargetScroll = true;
+  let lastProgrammaticJumpTop = null;
+  let hadSelectionPins = false;
+  const transcriptRenderListeners = new Set();
 
   let visible = false;
   let workspaceVisible = isWorkspaceVisible();
@@ -567,6 +589,7 @@ export function createSessionPanel({
   let delegatedSubScrollers = null;
   let widthAnchor = null;
   let composerController = null;
+  let userMessageNav = null;
   let lastTabStateSignature = "";
   let ownedMediaPreviewDialog = null;
   // 显式记录本面板实际获取的 (scope, threadId) 租约，确保登出/换授权时即使全局 session 已先置空也能准确归还旧 scope 租约。
@@ -709,9 +732,240 @@ export function createSessionPanel({
     }
   }
 
+  function cancelWindowSyncFrame() {
+    if (windowSyncFrame != null && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(windowSyncFrame);
+    }
+    windowSyncFrame = null;
+    windowSyncReason = "";
+  }
+
+  function releaseLiveTailAnchorPin({ scheduleSync = false } = {}) {
+    // ARCH-004 Phase 4（P2-2）：live-tail 本地 jumpToTurn 写入的 "anchor" Pin 仅做瞬时落位保护；
+    // 用户滚回贴底或主动滚动离开后自动清理，避免永久常驻 DOM；detached-window 锚点保持不动。
+    if (windowController.mode !== WINDOW_MODES.LIVE_TAIL) return false;
+    if (windowController.pinnedTurnIds.size === 0) return false;
+    const beforeSize = windowController.pinnedTurnIds.size;
+    windowController.setPinnedTurnIds("anchor", []);
+    const released = windowController.pinnedTurnIds.size < beforeSize;
+    if (released && scheduleSync) scheduleWindowSyncOnScroll();
+    return released;
+  }
+
+  function resetWindowedTranscriptState() {
+    cancelWindowSyncFrame();
+    windowController.reset();
+    windowSpacers.clear();
+    shrinkBackfillCount = 0;
+    inShrinkBackfillFrame = false;
+    lastWindowPlan = null;
+    lastRenderedTurnList = [];
+    pendingJumpTargetTurnId = null;
+    pendingJumpTargetScroll = true;
+    lastProgrammaticJumpTop = null;
+    hadSelectionPins = false;
+    state.windowHasOlder = false;
+    state.windowHasNewer = false;
+    state.windowTotalTurns = null;
+  }
+
+  function getRenderedTurnNode(turnId) {
+    if (disposed || typeof turnId !== "string" || !turnId) return null;
+    const cached = state.renderedTurns.get(turnId);
+    if (cached && cached.isConnected !== false) return cached;
+    if (messagesEl?.children) {
+      for (const child of messagesEl.children) {
+        const id = child?.dataset?.turnId || child?.getAttribute?.("data-turn-id") || "";
+        if (id === turnId) return child;
+      }
+    }
+    return null;
+  }
+
+  function scrollToRenderedTurn(turnId) {
+    if (disposed || !messagesEl || !turnId) return false;
+    const node = getRenderedTurnNode(turnId);
+    if (!node) return false;
+    clearScrollShrinkBuffer(messagesEl);
+    widthAnchor?.invalidate?.();
+    const beforeTop = messagesEl.scrollTop;
+    if (typeof node.scrollIntoView === "function") {
+      try {
+        node.scrollIntoView({ block: "center", behavior: "auto" });
+      } catch {
+        node.scrollIntoView();
+      }
+    } else if (typeof node.getBoundingClientRect === "function" && typeof messagesEl.getBoundingClientRect === "function") {
+      const nodeRect = node.getBoundingClientRect();
+      const boxRect = messagesEl.getBoundingClientRect();
+      const targetTop = messagesEl.scrollTop + (nodeRect.top - boxRect.top)
+        - Math.max(0, ((messagesEl.clientHeight || 0) - (nodeRect.height || 0)) / 2);
+      const maxTop = Math.max(0, (messagesEl.scrollHeight || 0) - (messagesEl.clientHeight || 0));
+      messagesEl.scrollTop = Math.max(0, Math.min(maxTop, targetTop));
+    }
+    widthAnchor?.noteProgrammaticScroll?.(messagesEl, beforeTop, { force: true });
+    lastProgrammaticJumpTop = messagesEl.scrollTop;
+    state.historyScrollTop = messagesEl.scrollTop;
+    updateScrollControl();
+    return true;
+  }
+
+  function scrollToBottomForLiveTail({ smooth = false } = {}) {
+    if (disposed || !messagesEl) return;
+    callbacks.onBeforeScrollToBottom?.();
+    releaseLiveTailAnchorPin({ scheduleSync: false });
+    scrollFollow?.setFollow(true);
+    clearScrollShrinkBuffer(messagesEl);
+    widthAnchor?.invalidate?.();
+    const beforeTop = messagesEl.scrollTop;
+    if (smooth && typeof messagesEl.scrollTo === "function") {
+      try {
+        messagesEl.scrollTo({ top: messagesEl.scrollHeight, behavior: "smooth" });
+      } catch {
+        scrollFollow?.scrollToBottom({ force: true });
+      }
+    } else if (scrollFollow?.scrollToBottom) {
+      scrollFollow.scrollToBottom({ force: true });
+    } else {
+      messagesEl.scrollTop = messagesEl.scrollHeight;
+    }
+    widthAnchor?.noteProgrammaticScroll?.(messagesEl, beforeTop, { force: true });
+    state.historyScrollTop = messagesEl.scrollTop;
+    updateScrollControl();
+    triggerReachedBottomRead();
+  }
+
+  function onTranscriptRender(listener) {
+    if (typeof listener !== "function") return () => {};
+    transcriptRenderListeners.add(listener);
+    return () => {
+      transcriptRenderListeners.delete(listener);
+    };
+  }
+
+  function notifyTranscriptRender(summary) {
+    if (!summary || disposed) return;
+    lastRenderedTurnList = Array.isArray(summary.renderableTurns) ? summary.renderableTurns : [];
+    lastWindowPlan = summary.windowPlan || null;
+    if (!transcriptRenderListeners.size) return;
+    const payload = {
+      paneId,
+      threadId: currentThreadId(),
+      bindingEpoch: state.bindingEpoch,
+      mode: windowController.mode,
+      totalTurns: summary.totalTurns ?? lastRenderedTurnList.length,
+      renderedTurnIds: Array.isArray(summary.visibleTurnIds) ? [...summary.visibleTurnIds] : [],
+      windowPlan: lastWindowPlan,
+      followMessages: state.followMessages,
+      hasOlder: windowController.mode === WINDOW_MODES.DETACHED ? windowController.hasOlder : Boolean(state.historyCursor),
+      hasNewer: windowController.mode === WINDOW_MODES.DETACHED ? windowController.hasNewer : false
+    };
+    for (const listener of [...transcriptRenderListeners]) {
+      try {
+        listener(payload);
+      } catch {
+        // 隔离外部只读监听异常，避免阻断主正文渲染管线。
+      }
+    }
+  }
+
+  function checkAndSyncWindowForViewport() {
+    const syncReason = windowSyncReason;
+    windowSyncFrame = null;
+    windowSyncReason = "";
+    if (disposed || !visible || !messagesEl || messageFrame != null) return;
+    const viewportHeight = typeof messagesEl.clientHeight === "number" && Number.isFinite(messagesEl.clientHeight)
+      ? messagesEl.clientHeight
+      : 0;
+    if (!(viewportHeight > 0 && lastRenderedTurnList.length > windowController.minWindowTurns)) return;
+    const viewportTop = state.followMessages && !(callbacks.isComposerCollapsed?.() === true)
+      && windowController.mode === WINDOW_MODES.LIVE_TAIL
+      ? Number.MAX_SAFE_INTEGER
+      : Math.max(0, Number.isFinite(messagesEl.scrollTop) ? messagesEl.scrollTop : 0);
+    const nextPlan = windowController.computeVisibleWindow({
+      turns: lastRenderedTurnList,
+      viewportTop,
+      viewportHeight
+    });
+    const prevPlan = lastWindowPlan;
+    const changed = !prevPlan
+      || prevPlan.virtualized !== nextPlan.virtualized
+      || prevPlan.startIdx !== nextPlan.startIdx
+      || prevPlan.endIdx !== nextPlan.endIdx
+      || prevPlan.visibleTurnIds.length !== nextPlan.visibleTurnIds.length
+      || prevPlan.visibleTurnIds.some((id, idx) => id !== nextPlan.visibleTurnIds[idx]);
+    if (changed) {
+      if (syncReason === "height-shrink-backfill") {
+        inShrinkBackfillFrame = true;
+        try {
+          doRenderMessages(true);
+        } finally {
+          inShrinkBackfillFrame = false;
+        }
+      } else {
+        doRenderMessages(true);
+      }
+    }
+  }
+
+  function scheduleWindowSyncOnScroll(options = null) {
+    if (disposed || !visible || !messagesEl) return;
+    if (state.turns.size <= windowController.minWindowTurns && lastRenderedTurnList.length <= windowController.minWindowTurns) {
+      return;
+    }
+    const reason = typeof options?.reason === "string" ? options.reason : "";
+    if (reason === "height-shrink-backfill") {
+      // ARCH-004 Phase 4（P2-1）：单渲染周期最多补调 2 次防死循环；已有同类补帧排队时不重复消耗配额。
+      if (windowSyncFrame != null && windowSyncReason === "height-shrink-backfill") return;
+      if (shrinkBackfillCount >= 2) return;
+      shrinkBackfillCount += 1;
+      if (windowSyncFrame != null) {
+        windowSyncReason = "height-shrink-backfill";
+        return;
+      }
+    } else if (windowSyncFrame != null) {
+      return;
+    }
+    windowSyncReason = reason;
+    if (typeof requestAnimationFrame === "function") {
+      windowSyncFrame = requestAnimationFrame(checkAndSyncWindowForViewport);
+    } else {
+      checkAndSyncWindowForViewport();
+    }
+  }
+
+  function handleSelectionChange() {
+    if (disposed || !messagesEl) return;
+    const selection = typeof document !== "undefined" && typeof document.getSelection === "function"
+      ? document.getSelection()
+      : (typeof globalThis.getSelection === "function" ? globalThis.getSelection() : null);
+    const ids = collectSelectionPinnedTurnIds(selection, messagesEl);
+    windowController.setPinnedTurnIds("selection", ids);
+    const hadPinsBefore = hadSelectionPins;
+    hadSelectionPins = ids.size > 0;
+    // 选区释放后若此前存在跨窗口离屏保留轮次，调度一次轻量重绘回收离屏节点。
+    if (hadPinsBefore && !hadSelectionPins && lastWindowPlan?.virtualized && lastWindowPlan.pinnedRetainedIds.length > 0) {
+      schedulePaneMessages(true);
+    }
+  }
+
+  function handleViewportScroll() {
+    const movedAwayFromJump = lastProgrammaticJumpTop == null
+      || Math.abs((messagesEl?.scrollTop || 0) - lastProgrammaticJumpTop) > 1.5;
+    if (state.followMessages || movedAwayFromJump) {
+      lastProgrammaticJumpTop = null;
+      releaseLiveTailAnchorPin({ scheduleSync: false });
+    }
+    scheduleWindowSyncOnScroll();
+    userMessageNav?.syncCurrentReading?.();
+  }
+
   function updateScrollControl() {
     if (disposed || !messagesEl || !scrollToBottomBtn) return;
-    const away = messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight >= 100;
+    // ARCH-004 Phase 4（Round 2 P1-2）：只要处于 DETACHED 分离历史窗口（无论 hasNewer 布尔值如何），
+    // 悬浮回底按钮始终保持可达，从结构上杜绝无出口 DETACHED 死锁。
+    const detachedWindow = windowController.mode === WINDOW_MODES.DETACHED;
+    const away = detachedWindow || (messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight >= 100);
     scrollToBottomBtn.hidden = !currentThreadId() || !away;
     const running = isPaneActiveThread();
     const nextState = running ? "working" : "latest";
@@ -736,7 +990,8 @@ export function createSessionPanel({
     for (const node of messagesEl.querySelectorAll(".history-load")) {
       node.disabled = loading;
       const requested = state.historyLoadingTurnId ? node.dataset.turnId === state.historyLoadingTurnId
-        : state.historyLoadingOlder ? node.dataset.historyPage === "older" && !node.dataset.turnId : !node.dataset.historyPage;
+        : state.historyLoadingOlder ? node.dataset.historyPage === "older" && !node.dataset.turnId
+        : node.dataset.historyPage === "newer" ? false : !node.dataset.historyPage;
       node.textContent = loading && requested ? "加载中…" : node.dataset.label;
     }
   }
@@ -809,6 +1064,8 @@ export function createSessionPanel({
       return;
     }
     clearPendingStreamItems();
+    cancelWindowSyncFrame();
+    if (!inShrinkBackfillFrame) shrinkBackfillCount = 0;
     if (messageFrame != null && typeof cancelAnimationFrame === "function") {
       cancelAnimationFrame(messageFrame);
       messageFrame = null;
@@ -919,9 +1176,16 @@ export function createSessionPanel({
     },
     onMarkVisibleRead: explicitOpen => {
       const id = currentThreadId();
-      if (!id) return;
+      if (!id || windowController.mode === WINDOW_MODES.DETACHED) return;
       void markVisibleThreadRead(id, capabilities.fixedThread ? { opened: explicitOpen, pane } : { opened: explicitOpen }).catch(() => {});
-    }
+    },
+    windowController,
+    onPrepareJumpTarget: (turnId, opts = {}) => {
+      pendingJumpTargetTurnId = typeof turnId === "string" && turnId ? turnId : null;
+      pendingJumpTargetScroll = opts?.scroll !== false;
+    },
+    onScrollToBottom: scrollToBottomForLiveTail,
+    onSyncWindowControls: updateScrollControl
   });
 
   function renderPlaceholder() {
@@ -1040,15 +1304,20 @@ export function createSessionPanel({
     nextItems[itemIndex] = nextItem;
     const nextTurn = { ...targetTurn, items: nextItems };
     state.turns.set(targetTurn.id, nextTurn);
-    const nextVer = ++state.messageVersion;
-    state.turnVersions.set(targetTurn.id, nextVer);
-    const itemKey = `${targetTurn.id}:${nextItem.id ?? itemIndex}`;
-    state.itemVersions.set(itemKey, nextVer);
-    dataController.syncLiveStore({
-      broadcast: true,
-      touchTurns: [targetTurn.id],
-      touchItems: [itemKey]
-    });
+    const detached = windowController?.mode === WINDOW_MODES.DETACHED;
+    // ARCH-004 Phase 4：DETACHED 期间仅就地补水当前分离窗口视图，保持版本面冻结且不写回共享 liveStore，
+    // 防止并发 returnToLiveTail 命中 history.js:186 误过滤蒸发正常轮次。
+    if (!detached) {
+      const nextVer = ++state.messageVersion;
+      state.turnVersions.set(targetTurn.id, nextVer);
+      const itemKey = `${targetTurn.id}:${nextItem.id ?? itemIndex}`;
+      state.itemVersions.set(itemKey, nextVer);
+      dataController.syncLiveStore({
+        broadcast: true,
+        touchTurns: [targetTurn.id],
+        touchItems: [itemKey]
+      });
+    }
     schedulePaneMessages(true);
     return {
       hydrated: true,
@@ -1085,6 +1354,8 @@ export function createSessionPanel({
       sessionPlan: state.sessionPlan,
       backend: paneBackend(),
       widthAnchor,
+      windowController,
+      windowSpacers,
       streamKeyPrefix,
       markdownOptions,
       onHydrate: handleHydrateToolOutput,
@@ -1093,6 +1364,19 @@ export function createSessionPanel({
       isReadOnly: isPaneReadOnly,
       compactionLocked: isPaneCompactionLocked,
       hasPendingRenderFrame: () => messageFrame != null,
+      consumePendingJumpTarget: () => {
+        const target = pendingJumpTargetTurnId;
+        const shouldScroll = pendingJumpTargetScroll;
+        pendingJumpTargetTurnId = null;
+        pendingJumpTargetScroll = true;
+        return target ? { turnId: target, scroll: shouldScroll } : null;
+      },
+      scrollToRenderedTurn,
+      scheduleWindowSyncOnScroll,
+      returnToLiveTail: options => (typeof dataController.returnToLiveTail === "function"
+        ? dataController.returnToLiveTail(options)
+        : Promise.resolve({ ok: false, reason: "unsupported" })),
+      onRenderComplete: notifyTranscriptRender,
       getSortedTurns: () => capabilities.writable
         ? withSentMessageDisplays([...state.turns.values()], id, { knownTurnIds: state.claudeOrder })
         : [...state.turns.values()],
@@ -1131,7 +1415,7 @@ export function createSessionPanel({
       if (disposed || !visible || !id || !messagesEl?.isConnected || !state.historyInitialized
           || state.transcriptChecking || state.historyLoading || state.historyAutoFailed || pageLeaving) return;
       const box = messagesEl.getBoundingClientRect();
-      for (const node of messagesEl.querySelectorAll(".history-load[data-history-page]")) {
+      for (const node of messagesEl.querySelectorAll(".history-load[data-history-page='older']")) {
         if (node.dataset.turnId && node.closest("details:not([open])")) continue;
         const rect = node.getBoundingClientRect();
         if (!node.disabled && rect.height && rect.bottom >= box.top - 120
@@ -1192,6 +1476,7 @@ export function createSessionPanel({
     }
     // 回退后清空旧轮次与正文事件并标记 stale，防止重载时增量合并把已回退轮次保留并反污染 liveStore。
     dataController.abortReads("会话已回退");
+    resetWindowedTranscriptState();
     state.turns.clear();
     state.transcriptEvents.clear();
     state.partialItems.clear();
@@ -1269,6 +1554,7 @@ export function createSessionPanel({
 
   const triggerReachedBottomRead = () => {
     const id = currentThreadId();
+    if (windowController.mode === WINDOW_MODES.DETACHED) return;
     if (capabilities.readReceipts && isPaneLayoutActive() && id && !isPaneActiveThread()) {
       if (callbacks.onReachedBottomRead) callbacks.onReachedBottomRead(id);
       else void markVisibleThreadRead(id, { pane }).catch(() => {});
@@ -1287,11 +1573,13 @@ export function createSessionPanel({
     listenKeys: true,
     signal: lifecycleAbort.signal,
     isActive: isPaneLayoutActive,
-    isBlockedFromReengage: () => callbacks.isComposerCollapsed?.() === true,
+    isBlockedFromReengage: () => callbacks.isComposerCollapsed?.() === true
+      || windowController.mode === WINDOW_MODES.DETACHED,
     shouldIgnoreGesture: taskPlanScrollHandled,
     consumeProgrammaticScroll: node => widthAnchor.consumeProgrammaticScroll(node),
     onProgrammaticScrollConsumed: () => {
       updateScrollControl();
+      scheduleWindowSyncOnScroll();
     },
     onGesture: ({ deltaY }) => {
       const res = callbacks.onScrollConversation?.(deltaY);
@@ -1303,28 +1591,43 @@ export function createSessionPanel({
       updateScrollControl();
     },
     onReengage: () => {
+      releaseLiveTailAnchorPin({ scheduleSync: true });
       updateScrollControl();
       triggerReachedBottomRead();
     },
     onBottomScrollWhileBlocked: () => {
       // 移动端松手惯性滑到底部时已确认到达底边阈值；展开输入区同步增加 --composer-toolbar-gap(6px) 时
       // 不应因额外 6px 视口缩窄反推回非跟随，直接恢复贴底跟随并由本次 onReengage 统一上报一次已读。
+      if (windowController.mode === WINDOW_MODES.DETACHED) return;
       callbacks.onExpandComposerAtBottom?.();
     },
     onScroll: ({ scrollingUp }) => {
       if (scrollingUp) decayScrollShrinkBufferOnUserScroll(messagesEl);
+      releaseLiveTailAnchorPin({ scheduleSync: false });
       widthAnchor.onUserScroll();
       updateScrollControl();
+      scheduleWindowSyncOnScroll();
       schedulePaneHistoryLoad(scrollingUp);
       callbacks.onUserScroll?.();
     }
   });
   scrollFollow.syncTop(initialHistoryScrollTop);
 
+  // 监听跨轮划词选区与直接滚动事件：选区变化同步 Pin 防虚拟卸载，滚动 rAF 节流联动视口窗口重绘。
+  if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+    document.addEventListener("selectionchange", handleSelectionChange, { signal: lifecycleAbort.signal });
+  }
+  messagesEl?.addEventListener?.("scroll", handleViewportScroll, { passive: true, signal: lifecycleAbort.signal });
+
   if (scrollToBottomBtn) {
     scrollToBottomBtn.onclick = () => {
       if (disposed) return;
+      if (windowController.mode === WINDOW_MODES.DETACHED && typeof dataController.returnToLiveTail === "function") {
+        void dataController.returnToLiveTail({ smooth: false });
+        return;
+      }
       callbacks.onBeforeScrollToBottom?.();
+      releaseLiveTailAnchorPin({ scheduleSync: true });
       scrollFollow.setFollow(true);
       clearScrollShrinkBuffer(messagesEl);
       widthAnchor.invalidate();
@@ -1471,7 +1774,9 @@ export function createSessionPanel({
       if (messagesEl.clientHeight > 0) lastObservedClientHeight = messagesEl.clientHeight;
       composerController?.onResize?.();
       updateScrollControl();
+      scheduleWindowSyncOnScroll();
       schedulePaneHistoryLoad();
+      userMessageNav?.refresh?.();
     });
     resizeObserver.observe(messagesEl);
     for (const extraNode of callbacks.observeExtraNodes?.() || []) {
@@ -1584,6 +1889,7 @@ export function createSessionPanel({
     state.relatedView = relatedView ?? null;
     state.threadReadVersion += 1;
     if (resetView) {
+      resetWindowedTranscriptState();
       clearStreamPacer(streamKeyPrefix);
       clearRenderedDomState();
       state.turns = new Map();
@@ -1605,6 +1911,7 @@ export function createSessionPanel({
       pruneLiveThreadStores(released.lease.scope, nextThreadId || null);
     }
     composerController?.onRebind?.({ expectDraftRestore: true });
+    userMessageNav?.onSessionChanged?.();
     return {
       bindingEpoch: state.bindingEpoch,
       bindingToken: state.bindingToken,
@@ -1626,6 +1933,7 @@ export function createSessionPanel({
     if (disposed || capabilities.fixedThread) return null;
     const released = releaseOwnedLease();
     dataController.rebindThread("");
+    resetWindowedTranscriptState();
     clearStreamPacer(streamKeyPrefix);
     clearRenderedDomState({ clearTurnPlans: true });
     if (!keepVersion) state.bindingEpoch += 1;
@@ -1643,6 +1951,7 @@ export function createSessionPanel({
     root.dataset.bindingEpoch = String(state.bindingEpoch);
     if (released.lease && released.remaining === 0) pruneLiveThreadStores(released.lease.scope);
     composerController?.onRebind?.({ expectDraftRestore: true });
+    userMessageNav?.onSessionChanged?.();
     return { bindingEpoch: state.bindingEpoch, bindingToken: state.bindingToken, threadId: "" };
   }
 
@@ -1707,6 +2016,7 @@ export function createSessionPanel({
   function resetTranscriptState() {
     if (disposed) return;
     dataController.abortReads("重置正文视图");
+    resetWindowedTranscriptState();
     clearStreamPacer(streamKeyPrefix);
     clearRenderedDomState();
     resetPaneTransientFields({ clearVersions: false });
@@ -2061,9 +2371,20 @@ export function createSessionPanel({
     callbacks,
     widthAnchor,
     taskPlanScroll,
+    windowController,
+    getWindowController: () => windowController,
+    getRenderedTurnNode,
+    onTranscriptRender,
+    jumpToTurn: options => (typeof dataController.jumpToTurn === "function"
+      ? dataController.jumpToTurn(options)
+      : Promise.resolve({ ok: false, reason: "unsupported" })),
+    returnToLiveTail: options => (typeof dataController.returnToLiveTail === "function"
+      ? dataController.returnToLiveTail(options)
+      : Promise.resolve({ ok: false, reason: "unsupported" })),
     get composerScroll() { return composerController?.composerScroll || null; },
     get composer() { return composerController; },
     get composerController() { return composerController; },
+    get userMessageNav() { return userMessageNav; },
     get attachments() { return composerController?.attachments || null; },
     clearAttachments: options => composerController?.attachments?.clear?.(options),
     draftKey: () => composerController?.draftKey?.() || currentThreadId() || "",
@@ -2477,6 +2798,7 @@ export function createSessionPanel({
       if (visible) {
         composerController?.refitMenus?.();
         updateScrollControl();
+        userMessageNav?.refresh?.();
       }
     },
     noteOpenedMediaPreview: dialog => {
@@ -2533,6 +2855,7 @@ export function createSessionPanel({
         visible = false;
         dataController.stopPolling();
         clearPendingStreamItems();
+        cancelWindowSyncFrame();
         // 隐藏面板时清空该面板的 StreamTextPacer 陈旧游标，避免切回标签后大段重播打字机或终态闪回退字。
         clearStreamPacer(streamKeyPrefix);
         if (messageFrame != null && typeof cancelAnimationFrame === "function") {
@@ -2544,6 +2867,7 @@ export function createSessionPanel({
           historyLoadFrame = null;
         }
         composerController?.onHidden?.();
+        userMessageNav?.onSessionChanged?.();
         paneCloseOwnedMediaPreview();
         syncPresence();
         return;
@@ -2564,6 +2888,7 @@ export function createSessionPanel({
       seedStreamPacerFromTurns(state.turns, streamKeyPrefix, state.renderedItems);
       composerController?.onVisible?.();
       doRenderMessages(state.pendingScrollKeep);
+      userMessageNav?.refresh?.();
       restoreViewportScroll({ anchor: restoreAnchor, scrollTop: savedScrollTop, force: true });
       syncPresence();
       syncTabState(true);
@@ -2572,7 +2897,8 @@ export function createSessionPanel({
         dataController.schedulePoll();
         dataController.maybeCheckPendingCompaction();
       }
-      if (capabilities.readReceipts && state.historyInitialized && !state.historyError
+      if (capabilities.readReceipts && windowController.mode !== WINDOW_MODES.DETACHED
+          && state.historyInitialized && !state.historyError
           && !state.transcriptChecking && !isPaneActiveThread() && state.thread?.hasUnreadTurn === true && id) {
         dataController.setPendingOpenRead(false);
         if (callbacks.onReachedBottomRead) callbacks.onReachedBottomRead(id, { opened: true });
@@ -2612,6 +2938,21 @@ export function createSessionPanel({
         cancelAnimationFrame(historyLoadFrame);
         historyLoadFrame = null;
       }
+      cancelWindowSyncFrame();
+      if (typeof document !== "undefined" && typeof document.removeEventListener === "function") {
+        document.removeEventListener("selectionchange", handleSelectionChange);
+      }
+      messagesEl?.removeEventListener?.("scroll", handleViewportScroll);
+      windowController.reset();
+      windowSpacers.clear();
+      transcriptRenderListeners.clear();
+      lastWindowPlan = null;
+      lastRenderedTurnList = [];
+      pendingJumpTargetTurnId = null;
+      pendingJumpTargetScroll = true;
+      lastProgrammaticJumpTop = null;
+      shrinkBackfillCount = 0;
+      inShrinkBackfillFrame = false;
       releasePaneSidePresence(paneId);
       if (streamKeyPrefix) unregisterStreamPacerListener(paneId);
       clearStreamPacer(streamKeyPrefix);
@@ -2633,6 +2974,8 @@ export function createSessionPanel({
       state.turnPlanNodes.clear();
       composerController?.dispose?.();
       composerController = null;
+      userMessageNav?.dispose?.();
+      userMessageNav = null;
       taskPlanScroll?.dispose?.();
       taskPlanScroll = null;
       delegatedSubScrollers?.dispose?.();
@@ -2696,6 +3039,32 @@ export function createSessionPanel({
       ...(initialState.running === true ? { status: { type: "active" } } : {})
     };
   }
+  if (paneMode === "main" && root && messagesEl && typeof createUserMessageNav === "function") {
+    userMessageNav = createUserMessageNav({
+      hostEl: root,
+      messagesEl,
+      getThreadId: () => currentThreadId(),
+      getOwnerScope: () => activeScope(),
+      getTurns: () => state.turns,
+      getTurnNode: turnId => getRenderedTurnNode(turnId),
+      jumpToTurn: jumpOptions => pane.jumpToTurn(jumpOptions),
+      // ARCH-004 Phase 4（P1-3）：流式输出期间经导航栏点击或拖扫定位前，先脱附贴底自动跟随防止被 RAF 拽回底部。
+      onBeforeScrollNavigate: () => {
+        scrollFollow?.setFollow?.(false);
+        setFollowMessages(false);
+      },
+      isDesktopMain: () => !disposed
+        && visible
+        && paneMode === "main"
+        && !state.creating
+        && (typeof matchMedia !== "function" || matchMedia("(min-width:761px)").matches)
+    });
+    userMessageNav.mount();
+    onTranscriptRender(() => {
+      userMessageNav?.refresh?.();
+    });
+  }
+
   syncSubagentMetaBar();
   constructed = true;
   if (!registerMain && composerController) composerController.updateComposer?.();

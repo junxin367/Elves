@@ -747,6 +747,27 @@ export function createWindowedTranscriptController(options = {}) {
   }
 
   /**
+   * 估算目标轮次在当前列表中的顶部纵向偏移（px），用于跳定位前预对齐视口窗口。
+   * 未找到目标轮次时返回 `-1`。
+   *
+   * @param {readonly unknown[]} turns
+   * @param {string} targetTurnId
+   * @param {((turn: unknown, index: number) => string) | null} [turnIdOf]
+   * @returns {number}
+   */
+  function estimateTurnOffset(turns, targetTurnId, turnIdOf = null) {
+    if (!Array.isArray(turns) || typeof targetTurnId !== "string" || !targetTurnId) return -1;
+    const resolveId = typeof turnIdOf === "function" ? turnIdOf : defaultTurnIdOf;
+    let offset = 0;
+    for (let i = 0; i < turns.length; i++) {
+      const id = String(resolveId(turns[i], i) || `__idx:${i}`);
+      if (id === targetTurnId) return offset;
+      offset += getTurnHeight(id);
+    }
+    return -1;
+  }
+
+  /**
    * 重置控制器状态（用于切换会话或彻底重置）。
    */
   function reset() {
@@ -770,6 +791,8 @@ export function createWindowedTranscriptController(options = {}) {
     get totalTurns() { return totalTurns; },
     get estimatedTurnHeight() { return estimatedTurnHeight; },
     get maxHeightCacheSize() { return maxHeightCacheSize; },
+    get minWindowTurns() { return defaultMinWindowTurns; },
+    get maxRenderTurns() { return defaultMaxRenderTurns; },
     heightByTurnId,
     pinnedTurnIds,
     enterDetachedWindow,
@@ -777,11 +800,14 @@ export function createWindowedTranscriptController(options = {}) {
     updateWindowMeta,
     shouldAllowPruneNonContiguous,
     setMeasuredHeight,
+    recordTurnHeight: setMeasuredHeight,
     recordMeasuredHeights,
     getTurnHeight,
+    estimateTurnOffset,
     deleteMeasuredHeight: /** @param {string} turnId */ turnId => heightByTurnId.delete(turnId),
     clearMeasuredHeights: () => heightByTurnId.clear(),
     setPinnedTurns,
+    setPinnedTurnIds: setPinnedTurns,
     pinTurn,
     unpinTurn,
     clearPinnedTurns,
@@ -795,6 +821,7 @@ export function createWindowedTranscriptController(options = {}) {
       hasOlder,
       hasNewer,
       totalTurns,
+      minWindowTurns: defaultMinWindowTurns,
       heightCacheSize: heightByTurnId.size,
       pinnedTurnIds: [...pinnedTurnIds],
       allowPruneNonContiguous: shouldAllowPruneNonContiguous()

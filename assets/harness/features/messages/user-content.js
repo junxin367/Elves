@@ -12,6 +12,7 @@ import {
   skillCatalogs, skillChoices, skillScope, skillScopeKey
 } from "../composer/skill-catalog.js";
 import { resolveSkillTargetContext } from "../composer/skill-context.js";
+import { WINDOW_MODES } from "../conversation/windowed-transcript.js";
 import { extractEditableQuotesFromItem, formatQuotesForCopy } from "../quotes/model.js";
 import { antigravityThreadId, backendConnected, claudeThreadId, isAntigravity, isClaude, privateInputScope, threadActionReadOnly } from "../session/capabilities.js";
 import { syncSideThreadUnread } from "../session/related-state.js";
@@ -301,6 +302,12 @@ export async function markVisibleThreadRead(id = readMainSessionState().selected
   // 绕过 followMessages，避免恢复旧阅读位置时点击会话仍残留蓝点。
   const explicitOpen = opened === true;
   const targetPane = pane || (typeof getMainConversationPane === "function" ? getMainConversationPane() : null);
+  // ARCH-004 Phase 4（P1-1）：分离历史窗口期间用户正在查阅旧历史而非实时尾，
+  // 无论是否 opened: true，一律拦截 POST /api/action/markRead 防止误消未读红点。
+  if (targetPane?.windowController?.mode === WINDOW_MODES.DETACHED
+      || targetPane?.windowController?.shouldAllowPruneNonContiguous?.() === false) {
+    return;
+  }
   const st = targetPane?.state || readMainSessionState();
   const activeThreadId = targetPane ? targetPane.threadId : st.selectedId;
   const activeThread = st.thread;

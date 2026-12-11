@@ -2099,6 +2099,58 @@ html[data-theme=dark] .workspace-file-icon{color:var(--file-icon-dark,var(--mute
   .mcp-inst-head,.mcp-check-hit,.mcp-inst-pill{transition:none}
 }
 
+/* OPT-012 桌面主会话左侧用户消息导航栏：
+ * - 独立挂载于 .conversation（.user-msg-nav-host）左侧留白区，仅桌面主会话且 >= 4 条用户消息、左留白 >= 48px 时显示；
+ * - 外层轨道独立滚动（max-height: min(70vh, 40rem)），每 64 项一组（contain: strict + content-visibility: auto），避免万级消息压缩重排；
+ * - 邻项波浪长度按默认 6px、邻近 3/2/1 分别对应 0.2/0.4/0.7（10/14/20px）、指向项 0 全长 26px；当前阅读态独立以 aria-current="true" 高亮表达；
+ * - 预览卡脱离文档流悬浮于正文左侧上方，支持 300ms 悬停延迟后展开及 1400ms 定位高亮，reduced-motion 下关闭过渡与动画。 */
+.user-msg-nav-host{position:relative}
+.user-msg-nav{position:absolute;left:8px;top:var(--user-msg-nav-center-y,50%);transform:translateY(-50%);z-index:calc(var(--layer-nav,100) + 1);display:flex;align-items:center;pointer-events:none}
+.user-msg-nav-rail{pointer-events:auto;position:relative;display:flex;flex-direction:column;width:36px;max-height:min(70vh,40rem);overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain;scrollbar-width:none;padding:6px 0;touch-action:none;-webkit-user-select:none;user-select:none}
+.user-msg-nav-rail::-webkit-scrollbar{display:none}
+.user-msg-nav-group{position:relative;flex:0 0 auto;width:100%;display:flex;flex-direction:column;contain:strict;content-visibility:auto}
+.user-msg-nav-tick{position:relative;display:flex;align-items:center;justify-content:flex-start;width:36px;height:12px;min-height:12px;flex:0 0 12px;padding:0 4px;margin:0;border:0;border-radius:4px;background:transparent;cursor:pointer}
+:root:not([data-input-modality="pointer"]) .user-msg-nav-tick:focus-visible{outline:1px solid var(--focus-ring);outline-offset:-1px}
+.user-msg-nav-bar{display:block;width:6px;height:2px;border-radius:999px;background:color-mix(in srgb,var(--muted) 56%,transparent);transition:width 160ms cubic-bezier(0.22,1,0.36,1),height 160ms ease,background-color 160ms ease;pointer-events:none}
+.user-msg-nav-tick[data-proximity="3"]>.user-msg-nav-bar{width:10px;background:color-mix(in srgb,var(--text) 42%,transparent)}
+.user-msg-nav-tick[data-proximity="2"]>.user-msg-nav-bar{width:14px;background:color-mix(in srgb,var(--text) 56%,transparent)}
+.user-msg-nav-tick[data-proximity="1"]>.user-msg-nav-bar{width:20px;background:color-mix(in srgb,var(--text) 72%,transparent)}
+.user-msg-nav-tick[data-proximity="0"]>.user-msg-nav-bar,.user-msg-nav-tick.is-active>.user-msg-nav-bar{width:26px;height:2.5px;background:var(--text)}
+.user-msg-nav-tick[aria-current="true"]>.user-msg-nav-bar,.user-msg-nav-tick.is-current>.user-msg-nav-bar{height:2.5px;background:var(--accent-indicator,var(--accent))}
+.user-msg-nav-tick[aria-current="true"]:not([data-proximity])>.user-msg-nav-bar{width:10px}
+.user-msg-nav-tick.is-bookmarked::after{content:"";position:absolute;right:2px;top:50%;width:4px;height:4px;border-radius:50%;transform:translateY(-50%);background:var(--warning,#a56200);pointer-events:none}
+.user-msg-nav-preview{position:absolute;left:calc(100% + 8px);top:var(--user-msg-nav-preview-top,50%);transform:translateY(-50%);width:min(300px,calc(100vw - 88px));max-width:320px;padding:10px 12px;border:1px solid var(--menu-divider,var(--line));border-radius:10px;background:var(--control-bg,var(--side));color:var(--text);box-shadow:var(--menu-shadow,0 10px 28px rgba(15,23,42,.12));z-index:var(--layer-popover,200);pointer-events:auto;display:flex;flex-direction:column;gap:6px;transform-origin:left center;animation:user-msg-nav-preview-in var(--motion-enter-ms,220ms) var(--motion-ease-enter,cubic-bezier(0.22,1,0.36,1))}
+.user-msg-nav-preview::before{content:"";position:absolute;left:-12px;top:0;bottom:0;width:12px}
+.user-msg-nav-preview-header{display:flex;align-items:center;gap:8px;min-width:0}
+.user-msg-nav-preview-prompt{flex:1;min-width:0;font-size:.85714rem;font-weight:600;line-height:1.4;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.user-msg-nav-bookmark-btn{display:inline-grid;place-items:center;flex:0 0 24px;width:24px;height:24px;padding:0;margin:0;border:0;border-radius:6px;background:transparent;color:var(--muted);cursor:pointer;transition:background-color 150ms ease,color 150ms ease}
+.user-msg-nav-bookmark-btn>.ui-icon{width:14px;height:14px}
+@media(hover:hover) and (pointer:fine){
+  .user-msg-nav-bookmark-btn:hover:not(:disabled){background:var(--control-hover,var(--hover));color:var(--text)}
+}
+.user-msg-nav-bookmark-btn[aria-pressed="true"],.user-msg-nav-bookmark-btn.is-bookmarked{color:var(--warning,#a56200);background:color-mix(in srgb,var(--warning,#a56200) 14%,transparent)}
+.user-msg-nav-bookmark-btn:disabled{opacity:.4;cursor:not-allowed}
+:root:not([data-input-modality="pointer"]) .user-msg-nav-bookmark-btn:focus-visible{outline:1px solid var(--focus-ring);outline-offset:-1px}
+.user-msg-nav-preview-reply{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:3;overflow:hidden;font-size:.78571rem;line-height:1.5;color:var(--text-secondary,var(--muted));overflow-wrap:anywhere}
+.user-msg-nav-preview-reply.is-empty,.user-msg-nav-preview-reply.is-remote,.user-msg-nav-preview-reply.is-loading{color:var(--muted);font-style:italic}
+.user-msg-nav-preview-reply.is-error{color:var(--danger-text,var(--danger))}
+.user-msg-nav-preview-artifacts{display:flex;align-items:center;flex-wrap:nowrap;gap:6px;min-width:0;padding-top:2px}
+.user-msg-nav-artifact-chip{display:inline-flex;align-items:center;gap:4px;min-width:0;max-width:128px;padding:2px 6px;border:1px solid var(--line);border-radius:5px;background:color-mix(in srgb,var(--text) 4%,transparent);color:var(--text-secondary,var(--muted));font-size:.71429rem;line-height:1.3;white-space:nowrap}
+.user-msg-nav-artifact-chip>.ui-icon{flex:0 0 12px;width:12px;height:12px}
+.user-msg-nav-artifact-label{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.user-msg-nav-artifact-more{flex:0 0 auto;font-size:.71429rem;font-weight:500;font-variant-numeric:tabular-nums;color:var(--muted)}
+.user-msg-nav-flash{animation:user-msg-nav-flash-pulse 1400ms ease-out}
+@keyframes user-msg-nav-preview-in{from{opacity:0;transform:translateY(-50%) scale(.96)}to{opacity:1;transform:translateY(-50%) scale(1)}}
+@keyframes user-msg-nav-flash-pulse{
+  0%{box-shadow:0 0 0 0 color-mix(in srgb,var(--accent-indicator,var(--accent)) 0%,transparent)}
+  18%{box-shadow:0 0 0 2px color-mix(in srgb,var(--accent-indicator,var(--accent)) 72%,transparent),0 0 14px color-mix(in srgb,var(--accent-indicator,var(--accent)) 28%,transparent)}
+  100%{box-shadow:0 0 0 0 color-mix(in srgb,var(--accent-indicator,var(--accent)) 0%,transparent)}
+}
+@media(prefers-reduced-motion:reduce){
+  .user-msg-nav-bar,.user-msg-nav-bookmark-btn{transition:none}
+  .user-msg-nav-preview,.user-msg-nav-flash{animation:none}
+}
+
 /* 通用错误提示文本置于 @layer features 末尾：压过 .appearance-hint / .popover-empty 等单类 (0,1,0) 提示色，
  * 同时保留同层更高特异度 (0,2,0) 的 .session-tools-status.error-text 等专属 --danger-text 语义。 */
 .error-text{color:var(--danger);white-space:pre-wrap}
@@ -2194,6 +2246,7 @@ html[data-theme=dark] .workspace-file-icon{color:var(--file-icon-dark,var(--mute
 :root[data-has-background="true"] .message-quote-chip{background:color-mix(in srgb,var(--surface-translucent,var(--composer-bg)) 84%,transparent);backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px)}
 :root[data-has-background="true"] .quote-selection-toolbar,
 :root[data-has-background="true"] .quote-preview-popover,
+:root[data-has-background="true"] .user-msg-nav-preview,
 :root[data-has-background="true"] .quote-mobile-bar,
 :root[data-has-background="true"] .quote-mobile-dock{background:color-mix(in srgb,var(--control-bg) 92%,transparent);backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px)}
 

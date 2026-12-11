@@ -228,6 +228,8 @@ export function getLiveThreadStore(scope, threadId, { touch = false } = {}) {
   return store;
 }
 
+let nextTouchEpoch = 1;
+
 function createTouchTracker(store, previous = null) {
   const turnSeq = previous?.touchedTurnSeq && typeof previous.touchedTurnSeq.entries === "function"
     ? new Map(previous.touchedTurnSeq) : new Map();
@@ -255,6 +257,11 @@ function createTouchTracker(store, previous = null) {
     };
     return set;
   };
+  // 单调谱系标识：常规 putLiveThreadStore 继承既有 touchRevision/touched*Seq 时沿用同一 touchEpoch，
+  // 仅在新建条目或 resetTouches: true 重置触达追踪时分配新谱系，供面板按谱系而非对象引用精确比对增量水位。
+  store.touchEpoch = Number.isInteger(previous?.touchEpoch) && previous.touchEpoch > 0
+    ? previous.touchEpoch
+    : nextTouchEpoch++;
   store.touchRevision = Number.isFinite(previous?.touchRevision) ? previous.touchRevision : 0;
   store.touchedTurnSeq = turnSeq;
   store.touchedItemSeq = itemSeq;

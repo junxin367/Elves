@@ -11,6 +11,7 @@ import {
 } from "./history-state.js";
 import { currentLiveThreadLimit, getLiveThreadStore, putLiveThreadStore } from "./live-store.js";
 import { clearStreamPacer } from "./stream-pacer.js";
+import { WINDOW_MODES } from "./windowed-transcript.js";
 import {
   selectionController, setRelatedReturnTranscript, setSelectionController
 } from "./selection-state.js";
@@ -75,6 +76,12 @@ if (typeof registerTranscriptPersistCanceler === "function")
   registerTranscriptPersistCanceler(cancelPendingTranscriptPersist);
 
 export function rememberTranscript({ retainView = false, retainRelatedParent = false, markFresh = false, finishingHistoryRead = false, deferPersist = false } = {}) {
+  const mainPane = typeof getMainConversationPane === "function" ? getMainConversationPane() : null;
+  // ARCH-004 Phase 4（P0-1）：分离历史窗口仅包含历史中间片段，严禁覆写 liveStore、transcriptCache 与离线持久化缓存。
+  if (mainPane?.windowController?.mode === WINDOW_MODES.DETACHED
+      || mainPane?.windowController?.shouldAllowPruneNonContiguous?.() === false) {
+    return;
+  }
   rememberThreadDisplay();
   const mainState = readMainSessionState();
   const {
@@ -146,7 +153,6 @@ export function rememberTranscript({ retainView = false, retainRelatedParent = f
       knownTurnCount = thread.historyFingerprint.turnCount;
     }
     const existingLive = typeof getLiveThreadStore === "function" ? getLiveThreadStore(scope, selectedId) : null;
-    const mainPane = typeof getMainConversationPane === "function" ? getMainConversationPane() : null;
     const readState = mainPane?.getInFlightReadState?.() || null;
     const historyInFlight = readState
       ? ((markFresh || finishingHistoryRead) ? readState.historyLatestPending === true : readState.historyInFlight === true)

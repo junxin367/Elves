@@ -57,7 +57,9 @@ function renderGenericToolOutput(body, item) {
 function removeExistingBody(existingBody) {
   if (existingBody?._toolOutputState?.type === "deferred") {
     existingBody._toolOutputState.disposed = true;
+    existingBody._toolOutputState.hydrating = false;
   }
+  existingBody?.classList?.remove?.("tool-hydrate-loading");
   existingBody?.remove();
 }
 function scrollOutputWithFollow(output, streaming, update) {
@@ -186,6 +188,8 @@ export function renderToolOutput(details, item, { streaming = false, streamKey =
           const currentOnHydrate = deferredState.onHydrate;
           if (typeof currentOnHydrate !== "function") return;
           deferredState.hydrating = true;
+          // ARCH-004 Phase 4（P2-2）：加载中挂载 .tool-hydrate-loading，与 history-view.js 活跃浮层门禁闭环，防补水期间误标 settled。
+          body.classList?.add?.("tool-hydrate-loading");
           hydrateBtn.disabled = true;
           hydrateBtn.textContent = "正在加载完整输出...";
           hydrateBtn.setAttribute?.("aria-label", "正在加载完整输出...");
@@ -227,6 +231,8 @@ export function renderToolOutput(details, item, { streaming = false, streamKey =
               } else {
                 deferredState.errorEl.textContent = errorText;
               }
+            } finally {
+              body.classList?.remove?.("tool-hydrate-loading");
             }
           })();
         }

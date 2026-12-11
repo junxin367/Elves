@@ -37,6 +37,7 @@ import {
   computeRetryChainState, nativeTurnErrorTexts, renderTurnErrorNotice,
   turnErrorSignature
 } from "./turn-error.js";
+import { WINDOW_MODES } from "./windowed-transcript.js";
 import {
   activityPresentation, claudeTurnAwaitingStart, finalMessageIndex, syncActivityTimer
 } from "../messages/activity-state.js";
@@ -177,13 +178,15 @@ export function flushStreamingTickFor(pane, dirtyKeys) {
   const root = pane.root;
   if (!root?.isConnected) return;
   const prefix = pane.streamKeyPrefix || "";
-  const followBottom = pane.followMessages && !(pane.isComposerCollapsed?.() === true);
+  const inDetachedWindow = pane.windowController?.mode === WINDOW_MODES.DETACHED;
+  const followBottom = pane.followMessages && !(pane.isComposerCollapsed?.() === true) && !inDetachedWindow;
   const oldTop = root.scrollTop;
   const shrinkBaseline = followBottom && typeof noteScrollShrinkBaseline === "function"
     ? noteScrollShrinkBaseline(root) : null;
   const itemCtx = buildPaneFastPathItemCtx(pane, prefix);
   let needsFullRender = false;
   let updatedAny = false;
+  const touchedTurnIds = pane.windowController ? new Set() : null;
   for (const fullKey of dirtyKeys) {
     if (typeof fullKey !== "string") continue;
     if (prefix) {
@@ -207,7 +210,16 @@ export function flushStreamingTickFor(pane, dirtyKeys) {
       needsFullRender = true;
       break;
     }
-    const nextNode = renderItem(cached.item, cached.node, cached.inActivity, cached.running, key, itemCtx);
+    const turnElForFast = cached.node.closest?.("[data-turn-id]") || null;
+    const fastTurnId = turnElForFast?.dataset?.turnId || (key.includes(":") ? key.slice(0, key.lastIndexOf(":")) : "");
+    const nextNode = renderItem(
+      cached.item,
+      cached.node,
+      cached.inActivity,
+      cached.running,
+      key,
+      fastTurnId ? { ...itemCtx, turnId: fastTurnId } : itemCtx
+    );
     if (nextNode !== cached.node) {
       needsFullRender = true;
       break;
@@ -217,12 +229,24 @@ export function flushStreamingTickFor(pane, dirtyKeys) {
     cached.streamDisplayedLength = nextStreamState.displayedLength;
     cached.streamActive = nextStreamState.active;
     updatedAny = true;
+    if (touchedTurnIds) {
+      const turnEl = cached.node.closest?.("[data-turn-id]") || null;
+      const tid = turnEl?.dataset?.turnId || "";
+      if (tid) touchedTurnIds.add(tid);
+    }
   }
   if (needsFullRender) {
     pane.renderMessages?.();
     return;
   }
   if (!updatedAny) return;
+  if (touchedTurnIds?.size && pane.windowController) {
+    for (const tid of touchedTurnIds) {
+      const turnNode = pane.renderedTurns?.get(tid);
+      const h = typeof turnNode?.offsetHeight === "number" ? turnNode.offsetHeight : 0;
+      if (h > 0) pane.windowController.recordTurnHeight(tid, h);
+    }
+  }
   settleFastPathScroll(root, {
     bottom: followBottom,
     oldTop,
@@ -240,19 +264,30 @@ export function flushPendingStreamItemsFor(pane, entries) {
   const root = pane.root;
   if (!root?.isConnected) return;
   const prefix = pane.streamKeyPrefix || "";
-  const followBottom = pane.followMessages && !(pane.isComposerCollapsed?.() === true);
+  const inDetachedWindow = pane.windowController?.mode === WINDOW_MODES.DETACHED;
+  const followBottom = pane.followMessages && !(pane.isComposerCollapsed?.() === true) && !inDetachedWindow;
   const oldTop = root.scrollTop;
   const shrinkBaseline = followBottom && typeof noteScrollShrinkBaseline === "function"
     ? noteScrollShrinkBaseline(root) : null;
   const itemCtx = buildPaneFastPathItemCtx(pane, prefix);
   let needsFullRender = false;
+  const touchedTurnIds = pane.windowController ? new Set() : null;
   for (const [key, nextItem] of entries) {
     const cached = pane.renderedItems?.get(key);
     if (!cached || !cached.node?.isConnected) {
       needsFullRender = true;
       break;
     }
-    const nextNode = renderItem(nextItem, cached.node, cached.inActivity, cached.running, key, itemCtx);
+    const turnElForPending = cached.node.closest?.("[data-turn-id]") || null;
+    const pendingTurnId = turnElForPending?.dataset?.turnId || (key.includes(":") ? key.slice(0, key.lastIndexOf(":")) : "");
+    const nextNode = renderItem(
+      nextItem,
+      cached.node,
+      cached.inActivity,
+      cached.running,
+      key,
+      pendingTurnId ? { ...itemCtx, turnId: pendingTurnId } : itemCtx
+    );
     if (nextNode !== cached.node) {
       needsFullRender = true;
       break;
@@ -265,10 +300,22 @@ export function flushPendingStreamItemsFor(pane, entries) {
       cached.streamDisplayedLength = nextStreamState.displayedLength;
       cached.streamActive = nextStreamState.active;
     }
+    if (touchedTurnIds) {
+      const turnEl = cached.node.closest?.("[data-turn-id]") || null;
+      const tid = turnEl?.dataset?.turnId || "";
+      if (tid) touchedTurnIds.add(tid);
+    }
   }
   if (needsFullRender) {
     pane.renderMessages?.();
     return;
+  }
+  if (touchedTurnIds?.size && pane.windowController) {
+    for (const tid of touchedTurnIds) {
+      const turnNode = pane.renderedTurns?.get(tid);
+      const h = typeof turnNode?.offsetHeight === "number" ? turnNode.offsetHeight : 0;
+      if (h > 0) pane.windowController.recordTurnHeight(tid, h);
+    }
   }
   settleFastPathScroll(root, {
     bottom: followBottom,
@@ -305,6 +352,73 @@ export function syncMessagesEmptyState(root) {
   root.classList.toggle("ui-state-stage", active);
   return active;
 }
+const TERMINAL_TURN_STATUSES = new Set(["completed", "failed", "interrupted", "cancelled", "canceled"]);
+const ACTIVE_ITEM_STATUSES = new Set(["inProgress", "running", "pending", "streaming"]);
+
+function turnHasActiveStreamingItem(turn, streamKeyPrefix = "") {
+  const items = Array.isArray(turn?.items) ? turn.items : [];
+  for (const item of items) {
+    if (!item || typeof item !== "object") continue;
+    if (ACTIVE_ITEM_STATUSES.has(item.status)
+        || item._nativePreview === true
+        || item.remotePendingInput === true
+        || item.pendingSteering === true) {
+      return true;
+    }
+    if (item.id && typeof streamPacerRenderState === "function") {
+      const key = `${turn.id}:${item.id}`;
+      const fullKey = streamKeyPrefix ? `${streamKeyPrefix}${key}` : key;
+      if (streamPacerRenderState(fullKey)?.active === true) return true;
+    }
+  }
+  return false;
+}
+
+function turnHasBlockingApproval(turn, activeThread, lastRealTurn) {
+  const requests = Array.isArray(activeThread?.requests) ? activeThread.requests : [];
+  if (!requests.length) return false;
+  if (turn === lastRealTurn) return true;
+  return requests.some(req => req?.turnId === turn.id || req?.params?.turnId === turn.id);
+}
+
+function turnNodeHasOpenOverlay(group) {
+  if (!group || typeof group.querySelector !== "function") return false;
+  return Boolean(group.querySelector(
+    "dialog[open], .is-previewing, .message-actions-menu:not([hidden]), [aria-expanded='true'], .approval-card, .tool-hydrate-loading"
+  ));
+}
+
+function resolveAnchorTurnId(anchor) {
+  if (!anchor) return "";
+  if (anchor.node && typeof anchor.node.closest === "function") {
+    const turnEl = anchor.node.closest("[data-turn-id]");
+    const tid = turnEl?.dataset?.turnId || turnEl?.getAttribute?.("data-turn-id") || "";
+    if (tid) return tid;
+  }
+  const direct = anchor.node?.dataset?.turnId || anchor.node?.getAttribute?.("data-turn-id") || "";
+  if (direct) return direct;
+  if (typeof anchor.key === "string" && anchor.key.includes(":")) {
+    return anchor.key.slice(0, anchor.key.lastIndexOf(":"));
+  }
+  return "";
+}
+
+function obtainWindowSpacerNode(spacerCache, key, segment, totalCount) {
+  let gap = spacerCache?.get(key) || null;
+  if (!gap) {
+    gap = element("div", "transcript-window-gap");
+    gap.setAttribute("aria-hidden", "true");
+    spacerCache?.set(key, gap);
+  }
+  const kind = segment.startIdx === 0
+    ? "top"
+    : (segment.endIdx === totalCount - 1 ? "bottom" : "middle");
+  gap.dataset.windowGap = kind;
+  gap.dataset.omittedCount = String(segment.omittedCount);
+  gap.style.height = `${segment.heightPx}px`;
+  return gap;
+}
+
 export function renderMessages(keepScroll = true, paneCtx = null) {
   if (!paneCtx) {
     getMainConversationPane()?.renderMessages?.(keepScroll);
@@ -324,13 +438,24 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
   const activeFollow = pane.followMessages;
   const activeSessionPlan = pane.sessionPlan;
   const activeCreating = pane.creating === true;
-  const bottom = activeFollow && !(pane.isComposerCollapsed?.() === true);
+  const windowController = pane.windowController || null;
+  const inDetachedWindow = windowController?.mode === WINDOW_MODES.DETACHED;
+  const bottom = activeFollow && !(pane.isComposerCollapsed?.() === true) && !inDetachedWindow;
+  const rawPendingJump = typeof pane.consumePendingJumpTarget === "function"
+    ? pane.consumePendingJumpTarget()
+    : null;
+  const pendingJumpTargetId = typeof rawPendingJump === "string"
+    ? (rawPendingJump || null)
+    : (typeof rawPendingJump?.turnId === "string" && rawPendingJump.turnId ? rawPendingJump.turnId : null);
+  const pendingJumpShouldScroll = typeof rawPendingJump === "object" && rawPendingJump !== null
+    ? rawPendingJump.scroll !== false
+    : true;
   const oldHeight = root.scrollHeight, oldTop = root.scrollTop;
   const shrinkBaseline = keepScroll && bottom && typeof noteScrollShrinkBaseline === "function"
     ? noteScrollShrinkBaseline(root) : null;
   const prevOpenActivities = keepScroll && bottom && typeof root.querySelectorAll === "function"
     ? [...root.querySelectorAll(".activity-group[open]")] : [];
-  const anchor = !keepScroll || !bottom ? visibleMessageAnchor(root) : null;
+  const anchor = !pendingJumpTargetId && (!keepScroll || !bottom) ? visibleMessageAnchor(root) : null;
   const children = [], itemKeys = new Set(), turnKeys = new Set(), activityKeys = new Set();
   const relatedViewKind = useMainOrigin ? (relatedSessionView?.kind || "") : pane.mode;
   pane.reconcileSentDisplays?.();
@@ -355,21 +480,11 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
   const { suppressedErrorTurnIds, hiddenTurnIds, continuationTurnIds } = typeof computeRetryChainState === "function"
     ? computeRetryChainState(sorted, currentBackend)
     : { suppressedErrorTurnIds: new Set(), hiddenTurnIds: new Set(), continuationTurnIds: new Set() };
-  let lastVisibleTurn = null;
-  for (let i = sorted.length - 1; i >= 0; i--) {
-    if (!hiddenTurnIds.has(sorted[i].id)) {
-      lastVisibleTurn = sorted[i];
-      break;
-    }
-  }
+  const renderableTurns = sorted.filter(turn => !hiddenTurnIds.has(turn.id));
+  const lastVisibleTurn = renderableTurns.length ? renderableTurns[renderableTurns.length - 1] : null;
   // Claude 通过原生轮次标记或会话级快照识别；任务展示仍以各轮次自己的 plan 快照为准。
   const claudeSession = sorted.some(turn => turn?._nativeUserId) || Array.isArray(activeSessionPlan);
   const activeThread = pane.thread;
-  loadMessageSkillChoices(sorted.flatMap(turn => turn.items || []), {
-    threadId: activeThreadId,
-    backend: currentBackend,
-    thread: activeThread
-  });
   const activeRenderedItems = pane.renderedItems;
   const activeRenderedTurns = pane.renderedTurns;
   const activeRenderedActivities = pane.renderedActivities;
@@ -401,6 +516,92 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
     compactionLocked: isCompactionLocked,
     nativeDialog: pane.nativeDialog ?? null
   };
+
+  // ARCH-004 Phase 4：同步编辑中与流式活跃轮次的 Pin 集合，并在超阈值长会话且具真实视口高度时计算虚拟窗口切片；
+  // 短会话（<= minWindowTurns）或无布局高度的轻量单测 DOM（clientHeight === 0）保持全量渲染且 0 个 spacer。
+  if (windowController) {
+    const editingPins = [];
+    if (allowEdit && activeThreadId && editingMessage?.threadId === activeThreadId) {
+      if (typeof editingMessage.turnId === "string" && editingMessage.turnId) {
+        editingPins.push(editingMessage.turnId);
+      } else if (typeof editingMessage.messageId === "string" && editingMessage.messageId) {
+        const matchedTurn = renderableTurns.find(turn =>
+          (turn.items || []).some(item => item?.type === "userMessage" && item.id === editingMessage.messageId)
+        );
+        if (matchedTurn?.id) editingPins.push(matchedTurn.id);
+      }
+    }
+    windowController.setPinnedTurnIds("editing", editingPins);
+
+    const streamingPins = [];
+    const activeThreadRunning = isThreadRunning();
+    const compactionIsLocked = isCompactionLocked();
+    if (typeof activeThread?.activeTurnId === "string" && activeThread.activeTurnId) {
+      streamingPins.push(activeThread.activeTurnId);
+    }
+    if (typeof activeThread?.passiveActiveTurnId === "string" && activeThread.passiveActiveTurnId) {
+      streamingPins.push(activeThread.passiveActiveTurnId);
+    }
+    for (const turn of renderableTurns) {
+      const passiveAgy = turn === lastRealTurn
+        && currentBackend === "antigravity"
+        && activeThread != null
+        && activeThread.viewKind !== "subagent"
+        && pane.mode !== "subagent"
+        && activeThread.passiveActiveTurnId === turn.id
+        && activeThreadRunning
+        && turn.status !== "inProgress"
+        && !compactionIsLocked;
+      const isStreamingTurn = turn.status === "inProgress"
+        || passiveAgy
+        || (turn === lastRealTurn && claudeTurnAwaitingStart(turn))
+        || turnHasActiveStreamingItem(turn, streamKeyPrefix);
+      if (isStreamingTurn) streamingPins.push(turn.id);
+    }
+    windowController.setPinnedTurnIds("streaming", streamingPins);
+  }
+
+  const viewportHeight = typeof root.clientHeight === "number" && Number.isFinite(root.clientHeight)
+    ? root.clientHeight
+    : 0;
+  const minWindowTurns = windowController?.minWindowTurns ?? 18;
+  const canVirtualize = Boolean(windowController && renderableTurns.length > minWindowTurns && viewportHeight > 0);
+  let windowPlan = null;
+  if (canVirtualize) {
+    let viewportTop = Math.max(0, Number.isFinite(root.scrollTop) ? root.scrollTop : 0);
+    if (pendingJumpTargetId) {
+      const estimatedOffset = typeof windowController.estimateTurnOffset === "function"
+        ? windowController.estimateTurnOffset(renderableTurns, pendingJumpTargetId)
+        : -1;
+      if (estimatedOffset >= 0) {
+        viewportTop = Math.max(0, estimatedOffset - Math.round(viewportHeight / 3));
+      }
+    } else if (keepScroll && bottom) {
+      // 贴底跟随模式下直接锚定底部窗口，避免首帧 scrollTop=0 时先渲染顶部轮次再瞬移到底部空白 spacer。
+      viewportTop = Number.MAX_SAFE_INTEGER;
+    }
+    const transientPins = [];
+    if (pendingJumpTargetId) transientPins.push(pendingJumpTargetId);
+    // ARCH-004 Phase 4（P2-1）：非贴底态下无论 keepScroll 真假，只要存在阅读锚点就钉住 anchorTid 防重绘被虚拟卸载。
+    if (!bottom && anchor) {
+      const anchorTid = resolveAnchorTurnId(anchor);
+      if (anchorTid) transientPins.push(anchorTid);
+    }
+    windowPlan = windowController.computeVisibleWindow({
+      turns: renderableTurns,
+      viewportTop,
+      viewportHeight,
+      ...(transientPins.length ? { pinnedTurnIds: transientPins } : {})
+    });
+  }
+
+  const turnsForSkillScan = windowPlan?.virtualized ? windowPlan.renderedTurns : renderableTurns;
+  loadMessageSkillChoices(turnsForSkillScan.flatMap(turn => turn.items || []), {
+    threadId: activeThreadId,
+    backend: currentBackend,
+    thread: activeThread
+  });
+
   if (activeHistoryError && sorted.length)
     children.push(historyLoadButton("最新记录加载失败，重试", () => void pane.loadHistory(false)));
   if (activeHistoryCursor) {
@@ -412,10 +613,12 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
   }
   let hasRunningTurn = false;
   let renderedEditingNode = false;
-  for (const turn of sorted) {
-    if (hiddenTurnIds.has(turn.id)) continue;
+  const mountedTurnNodes = [];
+  const renderTurnSection = turn => {
     const group = activeRenderedTurns.get(turn.id) || element("section", "turn"), items = [];
     group.dataset.turnId = turn.id; activeRenderedTurns.set(turn.id, group); turnKeys.add(turn.id);
+    // ARCH-004 Phase 4（P2-2）：显式透传当前轮次 turnId，防止含冒号 turnId 经 itemKey 切割时歧义截断。
+    const turnItemCtx = { ...itemCtx, turnId: turn.id };
     let historyLoad = null;
     if (turn.itemsNextCursor) {
       historyLoad = group.querySelector(".history-load")
@@ -462,6 +665,8 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
     const timelineFinalIndex = finalIndex >= 0
       ? (pendingSteerings.length ? timelineItems.indexOf(turnItems[finalIndex]) : finalIndex)
       : -1;
+    let turnHasEditingNode = false;
+    let turnHasActiveStream = false;
     const renderMessage = (item, inActivity = false) => {
       const key = `${turn.id}:${item.id}`, cached = activeRenderedItems.get(key);
       // 仅对实际进入渲染挂载的条目登记 itemKeys，确保纯哨兵、空 reasoning、wait_agent 等跳过分支能及时回收缓存与 StreamTextPacer。
@@ -486,9 +691,10 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
         && cached.streamDisplayedLength === streamState.displayedLength
         && cached.streamActive === streamState.active
         ? cached.node
-        : renderItem(item, cached?.item.type === item.type ? cached.node : null, inActivity, running, key, itemCtx);
+        : renderItem(item, cached?.item.type === item.type ? cached.node : null, inActivity, running, key, turnItemCtx);
       const nextStreamState = typeof streamPacerRenderState === "function"
         ? streamPacerRenderState(streamKey) : { displayedLength: -1, active: false };
+      if (nextStreamState.active === true) turnHasActiveStream = true;
       node.dataset.key = key;
       if (item.type === "userMessage") {
         if (turnRunning && item.pendingSteering === true) node.dataset.pendingSteering = "true";
@@ -506,6 +712,7 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
       });
       if (editing) {
         renderedEditingNode = true;
+        turnHasEditingNode = true;
         node.messageActionBinding?.dispose();
         if (cached?.node === node && typeof updateMessageEditor === "function") updateMessageEditor();
       }
@@ -714,10 +921,79 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
       }
     }
     reconcileChildren(group, items);
-    if (items.length) children.push(group);
+    // 仅给历史终态、非流式活跃、非行内编辑中、非存在活跃审批/展开浮层的轮次标注 .is-settled-turn，
+    // 避免流式生长或行内编辑轮次触发 content-visibility 固有高度抖动。
+    const isTerminalStatus = TERMINAL_TURN_STATUSES.has(turn.status) && turn._nativeDone !== false;
+    const isEditingTurn = turnHasEditingNode
+      || (allowEdit && activeThreadId && editingMessage?.threadId === activeThreadId && editingMessage?.turnId === turn.id);
+    const isActiveOrStreamingTurn = turnRunning
+      || awaitingClaude
+      || turnHasActiveStream
+      || turnHasActiveStreamingItem(turn, streamKeyPrefix)
+      || turn.id === activeThread?.activeTurnId
+      || turn.id === activeThread?.passiveActiveTurnId
+      || (turn === lastRealTurn && isThreadRunning());
+    const hasActiveApprovalOrPopup = turnHasBlockingApproval(turn, activeThread, lastRealTurn)
+      || turnNodeHasOpenOverlay(group);
+    const isSettledTurn = isTerminalStatus && !isActiveOrStreamingTurn && !isEditingTurn && !hasActiveApprovalOrPopup;
+    group.classList?.toggle?.("is-settled-turn", isSettledTurn);
+    if (items.length) {
+      children.push(group);
+      mountedTurnNodes.push([turn.id, group]);
+    }
+  };
+
+  const spacerCache = pane.windowSpacers instanceof Map ? pane.windowSpacers : null;
+  const usedSpacerKeys = spacerCache ? new Set() : null;
+  if (windowPlan?.virtualized) {
+    for (const segment of windowPlan.segments) {
+      if (segment.type === "spacer") {
+        if (segment.heightPx > 0) {
+          const spacerKey = segment.startIdx === 0
+            ? "top"
+            : (segment.endIdx === renderableTurns.length - 1 ? "bottom" : `mid:${segment.startIdx}:${segment.endIdx}`);
+          usedSpacerKeys?.add(spacerKey);
+          children.push(obtainWindowSpacerNode(spacerCache, spacerKey, segment, renderableTurns.length));
+        }
+        continue;
+      }
+      for (const turn of segment.turns) {
+        renderTurnSection(turn);
+      }
+    }
+  } else {
+    for (const turn of renderableTurns) {
+      renderTurnSection(turn);
+    }
   }
+  if (spacerCache) {
+    for (const key of spacerCache.keys()) {
+      if (!usedSpacerKeys.has(key)) spacerCache.delete(key);
+    }
+  }
+
+  // ARCH-004 Phase 4（Round 2 P1-2）：只要处于分离历史窗口（DETACHED），无论 hasNewer 布尔值如何，
+  // 底部始终渲染复用 .history-load 视觉的“回到最新消息”按钮，从结构上杜绝无出口 DETACHED 死锁。
+  if (inDetachedWindow && renderableTurns.length > 0) {
+    const loadNewer = root.querySelector(":scope > .history-load[data-history-page='newer']")
+      || historyLoadButton("回到最新消息", () => void pane.returnToLiveTail?.());
+    loadNewer.classList?.add?.("history-load-newer");
+    loadNewer.dataset.turnId = "";
+    loadNewer.dataset.historyPage = "newer";
+    children.push(loadNewer);
+  }
+
+  // 仅当被编辑的历史消息确实已不在 pane.state.turns 完整数据中时才触发 abortIdleMessageEdit，
+  // 绝不因窗口虚拟卸载离屏而误中断用户行内编辑！
+  const editingMessageStillInTranscript = Boolean(
+    allowEdit && activeThreadId && editingMessage?.threadId === activeThreadId
+    && renderableTurns.some(turn =>
+      (!editingMessage.turnId || turn.id === editingMessage.turnId)
+      && (turn.items || []).some(item => item?.type === "userMessage" && item.id === editingMessage.messageId)
+    )
+  );
   if (allowEdit && activeHistoryInitialized && activeThreadId
-      && editingMessage?.threadId === activeThreadId && !renderedEditingNode
+      && editingMessage?.threadId === activeThreadId && !renderedEditingNode && !editingMessageStillInTranscript
       && typeof isLocalMessageEditInFlight === "function" && !isLocalMessageEditInFlight(activeThreadId)
       && typeof abortIdleMessageEdit === "function") {
     // 历史重读或分支变化导致承载行内编辑器的消息已不在当前记录中且并非本地编辑提交在途时，
@@ -760,6 +1036,39 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
   }
   reconcileChildren(root, children);
   if (typeof syncMessagesEmptyState === "function") syncMessagesEmptyState(root);
+  // 挂载到 DOM 后实时采集所有可见轮次的布局高度并写回窗口高度缓存（offsetHeight > 0 才记录，兼容轻量单测 DOM）。
+  let needsHeightShrinkBackfill = false;
+  if (windowController && mountedTurnNodes.length) {
+    let significantShrink = false;
+    let windowMountedHeightSum = 0;
+    const windowTurnIdSet = windowPlan?.virtualized && Array.isArray(windowPlan.windowTurnIds)
+      ? new Set(windowPlan.windowTurnIds)
+      : null;
+    for (const [turnId, group] of mountedTurnNodes) {
+      const measuredHeight = typeof group?.offsetHeight === "number" ? group.offsetHeight : 0;
+      if (measuredHeight > 0) {
+        const prevHeight = typeof windowController.getTurnHeight === "function"
+          ? windowController.getTurnHeight(turnId)
+          : 0;
+        if (prevHeight > 0 && measuredHeight < prevHeight * 0.85) {
+          significantShrink = true;
+        }
+        // 仅累计当前连续可见窗口切片内的实测高度，避免离屏 Pinned 轮次（如远处编辑轮次）的高度掩盖视口欠填。
+        if (!windowTurnIdSet || windowTurnIdSet.has(turnId)) {
+          windowMountedHeightSum += measuredHeight;
+        }
+        windowController.recordTurnHeight(turnId, measuredHeight);
+      }
+    }
+    if (significantShrink
+        && windowPlan?.virtualized
+        && viewportHeight > 0
+        && windowMountedHeightSum > 0
+        && windowMountedHeightSum < viewportHeight
+        && (windowPlan.omittedBefore > 0 || windowPlan.omittedAfter > 0)) {
+      needsHeightShrinkBackfill = true;
+    }
+  }
   if (allowEdit) resizeEditorInput(editingMessage?.input);
   for (const key of activeRenderedItems.keys()) if (!itemKeys.has(key)) {
     activeRenderedItems.get(key).node?.messageActionBinding?.dispose();
@@ -792,6 +1101,7 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
   }
   syncActivityTimer();
   pane.syncHistoryButtons?.();
+  let anchorAdjustedScroll = false;
   const activityAutoCollapsed = prevOpenActivities.some(node => node?.isConnected && !node.open);
   const hiddenByLayout = root.clientHeight === 0 && root.scrollHeight === 0;
   if ((!sorted.length || !keepScroll || !bottom || activityAutoCollapsed)
@@ -800,7 +1110,13 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
   }
   if (!hiddenByLayout) {
     let scrollMutated = false;
-    if (keepScroll && bottom) {
+    if (pendingJumpTargetId) {
+      if (pendingJumpShouldScroll) {
+        pane.scrollToRenderedTurn?.(pendingJumpTargetId);
+        scrollMutated = Math.abs(root.scrollTop - oldTop) >= 0.5;
+      }
+    }
+    else if (keepScroll && bottom) {
       if (typeof settleScrollAfterContentChange === "function" && shrinkBaseline) {
         // 底部收缩缓冲仅用于吸收运行中/流式输出阶段的瞬时高度抖动；空闲或轮次结束后不再吸收并立即清零旧缓冲，
         // 避免无后续内容增长时在会话底部长期残留空白垫片。
@@ -816,8 +1132,12 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
         const delta = node.getBoundingClientRect().top - root.getBoundingClientRect().top - anchor.offset;
         // 仅当锚点实际发生纵向位移时才写 scrollTop，避免无位移的 scrollTop += 0 打断浏览器平滑滚轮动画。
         if (Math.abs(delta) >= 0.5) root.scrollTop += delta;
+        if (Math.abs(delta) >= 0.5) anchorAdjustedScroll = true;
       }
-      else if (!keepScroll) root.scrollTop = oldTop + root.scrollHeight - oldHeight;
+      else if (!keepScroll) {
+        root.scrollTop = oldTop + root.scrollHeight - oldHeight;
+        anchorAdjustedScroll = Math.abs(root.scrollTop - oldTop) >= 0.5;
+      }
     }
     activeWidthAnchor?.noteProgrammaticScroll?.(root, oldTop, { force: scrollMutated });
     const scrollSynced = scrollMutated || !keepScroll || Math.abs(root.scrollTop - oldTop) >= 0.5;
@@ -828,6 +1148,20 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
   }
   if (typeof resolvePendingFileReferencesInRoot === "function") {
     resolvePendingFileReferencesInRoot(root, pane?.markdownOptions || null);
+  }
+  pane.onRenderComplete?.({
+    renderableTurns,
+    windowPlan,
+    visibleTurnIds: mountedTurnNodes.map(([id]) => id),
+    totalTurns: renderableTurns.length
+  });
+  if (needsHeightShrinkBackfill) {
+    // ARCH-004 Phase 4（P2-1）：实测高度相对旧预估值显著收缩且已挂载窗口切片不足以填满视口时，
+    // 在 onRenderComplete 刷新 lastWindowPlan 之后补调一次 rAF 窗口同步（单渲染周期最多补调 2 次由宿主熔断）。
+    pane.scheduleWindowSyncOnScroll?.({ reason: "height-shrink-backfill" });
+  } else if (anchorAdjustedScroll && windowPlan?.virtualized && !pendingJumpTargetId) {
+    // 非贴底锚点回拉 scrollTop 后，同步对齐新视口位置周围的虚拟窗口切片，避免被 Pin 锚点四周残留空白 spacer。
+    pane.scheduleWindowSyncOnScroll?.();
   }
   if (typeof observeSendTimingMessages === "function")
     observeSendTimingMessages(activeThreadId, root, activeRenderedItems,

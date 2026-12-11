@@ -5,7 +5,7 @@
 import { recordDiagnostic } from "../../diagnostics.js";
 import { isMarkdownRendererReady, waitForMarkdownRenderer } from "../../markdown.js";
 import { connected, pageLeaving, session } from "../../core/state.js";
-import { api } from "../api.js";
+import * as conversationApi from "../api.js";
 import { mergeBlockingRequestsRead, syncAsyncQuestionsInBlockingState } from "../approval-requests.js";
 import { blockingRequestState, replaceAsyncQuestions, replaceBlockingRequests } from "../approval-state.js";
 import { messageImageReadSequence, setMessageImageReadSequence } from "../messages/media-state.js";
@@ -19,7 +19,7 @@ import {
   checkPendingCompactionReceipt, compactionVersion, currentCompaction, normalizeCompaction, reconcileCompaction
 } from "./compaction.js";
 import { clearThreadInlineError, legacySentDisplayTurn, visibleMessageAnchor } from "./history-state.js";
-import { applyHistoryPageToState } from "./history.js";
+import * as historyMod from "./history.js";
 import {
   cloneTurnsMap, getLiveThreadStore, liveThreadMatchesFingerprint, putLiveThreadStore, removeLiveThreadStore
 } from "./live-store.js";
@@ -33,6 +33,190 @@ import {
 } from "./session-model.js";
 import { clearStreamPacer, flushStreamPacer, seedStreamPacerFromTurns } from "./stream-pacer.js";
 import { replaceTranscriptEvents } from "./transcript-events.js";
+import { WINDOW_MODES } from "./windowed-transcript.js";
+
+const api = (...args) => conversationApi.api(...args);
+const TERMINAL_TURN_STATUSES = new Set([
+  "completed", "failed", "interrupted", "cancelled", "canceled", "aborted", "error"
+]);
+
+function cloneLiveTurnForOverlay(turn) {
+  if (!turn || typeof turn !== "object") return turn;
+  return {
+    ...turn,
+    ...(Array.isArray(turn.items)
+      ? {
+          items: turn.items.map(item => (item && typeof item === "object"
+            ? {
+                ...item,
+                ...(Array.isArray(item.summary) ? { summary: [...item.summary] } : {}),
+                ...(Array.isArray(item.content) ? { content: [...item.content] } : {})
+              }
+            : item))
+        }
+      : {})
+  };
+}
+
+function isSameLiveStoreLineage(liveStore, baselineStore) {
+  if (!liveStore || !baselineStore) return false;
+  if (liveStore === baselineStore) return true;
+  return Number.isInteger(liveStore.touchEpoch)
+    && liveStore.touchEpoch > 0
+    && liveStore.touchEpoch === baselineStore.touchEpoch;
+}
+
+function createLiveStoreTouchProbe(liveStore, baselineStore, baselineRev = 0) {
+  if (!liveStore) {
+    return {
+      isTurnTouchedAfter: () => false,
+      isItemTouchedAfter: () => false,
+      isFieldTouchedAfter: () => false
+    };
+  }
+  // 同一谱系（相同对象引用或经 putLiveThreadStore 继承同一 touchEpoch）严格按 seq > baselineRev 判定，
+  // 避免 rememberTranscript / 兄弟面板常规写回替换对象引用后对历史全部 touched* 产生假阳性。
+  const sameLineage = isSameLiveStoreLineage(liveStore, baselineStore);
+  const checkTouch = (seqMap, touchedSet, key) => {
+    if (!key) return false;
+    if (sameLineage) {
+      if (seqMap instanceof Map) {
+        return (seqMap.get(key) || 0) > baselineRev;
+      }
+      return (liveStore.touchRevision || 0) > baselineRev
+        && Boolean(touchedSet?.has?.(key));
+    }
+    return Boolean(touchedSet?.has?.(key));
+  };
+  return {
+    isTurnTouchedAfter: turnId => checkTouch(liveStore.touchedTurnSeq, liveStore.touchedTurns, turnId),
+    isItemTouchedAfter: itemKey => checkTouch(liveStore.touchedItemSeq, liveStore.touchedItems, itemKey),
+    isFieldTouchedAfter: fieldKey => checkTouch(liveStore.touchedFieldSeq, liveStore.touchedFields, fieldKey)
+  };
+}
+
+function computeMaxWindowTurnSeq(turns) {
+  let maxSeq = null;
+  if (!Array.isArray(turns)) return null;
+  for (const turn of turns) {
+    if (Number.isInteger(turn?.turnSeq) && turn.turnSeq >= 0) {
+      maxSeq = maxSeq === null ? turn.turnSeq : Math.max(maxSeq, turn.turnSeq);
+    }
+  }
+  return maxSeq;
+}
+
+/**
+ * 统一判定未落入最新历史页/跳定位窗口的候选轮次是否可作为未落盘新尾轮追加至末尾：
+ * 依次执行权威 turnIds、claudeOrder 顺序、窗口最大 turnSeq 以及位置/断层 4 条护栏，
+ * 杜绝断网/休眠/多端续聊前遗留的旧轮或断层陈旧 inProgress 轮次倒插末尾掉底。
+ */
+function canIncludeUnpersistedTailTurn({
+  turnId,
+  turn,
+  idx,
+  lastSharedIdx,
+  authoritativeTurnIds = null,
+  claudeOrder = null,
+  windowLastTurnId = null,
+  maxWindowTurnSeq = null,
+  source = "liveStore",
+  liveStoreSyncState = null,
+  touchedAfterStart = false,
+  touchedSinceDetached = false,
+  stateTurnNewer = false
+}) {
+  if (authoritativeTurnIds?.has(turnId)) return false;
+  if (!authoritativeTurnIds && Array.isArray(claudeOrder) && windowLastTurnId) {
+    const liveOrderIdx = claudeOrder.indexOf(turnId);
+    const windowLastOrderIdx = claudeOrder.indexOf(windowLastTurnId);
+    if (liveOrderIdx >= 0 && windowLastOrderIdx >= 0 && liveOrderIdx <= windowLastOrderIdx) {
+      return false;
+    }
+  }
+  if (Number.isInteger(turn?.turnSeq) && maxWindowTurnSeq !== null && turn.turnSeq <= maxWindowTurnSeq) {
+    return false;
+  }
+  if (lastSharedIdx >= 0) {
+    return idx > lastSharedIdx;
+  }
+  if (source === "state") {
+    return Boolean(stateTurnNewer);
+  }
+  if (!touchedAfterStart && (liveStoreSyncState === "stale" || !touchedSinceDetached)) {
+    return false;
+  }
+  return true;
+}
+
+function callReadTurnsAround(threadId, params = {}, opts = {}) {
+  if (typeof conversationApi.readTurnsAround === "function") {
+    return conversationApi.readTurnsAround(threadId, params, opts);
+  }
+  const { signal = null, ...apiOpts } = opts && typeof opts === "object" ? opts : {};
+  return conversationApi.api("/api/read/turnsAround", { threadId, ...params }, null, signal, apiOpts);
+}
+
+function fallbackUnpackTurnsAround(result) {
+  const input = result && typeof result === "object" ? result : {};
+  const rawList = Array.isArray(input.turns) ? input.turns : [];
+  const turns = [];
+  for (const raw of rawList) {
+    if (!raw || typeof raw !== "object") continue;
+    const base = raw.payload && typeof raw.payload === "object" && !Array.isArray(raw.payload)
+      ? { ...raw.payload }
+      : { ...raw };
+    const id = typeof base.id === "string" && base.id.trim()
+      ? base.id.trim()
+      : (typeof raw.turnId === "string" && raw.turnId.trim()
+        ? raw.turnId.trim()
+        : (typeof raw.turn_id === "string" && raw.turn_id.trim() ? raw.turn_id.trim() : ""));
+    if (!id) continue;
+    base.id = id;
+    const seq = Number.isInteger(raw.turnSeq) && raw.turnSeq >= 0
+      ? raw.turnSeq
+      : (Number.isInteger(raw.turn_seq) && raw.turn_seq >= 0
+        ? raw.turn_seq
+        : (Number.isInteger(base.turnSeq) && base.turnSeq >= 0 ? base.turnSeq : null));
+    if (seq !== null) base.turnSeq = seq;
+    if (!Array.isArray(base.items)) base.items = [];
+    turns.push(base);
+  }
+  const anchorTurnSeq = Number.isInteger(input.anchorTurnSeq) && input.anchorTurnSeq >= 0 ? input.anchorTurnSeq : null;
+  const anchorTurn = anchorTurnSeq !== null ? turns.find(t => t.turnSeq === anchorTurnSeq) : null;
+  return {
+    turns,
+    anchorTurnId: anchorTurn?.id ?? null,
+    anchorTurnSeq,
+    hasOlder: input.hasOlder === true,
+    hasNewer: input.hasNewer === true,
+    totalTurns: Number.isInteger(input.totalTurns) && input.totalTurns >= 0 ? input.totalTurns : turns.length
+  };
+}
+
+function unpackTurnsAround(result) {
+  if (typeof historyMod.unpackTurnsAroundResult === "function") {
+    return historyMod.unpackTurnsAroundResult(result);
+  }
+  return fallbackUnpackTurnsAround(result);
+}
+
+function applyTurnsAroundWindow(targetState, result, options = {}) {
+  if (typeof historyMod.applyTurnsAroundWindowToState === "function") {
+    return historyMod.applyTurnsAroundWindowToState(targetState, result, options);
+  }
+  const unpacked = fallbackUnpackTurnsAround(result);
+  if (!unpacked.turns.length) {
+    return { ok: false, ...unpacked, turns: [] };
+  }
+  targetState.turns = new Map(unpacked.turns.map(t => [t.id, t]));
+  targetState.windowHasOlder = unpacked.hasOlder;
+  targetState.windowHasNewer = unpacked.hasNewer;
+  targetState.windowTotalTurns = unpacked.totalTurns;
+  if (unpacked.totalTurns > 0) targetState.knownTurnCount = unpacked.totalTurns;
+  targetState.historyCursor = null;
+  return { ok: true, ...unpacked };
+}
 
 export function createSessionDataController({
   paneId,
@@ -84,12 +268,17 @@ export function createSessionDataController({
   onRequestsChanged,
   onAsyncQuestionsChanged,
   onScheduledMessagesChanged,
-  onMarkVisibleRead
+  onMarkVisibleRead,
+  windowController = null,
+  onPrepareJumpTarget = null,
+  onScrollToBottom = null,
+  onSyncWindowControls = null
 }) {
   let historyController = null;
   let historyRequest = null;
   let threadRequest = null;
   let queueRequest = null;
+  let jumpRequest = null;
   let pollTimer = null;
   let reloadTimer = null;
   let reloadSkipHistoryIfFresh = false;
@@ -108,6 +297,8 @@ export function createSessionDataController({
   const activeScope = () => (typeof getOwnerScope === "function" ? getOwnerScope() : (ownerScope || privateInputScope(session)));
   const isBindingCurrent = (threadId, epoch) => Boolean(threadId) && threadId === activeThreadId() && epoch === activeBindingEpoch();
   const effectiveSideMode = () => paneMode === "side" || state.relatedView?.kind === "side";
+  const allowPruneNonContiguous = () => windowController?.shouldAllowPruneNonContiguous?.() !== false;
+  const isDetachedWindow = () => windowController?.mode === WINDOW_MODES.DETACHED || !allowPruneNonContiguous();
 
   // 统一执行 reduceSessionLifecycle 返回的声明式副作用，消除调用方手工重复编排与状态漂移。
   function executeLifecycleEffects(effects, context = {}) {
@@ -302,6 +493,18 @@ export function createSessionDataController({
     if (!threadId || isDisposed() || !scope || privateInputScope(session) !== scope
         || threadDeleted(threadId) || state.threadMissing || state.thread?.sideThreadClosed) return;
     if (!state.historyInitialized && !state.turns.size) return;
+    // 分离历史窗口（detached-window）只包含历史中间段，绝不把残缺窗口写回覆盖共享 liveStore 实时尾，
+    // 仅在已有 liveStore 时镜像 thread 元数据。
+    if (isDetachedWindow()) {
+      if (state.thread?.id === threadId) {
+        const existing = getLiveThreadStore(scope, threadId);
+        if (existing) {
+          existing.thread = existing.thread?.id === threadId ? { ...existing.thread, ...state.thread } : { ...state.thread };
+          if (broadcast) publishSessionStoreUpdate(scope, threadId, paneId, "meta");
+        }
+      }
+      return;
+    }
     const messagesEl = getMessagesEl?.();
     const anchor = !state.followMessages && isVisible() && messagesEl?.isConnected ? visibleMessageAnchor(messagesEl) : null;
     const canMarkFresh = markFresh && isPaneOnline() && !state.transcriptChecking && !state.latestHistoryReadFailed
@@ -528,14 +731,15 @@ export function createSessionDataController({
     if (allowMetaOnly && !liveStore.hydrated) {
       return true;
     }
-    if (!(!liveStore.hydrated && state.historyInitialized && state.turns.size > 0 && liveStore.turns.size === 0)) {
+    const detached = isDetachedWindow();
+    if (!detached && !(!liveStore.hydrated && state.historyInitialized && state.turns.size > 0 && liveStore.turns.size === 0)) {
       state.turns = cloneTurnsMap(liveStore.turns, turn => !legacySentDisplayTurn(turn));
     }
-    if (liveStore.hydrated || (liveStore.transcriptEvents?.size || 0) > 0 || state.transcriptEvents.size === 0) {
+    if (!detached && (liveStore.hydrated || (liveStore.transcriptEvents?.size || 0) > 0 || state.transcriptEvents.size === 0)) {
       state.transcriptEvents.clear();
       for (const [k, v] of liveStore.transcriptEvents || []) state.transcriptEvents.set(k, v);
     }
-    if (liveStore.hydrated || (liveStore.partialItems?.size || 0) > 0) {
+    if (!detached && (liveStore.hydrated || (liveStore.partialItems?.size || 0) > 0)) {
       state.partialItems.clear();
       if (liveStore.partialItems?.size) {
         for (const key of liveStore.partialItems) state.partialItems.add(key);
@@ -544,7 +748,7 @@ export function createSessionDataController({
     if (Array.isArray(liveStore.claudeOrder)) state.claudeOrder = [...liveStore.claudeOrder];
     if (claudeThreadId(threadId) && Array.isArray(liveStore.sessionPlan)) state.sessionPlan = liveStore.sessionPlan;
     if (liveStore.hydrated) {
-      if (Object.hasOwn(liveStore, "historyCursor")) {
+      if (!detached && Object.hasOwn(liveStore, "historyCursor")) {
         state.historyCursor = liveStore.historyCursor ?? null;
       }
       state.knownTurnCount = liveStore.knownTurnCount ?? state.knownTurnCount;
@@ -557,40 +761,45 @@ export function createSessionDataController({
         dispatchLifecycle({ type: "HYDRATE_LIVE", thread: state.thread, syncState: liveStore.syncState });
       }
     }
-    const storeReplaced = liveStore !== syncedLiveStoreRef;
-    const currentRev = liveStore.touchRevision || 0;
-    const hasNewTouches = storeReplaced
-      ? Boolean(liveStore.touchedTurns?.size || liveStore.touchedItems?.size || liveStore.touchedFields?.size)
-      : currentRev > syncedLiveTouchRevision;
-    if (hasNewTouches) {
-      const sinceRev = storeReplaced ? 0 : syncedLiveTouchRevision;
-      const nextVer = ++state.messageVersion;
-      if (liveStore.touchedTurnSeq && typeof liveStore.touchedTurnSeq.entries === "function" && !storeReplaced) {
-        for (const [id, seq] of liveStore.touchedTurnSeq) if (seq > sinceRev) state.turnVersions.set(id, nextVer);
-      } else {
-        for (const id of liveStore.touchedTurns || []) state.turnVersions.set(id, nextVer);
-      }
-      if (liveStore.touchedItemSeq && typeof liveStore.touchedItemSeq.entries === "function" && !storeReplaced) {
-        for (const [key, seq] of liveStore.touchedItemSeq) if (seq > sinceRev) state.itemVersions.set(key, nextVer);
-      } else {
-        for (const key of liveStore.touchedItems || []) state.itemVersions.set(key, nextVer);
-      }
-      if (liveStore.touchedFieldSeq && typeof liveStore.touchedFieldSeq.entries === "function" && !storeReplaced) {
-        for (const [key, seq] of liveStore.touchedFieldSeq) {
-          if (seq > sinceRev) {
+    // ARCH-004 Phase 4（结构性不变量）：DETACHED 期间数据面（turns/transcriptEvents/partialItems/historyCursor）冻结，
+    // 版本面（turnVersions/itemVersions/turnFieldVersions/claudeOrderVersion）及同步水位线必须严格耦合保持冻结，
+    // 防止后台 turn/completed 或 claude/history/updated 提前污染 state.turnVersions > readVersion 触发 history.js 误过滤蒸发。
+    if (!detached) {
+      const storeReplaced = !isSameLiveStoreLineage(liveStore, syncedLiveStoreRef);
+      const currentRev = liveStore.touchRevision || 0;
+      const hasNewTouches = storeReplaced
+        ? Boolean(liveStore.touchedTurns?.size || liveStore.touchedItems?.size || liveStore.touchedFields?.size)
+        : currentRev > syncedLiveTouchRevision;
+      if (hasNewTouches) {
+        const sinceRev = storeReplaced ? 0 : syncedLiveTouchRevision;
+        const nextVer = ++state.messageVersion;
+        if (liveStore.touchedTurnSeq && typeof liveStore.touchedTurnSeq.entries === "function" && !storeReplaced) {
+          for (const [id, seq] of liveStore.touchedTurnSeq) if (seq > sinceRev) state.turnVersions.set(id, nextVer);
+        } else {
+          for (const id of liveStore.touchedTurns || []) state.turnVersions.set(id, nextVer);
+        }
+        if (liveStore.touchedItemSeq && typeof liveStore.touchedItemSeq.entries === "function" && !storeReplaced) {
+          for (const [key, seq] of liveStore.touchedItemSeq) if (seq > sinceRev) state.itemVersions.set(key, nextVer);
+        } else {
+          for (const key of liveStore.touchedItems || []) state.itemVersions.set(key, nextVer);
+        }
+        if (liveStore.touchedFieldSeq && typeof liveStore.touchedFieldSeq.entries === "function" && !storeReplaced) {
+          for (const [key, seq] of liveStore.touchedFieldSeq) {
+            if (seq > sinceRev) {
+              state.turnFieldVersions.set(key, nextVer);
+              if (key === "$session:claudeOrder") state.claudeOrderVersion = nextVer;
+            }
+          }
+        } else {
+          for (const key of liveStore.touchedFields || []) {
             state.turnFieldVersions.set(key, nextVer);
             if (key === "$session:claudeOrder") state.claudeOrderVersion = nextVer;
           }
         }
-      } else {
-        for (const key of liveStore.touchedFields || []) {
-          state.turnFieldVersions.set(key, nextVer);
-          if (key === "$session:claudeOrder") state.claudeOrderVersion = nextVer;
-        }
       }
+      syncedLiveStoreRef = liveStore;
+      syncedLiveTouchRevision = currentRev;
     }
-    syncedLiveStoreRef = liveStore;
-    syncedLiveTouchRevision = currentRev;
     return true;
   }
 
@@ -639,8 +848,19 @@ export function createSessionDataController({
     state.historyLoadingOlder = false;
   }
 
+  function abortJumpRead(reason = "") {
+    if (!jumpRequest) return;
+    const prevJump = jumpRequest;
+    jumpRequest = null;
+    if (prevJump.controller) {
+      if (reason && typeof DOMException === "function") prevJump.controller.abort(new DOMException(reason, "AbortError"));
+      else prevJump.controller.abort();
+    }
+  }
+
   function abortReads(reason = "读取已取消") {
     stopPolling();
+    abortJumpRead(reason);
     abortHistoryRead(reason);
     historyRequest = null;
     const prevThreadReq = threadRequest;
@@ -950,15 +1170,21 @@ export function createSessionDataController({
     dispatchLifecycle({ type: "THREAD_MISSING", message: msg }, { threadId });
   }
 
-  async function fetchSessionHistory(older = false, itemsTurnId = null, { expectedEpoch = null } = {}) {
+  async function fetchSessionHistory(older = false, itemsTurnId = null, { expectedEpoch = null, replaceDetachedWindow = false } = {}) {
     const threadId = activeThreadId();
     const epoch = activeBindingEpoch();
     const scope = activeScope();
-    if (!threadId || !scope || (expectedEpoch != null && expectedEpoch !== epoch)) return;
+    if (!threadId || !scope || (expectedEpoch != null && expectedEpoch !== epoch)) {
+      return { ok: false, reason: "unavailable" };
+    }
     if (!isScopeValid() || !isVisible() || pageLeaving || document.hidden || threadDeleted(threadId)
-        || !canSessionReadHistory(state.lifecycle)) return;
+        || !canSessionReadHistory(state.lifecycle)) {
+      return { ok: false, reason: "unavailable" };
+    }
     const generation = foregroundReadGeneration;
-    if ((older || itemsTurnId) && state.transcriptChecking) return;
+    if ((older || itemsTurnId) && state.transcriptChecking) {
+      return { ok: false, reason: "unavailable" };
+    }
     if (historyRequest?.generation === generation && historyRequest.threadId === threadId
         && historyRequest.epoch === epoch && historyRequest.scope === scope) {
       if (!older) historyRequest.latestPending = true;
@@ -966,31 +1192,491 @@ export function createSessionDataController({
     }
     const request = { threadId, epoch, scope, generation, latestPending: false, promise: null };
     request.promise = Promise.resolve().then(async () => {
+      let lastOutcome = { ok: false, reason: "unavailable" };
+      let shouldReplaceDetached = replaceDetachedWindow === true;
       do {
         if (!isScopeValid() || scope !== activeScope() || generation !== foregroundReadGeneration || !isVisible() || pageLeaving
-            || !isBindingCurrent(threadId, epoch) || !canSessionReadHistory(state.lifecycle)) return;
+            || !isBindingCurrent(threadId, epoch) || !canSessionReadHistory(state.lifecycle)) {
+          return { ok: false, reason: "aborted_or_stale" };
+        }
         request.latestPending = false;
-        await readSessionHistoryPage(older, itemsTurnId, generation, threadId, epoch, scope);
+        lastOutcome = await readSessionHistoryPage(older, itemsTurnId, generation, threadId, epoch, scope, {
+          replaceDetachedWindow: shouldReplaceDetached
+        });
         older = false;
         itemsTurnId = null;
+        shouldReplaceDetached = false;
       } while (request.latestPending && isScopeValid() && scope === activeScope() && isVisible() && !pageLeaving
           // 用户要求删除成功后不再弹旧读取错误；成功与失败必须核对同一会话、授权及读取代次。
       && generation === foregroundReadGeneration && isBindingCurrent(threadId, epoch)
           && canSessionReadHistory(state.lifecycle));
+      return lastOutcome;
     });
     historyRequest = request;
-    try { await request.promise; }
+    try { return await request.promise; }
     finally { if (historyRequest === request) historyRequest = null; }
   }
 
-  async function readSessionHistoryPage(older, itemsTurnId, generation, threadId, epoch, scope = activeScope()) {
+  function resolveOverlayActiveIds(liveStore, threadId) {
+    const activeTurnId = state.thread?.activeTurnId
+      || liveStore?.thread?.activeTurnId
+      || null;
+    const isSubagentView = state.thread?.viewKind === "subagent" || liveStore?.thread?.viewKind === "subagent";
+    const passiveActiveTurnId = isSubagentView
+      ? null
+      : (state.thread?.passiveActiveTurnId
+        || state.notifiedPassiveTurnId
+        || liveStore?.thread?.passiveActiveTurnId
+        || null);
+    // 若 liveStore（或实时状态通知）已携带权威 passiveActiveTurnId 而 state.thread 尚未同步，
+    // 须在进入 mergeHistoryTurn 前同步到 state.thread，使 history.js 识别 AGY 被动续跑防截断保护。
+    if (!isSubagentView && passiveActiveTurnId) {
+      if (state.thread && typeof state.thread === "object") {
+        if (state.thread.passiveActiveTurnId !== passiveActiveTurnId) {
+          state.thread = { ...state.thread, passiveActiveTurnId };
+        }
+      } else if (liveStore?.thread?.id === threadId) {
+        state.thread = { ...liveStore.thread, passiveActiveTurnId };
+      } else if (threadId) {
+        state.thread = { id: threadId, passiveActiveTurnId };
+      }
+    }
+    return { activeTurnId, passiveActiveTurnId };
+  }
+
+  function isActiveOrPreviewLiveTurn(liveTurnId, liveTurn, { activeTurnId = null, passiveActiveTurnId = null } = {}) {
+    if (!liveTurnId || !liveTurn || typeof liveTurn !== "object" || legacySentDisplayTurn(liveTurn)) return false;
+    if (liveTurn.status === "inProgress") return true;
+    if (Boolean(activeTurnId) && liveTurnId === activeTurnId && !TERMINAL_TURN_STATUSES.has(liveTurn.status)) {
+      return true;
+    }
+    if (state.thread?.viewKind !== "subagent" && Boolean(passiveActiveTurnId) && liveTurnId === passiveActiveTurnId) {
+      return true;
+    }
+    if (Boolean(liveTurn._nativeUserId)
+        && !liveTurn._nativeDone
+        && ["inProgress", "pending", "unknown"].includes(liveTurn.status)
+        && Array.isArray(liveTurn.items)
+        && liveTurn.items.some(it => it?._nativePreview === true || (typeof it?.id === "string" && it.id.startsWith("native-live-")))) {
+      return true;
+    }
+    return false;
+  }
+
+  function collectTurnPartialKeys(partialSet, turnId) {
+    const keys = [];
+    if (!partialSet?.size || !turnId) return keys;
+    const prefix = `${turnId}:`;
+    for (const key of partialSet) {
+      if (typeof key === "string" && key.startsWith(prefix)) keys.push(key);
+    }
+    return keys;
+  }
+
+  function restoreTranscriptEventsFromLiveStore(liveStore) {
+    if (!(liveStore?.transcriptEvents instanceof Map)) return;
+    if (!liveStore.hydrated && liveStore.transcriptEvents.size === 0) return;
+    state.transcriptEvents.clear();
+    for (const [key, entry] of liveStore.transcriptEvents) {
+      state.transcriptEvents.set(key, entry);
+    }
+  }
+
+  function appendOverlayTurnsToClaudeOrder(overlayTurnIds, version) {
+    if (Array.isArray(state.claudeOrder) && overlayTurnIds.length > 0) {
+      const existingOrder = new Set(state.claudeOrder);
+      let orderChanged = false;
+      for (const id of overlayTurnIds) {
+        if (!id || !state.turns.has(id) || existingOrder.has(id)) continue;
+        state.claudeOrder.push(id);
+        existingOrder.add(id);
+        orderChanged = true;
+      }
+      if (orderChanged) {
+        state.claudeOrderVersion = Math.max(state.claudeOrderVersion || 0, version || state.messageVersion || 0);
+        if (Number.isInteger(state.knownTurnCount)) {
+          state.knownTurnCount = Math.max(state.knownTurnCount, state.claudeOrder.length);
+        }
+      }
+    }
+    if (Number.isInteger(state.knownTurnCount) && state.turns.size > state.knownTurnCount) {
+      state.knownTurnCount = state.turns.size;
+    }
+  }
+
+  /**
+   * 路径 A（`returnToLiveTail -> readSessionHistoryPage({ replaceDetachedWindow: true })`）：
+   * 在清空分离窗口 `state.turns`/`state.partialItems` 之后、调用 `historyMod.applyHistoryPageToState` 之前，
+   * 将共享 `liveStore` 中需要保留的实时尾叠加层轮次预灌入 `state`，统一借由 `applyHistoryPageToState -> mergeHistoryTurn`
+   * 完成单调合并（同 ID 绝不截断且允许服务端终态自然推进，未落盘尾轮严格置于尾部不破坏 `refreshedTopCursor`）。
+   */
+  function seedLiveTailOverlayBeforeHistoryApply({
+    scope,
+    threadId,
+    result,
+    readVersion,
+    liveStoreAtStart = null,
+    liveTouchRevAtStart = 0
+  }) {
+    if (!scope || !threadId) return { overlayTurnIds: [], elevatedVersion: null };
+    const liveStore = getLiveThreadStore(scope, threadId);
+    if (!(liveStore?.turns instanceof Map) || liveStore.turns.size === 0) {
+      return { overlayTurnIds: [], elevatedVersion: null };
+    }
+    const activeIds = resolveOverlayActiveIds(liveStore, threadId);
+    const pageTurns = Array.isArray(result?.data) ? result.data : [];
+    const serverTurnById = new Map();
+    for (const turn of pageTurns) {
+      if (turn?.id) serverTurnById.set(turn.id, turn);
+    }
+    const windowLastTurnId = pageTurns.find(t => typeof t?.id === "string" && t.id)?.id || null;
+    const maxWindowTurnSeq = computeMaxWindowTurnSeq(pageTurns);
+    const authoritativeTurnIds = Array.isArray(result?.turnIds) ? new Set(result.turnIds) : null;
+    const claudeOrder = Array.isArray(state.claudeOrder)
+      ? state.claudeOrder
+      : (Array.isArray(liveStore.claudeOrder) ? liveStore.claudeOrder : null);
+    const liveEntries = [...liveStore.turns.entries()];
+    let lastSharedIdx = -1;
+    for (let i = 0; i < liveEntries.length; i++) {
+      if (serverTurnById.has(liveEntries[i][0])) lastSharedIdx = i;
+    }
+    const afterStartProbe = createLiveStoreTouchProbe(
+      liveStore,
+      liveStoreAtStart,
+      liveTouchRevAtStart
+    );
+    const sinceDetachedProbe = createLiveStoreTouchProbe(
+      liveStore,
+      syncedLiveStoreRef,
+      syncedLiveTouchRevision
+    );
+    let elevatedVersion = null;
+    const ensureElevatedVersion = () => {
+      if (elevatedVersion === null) elevatedVersion = ++state.messageVersion;
+      return elevatedVersion;
+    };
+
+    const overlayTurnIds = [];
+    for (let idx = 0; idx < liveEntries.length; idx++) {
+      const [liveTurnId, liveTurn] = liveEntries[idx];
+      if (!liveTurnId || !liveTurn || typeof liveTurn !== "object" || legacySentDisplayTurn(liveTurn)) continue;
+      const serverTurn = serverTurnById.get(liveTurnId) || null;
+      const inPage = serverTurn !== null;
+      const isActiveOrPreview = isActiveOrPreviewLiveTurn(liveTurnId, liveTurn, activeIds);
+      const touchedAfterStart = afterStartProbe.isTurnTouchedAfter(liveTurnId);
+      const touchedSinceDetached = sinceDetachedProbe.isTurnTouchedAfter(liveTurnId);
+      const touchedInLiveStore = Boolean(liveStore.touchedTurns?.has?.(liveTurnId));
+      // 本地已终态而服务端快照仍未终态（如 Claude _nativeUserId 滞后快照）时，必须提升版本防倒退；
+      // 反向（服务端已终态而本地仍 inProgress）保持不提升，自然采纳服务端终态不死锁。
+      const liveCompletedVsServerPending = TERMINAL_TURN_STATUSES.has(liveTurn.status)
+        && Boolean(serverTurn)
+        && !TERMINAL_TURN_STATUSES.has(serverTurn.status);
+      const anyItemTouchedAfterStart = Array.isArray(liveTurn.items)
+        && liveTurn.items.some(item => typeof item?.id === "string" && item.id && afterStartProbe.isItemTouchedAfter(`${liveTurnId}:${item.id}`));
+      const elevatedFields = [];
+      for (const field of ["diff", "plan"]) {
+        if (afterStartProbe.isFieldTouchedAfter(`${liveTurnId}:${field}`)) elevatedFields.push(field);
+      }
+
+      const include = inPage
+        ? (isActiveOrPreview
+          || touchedAfterStart
+          || liveCompletedVsServerPending
+          || (touchedInLiveStore && TERMINAL_TURN_STATUSES.has(liveTurn.status))
+          || anyItemTouchedAfterStart
+          || elevatedFields.length > 0)
+        : ((isActiveOrPreview || touchedAfterStart || touchedSinceDetached)
+          && canIncludeUnpersistedTailTurn({
+            turnId: liveTurnId,
+            turn: liveTurn,
+            idx,
+            lastSharedIdx,
+            authoritativeTurnIds,
+            claudeOrder,
+            windowLastTurnId,
+            maxWindowTurnSeq,
+            source: "liveStore",
+            liveStoreSyncState: liveStore.syncState,
+            touchedAfterStart,
+            touchedSinceDetached
+          }));
+      if (!include) continue;
+
+      const cloned = cloneLiveTurnForOverlay(liveTurn);
+      state.turns.set(liveTurnId, cloned);
+      for (const key of collectTurnPartialKeys(liveStore.partialItems, liveTurnId)) {
+        state.partialItems.add(key);
+      }
+      overlayTurnIds.push(liveTurnId);
+
+      const elevateTurn = inPage
+        ? (touchedAfterStart || liveCompletedVsServerPending)
+        : true;
+      const turnVersion = elevateTurn ? ensureElevatedVersion() : readVersion;
+      state.turnVersions.set(liveTurnId, turnVersion);
+      if (Array.isArray(cloned.items)) {
+        for (const item of cloned.items) {
+          if (typeof item?.id !== "string" || !item.id) continue;
+          const itemKey = `${liveTurnId}:${item.id}`;
+          const itemVersion = (elevateTurn || afterStartProbe.isItemTouchedAfter(itemKey))
+            ? ensureElevatedVersion()
+            : readVersion;
+          state.itemVersions.set(itemKey, itemVersion);
+        }
+      }
+      for (const field of elevatedFields) {
+        state.turnFieldVersions.set(`${liveTurnId}:${field}`, ensureElevatedVersion());
+      }
+    }
+    return { overlayTurnIds, elevatedVersion };
+  }
+
+  /**
+   * 路径 B（`jumpToTurn` 安全进入 `LIVE_TAIL`）：
+   * 在 `applyTurnsAroundWindow` 覆盖 `state.turns` 前，从共享 `liveStore` 与（未处于分离窗时的）`state.turns`
+   * 统一采集实时尾叠加层候选轮次及对应 `partialItems`/版本提升信息。
+   */
+  function collectLiveTailOverlayCandidatesForJump({
+    scope,
+    threadId,
+    result = null,
+    unpacked,
+    wasDetached,
+    readVersion,
+    liveStoreAtStart = null,
+    liveTouchRevAtStart = 0
+  }) {
+    const candidates = new Map();
+    const liveStore = scope && threadId ? getLiveThreadStore(scope, threadId) : null;
+    const activeIds = resolveOverlayActiveIds(liveStore, threadId);
+    const aroundTurns = Array.isArray(unpacked?.turns) ? unpacked.turns : [];
+    const aroundTurnById = new Map();
+    for (const turn of aroundTurns) {
+      if (turn?.id) aroundTurnById.set(turn.id, turn);
+    }
+    let windowLastTurnId = null;
+    for (let i = aroundTurns.length - 1; i >= 0; i--) {
+      if (typeof aroundTurns[i]?.id === "string" && aroundTurns[i].id) {
+        windowLastTurnId = aroundTurns[i].id;
+        break;
+      }
+    }
+    const maxWindowTurnSeq = computeMaxWindowTurnSeq(aroundTurns);
+    const authoritativeTurnIds = Array.isArray(result?.turnIds) ? new Set(result.turnIds) : null;
+
+    if (liveStore?.turns instanceof Map && liveStore.turns.size > 0) {
+      const claudeOrder = Array.isArray(state.claudeOrder)
+        ? state.claudeOrder
+        : (Array.isArray(liveStore.claudeOrder) ? liveStore.claudeOrder : null);
+      const liveEntries = [...liveStore.turns.entries()];
+      let lastSharedIdx = -1;
+      for (let i = 0; i < liveEntries.length; i++) {
+        if (aroundTurnById.has(liveEntries[i][0])) lastSharedIdx = i;
+      }
+      const afterStartProbe = createLiveStoreTouchProbe(
+        liveStore,
+        liveStoreAtStart,
+        liveTouchRevAtStart
+      );
+      const sinceDetachedProbe = createLiveStoreTouchProbe(
+        liveStore,
+        syncedLiveStoreRef,
+        syncedLiveTouchRevision
+      );
+      for (let idx = 0; idx < liveEntries.length; idx++) {
+        const [liveTurnId, liveTurn] = liveEntries[idx];
+        if (!liveTurnId || !liveTurn || typeof liveTurn !== "object" || legacySentDisplayTurn(liveTurn)) continue;
+        const serverTurn = aroundTurnById.get(liveTurnId) || null;
+        const inAround = serverTurn !== null;
+        const isActiveOrPreview = isActiveOrPreviewLiveTurn(liveTurnId, liveTurn, activeIds);
+        const touchedAfterStart = afterStartProbe.isTurnTouchedAfter(liveTurnId);
+        const touchedSinceDetached = sinceDetachedProbe.isTurnTouchedAfter(liveTurnId);
+        const touchedInLiveStore = Boolean(liveStore.touchedTurns?.has?.(liveTurnId));
+        const liveCompletedVsServerPending = TERMINAL_TURN_STATUSES.has(liveTurn.status)
+          && Boolean(serverTurn)
+          && !TERMINAL_TURN_STATUSES.has(serverTurn.status);
+        const elevatedItemKeys = new Set();
+        if (Array.isArray(liveTurn.items)) {
+          for (const item of liveTurn.items) {
+            if (typeof item?.id !== "string" || !item.id) continue;
+            const itemKey = `${liveTurnId}:${item.id}`;
+            if (afterStartProbe.isItemTouchedAfter(itemKey)) elevatedItemKeys.add(itemKey);
+          }
+        }
+        const elevatedFields = new Set();
+        for (const field of ["diff", "plan"]) {
+          if (afterStartProbe.isFieldTouchedAfter(`${liveTurnId}:${field}`)) elevatedFields.add(field);
+        }
+        const include = inAround
+          ? (isActiveOrPreview
+            || touchedAfterStart
+            || liveCompletedVsServerPending
+            || (touchedInLiveStore && TERMINAL_TURN_STATUSES.has(liveTurn.status))
+            || elevatedItemKeys.size > 0
+            || elevatedFields.size > 0)
+          : ((isActiveOrPreview || touchedAfterStart || (wasDetached && touchedSinceDetached))
+            && canIncludeUnpersistedTailTurn({
+              turnId: liveTurnId,
+              turn: liveTurn,
+              idx,
+              lastSharedIdx,
+              authoritativeTurnIds,
+              claudeOrder,
+              windowLastTurnId,
+              maxWindowTurnSeq,
+              source: "liveStore",
+              liveStoreSyncState: liveStore.syncState,
+              touchedAfterStart,
+              touchedSinceDetached
+            }));
+        if (!include) continue;
+        candidates.set(liveTurnId, {
+          turn: cloneLiveTurnForOverlay(liveTurn),
+          partialKeys: collectTurnPartialKeys(liveStore.partialItems, liveTurnId),
+          elevateTurn: inAround ? (touchedAfterStart || liveCompletedVsServerPending) : true,
+          elevatedItemKeys,
+          elevatedFields
+        });
+      }
+    }
+
+    if (!wasDetached && state.turns instanceof Map && state.turns.size > 0) {
+      const stateClaudeOrder = Array.isArray(state.claudeOrder) ? state.claudeOrder : null;
+      const stateEntries = [...state.turns.entries()];
+      let stateLastSharedIdx = -1;
+      for (let i = 0; i < stateEntries.length; i++) {
+        if (aroundTurnById.has(stateEntries[i][0])) stateLastSharedIdx = i;
+      }
+      for (let idx = 0; idx < stateEntries.length; idx++) {
+        const [tid, turn] = stateEntries[idx];
+        if (!tid || !turn || typeof turn !== "object" || legacySentDisplayTurn(turn) || candidates.has(tid)) continue;
+        const serverTurn = aroundTurnById.get(tid) || null;
+        const inAround = serverTurn !== null;
+        const isActiveOrPreview = isActiveOrPreviewLiveTurn(tid, turn, activeIds);
+        const stateTurnNewer = (state.turnVersions.get(tid) || 0) > readVersion;
+        const localCompletedVsServerPending = TERMINAL_TURN_STATUSES.has(turn.status)
+          && Boolean(serverTurn)
+          && !TERMINAL_TURN_STATUSES.has(serverTurn.status);
+        const elevatedItemKeys = new Set();
+        if (Array.isArray(turn.items)) {
+          for (const item of turn.items) {
+            if (typeof item?.id !== "string" || !item.id) continue;
+            const itemKey = `${tid}:${item.id}`;
+            if ((state.itemVersions.get(itemKey) || 0) > readVersion) elevatedItemKeys.add(itemKey);
+          }
+        }
+        const elevatedFields = new Set();
+        for (const field of ["diff", "plan"]) {
+          if ((state.turnFieldVersions.get(`${tid}:${field}`) || 0) > readVersion) elevatedFields.add(field);
+        }
+        const include = inAround
+          ? (isActiveOrPreview || stateTurnNewer || localCompletedVsServerPending || elevatedItemKeys.size > 0 || elevatedFields.size > 0)
+          : ((isActiveOrPreview || stateTurnNewer)
+            && canIncludeUnpersistedTailTurn({
+              turnId: tid,
+              turn,
+              idx,
+              lastSharedIdx: stateLastSharedIdx,
+              authoritativeTurnIds,
+              claudeOrder: stateClaudeOrder,
+              windowLastTurnId,
+              maxWindowTurnSeq,
+              source: "state",
+              stateTurnNewer
+            }));
+        if (!include) continue;
+        candidates.set(tid, {
+          turn: cloneLiveTurnForOverlay(turn),
+          partialKeys: collectTurnPartialKeys(state.partialItems, tid),
+          elevateTurn: inAround ? (stateTurnNewer || localCompletedVsServerPending) : true,
+          elevatedItemKeys,
+          elevatedFields
+        });
+      }
+    }
+    return candidates;
+  }
+
+  /**
+   * 将 `collectLiveTailOverlayCandidatesForJump` 采集的实时尾轮次单调合并入已落位的 `turnsAround` 窗口：
+   * - 同 ID 命中：暂置 live 轮次并写入版本/partialItems 后调用 `historyMod.mergeHistoryTurn` 做单调合并（保留 `turnSeq`）；
+   * - 未落盘新尾轮：写入尾部并统一推进 `turnVersions`、`itemVersions`、`partialItems`、`claudeOrder` 与 `knownTurnCount`。
+   */
+  function mergeLiveTailOverlayIntoJumpWindow({ candidates, readVersion }) {
+    if (!(candidates instanceof Map) || candidates.size === 0) return false;
+    let elevatedVersion = null;
+    const ensureElevatedVersion = () => {
+      if (elevatedVersion === null) elevatedVersion = ++state.messageVersion;
+      return elevatedVersion;
+    };
+    const appendedTurnIds = [];
+    for (const [liveTurnId, entry] of candidates) {
+      for (const key of entry.partialKeys) state.partialItems.add(key);
+      if (state.turns.has(liveTurnId)) {
+        const aroundSnapshot = state.turns.get(liveTurnId);
+        state.turns.set(liveTurnId, entry.turn);
+        const turnVersion = entry.elevateTurn ? ensureElevatedVersion() : readVersion;
+        state.turnVersions.set(liveTurnId, turnVersion);
+        if (Array.isArray(entry.turn.items)) {
+          for (const item of entry.turn.items) {
+            if (typeof item?.id !== "string" || !item.id) continue;
+            const itemKey = `${liveTurnId}:${item.id}`;
+            const itemVersion = (entry.elevateTurn || entry.elevatedItemKeys.has(itemKey))
+              ? ensureElevatedVersion()
+              : readVersion;
+            state.itemVersions.set(itemKey, itemVersion);
+          }
+        }
+        if (entry.elevatedFields?.size) {
+          for (const field of entry.elevatedFields) {
+            state.turnFieldVersions.set(`${liveTurnId}:${field}`, ensureElevatedVersion());
+          }
+        }
+        const merged = typeof historyMod.mergeHistoryTurn === "function"
+          ? historyMod.mergeHistoryTurn(aroundSnapshot, readVersion, { state })
+          : entry.turn;
+        const withSeq = Number.isInteger(aroundSnapshot?.turnSeq) && aroundSnapshot.turnSeq >= 0
+          && merged?.turnSeq !== aroundSnapshot.turnSeq
+          ? { ...merged, turnSeq: aroundSnapshot.turnSeq }
+          : merged;
+        state.turns.set(liveTurnId, withSeq);
+      } else {
+        state.turns.set(liveTurnId, entry.turn);
+        const nextVer = ensureElevatedVersion();
+        state.turnVersions.set(liveTurnId, nextVer);
+        if (Array.isArray(entry.turn.items)) {
+          for (const item of entry.turn.items) {
+            if (typeof item?.id !== "string" || !item.id) continue;
+            state.itemVersions.set(`${liveTurnId}:${item.id}`, nextVer);
+          }
+        }
+        if (entry.elevatedFields?.size) {
+          for (const field of entry.elevatedFields) {
+            state.turnFieldVersions.set(`${liveTurnId}:${field}`, nextVer);
+          }
+        }
+        appendedTurnIds.push(liveTurnId);
+      }
+    }
+    if (appendedTurnIds.length > 0) {
+      appendOverlayTurnsToClaudeOrder(appendedTurnIds, elevatedVersion ?? state.messageVersion);
+    }
+    return true;
+  }
+
+  async function readSessionHistoryPage(older, itemsTurnId, generation, threadId, epoch, scope = activeScope(), { replaceDetachedWindow = false } = {}) {
     if (!isScopeValid() || !scope || scope !== activeScope() || !isVisible() || pageLeaving || document.hidden
         || generation !== foregroundReadGeneration || !isBindingCurrent(threadId, epoch) || threadDeleted(threadId)
-        || !canSessionReadHistory(state.lifecycle)) return;
+        || !canSessionReadHistory(state.lifecycle)) {
+      return { ok: false, reason: "unavailable" };
+    }
     const itemTurn = itemsTurnId ? state.turns.get(itemsTurnId) : null;
-    if ((itemsTurnId && !itemTurn?.itemsNextCursor) || (older && !itemsTurnId && !state.historyCursor)) return;
+    if ((itemsTurnId && !itemTurn?.itemsNextCursor) || (older && !itemsTurnId && !state.historyCursor)) {
+      return { ok: false, reason: "unavailable" };
+    }
     state.historyLoading = true;
     const latestPage = !older && !itemsTurnId;
+    const replacingDetached = replaceDetachedWindow === true && latestPage;
     state.historyLoadingTurnId = itemsTurnId;
     state.historyLoadingOlder = older;
     state.historyLoadingVersion = epoch;
@@ -999,6 +1685,8 @@ export function createSessionDataController({
     onSyncHistoryButtons?.();
     if (!state.historyInitialized) onRenderMessages?.(true);
     const readVersion = state.messageVersion;
+    const liveStoreAtStart = replacingDetached ? getLiveThreadStore(scope, threadId) : null;
+    const liveTouchRevAtStart = liveStoreAtStart ? (liveStoreAtStart.touchRevision || 0) : 0;
     const checkingCached = state.transcriptChecking && latestPage;
     const mediaReadVersion = setMessageImageReadSequence(messageImageReadSequence + 1);
     const initialIds = new Set(state.turns.keys());
@@ -1030,7 +1718,9 @@ export function createSessionDataController({
       }
       if (controller.signal.aborted || generation !== foregroundReadGeneration
           || !isScopeValid() || scope !== activeScope() || !isBindingCurrent(threadId, epoch) || threadDeleted(threadId)
-          || !canSessionReadHistory(state.lifecycle)) return;
+          || !canSessionReadHistory(state.lifecycle)) {
+        return { ok: false, reason: "aborted_or_stale" };
+      }
       if (!Array.isArray(result?.data)) throw new Error("会话历史返回格式无效");
       if (itemsTurnId && (result.scope !== "items" || result.turnId !== itemsTurnId)) throw new Error("会话消息分页归属无效");
       if (!state.historyInitialized && latestPage && result.data.length > 0
@@ -1042,12 +1732,21 @@ export function createSessionDataController({
         await waitForMarkdownRenderer(80);
         if (controller.signal.aborted || generation !== foregroundReadGeneration
             || !isScopeValid() || scope !== activeScope() || !isBindingCurrent(threadId, epoch) || threadDeleted(threadId)
-            || !canSessionReadHistory(state.lifecycle)) return;
+            || !canSessionReadHistory(state.lifecycle)) {
+          return { ok: false, reason: "aborted_or_stale" };
+        }
       }
       // 用户要求新开 Claude 页面显示完整会话的最新任务，翻旧页也不能回到旧清单；
       // 用户要求 Antigravity 遵循 agy 原生单轮 update_steps 语义，按轮次展示 turn.plan；仅 Claude 维护会话级 sessionPlan。
       if (claudeThreadId(threadId)) {
-        if (Array.isArray(result.sessionPlan) && (state.turnFieldVersions.get("$session:plan") || 0) <= readVersion) {
+        const liveStoreForPlan = replacingDetached ? getLiveThreadStore(scope, threadId) : null;
+        const planTouchedAfterStart = replacingDetached
+          && createLiveStoreTouchProbe(liveStoreForPlan, liveStoreAtStart, liveTouchRevAtStart).isFieldTouchedAfter("$session:plan");
+        if (planTouchedAfterStart && Array.isArray(liveStoreForPlan?.sessionPlan)) {
+          // ARCH-004 Phase 4：DETACHED 回到最新尾挂起期间收到更新的 sessionPlan，优先采纳 liveStore 最新计划并推进字段版本防倒覆。
+          state.sessionPlan = liveStoreForPlan.sessionPlan;
+          state.turnFieldVersions.set("$session:plan", ++state.messageVersion);
+        } else if (Array.isArray(result.sessionPlan) && (state.turnFieldVersions.get("$session:plan") || 0) <= readVersion) {
           state.sessionPlan = result.sessionPlan;
           state.turnFieldVersions.set("$session:plan", readVersion);
         }
@@ -1057,30 +1756,65 @@ export function createSessionDataController({
       const beforeApply = onBeforeApplyHistoryPage
         ? onBeforeApplyHistoryPage({ result, threadId, latestPage, historyInitialized: state.historyInitialized })
         : null;
-      if (beforeApply?.skip) return;
+      if (beforeApply?.skip) return { ok: false, reason: "skipped" };
       const wakeEditReceipt = beforeApply?.wakeEditReceipt || null;
-      const { order } = applyHistoryPageToState(result, {
+      let overlaySeedResult = null;
+      if (replacingDetached) {
+        // ARCH-004 Phase 4（结构性根治）：仅在服务端成功返回有效最新尾页后原子切回 live-tail 并清空分离旧窗口，
+        // 随后在 applyHistoryPageToState 之前同步 liveStore.transcriptEvents 并预灌共享 liveStore 实时尾叠加层
+        // （同 ID 经 mergeHistoryTurn 单调合并，未落盘尾轮保留于末尾），杜绝请求失败白屏、事件丢失或轮次蒸发。
+        windowController?.returnToLiveTail?.();
+        windowController?.clearPinnedTurns?.("anchor");
+        state.windowHasOlder = false;
+        state.windowHasNewer = false;
+        state.windowTotalTurns = null;
+        state.turns.clear();
+        state.partialItems.clear();
+        state.historyCursor = null;
+        state.followMessages = true;
+        restoreTranscriptEventsFromLiveStore(getLiveThreadStore(scope, threadId));
+        overlaySeedResult = seedLiveTailOverlayBeforeHistoryApply({
+          scope,
+          threadId,
+          result,
+          readVersion,
+          liveStoreAtStart,
+          liveTouchRevAtStart
+        });
+      }
+      const { order, skippedDetached } = historyMod.applyHistoryPageToState(result, {
         threadId,
         older,
         itemsTurnId,
         latestPage,
-        checkingCached,
+        checkingCached: replacingDetached ? false : checkingCached,
         readVersion,
         mediaReadVersion,
-        initialIds,
+        initialIds: replacingDetached ? new Set() : initialIds,
         cursorAnchor,
         protectedIds: getProtectedTurnIds?.() || null,
         state,
+        windowController,
         onEphemeral: () => {
           if (state.thread?.id === threadId) state.thread = { ...state.thread, ephemeral: true };
           onEphemeral?.({ threadId, result });
         },
         onLatestPageSnapshot: onLatestPageSnapshot ? pageData => onLatestPageSnapshot(pageData, result) : null
       });
+      if (skippedDetached) {
+        // 分离历史窗口期间不把后台最新页覆盖或拉回底部，也不标已读。
+        return { ok: false, reason: "detached_skipped" };
+      }
       if (!itemsTurnId && Array.isArray(order)) {
         state.knownTurnCount = order.length;
       } else if (latestPage && state.historyCursor == null) {
         state.knownTurnCount = state.turns.size;
+      }
+      if (replacingDetached && overlaySeedResult?.overlayTurnIds?.length) {
+        appendOverlayTurnsToClaudeOrder(
+          overlaySeedResult.overlayTurnIds,
+          overlaySeedResult.elevatedVersion ?? state.messageVersion
+        );
       }
       const wasInitialized = state.historyInitialized;
       dispatchLifecycle({ type: "HISTORY_LOADED", latestPage, ephemeral: result.ephemeral === true ? true : undefined });
@@ -1098,12 +1832,17 @@ export function createSessionDataController({
       }
       syncLiveStore({ markFresh: latestPage, broadcast: true });
       if (onAfterHistoryPage) {
-        onAfterHistoryPage({ result, threadId, latestPage, older, itemsTurnId, wasInitialized, wakeEditReceipt });
-      } else if (latestPage && paneMode === "side" && isVisible() && !isActiveThread() && state.thread?.hasUnreadTurn === true) {
+        if (!isDetachedWindow()) {
+          onAfterHistoryPage({ result, threadId, latestPage, older, itemsTurnId, wasInitialized, wakeEditReceipt });
+        }
+      } else if (!isDetachedWindow() && latestPage && paneMode === "side" && isVisible() && !isActiveThread() && state.thread?.hasUnreadTurn === true) {
         onMarkVisibleRead?.(!wasInitialized);
       }
+      return { ok: true, applied: true };
     } catch (error) {
-      if (controller.signal.aborted || generation !== foregroundReadGeneration) return;
+      if (controller.signal.aborted || generation !== foregroundReadGeneration) {
+        return { ok: false, reason: "aborted_or_stale" };
+      }
       if (recordDiagnostics) {
         recordDiagnostic("remote.history", {
           phase: "failure",
@@ -1113,29 +1852,34 @@ export function createSessionDataController({
         });
       }
       if (controller.signal.aborted || !isScopeValid() || scope !== activeScope() || !isBindingCurrent(threadId, epoch)
-          || threadDeleted(threadId) || !canSessionReadHistory(state.lifecycle)) return;
+          || threadDeleted(threadId) || !canSessionReadHistory(state.lifecycle)) {
+        return { ok: false, reason: "aborted_or_stale" };
+      }
       if (onMissingThread) {
         const handledMissing = await onMissingThread(threadId, error);
-        if (handledMissing) return;
+        if (handledMissing) return { ok: false, reason: "missing_thread", error };
       } else if (isMissingThreadErrorForSession(error, threadId, effectiveSideMode() ? "side" : paneMode, effectiveThreadForMissingCheck(), activeScope())) {
         handleMissingOrExpired(error, threadId);
-        return;
+        return { ok: false, reason: "missing_thread", error };
       }
       if (latestPage) state.latestHistoryReadFailed = true;
       if (isRecoverySilent?.()) {
         state.historyAutoFailed = false;
-        return;
+        return { ok: false, reason: "read_failed", error };
       }
       state.historyAutoFailed = true;
       const initializedBefore = state.historyInitialized;
-      const errMessage = paneMode === "main"
-        ? `最新消息加载失败：${error?.message || "读取会话历史失败"}`
-        : (error?.message || "读取会话历史失败");
-      if (!initializedBefore || latestPage) {
-        dispatchLifecycle({ type: "HISTORY_FAILED", latestPage, message: errMessage });
+      if (!replacingDetached) {
+        const errMessage = paneMode === "main"
+          ? `最新消息加载失败：${error?.message || "读取会话历史失败"}`
+          : (error?.message || "读取会话历史失败");
+        if (!initializedBefore || latestPage) {
+          dispatchLifecycle({ type: "HISTORY_FAILED", latestPage, message: errMessage });
+        }
+        if (!initializedBefore || latestPage) onRenderMessages?.(true);
       }
-      if (!initializedBefore || latestPage) onRenderMessages?.(true);
       onHistoryReadFailed?.(threadId, error, { latestPage, itemsTurnId, initialized: initializedBefore });
+      return { ok: false, reason: "read_failed", error };
     } finally {
       if (historyController === controller) {
         historyController = null;
@@ -1218,10 +1962,12 @@ export function createSessionDataController({
         const transcriptReadVer = state.messageVersion;
         const requestsReadVersion = blockingRequestState(threadId).generation;
         const useLiveFreshSkip = request.skipInitialHistoryIfFresh && state.historyInitialized && !state.transcriptChecking;
+        const skipHistoryForDetached = isDetachedWindow();
         // 缺失重查期间先等待 /api/read/thread 确认会话有效，再启动历史读取，
         // 防止并行 /api/read/history 抢先 200 写回 turns/liveStore 或在 /api/read/thread 报 500 时破坏缺失占位。
         // 命中 liveFresh 缓存切会话时先发 /api/read/thread 核对 historyFingerprint，一致则免发 /api/read/history。
-        let historyRead = useLiveFreshSkip
+        // 分离历史窗口（detached-window）期间同样跳过最新页重读，防止后台刷新清空或覆盖用户正在浏览的旧窗口。
+        let historyRead = (useLiveFreshSkip || skipHistoryForDetached)
           ? Promise.resolve()
           : (!canSessionReadHistory(state.lifecycle) ? null : fetchSessionHistory(false, null, { expectedEpoch: epoch }));
         let latest;
@@ -1387,7 +2133,7 @@ export function createSessionDataController({
         });
         onSyncTabState?.();
         onSyncPresence?.();
-        if (useLiveFreshSkip) {
+        if (useLiveFreshSkip && !isDetachedWindow()) {
           const currentLive = scope ? getLiveThreadStore(scope, threadId) : null;
           if (currentLive) currentLive.thread = { ...latest };
           const liveIds = currentLive?.turns ? [...currentLive.turns.keys()] : [];
@@ -1411,7 +2157,7 @@ export function createSessionDataController({
             if (state.historyLoadingOlder || state.historyLoadingTurnId != null) abortHistoryRead();
             historyRead = fetchSessionHistory(false, null, { expectedEpoch: epoch });
           }
-        } else if (!historyRead) {
+        } else if (!historyRead && !isDetachedWindow()) {
           historyRead = fetchSessionHistory(false, null, { expectedEpoch: epoch });
         }
         await historyRead;
@@ -1424,6 +2170,7 @@ export function createSessionDataController({
           && !isDisposed() && !threadDeleted(threadId);
         if (!isCurrent() && !canFinalizeExpired) return;
         syncLiveStore({ broadcast: true });
+        if (isDetachedWindow()) continue;
         if (onAfterThreadAndHistory) {
           onAfterThreadAndHistory(latest, { threadId, epoch, readVer, isCurrent: () => isCurrent() || canFinalizeExpired });
         } else if ((isCurrent() || canFinalizeExpired) && isVisible() && !document.hidden && writableMode
@@ -1454,7 +2201,18 @@ export function createSessionDataController({
     const params = rawParams && typeof rawParams === "object" ? rawParams : (event?.params || {});
     const method = event?.method || "";
     if (method === "claude/history/updated") {
-      if (params.preview && !ingestResult?.ingested) return;
+      if (params.preview) {
+        if (isDetachedWindow()) {
+          // ARCH-004 Phase 4（Round 2 P2-1）：分离历史窗口收到 Claude 实时预览时，
+          // 必须在 !ingestResult?.ingested 早退前无条件置位 hasNewer 并同步控件（不依赖 liveStore 是否为空），且跳过整页重绘。
+          windowController?.updateWindowMeta?.({ hasNewer: true });
+          state.windowHasNewer = true;
+          onSyncWindowControls?.();
+          onEventApplied?.(event, params, { nativeError, synced: false, ingestResult, editHandoff });
+          return;
+        }
+        if (!ingestResult?.ingested) return;
+      }
       const synced = pullStateFromLiveStore({ fromLiveEvent: true });
       if (!params.preview && state.thread?.id === threadId) {
         state.goalVersion++;
@@ -1475,13 +2233,40 @@ export function createSessionDataController({
         }
         if (Array.isArray(params.sessionPlan)) {
           state.sessionPlan = params.sessionPlan;
-          state.turnFieldVersions.set("$session:plan", state.messageVersion);
+          // ARCH-004 Phase 4：DETACHED 期间版本面保持冻结，交由 liveStore.touchedFieldSeq 追踪。
+          if (!isDetachedWindow()) {
+            state.turnFieldVersions.set(
+              "$session:plan",
+              Math.max(state.turnFieldVersions.get("$session:plan") || 0, state.messageVersion)
+            );
+          }
         }
       }
       onSyncTabState?.();
       onSyncPresence?.();
+      if (isDetachedWindow()) {
+        // ARCH-004 Phase 4（Round 2 P2-1）：claude/history/updated 真实载荷携带 params.turns 数组与 params.metadataOnly；
+        // 仅在非 metadataOnly 且存在实质内容轮次更新时才置位 hasNewer，纯元数据更新不误置 hasNewer；
+        // 同时 DETACHED 下 state.turns 已冻结，一律跳过 onScheduleMessages 避免无效整页重绘。
+        const hasSubstantiveTurns = params.metadataOnly !== true
+          && Array.isArray(params.turns)
+          && params.turns.length > 0;
+        if (hasSubstantiveTurns) {
+          windowController?.updateWindowMeta?.({ hasNewer: true });
+          state.windowHasNewer = true;
+          onSyncWindowControls?.();
+        }
+        const postResult = onEventApplied?.(event, params, { nativeError, synced, ingestResult, editHandoff }) || null;
+        if (!isVisible()) {
+          state.pendingRenderDirty = true;
+          return;
+        }
+        if (postResult?.renderedSync === true) return;
+        onUpdateComposer?.();
+        return;
+      }
       const postResult = onEventApplied?.(event, params, { nativeError, synced, ingestResult, editHandoff }) || null;
-      if (!params.preview && params.completed && writableMode && isVisible() && !document.hidden) {
+      if (!isDetachedWindow() && !params.preview && params.completed && writableMode && isVisible() && !document.hidden) {
         onMarkVisibleRead?.(false);
       }
       if (!isVisible()) {
@@ -1568,11 +2353,21 @@ export function createSessionDataController({
 
     onSyncTabState?.();
     onSyncPresence?.();
-    if (ingestResult?.createdNewDeltaItem) {
+    const isDetachedStreamOrTurnEvent = Boolean(ingestResult?.pureStreamDelta)
+      || method === "turn/started"
+      || method === "turn/completed"
+      || method === "turn/plan/updated"
+      || method === "turn/diff/updated"
+      || (typeof method === "string" && method.startsWith("item/"));
+    if (isDetachedWindow() && isDetachedStreamOrTurnEvent) {
+      windowController?.updateWindowMeta?.({ hasNewer: true });
+      state.windowHasNewer = true;
+    }
+    if (ingestResult?.createdNewDeltaItem && !isDetachedWindow()) {
       scheduleSessionReload(120);
     }
     const postResult = onEventApplied?.(event, params, { nativeError, synced, ingestResult, editHandoff }) || null;
-    if (writableMode && isVisible() && !document.hidden && method === "turn/completed") {
+    if (!isDetachedWindow() && writableMode && isVisible() && !document.hidden && method === "turn/completed") {
       onMarkVisibleRead?.(false);
     }
 
@@ -1590,11 +2385,21 @@ export function createSessionDataController({
       onUpdateComposer?.();
       onRenderGoalStatus?.();
       onSyncSubagentMetaBar?.();
-      onScheduleMessages?.();
+      const detachedTurnEvent = isDetachedWindow()
+        && (method === "turn/started" || method === "turn/completed");
+      if (detachedTurnEvent) {
+        // ARCH-004 Phase 4（Round 2 P1-2）：DETACHED 模式下 state.turns 已冻结，
+        // 无论 turn/started 或 turn/completed 是否命中窗内 turnId，一律短路跳过重绘并置位 hasNewer。
+        windowController?.updateWindowMeta?.({ hasNewer: true });
+        state.windowHasNewer = true;
+        onSyncWindowControls?.();
+      } else {
+        onScheduleMessages?.();
+      }
       // 主面板由 history.js 的 onEventApplied 在空闲/完成事件后调度重读；
       // 侧边与子智能体面板无 onEventApplied，仅对明确的终态/空闲状态触发轻量重读，
       // 并通过 skipInitialHistoryIfFresh 先查 /api/read/thread 核对 historyFingerprint，指纹一致时免发 /api/read/history。
-      if (paneMode !== "main" && isPaneOnline() && !isEnded() && !document.hidden && !pageLeaving) {
+      if (paneMode !== "main" && !detachedTurnEvent && isPaneOnline() && !isEnded() && !document.hidden && !pageLeaving) {
         if (method === "turn/completed" || nativeError?.terminal) {
           scheduleSessionReload(180, { skipInitialHistoryIfFresh: true });
         } else if (method === "thread/status/changed") {
@@ -1627,6 +2432,19 @@ export function createSessionDataController({
       onSyncTabState?.(true);
       return;
     }
+    const isItemStreamOrLifecycleEvent = Boolean(ingestResult?.pureStreamDelta)
+      || (typeof method === "string" && method.startsWith("item/"))
+      || method === "turn/plan/updated"
+      || method === "turn/diff/updated";
+    if (isDetachedWindow() && isItemStreamOrLifecycleEvent) {
+      // ARCH-004 Phase 4（Round 2 P1-2）：DETACHED 模式下 state.turns 已冻结，
+      // 所有 item/*、pureStreamDelta、turn/plan/updated、turn/diff/updated 无论是否命中窗内 turnId，
+      // 一律短路跳过 onStreamItemUpdate 与 onScheduleMessages，仅置位 hasNewer 并同步回底控件。
+      windowController?.updateWindowMeta?.({ hasNewer: true });
+      state.windowHasNewer = true;
+      onSyncWindowControls?.();
+      return;
+    }
     if (ingestResult?.pureStreamDelta) {
       const turnId = ingestResult.pureStreamDelta.turnId;
       const itemId = ingestResult.pureStreamDelta.item?.id;
@@ -1637,7 +2455,7 @@ export function createSessionDataController({
         return;
       }
     }
-    if (method === "item/agentMessage/delta" || method === "item/reasoning/summaryTextDelta"
+    if (method === "item/delta" || method === "item/agentMessage/delta" || method === "item/reasoning/summaryTextDelta"
         || method === "item/reasoning/textDelta" || method === "item/commandExecution/outputDelta"
         || method === "item/plan/delta") {
       const turnId = params.turnId || params.turn?.id;
@@ -1758,6 +2576,323 @@ export function createSessionDataController({
     }
   }
 
+  /**
+   * 双向随机跳定位至指定 `turnId` 或 `turnSeq`：
+   * 1. 目标已在当前 `state.turns` 中时直接本地 Pin `"anchor"`、同步渲染并定位；
+   * 2. 目标不在当前内存时调用 `/api/read/turnsAround` 进入 `detached-window`（禁止触发 `markThreadRead`、禁止开启底部跟随）；
+   * 3. 竞态守卫（`signal.aborted` / 切会话 / `bindingEpoch` 变化）与空窗/未命中严格拦截，绝不误跳相邻轮次假报成功。
+   */
+  async function jumpToTurn({ turnId = null, turnSeq = null, signal = null, scroll = true } = {}) {
+    const targetTurnId = typeof turnId === "string" && turnId.trim() ? turnId.trim() : null;
+    const targetTurnSeq = Number.isInteger(turnSeq) && turnSeq >= 0 ? turnSeq : null;
+    const shouldScroll = scroll !== false;
+    if (!targetTurnId && targetTurnSeq === null) {
+      return { ok: false, reason: "invalid_target" };
+    }
+    const threadId = activeThreadId();
+    const epoch = activeBindingEpoch();
+    const scope = activeScope();
+    if (isDisposed() || !threadId || !scope || !isScopeValid() || threadDeleted(threadId)) {
+      return { ok: false, reason: "disposed_or_unbound" };
+    }
+    if (signal?.aborted) {
+      return { ok: false, reason: "aborted" };
+    }
+
+    // 1. 本地命中快路径（优先精确 turnId，其次显式携带 turnSeq 的本地轮次）
+    let localTurn = targetTurnId ? (state.turns.get(targetTurnId) || null) : null;
+    if (!localTurn && targetTurnSeq !== null) {
+      for (const candidate of state.turns.values()) {
+        if (candidate && Number.isInteger(candidate.turnSeq) && candidate.turnSeq === targetTurnSeq) {
+          localTurn = candidate;
+          break;
+        }
+      }
+    }
+    if (localTurn) {
+      abortJumpRead("本地跳定位取代旧请求");
+      state.followMessages = false;
+      windowController?.setPinnedTurnIds?.("anchor", [localTurn.id]);
+      onPrepareJumpTarget?.(localTurn.id, { scroll: shouldScroll });
+      onRenderMessages?.(true);
+      return {
+        ok: true,
+        mode: "local",
+        turnId: localTurn.id,
+        ...(Number.isInteger(localTurn.turnSeq) ? { turnSeq: localTurn.turnSeq } : {})
+      };
+    }
+
+    // 2. 远程 /api/read/turnsAround 跳入 detached-window（或安全衔接 live-tail）
+    abortJumpRead("新跳定位请求取代旧请求");
+    const readVersion = state.messageVersion;
+    const liveStoreAtStart = getLiveThreadStore(scope, threadId);
+    const liveTouchRevAtStart = liveStoreAtStart ? (liveStoreAtStart.touchRevision || 0) : 0;
+    const controller = typeof AbortController === "function" ? new AbortController() : null;
+    const req = { threadId, epoch, scope, controller };
+    jumpRequest = req;
+    const onExternalAbort = () => {
+      if (controller && !controller.signal.aborted) {
+        if (typeof DOMException === "function") controller.abort(new DOMException("跳定位已取消", "AbortError"));
+        else controller.abort();
+      }
+    };
+    if (signal && typeof signal.addEventListener === "function") {
+      signal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+    const isStillCurrent = () => !isDisposed()
+      && !pageLeaving
+      && isScopeValid()
+      && scope === activeScope()
+      && isBindingCurrent(threadId, epoch)
+      && !threadDeleted(threadId)
+      && !signal?.aborted
+      && !controller?.signal?.aborted
+      && jumpRequest === req;
+
+    try {
+      const requestParams = {
+        ...(targetTurnId ? { turnId: targetTurnId } : {}),
+        ...(targetTurnSeq !== null ? { turnSeq: targetTurnSeq } : {}),
+        before: 12,
+        after: 12
+      };
+      const result = await callReadTurnsAround(threadId, requestParams, {
+        signal: controller?.signal ?? signal ?? null,
+        isSidePanel: paneMode !== "main"
+      });
+      if (!isStillCurrent()) {
+        return { ok: false, reason: "aborted_or_stale" };
+      }
+      const unpacked = unpackTurnsAround(result);
+      if (!unpacked.turns.length) {
+        return { ok: false, reason: "not_found_or_unavailable" };
+      }
+      const matchedById = targetTurnId ? unpacked.turns.find(t => t.id === targetTurnId) : null;
+      const matchedBySeq = targetTurnSeq !== null && unpacked.anchorTurnSeq === targetTurnSeq
+        ? unpacked.turns.find(t => Number.isInteger(t.turnSeq) && t.turnSeq === targetTurnSeq)
+        : null;
+      const matchedTurn = matchedById || matchedBySeq || null;
+      if (!matchedTurn) {
+        return { ok: false, reason: "not_found_or_unavailable" };
+      }
+      const resolvedTurnId = matchedTurn.id;
+      const resolvedTurnSeq = Number.isInteger(matchedTurn.turnSeq)
+        ? matchedTurn.turnSeq
+        : unpacked.anchorTurnSeq;
+
+      const explicitOlderCursor = typeof result?.olderCursor === "string" && result.olderCursor
+        ? result.olderCursor
+        : null;
+      // 仅校验窗口首轮 turnSeq，避免首轮缺 seq 或为 0 时向后跨取次轮 seq 导致上翻漏轮。
+      const firstTurn = unpacked.turns[0];
+      const firstTurnSeq = Number.isInteger(firstTurn?.turnSeq) && firstTurn.turnSeq > 0
+        ? firstTurn.turnSeq
+        : null;
+      const isIndexedCursorBackend = Boolean(claudeThreadId(threadId) || antigravityThreadId(threadId));
+      const alignedOlderCursor = !unpacked.hasOlder
+        ? null
+        : (explicitOlderCursor || (isIndexedCursorBackend && firstTurnSeq !== null ? String(firstTurnSeq) : null));
+      // ARCH-004 Phase 4（结构性不变量）：进入 LIVE_TAIL 必须同时满足 hasNewer === false 且老历史游标与窗口首轮严格对齐
+      // （已含首轮 / 后端显式返回 olderCursor / Claude·AGY 数字下标可由首轮 turnSeq 推导）。
+      // 对于 Codex 等不透明游标后端，当 hasOlder === true 且缺失 olderCursor 时，严禁回填指向更晚窗口的旧游标污染 liveStore，
+      // 须退入 DETACHED 窗口，由底部 .history-load-newer 与悬浮 .scroll-to-bottom 双出口经 returnToLiveTail 安全恢复。
+      const canEnterLiveTail = unpacked.hasNewer === false
+        && (!unpacked.hasOlder || alignedOlderCursor !== null);
+
+      if (canEnterLiveTail) {
+        abortHistoryRead("跳定位已触达最新尾，回归实时尾模式");
+        const wasDetached = isDetachedWindow();
+        const overlayCandidates = collectLiveTailOverlayCandidatesForJump({
+          scope,
+          threadId,
+          result,
+          unpacked,
+          wasDetached,
+          readVersion,
+          liveStoreAtStart,
+          liveTouchRevAtStart
+        });
+        if (wasDetached) {
+          restoreTranscriptEventsFromLiveStore(getLiveThreadStore(scope, threadId));
+        }
+        const applied = applyTurnsAroundWindow(state, result);
+        if (!applied.ok) {
+          return { ok: false, reason: "not_found_or_unavailable" };
+        }
+        state.partialItems.clear();
+        windowController?.returnToLiveTail?.({
+          hasOlder: unpacked.hasOlder,
+          totalTurns: unpacked.totalTurns
+        });
+        state.windowHasOlder = unpacked.hasOlder;
+        state.windowHasNewer = false;
+        state.windowTotalTurns = unpacked.totalTurns;
+        state.historyCursor = alignedOlderCursor;
+        mergeLiveTailOverlayIntoJumpWindow({ candidates: overlayCandidates, readVersion });
+        state.followMessages = false;
+        windowController?.setPinnedTurnIds?.("anchor", [resolvedTurnId]);
+        if (!state.historyInitialized) {
+          dispatchLifecycle({ type: "HISTORY_LOADED", latestPage: true });
+        }
+        seedStreamPacerFromTurns(state.turns, streamKeyPrefix);
+        onPrepareJumpTarget?.(resolvedTurnId, { scroll: shouldScroll });
+        onRenderMessages?.(true);
+        syncLiveStore({ markFresh: false, broadcast: true });
+        onSyncWindowControls?.();
+        return {
+          ok: true,
+          mode: WINDOW_MODES.LIVE_TAIL,
+          turnId: resolvedTurnId,
+          turnSeq: resolvedTurnSeq,
+          hasOlder: applied.hasOlder,
+          hasNewer: false,
+          totalTurns: applied.totalTurns
+        };
+      }
+
+      abortHistoryRead("进入分离历史窗口");
+      // ARCH-004 Phase 4（R5 根治）：从 LIVE_TAIL 进入 DETACHED 前始终锚定当前池中最新 liveStore 与 touchRevision，
+      // 防止 rememberTranscript / 兄弟面板替换对象后携带陈旧水位进入分离窗导致退出时误判 touchedSinceDetached。
+      if (!isDetachedWindow()) {
+        const existingLive = getLiveThreadStore(scope, threadId);
+        if (existingLive) syncLiveWatermark(existingLive);
+      }
+      state.followMessages = false;
+      windowController?.enterDetachedWindow?.({
+        anchorTurnId: resolvedTurnId,
+        anchorTurnSeq: resolvedTurnSeq,
+        hasOlder: unpacked.hasOlder,
+        hasNewer: unpacked.hasNewer,
+        totalTurns: unpacked.totalTurns
+      });
+      const applied = applyTurnsAroundWindow(state, result);
+      if (!applied.ok) {
+        return { ok: false, reason: "not_found_or_unavailable" };
+      }
+      if (!state.historyInitialized) {
+        dispatchLifecycle({ type: "HISTORY_LOADED", latestPage: false });
+      }
+      seedStreamPacerFromTurns(state.turns, streamKeyPrefix);
+      onPrepareJumpTarget?.(resolvedTurnId, { scroll: shouldScroll });
+      onRenderMessages?.(true);
+      onSyncWindowControls?.();
+      return {
+        ok: true,
+        mode: "detached",
+        turnId: resolvedTurnId,
+        turnSeq: resolvedTurnSeq,
+        hasOlder: applied.hasOlder,
+        hasNewer: applied.hasNewer,
+        totalTurns: applied.totalTurns
+      };
+    } catch (error) {
+      if (signal?.aborted || controller?.signal?.aborted || error?.name === "AbortError") {
+        return { ok: false, reason: "aborted" };
+      }
+      if (!isStillCurrent()) {
+        return { ok: false, reason: "aborted_or_stale" };
+      }
+      return { ok: false, reason: "not_found_or_unavailable", error };
+    } finally {
+      if (signal && typeof signal.removeEventListener === "function") {
+        signal.removeEventListener("abort", onExternalAbort);
+      }
+      if (jumpRequest === req) jumpRequest = null;
+    }
+  }
+
+  /**
+   * 退出 `detached-window` 回到实时尾（`live-tail`）：
+   * 先确认可读与备份原分离窗口快照，待服务端真正返回最新尾页后再原子切回 `live-tail`、替换 `state.turns` 并滚到底部；
+   * 若不可读或读取失败，完整保留原分离窗口绝不白屏，且明确返回 `{ ok: false }`。
+   */
+  async function returnToLiveTail({ smooth = false } = {}) {
+    const threadId = activeThreadId();
+    const epoch = activeBindingEpoch();
+    const scope = activeScope();
+    if (isDisposed() || !threadId || !scope || !isScopeValid() || threadDeleted(threadId)) {
+      return { ok: false, reason: "disposed_or_unbound" };
+    }
+    const hiddenDoc = typeof document !== "undefined" && Boolean(document?.hidden);
+    if (!isVisible() || pageLeaving || hiddenDoc || !canSessionReadHistory(state.lifecycle)) {
+      return { ok: false, reason: "unavailable" };
+    }
+    const wasDetached = isDetachedWindow();
+    const prevSnapshot = wasDetached ? {
+      mode: windowController?.mode ?? WINDOW_MODES.DETACHED,
+      anchorTurnId: windowController?.anchorTurnId ?? null,
+      anchorTurnSeq: windowController?.anchorTurnSeq ?? null,
+      hasOlder: windowController?.hasOlder ?? Boolean(state.windowHasOlder),
+      hasNewer: windowController?.hasNewer ?? Boolean(state.windowHasNewer),
+      totalTurns: windowController?.totalTurns ?? state.windowTotalTurns,
+      turns: new Map(state.turns),
+      historyCursor: state.historyCursor,
+      knownTurnCount: state.knownTurnCount,
+      windowHasOlder: state.windowHasOlder,
+      windowHasNewer: state.windowHasNewer,
+      windowTotalTurns: state.windowTotalTurns,
+      followMessages: state.followMessages
+    } : null;
+
+    abortJumpRead("返回最新实时尾");
+    abortHistoryRead("返回最新实时尾");
+    if (historyRequest) {
+      historyRequest.latestPending = false;
+      historyRequest = null;
+    }
+
+    let readOutcome = null;
+    try {
+      readOutcome = await fetchSessionHistory(false, null, {
+        expectedEpoch: epoch,
+        replaceDetachedWindow: wasDetached
+      });
+    } catch (error) {
+      readOutcome = { ok: false, reason: "read_failed", error };
+    }
+
+    if (isDisposed() || !isBindingCurrent(threadId, epoch) || scope !== activeScope()) {
+      return { ok: false, reason: "aborted_or_stale" };
+    }
+    if (readOutcome?.reason === "aborted_or_stale") {
+      return { ok: false, reason: "aborted_or_stale" };
+    }
+
+    const failed = !readOutcome?.ok || state.latestHistoryReadFailed || isDetachedWindow();
+    if (failed) {
+      if (prevSnapshot && (windowController?.mode !== prevSnapshot.mode || state.turns.size === 0)) {
+        windowController?.enterDetachedWindow?.({
+          anchorTurnId: prevSnapshot.anchorTurnId,
+          anchorTurnSeq: prevSnapshot.anchorTurnSeq,
+          hasOlder: prevSnapshot.hasOlder,
+          hasNewer: prevSnapshot.hasNewer,
+          totalTurns: prevSnapshot.totalTurns
+        });
+        state.turns = new Map(prevSnapshot.turns);
+        state.historyCursor = prevSnapshot.historyCursor;
+        state.knownTurnCount = prevSnapshot.knownTurnCount;
+        state.windowHasOlder = prevSnapshot.windowHasOlder;
+        state.windowHasNewer = prevSnapshot.windowHasNewer;
+        state.windowTotalTurns = prevSnapshot.windowTotalTurns;
+        state.followMessages = prevSnapshot.followMessages;
+        onRenderMessages?.(true);
+      }
+      return { ok: false, reason: readOutcome?.reason || "read_failed" };
+    }
+
+    // ARCH-004 Phase 4（结构性根治）：共享 liveStore 的实时尾叠加层已在 readSessionHistoryPage 的 replacingDetached 分支
+    // 严格先于 applyHistoryPageToState / onRenderMessages / syncLiveStore / onAfterHistoryPage 完成单调合并，此处无需重复补写。
+    windowController?.clearPinnedTurns?.("anchor");
+    state.followMessages = true;
+    onScrollToBottom?.({ smooth });
+    return {
+      ok: true,
+      mode: WINDOW_MODES.LIVE_TAIL,
+      wasDetached
+    };
+  }
+
   function bindSiblingSubscription(threadId) {
     unsubscribeSibling();
     unsubscribeSibling = () => {};
@@ -1799,6 +2934,8 @@ export function createSessionDataController({
     scheduleReload: scheduleSessionReload,
     loadHistory: fetchSessionHistory,
     reloadThread: reloadSessionThread,
+    jumpToTurn,
+    returnToLiveTail,
     rebindThread,
     abortReads,
     hasInFlightRead,

@@ -121,7 +121,8 @@ function prepareMainHistoryEditHandoff({ result, threadId, latestPage, initializ
 }
 
 // 主会话与多实例会话读取器共享的单页历史合并实现（按 state 参数化）：
-// 统一执行 Claude / AGY 原生轮次退役、已删轮版本过滤、继承轮清理、缓存裁剪、isLiveTailTurn 尾轮保护与权威 turnIds 排序/游标校准。
+// 统一执行 Claude / AGY 原生轮次退役、已删轮版本过滤、继承轮清理、缓存裁剪、isLiveTailTurn 尾轮保护与权威 turnIds 排序/游标校准；
+// 当 windowController 处于 detached-window（shouldAllowPruneNonContiguous() === false）时，后台最新页刷新不得清空或裁剪当前分离历史窗口。
 export function applyHistoryPageToState(result, {
   threadId,
   older = false,
@@ -134,11 +135,15 @@ export function applyHistoryPageToState(result, {
   cursorAnchor = null,
   protectedIds = null,
   state = null,
+  windowController = null,
   onEphemeral = null,
   onLatestPageSnapshot = null
 } = {}) {
   const mainState = state ? null : readMainSessionState();
   const mainPane = state ? null : (typeof getMainConversationPane === "function" ? getMainConversationPane() : null);
+  const effectiveWindowController = windowController || (state ? null : mainPane?.windowController) || null;
+  const allowPruneNonContiguous = effectiveWindowController?.shouldAllowPruneNonContiguous?.() !== false;
+  const detachedLatestRefresh = !older && !itemsTurnId && !allowPruneNonContiguous;
   const getTurns = () => (state ? state.turns : mainState.turns);
   const writeTurns = next => {
     if (state) state.turns = next;
@@ -152,6 +157,18 @@ export function applyHistoryPageToState(result, {
   const stateTranscriptEvents = state ? state.transcriptEvents : mainState.transcriptEvents;
   const stateInitialized = state ? state.historyInitialized : mainState.historyInitialized;
   const nextMessageVersion = (state ? (state.messageVersion || 0) : mainState.messageVersion) + 1;
+
+  if (detachedLatestRefresh) {
+    // ARCH-004 Phase 4：分离历史窗口（detached-window）期间禁止后台最新页刷新触发 pruneNonContiguous、
+    // 缓存裁剪或覆盖当前浏览的历史轮次，仅更新权威全量顺序元数据（不裁剪）与已知更新标志。
+    if (result.ephemeral === true) onEphemeral?.();
+    if (latestPage && typeof onLatestPageSnapshot === "function") onLatestPageSnapshot(result.data);
+    let order = null;
+    if (Array.isArray(result.turnIds)) {
+      order = orderClaudeHistoryTurns(result.turnIds, readVersion, { pruneNonContiguous: false, ...(state ? { state } : {}) });
+    }
+    return { order, skippedDetached: true };
+  }
 
   if (!itemsTurnId && claudeThreadId(threadId)) {
     retireNativeHistoryTurns(result.turnIds, readVersion, nextMessageVersion, undefined, state ? { state } : undefined);
@@ -177,7 +194,7 @@ export function applyHistoryPageToState(result, {
     for (const [key, event] of stateTranscriptEvents) if (inherited.has(event.turnId)) stateTranscriptEvents.delete(key);
   }
   if (latestPage && typeof onLatestPageSnapshot === "function") onLatestPageSnapshot(result.data);
-  if (checkingCached) {
+  if (checkingCached && allowPruneNonContiguous) {
     const keptEarlier = state
       ? pruneCachedHistory(result.data, readVersion, protectedIds, { state })
       : (protectedIds ? pruneCachedHistory(result.data, readVersion, protectedIds) : pruneCachedHistory(result.data, readVersion));
@@ -227,12 +244,15 @@ export function applyHistoryPageToState(result, {
     }
   }
   // 统一对所有返回权威全量 turnIds 的后端（Claude 与 Antigravity）按权威顺序校准已加载轮次；
-  // 拉取最新页（!older）时启用连续后缀裁剪，按结构不变量自动清理旧缓存或未加载空洞前的孤立轮次，并同步正确游标。
+  // 仅在 live-tail（allowPruneNonContiguous=true）拉取最新页时启用连续后缀裁剪，按结构不变量清理孤立旧轮次。
   let order = null;
   if (!itemsTurnId && Array.isArray(result.turnIds)) {
     const currentTurns = getTurns();
-    const beforeIds = !older ? new Set(currentTurns.keys()) : null;
-    order = orderClaudeHistoryTurns(result.turnIds, readVersion, { pruneNonContiguous: !older, ...(state ? { state } : {}) });
+    const beforeIds = !older && allowPruneNonContiguous ? new Set(currentTurns.keys()) : null;
+    order = orderClaudeHistoryTurns(result.turnIds, readVersion, {
+      pruneNonContiguous: !older && allowPruneNonContiguous,
+      ...(state ? { state } : {})
+    });
     if (beforeIds) {
       for (const prunedId of beforeIds) {
         if (currentTurns.has(prunedId)) continue;
@@ -240,11 +260,139 @@ export function applyHistoryPageToState(result, {
       }
     }
     const cursor = claudeHistoryCursor(order, state || undefined);
-    if (cursor !== undefined && (!older || (Array.isArray(order) && order.length > 0 && currentTurns.has(order.at(-1))))) {
+    if (allowPruneNonContiguous && cursor !== undefined
+        && (!older || (Array.isArray(order) && order.length > 0 && currentTurns.has(order.at(-1))))) {
       writeCursor(cursor);
     }
   }
   return { order };
+}
+
+function unwrapStoredWindowTurn(rawTurn) {
+  if (!rawTurn || typeof rawTurn !== "object") return null;
+  const hasPayload = rawTurn.payload && typeof rawTurn.payload === "object" && !Array.isArray(rawTurn.payload);
+  const turn = hasPayload ? { ...rawTurn.payload } : { ...rawTurn };
+  const storedId = typeof rawTurn.turnId === "string" && rawTurn.turnId.trim()
+    ? rawTurn.turnId.trim()
+    : (typeof rawTurn.turn_id === "string" && rawTurn.turn_id.trim() ? rawTurn.turn_id.trim() : "");
+  const id = typeof turn.id === "string" && turn.id.trim()
+    ? turn.id.trim()
+    : (storedId || (typeof turn.turnId === "string" && turn.turnId.trim() ? turn.turnId.trim() : ""));
+  if (!id) return null;
+  turn.id = id;
+  const seq = Number.isInteger(rawTurn.turnSeq) && rawTurn.turnSeq >= 0
+    ? rawTurn.turnSeq
+    : (Number.isInteger(rawTurn.turn_seq) && rawTurn.turn_seq >= 0
+      ? rawTurn.turn_seq
+      : (Number.isInteger(turn.turnSeq) && turn.turnSeq >= 0 ? turn.turnSeq : null));
+  if (seq !== null) turn.turnSeq = seq;
+  if (typeof rawTurn.hasDeferredOutput === "boolean") turn.hasDeferredOutput = rawTurn.hasDeferredOutput;
+  else if (typeof rawTurn.has_deferred_output === "boolean") turn.hasDeferredOutput = rawTurn.has_deferred_output;
+  turn.items = Array.isArray(turn.items) ? normalizeDisplayedTurnItems(turn.items) : [];
+  return turn;
+}
+
+/**
+ * 解包 `/api/read/turnsAround` 返回结果（纯函数，不修改状态），便于先校验目标命中再落盘。
+ * 兼容 `StoredTurn`（含 `payload`）与扁平 `Turn` 对象。
+ *
+ * @param {unknown} result
+ * @returns {{ turns: any[], anchorTurnId: string | null, anchorTurnSeq: number | null, hasOlder: boolean, hasNewer: boolean, totalTurns: number }}
+ */
+export function unpackTurnsAroundResult(result) {
+  const input = result && typeof result === "object" ? result : {};
+  const rawList = Array.isArray(input.turns) ? input.turns : [];
+  const byId = new Map();
+  for (const rawTurn of rawList) {
+    const unwrapped = unwrapStoredWindowTurn(rawTurn);
+    if (!unwrapped) continue;
+    byId.set(unwrapped.id, unwrapped);
+  }
+  const unpacked = [...byId.values()];
+  if (unpacked.length > 1 && unpacked.every(turn => Number.isInteger(turn.turnSeq) && turn.turnSeq >= 0)) {
+    unpacked.sort((a, b) => a.turnSeq - b.turnSeq);
+  }
+  const anchorTurnSeq = Number.isInteger(input.anchorTurnSeq) && input.anchorTurnSeq >= 0
+    ? input.anchorTurnSeq
+    : null;
+  const explicitAnchorId = typeof input.anchorTurnId === "string" && input.anchorTurnId.trim()
+    ? input.anchorTurnId.trim()
+    : null;
+  const anchorTurn = (anchorTurnSeq !== null ? unpacked.find(turn => turn.turnSeq === anchorTurnSeq) : null)
+    || (explicitAnchorId ? unpacked.find(turn => turn.id === explicitAnchorId) : null)
+    || null;
+  const hasOlder = input.hasOlder === true;
+  const hasNewer = input.hasNewer === true;
+  const totalTurns = Number.isInteger(input.totalTurns) && input.totalTurns >= 0
+    ? input.totalTurns
+    : unpacked.length;
+  return {
+    turns: unpacked,
+    anchorTurnId: anchorTurn?.id ?? null,
+    anchorTurnSeq,
+    hasOlder,
+    hasNewer,
+    totalTurns
+  };
+}
+
+/**
+ * 将 `/api/read/turnsAround` 返回的分离历史窗口安全写入面板状态 `state.turns`，
+ * 兼容 `StoredTurn.payload` 与直接扁平 `Turn`，并记录 `hasOlder`/`hasNewer`/`totalTurns` 元数据。
+ *
+ * @param {object} state
+ * @param {unknown} result
+ * @param {{ merge?: boolean }} [options]
+ */
+export function applyTurnsAroundWindowToState(state, result, { merge = false } = {}) {
+  const unpacked = unpackTurnsAroundResult(result);
+  if (!state || typeof state !== "object" || !unpacked.turns.length) {
+    return {
+      ok: false,
+      turns: [],
+      anchorTurnId: unpacked.anchorTurnId,
+      anchorTurnSeq: unpacked.anchorTurnSeq,
+      hasOlder: unpacked.hasOlder,
+      hasNewer: unpacked.hasNewer,
+      totalTurns: unpacked.totalTurns
+    };
+  }
+  const transcriptEvents = state.transcriptEvents instanceof Map ? state.transcriptEvents : null;
+  const enriched = unpacked.turns.map(turn =>
+    transcriptEvents ? enrichTurnTranscriptEvents(turn, transcriptEvents) : turn
+  );
+  let nextEntries;
+  if (merge && state.turns instanceof Map && state.turns.size > 0) {
+    const mergedMap = new Map(state.turns);
+    for (const turn of enriched) mergedMap.set(turn.id, turn);
+    const mergedList = [...mergedMap.values()];
+    if (mergedList.length > 1 && mergedList.every(turn => Number.isInteger(turn.turnSeq) && turn.turnSeq >= 0)) {
+      mergedList.sort((a, b) => a.turnSeq - b.turnSeq);
+    }
+    nextEntries = mergedList.map(turn => [turn.id, turn]);
+  } else {
+    nextEntries = enriched.map(turn => [turn.id, turn]);
+  }
+  state.turns = new Map(nextEntries);
+  state.windowHasOlder = unpacked.hasOlder;
+  state.windowHasNewer = unpacked.hasNewer;
+  state.windowTotalTurns = unpacked.totalTurns;
+  if (unpacked.totalTurns > 0) state.knownTurnCount = unpacked.totalTurns;
+  if (!merge) {
+    const input = result && typeof result === "object" ? result : {};
+    state.historyCursor = unpacked.hasOlder
+      ? (typeof input.olderCursor === "string" && input.olderCursor ? input.olderCursor : null)
+      : null;
+  }
+  return {
+    ok: true,
+    turns: enriched,
+    anchorTurnId: unpacked.anchorTurnId,
+    anchorTurnSeq: unpacked.anchorTurnSeq,
+    hasOlder: unpacked.hasOlder,
+    hasNewer: unpacked.hasNewer,
+    totalTurns: unpacked.totalTurns
+  };
 }
 
 export function retireNativeHistoryTurns(ids, readVersion, version, native = (_key, value) => !!value._nativeUserId, { state = null } = {}) {

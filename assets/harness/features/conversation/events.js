@@ -33,6 +33,7 @@ import {
 } from "./live-ingest.js";
 import { markLiveThreadStale, removeLiveThreadStore } from "./live-store.js";
 import { flushStreamPacer } from "./stream-pacer.js";
+import { WINDOW_MODES } from "./windowed-transcript.js";
 import { acceptedSendItem } from "./pending-state.js";
 import { receiptActivityForThread } from "./receipt-context.js";
 import { receiptForPayload } from "./receipt-registry.js";
@@ -91,10 +92,18 @@ function seedOptionsForThread(threadId) {
     };
   }
   const subscribed = getSubscribedConversationPanes(threadId, { includeMain: true });
-  // 优先选择已初始化且轮次最完整的订阅面板做冷启动种子，避免主面板 force 重载清空 turns 期间把兄弟面板抹空。
+  // 优先选择已初始化且轮次最完整的非分离窗口订阅面板做冷启动种子：
+  // 1) ARCH-004 Phase 4（P0-1）：跳过处于 detached-window 的面板，防止用历史中间片段冷建出残缺 liveStore；
+  // 2) 避免主面板 force 重载清空 turns 期间把兄弟面板抹空。
   let seed = null;
+  let liveEligibleCount = 0;
   for (const candidate of subscribed) {
     if (!candidate?.state) continue;
+    if (candidate.windowController?.mode === WINDOW_MODES.DETACHED
+        || candidate.windowController?.shouldAllowPruneNonContiguous?.() === false) {
+      continue;
+    }
+    liveEligibleCount++;
     if (!seed) { seed = candidate; continue; }
     const candInit = candidate.state.historyInitialized === true;
     const seedInit = seed.state.historyInitialized === true;
@@ -109,7 +118,7 @@ function seedOptionsForThread(threadId) {
   const seedPartial = seed?.state?.partialItems;
   const seedRetiredEpochs = seed?.state?.retiredQueueEpochs;
   return {
-    ensureForActivePane: subscribed.length > 0,
+    ensureForActivePane: liveEligibleCount > 0,
     initialThread: seed?.state?.thread?.id === threadId ? seed.state.thread : null,
     initialTurns: seedTurns && typeof seedTurns.values === "function" ? seedTurns : null,
     initialTranscriptEvents: seedEvents && typeof seedEvents.values === "function" && seedEvents.size ? seedEvents : null,
