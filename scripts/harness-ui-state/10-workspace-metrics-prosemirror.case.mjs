@@ -923,26 +923,26 @@ test("会话状态语义色覆盖浅深与自定义主题，保持至少三比�
 });
 
 
-test("普通主按钮保留按钮色并按程序背景选择文字", () => {
+test("普通主按钮采用极性固定与明暗视觉适应，不回写配置且与语义按钮隔离", () => {
   const palette = { background: "#1e1e1e", foreground: "#cccccc", accent: "#16a34a", button: "#16a34a", contrast: 60 };
   const saved = { ...palette };
   const colors = appearanceThemeColors("dark", palette);
-  assert.equal(colors["button-bg"], "#16a34a"); assert.equal(colors["button-text"], "#ffffff");
-  assert.equal(colors["button-side-bg"], "#16a34a"); assert.equal(colors["button-side-text"], "#ffffff");
+  assert.equal(colors["button-bg"], "#16a34a"); assert.equal(colors["button-text"], "#eff6f4");
+  assert.equal(colors["button-side-bg"], "#16a34a"); assert.equal(colors["button-side-text"], "#eff6f4");
   assert.equal(colors["appearance-card-bg"], "#2d2d2d");
-  assert.equal(colors["button-card-bg"], "#16a34a"); assert.equal(colors["button-card-text"], "#ffffff");
+  assert.equal(colors["button-card-bg"], "#16a34a"); assert.equal(colors["button-card-text"], "#eff6f4");
   assert.equal(colors["button-composer-bg"], "#16a34a");
-  assert.equal(colors["button-composer-text"], "#ffffff");
+  assert.equal(colors["button-composer-text"], "#eff6f4");
   assert.equal(colors["button-control-bg"], "#16a34a");
-  assert.equal(colors["button-control-text"], "#ffffff");
+  assert.equal(colors["button-control-text"], "#eff6f4");
   assert.deepEqual(palette, saved);
   const light = appearanceThemeColors("light", { ...palette, background: "#ffffff", foreground: "#3b3b3b", contrast: 45 });
-  assert.equal(light["button-bg"], "#16a34a"); assert.equal(light["button-text"], "#000000");
+  assert.equal(light["button-bg"], "#16a34a"); assert.equal(light["button-text"], "#ffffff", "浅色背景保持脆亮纯白且极性不翻转");
   const inverseMode = appearanceThemeColors("light", palette);
-  assert.equal(inverseMode["button-bg"], "#16a34a"); assert.equal(inverseMode["button-text"], "#ffffff");
+  assert.equal(inverseMode["button-bg"], "#16a34a"); assert.equal(inverseMode["button-text"], "#eff6f4", "按真实背景亮度而非模式字符串判定暗适应");
   const customDark = appearanceThemeColors("dark", { ...palette, background: "#2c2a2a", accent: "#0078d4" });
   assert.equal(customDark["button-bg"], "#16a34a");
-  assert.equal(customDark["button-text"], "#ffffff", "程序背景暗时白字优先");
+  assert.equal(customDark["button-text"], "#eff6f4", "深背景使用温和柔白去眩光");
   const withoutButton = appearanceThemeColors("dark", { ...palette, button: undefined });
   for (const key of ["primary-bg", "primary-text", "primary-hover", "primary-active", "accent-solid", "danger", "user-message-bg"]) {
     assert.equal(colors[key], withoutButton[key], `独立按钮配色不得影响 ${key}`);
@@ -953,31 +953,84 @@ test("普通主按钮保留按钮色并按程序背景选择文字", () => {
 });
 
 
-test("普通主按钮三个状态保留按钮色和文字色，使用固定状态层并保持文字可读", () => {
+test("普通主按钮在多背景多色相下极性零翻转、护栏防闷脏、保饱和压暗与高对比度升格均成立", () => {
   const prefixes = ["button", "button-side", "button-card", "button-composer", "button-control"];
-  for (const theme of ["light", "dark"]) {
-    for (const background of ["#000000", "#1e1e1e", "#2d2d2d", "#2e2e2e", "#333333", "#776633", "#ffffff"]) {
-      for (const button of ["#000000", "#171717", "#16a34a", "#767676", "#339cff", "#fff500", "#ffffff"]) {
+  const isLightHex = hex => appearanceContrastRatio(hex, "#000000") > appearanceContrastRatio(hex, "#ffffff");
+  const backgrounds = ["#000000", "#1e1e1e", "#2d2d2d", "#555555", "#776633", "#f5f2eb", "#ffffff"];
+  const buttons = ["#000000", "#171717", "#16a34a", "#22c55e", "#4ade80", "#0ea5e9", "#38bdf8", "#f97316", "#d97706", "#facc15", "#767676", "#ffffff"];
+
+  for (const button of buttons) {
+    const refLightInk = isLightHex(appearanceThemeColors("dark", { background: "#222222", foreground: "#cccccc", button, contrast: 60 })["button-text"]);
+    for (const theme of ["light", "dark"]) {
+      for (const background of backgrounds) {
+        const baseAt0 = appearanceThemeColors(theme, { background, foreground: "#cccccc", button, contrast: 0 });
         for (const contrast of [0, 45, 60, 100]) {
           const colors = appearanceThemeColors(theme, { background, foreground: "#cccccc", button, contrast });
+          for (const part of ["bg", "text", "hover", "active"]) {
+            assert.equal(colors[`button-${part}`], baseAt0[`button-${part}`], `对比度滑块不应改变主按钮 ${button}`);
+          }
+          const lightInk = isLightHex(colors["button-text"]);
+          assert.equal(lightInk, refLightInk, `${button} 在 ${background} 上极性不得翻转`);
+          const isDarkBg = appearanceContrastRatio(background, "#000000") <= 4.6;
+          const minCr = lightInk ? (isDarkBg ? 3 : 2.75) : 4.5;
           for (const prefix of prefixes) {
-            assert.equal(colors[`${prefix}-bg`], button, `底色 ${theme} ${background} ${button} ${prefix}`);
             for (const state of ["bg", "hover", "active"]) {
               const fill = colors[`${prefix}-${state}`];
               const label = `${theme} ${background} ${button} ${contrast} ${prefix} ${state}`;
-              assert.ok(appearanceContrastRatio(fill, colors[`${prefix}-text`]) >= 3, `文字 ${label}`);
+              assert.match(fill, /^#[0-9a-f]{6}$/, `合法色值 ${label}`);
+              assert.ok(appearanceContrastRatio(fill, colors[`${prefix}-text`]) >= minCr - 0.01, `文字可读性 ${label}`);
             }
+          }
+          if (lightInk && button !== "#000000" && button !== "#171717") {
+            const cr0 = appearanceContrastRatio(colors["button-bg"], colors["button-text"]);
+            const crH = appearanceContrastRatio(colors["button-hover"], colors["button-text"]);
+            const crA = appearanceContrastRatio(colors["button-active"], colors["button-text"]);
+            assert.ok(crH >= cr0 && crA >= crH, `浅字非极黑按钮压暗应使对比度递增 ${button} ${background}`);
           }
         }
       }
     }
   }
-  const darkGreen = appearanceThemeColors("dark", { background: "#1e1e1e", foreground: "#cccccc", button: "#16a34a", contrast: 60 });
-  assert.equal(darkGreen["button-bg"], "#16a34a"); assert.equal(darkGreen["button-text"], "#ffffff");
-  const lightGreen = appearanceThemeColors("light", { background: "#ffffff", foreground: "#3b3b3b", button: "#16a34a", contrast: 45 });
-  assert.equal(lightGreen["button-bg"], "#16a34a"); assert.equal(lightGreen["button-text"], "#000000");
-  const darkButton = appearanceThemeColors("dark", { background: "#1e1e1e", foreground: "#cccccc", button: "#1e1e1e", contrast: 60 });
-  assert.equal(darkButton["button-bg"], "#1e1e1e"); assert.equal(darkButton["button-text"], "#ffffff");
+
+  // 重点场景精确验证（深色暗适应去眩光/去荧光 vs 浅色明适应贴合 Apple HIG 鲜明脆亮）
+  const darkVibrantGreen = appearanceThemeColors("dark", { background: "#222222", foreground: "#d4d4d4", button: "#22c55e", contrast: 60 });
+  assert.equal(darkVibrantGreen["button-bg"], "#1da54f");
+  assert.equal(darkVibrantGreen["button-text"], "#f4f9f7");
+  const lightVibrantGreen = appearanceThemeColors("light", { background: "#ffffff", foreground: "#1a1c1f", button: "#22c55e", contrast: 45 });
+  assert.equal(lightVibrantGreen["button-bg"], "#1fb255");
+  assert.equal(lightVibrantGreen["button-text"], "#ffffff");
+
+  const darkMint = appearanceThemeColors("dark", { background: "#222222", foreground: "#d4d4d4", button: "#4ade80", contrast: 60 });
+  assert.equal(darkMint["button-bg"], "#65d98f");
+  assert.equal(darkMint["button-text"], "#0d2a17");
+  const lightMint = appearanceThemeColors("light", { background: "#ffffff", foreground: "#1a1c1f", button: "#4ade80", contrast: 45 });
+  assert.equal(lightMint["button-bg"], "#4ade80");
+  assert.equal(lightMint["button-text"], "#040f08");
+
+  for (const hex of ["#0ea5e9", "#f97316", "#d97706"]) {
+    const lt = appearanceThemeColors("light", { background: "#ffffff", foreground: "#1a1c1f", button: hex, contrast: 45 });
+    assert.equal(lt["button-bg"], hex, `浅色背景保留 ${hex} 鲜明原色`);
+    assert.equal(lt["button-text"], "#ffffff", `浅色背景 ${hex} 配脆亮纯白`);
+    const dk = appearanceThemeColors("dark", { background: "#222222", foreground: "#d4d4d4", button: hex, contrast: 60 });
+    assert.ok(isLightHex(dk["button-text"]) && dk["button-text"] !== "#ffffff", `深色背景 ${hex} 配温和柔白`);
+    assert.ok(appearanceContrastRatio(dk["button-bg"], dk["button-text"]) >= 3, `深色背景 ${hex} 满足 >=3:1`);
+  }
+
+  // 极黑底向白提亮，产生可见 Hover/Active 区分
+  const blackBtn = appearanceThemeColors("dark", { background: "#222222", foreground: "#d4d4d4", button: "#000000", contrast: 60 });
+  assert.notEqual(blackBtn["button-hover"], "#000000");
+  assert.notEqual(blackBtn["button-active"], blackBtn["button-hover"]);
+
+  // 高对比度模式（prefers-contrast: more）：全色库三态 >= 4.5:1 且浅字回归纯白
+  for (const button of buttons) {
+    for (const background of ["#222222", "#ffffff"]) {
+      const hc = appearanceThemeColors(background === "#ffffff" ? "light" : "dark", { background, foreground: "#cccccc", button, contrast: 60 }, { highContrast: true });
+      if (isLightHex(hc["button-text"])) assert.equal(hc["button-text"], "#ffffff");
+      for (const state of ["bg", "hover", "active"]) {
+        assert.ok(appearanceContrastRatio(hc[`button-${state}`], hc["button-text"]) >= 4.5, `高对比度 ${button} ${background} ${state} >= 4.5:1`);
+      }
+    }
+  }
 });
 
 

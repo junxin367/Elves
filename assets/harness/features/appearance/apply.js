@@ -329,14 +329,23 @@ export function mountAutomaticThemeLightSetting(host) {
   sync();
   return sync;
 }
+function systemPrefersHighContrast() {
+  // 遵循系统 prefers-contrast: more（对齐 Apple Increase Contrast）：开启时主按钮自动升格为纯黑白 >= 4.5:1。
+  try {
+    return typeof matchMedia === "function" && Boolean(matchMedia("(prefers-contrast: more)")?.matches);
+  } catch {
+    return false;
+  }
+}
 export function applyAppearance(save = false) {
   const root = document.documentElement;
   const palette = appearance.colors[appearance.theme];
   const { background } = palette;
   const customButtonColor = String(appearanceButtonColor(palette) !== null);
+  const highContrast = systemPrefersHighContrast();
   const values = {
     // 所有入口、侧边页面及管理页继承同一套派生色；每次完整写入，不能残留上一主题的强调色或主按钮色。
-    ...appearanceThemeColors(appearance.theme, palette),
+    ...appearanceThemeColors(appearance.theme, palette, { highContrast }),
     "font-size": `${appearance.fontSize}px`,
     // 用户要求控件视觉层级对齐 Codex App：以界面字号 S 按 100% / 92.86% / 85.71% / 78.57% 一次四舍五入取整，
     // Select 触发器、普通按钮、输入框、输入区工具栏及菜单主文字共用 92.86%，紧凑控件与搜索框共用 85.71%，不得嵌套二次缩放。
@@ -353,7 +362,7 @@ export function applyAppearance(save = false) {
     "conversation-max-width": `${appearance.conversationWidth}px`,
     "file-reading-font-size": `${currentFileReadingFontSize()}px`,
   };
-  const signature = JSON.stringify([appearance.theme, customButtonColor, values]);
+  const signature = JSON.stringify([appearance.theme, customButtonColor, highContrast, values]);
   const unchanged = signature === root.__elvesLastAppearanceSignature
     && root.dataset.theme === appearance.theme
     && root.dataset.customButtonColor === customButtonColor;
@@ -490,6 +499,12 @@ export function startAppearance() {
     if (typeof globalThis.addEventListener === "function") {
       globalThis.addEventListener("elves-system-theme-change", onSystemThemeChange);
     }
+  }
+  if (typeof matchMedia === "function") {
+    const contrastQuery = matchMedia("(prefers-contrast: more)");
+    const onHighContrastChange = () => { applyAppearance(false); };
+    if (typeof contrastQuery?.addEventListener === "function") contrastQuery.addEventListener("change", onHighContrastChange);
+    else contrastQuery?.addListener?.(onHighContrastChange);
   }
   if (isAndroidContainer() && typeof globalThis.addEventListener === "function") {
     const resyncSystemBars = () => { syncCurrentAndroidSystemBars(); };

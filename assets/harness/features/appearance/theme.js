@@ -797,43 +797,222 @@ export function appearanceButtonColor(palette) {
   // Elver 自带默认按钮色；没有按钮色的其他主题继续沿用前景色派生。
   return /^#[0-9a-f]{6}$/i.test(palette.button) ? palette.button : null;
 }
-function appearanceButtonTextMinimum(programBackground) {
-  const luminance = appearanceLuminance(programBackground);
-  // 程序背景暗时允许按钮文字采用接近非文本控件的 3:1 下限；背景变亮后逐步恢复正文 4.5:1。
-  const progress = Math.min(1, Math.max(0, (luminance - .08) / .42));
-  return 3 + 1.5 * progress;
+function appearanceHexToRgb(color) {
+  return [
+    parseInt(color.slice(1, 3), 16),
+    parseInt(color.slice(3, 5), 16),
+    parseInt(color.slice(5, 7), 16),
+  ];
 }
-function appearanceButtonColors(color, programBackground) {
-  const white = "#ffffff", black = "#000000";
-  const textMinimum = appearanceButtonTextMinimum(programBackground);
-  const preferredText = appearanceLuminance(programBackground) <= .18 ? white : black;
-  const fallbackText = preferredText === white ? black : white;
-  const text = appearanceContrastRatio(color, preferredText) >= textMinimum
-    ? preferredText
-    : appearanceContrastRatio(color, fallbackText) >= textMinimum
-      ? fallbackText
-      : appearanceContrastRatio(color, black) >= appearanceContrastRatio(color, white) ? black : white;
-  // 用户要求按钮底色保留用户设置或设计默认值；文字根据程序背景明暗优先选择黑/白，
-  // 再用按钮填充与文字的对比度核对当前背景门槛。按钮周围的卡片或输入框表面不参与基础判断。
-  const bg = color;
-  // 使用固定状态层：Hover 8%、Active 12%；若状态层使文字低于当前门槛，只收小状态层透明度。
-  const state = requestedWeight => {
-    const max = Math.min(1, Math.max(0, requestedWeight));
-    const value = weight => mixColor(bg, text, weight);
-    if (appearanceContrastRatio(value(max), text) >= textMinimum) return value(max);
-    let low = 0, high = max;
+function appearanceRgbToHex(r, g, b) {
+  const byte = value => Math.min(255, Math.max(0, Math.round(value))).toString(16).padStart(2, "0");
+  return `#${byte(r)}${byte(g)}${byte(b)}`;
+}
+function appearanceRgbToHsl(r, g, b) {
+  r /= 255; g /= 255; b /= 255;
+  const max = Math.max(r, g, b), min = Math.min(r, g, b);
+  let h = 0, s = 0;
+  const l = (max + min) / 2;
+  if (max !== min) {
+    const delta = max - min;
+    s = l > .5 ? delta / (2 - max - min) : delta / (max + min);
+    if (max === r) h = ((g - b) / delta + (g < b ? 6 : 0)) / 6;
+    else if (max === g) h = ((b - r) / delta + 2) / 6;
+    else h = ((r - g) / delta + 4) / 6;
+  }
+  return [h * 360, s, l];
+}
+function appearanceHslToHex(h, s, l) {
+  const hue = (((h % 360) + 360) % 360) / 360;
+  const sat = Math.min(1, Math.max(0, s));
+  const lig = Math.min(1, Math.max(0, l));
+  if (sat === 0) {
+    const channel = lig * 255;
+    return appearanceRgbToHex(channel, channel, channel);
+  }
+  const hue2rgb = (p, q, t) => {
+    if (t < 0) t += 1;
+    if (t > 1) t -= 1;
+    if (t < 1 / 6) return p + (q - p) * 6 * t;
+    if (t < 1 / 2) return q;
+    if (t < 2 / 3) return p + (q - p) * (2 / 3 - t) * 6;
+    return p;
+  };
+  const q = lig < .5 ? lig * (1 + sat) : lig + sat - lig * sat;
+  const p = 2 * lig - q;
+  return appearanceRgbToHex(
+    hue2rgb(p, q, hue + 1 / 3) * 255,
+    hue2rgb(p, q, hue) * 255,
+    hue2rgb(p, q, hue - 1 / 3) * 255
+  );
+}
+// 用户确认采用“极性固定 + 明暗视觉适应”按钮配色方案（与 DESIGN.md 普通 Button 规范及 product-behavior.md 同步）：
+// - 按钮浅字/深字极性仅由配置底色 B 决定，跨浅色/深色背景永不翻转；
+// - 宿主页面背景亮度 L(G) 仅通过单一连续因子 darkAdapt（L<=0.18 为 1，L>=0.35 为 0）调节明暗视觉适应：
+//   浅底保持 Apple HIG 般的脆亮纯白与鲜明原色，深底启用柔和同色柔白与死区/荧光护栏去眩光；
+// - 用户配置的原始 B 始终原样保存与展示，不回写任何派生微调结果；高对比度（prefers-contrast: more）下升格为纯黑白 >= 4.5:1。
+function appearanceButtonDarkAdapt(programBackground) {
+  const luminance = appearanceLuminance(programBackground);
+  return Math.min(1, Math.max(0, (.35 - luminance) / .17));
+}
+function appearanceButtonAdjustToWhiteCr(color, targetCr, satCap = .88) {
+  const [r, g, b] = appearanceHexToRgb(color);
+  const [h, s, l] = appearanceRgbToHsl(r, g, b);
+  const effectiveSat = s > satCap ? satCap + (s - satCap) * .4 : s;
+  let low = 0, high = l;
+  for (let index = 0; index < 20; index++) {
+    const middle = (low + high) / 2;
+    if (appearanceContrastRatio(appearanceHslToHex(h, effectiveSat, middle), "#ffffff") >= targetCr) low = middle;
+    else high = middle;
+  }
+  return appearanceHslToHex(h, effectiveSat, low);
+}
+function appearanceButtonRefineLightCanvas(color, { minLum = .54, greenMaxSat = .60, otherMaxSat = .84 } = {}) {
+  const [r, g, b] = appearanceHexToRgb(color);
+  const [h, s, l] = appearanceRgbToHsl(r, g, b);
+  if (s < .15) return color;
+  // 荧光绿/青绿（80°~175°）在深底易刺眼需轻收饱和度；暖黄（35°~65°）保持 >=86% 鲜度防发灰变泥。
+  const isFluorescentGreen = h >= 80 && h <= 175;
+  const isWarmYellow = h >= 35 && h <= 65;
+  const satCap = isFluorescentGreen ? greenMaxSat : (isWarmYellow ? Math.max(.86, s * .96) : otherMaxSat);
+  const effectiveSat = Math.min(s, satCap);
+  const candidate = appearanceHslToHex(h, effectiveSat, l);
+  if (appearanceLuminance(candidate) >= minLum) return candidate;
+  let low = l, high = .90;
+  for (let index = 0; index < 20; index++) {
+    const middle = (low + high) / 2;
+    if (appearanceLuminance(appearanceHslToHex(h, effectiveSat, middle)) < minLum) low = middle;
+    else high = middle;
+  }
+  return appearanceHslToHex(h, effectiveSat, high);
+}
+function appearanceButtonSoftLightInk(bg, { minContrast = 3, highContrast = false, darkAdapt = 1 } = {}) {
+  const adapt = Math.min(1, Math.max(0, darkAdapt));
+  if (highContrast || adapt <= .001) return "#ffffff";
+  const [r, g, b] = appearanceHexToRgb(bg);
+  const [, s] = appearanceRgbToHsl(r, g, b);
+  const crPure = appearanceContrastRatio(bg, "#ffffff");
+  const baseWhite = s < .15 ? "#f3f4f6" : (crPure >= 5 ? "#f5f7f9" : "#f8f9fb");
+  const darkSoft = s < .15 ? baseWhite : mixColor(baseWhite, bg, crPure >= 5 ? .055 : .045);
+  const candidate = mixColor("#ffffff", darkSoft, adapt);
+  if (appearanceContrastRatio(bg, candidate) >= minContrast) return candidate;
+  let low = 0, high = 1;
+  for (let index = 0; index < 16; index++) {
+    const middle = (low + high) / 2;
+    if (appearanceContrastRatio(bg, mixColor(candidate, "#ffffff", middle)) >= minContrast) high = middle;
+    else low = middle;
+  }
+  return mixColor(candidate, "#ffffff", high);
+}
+function appearanceButtonDarkInk(bg, { highContrast = false, darkAdapt = 1 } = {}) {
+  const [r, g, b] = appearanceHexToRgb(bg);
+  const [h, s] = appearanceRgbToHsl(r, g, b);
+  if (s < .15) return (highContrast || darkAdapt < .2) ? "#000000" : "#111111";
+  // 黄色区（42°~66°）压暗向暖琥珀轻偏 -8° 避免暗橄榄绿脏边；白底压深至 L=0.004 保持锐利，黑底温润 L=0.018。
+  const shiftedH = (h >= 42 && h <= 66) ? h - 8 : h;
+  const inkSat = Math.min(.88, Math.max(.45, s * .90));
+  const targetY = highContrast ? .004 : (.004 + .014 * Math.min(1, Math.max(0, darkAdapt)));
+  let low = 0, high = .25;
+  for (let index = 0; index < 20; index++) {
+    const middle = (low + high) / 2;
+    if (appearanceLuminance(appearanceHslToHex(shiftedH, inkSat, middle)) < targetY) low = middle;
+    else high = middle;
+  }
+  let ink = appearanceHslToHex(shiftedH, inkSat, (low + high) / 2);
+  const crBlack = appearanceContrastRatio(bg, "#000000");
+  const required = Math.min(highContrast ? 7 : 6.5, Math.max(4.5, crBlack * .80));
+  if (appearanceContrastRatio(bg, ink) < required) {
+    let lo = 0, hi = 1;
+    for (let index = 0; index < 16; index++) {
+      const middle = (lo + hi) / 2;
+      if (appearanceContrastRatio(bg, mixColor(ink, "#000000", middle)) >= required) hi = middle;
+      else lo = middle;
+    }
+    ink = mixColor(ink, "#000000", hi);
+  }
+  return ink;
+}
+function appearanceButtonDarkenClean(color, deltaL) {
+  const [r, g, b] = appearanceHexToRgb(color);
+  const [h, s, l] = appearanceRgbToHsl(r, g, b);
+  if (s < .15) return mixColor(color, "#000000", Math.min(1, deltaL * 1.6));
+  const hueShift = (h >= 42 && h <= 66) ? -deltaL * 75 : 0;
+  return appearanceHslToHex(h + hueShift, Math.min(1, s * (1 + deltaL * .6)), Math.max(.02, l - deltaL));
+}
+function appearanceButtonColors(color, programBackground, { highContrast = false } = {}) {
+  const white = "#ffffff";
+  const [r, g, b] = appearanceHexToRgb(color);
+  const [h, s, hslL] = appearanceRgbToHsl(r, g, b);
+  const crWOrig = appearanceContrastRatio(color, white);
+  const isYellow = s >= .25 && h >= 36 && h <= 76;
+  const darkAdapt = appearanceButtonDarkAdapt(programBackground);
+  // 极性仅由 B 决定：CR(B, 白)>=3.0 或非黄系且 HSL 明度 <=0.54 归浅字派，其余归深字派，跨明暗背景不翻转。
+  const useLightInk = crWOrig >= 3 || (!isYellow && hslL <= .54);
+
+  let bg = color;
+  if (useLightInk) {
+    // 浅底保留 Apple HIG 鲜明原色（仅兜底 <2.75 的荧光死区）；深底微压至 3.18 去荧光眩光并留出柔白空间。
+    const targetWhiteCr = highContrast ? 4.5 : (2.75 + .43 * darkAdapt);
+    if (crWOrig < targetWhiteCr) {
+      bg = appearanceButtonAdjustToWhiteCr(color, targetWhiteCr, .94 - .06 * darkAdapt);
+    }
+  } else {
+    bg = appearanceButtonRefineLightCanvas(color, {
+      minLum: .50 + .04 * darkAdapt,
+      greenMaxSat: .70 - .10 * darkAdapt,
+      otherMaxSat: .92 - .08 * darkAdapt,
+    });
+  }
+
+  const lumBg = appearanceLuminance(bg);
+  const crW = appearanceContrastRatio(bg, white);
+  const textMin = highContrast ? 4.5 : (useLightInk ? Math.min(3, crW) : 3);
+  const text = useLightInk
+    ? appearanceButtonSoftLightInk(bg, { minContrast: textMin, highContrast, darkAdapt })
+    : appearanceButtonDarkInk(bg, { highContrast, darkAdapt });
+  const crDefault = appearanceContrastRatio(bg, text);
+
+  // 状态层：极黑底（L<0.03）向白提亮 10%/16%；其余采用 HSL 保饱和压暗 4.5%/8.5%，
+  // 使浅字按钮越按越清晰（避免旧版向白混色触发二分收缩粘连）、深字亮底不发泥且守住 >=4.5:1。
+  const safeMix = (target, requestedWeight, floor) => {
+    const candidate = mixColor(bg, target, requestedWeight);
+    if (appearanceContrastRatio(candidate, text) >= floor) return candidate;
+    let low = 0, high = requestedWeight;
     for (let index = 0; index < 16; index++) {
       const middle = (low + high) / 2;
-      if (appearanceContrastRatio(value(middle), text) >= textMinimum) low = middle;
+      if (appearanceContrastRatio(mixColor(bg, target, middle), text) >= floor) low = middle;
       else high = middle;
     }
-    return value(low);
+    return mixColor(bg, target, low);
   };
-  const hover = state(.08);
-  const active = state(.12);
+  const safeDarken = (requestedDelta, floor) => {
+    const candidate = appearanceButtonDarkenClean(bg, requestedDelta);
+    if (appearanceContrastRatio(candidate, text) >= floor) return candidate;
+    let low = 0, high = requestedDelta;
+    for (let index = 0; index < 16; index++) {
+      const middle = (low + high) / 2;
+      if (appearanceContrastRatio(appearanceButtonDarkenClean(bg, middle), text) >= floor) low = middle;
+      else high = middle;
+    }
+    return appearanceButtonDarkenClean(bg, low);
+  };
+
+  let hover, active;
+  if (lumBg < .03) {
+    hover = safeMix(white, .10, textMin);
+    active = safeMix(white, .16, textMin);
+  } else if (useLightInk) {
+    const lightFloor = Math.min(textMin, crDefault);
+    hover = safeDarken(.045, lightFloor);
+    active = safeDarken(.085, lightFloor);
+  } else {
+    const darkFloor = Math.min(4.5, crDefault);
+    hover = safeDarken(.045, darkFloor);
+    active = safeDarken(.085, darkFloor);
+  }
   return { bg, text, hover, active, outline: "transparent" };
 }
-export function appearanceThemeColors(theme, palette) {
+export function appearanceThemeColors(theme, palette, options = {}) {
   const { background, foreground, contrast: setting } = palette;
   const accent = /^#[0-9a-f]{6}$/i.test(palette.accent) ? palette.accent : foreground;
   const dark = theme === "dark", contrast = appearanceContrast(theme, setting);
@@ -887,10 +1066,11 @@ export function appearanceThemeColors(theme, palette) {
   const hoverSolid = mixColor(background, foreground, sidebarHighlight);
   const sessionStatusSurfaces = [side, background, surfaces["control-bg"], mixColor(side, foreground, sidebarHighlight)];
   const buttons = {};
+  const highContrast = Boolean(options?.highContrast);
   // 与 style.css 的审批/设置卡片及管理页的 card/popover 表面对齐；不改变发送、危险、强调按钮和无自定义色主题。
   for (const [prefix, _surface] of Object.entries({ button: background, "button-side": side,
     "button-card": card, "button-composer": surfaces["composer-bg"], "button-control": surfaces["control-bg"] })) {
-    const colors = customButton ? appearanceButtonColors(customButton, background)
+    const colors = customButton ? appearanceButtonColors(customButton, background, { highContrast })
       : { bg: foreground, text: primaryText, hover: primaryHover, active: primaryActive, outline: "transparent" };
     for (const [part, value] of Object.entries(colors)) buttons[`${prefix}-${part}`] = value;
   }
