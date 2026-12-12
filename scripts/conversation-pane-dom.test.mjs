@@ -3611,9 +3611,10 @@ test("真实 index.html 端到端验收（阶段 B1）：PC 与手机双宽度�
         await waitFor(`!!document.querySelector(${JSON.stringify(navScheduledSel)})`);
         await cdp.clickSelector(navScheduledSel);
         const cardTexts = await waitFor(`(() => {
-          const rows = [...document.querySelectorAll("#scheduled-workspace .scheduled-row")];
+          const rows = [...document.querySelectorAll("#scheduled-workspace .scheduled-row:not(.scheduled-row-skeleton)")];
           if (rows.length < 2) return null;
-          return rows.map(r => r.textContent || "");
+          const texts = rows.map(r => (r.textContent || "").trim());
+          return texts.every(Boolean) ? texts : null;
         })()`);
         assert.ok(cardTexts[0].includes("极高") && !cardTexts[0].includes("Xhigh"), `任务卡片 1 应显示“极高”而非 Xhigh：${cardTexts[0]}`);
         assert.ok(cardTexts[1].includes("最低") && !cardTexts[1].includes("Minimal"), `任务卡片 2 应显示“最低”而非 Minimal：${cardTexts[1]}`);
@@ -4391,11 +4392,20 @@ test("UI-003 真实无头浏览器回归：全库指针态防误亮焦点框、�
     assert.equal(case3Tab.focused, false, "右键阅读标签按 Esc 不得回焦标签");
     assert.equal(case3Tab.outlineStyle, "none");
 
+    const waitDialogClosed = async () => {
+      for (let i = 0; i < 40; i++) {
+        if (!(await cdp.eval(`!!document.querySelector("dialog[open]")`))) return;
+        await new Promise(resolve => setTimeout(resolve, 20));
+      }
+    };
+
     // 4) 鼠标点普通次按钮 → 确认弹窗按回车：保留真实 DOM 回焦与原边框，不亮蓝框；紧接着按 Tab 顺序跳到下一按钮并亮 1px 内描边
     await loadFresh();
     const visConfirmPos = await centerOf("#vis-confirm-btn");
     await clickPoint(visConfirmPos.x, visConfirmPos.y);
     await pressKey("Enter", "Enter", 13, "\r");
+    // 弹窗关闭遵循 DESIGN.md 99.4 播完 165ms 退场动效后再执行回焦，须等 dialog[open] 真正移除。
+    await waitDialogClosed();
     const case4AfterEnter = await inspectEl("#vis-confirm-btn");
     assert.equal(case4AfterEnter.activeId, "vis-confirm-btn", "弹窗关闭须保留真实 DOM 回焦顺序（DESIGN.md 86）");
     assert.equal(case4AfterEnter.modality, "pointer");
@@ -4419,6 +4429,7 @@ test("UI-003 真实无头浏览器回归：全库指针态防误亮焦点框、�
     assert.equal(formInputFocus.outlineOffset, "-1px");
     await cdp.send("Input.insertText", { text: "新名称" });
     await pressKey("Enter", "Enter", 13, "\r");
+    await waitDialogClosed();
     const case5AfterSubmit = await inspectEl("#vis-form-btn");
     assert.equal(case5AfterSubmit.modality, "pointer");
     assert.equal(case5AfterSubmit.outlineStyle, "none");

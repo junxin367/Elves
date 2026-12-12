@@ -2231,7 +2231,7 @@ test("主/侧对等矩阵（真实 index.html + PC/手机双宽度）：全量�
       assert.equal(selectionGuard.afterMainText, "ain-", "[M2-P1-13] 侧边非聚焦调用 setPromptSelection 不得篡改主面板非折叠选区");
       assert.equal(selectionGuard.activeStillMain, true, "[M2-P1-13] 主面板焦点应保持不变");
 
-      // --- 9D. 新建会话 draftKey 按 (project, backend, instanceId) 隔离（验证 M2-P0-2） ---
+      // --- 9D. 新建会话统一共用单一草稿键 $new（对齐 Codex App 方案 B，切换实例保留正文与附件） ---
       const newDraftIsolation = await cdp.eval(`(async () => {
         const reg = await import("/core/pane-registry.js");
         const sel = await import("/features/conversation/selection.js");
@@ -2245,8 +2245,8 @@ test("主/侧对等矩阵（真实 index.html + PC/手机双宽度）：全量�
         const claudeKey = main.composer.draftKey();
         return { codexKey, claudeKey };
       })()`);
-      assert.equal(newDraftIsolation.codexKey, "$new:proj-parity", "[M2-P0-2] Codex 默认实例新建草稿键应为 $new:proj-parity");
-      assert.equal(newDraftIsolation.claudeKey, "$new:instance:claude:local:proj-parity", "[M2-P0-2] Claude 实例新建草稿键必须携带 backend 与 instanceId，不得与 Codex 碰撞");
+      assert.equal(newDraftIsolation.codexKey, "$new", "[M2-P0-2] Codex 新建草稿键应统一为单一 $new（方案 B）");
+      assert.equal(newDraftIsolation.claudeKey, "$new", "[M2-P0-2] 切换 Claude 实例后新建草稿键保持单一 $new 以继承正文与附件");
 
       // --- 9E. Claude 用量浮层点击内部节点不误关，按 Esc 关闭并归还焦点（验证 M2-P0-7） ---
       await h.openThreadInTarget(MATRIX_TARGETS[0], CLAUDE_PARENT_ID, "Claude 父会话正文");
@@ -3277,7 +3277,14 @@ test("主/侧对等矩阵（真实 index.html + PC/手机双宽度）：全量�
       // 2) 点击打开右侧标签页（默认 480px，主会话列 1108px）：在主会话列内左右对称居中（左 79px / 右 79px，不再贴左 24px）
       await cdp.clickSelector(".workspace-reader-toggle");
       await h.waitFor(`document.querySelector(".workspace")?.classList.contains("workspace-reader-open") === true`);
-      await new Promise(resolve => setTimeout(resolve, 60));
+      // 右侧阅读面板与主会话推栏遵循 DESIGN.md 99.1 / OPT-013 播放 220ms 弹入与纯 GPU 子块平移，须等 push-motion-gpu-shift 结算及终态宽度到位后再测量。
+      await h.waitFor(`(() => {
+        const reader = document.querySelector(".workspace-reader");
+        const conv = document.querySelector("main.conversation");
+        if (!reader || !conv || conv.classList.contains("push-motion-gpu-shift")) return false;
+        const rt = getComputedStyle(reader).transform;
+        return (rt === "none" || !rt) && Math.abs(reader.getBoundingClientRect().width - 480) <= 0.1;
+      })()`);
       const open480 = await measureLayout();
       assert.equal(open480.readerOpen, true);
       assert.equal(open480.reader.width, 480);
@@ -3359,7 +3366,14 @@ test("主/侧对等矩阵（真实 index.html + PC/手机双宽度）：全量�
       await new Promise(resolve => setTimeout(resolve, 80));
       await cdp.clickSelector(".workspace-reader-toggle");
       await h.waitFor(`document.querySelector(".workspace")?.classList.contains("workspace-reader-open") === false`);
-      await new Promise(resolve => setTimeout(resolve, 60));
+      // 等待右侧标签 165ms 退场与主会话 push-motion-gpu-shift 纯 GPU 子块平移完全结算后再测量终态位置。
+      await h.waitFor(`(() => {
+        const conv = document.querySelector("main.conversation");
+        const ws = document.querySelector(".workspace");
+        if (!conv || !ws) return false;
+        return !conv.classList.contains("push-motion-gpu-shift")
+          && !ws.classList.contains("workspace-reader-closing");
+      })()`);
       const restored1920 = await measureLayout();
       assert.equal(restored1920.readerOpen, false);
       assert.ok(Math.abs(restored1920.anchorMid - 960) <= 1, `收起标签页后应恢复整窗 50vw(960) 居中，实际=${restored1920.anchorMid}`);

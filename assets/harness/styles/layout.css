@@ -419,6 +419,7 @@
 .workspace-reader-toggle{display:none;place-items:center;flex:0 0 32px;width:32px;height:32px;min-height:32px;padding:0}
 .workspace-reader-toggle>.ui-icon{width:18px;height:18px}
 .workspace-reader-toggle[aria-expanded=true] .workspace-reader-toggle-pane{fill:currentColor;fill-opacity:.14}
+.workspace-reader-toggle[aria-busy=true]{cursor:wait}
 @media(min-width:761px){.workspace-reader-toggle{display:grid}}
 .workspace-reader-tabs{display:flex;align-items:stretch;gap:3px;flex:1;min-width:0;overflow-x:auto;overflow-y:hidden;overscroll-behavior-x:contain;scrollbar-width:none}
 .workspace-reader-tabs::-webkit-scrollbar{display:none}

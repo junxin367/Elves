@@ -8274,7 +8274,7 @@ test("PC 端左侧会话列表方案 A（OPT-013 零逐帧重排纯 GPU 推栏�
     mocks: {
       "attachments.js": { openVideoPreview() {} },
       "channels.js": { measurementsExcludingOrigin: () => [], prepareRemoteTunnelAccess() {}, remoteChannelRoutes: () => [], requestRemote: async () => ({}) },
-      "platform.js": { openAndroidBrowser() {}, postPlatformMessage() {} },
+      "platform.js": { isAndroidContainer: () => false, openAndroidBrowser() {}, postPlatformMessage() {} },
       "session-menu.js": { mountSessionMenu: () => ({ dispose() {}, updateContext() {}, close() {}, hasBackgroundTasks: () => false, getSubagentsSnapshot: () => null }) },
       "background-tasks.js": {
         backgroundTaskCount: () => 0,

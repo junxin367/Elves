@@ -12,6 +12,7 @@ import { formatReasoningEffortLabel } from "../../display-labels.js";
 import { sessionStatusPresentation } from "../../session-status.js";
 import { button, element } from "../../ui/dom.js";
 import { icon } from "../../ui/icons.js";
+import { notice } from "../../ui/notice.js";
 import {
   attachDelegatedScrollFollow, createAutoFollowScroller,
   isElementLayoutVisible, markTrackedScrollersHiddenIn, restoreTrackedScrollersIn
@@ -595,8 +596,7 @@ export function createSessionPanel({
   let delegatedSubScrollers = null;
   let widthAnchor = null;
   let composerController = null;
-  let userMessageNav = null;
-  let userMessageNavLoading = false;
+  let userMessageNav = null, navLoading = false, navRetry = 0, navRetryAt = 0;
   let lastTabStateSignature = "";
   let ownedMediaPreviewDialog = null;
   // 显式记录本面板实际获取的 (scope, threadId) 租约，确保登出/换授权时即使全局 session 已先置空也能准确归还旧 scope 租约。
@@ -1930,7 +1930,7 @@ export function createSessionPanel({
       updateScrollControl();
       scheduleWindowSyncOnScroll();
       schedulePaneHistoryLoad();
-      userMessageNav?.refresh?.();
+      ensureUserMessageNav(); userMessageNav?.refresh?.();
     });
     resizeObserver.observe(messagesEl);
     for (const extraNode of callbacks.observeExtraNodes?.() || []) {
@@ -2067,7 +2067,7 @@ export function createSessionPanel({
       pruneLiveThreadStores(released.lease.scope, nextThreadId || null);
     }
     composerController?.onRebind?.({ expectDraftRestore: true });
-    userMessageNav?.onSessionChanged?.();
+    navRetryAt = 0; userMessageNav?.onSessionChanged?.();
     return {
       bindingEpoch: state.bindingEpoch,
       bindingToken: state.bindingToken,
@@ -2107,7 +2107,7 @@ export function createSessionPanel({
     root.dataset.bindingEpoch = String(state.bindingEpoch);
     if (released.lease && released.remaining === 0) pruneLiveThreadStores(released.lease.scope);
     composerController?.onRebind?.({ expectDraftRestore: true });
-    userMessageNav?.onSessionChanged?.();
+    navRetryAt = 0; userMessageNav?.onSessionChanged?.();
     return { bindingEpoch: state.bindingEpoch, bindingToken: state.bindingToken, threadId: "" };
   }
 
@@ -2957,7 +2957,7 @@ export function createSessionPanel({
       if (visible) {
         composerController?.refitMenus?.();
         updateScrollControl();
-        ensureUserMessageNav();
+        ensureUserMessageNav(true);
         userMessageNav?.refresh?.();
       }
     },
@@ -3048,7 +3048,7 @@ export function createSessionPanel({
       seedStreamPacerFromTurns(state.turns, streamKeyPrefix, state.renderedItems);
       composerController?.onVisible?.();
       doRenderMessages(state.pendingScrollKeep);
-      userMessageNav?.refresh?.();
+      ensureUserMessageNav(); userMessageNav?.refresh?.();
       restoreViewportScroll({ anchor: restoreAnchor, scrollTop: savedScrollTop, force: true });
       syncPresence();
       syncTabState(true);
@@ -3137,7 +3137,7 @@ export function createSessionPanel({
       composerController?.dispose?.();
       composerController = null;
       userMessageNav?.dispose?.();
-      userMessageNav = null;
+      userMessageNav = null; navLoading = false; navRetry = 0; navRetryAt = 0;
       taskPlanScroll?.dispose?.();
       taskPlanScroll = null;
       delegatedSubScrollers?.dispose?.();
@@ -3203,30 +3203,30 @@ export function createSessionPanel({
   }
   const isDesktopMainForNav = () => !disposed && visible && paneMode === "main"
     && !state.creating && (typeof matchMedia !== "function" || matchMedia("(min-width:761px)").matches);
-  // ARCH-R10：用户消息导航仅用于桌面宽屏主会话，按需动态加载（移动端与首屏登录/欢迎页不下载 93 KB）。
-  const ensureUserMessageNav = () => {
-    if (userMessageNav || userMessageNavLoading || !root || !messagesEl || !state.turns.length || !isDesktopMainForNav()) return;
-    userMessageNavLoading = true;
-    void import("./user-message-nav.js").then(mod => {
+  // ARCH-R10：桌面主会话按需加载消息导航；失败清状态、规范中文提示并支持 ?retry= 重试。
+  function ensureUserMessageNav(force = false) {
+    if (userMessageNav || navLoading || !root || !messagesEl || !state.turns.size || !isDesktopMainForNav()) return;
+    if (!force && Date.now() < navRetryAt) return;
+    navLoading = true;
+    const n = navRetry;
+    void (n > 0 ? import(`./user-message-nav.js?retry=${n}`) : import("./user-message-nav.js")).then(mod => {
       if (disposed || userMessageNav || typeof mod?.createUserMessageNav !== "function") return;
+      navRetry = 0; navRetryAt = 0;
       userMessageNav = mod.createUserMessageNav({
-        hostEl: root, messagesEl,
-        getThreadId: () => currentThreadId(), getOwnerScope: () => activeScope(),
+        hostEl: root, messagesEl, getThreadId: () => currentThreadId(), getOwnerScope: () => activeScope(),
         getTurns: () => state.turns, getTurnNode: turnId => getRenderedTurnNode(turnId),
         jumpToTurn: jumpOptions => pane.jumpToTurn(jumpOptions),
         onBeforeScrollNavigate: () => { scrollFollow?.setFollow?.(false); setFollowMessages(false); },
         performNavigationScroll, scrollToVirtualTurn, isDesktopMain: isDesktopMainForNav
       });
-      userMessageNav.mount();
-      userMessageNav.refresh?.();
-    }).catch(() => { userMessageNavLoading = false; });
-  };
-  if (paneMode === "main" && root && messagesEl) {
-    onTranscriptRender(() => { ensureUserMessageNav(); userMessageNav?.refresh?.(); });
+      userMessageNav.mount(); userMessageNav.refresh?.();
+    }).catch(() => {
+      navRetry += 1; navRetryAt = Date.now() + 5000;
+      if (!disposed && isDesktopMainForNav()) notice("消息导航加载失败，请稍后重试。", true);
+    }).finally(() => { navLoading = false; });
   }
-
-  syncSubagentMetaBar();
-  constructed = true;
+  if (paneMode === "main" && root && messagesEl) onTranscriptRender(() => { ensureUserMessageNav(); userMessageNav?.refresh?.(); });
+  syncSubagentMetaBar(); constructed = true;
   if (!registerMain && composerController) composerController.updateComposer?.();
   return pane;
 }
