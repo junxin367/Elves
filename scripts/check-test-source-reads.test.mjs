@@ -207,3 +207,91 @@ test("parseCiNodeTestFiles 解析 main-tests.yml 中全部 node --test 文件并
   assert.ok(files.includes("scripts/harness-ui-state/07-ownership-deletion-send-recovery.case.mjs"));
   assert.ok(files.includes("scripts/conversation-pane.test.mjs"));
 });
+
+test("ARCH-R15 方案 A：真实 HTTP 静态资源服务豁免且拒绝伪造响应对象窃取源码", async () => {
+  const { serveHarnessStaticAsset } = await import("./harness-browser-static-server.mjs");
+
+  // 1) 伪造响应对象或未绑定 socket 的 ServerResponse 必须被拒绝
+  let leaked = null;
+  await assert.rejects(
+    () =>
+      serveHarnessStaticAsset(
+        {
+          socket: {},
+          writableEnded: false,
+          writeHead() {},
+          end(buf) {
+            leaked = buf;
+          },
+        },
+        "/core/state.js"
+      ),
+    TypeError
+  );
+  assert.equal(leaked, null);
+
+  // 2) 在隔离副本中实测：经真实 http.ServerResponse 下发 JS 资产探针记 0，直接 readFile 仍记 1
+  const tempRoot = await mkdtemp(join(tmpdir(), "elves-r15-static-server-"));
+  try {
+    const serverHelperSrc = await readFile(join(import.meta.dirname, "harness-browser-static-server.mjs"), "utf8");
+    await writeText(tempRoot, "scripts/harness-browser-static-server.mjs", serverHelperSrc);
+    await writeText(tempRoot, "assets/harness/core/demo.js", "export const demo = 42;\n");
+    await writeText(tempRoot, "assets/harness/core/direct.js", "export const direct = 99;\n");
+
+    await writeText(
+      tempRoot,
+      "scripts/browser-static-ok.test.mjs",
+      [
+        'import test from "node:test";',
+        'import assert from "node:assert/strict";',
+        'import http from "node:http";',
+        'import { resolve } from "node:path";',
+        'import { serveHarnessStaticAsset } from "./harness-browser-static-server.mjs";',
+        "test('真实 HTTP 静态资源下发不计为源码读取', async () => {",
+        "  const assetRoot = resolve(import.meta.dirname, '../assets/harness');",
+        "  const server = http.createServer(async (req, res) => {",
+        "    await serveHarnessStaticAsset(res, req.url || '/', { assetRoot });",
+        "  });",
+        "  await new Promise(ok => server.listen(0, '127.0.0.1', ok));",
+        "  try {",
+        "    const { port } = server.address();",
+        "    const status = await new Promise((ok, fail) => {",
+        "      http.get(`http://127.0.0.1:${port}/core/demo.js`, resp => {",
+        "        resp.resume();",
+        "        resp.on('end', () => ok(resp.statusCode));",
+        "      }).on('error', fail);",
+        "    });",
+        "    assert.equal(status, 200);",
+        "  } finally {",
+        "    await new Promise(ok => server.close(ok));",
+        "  }",
+        "});",
+      ].join("\n") + "\n"
+    );
+
+    await writeText(
+      tempRoot,
+      "scripts/direct-still-caught.test.mjs",
+      [
+        'import test from "node:test";',
+        'import assert from "node:assert/strict";',
+        'import { readFile } from "node:fs/promises";',
+        'import { resolve } from "node:path";',
+        "test('直接 readFile 依然被运行时探针拦截', async () => {",
+        "  const src = await readFile(resolve(import.meta.dirname, '../assets/harness/core/direct.js'), 'utf8');",
+        "  assert.ok(src.includes('direct'));",
+        "});",
+      ].join("\n") + "\n"
+    );
+
+    const measured = measureRuntimeTestSourceReads(tempRoot, {
+      testFiles: ["scripts/browser-static-ok.test.mjs", "scripts/direct-still-caught.test.mjs"],
+      concurrency: 2,
+    });
+    assert.equal(measured.testRunOk, true, `stderr=${measured.stderr}\nstdout=${measured.stdout}`);
+    assert.equal(measured.totalFiles, 1);
+    assert.deepEqual(measured.byFile, { "scripts/direct-still-caught.test.mjs": 1 });
+  } finally {
+    await rm(tempRoot, { recursive: true, force: true });
+  }
+});

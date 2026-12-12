@@ -12,6 +12,7 @@ import {
   findHeadlessBrowserExecutable,
   launchHeadlessBrowserProcess,
 } from "./harness-browser-launcher.mjs";
+import { serveHarnessStaticAsset } from "./harness-browser-static-server.mjs";
 
 const repoRoot = path.resolve(import.meta.dirname, "..");
 const assetRoot = path.join(repoRoot, "assets/harness");
@@ -549,16 +550,11 @@ async function startHarnessServer() {
       return;
     }
 
-    const filePath = path.resolve(assetRoot, reqUrl.pathname.replace(/^\/+/, ""));
-    if (!filePath.startsWith(assetRoot) || !existsSync(filePath)) {
-      res.writeHead(404);
-      res.end("Not found");
-      return;
-    }
-    const ext = path.extname(filePath).toLowerCase();
-    const content = await readFile(filePath);
-    res.writeHead(200, { "Content-Type": MIME_TYPES[ext] || "application/octet-stream" });
-    res.end(content);
+    await serveHarnessStaticAsset(res, reqUrl.pathname, {
+      assetRoot,
+      mimeTypes: MIME_TYPES,
+      notFoundBody: "Not found",
+    });
   });
 
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
@@ -1418,17 +1414,12 @@ async function startRealAppMockServer() {
       return;
     }
 
-    const pathname = reqUrl.pathname === "/" ? "/index.html" : reqUrl.pathname;
-    const filePath = path.resolve(assetRoot, pathname.replace(/^\/+/, ""));
-    if (!filePath.startsWith(assetRoot) || !existsSync(filePath)) {
-      res.writeHead(404);
-      res.end("Not found");
-      return;
-    }
-    const ext = path.extname(filePath).toLowerCase();
-    const content = await readFile(filePath);
-    res.writeHead(200, { "Content-Type": MIME_TYPES[ext] || "application/octet-stream" });
-    res.end(content);
+    await serveHarnessStaticAsset(res, reqUrl.pathname, {
+      assetRoot,
+      mimeTypes: MIME_TYPES,
+      defaultIndex: true,
+      notFoundBody: "Not found",
+    });
   });
 
   server.on("upgrade", (req, socket) => {
@@ -4242,16 +4233,11 @@ test("UI-003 真实无头浏览器回归：全库指针态防误亮焦点框、�
       res.end(html);
       return;
     }
-    const rel = urlPath.replace(/^\/+/, "");
-    const full = path.resolve(assetRoot, rel);
-    if (!full.startsWith(assetRoot) || !existsSync(full)) {
-      res.writeHead(404);
-      res.end("not found");
-      return;
-    }
-    const ext = path.extname(full);
-    res.writeHead(200, { "Content-Type": MIME_TYPES[ext] || "application/octet-stream" });
-    res.end(await readFile(full));
+    await serveHarnessStaticAsset(res, urlPath, {
+      assetRoot,
+      mimeTypes: MIME_TYPES,
+      notFoundBody: "not found",
+    });
   });
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
   const { port } = server.address();
@@ -4824,16 +4810,11 @@ test("真实浏览器验证：全局滚动条配色对齐 Codex App，会话栏�
       res.end(html);
       return;
     }
-    const rel = urlPath.replace(/^\/+/, "");
-    const full = path.resolve(assetRoot, rel);
-    if (!full.startsWith(assetRoot) || !existsSync(full)) {
-      res.writeHead(404);
-      res.end("not found");
-      return;
-    }
-    const ext = path.extname(full);
-    res.writeHead(200, { "Content-Type": MIME_TYPES[ext] || "application/octet-stream" });
-    res.end(await readFile(full));
+    await serveHarnessStaticAsset(res, urlPath, {
+      assetRoot,
+      mimeTypes: MIME_TYPES,
+      notFoundBody: "not found",
+    });
   });
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
   const { port } = server.address();
@@ -5113,25 +5094,7 @@ test("真实浏览器验证：主内容区独占缺省效果按 4:6 视觉重心
       res.end(extractedSharedCss);
       return;
     }
-    const safeRel = path.normalize(urlPath.replace(/^\/+/, ""));
-    if (!safeRel || safeRel.startsWith("..")) {
-      res.writeHead(403);
-      res.end();
-      return;
-    }
-    const filePath = path.join(repoRoot, "assets/harness", safeRel);
-    try {
-      const content = await readFile(filePath);
-      const ext = path.extname(filePath).toLowerCase();
-      const mime = ext === ".css" ? "text/css; charset=utf-8"
-        : ext === ".js" ? "text/javascript; charset=utf-8"
-        : "application/octet-stream";
-      res.writeHead(200, { "content-type": mime });
-      res.end(content);
-    } catch {
-      res.writeHead(404);
-      res.end();
-    }
+    await serveHarnessStaticAsset(res, urlPath, { assetRoot });
   });
 
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
@@ -5475,25 +5438,7 @@ test("真实浏览器验证（OPT-002）：全部菜单组件与日期时间浮�
       res.end(extractedSharedCss);
       return;
     }
-    const safeRel = path.normalize(urlPath.replace(/^\/+/, ""));
-    if (!safeRel || safeRel.startsWith("..")) {
-      res.writeHead(403);
-      res.end();
-      return;
-    }
-    const filePath = path.join(repoRoot, "assets/harness", safeRel);
-    try {
-      const content = await readFile(filePath);
-      const ext = path.extname(filePath).toLowerCase();
-      const mime = ext === ".css" ? "text/css; charset=utf-8"
-        : ext === ".js" ? "text/javascript; charset=utf-8"
-        : "application/octet-stream";
-      res.writeHead(200, { "content-type": mime });
-      res.end(content);
-    } catch {
-      res.writeHead(404);
-      res.end();
-    }
+    await serveHarnessStaticAsset(res, urlPath, { assetRoot });
   });
 
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
@@ -5892,20 +5837,7 @@ test("真实浏览器验证：隐式文件路径定态保持原长 inline 折行
       res.end(fixtureHtml);
       return;
     }
-    const safeRel = path.normalize(urlPath.replace(/^\/+/, ""));
-    if (!safeRel || safeRel.startsWith("..")) { res.writeHead(403).end(); return; }
-    const filePath = path.join(repoRoot, "assets/harness", safeRel);
-    try {
-      const content = await readFile(filePath);
-      const ext = path.extname(filePath).toLowerCase();
-      const mime = ext === ".js" || ext === ".mjs" ? "text/javascript; charset=utf-8"
-        : ext === ".css" ? "text/css; charset=utf-8"
-        : ext === ".svg" ? "image/svg+xml" : "application/octet-stream";
-      res.writeHead(200, { "content-type": mime });
-      res.end(content);
-    } catch {
-      res.writeHead(404).end();
-    }
+    await serveHarnessStaticAsset(res, urlPath, { assetRoot });
   });
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
   const { port } = server.address();

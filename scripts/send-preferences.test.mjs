@@ -5,7 +5,7 @@ import "./harness-test-safety.mjs";
 import crypto from "node:crypto";
 import http from "node:http";
 import { existsSync } from "node:fs";
-import { readFile } from "node:fs/promises";
+import { serveHarnessStaticAsset } from "./harness-browser-static-server.mjs";
 import path from "node:path";
 import {
   findHeadlessBrowserExecutable,
@@ -594,16 +594,12 @@ async function startSendPreferencesMockServer() {
       res.end(JSON.stringify(reply.body));
       return;
     }
-    const pathname = reqUrl.pathname === "/" ? "/index.html" : reqUrl.pathname;
-    const filePath = path.resolve(assetRoot, pathname.replace(/^\/+/, ""));
-    if (!filePath.startsWith(assetRoot) || !existsSync(filePath)) {
-      res.writeHead(404);
-      res.end("Not found");
-      return;
-    }
-    const ext = path.extname(filePath).toLowerCase();
-    res.writeHead(200, { "Content-Type": MIME_TYPES[ext] || "application/octet-stream" });
-    res.end(await readFile(filePath));
+    await serveHarnessStaticAsset(res, reqUrl.pathname, {
+      assetRoot,
+      mimeTypes: MIME_TYPES,
+      defaultIndex: true,
+      notFoundBody: "Not found",
+    });
   });
 
   server.on("upgrade", (req, socket) => {

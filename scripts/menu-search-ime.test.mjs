@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import "./harness-test-safety.mjs";
-import { readFile } from "node:fs/promises";
 import http from "node:http";
+import { serveHarnessStaticAsset } from "./harness-browser-static-server.mjs";
 import path from "node:path";
 import test from "node:test";
 import {
@@ -94,20 +94,7 @@ async function startFixtureServer() {
       res.end(fixtureHtml);
       return;
     }
-    const target = path.resolve(HARNESS_ROOT, `.${reqPath}`);
-    if (!target.startsWith(HARNESS_ROOT)) {
-      res.writeHead(403);
-      res.end();
-      return;
-    }
-    try {
-      const data = await readFile(target);
-      res.writeHead(200, { "Content-Type": mime[path.extname(target)] || "application/octet-stream" });
-      res.end(data);
-    } catch {
-      res.writeHead(404);
-      res.end();
-    }
+    await serveHarnessStaticAsset(res, reqPath, { assetRoot: HARNESS_ROOT, mimeTypes: mime });
   });
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
   const { port } = server.address();

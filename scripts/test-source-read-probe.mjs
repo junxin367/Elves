@@ -6,8 +6,10 @@
  *    `fs.createReadStream`，随后调用 `module.syncBuiltinESMExports()` 使命名 ESM 导入同步生效；
  * 2. 以 `process.argv[1]` 归属到对应测试文件（若测试再派生子进程则沿用 `ELVES_SOURCE_READ_PROBE_OWNER`）；
  * 3. 记录对 `<repoRoot>/assets/harness` 下 JS 文件（排除 `vendor/` 与构建产物 `management/`）的去重读取；
- * 4. 仅排除两类合法读取：调用栈含 `harness-esm-loader.mjs` 的模块加载，以及
- *    `check-harness-assets.mjs`、`sync-harness-preloads.mjs`、`check-arch-ratchets.mjs` 自身的扫描。
+ * 4. 仅排除三类合法读取：调用栈含 `harness-esm-loader.mjs` 的模块加载、
+ *    `check-harness-assets.mjs`/`sync-harness-preloads.mjs`/`check-arch-ratchets.mjs` 自身扫描，
+ *    以及按 ARCH-R15 方案 A 经 `harness-browser-static-server.mjs` 向真实 `http.ServerResponse` 下发给无头浏览器的静态资源
+ *    （该模块强制校验真实 socket 响应且不向调用方返回任何源码字节，普通测试读盘仍 100% 记账拦截）。
  */
 
 import fs from "node:fs";
@@ -25,6 +27,9 @@ const IGNORED_STACK_SCRIPTS = [
   "node:internal/modules/esm/get_format:",
   "node:internal/modules/cjs/loader:",
   "harness-esm-loader.mjs",
+  // ARCH-R15 方案 A（按默认推荐落地）：仅豁免向真实无头浏览器 HTTP 响应静态资源的共享服务模块，
+  // 该模块强制校验 `http.ServerResponse` + 真实 socket 且不向调用方返回文件内容，避免任何测试借道读源码。
+  "harness-browser-static-server.mjs",
   "check-harness-assets.mjs",
   "sync-harness-preloads.mjs",
   "check-arch-ratchets.mjs",

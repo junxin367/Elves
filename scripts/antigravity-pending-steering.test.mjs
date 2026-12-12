@@ -2,7 +2,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
-import { readFile } from "node:fs/promises";
+import { serveHarnessStaticAsset } from "./harness-browser-static-server.mjs";
 import path from "node:path";
 import { withHarnessMocks } from "./harness-esm-loader.mjs";
 import {
@@ -413,20 +413,7 @@ test("真实无头 Chromium DOM 验收：双层引导 1:1 对齐 Antigravity App
 </html>`);
       return;
     }
-    const safeRel = path.normalize(urlPath.replace(/^\/+/, ""));
-    if (!safeRel || safeRel.startsWith("..")) { res.writeHead(403).end(); return; }
-    const filePath = path.join(assetRoot, safeRel);
-    try {
-      const content = await readFile(filePath);
-      const ext = path.extname(filePath).toLowerCase();
-      const mime = ext === ".js" || ext === ".mjs" ? "text/javascript; charset=utf-8"
-        : ext === ".css" ? "text/css; charset=utf-8"
-        : ext === ".svg" ? "image/svg+xml" : "application/octet-stream";
-      res.writeHead(200, { "content-type": mime });
-      res.end(content);
-    } catch {
-      res.writeHead(404).end();
-    }
+    await serveHarnessStaticAsset(res, urlPath, { assetRoot });
   });
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
   const { port } = server.address();
