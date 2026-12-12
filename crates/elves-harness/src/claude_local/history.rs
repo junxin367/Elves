@@ -460,13 +460,19 @@ pub(super) fn skill_input_key(text: &str) -> String {
 }
 
 pub(super) fn after_delivery_intent(row: &Value, index: usize, intent: &Value) -> bool {
-    if let Some(after_offset) = intent.get("_afterOffset").and_then(Value::as_i64) {
+    if let Some(after_offset) = intent
+        .get(elves_protocol_types::internal_keys::KEY_AFTER_OFFSET)
+        .and_then(Value::as_i64)
+    {
         row.get("nativeOffset")
             .and_then(Value::as_i64)
             .unwrap_or(-1)
             >= after_offset
     } else {
-        let after = intent.get("_after").and_then(Value::as_u64).unwrap_or(0) as usize;
+        let after = intent
+            .get(elves_protocol_types::internal_keys::KEY_AFTER)
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as usize;
         index >= after
     }
 }
@@ -537,9 +543,12 @@ pub(super) fn normalize_skill_records(
             .filter(|intent| after_delivery_intent(row, index, intent))
             .collect();
         if raw_content.as_deref().is_some_and(|raw| {
-            matching_intents
-                .iter()
-                .any(|intent| intent.get("_nativeText").and_then(Value::as_str) == Some(raw))
+            matching_intents.iter().any(|intent| {
+                intent
+                    .get(elves_protocol_types::internal_keys::KEY_NATIVE_TEXT)
+                    .and_then(Value::as_str)
+                    == Some(raw)
+            })
         }) {
             if let Some(obj) = row.as_object_mut() {
                 obj.remove("nativeSkillCommand");
@@ -551,7 +560,7 @@ pub(super) fn normalize_skill_records(
         }
         let has_intent = matching_intents.iter().any(|intent| {
             intent
-                .get("_nativeText")
+                .get(elves_protocol_types::internal_keys::KEY_NATIVE_TEXT)
                 .and_then(Value::as_str)
                 .is_some_and(|t| skill_input_key(t) == cmd_text)
         });

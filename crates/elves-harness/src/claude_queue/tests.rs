@@ -229,8 +229,7 @@ async fn compaction_boundary_deferred_retry_uses_the_current_device_authorizatio
     device.id = "new-compaction-device".into();
     auth.controller
         .auth
-        .state
-        .lock()
+        .lock_state()
         .await
         .devices
         .push(device.clone());
@@ -266,8 +265,7 @@ async fn compaction_boundary_deferred_retry_uses_the_current_device_authorizatio
     assert_eq!(rebound.device_id, device.id);
     auth.controller
         .auth
-        .state
-        .lock()
+        .lock_state()
         .await
         .devices
         .retain(|device| device.id != auth.device.id);
@@ -1943,8 +1941,7 @@ async fn remote_queue_auto_sends_one_in_order_and_respects_stop_and_revocation()
         .unwrap();
     auth.controller
         .auth
-        .state
-        .lock()
+        .lock_state()
         .await
         .devices
         .retain(|d| d.id != auth.device.id);
@@ -1997,10 +1994,7 @@ async fn desktop_queue_auto_sends_without_remote_access_and_stops_with_desktop()
         })
         .await
         .unwrap();
-    auth.controller
-        .auth
-        .desktop_running
-        .store(false, Ordering::Release);
+    auth.controller.auth.set_desktop_running_for_test(false);
     service.drain_remote_queues().await;
     assert_eq!(calls.lock().await.len(), 1, "本机入口停止后不能继续派发");
 }

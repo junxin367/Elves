@@ -11,7 +11,7 @@ import {
   dispatchToSubscribedPanes, getMainConversationPane, getSubscribedConversationPanes, readMainSessionState
 } from "../../core/pane-registry.js";
 import {
-  busy, connected, nativeConnectionVersion, session, setNativeConnectionVersion
+  getBusy, getConnected, getNativeConnectionVersion, session, setNativeConnectionVersion
 } from "../../core/state.js";
 import { readCache, transcriptCache } from "../../core/stores.js";
 import {
@@ -99,8 +99,7 @@ function seedOptionsForThread(threadId) {
   let liveEligibleCount = 0;
   for (const candidate of subscribed) {
     if (!candidate?.state) continue;
-    if (candidate.windowController?.mode === WINDOW_MODES.DETACHED
-        || candidate.windowController?.shouldAllowPruneNonContiguous?.() === false) {
+    if (candidate.windowController?.mode === WINDOW_MODES.DETACHED) {
       continue;
     }
     liveEligibleCount++;
@@ -168,7 +167,7 @@ function receiveClaudeHistory(params, dispatched = null) {
   const localEditInFlight = !params.preview && (hasLocalEditor || hasEditReceipt) && (
     typeof isLocalMessageEditInFlight === "function"
       ? isLocalMessageEditInFlight(id, activeEditReceipt)
-      : (hasEditReceipt || editingMessage?.submitting || (hasLocalEditor && busy))
+      : (hasEditReceipt || editingMessage?.submitting || (hasLocalEditor && getBusy()))
   );
   let confirmedEditHandoff = false;
   let prunedEditTurnIds = null;
@@ -358,7 +357,7 @@ export function receive(event) {
     const available = event.method === "remote/reconnected";
     if (!available && typeof flushStreamPacer === "function") flushStreamPacer();
     const serviceAvailable = event.params?.serviceConnected ?? available;
-    setNativeConnectionVersion(nativeConnectionVersion + 1);
+    setNativeConnectionVersion(getNativeConnectionVersion() + 1);
     if (session) {
       session.serviceConnected = serviceAvailable;
     }
@@ -705,7 +704,7 @@ export function receive(event) {
     const localEditInFlight = typeof isLocalMessageEditInFlight === "function"
       ? isLocalMessageEditInFlight(eventThreadId, pending)
       : (pending?.action === "editMessage" && pending.payload?.threadId === eventThreadId
-        || busy && editingMessage?.threadId === eventThreadId
+        || getBusy() && editingMessage?.threadId === eventThreadId
         || editingMessage?.threadId === eventThreadId && editingMessage.submitting);
     if (localEditInFlight && typeof editingMessage !== "undefined" && editingMessage?.threadId === eventThreadId) {
       editingMessage.reverted = true;
@@ -787,7 +786,7 @@ export function scheduleRelatedMenuRefresh(event, { suppressReadRefresh = false 
   if (suppressReadRefresh && event.method === "remote/sidebarChanged") return;
   const relevant = sessionMenu?.invalidate(event.method === "thread/deleted" ? null : id, params.parentThreadId);
   const { selectedId } = readMainSessionState();
-  if (!relevant || relatedSessionView || !selectedId || !connected || relatedMenuTimer
+  if (!relevant || relatedSessionView || !selectedId || !getConnected() || relatedMenuTimer
       || (typeof document !== "undefined" && document.hidden)) return;
   const scope = privateInputScope(session), parent = selectedId;
   setRelatedMenuTimer(setTimeout(() => {

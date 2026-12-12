@@ -5,7 +5,6 @@ import { measurementsExcludingOrigin, prepareRemoteTunnelAccess, remoteChannelRo
 import { openAndroidBrowser, postPlatformMessage } from "../platform.js";
 import { mountSessionMenu } from "../session-menu.js";
 import { watchTaskList } from "../background-tasks.js";
-import { mountSessionTools } from "../session-tools.js";
 import { copyText } from "../ui/clipboard.js";
 import { confirmAction } from "../ui/dialog.js";
 import { $ } from "../ui/dom.js";
@@ -40,7 +39,7 @@ import { handleOverlayEscape } from "../core/overlay-coordinator.js";
 import {
   disposeAllConversationPanes, getMainConversationPane, notifyAllPanesWorkspaceVisibility
 } from "../core/pane-registry.js";
-import { app, connected, nativeConnectionVersion, session, setSession, sidebar } from "../core/state.js";
+import { app, getConnected, getNativeConnectionVersion, session, setSession, getSidebar } from "../core/state.js";
 import * as coreStateModule from "../core/state.js";
 import { api } from "./api.js";
 import { disposeMainNavigation, mountMainNavigation } from "./main-navigation.js";
@@ -85,6 +84,7 @@ import {
 } from "./session/connection-state.js";
 import { availableSessionInstances, creationLocationText, newChatBackendOptions } from "./session/instances.js";
 import { mountWorkspaceOpenIn } from "./session/open-in.js";
+import { mountLazySessionTools } from "./session/lazy-session-tools.js";
 import { disconnect, refreshConnectionFromIndicator } from "./session/lifecycle.js";
 import { showLogin } from "./session/login.js";
 import {
@@ -229,17 +229,17 @@ export function shell() {
         const newChatBtn = $("#new-chat");
         const globalOnline = typeof anyBackendConnected === "function"
           ? anyBackendConnected()
-          : connected;
+          : getConnected();
         // 统一以 anyBackendConnected() 为新建会话在线事实源（内部已受 isTransportConnected() 约束），
         // 避免 transportConnected=false（硬离线/宽限待确认）期间仍被残留 stream.readyState===OPEN 绕过放行。
         const newChatOnline = typeof anyBackendConnected === "function"
           ? globalOnline
-          : (connected || Boolean((session?.capabilities?.claudeSessions || session?.capabilities?.antigravitySessions) && stream?.readyState === EventSource.OPEN));
+          : (getConnected() || Boolean((session?.capabilities?.claudeSessions || session?.capabilities?.antigravitySessions) && stream?.readyState === EventSource.OPEN));
         if (newChatBtn) {
           newChatBtn.disabled = !!session?.readOnly || !newChatOnline;
         }
         const viewToggle = $("#sidebar-view-toggle");
-        if (viewToggle) viewToggle.disabled = !sidebar;
+        if (viewToggle) viewToggle.disabled = !getSidebar();
         for (const control of document.querySelectorAll(".row-menu-button")) {
           control.disabled = !!session?.readOnly || sidebarBusy || !globalOnline;
         }
@@ -704,7 +704,7 @@ export function shell() {
       notifyAllPanesWorkspaceVisibility(visible !== false);
       syncReceiptNotices();
       // 切离或切回主会话页时同步刷新侧栏状态优先焦点保位与切离缓冲计时。
-      if (sidebar) renderSidebar();
+      if (getSidebar()) renderSidebar();
     },
     openSettings: (screen, options) => mountLazyPage(
       screen,
@@ -732,9 +732,9 @@ export function shell() {
   $("#connection-state").onclick = refreshConnectionFromIndicator;
   const toolsTrigger = $("#open-session-tools");
   toolsTrigger.append(icon("tools"));
-  const taskContext=()=>{const id=mainThreadId(), cur=mainThread();return {id,connected,poll:!mainCreating() && cur?.id===id && !!id && activeBackend()==="codex"
+  const taskContext=()=>{const id=mainThreadId(), cur=mainThread();return {id,connected: getConnected(),poll:!mainCreating() && cur?.id===id && !!id && activeBackend()==="codex"
     && !cur?.ephemeral && cur?.viewKind!=="subagent",
-    scope:JSON.stringify([privateInputScope(session),id,nativeConnectionVersion])};};
+    scope:JSON.stringify([privateInputScope(session),id,getNativeConnectionVersion()])};};
   const taskList=watchTaskList(taskContext,(id,signal)=>api("/api/read/backgroundTasks",{threadId:id},null,signal,
     {resourcePriority:"background"}),()=>{
       const had=sessionMenu?.hasBackgroundTasks?.()===true;
@@ -744,7 +744,7 @@ export function shell() {
       if(taskContext().poll && Array.isArray(probed?.items) && id){
         if(cur?.id===id) getMainConversationPane()?.patchThread?.({ backgroundTaskItems: probed.items }, { threadId: id, broadcast: false });
         sidebarChanged=applySidebarThreadBackgroundTasks(id, probed.items);
-      } else if(!connected && id){
+      } else if(!getConnected() && id){
         // 断线时同步清理当前会话过期后台任务态，避免编辑框/菜单已熄灭但侧栏或侧边标签仍保留旧终端图标；
         // 在线时的单次瞬时轮询失败（probed.items === null）则保留最后确认态，防止网络抖动引起闪烁。
         if(cur?.id===id) getMainConversationPane()?.patchThread?.({ backgroundTaskItems: [] }, { threadId: id, broadcast: false });
@@ -755,7 +755,7 @@ export function shell() {
       if(sidebarChanged) renderSidebar();
       if(had!==(sessionMenu?.hasBackgroundTasks?.()===true)) updateComposer();
     });
-  setSessionTools(mountSessionTools({
+  setSessionTools(mountLazySessionTools({
     workspace: $(".workspace"), trigger: $("#open-session-tools"),
     preserveHostWidth: change => widthAnchor.preserve(change),
     beginHostWidthDrag: () => widthAnchor.beginDrag(),
@@ -789,16 +789,16 @@ export function shell() {
       return { deviceId: session?.device.id, threadId: id, creating: isCreating,
         workspaceFilePreview: session?.capabilities?.workspaceFilePreview === true,
         workspaceChangesLive: session?.capabilities?.workspaceChangesLive === true,
-        connected: typeof isTransportConnected === "function" ? isTransportConnected() : connected,
-        connectionVersion:nativeConnectionVersion,taskScopeSupported:cur?.viewKind!=="subagent" && cur?.ephemeral!==true,
+        connected: typeof isTransportConnected === "function" ? isTransportConnected() : getConnected(),
+        connectionVersion:getNativeConnectionVersion(),taskScopeSupported:cur?.viewKind!=="subagent" && cur?.ephemeral!==true,
         subagentsEnabled: subagentsEnabled(),
         // Claude/Antigravity 切会话或从子智能体返回主会话瞬间 thread 暂为 null：
         // 在线且未读取失败时标为 pending 等待读回；离线或读取失败时标为 capabilityUnknown，防止永久卡死或误清旧列表。
-        subagentsPending: subagentsAwaitingThread && connected && !mainPane.state.threadReadFailed,
-        subagentsCapabilityUnknown: subagentsAwaitingThread && (!connected || mainPane.state.threadReadFailed),
+        subagentsPending: subagentsAwaitingThread && getConnected() && !mainPane.state.threadReadFailed,
+        subagentsCapabilityUnknown: subagentsAwaitingThread && (!getConnected() || mainPane.state.threadReadFailed),
         relatedViewKind: relatedSessionView?.kind || "",
         relatedParentThreadId: relatedSessionView?.openedFromThreadId || relatedSessionView?.parentThreadId || "",
-        canCreateSide:!isCreating && cur?.id===id && !relatedSessionView && connected && sideThreadsEnabled() && !threadReadOnly()
+        canCreateSide:!isCreating && cur?.id===id && !relatedSessionView && getConnected() && sideThreadsEnabled() && !threadReadOnly()
           && sessionMenu?.canCreateSideThread?.() !== false,
         projectId: creationProject, readOnly: threadReadOnly(), cacheScope: privateInputScope(session) };
     },
@@ -854,8 +854,8 @@ export function shell() {
       const id = mainThreadId(), cur = mainThread();
       return ({
       scope: !mainCreating() && cur?.id === id
-        ? JSON.stringify([privateInputScope(session), id, nativeConnectionVersion]) : "",
-      connected, snapshot: cur?.id === id ? cur : null,
+        ? JSON.stringify([privateInputScope(session), id, getNativeConnectionVersion()]) : "",
+      connected: getConnected(), snapshot: cur?.id === id ? cur : null,
       // 已确认的能力限制由任务记录页说明，不把它显示为会话菜单的临时连接错误。
       reason: taskContext().poll && probed.supported!==false ? probed.reason : "",
       items: taskContext().poll ? probed.items : cur?.id === id ? cur.backgroundTaskItems : null,
@@ -876,13 +876,13 @@ export function shell() {
       );
       return { deviceId: session?.device.id, cacheScope: privateInputScope(session),
         taskRecordsAvailable:cur?.viewKind!=="subagent" && cur?.ephemeral!==true,
-        threadId: effectiveThreadId, readOnly: threadReadOnly(), connected,
+        threadId: effectiveThreadId, readOnly: threadReadOnly(), connected: getConnected(),
         subagentsEnabled: subagentsEnabled(effectiveThreadId),
-        subagentsPending: subagentsAwaitingThread && connected && !mainPane.state.threadReadFailed,
+        subagentsPending: subagentsAwaitingThread && getConnected() && !mainPane.state.threadReadFailed,
         sideThreadsEnabled: sideThreadsEnabled(effectiveThreadId),
         sideThreadView: relatedSessionView?.kind === "side",
         // Claude 和 Codex 的关联列表均由服务读取，菜单打开时沿用每秒只读核对。
-        relatedScope: JSON.stringify([session?.device.id, nativeConnectionVersion]),
+        relatedScope: JSON.stringify([session?.device.id, getNativeConnectionVersion()]),
         createPending: [...relatedThreadOperations.values()].some(record => ownsRelatedOperation(record)
           && record.parentThreadId === effectiveThreadId && record.action === "createSideThread") };
     },
@@ -918,7 +918,7 @@ export function shell() {
   syncRelatedSessionLayout();
   $("#sidebar-view-toggle").onclick = () => void changeSidebar({
     target: "grouping", mode: "updated_at",
-    grouping: (sidebarFilters.mode ?? sidebar.preferences.mode) === "project" ? "list" : "project"
+    grouping: (sidebarFilters.mode ?? getSidebar().preferences.mode) === "project" ? "list" : "project"
   });
   void loadModels().catch(() => {});
 }

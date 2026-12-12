@@ -131,68 +131,19 @@ impl HarnessController {
         digest: &str,
         protected_deletions: &HashSet<String>,
     ) -> Result<ReceiptReservation, ApiError> {
-        // 遵循 AuthRuntime 锁序：先取 desktop_device，再取 state（AuthState），严禁反向获取。
-        let desktop = self.auth.desktop_device.lock().await;
-        let mut auth = self.auth.state.lock().await;
-        if !auth
-            .resolve_device(desktop.as_ref(), &device.id, Some(&device.key_id))
-            .is_some_and(|current| constant_time_eq(&current.token_hash, &device.token_hash))
+        match self
+            .auth
+            .reserve_or_replay_receipt(device, request_id, key, digest, protected_deletions)
+            .await?
         {
-            return Err(ApiError::device_unauthorized("设备授权已撤销或过期"));
-        }
-        let mut active_devices = auth
-            .devices
-            .iter()
-            .filter(|device| device.expires_at_ms > now_ms())
-            .map(|device| device.id.clone())
-            .collect::<std::collections::HashSet<_>>();
-        // 本机回执按持久身份保留；远程关闭、换密钥或设备清理不能导致重复执行桌面操作。
-        if let Some(desktop) = desktop.as_ref() {
-            active_devices.insert(desktop.id.clone());
-        }
-        drop(desktop);
-        // 用户要求（2026-11-29）回执不能堆满后让写操作全部失败：按 receipts.rs 的规则整理，
-        // 7 天后精简已处理回执，超限时淘汰最旧的已处理回执，为本次新增留出一个空位。
-        receipts::apply_retention(
-            &mut auth.receipts,
-            now_ms(),
-            &active_devices,
-            protected_deletions,
-            1,
-        );
-        if let Some(receipt) = auth.receipts.get(key) {
-            if receipt.payload_hash != digest {
-                return Err(ApiError::new(409, "请求 ID 已用于不同操作"));
+            runtime_contexts::AuthReceiptReservation::Replayed { receipt, value } => {
+                let value = self.recover_delete_receipt(&receipt, value).await;
+                Ok(ReceiptReservation::Replayed(value))
             }
-            let receipt = receipt.clone();
-            let value = receipt_value(&receipt);
-            drop(auth);
-            let value = self.recover_delete_receipt(&receipt, value).await;
-            return Ok(ReceiptReservation::Replayed(value));
+            runtime_contexts::AuthReceiptReservation::Reserved(written) => {
+                Ok(ReceiptReservation::Reserved(written))
+            }
         }
-        if auth.receipts.len() >= MAX_RECEIPTS {
-            // 整理后仍满，说明剩下的都是受理中、结果未知或受保护的删除回执，不能淘汰。
-            return Err(ApiError::new(
-                429,
-                "结果未确认的操作过多，暂停新的写操作，请先在会话中核对这些操作",
-            ));
-        }
-        auth.receipts.insert(
-            key.to_owned(),
-            Receipt {
-                device_id: device.id.clone(),
-                request_id: request_id.to_owned(),
-                payload_hash: digest.to_owned(),
-                created_at_ms: now_ms(),
-                state: "pending".into(),
-                result: None,
-                compacted: false,
-            },
-        );
-        let written = self.auth.receipt_log.append(key, auth.receipts.get(key));
-        self.auth.receipt_log.compact_if_needed(&auth.receipts);
-        drop(auth);
-        Ok(ReceiptReservation::Reserved(written))
     }
 
     /// 独立后台任务：等待占位回执刷盘 → 派发执行 → 收敛终态回执并持久化。
@@ -217,15 +168,7 @@ impl HarnessController {
             t.add_stage_duration("receiptFlushMs", flush_started.elapsed());
         }
         if let Err(error) = flushed {
-            let mut auth = self.auth.state.lock().await;
-            if auth
-                .receipts
-                .get(&key)
-                .is_some_and(|receipt| receipt.state == "pending" && receipt.payload_hash == digest)
-            {
-                auth.receipts.remove(&key);
-                drop(self.auth.receipt_log.append(&key, None));
-            }
+            self.auth.rollback_pending_receipt(&key, &digest).await;
             let _ = crate::diagnostic_log::append_diagnostic_log(
                 "remote_access.receipt_save_failed",
                 json!({"action":action,"error":format!("{error:#}")}),
@@ -253,20 +196,18 @@ impl HarnessController {
         };
         let finalize_started = Instant::now();
         let mut timing_error_code = None;
-        let mut auth = self.auth.state.lock().await;
-        let receipt = auth.receipts.get_mut(&key).unwrap();
-        match result {
+        let (final_state, final_payload) = match result {
             Ok(mut value) => {
+                // 在获取 auth.state 锁之前登记响应图片，避免持 auth.state 锁期间再申请 workspace.images 锁。
                 self.attach_response_images(&mut value);
-                receipt.state = if value["outcomeUnknown"] == true {
+                let state = if value["outcomeUnknown"] == true {
                     "unknown"
                 } else if value["ok"] == true {
                     "completed"
                 } else {
                     "failed"
-                }
-                .into();
-                receipt.result = Some(value);
+                };
+                (state, value)
             }
             Err(error)
                 if error
@@ -275,29 +216,25 @@ impl HarnessController {
             {
                 let error = error.downcast_ref::<ApiError>().unwrap();
                 timing_error_code = Some(error.status_code());
-                receipt.state = "failed".into();
-                receipt.result = Some(error.error_payload(true));
+                ("failed", error.error_payload(true))
             }
             Err(error) => {
                 timing_error_code = error.downcast_ref::<ApiError>().map(ApiError::status_code);
                 // 服务引擎可能已接受操作；连接中断不能据此宣告失败或自动重发。
-                receipt.state = "unknown".into();
-                receipt.result = Some(unknown_outcome_receipt_payload(&action, &error));
+                ("unknown", unknown_outcome_receipt_payload(&action, &error))
             }
-        }
-        let receipt_state_snapshot = receipt.state.clone();
-        let receipt_result_snapshot = receipt.result.clone();
-        let response = receipt_value(receipt);
-        let written = self.auth.receipt_log.append(&key, auth.receipts.get(&key));
-        self.auth.receipt_log.compact_if_needed(&auth.receipts);
-        drop(auth);
+        };
+        let (written, response, receipt_result_snapshot) = self
+            .auth
+            .commit_receipt_outcome(&key, final_state, final_payload)
+            .await;
         let finalize_ok = written.finished().await.is_ok();
         if let Some(t) = &task_timing {
             self.record_receipt_finalize_timing(
                 t,
                 finalize_started,
                 finalize_ok,
-                &receipt_state_snapshot,
+                final_state,
                 receipt_result_snapshot.as_ref(),
                 timing_error_code,
                 &operation_id,
@@ -344,10 +281,12 @@ impl HarnessController {
                 .unwrap_or("");
             let turn_id = receipt_result_snapshot.and_then(|v| v["turnId"].as_str());
             self.tunnel
-                .send_timing_tracker
+                .send_timing_tracker()
                 .bind_turn_and_accepted(tid, operation_id, turn_id);
         } else {
-            self.tunnel.send_timing_tracker.cancel_request(operation_id);
+            self.tunnel
+                .send_timing_tracker()
+                .cancel_request(operation_id);
         }
         timing.emit();
     }

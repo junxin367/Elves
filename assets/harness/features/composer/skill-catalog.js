@@ -3,7 +3,7 @@
 import { element } from "../../ui/dom.js";
 import { icon, promptOptimizationIcon } from "../../ui/icons.js";
 import { getConversationPanesForThread, getMainPaneComposer, readMainSessionState } from "../../core/pane-registry.js";
-import { sidebar } from "../../core/state.js";
+import { getSidebar } from "../../core/state.js";
 import { SLASH_COMMAND_ALIASES, resolveSessionSkillList, scoreSlashCandidate } from "./composer-rules.js";
 
 export const catalogCacheMs = 60 * 60 * 1000;
@@ -123,11 +123,11 @@ function resolveSkillScopeCwd(baseScope) {
         .find(pane => pane?.state?.thread?.id === id && pane.state.thread.cwd)?.state.thread.cwd;
       if (paneCwd) return paneCwd;
     }
-    return [...(sidebar?.recent || []), ...(sidebar?.pinnedThreads || []),
-      ...(sidebar?.projects || []).flatMap(project => project.threads || [])].find(item => item.id === id)?.cwd || "";
+    return [...(getSidebar()?.recent || []), ...(getSidebar()?.pinnedThreads || []),
+      ...(getSidebar()?.projects || []).flatMap(project => project.threads || [])].find(item => item.id === id)?.cwd || "";
   }
   if (baseScope.startsWith("project:")) {
-    return sidebar?.projects?.find(project => project.id === baseScope.slice(8))?.roots?.[0] || "";
+    return getSidebar()?.projects?.find(project => project.id === baseScope.slice(8))?.roots?.[0] || "";
   }
   return "";
 }

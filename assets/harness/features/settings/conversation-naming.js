@@ -9,7 +9,7 @@ import { createSwitch, setSwitchState } from "../../ui/switch.js";
 import { notice } from "../../ui/notice.js";
 import { confirmAction, openSettingsPrompt } from "../../ui/dialog.js";
 import { saveSharedSettings } from "../../core/actions.js";
-import { connected, session } from "../../core/state.js";
+import { getConnected, session } from "../../core/state.js";
 import { privateInputScope } from "../session/capabilities.js";
 import { availableSessionInstances, installedSessionInstances } from "../session/instances.js";
 import { sharedSettingsState, sharedSettingsWritable, subscribeSharedSettings } from "./shared-state.js";
@@ -40,7 +40,7 @@ export function mountConversationNaming(page) {
   const alive = () => !disposed && page.isConnected && privateInputScope(session) === scope;
   const supported = () => session?.capabilities?.conversationNamingMessages === true && sharedSettingsState.ready;
   const dirty = () => draft && base && JSON.stringify(draft) !== JSON.stringify(base.conversationNaming);
-  const writable = () => alive() && connected && supported() && sharedSettingsWritable(session) && !saving;
+  const writable = () => alive() && getConnected() && supported() && sharedSettingsWritable(session) && !saving;
   const catalogReady = () => !!draft && catalogOwner === namingModelCache.identity(draft.instanceId)
     && !namingModelCache.peek(draft.instanceId)?.blocked && loadedModels.length > 0;
   const card = element("div", "appearance-card");
@@ -124,7 +124,7 @@ export function mountConversationNaming(page) {
     for (const control of [enabled, instances, models, length, refresh])
       control.disabled = !canWrite || !draft;
     models.disabled ||= !catalogReady();
-    promptSettings.disabled = !alive() || !connected || !supported() || !defaults?.systemPrompt
+    promptSettings.disabled = !alive() || !getConnected() || !supported() || !defaults?.systemPrompt
       || defaultsOwner !== namingInfoCache.identity("") || saving;
     // 主开关关闭时子设置不生效，禁用控件并保留原选择，避免呈现为两个互相独立的命名开关。
     refresh.disabled ||= !draft?.enabled;

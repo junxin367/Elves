@@ -511,10 +511,14 @@ impl RemoteQueue {
         self.revision += 1;
     }
 
-    pub(super) fn observe_turns(&mut self, turns: &[Value], status: &Value) {
+    pub(super) fn observe_turns<T: std::borrow::Borrow<Value>>(
+        &mut self,
+        turns: &[T],
+        status: &Value,
+    ) {
         // 无论是否正在等待本队列派发的轮次，只要最新一轮报错失败且存在队列消息（含编辑中槽位），
         // 必须立即暂停队列并锚定该失败轮次 ID，既防止把报错当作正常回复续发，也避免编辑提交后永久卡死。
-        if let Some(last) = turns.last()
+        if let Some(last) = turns.last().map(std::borrow::Borrow::borrow)
             && (last["status"] == "failed" || !last["error"].is_null())
         {
             let last_id = last["id"].as_str().map(str::to_owned);
@@ -530,21 +534,27 @@ impl RemoteQueue {
         let Some(client) = self.awaiting_turn.as_deref() else {
             return;
         };
-        let Some(index) = turns.iter().position(|t| t["id"] == client) else {
+        let Some(index) = turns.iter().position(|t| t.borrow()["id"] == client) else {
             return;
         };
-        let turn = &turns[index];
+        let turn = turns[index].borrow();
         // 用户要求引导完成后队列自然续发：CLI 可能把完成回执记在后续提示轮次。
         // 同一顺序历史中后续轮次已完成，也确认此前受理请求结束；不按提示文案识别，不解除既有暂停。
-        if let Some(ended) = turns[index..].iter().find(|turn| {
-            turn["_nativeDone"] == true || turn["status"] == "failed" || !turn["error"].is_null()
-        }) {
+        if let Some(ended) = turns[index..]
+            .iter()
+            .map(std::borrow::Borrow::borrow)
+            .find(|turn| {
+                elves_protocol_types::TurnRef::new(turn).native_done()
+                    || turn["status"] == "failed"
+                    || !turn["error"].is_null()
+            })
+        {
             self.awaiting_turn = None;
             // 原生中断或带错误终态均不能当作正常回复续发；必须保持暂停并暂停尚未发送的排队项。
             let ended_with_error = ended["status"] == "failed" || !ended["error"].is_null();
             if (matches!(ended["status"].as_str(), Some("interrupted" | "failed"))
                 || !ended["error"].is_null()
-                || ended["_nativeEndedWithoutReply"] == true)
+                || elves_protocol_types::TurnRef::new(ended).native_ended_without_reply())
                 && !self.paused
             {
                 // 接收后被原生结束且没有回复或发生错误时停止自动续发；下一条用户主动发送仍按真实空闲状态直接投递。
@@ -846,15 +856,11 @@ impl Conversation {
     }
 
     fn can_auto_send(&self) -> bool {
-        let last_turn_failed_unacknowledged = self.turns.last().is_some_and(|turn| {
-            let failed = turn["status"] == "failed" || !turn["error"].is_null();
-            failed && self.remote_queue.paused_error_turn_id.as_deref() != turn["id"].as_str()
-        });
-        self.shared
+        // 先核对全部轻量元数据与排队条件，再按需检查末轮正文：
+        // 避免 750ms `drain_remote_queues` 定时器遍历所有空闲冷会话时误触发 `LazyTurnsCell` 读盘唤醒 `OnceLock`。
+        let ready = self.shared
             && !self.deleted
             && !self.active()
-            // 最新一轮带错或失败且尚未经过暂停核对与人工授权时，绝不把错误当成正常回复自动续发下一条。
-            && !last_turn_failed_unacknowledged
             // 原生草稿或输入状态未知时必须等用户处理，不能由 750ms 自动轮询反复触发版本恢复。
             && !self.version_recovery_blocks_auto_send()
             && !matches!(
@@ -872,14 +878,25 @@ impl Conversation {
                 // 共用输入框按用户要求把取回内容视为草稿；只跳过编辑槽位，不能跳过暂停或未知消息。
                 .iter()
                 .find(|m| m.state != "editing")
-                .is_some_and(|m| m.state == "queued" && !m.direct)
-            && (self.native_status["tempo"] == "idle"
-                || self.native_status["tempo"] == "blocked"
-                    && self.native_status["needs"].is_null()
-                    && self
-                        .turns
-                        .last()
-                        .is_some_and(|t| t["status"] == "completed" && t["error"].is_null()))
+                .is_some_and(|m| m.state == "queued" && !m.direct);
+        if !ready {
+            return false;
+        }
+        // 最新一轮带错或失败且尚未经过暂停核对与人工授权时，绝不把错误当成正常回复自动续发下一条。
+        let last_turn_failed_unacknowledged = self.turns.last().is_some_and(|turn| {
+            let failed = turn["status"] == "failed" || !turn["error"].is_null();
+            failed && self.remote_queue.paused_error_turn_id.as_deref() != turn["id"].as_str()
+        });
+        if last_turn_failed_unacknowledged {
+            return false;
+        }
+        self.native_status["tempo"] == "idle"
+            || self.native_status["tempo"] == "blocked"
+                && self.native_status["needs"].is_null()
+                && self
+                    .turns
+                    .last()
+                    .is_some_and(|t| t["status"] == "completed" && t["error"].is_null())
     }
 }
 
@@ -1391,7 +1408,7 @@ impl Claude {
             if let Some(controller) = self.controller.get().and_then(Weak::upgrade) {
                 controller
                     .tunnel
-                    .send_timing_tracker
+                    .send_timing_tracker()
                     .register_current(id, None);
             }
             let _send_stage = crate::send_timing::stage("claudeSharedSendMs");
@@ -1595,7 +1612,7 @@ impl Claude {
             && message.native_edit.is_none()
             && let Some(controller) = self.controller.get().and_then(Weak::upgrade)
         {
-            controller.engines.conversation_naming.accepted(
+            controller.engines.conversation_naming().accepted(
                 "send",
                 &message.payload,
                 &response,

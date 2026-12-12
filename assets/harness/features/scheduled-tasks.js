@@ -19,7 +19,7 @@ import { selectControl, setSelectOptions, setSelectValue } from "../ui/select.js
 import { createStateBlock, syncStateStage } from "../ui/state-block.js";
 import { createSwitch, setSwitchState } from "../ui/switch.js";
 import { selectThread } from "../core/actions.js";
-import { sidebar } from "../core/state.js";
+import { getSidebar } from "../core/state.js";
 import { formatDateTime as formatUnifiedDateTime, formatDateTimeLocalInput } from "../format.js";
 import { isAndroidContainer } from "../platform.js";
 import { buildReasoningEffortOptions, canonicalizeReasoningEffortValue, formatReasoningEffortLabel } from "../display-labels.js";
@@ -226,7 +226,7 @@ function scheduledBackendIconName(backend) {
 }
 
 function scheduledWorkspaceProjects() {
-  const raw = Array.isArray(sidebar?.projects) ? sidebar.projects : [];
+  const raw = Array.isArray(getSidebar()?.projects) ? getSidebar().projects : [];
   return raw.filter(project => project && !project.synthetic && project.id);
 }
 

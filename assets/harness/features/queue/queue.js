@@ -14,7 +14,7 @@ import {
 import {
   getConversationPanesForThread, getMainConversationPane, getMainPaneRef, readMainSessionState
 } from "../../core/pane-registry.js";
-import { busy, connected, session, stopping } from "../../core/state.js";
+import { getBusy, getConnected, session, getStopping } from "../../core/state.js";
 import { getLiveThreadStore } from "../conversation/live-store.js";
 import { beginReceiptActivity, captureReceiptOwner, receiptActivityForThread, receiptNotice } from "../conversation/receipt-context.js";
 import { receiptForPayload } from "../conversation/receipt-registry.js";
@@ -68,15 +68,15 @@ function queueReorderAvailable(pane = null) {
     ? (threadId && typeof receiptForPayload === "function" ? receiptForPayload({ threadId }) : null)
     : pending;
   const activity = isSide && threadId && typeof receiptActivityForThread === "function" ? receiptActivityForThread(threadId) : null;
-  const isBusy = isSide ? Boolean(pane.composer?.state?.sending || activity?.busy) : busy;
-  const isStopping = isSide ? Boolean(pane.composer?.state?.stopping || activity?.stopping) : stopping;
+  const isBusy = isSide ? Boolean(pane.composer?.state?.sending || activity?.busy) : getBusy();
+  const isStopping = isSide ? Boolean(pane.composer?.state?.stopping || activity?.stopping) : getStopping();
   const hiddenIds = typeof hiddenQueuedEditingIds === "function" ? hiddenQueuedEditingIds(threadId, pane) : null;
   const messages = Array.isArray(thread?.queuedMessages)
     ? thread.queuedMessages.filter(message => !(hiddenIds && hiddenIds.has(message?.id))) : null;
   const threadQueuedBusy = typeof hasQueuedActionBusyForThread === "function"
     ? hasQueuedActionBusyForThread(threadId)
     : queuedActionBusy.size > 0;
-  const paneOnline = isSide && typeof backendConnected === "function" ? backendConnected(thread || threadId) : connected;
+  const paneOnline = isSide && typeof backendConnected === "function" ? backendConnected(thread || threadId) : getConnected();
   return (thread?.backend !== "claude" || thread.capabilities?.remoteQueue === true)
     && !!threadId && thread?.id === threadId && paneOnline && !threadReadOnly(threadId)
     && !isBusy && !isStopping && !activeReceipt && !threadQueuedBusy
@@ -446,8 +446,8 @@ function renderQueuedMessages(messages, previous = null, pane = null) {
     ? (threadId && typeof receiptForPayload === "function" ? receiptForPayload({ threadId }) : null)
     : pending;
   const activity = isSide && threadId && typeof receiptActivityForThread === "function" ? receiptActivityForThread(threadId) : null;
-  const isBusy = isSide ? Boolean(pane.composer?.state?.sending || activity?.busy) : busy;
-  const isStopping = isSide ? Boolean(pane.composer?.state?.stopping || activity?.stopping) : stopping;
+  const isBusy = isSide ? Boolean(pane.composer?.state?.sending || activity?.busy) : getBusy();
+  const isStopping = isSide ? Boolean(pane.composer?.state?.stopping || activity?.stopping) : getStopping();
   const activeEditingMsg = isSide ? null : (typeof editingMessage !== "undefined" ? editingMessage : null);
   messages = queueDisplayMessages(messages, pane);
   if (activeEdit?.threadId === threadId) {
@@ -549,7 +549,7 @@ function renderQueuedMessages(messages, previous = null, pane = null) {
       || (quotedList.length ? `含 ${quotedList.length} 处引用` : "待执行消息");
     row.append(queueIcon, ...(attachments ? [attachments] : []), ...(quoteBadge ? [quoteBadge] : []),
       element("p", "queued-message-text", displayPrompt));
-    const paneOnline = isSide && typeof backendConnected === "function" ? backendConnected(thread || threadId) : connected;
+    const paneOnline = isSide && typeof backendConnected === "function" ? backendConnected(thread || threadId) : getConnected();
     const unavailable = !threadId || !messageId || thread?.id !== threadId
       || !Array.isArray(thread.queuedMessages) || threadReadOnly(threadId) || !paneOnline
       || isBusy || isStopping || !!activeReceipt || queuedActionBusy.has(key)
@@ -678,8 +678,8 @@ export function renderQueueArea(rootOverride = null, pane = null) {
     ? (threadId && typeof receiptForPayload === "function" ? receiptForPayload({ threadId }) : null)
     : pending;
   const activity = isSide && threadId && typeof receiptActivityForThread === "function" ? receiptActivityForThread(threadId) : null;
-  const isBusy = isSide ? Boolean(pane.composer?.state?.sending || activity?.busy) : busy;
-  const isStopping = isSide ? Boolean(pane.composer?.state?.stopping || activity?.stopping) : stopping;
+  const isBusy = isSide ? Boolean(pane.composer?.state?.sending || activity?.busy) : getBusy();
+  const isStopping = isSide ? Boolean(pane.composer?.state?.stopping || activity?.stopping) : getStopping();
   const activeEditingMsg = isSide ? null : (typeof editingMessage !== "undefined" ? editingMessage : null);
   const threadQueueReorder = typeof getQueueReorderFor === "function"
     ? getQueueReorderFor(threadId)
@@ -687,7 +687,7 @@ export function renderQueueArea(rootOverride = null, pane = null) {
   const threadQueuedActionBusy = threadId
     ? [...queuedActionBusy].filter(key => typeof key === "string" && key.startsWith(`${threadId}:`))
     : [];
-  const paneOnline = isSide && typeof backendConnected === "function" ? backendConnected(thread || threadId) : connected;
+  const paneOnline = isSide && typeof backendConnected === "function" ? backendConnected(thread || threadId) : getConnected();
   // 队列内容可保持不变，但停止/恢复、回执状态切换及原生表单显隐都会改变按钮文案与禁用态，必须纳入刷新判断。
   const signature = JSON.stringify([threadId, messages, ready, active, waitingForForm, thread?.queuedEdits,
     thread?.capabilities?.queueSendNow, thread?.capabilities?.remoteQueue, session?.device.id, threadReadOnly(threadId), paneOnline,
@@ -739,9 +739,9 @@ async function removeQueuedMessage(threadId, messageId, pane = null) {
     ? (threadId && typeof receiptForPayload === "function" ? receiptForPayload({ threadId }) : null)
     : pending;
   const activity = isSide && threadId && typeof receiptActivityForThread === "function" ? receiptActivityForThread(threadId) : null;
-  const isBusy = isSide ? Boolean(pane.composer?.state?.sending || activity?.busy) : busy;
-  const isStopping = isSide ? Boolean(pane.composer?.state?.stopping || activity?.stopping) : stopping;
-  const paneOnline = isSide && typeof backendConnected === "function" ? backendConnected(pane?.state?.thread || threadId) : connected;
+  const isBusy = isSide ? Boolean(pane.composer?.state?.sending || activity?.busy) : getBusy();
+  const isStopping = isSide ? Boolean(pane.composer?.state?.stopping || activity?.stopping) : getStopping();
+  const paneOnline = isSide && typeof backendConnected === "function" ? backendConnected(pane?.state?.thread || threadId) : getConnected();
   if (!threadId || !messageId || threadReadOnly(threadId) || !paneOnline || isBusy || isStopping || activeReceipt) return;
   const operationScope = privateInputScope(session), generation = recoveryGeneration;
   const owner = captureReceiptOwner({ threadId });
@@ -786,9 +786,9 @@ async function pauseQueuedMessage(threadId, messageId, pane = null) {
     ? (threadId && typeof receiptForPayload === "function" ? receiptForPayload({ threadId }) : null)
     : pending;
   const activity = isSide && threadId && typeof receiptActivityForThread === "function" ? receiptActivityForThread(threadId) : null;
-  const isBusy = isSide ? Boolean(pane.composer?.state?.sending || activity?.busy) : busy;
-  const isStopping = isSide ? Boolean(pane.composer?.state?.stopping || activity?.stopping) : stopping;
-  const paneOnline = () => (isSide && typeof backendConnected === "function" ? backendConnected(pane?.state?.thread || threadId) : connected);
+  const isBusy = isSide ? Boolean(pane.composer?.state?.sending || activity?.busy) : getBusy();
+  const isStopping = isSide ? Boolean(pane.composer?.state?.stopping || activity?.stopping) : getStopping();
+  const paneOnline = () => (isSide && typeof backendConnected === "function" ? backendConnected(pane?.state?.thread || threadId) : getConnected());
   if (!threadId || !messageId || threadReadOnly(threadId) || !paneOnline() || isBusy || isStopping || activeReceipt) return;
   const operationScope = privateInputScope(session), generation = recoveryGeneration;
   const payload = { threadId, messageId };
@@ -842,9 +842,9 @@ async function resumeQueuedMessage(threadId, messageId, pane = null) {
     ? (threadId && typeof receiptForPayload === "function" ? receiptForPayload({ threadId }) : null)
     : pending;
   const activity = isSide && threadId && typeof receiptActivityForThread === "function" ? receiptActivityForThread(threadId) : null;
-  const isBusy = isSide ? Boolean(pane.composer?.state?.sending || activity?.busy) : busy;
-  const isStopping = isSide ? Boolean(pane.composer?.state?.stopping || activity?.stopping) : stopping;
-  const paneOnline = () => (isSide && typeof backendConnected === "function" ? backendConnected(pane?.state?.thread || threadId) : connected);
+  const isBusy = isSide ? Boolean(pane.composer?.state?.sending || activity?.busy) : getBusy();
+  const isStopping = isSide ? Boolean(pane.composer?.state?.stopping || activity?.stopping) : getStopping();
+  const paneOnline = () => (isSide && typeof backendConnected === "function" ? backendConnected(pane?.state?.thread || threadId) : getConnected());
   if (!threadId || !messageId || threadReadOnly(threadId) || !paneOnline() || isBusy || isStopping || activeReceipt) return;
   const operationScope = privateInputScope(session), generation = recoveryGeneration;
   const payload = { threadId, messageId };
@@ -903,9 +903,9 @@ async function steerQueuedMessage(threadId, messageId, pane = null) {
     ? (threadId && typeof receiptForPayload === "function" ? receiptForPayload({ threadId }) : null)
     : pending;
   const activity = isSide && threadId && typeof receiptActivityForThread === "function" ? receiptActivityForThread(threadId) : null;
-  const isBusy = isSide ? Boolean(pane.composer?.state?.sending || activity?.busy) : busy;
-  const isStopping = isSide ? Boolean(pane.composer?.state?.stopping || activity?.stopping) : stopping;
-  const paneOnline = isSide && typeof backendConnected === "function" ? backendConnected(pane?.state?.thread || threadId) : connected;
+  const isBusy = isSide ? Boolean(pane.composer?.state?.sending || activity?.busy) : getBusy();
+  const isStopping = isSide ? Boolean(pane.composer?.state?.stopping || activity?.stopping) : getStopping();
+  const paneOnline = isSide && typeof backendConnected === "function" ? backendConnected(pane?.state?.thread || threadId) : getConnected();
   if (!threadId || !messageId || threadReadOnly(threadId) || !paneOnline || isBusy || isStopping || activeReceipt
       || compactionLocked(threadId)) return;
   const currentThreadId = () => (isSide ? (pane.threadId || "") : readMainSessionState().selectedId);

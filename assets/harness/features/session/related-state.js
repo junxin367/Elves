@@ -3,7 +3,7 @@
 import { $ } from "../../ui/dom.js";
 import { updateSessionMenuAria } from "../../background-tasks.js";
 import { getMainConversationPane, readMainSessionState } from "../../core/pane-registry.js";
-import { sidebar } from "../../core/state.js";
+import { getSidebar } from "../../core/state.js";
 import { randomId } from "../../core/util.js";
 import { sessionMenu, sessionTools } from "../shell-state.js";
 
@@ -42,7 +42,7 @@ export const relatedNavigationOwner = randomId();
 export function syncSideThreadUnread() {
   const trigger = $("#open-session-tools");
   if (!trigger) return;
-  const unread = !readMainSessionState().creating && !relatedSessionView && (sidebar?.unreadSideThreads || [])
+  const unread = !readMainSessionState().creating && !relatedSessionView && (getSidebar()?.unreadSideThreads || [])
     .some(item => item.parentThreadId === readMainSessionState().selectedId);
   trigger.classList.toggle("has-unread-side-thread", unread);
   // 侧边未读和后台任务是两个独立状态；更新左下角时保留右上角任务提示及无障碍说明。

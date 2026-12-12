@@ -6,15 +6,15 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::process::Stdio;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
-use tokio::process::{Child, Command};
+use tokio::process::{Child, ChildStderr, ChildStdout, Command};
 use tokio::sync::{Mutex, mpsc, oneshot, watch};
 
 use super::super::ApiError;
@@ -579,6 +579,566 @@ pub(crate) struct AttachedSession {
     pub last_activity_ms: Arc<AtomicU64>,
 }
 
+/// 更新进行中替换 agy 的瞬间，可执行文件路径可能短暂不存在或被占用，启动会失败：
+/// 只在更新进行中、且只对启动失败重试几次（每次 1 秒），不让用户因此看到一次失败的会话启动；没有更新时一次失败就如实返回。
+async fn spawn_child_with_update_retry(
+    command: &mut Command,
+    lease: Option<&super::agy_update::AgyProcessLease>,
+) -> anyhow::Result<Child> {
+    let mut attempts = 0u8;
+    loop {
+        match command.spawn() {
+            Ok(child) => return Ok(child),
+            Err(_) if attempts < 3 && lease.is_some_and(|l| l.update_in_flight()) => {
+                attempts += 1;
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            Err(error) => return Err(error).context("无法启动 Antigravity ACP CLI"),
+        }
+    }
+}
+
+fn build_initial_router(
+    legacy_mode: bool,
+    order: &Arc<OrderBarriers>,
+    activity_ms: &Arc<AtomicU64>,
+) -> (Arc<std::sync::Mutex<SessionRouter>>, Option<AcpChannels>) {
+    let mut router_state = SessionRouter::default();
+    let legacy_channels = if legacy_mode {
+        let (update_tx, update_rx) = mpsc::unbounded_channel();
+        let (request_tx, request_rx) = mpsc::unbounded_channel();
+        router_state.legacy = Some(SessionRoute {
+            token: 0,
+            updates: update_tx,
+            requests: request_tx,
+            order: order.clone(),
+            last_activity_ms: activity_ms.clone(),
+        });
+        Some(AcpChannels {
+            updates: update_rx,
+            requests: request_rx,
+        })
+    } else {
+        None
+    };
+    (
+        Arc::new(std::sync::Mutex::new(router_state)),
+        legacy_channels,
+    )
+}
+
+/// 按原始字节块连续读取并有界累积 8 KiB `stderr_raw`，杜绝 `read_until(b'\n')` 劈开 UTF-16LE 的 `\n\0` 字符导致乱码；
+/// 超出 8 KiB 上限后仍持续排空管道直到 EOF，防止子进程因 stderr 缓冲区写满而阻塞。
+fn spawn_stderr_reader(
+    mut stderr: ChildStderr,
+    stderr_raw_sink: Arc<Mutex<Vec<u8>>>,
+    login_email: Arc<Mutex<Option<String>>>,
+) {
+    tokio::spawn(async move {
+        let mut chunk = [0u8; 1024];
+        let mut found_email = false;
+        loop {
+            let Ok(size) = stderr.read(&mut chunk).await else {
+                break;
+            };
+            if size == 0 {
+                break;
+            }
+            let snapshot = {
+                let mut raw = stderr_raw_sink.lock().await;
+                let room = STDERR_TAIL_LIMIT.saturating_sub(raw.len());
+                if room > 0 {
+                    raw.extend_from_slice(&chunk[..size.min(room)]);
+                    (!found_email).then(|| raw.clone())
+                } else {
+                    None
+                }
+            };
+            // 只取本连接官方 CLI 的成功登录展示行；基于完整累积的 `stderr_raw` 统一解码，不解析 Token、认证链接或完整日志。
+            if let Some(raw_bytes) = snapshot {
+                let decoded = super::wsl_lifecycle::decode_wsl_output(&raw_bytes);
+                if let Some(email) = decoded
+                    .lines()
+                    .find_map(super::quota_identity::authenticated_email)
+                {
+                    *login_email.lock().await = Some(email);
+                    found_email = true;
+                }
+            }
+        }
+    });
+}
+
+struct AcpReadLoopContext {
+    activity_ms: Arc<AtomicU64>,
+    pending: PendingReplies,
+    live: Arc<AtomicBool>,
+    closing_managed: Arc<AtomicBool>,
+    stderr_raw: Arc<Mutex<Vec<u8>>>,
+    wsl_identity: Option<WslHostIdentity>,
+    router: Arc<std::sync::Mutex<SessionRouter>>,
+    exited_tx: Arc<watch::Sender<bool>>,
+    tree: Weak<ProcessTree>,
+    child: Weak<Mutex<Option<Child>>>,
+    lease: Option<super::agy_update::AgyProcessLease>,
+}
+
+struct DisconnectSummaryInput {
+    reason: String,
+    non_json_stdout_raw: Vec<u8>,
+    received_json_frame: bool,
+    exit_code: Option<i32>,
+    managed_close: bool,
+}
+
+impl AcpReadLoopContext {
+    async fn run(mut self, stdout: ChildStdout) {
+        let lease_guard = self.lease.take();
+        let mut reader = BufReader::new(stdout);
+        let mut line = Vec::new();
+        // 有界累积非 JSON 的原始 stdout 字节：完整保留 UTF-16LE 的 2 字节对齐（避免 read_until(b'\n') 切开 `\n\0`），
+        // 供进程异常退出时精准提取 `wsl.exe` 写往 stdout 的 `Wsl/Service/WSAENOBUFS` 等系统级报错（AGY-012）。
+        let mut non_json_stdout_raw = Vec::<u8>::new();
+        let mut received_json_frame = false;
+        let mut wsl_success_recorded = false;
+        let (reason, terminate_orphan) = loop {
+            line.clear();
+            let read = (&mut reader)
+                .take((MAX_FRAME_BYTES + 1) as u64)
+                .read_until(b'\n', &mut line)
+                .await;
+            let size = match read {
+                Ok(0) => break (String::from("Antigravity ACP 进程已退出"), false),
+                Ok(size) => size,
+                Err(error) => break (format!("读取 Antigravity ACP 输出失败：{error}"), true),
+            };
+            if size > MAX_FRAME_BYTES {
+                break (String::from("Antigravity ACP 输出帧超过 48 MiB 上限"), true);
+            }
+            let text = String::from_utf8_lossy(&line);
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                if !received_json_frame {
+                    append_non_json_stdout(&mut non_json_stdout_raw, &line);
+                }
+                continue;
+            }
+            let now_ms = crate::now_ms();
+            self.activity_ms.store(now_ms, Ordering::Relaxed);
+            if trimmed.starts_with(ANTIGRAVITY_AUTH_STDOUT_PREFIX) {
+                self.fail_pending_auth_required();
+                break (
+                    String::from("Antigravity 实例尚未登录，已停止等待交互式 OAuth"),
+                    true,
+                );
+            }
+            let Ok(frame) = serde_json::from_str::<Value>(trimmed) else {
+                append_non_json_stdout(&mut non_json_stdout_raw, &line);
+                continue;
+            };
+            received_json_frame = true;
+            if !wsl_success_recorded && let Some(ref wsl) = self.wsl_identity {
+                super::wsl_lifecycle::record_wsl_success(&wsl.distribution);
+                wsl_success_recorded = true;
+            }
+            self.dispatch_json_frame(frame, now_ms);
+        };
+
+        let managed_close = self.closing_managed.load(Ordering::Acquire);
+        let exit_code = self
+            .cleanup_child_after_loop(terminate_orphan, managed_close)
+            .await;
+        self.finalize_disconnect(DisconnectSummaryInput {
+            reason,
+            non_json_stdout_raw,
+            received_json_frame,
+            exit_code,
+            managed_close,
+        })
+        .await;
+        drop(lease_guard);
+        // 若由外部 close_gracefully / close_idle_for_deletion 接管，则等其完成 child.wait() + tree.terminate()
+        // 后再发 exited_tx = true，保证 `has_exited() == true` 严格代表 OS 句柄已 100% 释放。
+        if !self.closing_managed.load(Ordering::Acquire) {
+            let _ = self.exited_tx.send(true);
+        }
+    }
+
+    fn fail_pending_auth_required(&self) {
+        // 未登录环境下 agy acp 收到 authenticate 会打印 OAuth 链接并阻塞等待浏览器回调；
+        // Elves 不在后台探测或普通请求中无限阻塞，立即按 424（backendAuthRequired）返回登录指引。
+        let mut waiters = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let r = self.router.lock().unwrap_or_else(|e| e.into_inner());
+        for (_, reply) in waiters.drain() {
+            // 合成的失败回包同样要排在已入队的通知之后：此前读到的文字帧可能还在队列里，
+            // 请求方若先收尾轮次，这些帧会落到已结束的轮次之后。
+            let order = r.issue_barrier_for(reply.ordered_legacy, reply.ordered_session.as_deref());
+            let _ = reply.tx.send((
+                Err(ApiError::backend_auth_required(
+                    "Antigravity 实例尚未登录，请先在目标环境执行 `agy` 或 `agy acp --login` 完成登录后重试",
+                )
+                .into()),
+                order,
+            ));
+        }
+    }
+
+    fn dispatch_json_frame(&self, frame: Value, now_ms: u64) {
+        let has_method = frame.get("method").and_then(Value::as_str).is_some();
+        let has_id = frame.get("id").is_some_and(|id| !id.is_null());
+        if frame["method"] == "$/cancel_request" {
+            self.dispatch_cancel_request(&frame, now_ms);
+        } else if has_method && has_id {
+            self.dispatch_incoming_request(&frame, now_ms);
+        } else if has_method {
+            self.dispatch_notification(frame, now_ms);
+        } else if has_id {
+            self.dispatch_rpc_response(&frame, now_ms);
+        }
+    }
+
+    fn dispatch_cancel_request(&self, frame: &Value, now_ms: u64) {
+        let Some(id) = frame["params"].get("requestId").filter(|id| !id.is_null()) else {
+            return;
+        };
+        let req = AcpIncomingRequest {
+            id: id.clone(),
+            method: "$/cancel_request".into(),
+            params: frame["params"].clone(),
+        };
+        let id_key = id.to_string();
+        let mut r = self.router.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(route) = &r.legacy {
+            // 取消与请求走同一有序通道，不能先处理取消、再迟到登记已失效的表单。
+            let _ = route.requests.send(OrderedRequest {
+                request: req,
+                order: None,
+            });
+            return;
+        }
+        let target_sid = frame["params"]
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| r.request_owners.get(&id_key).cloned());
+        if let Some(sid) = target_sid {
+            if let Some(route) = r.by_session.get(&sid) {
+                route.last_activity_ms.store(now_ms, Ordering::Relaxed);
+                let _ = route.requests.send(OrderedRequest {
+                    request: req,
+                    order: None,
+                });
+            } else {
+                r.push_early(&sid, EarlyFrame::Request(req));
+            }
+        } else {
+            // 未带 sessionId 且未命中反查表时，向当前所有已挂载会话投递以防遗漏取消。
+            for route in r.by_session.values() {
+                let _ = route.requests.send(OrderedRequest {
+                    request: req.clone(),
+                    order: None,
+                });
+            }
+        }
+    }
+
+    fn dispatch_incoming_request(&self, frame: &Value, now_ms: u64) {
+        let method = frame["method"].as_str().unwrap_or_default().to_owned();
+        let params = frame.get("params").cloned().unwrap_or(Value::Null);
+        let sid = params
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let id_key = frame["id"].to_string();
+        let mut r = self.router.lock().unwrap_or_else(|e| e.into_inner());
+        if method == "elicitation/create" && !r.record_elicitation(sid.as_deref(), id_key.clone()) {
+            // 重放可能排在业务答复之后才被消费，收帧处就去重，避免已答问题再次登记。
+            return;
+        }
+        let req = AcpIncomingRequest {
+            id: frame["id"].clone(),
+            method,
+            params,
+        };
+        if let Some(route) = &r.legacy {
+            // 屏障帧先进通知队列，再交付请求：请求消费者等通知泵处理完排在它之前的通知再登记，
+            // 审批/问答卡就不会早于它所属的工具卡出现；通知泵本身从不等待请求。
+            let order = enqueue_order_marker(&route.order, &route.updates);
+            let _ = route.requests.send(OrderedRequest {
+                request: req,
+                order,
+            });
+        } else if let Some(sid) = sid {
+            r.request_owners.insert(id_key, sid.clone());
+            if let Some(route) = r.by_session.get(&sid) {
+                route.last_activity_ms.store(now_ms, Ordering::Relaxed);
+                let order = enqueue_order_marker(&route.order, &route.updates);
+                let _ = route.requests.send(OrderedRequest {
+                    request: req,
+                    order,
+                });
+            } else {
+                r.push_early(&sid, EarlyFrame::Request(req));
+            }
+        }
+    }
+
+    fn dispatch_notification(&self, frame: Value, now_ms: u64) {
+        // Agent 发来的同名帧不是屏障，丢弃，避免它按可猜的编号提前放行真正的屏障。
+        if super::order_barrier::is_barrier_method(&frame) {
+            return;
+        }
+        let mut r = self.router.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(route) = &r.legacy {
+            let _ = route.updates.send(frame);
+        } else if let Some(sid) = frame
+            .get("params")
+            .and_then(|p| p.get("sessionId"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            if let Some(route) = r.by_session.get(sid) {
+                route.last_activity_ms.store(now_ms, Ordering::Relaxed);
+                let _ = route.updates.send(frame);
+            } else {
+                let sid_owned = sid.to_owned();
+                r.push_early(&sid_owned, EarlyFrame::Update(frame));
+            }
+        }
+    }
+
+    fn dispatch_rpc_response(&self, frame: &Value, now_ms: u64) {
+        let Some(id) = frame["id"].as_u64() else {
+            return;
+        };
+        let Some(reply) = self
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&id)
+        else {
+            return;
+        };
+        // 用户要求（AGY-009）同一条原生回复不得被拆成两条消息：`session/prompt` 的回执与通知帧走不同通道，
+        // 先在所属会话的通知队列里追加屏障帧，再把结果连同等待句柄交给请求方；请求方等通知泵追上后才返回，
+        // 轮次收尾因此不会先于回执之前到达的最后几个文字片段。
+        let order = {
+            let r = self.router.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(sid) = reply.ordered_session.as_deref() {
+                r.touch_session(sid, now_ms);
+            }
+            r.issue_barrier_for(reply.ordered_legacy, reply.ordered_session.as_deref())
+        };
+        let result = if let Some(error) = frame.get("error").filter(|v| !v.is_null()) {
+            let code = error["code"].as_i64().unwrap_or(-32603);
+            let msg = error["message"].as_str().unwrap_or("ACP 请求失败");
+            Err(map_acp_rpc_error(code, msg, error.get("data")))
+        } else {
+            Ok(frame.get("result").cloned().unwrap_or(Value::Null))
+        };
+        let _ = reply.tx.send((result, order));
+    }
+
+    async fn cleanup_child_after_loop(
+        &self,
+        terminate_orphan: bool,
+        managed_close: bool,
+    ) -> Option<i32> {
+        let mut exit_code: Option<i32> = None;
+        if terminate_orphan {
+            // 超大帧、读错或未登录主动中断收帧时先持锁终止并等待原生子进程彻底退出，再将 live 置 false：
+            // 既避免 is_live()==false 后活进程滞留自锁，也防止并发 close/close_gracefully 看到 None 提前释放关闭租约。
+            // WSL 实例坚持先 Linux 优雅收敛、后 Windows ProcessTree 兜底（AGY-012）。
+            if let Some(ref wsl) = self.wsl_identity {
+                super::wsl_lifecycle::terminate_wsl_processes_by_env(
+                    &wsl.distribution,
+                    &wsl.user,
+                    ELVES_ACP_CONN_ID_ENV,
+                    &wsl.conn_id,
+                )
+                .await;
+                if let Some(child_lock) = self.child.upgrade() {
+                    let mut slot = child_lock.lock().await;
+                    if let Some(c) = slot.as_mut() {
+                        match tokio::time::timeout(Duration::from_millis(1500), c.wait()).await {
+                            Ok(Ok(status)) => exit_code = status.code(),
+                            _ => {
+                                if let Some(tree) = self.tree.upgrade() {
+                                    tree.terminate();
+                                }
+                                let _ = c.start_kill();
+                                if let Ok(Ok(status)) =
+                                    tokio::time::timeout(Duration::from_secs(2), c.wait()).await
+                                {
+                                    exit_code = status.code();
+                                }
+                            }
+                        }
+                    }
+                    slot.take();
+                }
+            } else {
+                if let Some(tree) = self.tree.upgrade() {
+                    tree.terminate();
+                }
+                if let Some(child_lock) = self.child.upgrade() {
+                    let mut slot = child_lock.lock().await;
+                    if let Some(c) = slot.as_mut() {
+                        let _ = c.start_kill();
+                        if let Ok(Ok(status)) =
+                            tokio::time::timeout(Duration::from_secs(3), c.wait()).await
+                        {
+                            exit_code = status.code();
+                        }
+                    }
+                    slot.take();
+                }
+            }
+        } else if !managed_close {
+            // 共享或独立进程意外崩溃（stdout EOF）且并非由外部 close_gracefully 接管：
+            // 确认根进程退出并清理整棵 ProcessTree，WSL 实例在持 child 锁期间完成 Linux 侧收敛后再 `slot.take()`，
+            // 避免并发 `AcpClient::drop` 见 `slot == None` 提前释放 ProcessTree。
+            if let Some(child_lock) = self.child.upgrade() {
+                let mut slot = child_lock.lock().await;
+                let mut wsl_cleaned = false;
+                if let Some(c) = slot.as_mut() {
+                    match tokio::time::timeout(Duration::from_secs(2), c.wait()).await {
+                        Ok(Ok(status)) => exit_code = status.code(),
+                        _ => {
+                            if let Some(ref wsl) = self.wsl_identity {
+                                super::wsl_lifecycle::terminate_wsl_processes_by_env(
+                                    &wsl.distribution,
+                                    &wsl.user,
+                                    ELVES_ACP_CONN_ID_ENV,
+                                    &wsl.conn_id,
+                                )
+                                .await;
+                                wsl_cleaned = true;
+                            }
+                            if tokio::time::timeout(Duration::from_millis(1500), c.wait())
+                                .await
+                                .is_err()
+                            {
+                                let _ = c.start_kill();
+                                let _ =
+                                    tokio::time::timeout(Duration::from_secs(2), c.wait()).await;
+                            }
+                        }
+                    }
+                }
+                if !wsl_cleaned && let Some(ref wsl) = self.wsl_identity {
+                    super::wsl_lifecycle::terminate_wsl_processes_by_env(
+                        &wsl.distribution,
+                        &wsl.user,
+                        ELVES_ACP_CONN_ID_ENV,
+                        &wsl.conn_id,
+                    )
+                    .await;
+                }
+                slot.take();
+            } else if let Some(ref wsl) = self.wsl_identity {
+                super::wsl_lifecycle::terminate_wsl_processes_by_env(
+                    &wsl.distribution,
+                    &wsl.user,
+                    ELVES_ACP_CONN_ID_ENV,
+                    &wsl.conn_id,
+                )
+                .await;
+            }
+            if self.wsl_identity.is_none()
+                && let Some(tree) = self.tree.upgrade()
+            {
+                tree.terminate();
+            }
+        }
+        exit_code
+    }
+
+    async fn finalize_disconnect(&self, input: DisconnectSummaryInput) {
+        self.live.store(false, Ordering::Release);
+        let stderr_bytes = self.stderr_raw.lock().await.clone();
+        let tail = super::wsl_lifecycle::decode_wsl_output(&stderr_bytes);
+        let wsl_sys_err = super::wsl_lifecycle::extract_wsl_system_error(
+            &input.non_json_stdout_raw,
+            &stderr_bytes,
+        );
+        // 仅在非主动管理关闭且进程属于异常退出（未收到 JSON 帧或非 0 退出码）时才记录 WSL 发行版退避，
+        // 杜绝正常关闭会话或正常 0 退出时被普通 stderr 日志误打入 30s-300s 退避。
+        let managed_close = input.managed_close || self.closing_managed.load(Ordering::Acquire);
+        let abnormal_exit = !input.received_json_frame || input.exit_code != Some(0);
+        if let Some(ref wsl) = self.wsl_identity
+            && !managed_close
+            && abnormal_exit
+            && (wsl_sys_err.is_some()
+                || (!input.received_json_frame
+                    && super::wsl_lifecycle::is_wsl_service_resource_error(&tail, input.exit_code)))
+        {
+            let summary = wsl_sys_err
+                .clone()
+                .or_else(|| (!tail.is_empty()).then(|| tail.chars().take(240).collect()))
+                .unwrap_or_else(|| format!("wsl.exe 异常退出（{:?}）", input.exit_code));
+            super::wsl_lifecycle::record_wsl_system_failure(&wsl.distribution, &summary);
+            let _ = crate::diagnostic_log::append_diagnostic_log(
+                "antigravity.acp_wsl_system_error",
+                json!({
+                    "distribution": wsl.distribution,
+                    "exitCode": input.exit_code,
+                    "error": summary,
+                }),
+            );
+        }
+        let detail = if let Some(wsl_err) = wsl_sys_err {
+            format!("{}（{wsl_err}）", input.reason)
+        } else if !tail.is_empty() {
+            format!(
+                "{}（{}）",
+                input.reason,
+                tail.chars().take(240).collect::<String>()
+            )
+        } else if !input.received_json_frame && !input.non_json_stdout_raw.is_empty() {
+            let decoded = super::wsl_lifecycle::decode_wsl_output(&input.non_json_stdout_raw);
+            if decoded.is_empty() {
+                input.reason
+            } else {
+                format!(
+                    "{}（{}）",
+                    input.reason,
+                    decoded.chars().take(240).collect::<String>()
+                )
+            }
+        } else {
+            input.reason
+        };
+        let mut waiters = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let mut r = self.router.lock().unwrap_or_else(|e| e.into_inner());
+        for (_, reply) in waiters.drain() {
+            // 断开前已读到的通知还在队列里，合成的 503 也要排在它们之后，否则轮次会先以错误收尾，
+            // 随后才处理的文字帧落成已结束轮次之后的新消息。此处各路由发送端仍存活，屏障帧排在已入队帧之后。
+            let order = r.issue_barrier_for(reply.ordered_legacy, reply.ordered_session.as_deref());
+            let _ = reply
+                .tx
+                .send((Err(ApiError::new(503, detail.clone()).into()), order));
+        }
+        // 标记路由已关闭并释放所有会话路由发送端，防止迟到的 attach_session 形成强引用环。
+        r.closed = true;
+        r.legacy = None;
+        r.by_session.clear();
+        r.early.clear();
+        r.request_owners.clear();
+        r.elicitations_by_session.clear();
+        r.legacy_elicitations.clear();
+    }
+}
+
+fn append_non_json_stdout(buf: &mut Vec<u8>, line: &[u8]) {
+    if buf.len() < NON_JSON_STDOUT_LIMIT {
+        let room = NON_JSON_STDOUT_LIMIT - buf.len();
+        buf.extend_from_slice(&line[..line.len().min(room)]);
+    }
+}
+
 impl AcpClient {
     /// 启动支持按 `sessionId` 多路复用的共享 `agy acp` 进程（供 `AcpPool` 分组复用）。
     /// - 本机 Windows 实例通过 `os_pid()` 与 `RmGetList` 协同做 PID 级精准外部占用豁免；
@@ -840,19 +1400,7 @@ impl AcpClient {
         wsl_identity: Option<WslHostIdentity>,
         legacy_mode: bool,
     ) -> anyhow::Result<(Arc<Self>, Option<AcpChannels>)> {
-        // 更新进行中替换 agy 的瞬间，可执行文件路径可能短暂不存在或被占用，启动会失败：只在更新进行中、
-        // 且只对启动失败重试几次（每次 1 秒），不让用户因此看到一次失败的会话启动；没有更新时一次失败就如实返回。
-        let mut attempts = 0u8;
-        let mut child = loop {
-            match command.spawn() {
-                Ok(child) => break child,
-                Err(_) if attempts < 3 && lease.as_ref().is_some_and(|l| l.update_in_flight()) => {
-                    attempts += 1;
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                }
-                Err(error) => return Err(error).context("无法启动 Antigravity ACP CLI"),
-            }
-        };
+        let mut child = spawn_child_with_update_retry(&mut command, lease.as_ref()).await?;
         let os_pid = child.id();
         let tree = Arc::new(ProcessTree::attach(&child));
         let stdin = child.stdin.take().context("Antigravity ACP stdin 不可用")?;
@@ -877,467 +1425,27 @@ impl AcpClient {
         let activity_ms = Arc::new(AtomicU64::new(crate::now_ms()));
         let order = Arc::new(OrderBarriers::default());
 
-        let mut router_state = SessionRouter::default();
-        let legacy_channels = if legacy_mode {
-            let (update_tx, update_rx) = mpsc::unbounded_channel();
-            let (request_tx, request_rx) = mpsc::unbounded_channel();
-            router_state.legacy = Some(SessionRoute {
-                token: 0,
-                updates: update_tx,
-                requests: request_tx,
-                order: order.clone(),
-                last_activity_ms: activity_ms.clone(),
-            });
-            Some(AcpChannels {
-                updates: update_rx,
-                requests: request_rx,
-            })
-        } else {
-            None
-        };
-        let router = Arc::new(std::sync::Mutex::new(router_state));
+        let (router, legacy_channels) = build_initial_router(legacy_mode, &order, &activity_ms);
 
-        let stderr_raw_sink = stderr_raw.clone();
         let login_email = Arc::new(Mutex::new(None));
-        let login = login_email.clone();
-        tokio::spawn(async move {
-            // 按原始字节块连续读取并有界累积 8 KiB `stderr_raw`，杜绝 `read_until(b'\n')` 劈开 UTF-16LE 的 `\n\0` 字符导致乱码；
-            // 超出 8 KiB 上限后仍持续排空管道直到 EOF，防止子进程因 stderr 缓冲区写满而阻塞。
-            let mut stderr = stderr;
-            let mut chunk = [0u8; 1024];
-            let mut found_email = false;
-            loop {
-                let Ok(size) = stderr.read(&mut chunk).await else {
-                    break;
-                };
-                if size == 0 {
-                    break;
-                }
-                let snapshot = {
-                    let mut raw = stderr_raw_sink.lock().await;
-                    let room = STDERR_TAIL_LIMIT.saturating_sub(raw.len());
-                    if room > 0 {
-                        raw.extend_from_slice(&chunk[..size.min(room)]);
-                        (!found_email).then(|| raw.clone())
-                    } else {
-                        None
-                    }
-                };
-                // 只取本连接官方 CLI 的成功登录展示行；基于完整累积的 `stderr_raw` 统一解码，不解析 Token、认证链接或完整日志。
-                if let Some(raw_bytes) = snapshot {
-                    let decoded = super::wsl_lifecycle::decode_wsl_output(&raw_bytes);
-                    if let Some(email) = decoded
-                        .lines()
-                        .find_map(super::quota_identity::authenticated_email)
-                    {
-                        *login.lock().await = Some(email);
-                        found_email = true;
-                    }
-                }
-            }
-        });
+        spawn_stderr_reader(stderr, stderr_raw.clone(), login_email.clone());
 
-        let read_activity = activity_ms.clone();
-        let read_pending = pending.clone();
-        let read_live = live.clone();
-        let read_closing_managed = closing_managed.clone();
-        let read_stderr_raw = stderr_raw.clone();
-        let read_wsl_identity = wsl_identity.clone();
-        let read_router = router.clone();
-        let read_exited_tx = exited_tx.clone();
         // 使用 Weak 引用传入读帧任务，绝不延长 ProcessTree（Windows KILL_ON_JOB_CLOSE）与 Child（kill_on_drop）的生命周期，
         // 确保外层 AcpClient 在中止/取消路径被直接丢弃时仍能触发收尾。
-        let read_tree = Arc::downgrade(&tree);
-        let read_child = Arc::downgrade(&child);
-        tokio::spawn(async move {
-            let lease_guard = lease;
-            let mut reader = BufReader::new(stdout);
-            let mut line = Vec::new();
-            // 有界累积非 JSON 的原始 stdout 字节：完整保留 UTF-16LE 的 2 字节对齐（避免 read_until(b'\n') 切开 `\n\0`），
-            // 供进程异常退出时精准提取 `wsl.exe` 写往 stdout 的 `Wsl/Service/WSAENOBUFS` 等系统级报错（AGY-012）。
-            let mut non_json_stdout_raw = Vec::<u8>::new();
-            let mut received_json_frame = false;
-            let mut wsl_success_recorded = false;
-            let (reason, terminate_orphan) = loop {
-                line.clear();
-                let read = (&mut reader)
-                    .take((MAX_FRAME_BYTES + 1) as u64)
-                    .read_until(b'\n', &mut line)
-                    .await;
-                let size = match read {
-                    Ok(0) => break (String::from("Antigravity ACP 进程已退出"), false),
-                    Ok(size) => size,
-                    Err(error) => break (format!("读取 Antigravity ACP 输出失败：{error}"), true),
-                };
-                if size > MAX_FRAME_BYTES {
-                    break (String::from("Antigravity ACP 输出帧超过 48 MiB 上限"), true);
-                }
-                let text = String::from_utf8_lossy(&line);
-                let trimmed = text.trim();
-                if trimmed.is_empty() {
-                    if !received_json_frame && non_json_stdout_raw.len() < NON_JSON_STDOUT_LIMIT {
-                        let room = NON_JSON_STDOUT_LIMIT - non_json_stdout_raw.len();
-                        non_json_stdout_raw.extend_from_slice(&line[..line.len().min(room)]);
-                    }
-                    continue;
-                }
-                let now_ms = crate::now_ms();
-                read_activity.store(now_ms, Ordering::Relaxed);
-                if trimmed.starts_with(ANTIGRAVITY_AUTH_STDOUT_PREFIX) {
-                    // 未登录环境下 agy acp 收到 authenticate 会打印 OAuth 链接并阻塞等待浏览器回调；
-                    // Elves 不在后台探测或普通请求中无限阻塞，立即按 424（backendAuthRequired）返回登录指引。
-                    let mut waiters = read_pending.lock().unwrap_or_else(|e| e.into_inner());
-                    let r = read_router.lock().unwrap_or_else(|e| e.into_inner());
-                    for (_, reply) in waiters.drain() {
-                        // 合成的失败回包同样要排在已入队的通知之后：此前读到的文字帧可能还在队列里，
-                        // 请求方若先收尾轮次，这些帧会落到已结束的轮次之后。
-                        let order = r.issue_barrier_for(
-                            reply.ordered_legacy,
-                            reply.ordered_session.as_deref(),
-                        );
-                        let _ = reply.tx.send((Err(ApiError::backend_auth_required(
-                            "Antigravity 实例尚未登录，请先在目标环境执行 `agy` 或 `agy acp --login` 完成登录后重试",
-                        )
-                        .into()), order));
-                    }
-                    drop(r);
-                    drop(waiters);
-                    break (
-                        String::from("Antigravity 实例尚未登录，已停止等待交互式 OAuth"),
-                        true,
-                    );
-                }
-                let Ok(frame) = serde_json::from_str::<Value>(trimmed) else {
-                    if non_json_stdout_raw.len() < NON_JSON_STDOUT_LIMIT {
-                        let room = NON_JSON_STDOUT_LIMIT - non_json_stdout_raw.len();
-                        non_json_stdout_raw.extend_from_slice(&line[..line.len().min(room)]);
-                    }
-                    continue;
-                };
-                received_json_frame = true;
-                if !wsl_success_recorded && let Some(ref wsl) = read_wsl_identity {
-                    super::wsl_lifecycle::record_wsl_success(&wsl.distribution);
-                    wsl_success_recorded = true;
-                }
-                let has_method = frame.get("method").and_then(Value::as_str).is_some();
-                let has_id = frame.get("id").is_some_and(|id| !id.is_null());
-                if frame["method"] == "$/cancel_request" {
-                    if let Some(id) = frame["params"].get("requestId").filter(|id| !id.is_null()) {
-                        let req = AcpIncomingRequest {
-                            id: id.clone(),
-                            method: "$/cancel_request".into(),
-                            params: frame["params"].clone(),
-                        };
-                        let id_key = id.to_string();
-                        let mut r = read_router.lock().unwrap_or_else(|e| e.into_inner());
-                        if let Some(route) = &r.legacy {
-                            // 取消与请求走同一有序通道，不能先处理取消、再迟到登记已失效的表单。
-                            let _ = route.requests.send(OrderedRequest {
-                                request: req,
-                                order: None,
-                            });
-                        } else {
-                            let target_sid = frame["params"]
-                                .get("sessionId")
-                                .and_then(Value::as_str)
-                                .filter(|s| !s.is_empty())
-                                .map(str::to_owned)
-                                .or_else(|| r.request_owners.get(&id_key).cloned());
-                            if let Some(sid) = target_sid {
-                                if let Some(route) = r.by_session.get(&sid) {
-                                    route.last_activity_ms.store(now_ms, Ordering::Relaxed);
-                                    let _ = route.requests.send(OrderedRequest {
-                                        request: req,
-                                        order: None,
-                                    });
-                                } else {
-                                    r.push_early(&sid, EarlyFrame::Request(req));
-                                }
-                            } else {
-                                // 未带 sessionId 且未命中反查表时，向当前所有已挂载会话投递以防遗漏取消。
-                                for route in r.by_session.values() {
-                                    let _ = route.requests.send(OrderedRequest {
-                                        request: req.clone(),
-                                        order: None,
-                                    });
-                                }
-                            }
-                        }
-                    }
-                } else if has_method && has_id {
-                    let method = frame["method"].as_str().unwrap_or_default().to_owned();
-                    let params = frame.get("params").cloned().unwrap_or(Value::Null);
-                    let sid = params
-                        .get("sessionId")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_owned);
-                    let id_key = frame["id"].to_string();
-                    let mut r = read_router.lock().unwrap_or_else(|e| e.into_inner());
-                    if method == "elicitation/create"
-                        && !r.record_elicitation(sid.as_deref(), id_key.clone())
-                    {
-                        // 重放可能排在业务答复之后才被消费，收帧处就去重，避免已答问题再次登记。
-                        continue;
-                    }
-                    let req = AcpIncomingRequest {
-                        id: frame["id"].clone(),
-                        method,
-                        params,
-                    };
-                    if let Some(route) = &r.legacy {
-                        // 屏障帧先进通知队列，再交付请求：请求消费者等通知泵处理完排在它之前的通知再登记，
-                        // 审批/问答卡就不会早于它所属的工具卡出现；通知泵本身从不等待请求。
-                        let order = enqueue_order_marker(&route.order, &route.updates);
-                        let _ = route.requests.send(OrderedRequest {
-                            request: req,
-                            order,
-                        });
-                    } else if let Some(sid) = sid {
-                        r.request_owners.insert(id_key, sid.clone());
-                        if let Some(route) = r.by_session.get(&sid) {
-                            route.last_activity_ms.store(now_ms, Ordering::Relaxed);
-                            let order = enqueue_order_marker(&route.order, &route.updates);
-                            let _ = route.requests.send(OrderedRequest {
-                                request: req,
-                                order,
-                            });
-                        } else {
-                            r.push_early(&sid, EarlyFrame::Request(req));
-                        }
-                    }
-                } else if has_method {
-                    // Agent 发来的同名帧不是屏障，丢弃，避免它按可猜的编号提前放行真正的屏障。
-                    if !super::order_barrier::is_barrier_method(&frame) {
-                        let mut r = read_router.lock().unwrap_or_else(|e| e.into_inner());
-                        if let Some(route) = &r.legacy {
-                            let _ = route.updates.send(frame);
-                        } else if let Some(sid) = frame
-                            .get("params")
-                            .and_then(|p| p.get("sessionId"))
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.is_empty())
-                        {
-                            if let Some(route) = r.by_session.get(sid) {
-                                route.last_activity_ms.store(now_ms, Ordering::Relaxed);
-                                let _ = route.updates.send(frame);
-                            } else {
-                                let sid_owned = sid.to_owned();
-                                r.push_early(&sid_owned, EarlyFrame::Update(frame));
-                            }
-                        }
-                    }
-                } else if has_id
-                    && let Some(id) = frame["id"].as_u64()
-                    && let Some(reply) = read_pending
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .remove(&id)
-                {
-                    // 用户要求（AGY-009）同一条原生回复不得被拆成两条消息：`session/prompt` 的回执与通知帧走不同通道，
-                    // 先在所属会话的通知队列里追加屏障帧，再把结果连同等待句柄交给请求方；请求方等通知泵追上后才返回，
-                    // 轮次收尾因此不会先于回执之前到达的最后几个文字片段。
-                    let order = {
-                        let r = read_router.lock().unwrap_or_else(|e| e.into_inner());
-                        if let Some(sid) = reply.ordered_session.as_deref() {
-                            r.touch_session(sid, now_ms);
-                        }
-                        r.issue_barrier_for(reply.ordered_legacy, reply.ordered_session.as_deref())
-                    };
-                    let result = if let Some(error) = frame.get("error").filter(|v| !v.is_null()) {
-                        let code = error["code"].as_i64().unwrap_or(-32603);
-                        let msg = error["message"].as_str().unwrap_or("ACP 请求失败");
-                        Err(map_acp_rpc_error(code, msg, error.get("data")))
-                    } else {
-                        Ok(frame.get("result").cloned().unwrap_or(Value::Null))
-                    };
-                    let _ = reply.tx.send((result, order));
-                }
-            };
-            let managed_close = read_closing_managed.load(Ordering::Acquire);
-            let mut exit_code: Option<i32> = None;
-            if terminate_orphan {
-                // 超大帧、读错或未登录主动中断收帧时先持锁终止并等待原生子进程彻底退出，再将 live 置 false：
-                // 既避免 is_live()==false 后活进程滞留自锁，也防止并发 close/close_gracefully 看到 None 提前释放关闭租约。
-                // WSL 实例坚持先 Linux 优雅收敛、后 Windows ProcessTree 兜底（AGY-012）。
-                if let Some(ref wsl) = read_wsl_identity {
-                    super::wsl_lifecycle::terminate_wsl_processes_by_env(
-                        &wsl.distribution,
-                        &wsl.user,
-                        ELVES_ACP_CONN_ID_ENV,
-                        &wsl.conn_id,
-                    )
-                    .await;
-                    if let Some(child_lock) = read_child.upgrade() {
-                        let mut slot = child_lock.lock().await;
-                        if let Some(c) = slot.as_mut() {
-                            match tokio::time::timeout(Duration::from_millis(1500), c.wait()).await
-                            {
-                                Ok(Ok(status)) => exit_code = status.code(),
-                                _ => {
-                                    if let Some(tree) = read_tree.upgrade() {
-                                        tree.terminate();
-                                    }
-                                    let _ = c.start_kill();
-                                    if let Ok(Ok(status)) =
-                                        tokio::time::timeout(Duration::from_secs(2), c.wait()).await
-                                    {
-                                        exit_code = status.code();
-                                    }
-                                }
-                            }
-                        }
-                        slot.take();
-                    }
-                } else {
-                    if let Some(tree) = read_tree.upgrade() {
-                        tree.terminate();
-                    }
-                    if let Some(child_lock) = read_child.upgrade() {
-                        let mut slot = child_lock.lock().await;
-                        if let Some(c) = slot.as_mut() {
-                            let _ = c.start_kill();
-                            if let Ok(Ok(status)) =
-                                tokio::time::timeout(Duration::from_secs(3), c.wait()).await
-                            {
-                                exit_code = status.code();
-                            }
-                        }
-                        slot.take();
-                    }
-                }
-            } else if !managed_close {
-                // 共享或独立进程意外崩溃（stdout EOF）且并非由外部 close_gracefully 接管：
-                // 确认根进程退出并清理整棵 ProcessTree，WSL 实例在持 child 锁期间完成 Linux 侧收敛后再 `slot.take()`，
-                // 避免并发 `AcpClient::drop` 见 `slot == None` 提前释放 ProcessTree。
-                if let Some(child_lock) = read_child.upgrade() {
-                    let mut slot = child_lock.lock().await;
-                    let mut wsl_cleaned = false;
-                    if let Some(c) = slot.as_mut() {
-                        match tokio::time::timeout(Duration::from_secs(2), c.wait()).await {
-                            Ok(Ok(status)) => exit_code = status.code(),
-                            _ => {
-                                if let Some(ref wsl) = read_wsl_identity {
-                                    super::wsl_lifecycle::terminate_wsl_processes_by_env(
-                                        &wsl.distribution,
-                                        &wsl.user,
-                                        ELVES_ACP_CONN_ID_ENV,
-                                        &wsl.conn_id,
-                                    )
-                                    .await;
-                                    wsl_cleaned = true;
-                                }
-                                if tokio::time::timeout(Duration::from_millis(1500), c.wait())
-                                    .await
-                                    .is_err()
-                                {
-                                    let _ = c.start_kill();
-                                    let _ = tokio::time::timeout(Duration::from_secs(2), c.wait())
-                                        .await;
-                                }
-                            }
-                        }
-                    }
-                    if !wsl_cleaned && let Some(ref wsl) = read_wsl_identity {
-                        super::wsl_lifecycle::terminate_wsl_processes_by_env(
-                            &wsl.distribution,
-                            &wsl.user,
-                            ELVES_ACP_CONN_ID_ENV,
-                            &wsl.conn_id,
-                        )
-                        .await;
-                    }
-                    slot.take();
-                } else if let Some(ref wsl) = read_wsl_identity {
-                    super::wsl_lifecycle::terminate_wsl_processes_by_env(
-                        &wsl.distribution,
-                        &wsl.user,
-                        ELVES_ACP_CONN_ID_ENV,
-                        &wsl.conn_id,
-                    )
-                    .await;
-                }
-                if read_wsl_identity.is_none()
-                    && let Some(tree) = read_tree.upgrade()
-                {
-                    tree.terminate();
-                }
-            }
-            read_live.store(false, Ordering::Release);
-            let stderr_bytes = read_stderr_raw.lock().await.clone();
-            let tail = super::wsl_lifecycle::decode_wsl_output(&stderr_bytes);
-            let wsl_sys_err =
-                super::wsl_lifecycle::extract_wsl_system_error(&non_json_stdout_raw, &stderr_bytes);
-            // 仅在非主动管理关闭且进程属于异常退出（未收到 JSON 帧或非 0 退出码）时才记录 WSL 发行版退避，
-            // 杜绝正常关闭会话或正常 0 退出时被普通 stderr 日志误打入 30s-300s 退避。
-            let managed_close = managed_close || read_closing_managed.load(Ordering::Acquire);
-            let abnormal_exit = !received_json_frame || exit_code != Some(0);
-            if let Some(ref wsl) = read_wsl_identity
-                && !managed_close
-                && abnormal_exit
-                && (wsl_sys_err.is_some()
-                    || (!received_json_frame
-                        && super::wsl_lifecycle::is_wsl_service_resource_error(&tail, exit_code)))
-            {
-                let summary = wsl_sys_err
-                    .clone()
-                    .or_else(|| (!tail.is_empty()).then(|| tail.chars().take(240).collect()))
-                    .unwrap_or_else(|| format!("wsl.exe 异常退出（{exit_code:?}）"));
-                super::wsl_lifecycle::record_wsl_system_failure(&wsl.distribution, &summary);
-                let _ = crate::diagnostic_log::append_diagnostic_log(
-                    "antigravity.acp_wsl_system_error",
-                    json!({
-                        "distribution": wsl.distribution,
-                        "exitCode": exit_code,
-                        "error": summary,
-                    }),
-                );
-            }
-            let detail = if let Some(wsl_err) = wsl_sys_err {
-                format!("{reason}（{wsl_err}）")
-            } else if !tail.is_empty() {
-                format!("{reason}（{}）", tail.chars().take(240).collect::<String>())
-            } else if !received_json_frame && !non_json_stdout_raw.is_empty() {
-                let decoded = super::wsl_lifecycle::decode_wsl_output(&non_json_stdout_raw);
-                if decoded.is_empty() {
-                    reason
-                } else {
-                    format!(
-                        "{reason}（{}）",
-                        decoded.chars().take(240).collect::<String>()
-                    )
-                }
-            } else {
-                reason
-            };
-            {
-                let mut waiters = read_pending.lock().unwrap_or_else(|e| e.into_inner());
-                let mut r = read_router.lock().unwrap_or_else(|e| e.into_inner());
-                for (_, reply) in waiters.drain() {
-                    // 断开前已读到的通知还在队列里，合成的 503 也要排在它们之后，否则轮次会先以错误收尾，
-                    // 随后才处理的文字帧落成已结束轮次之后的新消息。此处各路由发送端仍存活，屏障帧排在已入队帧之后。
-                    let order =
-                        r.issue_barrier_for(reply.ordered_legacy, reply.ordered_session.as_deref());
-                    let _ = reply
-                        .tx
-                        .send((Err(ApiError::new(503, detail.clone()).into()), order));
-                }
-                // 标记路由已关闭并释放所有会话路由发送端，防止迟到的 attach_session 形成强引用环。
-                r.closed = true;
-                r.legacy = None;
-                r.by_session.clear();
-                r.early.clear();
-                r.request_owners.clear();
-                r.elicitations_by_session.clear();
-                r.legacy_elicitations.clear();
-            }
-            drop(lease_guard);
-            // 若由外部 close_gracefully / close_idle_for_deletion 接管，则等其完成 child.wait() + tree.terminate()
-            // 后再发 exited_tx = true，保证 `has_exited() == true` 严格代表 OS 句柄已 100% 释放。
-            if !read_closing_managed.load(Ordering::Acquire) {
-                let _ = read_exited_tx.send(true);
-            }
-        });
+        let read_ctx = AcpReadLoopContext {
+            activity_ms: activity_ms.clone(),
+            pending: pending.clone(),
+            live: live.clone(),
+            closing_managed: closing_managed.clone(),
+            stderr_raw: stderr_raw.clone(),
+            wsl_identity: wsl_identity.clone(),
+            router: router.clone(),
+            exited_tx: exited_tx.clone(),
+            tree: Arc::downgrade(&tree),
+            child: Arc::downgrade(&child),
+            lease,
+        };
+        tokio::spawn(read_ctx.run(stdout));
 
         Ok((
             Arc::new(Self {
@@ -1855,6 +1963,7 @@ impl AcpClient {
                         504,
                         format!("Antigravity ACP 请求 {method} 超时{extra}"),
                     )
+                    .with_error_kind(elves_protocol_types::ElvesErrorKind::LocalRpcTimeout)
                     .into());
                 }
             },
@@ -2002,14 +2111,11 @@ impl AcpClient {
         if let Some(append) = system_prompt_append
             .map(str::trim)
             .filter(|s| !s.is_empty())
+            && let Some(params_obj) = params.as_object_mut()
         {
             // 官方 agy acp 1.5.25+ 仅在连接级 session/fork、session/resume、session/load 接受此扩展字段，
             // 且不落盘到 conversations/<id>.db；因此侧边会话每次创建与恢复都必须透传，维持任务边界约束。
-            let meta = params
-                .as_object_mut()
-                .expect("ACP params must be object")
-                .entry("_meta")
-                .or_insert_with(|| json!({}));
+            let meta = params_obj.entry("_meta").or_insert_with(|| json!({}));
             if !meta.is_object() {
                 *meta = json!({});
             }
@@ -2022,14 +2128,12 @@ impl AcpClient {
     }
 
     fn attach_fork_point(params: &mut Value, fork_message_id: Option<&str>) {
-        if let Some(message_id) = fork_message_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(message_id) = fork_message_id.map(str::trim).filter(|s| !s.is_empty())
+            && let Some(params_obj) = params.as_object_mut()
+        {
             // 官方 agy acp 1.5.28+ 在 session/fork 支持 `_meta.jetbrains.air.fork.messageId`（step-<N>），
             // 在包含该消息的轮次之后截断并分叉出独立新会话（不回滚工作区文件）。
-            let meta = params
-                .as_object_mut()
-                .expect("ACP params must be object")
-                .entry("_meta")
-                .or_insert_with(|| json!({}));
+            let meta = params_obj.entry("_meta").or_insert_with(|| json!({}));
             if !meta.is_object() {
                 *meta = json!({});
             }
@@ -2348,57 +2452,30 @@ pub(super) fn needs_login(failure: &anyhow::Error) -> bool {
 /// 供 `runtime_host.rs` 在冷启动握手超时时触发杀旧进程并静默重建重试。
 pub(super) fn is_rpc_timeout(failure: &anyhow::Error) -> bool {
     failure.downcast_ref::<ApiError>().is_some_and(|e| {
-        e.status_code() == 504
-            && e.message.starts_with("Antigravity ACP 请求 ")
-            && e.message.contains(" 超时")
+        e.error_kind() == elves_protocol_types::ElvesErrorKind::LocalRpcTimeout
+            || elves_protocol_types::classify_antigravity_local_timeout(e.status_code(), &e.message)
+                == elves_protocol_types::ElvesErrorKind::LocalRpcTimeout
     })
-}
-
-/// 精确匹配 `conversation not found` / `conversation "<id>" not found` / `conversation '<id>' not found`，
-/// 避免把含 `conversation` 与 `not found` 的普通资源 404（如附件/目录/模型缺失）误判为会话不存在并逐出健康连接。
-fn matches_conversation_not_found_phrase(lower: &str) -> bool {
-    if lower.contains("conversation not found") {
-        return true;
-    }
-    let mut rest = lower;
-    while let Some(pos) = rest.find("conversation ") {
-        let after = &rest[pos + "conversation ".len()..];
-        for quote in ['"', '\''] {
-            if let Some(quoted) = after.strip_prefix(quote)
-                && let Some(end) = quoted.find(quote)
-            {
-                let id = &quoted[..end];
-                if !id.is_empty()
-                    && !id.chars().any(char::is_whitespace)
-                    && quoted[end + 1..].starts_with(" not found")
-                {
-                    return true;
-                }
-            }
-        }
-        rest = after;
-    }
-    false
 }
 
 /// 识别官方 `agy acp` 返回的会话不存在错误（1.5.20/1.5.23 统一使用标准 JSON-RPC `-32002`，旧版可能返回 `trajectory not found`）。
 /// 绝不将上游模型/资源 HTTP 404（如 `-32603` + `statusCode: 404`）或 401 未认证误判为会话不存在，避免误杀健康连接。
 pub(super) fn is_session_not_found(failure: &anyhow::Error) -> bool {
     if let Some(e) = failure.downcast_ref::<AcpRpcFailure>() {
-        return e.api.status_code() == 404
-            && (e.code == -32002
-                || e.native_message
-                    .to_ascii_lowercase()
-                    .contains("trajectory not found"));
+        return e.api.error_kind() == elves_protocol_types::ElvesErrorKind::SessionNotFound
+            || elves_protocol_types::classify_antigravity_acp_error(
+                e.api.status_code(),
+                Some(e.code),
+                &e.native_message,
+            ) == elves_protocol_types::ElvesErrorKind::SessionNotFound;
     }
     failure.downcast_ref::<ApiError>().is_some_and(|e| {
-        if e.status_code() != 404 {
-            return false;
-        }
-        let lower = e.message.to_ascii_lowercase();
-        lower.contains("session not found")
-            || lower.contains("trajectory not found")
-            || matches_conversation_not_found_phrase(&lower)
+        e.error_kind() == elves_protocol_types::ElvesErrorKind::SessionNotFound
+            || elves_protocol_types::classify_antigravity_acp_error(
+                e.status_code(),
+                None,
+                &e.message,
+            ) == elves_protocol_types::ElvesErrorKind::SessionNotFound
     })
 }
 
@@ -2419,12 +2496,16 @@ fn map_acp_api_error(code: i64, upstream_status_code: Option<u16>, message: &str
         return ApiError::new(403, message);
     }
     // agy 1.5.20/1.5.23 对未知 sessionId 及跨应用会话统一返回标准 JSON-RPC -32002（Resource Not Found），
-    // 明确映射为 404，避免回落为模糊的本地 503 兜底或触发无效的 session/load 重试。
-    if code == -32002 || lower.contains("trajectory not found") {
-        return ApiError::new(404, message);
+    // 明确映射为 404 并标注 SessionNotFound，避免回落为模糊的本地 503 兜底或触发无效的 session/load 重试。
+    if elves_protocol_types::classify_antigravity_acp_error(404, Some(code), message)
+        == elves_protocol_types::ElvesErrorKind::SessionNotFound
+    {
+        return ApiError::new(404, message)
+            .with_error_kind(elves_protocol_types::ElvesErrorKind::SessionNotFound);
     }
     if code == -32601 {
-        return ApiError::new(501, message);
+        return ApiError::new(501, message)
+            .with_error_kind(elves_protocol_types::ElvesErrorKind::MethodNotSupported);
     }
     if code == -32602 {
         return ApiError::new(400, message);

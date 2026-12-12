@@ -70,12 +70,16 @@ pub struct DeferredBlobRecord {
 pub struct DeferExtractionResult {
     /// 拆离后的轻量轮次 JSON（可直接序列化落入 `session_turns.payload_json`）。
     pub payload: Value,
-    /// 本次新生成需要入库的压缩 Blob 记录。
+    /// 本次新生成需要入库的压缩 Blob 记录（已存在相同 `blob_id` 时不再压缩也不再加入）。
     pub new_blobs: Vec<DeferredBlobRecord>,
-    /// 本轮当前仍引用的全部 `blob_id`（含本次新拆离与原本保留的存根），用于精确清理孤儿 Blob。
+    /// 本轮当前仍引用的全部 `blob_id`（含本次新拆离、已存在复用与原本保留的存根），用于精确清理孤儿 Blob。
     pub referenced_blob_ids: HashSet<String>,
     /// 本轮是否包含至少一个 `deferOutput` 存根。
     pub has_deferred_output: bool,
+    /// 本次实际调用 gzip 压缩的次数（命中既有 `blob_id` 时跳过压缩，不计入）。
+    pub compression_calls: usize,
+    /// 本次因 `blob_id` 已存在而跳过压缩与写入的 Blob 数量。
+    pub skipped_existing_blobs: usize,
 }
 
 /// 使用 gzip 压缩 UTF-8 文本。
@@ -178,9 +182,170 @@ pub fn extract_and_defer_turn_outputs(
     turn_seq: i64,
     threshold_bytes: usize,
 ) -> anyhow::Result<DeferExtractionResult> {
+    let empty = HashSet::new();
+    extract_and_defer_turn_outputs_with_existing(turn_payload, turn_seq, threshold_bytes, &empty)
+}
+
+/// 扫描单轮 JSON 的 `items` 拆离大输出：若计算出的确定性 `blob_id` 已存在于 `existing_blob_ids`，
+/// 直接生成轻存根并保留活跃引用，跳过 gzip 压缩与写库，避免重复压缩与写放大。
+pub fn extract_and_defer_turn_outputs_with_existing(
+    turn_payload: &Value,
+    turn_seq: i64,
+    threshold_bytes: usize,
+    existing_blob_ids: &HashSet<String>,
+) -> anyhow::Result<DeferExtractionResult> {
+    extract_and_defer_turn_outputs_inner(
+        turn_payload,
+        turn_seq,
+        threshold_bytes,
+        DeferMode::CompressMissing(existing_blob_ids),
+    )
+}
+
+/// 仅将单轮 JSON 中超过阈值的大输出替换为 `deferOutput` 轻存根，不执行任何 gzip 压缩。
+/// 供只读端点与 `/api/read/history` 在镜像落后时从内存主数据直接构建与 SQLite 路径同口径的轻视图。
+pub fn defer_turn_outputs_for_view(
+    turn_payload: &Value,
+    turn_seq: i64,
+    threshold_bytes: usize,
+) -> anyhow::Result<(Value, bool)> {
+    let result = extract_and_defer_turn_outputs_inner(
+        turn_payload,
+        turn_seq,
+        threshold_bytes,
+        DeferMode::StubOnly,
+    )?;
+    Ok((result.payload, result.has_deferred_output))
+}
+
+/// 零克隆判定单轮原始 JSON 是否包含需要拆离的大输出或已有 `deferOutput` 存根（供内存直读 `turnIndex` 使用）。
+pub(crate) fn turn_has_deferred_output(turn_payload: &Value, threshold_bytes: usize) -> bool {
+    let Some(items) = turn_payload.get("items").and_then(Value::as_array) else {
+        return false;
+    };
+    for item in items {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let item_type = obj.get("type").and_then(Value::as_str).unwrap_or_default();
+        for &field in TOP_LEVEL_OUTPUT_FIELDS {
+            if item_type == "userMessage" && field == "content" {
+                continue;
+            }
+            if let Some(slot) = obj.get(field)
+                && value_is_deferred_or_large(slot, threshold_bytes)
+            {
+                return true;
+            }
+        }
+        if let Some(changes) = obj.get("changes").and_then(Value::as_array) {
+            for change in changes {
+                let Some(change_obj) = change.as_object() else {
+                    continue;
+                };
+                for &field in CHANGE_ITEM_OUTPUT_FIELDS {
+                    if let Some(slot) = change_obj.get(field)
+                        && value_is_deferred_or_large(slot, threshold_bytes)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// 在内存原始轮次切片中按确定性 `blob_id` 定位大输出原文（零压缩、自动跳过 `_metricsRetired` 哨兵项），
+/// 供只读端点 `hydrateOutput` 在镜像落后且会话已加载在内存时直接补水。
+pub fn find_deferred_output_in_turns<T: std::borrow::Borrow<Value>>(
+    raw_turns: &[T],
+    blob_id: &str,
+    threshold_bytes: usize,
+) -> Option<String> {
+    if blob_id.trim().is_empty() {
+        return None;
+    }
+    let mut turn_seq = 0i64;
+    for raw_turn_item in raw_turns {
+        let raw_turn = raw_turn_item.borrow();
+        if crate::legacy_import::is_metrics_retired_turn(raw_turn) {
+            continue;
+        }
+        let current_seq = turn_seq;
+        turn_seq += 1;
+        let Some(items) = raw_turn.get("items").and_then(Value::as_array) else {
+            continue;
+        };
+        for (item_idx, item) in items.iter().enumerate() {
+            let Some(obj) = item.as_object() else {
+                continue;
+            };
+            let item_type = obj.get("type").and_then(Value::as_str).unwrap_or_default();
+            let item_id = obj
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("item-{item_idx}"));
+
+            for &field in TOP_LEVEL_OUTPUT_FIELDS {
+                if item_type == "userMessage" && field == "content" {
+                    continue;
+                }
+                if let Some(raw) = obj.get(field).and_then(Value::as_str)
+                    && raw.len() > threshold_bytes
+                    && compute_blob_id(current_seq, &item_id, field, raw) == blob_id
+                {
+                    return Some(raw.to_owned());
+                }
+            }
+
+            if let Some(changes) = obj.get("changes").and_then(Value::as_array) {
+                for (change_idx, change) in changes.iter().enumerate() {
+                    let Some(change_obj) = change.as_object() else {
+                        continue;
+                    };
+                    for &field in CHANGE_ITEM_OUTPUT_FIELDS {
+                        if let Some(raw) = change_obj.get(field).and_then(Value::as_str)
+                            && raw.len() > threshold_bytes
+                        {
+                            let nested_field = format!("changes[{change_idx}].{field}");
+                            if compute_blob_id(current_seq, &item_id, &nested_field, raw) == blob_id
+                            {
+                                return Some(raw.to_owned());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn value_is_deferred_or_large(slot: &Value, threshold_bytes: usize) -> bool {
+    deferred_stub_blob_id(slot).is_some()
+        || slot.as_str().is_some_and(|raw| raw.len() > threshold_bytes)
+}
+
+#[derive(Clone, Copy)]
+enum DeferMode<'a> {
+    CompressMissing(&'a HashSet<String>),
+    StubOnly,
+}
+
+fn extract_and_defer_turn_outputs_inner(
+    turn_payload: &Value,
+    turn_seq: i64,
+    threshold_bytes: usize,
+    mode: DeferMode<'_>,
+) -> anyhow::Result<DeferExtractionResult> {
     let mut light = turn_payload.clone();
     let mut new_blobs = Vec::new();
     let mut referenced_blob_ids = HashSet::new();
+    let mut compression_calls = 0usize;
+    let mut skipped_existing_blobs = 0usize;
 
     if let Some(items) = light.get_mut("items").and_then(Value::as_array_mut) {
         for (item_idx, item) in items.iter_mut().enumerate() {
@@ -211,8 +376,11 @@ pub fn extract_and_defer_turn_outputs(
                         &item_id,
                         field,
                         threshold_bytes,
+                        mode,
                         &mut new_blobs,
                         &mut referenced_blob_ids,
+                        &mut compression_calls,
+                        &mut skipped_existing_blobs,
                     )?;
                 }
             }
@@ -232,8 +400,11 @@ pub fn extract_and_defer_turn_outputs(
                                 &item_id,
                                 &nested_field,
                                 threshold_bytes,
+                                mode,
                                 &mut new_blobs,
                                 &mut referenced_blob_ids,
+                                &mut compression_calls,
+                                &mut skipped_existing_blobs,
                             )?;
                         }
                     }
@@ -248,17 +419,77 @@ pub fn extract_and_defer_turn_outputs(
         new_blobs,
         referenced_blob_ids,
         has_deferred_output,
+        compression_calls,
+        skipped_existing_blobs,
     })
 }
 
+/// 将单轮载荷中的全部 `deferOutput` 存根原位还原为原始字符串（与 `maybe_defer_field` 位置严格对称），
+/// 供写路径或 LRU 驱逐后的会话从 SQLite 主存储重建完整内存轮次时使用。
+pub fn rehydrate_deferred_turn_outputs<F>(
+    turn: &mut Value,
+    resolve: &mut F,
+) -> anyhow::Result<usize>
+where
+    F: FnMut(&str) -> anyhow::Result<Option<String>>,
+{
+    let mut restored = 0usize;
+    let Some(items) = turn.get_mut("items").and_then(Value::as_array_mut) else {
+        return Ok(0);
+    };
+    for item in items.iter_mut() {
+        let Some(obj) = item.as_object_mut() else {
+            continue;
+        };
+        let item_type = obj
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        for &field in TOP_LEVEL_OUTPUT_FIELDS {
+            if item_type == "userMessage" && field == "content" {
+                continue;
+            }
+            if let Some(slot) = obj.get_mut(field)
+                && let Some(blob_id) = deferred_stub_blob_id(slot).map(str::to_owned)
+                && let Some(raw) = resolve(&blob_id)?
+            {
+                *slot = Value::String(raw);
+                restored += 1;
+            }
+        }
+        if let Some(changes) = obj.get_mut("changes").and_then(Value::as_array_mut) {
+            for change in changes.iter_mut() {
+                let Some(change_obj) = change.as_object_mut() else {
+                    continue;
+                };
+                for &field in CHANGE_ITEM_OUTPUT_FIELDS {
+                    if let Some(slot) = change_obj.get_mut(field)
+                        && let Some(blob_id) = deferred_stub_blob_id(slot).map(str::to_owned)
+                        && let Some(raw) = resolve(&blob_id)?
+                    {
+                        *slot = Value::String(raw);
+                        restored += 1;
+                    }
+                }
+            }
+        }
+    }
+    Ok(restored)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn maybe_defer_field(
     slot: &mut Value,
     turn_seq: i64,
     item_id: &str,
     field_name: &str,
     threshold_bytes: usize,
+    mode: DeferMode<'_>,
     new_blobs: &mut Vec<DeferredBlobRecord>,
     referenced_blob_ids: &mut HashSet<String>,
+    compression_calls: &mut usize,
+    skipped_existing_blobs: &mut usize,
 ) -> anyhow::Result<()> {
     if let Some(existing_blob_id) = deferred_stub_blob_id(slot) {
         referenced_blob_ids.insert(existing_blob_id.to_owned());
@@ -273,23 +504,39 @@ fn maybe_defer_field(
 
     let raw_bytes = raw.len();
     let blob_id = compute_blob_id(turn_seq, item_id, field_name, raw);
-    let compressed_blob = compress_utf8(raw)?;
     let stub = DeferredOutputStub {
         deferred: true,
         blob_id: blob_id.clone(),
         byte_len: raw_bytes,
         preview: build_text_preview(raw, DEFAULT_DEFER_PREVIEW_CHARS),
     };
-    *slot = serde_json::to_value(&stub).context("序列化 deferOutput 存根失败")?;
+    let stub_value = serde_json::to_value(&stub).context("序列化 deferOutput 存根失败")?;
     referenced_blob_ids.insert(blob_id.clone());
-    new_blobs.push(DeferredBlobRecord {
-        blob_id,
-        turn_seq,
-        item_id: item_id.to_owned(),
-        field_name: field_name.to_owned(),
-        codec: CODEC_GZIP.to_owned(),
-        raw_bytes,
-        compressed_blob,
-    });
+
+    match mode {
+        DeferMode::StubOnly => {
+            *slot = stub_value;
+        }
+        DeferMode::CompressMissing(existing_blob_ids) => {
+            // ARCH-R01：已存在相同 blob_id 的大输出不再压缩也不再写库，仅替换为轻存根并保留引用。
+            if existing_blob_ids.contains(&blob_id) {
+                *skipped_existing_blobs += 1;
+                *slot = stub_value;
+                return Ok(());
+            }
+            let compressed_blob = compress_utf8(raw)?;
+            *compression_calls += 1;
+            *slot = stub_value;
+            new_blobs.push(DeferredBlobRecord {
+                blob_id,
+                turn_seq,
+                item_id: item_id.to_owned(),
+                field_name: field_name.to_owned(),
+                codec: CODEC_GZIP.to_owned(),
+                raw_bytes,
+                compressed_blob,
+            });
+        }
+    }
     Ok(())
 }

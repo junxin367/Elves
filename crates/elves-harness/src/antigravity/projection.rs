@@ -3,10 +3,141 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use elves_protocol_types::internal_keys::*;
+use elves_protocol_types::{ItemMut, ItemRef, TurnRef};
 use serde_json::{Value, json};
 
 use super::super::ApiError;
 pub(crate) use super::media::PromptCapabilities;
+
+/// Antigravity ACP 原始工具输出内部键（重导出自 `elves_protocol_types::internal_keys`，单源定义）。
+pub(super) use elves_protocol_types::internal_keys::KEY_ACP_RAW_OUTPUT;
+
+fn attach_acp_tool_meta(
+    item: &mut Value,
+    kind: &str,
+    title: &str,
+    raw_input: Value,
+    raw_output: Value,
+) {
+    let mut item_mut = ItemMut::new(item);
+    item_mut.set_acp_kind(kind);
+    item_mut.set_acp_title(title);
+    item_mut.set_acp_raw_input(raw_input);
+    item_mut.set_field(KEY_ACP_RAW_OUTPUT, raw_output);
+}
+
+/// 若工具条目 `contentItems` 恰好为单条非空文本项 `[{"type":"text","text":T}]`，返回该文本引用。
+/// 供 M6 终态 `dynamicToolCall` 去重后，在迟到更新、子代理读取与 `task_notices` 中无损回退读取。
+pub(super) fn single_text_content_item(item: &Value) -> Option<&str> {
+    let items = item.get("contentItems")?.as_array()?;
+    if items.len() != 1 {
+        return None;
+    }
+    let only = &items[0];
+    if only.get("type").and_then(Value::as_str) != Some("text") {
+        return None;
+    }
+    only.get("text")
+        .and_then(Value::as_str)
+        .filter(|text| !text.is_empty())
+}
+
+/// 判断单条 `dynamicToolCall` 是否包含可安全去重的冗余副本（MEM-001 M6）：
+/// 仅当所属轮次与条目均已终结、且 `contentItems` 为唯一非空文本 `T` 时，检查 `_acpRawOutput` 与 `result.text`
+/// 是否与 `T` 逐字一致，避免无变化轮次触发写时复制。
+pub(super) fn turn_has_redundant_settled_dynamic_tool_text(turn: &Value) -> bool {
+    if !matches!(
+        turn.get("status").and_then(Value::as_str),
+        Some("completed" | "failed" | "interrupted")
+    ) {
+        return false;
+    }
+    let Some(items) = turn.get("items").and_then(Value::as_array) else {
+        return false;
+    };
+    items
+        .iter()
+        .any(dynamic_tool_item_has_redundant_settled_text)
+}
+
+fn dynamic_tool_item_has_redundant_settled_text(item: &Value) -> bool {
+    if item.get("type").and_then(Value::as_str) != Some("dynamicToolCall")
+        || !matches!(
+            item.get("status").and_then(Value::as_str),
+            Some("completed" | "failed" | "interrupted")
+        )
+    {
+        return false;
+    }
+    let Some(text) = single_text_content_item(item) else {
+        return false;
+    };
+    let raw_dup = item.get(KEY_ACP_RAW_OUTPUT).is_some_and(|raw| {
+        raw.as_str() == Some(text)
+            || ((raw.is_object() || raw.is_array())
+                && serde_json::to_string_pretty(raw).ok().as_deref() == Some(text))
+    });
+    let result_dup = item
+        .get("result")
+        .and_then(Value::as_object)
+        .is_some_and(|obj| obj.len() == 1 && obj.get("text").and_then(Value::as_str) == Some(text));
+    raw_dup || result_dup
+}
+
+/// MEM-001 M6 终态工具结果去重：对已终结轮次中已终结的 `dynamicToolCall`，
+/// 保留唯一文本真源 `contentItems[0].text`，移除逐字重复的 `_acpRawOutput` 与仅含 `text` 的 `result`。
+/// 返回实际移除的冗余字段总数。
+pub(super) fn dedup_settled_dynamic_tool_calls_in_turn(turn: &mut Value) -> usize {
+    if !matches!(
+        turn.get("status").and_then(Value::as_str),
+        Some("completed" | "failed" | "interrupted")
+    ) {
+        return 0;
+    }
+    let Some(items) = turn.get_mut("items").and_then(Value::as_array_mut) else {
+        return 0;
+    };
+    dedup_settled_dynamic_tool_items(items)
+}
+
+fn dedup_settled_dynamic_tool_items(items: &mut [Value]) -> usize {
+    let mut removed = 0usize;
+    for item in items.iter_mut() {
+        if item.get("type").and_then(Value::as_str) != Some("dynamicToolCall")
+            || !matches!(
+                item.get("status").and_then(Value::as_str),
+                Some("completed" | "failed" | "interrupted")
+            )
+        {
+            continue;
+        }
+        let Some(text) = single_text_content_item(item).map(str::to_owned) else {
+            continue;
+        };
+        let Some(obj) = item.as_object_mut() else {
+            continue;
+        };
+        let raw_dup = obj.get(KEY_ACP_RAW_OUTPUT).is_some_and(|raw| {
+            raw.as_str() == Some(text.as_str())
+                || ((raw.is_object() || raw.is_array())
+                    && serde_json::to_string_pretty(raw).ok().as_deref() == Some(text.as_str()))
+        });
+        if raw_dup && obj.remove(KEY_ACP_RAW_OUTPUT).is_some() {
+            removed += 1;
+        }
+        let result_dup = obj
+            .get("result")
+            .and_then(Value::as_object)
+            .is_some_and(|res| {
+                res.len() == 1 && res.get("text").and_then(Value::as_str) == Some(text.as_str())
+            });
+        if result_dup && obj.remove("result").is_some() {
+            removed += 1;
+        }
+    }
+    removed
+}
 
 /// 归一化 `session/list` 或只读本地索引返回的 cwd：
 /// - 仅在带 `file://`（不区分大小写）或 `/<drive>%3a` / `/<drive>:/` 等 URI 形态时做百分号解码，保证对已归一化路径幂等，不破坏目录名里的字面 `%20` 等片段；
@@ -551,7 +682,7 @@ fn plan_prompt_media<'a>(
         .is_some_and(|s| !s.trim().is_empty());
     let images: Vec<&Value> = payload["images"].as_array().into_iter().flatten().collect();
     let files: Vec<&Value> = payload["files"].as_array().into_iter().flatten().collect();
-    let external_entries: Vec<&Value> = payload["_agyExternalMediaBlocks"]
+    let external_entries: Vec<&Value> = payload[KEY_AGY_EXTERNAL_MEDIA_BLOCKS]
         .as_array()
         .into_iter()
         .flatten()
@@ -658,7 +789,7 @@ pub(crate) fn validate_prompt_inputs_with_caps(
 /// 从 `payload["_agyExternalMediaBlocks"]` 提取回写到 `userMessage["_agyExternalMedia"]` 的轻量元数据，
 /// 使外部音频/视频/PDF 经 `/rewind`（含 `ClearedToNewSession` 换绑）重发后仍可支持再次编辑。
 pub(crate) fn external_media_metadata_from_payload(payload: &Value) -> Vec<Value> {
-    payload["_agyExternalMediaBlocks"]
+    payload[KEY_AGY_EXTERNAL_MEDIA_BLOCKS]
         .as_array()
         .into_iter()
         .flatten()
@@ -714,7 +845,7 @@ pub(crate) fn build_user_message_content(
             }));
         }
     }
-    for entry in payload["_agyExternalMediaBlocks"]
+    for entry in payload[KEY_AGY_EXTERNAL_MEDIA_BLOCKS]
         .as_array()
         .into_iter()
         .flatten()
@@ -897,7 +1028,7 @@ pub(crate) fn apply_session_update(turn: &mut Value, update: &Value, now_ms: u64
         .map(str::trim)
         .filter(|s| !s.is_empty() && s.len() <= 64 && !s.chars().any(char::is_control))
     {
-        turn["_agyForkMessageId"] = json!(mid);
+        turn[KEY_AGY_FORK_MESSAGE_ID] = json!(mid);
     }
     match kind {
         "agent_message_chunk" | "agent_message" => {
@@ -909,7 +1040,7 @@ pub(crate) fn apply_session_update(turn: &mut Value, update: &Value, now_ms: u64
                 // 用户要求所有报错均须独立成行并以独立红色报错行展示，不得拼入上一条助手回复末尾：
                 // 官方 `agy acp`（sendStepUpdatesForGen）会将错误步骤格式化为 `\n⚠ %s\n` 经正文流下发，
                 // 此处先收尾前序进行中正文/思考项，再拆分为独立 error 项（不计入生成速率，回放帧不伪造时间）。
-                let skip_timestamps = turn["_agyReplayedWithoutTimestamps"] == true;
+                let skip_timestamps = TurnRef::new(turn).agy_replayed_without_timestamps();
                 let Some(items) = ensure_items_array(turn) else {
                     return effect;
                 };
@@ -1051,7 +1182,7 @@ pub(crate) fn apply_session_update(turn: &mut Value, update: &Value, now_ms: u64
             let existing = existing_idx.and_then(|idx| items.get(idx)).cloned();
             let prev_subagent_id = existing
                 .as_ref()
-                .and_then(|item| item["_agySubagentNativeId"].as_str())
+                .and_then(|item| ItemRef::new(item).agy_subagent_native_id())
                 .map(str::to_owned);
             let prev_tool_status = existing
                 .as_ref()
@@ -1109,8 +1240,8 @@ pub(crate) fn apply_session_update(turn: &mut Value, update: &Value, now_ms: u64
                 }
             }
             if projected["type"] == "collabAgentToolCall"
-                && projected["_agySubagentNativeId"].is_string()
-                && projected["_agySubagentNativeId"].as_str() != prev_subagent_id.as_deref()
+                && ItemRef::new(&projected).agy_subagent_native_id().is_some()
+                && ItemRef::new(&projected).agy_subagent_native_id() != prev_subagent_id.as_deref()
             {
                 effect.related_threads_changed = true;
             }
@@ -1206,7 +1337,7 @@ pub(crate) fn apply_session_update_in_cooldown(
         .map(str::trim)
         .filter(|s| !s.is_empty() && s.len() <= 64 && !s.chars().any(char::is_control))
     {
-        turn["_agyForkMessageId"] = json!(mid);
+        turn[KEY_AGY_FORK_MESSAGE_ID] = json!(mid);
     }
     match kind {
         "agent_message_chunk" | "agent_message" => {
@@ -1266,10 +1397,7 @@ pub(crate) fn apply_session_update_in_cooldown(
             let Some(items) = ensure_items_array(turn) else {
                 return effect;
             };
-            if let Some(last) = items
-                .last_mut()
-                .filter(|item| item["type"] == "reasoning")
-            {
+            if let Some(last) = items.last_mut().filter(|item| item["type"] == "reasoning") {
                 let mut current = last["content"]
                     .as_array()
                     .and_then(|arr| arr.first())
@@ -1363,7 +1491,7 @@ pub(crate) fn close_in_progress_text_items(items: &mut [Value]) -> Vec<Value> {
 
 pub(crate) fn finalize_turn_items(turn: &mut Value, failed: bool, interrupted: bool, now_ms: u64) {
     crate::generation_metrics::update_turn(turn, |timing| timing.finish());
-    let skip_timestamps = turn["_agyReplayedWithoutTimestamps"] == true;
+    let skip_timestamps = TurnRef::new(turn).agy_replayed_without_timestamps();
     let terminal = if interrupted {
         "interrupted"
     } else if failed {
@@ -1384,9 +1512,9 @@ pub(crate) fn finalize_turn_items(turn: &mut Value, failed: bool, interrupted: b
             // 生命周期独立于父轮结束/失败/中断，不能在父轮收尾时误覆写其状态（真实终态由子转录核对同步）；
             // 尚未建成的调用仍照常收尾。
             if item["type"] == "collabAgentToolCall"
-                && (item["_agySubagentNativeId"].is_string()
+                && (ItemRef::new(item).agy_subagent_native_id().is_some()
                     || item["agentThreadId"].is_string()
-                    || item["_agySpawnAccepted"] == true)
+                    || ItemRef::new(item).agy_spawn_accepted())
             {
                 continue;
             }
@@ -1413,6 +1541,8 @@ pub(crate) fn finalize_turn_items(turn: &mut Value, failed: bool, interrupted: b
                 }
             }
         }
+        // MEM-001 M6：轮次收尾后对已终结 `dynamicToolCall` 移除逐字重复的 `_acpRawOutput` 与 `result.text`。
+        let _ = dedup_settled_dynamic_tool_items(items);
     }
 }
 
@@ -1611,7 +1741,7 @@ fn project_tool_call(
         .filter(|s| !s.is_empty())
         .or_else(|| {
             existing
-                .and_then(|e| e["_acpKind"].as_str())
+                .and_then(|e| ItemRef::new(e).acp_kind())
                 .filter(|s| !s.is_empty())
         })
         .unwrap_or("other");
@@ -1620,7 +1750,7 @@ fn project_tool_call(
         .filter(|s| !s.is_empty())
         .or_else(|| {
             existing
-                .and_then(|e| e["_acpTitle"].as_str())
+                .and_then(|e| ItemRef::new(e).acp_title())
                 .filter(|s| !s.is_empty())
         })
         .unwrap_or("工具调用");
@@ -1634,14 +1764,20 @@ fn project_tool_call(
         update["rawInput"].clone()
     } else {
         existing
-            .and_then(|e| e.get("_acpRawInput").cloned())
+            .and_then(|e| ItemRef::new(e).acp_raw_input().cloned())
             .unwrap_or(Value::Null)
     };
     let raw_output = if !update["rawOutput"].is_null() {
         update["rawOutput"].clone()
     } else {
         existing
-            .and_then(|e| e.get("_acpRawOutput").cloned())
+            .and_then(|e| {
+                e.get(KEY_ACP_RAW_OUTPUT).cloned().or_else(|| {
+                    (e["type"] == "dynamicToolCall")
+                        .then(|| single_text_content_item(e).map(|t| Value::String(t.to_owned())))
+                        .flatten()
+                })
+            })
             .unwrap_or(Value::Null)
     };
     let tool_name = resolve_acp_tool_name(update, existing, kind, title, &raw_input);
@@ -1707,11 +1843,8 @@ fn project_tool_call(
             "aggregatedOutput": output,
             "status": status,
             "startedAtMs": started_at,
-            "_acpKind": kind,
-            "_acpTitle": title,
-            "_acpRawInput": raw_input,
-            "_acpRawOutput": raw_output,
         });
+        attach_acp_tool_meta(&mut item, kind, title, raw_input, raw_output);
         if let Some(code) = exit_code {
             item["exitCode"] = json!(code);
         }
@@ -1733,11 +1866,8 @@ fn project_tool_call(
             "status": status,
             "contentItems": content_items,
             "startedAtMs": started_at,
-            "_acpKind": kind,
-            "_acpTitle": title,
-            "_acpRawInput": raw_input,
-            "_acpRawOutput": raw_output,
         });
+        attach_acp_tool_meta(&mut item, kind, title, raw_input, raw_output);
         if let Some(at) = completed_at {
             item["completedAtMs"] = json!(at);
         }
@@ -1771,13 +1901,10 @@ fn project_tool_call(
             "changes": changes,
             "status": status,
             "startedAtMs": started_at,
-            "_acpKind": kind,
-            "_acpTitle": title,
-            "_acpRawInput": raw_input,
-            "_acpRawOutput": raw_output,
         });
+        attach_acp_tool_meta(&mut item, kind, title, raw_input, raw_output);
         if from_content {
-            item["_acpDiffFromContent"] = json!(true);
+            ItemMut::new(&mut item).set_field(KEY_ACP_DIFF_FROM_CONTENT, json!(true));
         }
         if let Some(at) = completed_at {
             item["completedAtMs"] = json!(at);
@@ -1823,11 +1950,8 @@ fn project_tool_call(
             "arguments": arguments,
             "status": status,
             "startedAtMs": started_at,
-            "_acpKind": kind,
-            "_acpTitle": title,
-            "_acpRawInput": raw_input,
-            "_acpRawOutput": raw_output,
         });
+        attach_acp_tool_meta(&mut item, kind, title, raw_input, raw_output);
         if !content_items.is_empty() || status == "failed" {
             item["result"] = json!({
                 "content": content_items,
@@ -1852,7 +1976,11 @@ fn project_tool_call(
         serde_json::to_string_pretty(&raw_output).unwrap_or_default()
     } else {
         existing
-            .and_then(|e| e["result"]["text"].as_str())
+            .and_then(|e| {
+                e["result"]["text"]
+                    .as_str()
+                    .or_else(|| single_text_content_item(e))
+            })
             .unwrap_or("")
             .to_owned()
     };
@@ -1865,7 +1993,8 @@ fn project_tool_call(
             .filter(|s| !s.is_empty() && *s != "子智能体")
             .map(str::to_owned)
             .unwrap_or_else(|| super::subagents::display_name_from_args(&arguments));
-        let prev_spawn_accepted = existing.is_some_and(|item| item["_agySpawnAccepted"] == true);
+        let prev_spawn_accepted =
+            existing.is_some_and(|item| ItemRef::new(item).agy_spawn_accepted());
         let child_native = super::subagents::extract_created_subagent_id(&result_text)
             .or_else(|| {
                 raw_output
@@ -1883,7 +2012,7 @@ fn project_tool_call(
                     None
                 } else {
                     existing
-                        .and_then(|item| item["_agySubagentNativeId"].as_str())
+                        .and_then(|item| ItemRef::new(item).agy_subagent_native_id())
                         .map(str::to_owned)
                 }
             });
@@ -1906,21 +2035,19 @@ fn project_tool_call(
             "arguments": arguments,
             "status": if display_status == "active" { "inProgress" } else { status },
             "startedAtMs": started_at,
-            "_acpKind": kind,
-            "_acpTitle": title,
-            "_acpRawInput": raw_input,
-            "_acpRawOutput": raw_output,
         });
+        attach_acp_tool_meta(&mut item, kind, title, raw_input, raw_output);
         if spawn_accepted && display_status == "active" {
-            item["_agySpawnAccepted"] = json!(true);
+            let mut item_mut = ItemMut::new(&mut item);
+            item_mut.set_field(KEY_AGY_SPAWN_ACCEPTED, json!(true));
             let spawn_done = existing
-                .and_then(|e| e["_agySpawnCompletedAtMs"].as_u64())
+                .and_then(|e| ItemRef::new(e).agy_spawn_completed_at_ms())
                 .or(completed_at)
                 .unwrap_or(now_ms);
-            item["_agySpawnCompletedAtMs"] = json!(spawn_done);
+            item_mut.set_field(KEY_AGY_SPAWN_COMPLETED_AT_MS, json!(spawn_done));
         }
         if let Some(child) = child_native {
-            item["_agySubagentNativeId"] = json!(child);
+            ItemMut::new(&mut item).set_agy_subagent_native_id(child);
         }
         if !result_text.is_empty() {
             item["result"] = json!({ "text": result_text });
@@ -1945,11 +2072,8 @@ fn project_tool_call(
         "success": status != "failed",
         "contentItems": content_items,
         "startedAtMs": started_at,
-        "_acpKind": kind,
-        "_acpTitle": title,
-        "_acpRawInput": raw_input,
-        "_acpRawOutput": raw_output,
     });
+    attach_acp_tool_meta(&mut item, kind, title, raw_input, raw_output);
     if !result_text.is_empty() {
         item["result"] = json!({ "text": result_text });
     }
@@ -1957,10 +2081,10 @@ fn project_tool_call(
     // 轮次统一收尾生成的 completed 或单纯收到工具参数均不是登记回执。
     if item["tool"] == "schedule"
         && (update["status"] == "completed"
-            || existing.is_some_and(|old| old["_agyTimerAccepted"] == true))
+            || existing.is_some_and(|old| old[KEY_AGY_TIMER_ACCEPTED] == true))
         && !matches!(status, "failed" | "interrupted")
     {
-        item["_agyTimerAccepted"] = json!(true);
+        ItemMut::new(&mut item).set_field(KEY_AGY_TIMER_ACCEPTED, json!(true));
     }
     let prev_confirmed_answers = existing
         .and_then(|prev| prev.get("questionAnswers"))
@@ -1968,9 +2092,9 @@ fn project_tool_call(
         .cloned();
     let effective_ask_question = tool_name == "ask_question" || prev_confirmed_answers.is_some();
     if effective_ask_question {
-        let ask_output_text = raw_output["output"]
+        let ask_output_text = item[KEY_ACP_RAW_OUTPUT]["output"]
             .as_str()
-            .or_else(|| raw_output["text"].as_str())
+            .or_else(|| item[KEY_ACP_RAW_OUTPUT]["text"].as_str())
             .filter(|s| !s.trim().is_empty())
             .unwrap_or(&result_text);
         // 用户要求补齐 Antigravity 问答用户气泡：从原生 ask_question 完成输出解析结构化问答；
@@ -2236,7 +2360,7 @@ fn changes_have_diff(changes: &[Value]) -> bool {
 }
 
 fn existing_changes_from_content(existing: Option<&Value>) -> bool {
-    existing.is_some_and(|item| item["_acpDiffFromContent"] == true)
+    existing.is_some_and(|item| item[KEY_ACP_DIFF_FROM_CONTENT] == true)
 }
 
 fn is_explicit_update_tool(tool_name: &str, raw_input: &Value) -> bool {
@@ -3505,16 +3629,17 @@ pub(crate) fn collect_replay_turns(updates: &[Value], now_ms: u64) -> Vec<Value>
                 content.extend(media_parts);
                 // ACP session/load 回放帧不含原生消息时间戳；标记 _agyReplayedWithoutTimestamps，
                 // 禁止将回放时钟 now_ms 伪造成历史 userMessage/agentMessage 的 sentAtMs。
-                turns.push(json!({
+                let mut turn = json!({
                     "id": turn_id,
                     "status": "completed",
-                    "_agyReplayedWithoutTimestamps": true,
                     "items": [{
                         "id": msg_id,
                         "type": "userMessage",
                         "content": content,
                     }]
-                }));
+                });
+                turn[KEY_AGY_REPLAYED_WITHOUT_TIMESTAMPS] = json!(true);
+                turns.push(turn);
             }
         } else if !turns.is_empty() {
             let last = turns.last_mut().unwrap();
@@ -3536,12 +3661,14 @@ pub(crate) fn collect_replay_turns(updates: &[Value], now_ms: u64) -> Vec<Value>
 
 fn estimate_turn_steps(turn: &Value) -> Option<u64> {
     // 与 Codex/Claude 一致，“步”只取真实模型调用次数，不从工具或正文片段推算。
-    turn["_acpUsage"]["steps"].as_u64()
+    TurnRef::new(turn)
+        .acp_usage()
+        .and_then(|u| u["steps"].as_u64())
 }
 
 /// 计算单会话累计统计指标，完整对齐 Elves 输入区左下 `#session-metrics` 字段契约。
-pub(crate) fn compute_session_metrics(
-    turns: &[Value],
+pub(crate) fn compute_session_metrics<T: std::borrow::Borrow<Value>>(
+    turns: &[T],
     token_usage: &Value,
     fallback_model: &str,
     now_ms: u64,
@@ -3551,8 +3678,8 @@ pub(crate) fn compute_session_metrics(
 
 /// 在 `compute_session_metrics` 基础上支持传入当前活跃的被动唤醒 `(turn_id, started_at_ms)`，
 /// 使被动唤醒期间的 `durationMs` 按本次唤醒墙钟实时推进（与正文活动耗时同口径），避免冻结在唤醒前旧终态。
-pub(crate) fn compute_session_metrics_with_passive(
-    turns: &[Value],
+pub(crate) fn compute_session_metrics_with_passive<T: std::borrow::Borrow<Value>>(
+    turns: &[T],
     token_usage: &Value,
     fallback_model: &str,
     now_ms: u64,
@@ -3567,10 +3694,14 @@ pub(crate) fn compute_session_metrics_with_passive(
     let mut session_billing_parts = Vec::new();
     let mut session_billing_complete = true;
     for turn in turns {
+        let turn = turn.borrow();
         // UI-002：某些轮次有数字不等于覆盖全会话。旧轮缺用量或解析出现缺口时，
         // 保留可确认的本轮明细，但累计不能跳过缺口后继续宣称完整。
-        if turn["_agyUsageIncomplete"] == true
-            || (!turn["_acpUsage"].is_object() && turn["_agyNoModelUsage"] != true)
+        if turn[KEY_AGY_USAGE_INCOMPLETE] == true
+            || (TurnRef::new(turn)
+                .acp_usage()
+                .is_none_or(|u| !u.is_object())
+                && turn[KEY_AGY_NO_MODEL_USAGE] != true)
         {
             cumulative_total = None;
             total_input = None;
@@ -3579,7 +3710,7 @@ pub(crate) fn compute_session_metrics_with_passive(
             total_thought = None;
             session_billing_complete = false;
         }
-        if let Some(u) = turn.get("_acpUsage").filter(|v| v.is_object()) {
+        if let Some(u) = TurnRef::new(turn).acp_usage().filter(|v| v.is_object()) {
             let step_in = super::transcript_metrics::input(u);
             let cached = u["cachedReadTokens"]
                 .as_u64()
@@ -3606,7 +3737,7 @@ pub(crate) fn compute_session_metrics_with_passive(
         }
     }
     // 新轮次只返回已确认的数据；共享前端在尚无本轮实测值时保留上一轮显示及其原 turnId。
-    let Some(turn) = turns.last() else {
+    let Some(turn) = turns.last().map(std::borrow::Borrow::borrow) else {
         return Value::Null;
     };
     let Some(turn_id) = turn["id"].as_str().filter(|s| !s.is_empty()) else {
@@ -3633,7 +3764,7 @@ pub(crate) fn compute_session_metrics_with_passive(
         metrics["steps"] = json!(steps);
     }
 
-    let last_usage = turn.get("_acpUsage").filter(|v| v.is_object());
+    let last_usage = TurnRef::new(turn).acp_usage().filter(|v| v.is_object());
     if let Some(u) = last_usage {
         let turn_cached = u["cachedReadTokens"]
             .as_u64()
@@ -3654,7 +3785,7 @@ pub(crate) fn compute_session_metrics_with_passive(
         .or_else(|| turn["createdAt"].as_u64())
         .filter(|&t| t > 0);
     let historical =
-        turn["_nativeRequestTimestamps"] == true || turn_id.starts_with("agy-local-turn-");
+        turn[KEY_NATIVE_REQUEST_TIMESTAMPS] == true || turn_id.starts_with("agy-local-turn-");
     let first_ms = turn["firstTokenAtMs"]
         .as_u64()
         .filter(|&t| t > 0 && !historical);
@@ -3777,7 +3908,11 @@ pub(crate) fn compute_session_metrics_with_passive(
         let mut book = crate::session_metrics_cost::SessionBill::default();
         let complete = turns
             .iter()
-            .filter_map(|turn| turn.get("_acpUsage").filter(|u| u.is_object()))
+            .filter_map(|turn| {
+                TurnRef::new(turn.borrow())
+                    .acp_usage()
+                    .filter(|u| u.is_object())
+            })
             .all(|u| super::transcript_metrics::add_session_bill(&mut book, u).is_some());
         book.attach(&mut metrics, complete);
     }

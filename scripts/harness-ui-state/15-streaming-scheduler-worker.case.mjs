@@ -414,7 +414,7 @@ test("AGY 分页窗口准入与连续后缀不变量：未加载旧轮次更新�
     async loader => {
       const [
         stateMod, paneRegistry, sessionModel, historyStateMod,
-        historyMod, sessionReaderMod, eventsMod,
+        historyMod, sessionReaderMod, eventsMod, windowedTranscriptMod,
       ] = await Promise.all([
         loader.importModule("core/state.js"),
         loader.importModule("core/pane-registry.js"),
@@ -423,7 +423,9 @@ test("AGY 分页窗口准入与连续后缀不变量：未加载旧轮次更新�
         loader.importModule("features/conversation/history.js"),
         loader.importModule("features/conversation/session-reader.js"),
         loader.importModule("features/conversation/events.js"),
+        loader.importModule("features/conversation/windowed-transcript.js"),
       ]);
+      const windowController = windowedTranscriptMod.createWindowedTranscriptController();
 
       stateMod.setSession({ device: { id: "dev-1" } });
       stateMod.setConnected(true);
@@ -543,11 +545,13 @@ test("AGY 分页窗口准入与连续后缀不变量：未加载旧轮次更新�
             dataController.handleQueueChanged(packet.params);
           }
         },
+        windowController,
         dispose() { dataController.dispose(); },
       };
 
       dataController = sessionReaderMod.createSessionDataController({
         paneId: fgPane.id,
+        windowController,
         paneMode: "main",
         fixedThreadId: null,
         getThreadId: () => paneState.threadId,
@@ -601,7 +605,8 @@ test("AGY 分页窗口准入与连续后缀不变量：未加载旧轮次更新�
         "冷启动尚未收到 turnIds 时，未加载轮次的修补更新事件不得尾插空壳轮次");
 
       // 写入权威全量 turnIds 后，即便收到旧轮次的 item/completed 或带 transcriptEvent 的更新也不得尾插建壳
-      historyStateMod.orderClaudeHistoryTurns(allIds, 1, { pruneNonContiguous: true });
+      historyStateMod.orderClaudeHistoryTurns(allIds, 1);
+      fgPane.windowController.reconcileLiveTail(allIds, fgTurns, { enforceContiguousTail: true });
       assert.equal(historyStateMod.isKnownUnloadedHistoryTurn("agy-turn-2"), true);
       assert.equal(historyStateMod.isKnownUnloadedHistoryTurn("agy-turn-8"), false);
       eventsMod.receive({
@@ -633,7 +638,8 @@ test("AGY 分页窗口准入与连续后缀不变量：未加载旧轮次更新�
       for (let i = 2; i <= 5; i++) {
         fgTurns.set(`agy-turn-${i}`, makeTurn(i, i === 2 ? [subCard("card-2", "Old Reviewer", null)] : []));
       }
-      historyStateMod.orderClaudeHistoryTurns(allIds, 2, { pruneNonContiguous: false });
+      historyStateMod.orderClaudeHistoryTurns(allIds, 2);
+      fgPane.windowController.reconcileLiveTail(allIds, fgTurns, { enforceContiguousTail: false });
       fgPane.syncLiveStore();
       assert.deepEqual([...fgTurns.keys()], allIds.slice(2));
       assert.equal(historyStateMod.isKnownUnloadedHistoryTurn("agy-turn-2"), false);
@@ -663,10 +669,12 @@ test("AGY 分页窗口准入与连续后缀不变量：未加载旧轮次更新�
       fgTurns.set("agy-turn-1", { id: "agy-turn-1", status: "inProgress", items: [subCard("c1", "Ghost 1", "antigravity-agent-parent__c1", "completed", "completed")] });
       fgTurns.set("agy-turn-3", { id: "agy-turn-3", status: "inProgress", items: [subCard("c3", "Ghost 3", "antigravity-agent-parent__c3", "completed", "completed")] });
       fgTurns.set("agy-turn-live", { id: "agy-turn-live", status: "inProgress", items: [{ id: "u-live", type: "userMessage" }] });
-      const ordered = historyStateMod.orderClaudeHistoryTurns(allIds, 3, { pruneNonContiguous: true });
+      const ordered = historyStateMod.orderClaudeHistoryTurns(allIds, 3);
+      fgPane.windowController.reconcileLiveTail(ordered, fgTurns, { enforceContiguousTail: true });
       assert.deepEqual([...fgTurns.keys()], ["agy-turn-6", "agy-turn-7", "agy-turn-8", "agy-turn-9", "agy-turn-live"],
-        "最新页按连续后缀裁剪必须自动清掉空洞之前的孤立旧轮次，同时保留尚未进入权威列表的新实时轮次");
+        "LIVE_TAIL 连续尾窗口收敛必须自动清掉空洞之前的孤立旧轮次，同时保留尚未进入权威列表的新实时轮次");
       assert.equal(historyStateMod.claudeHistoryCursor(ordered), "6");
+      assert.equal(fgPane.windowController.olderCursor, "6");
 
       fgPane.dispose();
     },
@@ -763,7 +771,7 @@ test("切会话响应优化回归：流式 delta 走局部快路径、0ms 立即
   await withHarnessMocks(
     {
       "markdown.js": { clearScrollShrinkBuffer: noop, noteScrollShrinkBaseline: noop, settleScrollAfterContentChange: noop, stripGoalSentinelForDisplay: v => v },
-      "message-actions.js": { renderMessageActions: noop },
+      "features/messages/message-actions.js": { renderMessageActions: noop },
       "background-tasks.js": { visibleTaskTurn: () => false },
       "ui/clipboard.js": { copyText: asyncNoop },
       "ui/dom.js": { $: () => null, element: () => ({}) },
@@ -773,7 +781,7 @@ test("切会话响应优化回归：流式 delta 走局部快路径、0ms 立即
       "ui/state-block.js": { syncExclusiveEmptyStage: noop },
       "core/actions.js": { renderItem: () => ({}), selectThread: asyncNoop },
       "core/pane-registry.js": { getMainConversationPane: () => null, readMainSessionState: () => ({}) },
-      "core/state.js": { busy: false, connected: true, session: null, stopping: false },
+      "core/state.js": { getBusy: () => false, getConnected: () => true, session: null, getStopping: () => false },
       "core/stores.js": { readCache: { get: async () => null }, transcriptCache: { get: () => null } },
       "features/approval-state.js": { blockingRequestState: () => ({ generation: 0 }), replaceBlockingRequests: noop },
       "features/composer/options-state.js": { setSelectedEffort: noop, setSelectedModel: noop },
@@ -879,10 +887,10 @@ test("切会话响应优化回归：流式 delta 走局部快路径、0ms 立即
         updateComposer: () => { timeline.push("updateComposer"); },
       },
       "core/state.js": {
-        connected: true,
-        pageLeaving: false,
+        getConnected: () => true,
+        getPageLeaving: () => false,
         session: { device: { id: "dev-1" }, capabilities: {} },
-        sidebar: { recent: [{ id: "t-target", title: "目标会话", cwd: "/repo", backend: "codex", instanceId: "codex:local" }], pinnedThreads: [], projects: [] },
+        getSidebar: () => ({ recent: [{ id: "t-target", title: "目标会话", cwd: "/repo", backend: "codex", instanceId: "codex:local" }], pinnedThreads: [], projects: [] }),
       },
       "core/stores.js": {
         readCache: { get: () => diskPromise },
@@ -1039,7 +1047,7 @@ test("切会话响应优化回归：流式 delta 走局部快路径、0ms 立即
       "ui/select.js": { setSelectOptions: noop },
       "core/actions.js": { mutate: asyncNoop, reloadThread: asyncNoop, selectThread: asyncNoop },
       "core/pane-registry.js": { getMainConversationPane: () => null, getMainPaneRef: () => null, readMainSessionState: () => ({}) },
-      "core/state.js": { connected: true, pageLeaving: true, session: { device: { id: "dev-1" } }, setSidebar: noop, sidebar: null },
+      "core/state.js": { getConnected: () => true, getPageLeaving: () => true, session: { device: { id: "dev-1" } }, setSidebar: noop, getSidebar: () => null },
       "core/util.js": { randomId: () => "id-1" },
       "features/api.js": { api: () => { sidebarApiCalls++; return Promise.resolve({}); }, promoteReadPriority: noop },
       "features/appearance/theme.js": { appearance: { projectThreadLimit: 5 } },
@@ -1121,9 +1129,9 @@ test("切会话响应优化回归：流式 delta 走局部快路径、0ms 立即
         notifySidePanesVisibilityChanged: noop, readMainSessionState: () => ({}),
       },
       "core/state.js": {
-        connected: true, nativeConnectionVersion: 1, pageLeaving: false,
+        getConnected: () => true, getNativeConnectionVersion: () => 1, getPageLeaving: () => false,
         session: { device: { id: "dev-1" } }, setConnected: noop, setPageLeaving: noop,
-        setSession: noop, setSidebar: noop, setTransportConnected: noop, sidebar: null,
+        setSession: noop, setSidebar: noop, setTransportConnected: noop, getSidebar: () => null,
       },
       "core/stores.js": { recoveryStore: {} },
       "features/approval-deck.js": { cancelAllQuestionAutoAdvance: noop },
@@ -2520,7 +2528,7 @@ test("Antigravity 被动异步唤醒时末轮 completed 轮次可联动运行态
   // 1) finalMessageIndex 与 activityPresentation 行为验证（原生 ESM 加载真实 activity-state.js）
   await withHarnessMocks(
     {
-      "core/state.js": { pageLeaving: false, session: null },
+      "core/state.js": { getPageLeaving: () => false, session: null },
       "format.js": { formatDurationMs: ms => `${Math.max(1, Math.round(ms / 1000))}秒` },
       "markdown.js": { stripGoalSentinelForDisplay: v => v },
       "features/messages/item-presentation.js": { genericToolPresentation: () => ({}), reasoningPreviewText: () => "" },
@@ -2644,7 +2652,7 @@ test("Antigravity 被动异步唤醒时末轮 completed 轮次可联动运行态
   );
   assert.match(
     sidebarListSrc,
-    /\.\.\.\(sidebar\.projects \|\| \[\]\)\.flatMap\(project => project\.threads \|\| \[\]\)/,
+    /\.\.\.\(getSidebar\(\)\.projects \|\| \[\]\)\.flatMap\(project => project\.threads \|\| \[\]\)/,
     "sidebar/list.js 自动已读检查必须同时覆盖项目分组内的会话"
   );
 
@@ -2670,7 +2678,7 @@ test("Antigravity 被动异步唤醒时末轮 completed 轮次可联动运行态
   ];
   await withHarnessMocks(
     {
-      "core/state.js": { sidebar: { recent: mockRows, pinnedThreads: [], projects: [] } },
+      "core/state.js": { getSidebar: () => ({ recent: mockRows, pinnedThreads: [], projects: [] }) },
       "features/session/capabilities.js": { antigravityThreadId: () => false, claudeThreadId: () => false },
     },
     async loader => {
@@ -2729,7 +2737,7 @@ test("Antigravity 被动异步唤醒时末轮 completed 轮次可联动运行态
         resolvePending: asyncNoop, scheduleMessages: noop, selectThread: asyncNoop, updateComposer: noop,
       },
       "core/pane-registry.js": { getMainConversationPane: () => null, readMainSessionState: () => ({}) },
-      "core/state.js": { pageLeaving: false, session: null, sidebar: null },
+      "core/state.js": { getPageLeaving: () => false, session: null, getSidebar: () => null },
       "core/stores.js": { transcriptCache: { remove: noop } },
       "core/util.js": { randomId: () => "id" },
       "features/composer/draft-restore.js": { recoverFailedInput: asyncNoop },

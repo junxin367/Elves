@@ -42,11 +42,12 @@ pub(super) fn accept_live_start(control: &mut Value, event: &Value) -> bool {
     if !control["compactionEvents"].is_array() {
         control["compactionEvents"] = json!([]);
     }
-    let events = control["compactionEvents"].as_array_mut().unwrap();
-    if let Some(existing) = events.iter_mut().find(|e| e["id"] == id) {
-        *existing = event.clone();
-    } else {
-        events.push(event.clone());
+    if let Some(events) = control["compactionEvents"].as_array_mut() {
+        if let Some(existing) = events.iter_mut().find(|e| e["id"] == id) {
+            *existing = event.clone();
+        } else {
+            events.push(event.clone());
+        }
     }
     true
 }
@@ -190,8 +191,11 @@ pub(super) fn project_compactions(
                 continue;
             }
             // 完成边界保留原生统计，但仍落在开始时冻结的消息后；不能因回读到 boundary 改换轮次或位置。
-            if let Some((turn, at)) = existing {
-                item = turns[turn]["items"].as_array_mut().unwrap().remove(at);
+            if let Some((turn, at)) = existing
+                && let Some(prev_items) = turns[turn]["items"].as_array_mut()
+                && at < prev_items.len()
+            {
+                item = prev_items.remove(at);
             }
             set_compaction_anchor(
                 &mut item,
@@ -200,22 +204,29 @@ pub(super) fn project_compactions(
                     .as_str()
                     .is_some_and(|id| ended_anchors.contains(id)),
             );
-            let items = turns[*index]["items"].as_array_mut().unwrap();
-            let position = items
-                .iter()
-                .position(|item| item["id"] == after.as_str())
-                .map_or(items.len(), |position| position + 1);
-            items.insert(position, item);
+            if let Some(items) = turns[*index]["items"].as_array_mut() {
+                let position = items
+                    .iter()
+                    .position(|item| item["id"] == after.as_str())
+                    .map_or(items.len(), |position| position + 1);
+                items.insert(position, item);
+            }
         } else if existing.is_some() {
             // 没有开始锚点的旧历史保留 compact_boundary 的实际顺序，不根据 manual/completed 移到末尾。
             continue;
         } else if event["afterUuid"].is_null() {
             // 无可见消息时，原生已确认的活动单独成行，不伪造用户消息。
-            standalone.push(
-                json!({"id":format!("compact-{}",item["id"].as_str().unwrap()),
-                "_nativeUserId":item["id"],"_nativeDone":true,"status":"completed",
-                "turnStartedAtMs":event["startedAtMs"],"itemsComplete":true,"items":[item]}),
-            );
+            let mut turn = json!({
+                "id": format!("compact-{}", item["id"].as_str().unwrap_or("")),
+                "status": "completed",
+                "turnStartedAtMs": event["startedAtMs"],
+                "itemsComplete": true,
+                "items": [item]
+            });
+            turn[elves_protocol_types::internal_keys::KEY_NATIVE_USER_ID] =
+                turn["items"][0]["id"].clone();
+            elves_protocol_types::TurnMut::new(&mut turn).set_native_done(true);
+            standalone.push(turn);
         }
     }
     for turn in standalone.into_iter().rev() {

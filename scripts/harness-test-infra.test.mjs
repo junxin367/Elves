@@ -17,8 +17,6 @@ import { createHarnessModuleLoader, withHarnessMocks } from "./harness-esm-loade
 import {
   buildSafeErrorMirror,
   exceedsAssertDiffBudget,
-  hasCompleteBipartiteMatch,
-  isDeepLooseEqual,
   isMockDomLike,
   makeMockDomLinksNonEnumerable,
   summarizeSafeAssertValue,
@@ -1239,10 +1237,13 @@ test("harness-test-safety：全量封口 AssertionError / Assert 类 / match / i
   try { await assert.rejects(async () => { throw domTypeErr; }, RangeError); } catch (e) { rejectsFail = e; }
   assert.ok(rejectsFail instanceof assert.AssertionError);
 
-  // 6) loose deepEqual 与 partialDeepStrictEqual 语义保真
+  // 6) loose deepEqual 与 partialDeepStrictEqual 交由 Node 原生判定且在大对象失败时保持有界报错
   const bigBuf = new Uint8Array(300);
-  assert.equal(isDeepLooseEqual({ a: 1, bigBuf }, { a: "1", bigBuf }), true);
   assertLoose.deepEqual({ a: 1, bigBuf }, { a: "1", bigBuf });
+  let looseBigFail = null;
+  try { assertLoose.deepEqual({ a: 1, bigBuf }, { a: 2, bigBuf }); } catch (e) { looseBigFail = e; }
+  assert.ok(looseBigFail instanceof assert.AssertionError);
+  assert.match(looseBigFail.message, /Uint8Array\(300 bytes\) truncated/);
   if (typeof assert.partialDeepStrictEqual === "function") {
     let setDupFail = null;
     try {
@@ -1263,7 +1264,7 @@ test("harness-test-safety：全量封口 AssertionError / Assert 类 / match / i
   assert.ok(performance.now() - t0 < 500, "全量封口与语义保真测试必须在 500ms 内完成");
 });
 
-test("harness-test-safety：拦截 5,000 行 Error.stack 与超长 Error.name，且超大二分图匹配走稀疏缓存不触发巨型分配", () => {
+test("harness-test-safety：拦截 5,000 行 Error.stack 与超长 Error.name", () => {
   // 1) 普通短 Error 保持未超预算，不干扰原生 diff
   assert.equal(exceedsAssertDiffBudget(new Error("plain")), false);
 
@@ -1293,36 +1294,204 @@ test("harness-test-safety：拦截 5,000 行 Error.stack 与超长 Error.name，
   try { assert.equal(bigNameErr, null); } catch (e) { nameAssertErr = e; }
   assert.ok(nameAssertErr instanceof assert.AssertionError);
   assert.match(nameAssertErr.message, /truncated:/);
+});
 
-  // 4) 超大规模二分图匹配（50,000 × 50,000 = 2.5e9 边空间）走稀疏缓存，绝不分配 GB 级稠密 Int8Array
-  const rssBefore = process.memoryUsage().rss;
+test("harness-test-safety（ARCH-R08 门禁）：NaN/-0/Set/Map/原型/Symbol/Date/RegExp/TypedArray/循环引用与 Node 原生判定逐项一致", async () => {
+  const assertLoose = (await import("node:assert")).default;
+  const originals = globalThis[Symbol.for("elves.harness.safeAssertGuard.originals")];
+  assert.ok(originals?.strict && originals?.loose, "应保留安装前捕获的 Node 原生断言函数以便逐项对照");
+
+  const symA = Symbol("symA");
+  const symB = Symbol("symB");
+  const symHidden = Symbol("symHidden");
+  class ProtoA { constructor(v) { this.v = v; } }
+  class ProtoB { constructor(v) { this.v = v; } }
+
+  function makeCycle(tag) {
+    const o = { tag };
+    o.self = o;
+    return o;
+  }
+  function makeMutualCycle(v) {
+    const x = { v };
+    const y = { ref: x };
+    x.other = y;
+    return x;
+  }
+
+  const reLastIdx1 = /abc/g;
+  reLastIdx1.lastIndex = 2;
+  const reLastIdx2 = /abc/g;
+  reLastIdx2.lastIndex = 5;
+
+  const objWithNonEnumSym1 = { k: 1 };
+  Object.defineProperty(objWithNonEnumSym1, symHidden, { value: "a", enumerable: false });
+  const objWithNonEnumSym2 = { k: 1 };
+  Object.defineProperty(objWithNonEnumSym2, symHidden, { value: "b", enumerable: false });
+
+  const dateWithProp1 = Object.assign(new Date(1700000000000), { extra: 1 });
+  const dateWithProp2 = Object.assign(new Date(1700000000000), { extra: "1" });
+
+  // 构造共享大载荷以强制覆盖包装层超预算分支（>256 字节 TypedArray 与 250 节点循环 MockDOM）
+  const sharedBigBuf = new Uint8Array(300).fill(7);
+  const diffBigBuf = new Uint8Array(300).fill(7);
+  diffBigBuf[299] = 8;
+  const { root: domTreeA } = buildCyclicMockDomTree(250);
+  const { root: domTreeB } = buildCyclicMockDomTree(250);
+  domTreeB.children[249].textContent = "mutated-tail";
+
+  const pairs = [
+    // NaN
+    ["NaN vs NaN", NaN, NaN],
+    ["NaN vs 0", NaN, 0],
+    ["obj{NaN} vs obj{NaN}", { x: NaN }, { x: NaN }],
+    // -0 / +0
+    ["+0 vs -0", +0, -0],
+    ["obj{+0} vs obj{-0}", { z: +0 }, { z: -0 }],
+    ["Set(+0) vs Set(-0)", new Set([+0]), new Set([-0])],
+    // 宽松类型转换边界
+    ["1 vs '1'", 1, "1"],
+    ["null vs undefined", null, undefined],
+    ["{a:1} vs {a:'1'}", { a: 1 }, { a: "1" }],
+    // Set / Map
+    ["Set 无序相等", new Set([1, { k: "a" }]), new Set([{ k: "a" }, 1])],
+    ["Set 宽松元素差异", new Set([{ a: 1 }]), new Set([{ a: "1" }])],
+    ["Set 重复匹配陷阱", new Set([{ a: 1, b: 2 }, { c: 3 }]), new Set([{ a: 1 }, { b: 2 }])],
+    ["Map 同键值不同顺序", new Map([["a", 1], [{ k: 2 }, "x"]]), new Map([[{ k: 2 }, "x"], ["a", 1]])],
+    ["Map 宽松值差异", new Map([["a", 1]]), new Map([["a", "1"]])],
+    ["Map NaN 与 -0 键", new Map([[NaN, 1], [+0, 2]]), new Map([[NaN, 1], [-0, 2]])],
+    // 原型差异
+    ["Object.create(null) vs {}", Object.assign(Object.create(null), { a: 1 }), { a: 1 }],
+    ["ProtoA vs ProtoB", new ProtoA(1), new ProtoB(1)],
+    ["ProtoA(1) vs ProtoA('1')", new ProtoA(1), new ProtoA("1")],
+    // Symbol 键
+    ["可枚举 Symbol 键相同", { a: 1, [symA]: 10 }, { a: 1, [symA]: 10 }],
+    ["可枚举 Symbol 键不同值", { a: 1, [symA]: 10 }, { a: 1, [symA]: 20 }],
+    ["可枚举 Symbol 键名不同", { a: 1, [symA]: 10 }, { a: 1, [symB]: 10 }],
+    ["不可枚举 Symbol 键不同", objWithNonEnumSym1, objWithNonEnumSym2],
+    // Date
+    ["Date 相等", new Date(1700000000000), new Date(1700000000000)],
+    ["Date 不等", new Date(1700000000000), new Date(1700000000001)],
+    ["Invalid Date vs Invalid Date", new Date("invalid"), new Date("invalid")],
+    ["Date 挂额外属性宽松差异", dateWithProp1, dateWithProp2],
+    // RegExp
+    ["RegExp 相等", /foo\d+/gi, /foo\d+/gi],
+    ["RegExp flags 不同", /foo/g, /foo/i],
+    ["RegExp lastIndex 不同", reLastIdx1, reLastIdx2],
+    // TypedArray / ArrayBuffer
+    ["Uint8Array vs Int8Array 同字节", new Uint8Array([1, 2, 3]), new Int8Array([1, 2, 3])],
+    ["Uint8Array 同字节", new Uint8Array([1, 2, 3]), new Uint8Array([1, 2, 3])],
+    ["Uint8Array 超预算同字节", sharedBigBuf, new Uint8Array(sharedBigBuf)],
+    ["Uint8Array 超预算尾字节不同", sharedBigBuf, diffBigBuf],
+    ["ArrayBuffer 同字节", new Uint8Array([9, 8]).buffer, new Uint8Array([9, 8]).buffer],
+    // 循环引用（普通 + 超预算大循环对象 + 复合宽松/原型/Symbol 超预算对象）
+    ["循环引用同构", makeCycle("same"), makeCycle("same")],
+    ["循环引用异构", makeCycle("a"), makeCycle("b")],
+    ["互引用循环同构", makeMutualCycle(1), makeMutualCycle(1)],
+    ["互引用循环宽松值差异", makeMutualCycle(1), makeMutualCycle("1")],
+    ["超预算 250 节点循环 DOM 同构", domTreeA, buildCyclicMockDomTree(250).root],
+    ["超预算 250 节点循环 DOM 尾部差异", domTreeA, domTreeB],
+    ["超预算对象+原型差异", Object.assign(new ProtoA(1), { buf: sharedBigBuf }), Object.assign(new ProtoB(1), { buf: sharedBigBuf })],
+    ["超预算对象+Symbol 键差异", { buf: sharedBigBuf, [symA]: 1 }, { buf: sharedBigBuf, [symA]: 2 }],
+    ["超预算对象+NaN/-0 嵌套", { buf: sharedBigBuf, n: NaN, z: +0 }, { buf: sharedBigBuf, n: NaN, z: -0 }],
+  ];
+
+  // 原生参照组通过传入哨兵 Error 跳过 myersDiff，确保超预算对象也可安全直接调用 Node 原生判定
+  const NATIVE_SENTINEL = new Error("__native_parity_sentinel__");
+  const operators = [
+    ["strict.strictEqual", (a, b) => assert.strictEqual(a, b), (a, b) => originals.strict.strictEqual(a, b, NATIVE_SENTINEL)],
+    ["strict.notStrictEqual", (a, b) => assert.notStrictEqual(a, b), (a, b) => originals.strict.notStrictEqual(a, b, NATIVE_SENTINEL)],
+    ["strict.deepStrictEqual", (a, b) => assert.deepStrictEqual(a, b), (a, b) => originals.strict.deepStrictEqual(a, b, NATIVE_SENTINEL)],
+    ["strict.notDeepStrictEqual", (a, b) => assert.notDeepStrictEqual(a, b), (a, b) => originals.strict.notDeepStrictEqual(a, b, NATIVE_SENTINEL)],
+    ["loose.equal", (a, b) => assertLoose.equal(a, b), (a, b) => originals.loose.equal(a, b, "__probe__")],
+    ["loose.notEqual", (a, b) => assertLoose.notEqual(a, b), (a, b) => originals.loose.notEqual(a, b, "__probe__")],
+    ["loose.deepEqual", (a, b) => assertLoose.deepEqual(a, b), (a, b) => originals.loose.deepEqual(a, b, "__probe__")],
+    ["loose.notDeepEqual", (a, b) => assertLoose.notDeepEqual(a, b), (a, b) => originals.loose.notDeepEqual(a, b, "__probe__")],
+  ];
+  if (typeof assert.partialDeepStrictEqual === "function") {
+    operators.push([
+      "strict.partialDeepStrictEqual",
+      (a, b) => assert.partialDeepStrictEqual(a, b),
+      (a, b) => originals.strict.partialDeepStrictEqual(a, b, NATIVE_SENTINEL),
+    ]);
+  }
+
+  function evalPass(fn) {
+    try {
+      fn();
+      return true;
+    } catch (err) {
+      if (err === NATIVE_SENTINEL || err instanceof assert.AssertionError || err instanceof originals.strict.AssertionError || err?.code === "ERR_ASSERTION") {
+        return false;
+      }
+      throw err;
+    }
+  }
+
   const t0 = performance.now();
-  assert.equal(
-    hasCompleteBipartiteMatch(50_000, 50_000, i => [i], (i, j) => i === j),
-    true,
-    "50,000 × 50,000 完美匹配走稀疏缓存必须成功且零 GB 级分配"
+  let checkedCount = 0;
+  for (const [label, a, b] of pairs) {
+    for (const [opName, wrappedFn, nativeFn] of operators) {
+      const wrappedPass = evalPass(() => wrappedFn(a, b));
+      const nativePass = evalPass(() => nativeFn(a, b));
+      assert.equal(
+        wrappedPass,
+        nativePass,
+        `[${opName}] 用例「${label}」包装层判定(${wrappedPass})与 Node 原生(${nativePass})不一致`
+      );
+      checkedCount++;
+    }
+  }
+  assert.ok(checkedCount >= 350, `应覆盖全部对照组合，实际 ${checkedCount}`);
+  assert.ok(performance.now() - t0 < 2000, `全量原生对照测试应在 2s 内完成，实际 ${(performance.now() - t0).toFixed(1)}ms`);
+
+  // 额外在未安装任何包装器的纯净子进程验证普通对照矩阵，排除全局安装污染
+  const { stdout } = await execFileHidden(
+    process.execPath,
+    [
+      "--input-type=module",
+      "-e",
+      `
+      import assertLoose from "node:assert";
+      import assertStrict from "node:assert/strict";
+      const ok = fn => { try { fn(); return true; } catch { return false; } };
+      const sym = Symbol("s");
+      const c1 = { v: 1 }; c1.self = c1;
+      const c2 = { v: 1 }; c2.self = c2;
+      console.log(JSON.stringify({
+        strictNaN: ok(() => assertStrict.strictEqual(NaN, NaN)),
+        strictZero: ok(() => assertStrict.strictEqual(+0, -0)),
+        looseZero: ok(() => assertLoose.deepEqual({ z: +0 }, { z: -0 })),
+        looseProto: ok(() => assertLoose.deepEqual(Object.create(null), {})),
+        strictProto: ok(() => assertStrict.deepStrictEqual(Object.create(null), {})),
+        looseSym: ok(() => assertLoose.deepEqual({ [sym]: 1 }, { [sym]: 2 })),
+        strictSym: ok(() => assertStrict.deepStrictEqual({ [sym]: 1 }, { [sym]: 2 })),
+        looseCycle: ok(() => assertLoose.deepEqual(c1, c2)),
+        strictTyped: ok(() => assertStrict.deepStrictEqual(new Uint8Array([1]), new Int8Array([1]))),
+      }));
+      `,
+    ],
+    { encoding: "utf8" }
   );
-  // 缺失最后一条边（且不提供 fast hint 时仅对末尾做局部失败测试）验证负向路径
-  assert.equal(
-    hasCompleteBipartiteMatch(50_000, 50_000, i => (i < 49_999 ? [i] : null), (i, j) => i < 49_999 && i === j),
-    false,
-    "50,000 × 50,000 存在无解节点时必须准确返回 false"
+  const cleanChild = JSON.parse(stdout.trim());
+  const ok = fn => { try { fn(); return true; } catch { return false; } };
+  const c1 = { v: 1 }; c1.self = c1;
+  const c2 = { v: 1 }; c2.self = c2;
+  assert.deepEqual(
+    {
+      strictNaN: ok(() => assert.strictEqual(NaN, NaN)),
+      strictZero: ok(() => assert.strictEqual(+0, -0)),
+      looseZero: ok(() => assertLoose.deepEqual({ z: +0 }, { z: -0 })),
+      looseProto: ok(() => assertLoose.deepEqual(Object.create(null), {})),
+      strictProto: ok(() => assert.deepStrictEqual(Object.create(null), {})),
+      looseSym: ok(() => assertLoose.deepEqual({ [symA]: 1 }, { [symA]: 2 })),
+      strictSym: ok(() => assert.deepStrictEqual({ [symA]: 1 }, { [symA]: 2 })),
+      looseCycle: ok(() => assertLoose.deepEqual(c1, c2)),
+      strictTyped: ok(() => assert.deepStrictEqual(new Uint8Array([1]), new Int8Array([1]))),
+    },
+    cleanChild,
+    "包装层判定必须与未安装包装器的纯净 Node 子进程完全一致"
   );
-  // 800 × 800 无 fast hint 对角线扫描 320,400 条边（> 250,000 稀疏写入上限），验证停止写入后仍准确计算
-  assert.equal(
-    hasCompleteBipartiteMatch(800, 800, null, (i, j) => i === j),
-    true,
-    "稀疏缓存超过 250,000 条上限后停止写入直接计算仍须准确返回 true"
-  );
-  assert.equal(
-    hasCompleteBipartiteMatch(800, 800, null, (i, j) => i < 799 && i === j),
-    false,
-    "稀疏缓存超过上限后存在无解节点仍须准确返回 false"
-  );
-  const elapsedMs = performance.now() - t0;
-  const rssDeltaMiB = (process.memoryUsage().rss - rssBefore) / 1024 / 1024;
-  assert.ok(elapsedMs < 1000, `超大二分图稀疏匹配应在 1000ms 内完成，实际 ${elapsedMs.toFixed(1)}ms`);
-  assert.ok(rssDeltaMiB < 64, `超大二分图稀疏匹配 RSS 增量不得暴涨，实际 ${rssDeltaMiB.toFixed(1)} MiB`);
 });
 
 test("harness-esm-loader：vendor 有状态第三方库严格按 loader 实例隔离（防跨测试污染）", async () => {

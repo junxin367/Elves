@@ -5,7 +5,7 @@ import { notice } from "../../ui/notice.js";
 import { confirmAction } from "../../ui/dialog.js";
 import { activePopup, closePopup, openPopup, renderPopup } from "../../ui/popup.js";
 import { readMainSessionState } from "../../core/pane-registry.js";
-import { nativeConnectionVersion, pageLeaving, session, sidebar } from "../../core/state.js";
+import { getNativeConnectionVersion, getPageLeaving, session, getSidebar } from "../../core/state.js";
 import { randomId } from "../../core/util.js";
 import { validateRemoteReceipt } from "../../channels.js";
 import { reloadThread } from "../../core/actions.js";
@@ -56,9 +56,9 @@ function selectedOpenInThread(id) {
   // 此时复用侧栏摘要与线程展示缓存保留当前会话元数据，避免按钮闪隐；无可用元数据或确认只读/子代理时再隐藏。
   const cached = typeof currentThreadDisplay === "function" ? currentThreadDisplay() : null;
   const cachedItem = cached?.id === id ? cached : null;
-  const list = typeof sidebar !== "undefined" && sidebar ? [
-    ...(sidebar.recent || []), ...(sidebar.pinnedThreads || []),
-    ...(sidebar.projects || []).flatMap(project => project.threads || [])
+  const list = getSidebar() ? [
+    ...(getSidebar().recent || []), ...(getSidebar().pinnedThreads || []),
+    ...(getSidebar().projects || []).flatMap(project => project.threads || [])
   ] : [];
   const summary = list.find(item => item?.id === id) || null;
   if (!summary && !cachedItem) return null;
@@ -68,7 +68,7 @@ function selectedOpenInThread(id) {
 export function clientOpenInContext() {
   // 顶部入口另要求 Windows 独立客户端；关联阅读页及无会话页面不新增入口。
   // 用户要求会话被其他应用占用并不影响 Open in：占用只让输入区只读，这里不能因此隐藏入口（WSL 项在点击时再按占用状态处理）。
-  if (typeof window.__TAURI__?.core?.invoke !== "function" || pageLeaving || readMainSessionState().creating || !readMainSessionState().selectedId
+  if (typeof window.__TAURI__?.core?.invoke !== "function" || getPageLeaving() || readMainSessionState().creating || !readMainSessionState().selectedId
       || !workspaceOpenInAvailable() || threadReadOnlyApartFromOwnership()
       || relatedSessionView) return null;
   const active = selectedOpenInThread(readMainSessionState().selectedId);
@@ -91,7 +91,7 @@ export function clientOpenInContext() {
   const cwd = active.cwd || "";
   return { scope, threadId: readMainSessionState().selectedId, cwd,
     wslInstance, cliTarget,
-    key: JSON.stringify([scope, readMainSessionState().selectedId, nativeConnectionVersion, cwd,
+    key: JSON.stringify([scope, readMainSessionState().selectedId, getNativeConnectionVersion(), cwd,
       active.backend || "", instanceId, active.wslDistribution || "", active.wslUser || ""]) };
 }
 
@@ -189,7 +189,7 @@ async function sessionOpenDecision(chosen) {
 function recheckOwnershipAfterTerminalOpen(threadId) {
   for (const delay of [2500, 7000])
     setTimeout(() => {
-      if (!pageLeaving && readMainSessionState().selectedId === threadId) void reloadThread().catch(() => {});
+      if (!getPageLeaving() && readMainSessionState().selectedId === threadId) void reloadThread().catch(() => {});
     }, delay);
 }
 
@@ -451,7 +451,7 @@ export function mountWorkspaceOpenIn({ anchor, beforeOpen = () => {} }) {
 
 function sidebarOpenInContext(item) {
   // 与顶部入口一致：被其他应用占用的会话，右键菜单里的“打开方式”同样保留。
-  if (pageLeaving || !item?.id || !workspaceOpenInAvailable()
+  if (getPageLeaving() || !item?.id || !workspaceOpenInAvailable()
       || threadReadOnlyApartFromOwnership(item.id)) return null;
   const scope = privateInputScope(session);
   if (!scope) return null;
@@ -466,7 +466,7 @@ function sidebarOpenInContext(item) {
     : backend === "antigravity" ? "antigravityCli"
     : backend === "codex" ? "codexCli" : null;
   return { scope, threadId: item.id, wslInstance, cliTarget,
-    key: JSON.stringify([scope, item.id, nativeConnectionVersion, item.cwd || "",
+    key: JSON.stringify([scope, item.id, getNativeConnectionVersion(), item.cwd || "",
       item.backend || "", instanceId, item.wslDistribution || "", item.wslUser || ""]) };
 }
 
@@ -475,8 +475,8 @@ export function threadOpenInMenu(item, { isAvailable = () => true } = {}) {
   const context = sidebarOpenInContext(item);
   // 本机“打开方式”跟随被右键的会话；不切换聊天或借用当前选中会话。
   const current = () => isAvailable() ? sidebarOpenInContext([
-    ...(sidebar?.recent || []), ...(sidebar?.pinnedThreads || []),
-    ...(sidebar?.projects || []).flatMap(project => project.threads || [])
+    ...(getSidebar()?.recent || []), ...(getSidebar()?.pinnedThreads || []),
+    ...(getSidebar()?.projects || []).flatMap(project => project.threads || [])
   ].find(value => value.id === item.id)) : null;
   return createWorkspaceOpenInMenu(context, current);
 }
@@ -501,14 +501,14 @@ export function fileOpenInMenu(path, { getItem, getProject } = {}) {
 }
 
 function projectOpenInContext(project) {
-  if (pageLeaving || !project?.id || typeof project.cwd !== "string" || !project.cwd.trim()
+  if (getPageLeaving() || !project?.id || typeof project.cwd !== "string" || !project.cwd.trim()
       || !workspaceOpenInAvailable() || session?.readOnly) return null;
   const scope = privateInputScope(session);
   if (!scope) return null;
   return {
     scope,
     projectId: project.id,
-    key: JSON.stringify([scope, "project", project.id, nativeConnectionVersion, project.cwd]),
+    key: JSON.stringify([scope, "project", project.id, getNativeConnectionVersion(), project.cwd]),
   };
 }
 
@@ -517,7 +517,7 @@ export function projectOpenInExplorer(project) {
   if (!workspaceOpenInAvailable()) return null;
   const context = projectOpenInContext(project);
   const current = () => projectOpenInContext(
-    (sidebar?.projects || []).find(value => value?.id === project?.id)
+    (getSidebar()?.projects || []).find(value => value?.id === project?.id)
   );
   const owns = expected => !!expected && current()?.key === expected.key;
   return {
@@ -547,7 +547,7 @@ function textEditorsCacheKey(context) {
   if (!context?.scope || !context?.path) return "";
   const identity = context.projectId ? `project:${context.projectId}` : (context.threadId || "");
   if (!identity) return "";
-  return JSON.stringify([context.scope, identity, nativeConnectionVersion, context.cwd || ""]);
+  return JSON.stringify([context.scope, identity, getNativeConnectionVersion(), context.cwd || ""]);
 }
 function rememberWorkspaceOpenInTargets(context, result) {
   if (!context?.key || !context?.scope || !result) return;

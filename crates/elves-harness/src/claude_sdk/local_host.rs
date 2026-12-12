@@ -696,7 +696,8 @@ impl HostCore {
                                 {
                                     if let Some(&started_at) = self.task_started_at.get(&task_id) {
                                         obj.insert(
-                                            "_elvesTaskStartedAtMs".to_owned(),
+                                            elves_protocol_types::internal_keys::KEY_ELVES_TASK_STARTED_AT_MS
+                                                .to_owned(),
                                             json!(started_at),
                                         );
                                     }
@@ -727,7 +728,11 @@ impl HostCore {
                             now
                         };
                         if let Some(obj) = frame.as_object_mut() {
-                            obj.insert("_elvesTaskStartedAtMs".to_owned(), json!(started_at));
+                            obj.insert(
+                                elves_protocol_types::internal_keys::KEY_ELVES_TASK_STARTED_AT_MS
+                                    .to_owned(),
+                                json!(started_at),
+                            );
                         }
                         self.started.insert(task_id, frame.clone());
                         while self.task_started_at.len() > MAX_TASK_STARTED_ENTRIES {

@@ -1456,11 +1456,13 @@ fn command_diagnostic(output: &CommandOutput) -> String {
     } else {
         output.stderr.trim()
     };
-    let text = status_without_ansi_styles(text);
-    if text.to_ascii_lowercase().contains("tls handshake timeout") {
+    let diagnostic = status_without_ansi_styles(text);
+    if elves_protocol_types::classify_zrok_diagnostic_output(&diagnostic)
+        == elves_protocol_types::ElvesErrorKind::TlsHandshakeTimeout
+    {
         return "连接 zrok 控制服务超时（TLS handshake timeout），请稍后重试".into();
     }
-    let message = text
+    let message = diagnostic
         .lines()
         .map(str::trim)
         .take_while(|line| !line.starts_with("goroutine ") && !line.starts_with("runtime stack:"))
@@ -1621,14 +1623,14 @@ async fn probe_public_access(origin: &str) -> anyhow::Result<Value> {
         .await
         .context("zrok 公网 HTTPS 连接暂不可用")?;
     let http_status = response.status();
-    let text = bounded_response_text(response).await?;
+    let html_body = bounded_response_text(response).await?;
     anyhow::ensure!(
         http_status == reqwest::StatusCode::OK,
         "zrok 公网入口返回 HTTP {}",
         http_status.as_u16()
     );
     anyhow::ensure!(
-        text.contains("Elves") && text.contains("/app.js"),
+        html_body.contains("Elves") && html_body.contains("/app.js"),
         "zrok 公网入口未返回 Elves 远程网页"
     );
     let protected = client

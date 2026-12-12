@@ -1,6 +1,6 @@
 // 活动分组状态：已渲染活动与计时器、最终消息定位，以及活动摘要更新。
 
-import { pageLeaving, session } from "../../core/state.js";
+import { getPageLeaving, session } from "../../core/state.js";
 import { formatDurationMs } from "../../format.js";
 import { stripGoalSentinelForDisplay } from "../../markdown.js";
 import { genericToolPresentation, reasoningPreviewText } from "./item-presentation.js";
@@ -139,12 +139,12 @@ export function stopActivityTimer({ cancelTransitions = true } = {}) {
   clearInterval(activityTimer); activityTimer = null;
   if (cancelTransitions) {
     // 切到后台保留当前会话时先冲刷挂起尾帧再清定时器；切会话/离开/退出直接取消，避免触碰旧 DOM。
-    const hiddenInSession = typeof document !== "undefined" && document.hidden === true && !pageLeaving && !!session;
+    const hiddenInSession = typeof document !== "undefined" && document.hidden === true && !getPageLeaving() && !!session;
     flushCommandGroupTransitions({ flush: hiddenInSession });
   }
 }
 export function syncActivityTimer() {
-  if (pageLeaving || document.hidden || !session) { stopActivityTimer(); return; }
+  if (getPageLeaving() || document.hidden || !session) { stopActivityTimer(); return; }
   let ticking = false;
   const maps = typeof allActivityMaps === "function" ? allActivityMaps() : [renderedActivities];
   for (const map of maps) {

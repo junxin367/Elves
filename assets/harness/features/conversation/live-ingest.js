@@ -14,6 +14,7 @@ import {
   enrichTurnTranscriptEvents, mergeItemProjection, mergeTranscriptEventEntry
 } from "./transcript-events.js";
 import { reconcileConfirmedInputOrder } from "../queue/sent-display.js";
+import { computeContiguousTailOlderCursor } from "./windowed-transcript.js";
 
 function statusTypeOf(status) {
   const value = status?.status || status;
@@ -338,9 +339,8 @@ export function ingestBackgroundThreadEvent(scope, event, rawParams, {
       const ordered = store.claudeOrder.filter(id => store.turns.has(id)).map(id => [id, store.turns.get(id)]);
       ordered.push(...[...store.turns.entries()].filter(([id]) => !known.has(id)));
       store.turns = new Map(ordered);
-      let first = store.claudeOrder.length;
-      while (first > 0 && store.turns.has(store.claudeOrder[first - 1])) --first;
-      store.historyCursor = first === 0 ? null : String(first);
+      const nextCursor = computeContiguousTailOlderCursor(store.claudeOrder, store.turns);
+      if (nextCursor !== undefined) store.historyCursor = nextCursor;
     }
     store.active = isActiveStatusType(statusTypeOf(store.thread?.status))
       || [...store.turns.values()].some(t => t?.status === "inProgress");

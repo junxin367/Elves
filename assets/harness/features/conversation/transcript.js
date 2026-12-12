@@ -1,7 +1,7 @@
 // 正文暂存与重置：切换会话前记住已渲染的正文，切换后清空消息区状态。
 
 import { getMainConversationPane, readMainComposerState, readMainSessionState } from "../../core/pane-registry.js";
-import { connected, session, sidebar } from "../../core/state.js";
+import { getConnected, session, getSidebar } from "../../core/state.js";
 import { transcriptCache } from "../../core/stores.js";
 import { clearPendingFeedbackTimer } from "../composer/send-state.js";
 import { resetNotifiedPassiveState } from "./event-sync.js";
@@ -78,8 +78,7 @@ if (typeof registerTranscriptPersistCanceler === "function")
 export function rememberTranscript({ retainView = false, retainRelatedParent = false, markFresh = false, finishingHistoryRead = false, deferPersist = false } = {}) {
   const mainPane = typeof getMainConversationPane === "function" ? getMainConversationPane() : null;
   // ARCH-004 Phase 4（P0-1）：分离历史窗口仅包含历史中间片段，严禁覆写 liveStore、transcriptCache 与离线持久化缓存。
-  if (mainPane?.windowController?.mode === WINDOW_MODES.DETACHED
-      || mainPane?.windowController?.shouldAllowPruneNonContiguous?.() === false) {
+  if (mainPane?.windowController?.mode === WINDOW_MODES.DETACHED) {
     return;
   }
   rememberThreadDisplay();
@@ -91,8 +90,8 @@ export function rememberTranscript({ retainView = false, retainRelatedParent = f
   } = mainState;
   if (!session || !selectedId || !historyInitialized || threadDeleted(selectedId)) return;
   const ephemeral = threadEphemeralState(selectedId);
-  const summary = [...(sidebar?.recent || []), ...(sidebar?.pinnedThreads || []),
-    ...(sidebar?.projects || []).flatMap(project => project.threads || [])].find(item => item.id === selectedId);
+  const summary = [...(getSidebar()?.recent || []), ...(getSidebar()?.pinnedThreads || []),
+    ...(getSidebar()?.projects || []).flatMap(project => project.threads || [])].find(item => item.id === selectedId);
   // 补插轮次只用于维持当前视图：缓存只保留已加载轮次和仍未见原生正文的成功投影，不把补出的原生副本写成历史轮次，
   // 避免用户切回会话或重启后，旧消息被当作真实历史插到执行中轮次前后。
   const currentTurns = withSentMessageDisplays().flatMap(turn => {
@@ -159,7 +158,7 @@ export function rememberTranscript({ retainView = false, retainRelatedParent = f
       : false;
     const threadInFlight = !markFresh && readState?.threadInFlight === true;
     const inFlightReload = historyInFlight || threadInFlight;
-    const pendingReload = (typeof connected === "boolean" && !connected)
+    const pendingReload = !getConnected()
       || (typeof transcriptChecking === "boolean" && transcriptChecking)
       || (typeof partialItems !== "undefined" && partialItems.size > 0)
       || (typeof refreshTimer !== "undefined" && refreshTimer != null)

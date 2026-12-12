@@ -218,7 +218,9 @@ impl Antigravity {
         c: &Conversation,
         original: &Value,
     ) -> anyhow::Result<ResolvedExternalMedia> {
-        let Some(media) = original["_agyExternalMedia"].as_array() else {
+        let Some(media) =
+            original[elves_protocol_types::internal_keys::KEY_AGY_EXTERNAL_MEDIA].as_array()
+        else {
             return Ok(ResolvedExternalMedia::default());
         };
         if media.is_empty() {
@@ -1097,7 +1099,7 @@ impl Antigravity {
                         .unwrap_or_else(|e| e.into_inner())
                         .insert(instance.to_owned());
                     if should_spawn {
-                        let service = controller.engines.antigravity.clone();
+                        let service = controller.engines.antigravity().clone();
                         let inst_owned = instance.to_owned();
                         let cfg_owned = config.clone();
                         let ids_owned = ids.to_vec();

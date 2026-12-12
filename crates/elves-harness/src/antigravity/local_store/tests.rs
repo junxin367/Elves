@@ -3383,7 +3383,12 @@ fn agy_014_find_summary_children_supports_over_64_and_reports_limit_truncation()
             touch_summary_child_disk(&gemini_root, "antigravity-cli", &cid);
             conn.execute(
                 "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, '', ?4, 'antigravity-cli')",
-                rusqlite::params![cid, parent_id, format!("WF {i}"), agy_summary_test_ts(i as u64)],
+                rusqlite::params![
+                    cid,
+                    parent_id,
+                    format!("WF {i}"),
+                    agy_summary_test_ts(i as u64)
+                ],
             )
             .unwrap();
         }
@@ -3477,7 +3482,10 @@ fn agy_014_find_summary_children_supports_over_64_and_reports_limit_truncation()
 
         let overflow = find_summary_children_with_limit(&gemini_root, &parent_id, 3);
         assert_eq!(overflow.children.len(), 3);
-        assert!(overflow.incomplete, "第 4 条真实在盘子会话必须触发 incomplete");
+        assert!(
+            overflow.incomplete,
+            "第 4 条真实在盘子会话必须触发 incomplete"
+        );
         let reason = overflow
             .incomplete_reason
             .as_deref()
@@ -3486,7 +3494,11 @@ fn agy_014_find_summary_children_supports_over_64_and_reports_limit_truncation()
             reason.contains("3") && reason.contains("未完整"),
             "原因应包含上限与未完整提示: {reason}"
         );
-        let kept_ids: Vec<&str> = overflow.children.iter().map(|(id, _, _)| id.as_str()).collect();
+        let kept_ids: Vec<&str> = overflow
+            .children
+            .iter()
+            .map(|(id, _, _)| id.as_str())
+            .collect();
         assert_eq!(
             kept_ids,
             vec![c4_newer.as_str(), c3.as_str(), c2.as_str()],
@@ -3534,10 +3546,25 @@ fn agy_014_find_summary_children_supports_over_64_and_reports_limit_truncation()
         // 首行 +08:00 字符串大于 02:00:35Z，在 SQLite DESC 中排最前，但实际 UTC=02:00:09Z 比 c1_tie 旧；
         // 若满额后提前 break，将丢失后续对 c3_top 的时间更新、对 c2_blank 的标题补全与同秒 c0_tie 的确定性置换。
         for (cid, title, ts, owner) in [
-            (&c_tz_older, "Older TZ", "2026-12-12T10:00:09+08:00", "antigravity"),
-            (&c3_top, "Top 3 Updated", "2026-12-12T02:00:35Z", "antigravity-cli"),
+            (
+                &c_tz_older,
+                "Older TZ",
+                "2026-12-12T10:00:09+08:00",
+                "antigravity",
+            ),
+            (
+                &c3_top,
+                "Top 3 Updated",
+                "2026-12-12T02:00:35Z",
+                "antigravity-cli",
+            ),
             (&c0_tie, "Tie Winner", "2026-12-12T02:00:10Z", "antigravity"),
-            (&c2_blank, "Recovered Title", "2026-12-12T02:00:05Z", "antigravity-cli"),
+            (
+                &c2_blank,
+                "Recovered Title",
+                "2026-12-12T02:00:05Z",
+                "antigravity-cli",
+            ),
         ] {
             touch_summary_child_disk(&gemini_root, owner, cid);
             app_conn
@@ -3626,7 +3653,12 @@ fn agy_014_wsl_summary_children_script_and_parser_cover_over_64_and_guardrails()
             touch_summary_child_disk(&gemini_root, "antigravity-cli", &cid);
             conn.execute(
                 "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, '', ?4, 'antigravity-cli')",
-                rusqlite::params![cid, parent_id, format!("WSL WF {i}"), agy_summary_test_ts(i as u64)],
+                rusqlite::params![
+                    cid,
+                    parent_id,
+                    format!("WSL WF {i}"),
+                    agy_summary_test_ts(i as u64)
+                ],
             )
             .unwrap();
         }

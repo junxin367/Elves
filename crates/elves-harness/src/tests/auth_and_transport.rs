@@ -12,7 +12,7 @@ fn channel_journal_replays_in_order_and_reports_expired_cursors() {
         directory.path().to_owned(),
     )
     .unwrap();
-    let epoch = controller.tunnel.channels.epoch.clone();
+    let epoch = controller.tunnel.channels().epoch.clone();
     for number in 0..1030 {
         controller.publish_event(json!({"method":"test/event","params":{"number":number}}));
     }
@@ -55,8 +55,10 @@ async fn channel_ticket_cors_websockets_and_revocation_share_one_device() {
     let primary = "https://channel-test.shares.zrok.io";
     let secondary = "https://channel-test.ngrok-free.app";
     controller.configure_secondary_channel(true);
-    *controller.tunnel.public_origin.write().unwrap() = Some(primary.into());
-    *controller.tunnel.channels.secondary.write().unwrap() = Some(secondary.into());
+    controller
+        .tunnel
+        .set_public_origin_for_test(Some(primary.into()));
+    *controller.tunnel.channels().secondary.write().unwrap() = Some(secondary.into());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let router = web_router(
@@ -104,7 +106,7 @@ async fn channel_ticket_cors_websockets_and_revocation_share_one_device() {
     assert_eq!(second.headers()["access-control-allow-origin"], primary);
     assert_eq!(
         second.headers()["x-codex-channel-server"],
-        controller.tunnel.channels.epoch
+        controller.tunnel.channels().epoch
     );
     assert_eq!(
         second.json::<Value>().await.unwrap()["device"]["id"],
@@ -192,12 +194,7 @@ async fn channel_ticket_cors_websockets_and_revocation_share_one_device() {
     );
     let image_path = _directory.path().join("channel.png");
     image::RgbaImage::new(4, 4).save(&image_path).unwrap();
-    let image_id = controller
-        .workspace
-        .images
-        .write()
-        .unwrap()
-        .register(image_path);
+    let image_id = controller.workspace.register_image_for_test(image_path);
     let image_url = format!("http://{address}/api/images/{image_id}?channel_token={media_token}");
     let image = client
         .get(&image_url)
@@ -315,7 +312,7 @@ async fn channel_ticket_cors_websockets_and_revocation_share_one_device() {
     assert!(
         closed_discovery["revision"].as_u64().unwrap() > discovery["revision"].as_u64().unwrap()
     );
-    controller.auth.state.lock().await.devices.clear();
+    controller.auth.lock_state().await.devices.clear();
     let revoked = client
         .get(format!("http://{address}/api/session"))
         .header("Host", "channel-test.ngrok-free.app")
@@ -369,8 +366,7 @@ async fn channel_ngrok_live_token_validation() {
     });
     let result = controller
         .tunnel
-        .live
-        .lock()
+        .lock_live()
         .await
         .ngrok
         .save_and_test(
@@ -389,7 +385,7 @@ async fn channel_ngrok_live_token_validation() {
             .await
             .map_err(|_| anyhow::anyhow!("双通道发现失败"))?
             .0;
-        let origin = controller.tunnel.channels.origins().remove(0);
+        let origin = controller.tunnel.channels().origins().remove(0);
         let mut request = format!("{}/api/events/ws", origin.replacen("https:", "wss:", 1))
             .into_client_request()?;
         request.headers_mut().insert("origin", origin.parse()?);
@@ -427,7 +423,7 @@ async fn channel_ngrok_live_token_validation() {
         Ok::<_, anyhow::Error>(())
     }
     .await;
-    controller.tunnel.live.lock().await.ngrok.stop().await;
+    controller.tunnel.lock_live().await.ngrok.stop().await;
     server.abort();
     verified.unwrap();
 }
@@ -473,7 +469,7 @@ async fn login_client_identity_reuses_cookie_and_never_revives_revoked_device() 
     assert_eq!(cookie, legacy_cookie, "有效 Cookie 迁移不使其他标签页失效");
     let (reused, cookie) = attempt(&state, Some(&client), "").await;
     assert_eq!(reused, id);
-    assert_eq!(state.controller.auth.state.lock().await.devices.len(), 1);
+    assert_eq!(state.controller.auth.lock_state().await.devices.len(), 1);
     let (other, _) = attempt(&state, Some(&uuid::Uuid::new_v4().to_string()), "").await;
     assert_ne!(other, id, "相同 UA 和 IP 的不同客户端不能合并");
     state
@@ -487,7 +483,7 @@ async fn login_client_identity_reuses_cookie_and_never_revives_revoked_device() 
     old.insert(header::COOKIE, HeaderValue::from_str(&cookie).unwrap());
     assert!(state.controller.authorize(&old).await.is_none());
     {
-        let mut auth = state.controller.auth.state.lock().await;
+        let mut auth = state.controller.auth.lock_state().await;
         let template = auth.devices[0].clone();
         while auth.devices.len() < MAX_DEVICES {
             let mut filler = template.clone();
@@ -503,7 +499,7 @@ async fn login_client_identity_reuses_cookie_and_never_revives_revoked_device() 
         "满额时仍允许同端复用"
     );
     assert_eq!(
-        state.controller.auth.state.lock().await.devices.len(),
+        state.controller.auth.lock_state().await.devices.len(),
         MAX_DEVICES
     );
     let headers = HeaderMap::new();
@@ -530,11 +526,7 @@ async fn login_lock_is_global_at_four_failures_and_skips_non_key_errors() {
             .status_code(),
         400
     );
-    state
-        .controller
-        .tunnel
-        .running
-        .store(false, Ordering::SeqCst);
+    state.controller.tunnel.set_running(false);
     assert_eq!(
         login_lock_attempt(&state, LOGIN_TEST_KEY, "192.0.2.1:1000")
             .await
@@ -542,16 +534,11 @@ async fn login_lock_is_global_at_four_failures_and_skips_non_key_errors() {
             .status_code(),
         503
     );
-    state
-        .controller
-        .tunnel
-        .running
-        .store(true, Ordering::SeqCst);
+    state.controller.tunnel.set_running(true);
     let busy = state
         .controller
         .auth
-        .key_checks
-        .clone()
+        .key_checks_arc_for_test()
         .acquire_many_owned(4)
         .await
         .unwrap();
@@ -598,13 +585,13 @@ async fn login_lock_is_global_at_four_failures_and_skips_non_key_errors() {
         423
     );
     assert_eq!(login_failure_count(directory.path()), 4);
-    assert!(state.controller.auth.state.lock().await.devices.is_empty());
+    assert!(state.controller.auth.lock_state().await.devices.is_empty());
 }
 
 #[tokio::test]
 async fn login_lock_success_resets_counter_and_preserves_existing_device() {
     let (directory, state) = login_lock_test_state();
-    let mut authorization_events = state.controller.tunnel.events.subscribe();
+    let mut authorization_events = state.controller.tunnel.subscribe_events();
     for _ in 0..3 {
         assert_eq!(
             login_lock_attempt(&state, "wrong-login-key", "192.0.2.1:1000")
@@ -667,8 +654,7 @@ async fn login_lock_survives_restart_settings_reads_and_saving_same_key() {
     let key_id = restarted
         .controller
         .auth
-        .state
-        .lock()
+        .lock_state()
         .await
         .access_key
         .as_ref()
@@ -687,11 +673,7 @@ async fn login_lock_survives_restart_settings_reads_and_saving_same_key() {
             read_only: true,
             ..RemoteAccessSettings::default()
         });
-    restarted
-        .controller
-        .tunnel
-        .running
-        .store(true, Ordering::SeqCst);
+    restarted.controller.tunnel.set_running(true);
     let _unsaved_candidate = random_token();
     configure_access_key(directory.path(), LOGIN_TEST_KEY).unwrap();
     for _ in 0..2 {
@@ -707,8 +689,7 @@ async fn login_lock_survives_restart_settings_reads_and_saving_same_key() {
         restarted_again
             .controller
             .auth
-            .state
-            .lock()
+            .lock_state()
             .await
             .access_key
             .as_ref()
@@ -736,8 +717,7 @@ async fn login_lock_survives_restart_settings_reads_and_saving_same_key() {
         restarted_again
             .controller
             .auth
-            .state
-            .lock()
+            .lock_state()
             .await
             .access_key
             .as_ref()
@@ -856,8 +836,7 @@ async fn login_lock_concurrent_failures_block_late_success_and_stale_rotation_re
     let snapshot = state
         .controller
         .auth
-        .state
-        .lock()
+        .lock_state()
         .await
         .access_key
         .clone()
@@ -906,7 +885,7 @@ async fn login_lock_concurrent_failures_block_late_success_and_stale_rotation_re
     assert_eq!(codes, vec![401, 401, 401, 423]);
     release.notify_one();
     assert_eq!(late_success.await.unwrap().unwrap_err().status_code(), 423);
-    assert!(state.controller.auth.state.lock().await.devices.is_empty());
+    assert!(state.controller.auth.lock_state().await.devices.is_empty());
     configure_access_key(directory.path(), "new-isolated-key").unwrap();
     for valid in [false, true] {
         assert_eq!(
@@ -942,7 +921,12 @@ async fn login_lock_cancelled_request_still_records_completed_key_verification()
         })
     };
     tokio::time::timeout(Duration::from_secs(5), async {
-        while state.controller.auth.key_checks.available_permits() == 4 {
+        while state
+            .controller
+            .auth
+            .key_checks_available_permits_for_test()
+            == 4
+        {
             tokio::task::yield_now().await;
         }
     })
@@ -1064,7 +1048,11 @@ async fn ngrok_switch_preserves_web_listener_and_authorization() {
         ..Default::default()
     };
     controller.reconcile(settings.clone()).await;
-    let generation = controller.tunnel.primary.generation.load(Ordering::SeqCst);
+    let generation = controller
+        .tunnel
+        .primary()
+        .generation
+        .load(Ordering::SeqCst);
     let base = format!("http://127.0.0.1:{port}");
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
     let response = client
@@ -1082,7 +1070,7 @@ async fn ngrok_switch_preserves_web_listener_and_authorization() {
         .next()
         .unwrap()
         .to_owned();
-    let mut channel_events = controller.tunnel.events.subscribe();
+    let mut channel_events = controller.tunnel.subscribe_events();
     let mut revision = 0;
     for enabled in [true, false] {
         settings.ngrok_enabled = enabled;
@@ -1100,15 +1088,19 @@ async fn ngrok_switch_preserves_web_listener_and_authorization() {
         .unwrap();
         assert_eq!(event["method"], "remote/channelsChanged");
         assert_eq!(event["params"]["secondaryEnabled"], enabled);
-        assert_eq!(event["channelEpoch"], controller.tunnel.channels.epoch);
+        assert_eq!(event["channelEpoch"], controller.tunnel.channels().epoch);
         assert!(event["params"]["revision"].as_u64().unwrap() > revision);
         revision = event["params"]["revision"].as_u64().unwrap();
         assert_eq!(
-            controller.tunnel.primary.generation.load(Ordering::SeqCst),
+            controller
+                .tunnel
+                .primary()
+                .generation
+                .load(Ordering::SeqCst),
             generation
         );
         assert_eq!(
-            controller.tunnel.live.lock().await.settings.as_ref(),
+            controller.tunnel.lock_live().await.settings.as_ref(),
             Some(&settings)
         );
         let response = client
@@ -1609,14 +1601,13 @@ async fn app_resource_manifest_matches_public_routes_and_preserves_api_boundary(
 async fn sse_events_disables_proxy_buffering_and_codex_notify_drains_without_polling_delay() {
     let (_directory, state) = login_lock_test_state();
     let controller = state.controller;
-    controller.tunnel.running.store(true, Ordering::SeqCst);
+    controller.tunnel.set_running(true);
+    controller.engines.set_harness_connected(true);
     controller
-        .engines
-        .harness_connected
-        .store(true, Ordering::SeqCst);
-    controller.auth.access_policy.write().unwrap().enabled = true;
+        .auth
+        .update_access_policy_for_test(|policy| policy.enabled = true);
     {
-        let mut auth = controller.auth.state.lock().await;
+        let mut auth = controller.auth.lock_state().await;
         let key_id = auth.access_key.as_ref().unwrap().id.clone();
         auth.devices.push(Device {
             id: "sse-device".into(),
@@ -1632,16 +1623,16 @@ async fn sse_events_disables_proxy_buffering_and_codex_notify_drains_without_pol
     }
 
     // 1) 验证 CodexHarness 投影推入即刻触发 event_notify 且 drain_events 零 RPC 直接排空
-    let init = controller.engines.harness.drain_events(0, "").await;
+    let init = controller.engines.codex().drain_events(0, "").await;
     let epoch = init["epoch"].as_str().unwrap().to_owned();
     let cursor = init["cursor"].as_u64().unwrap();
-    let notify = controller.engines.harness.event_notify();
+    let notify = controller.engines.codex().event_notify();
     let waiter = notify.notified();
     tokio::pin!(waiter);
     waiter.as_mut().enable();
     controller
         .engines
-        .harness
+        .codex()
         .push_test_event(json!({"method":"item/agentMessage/delta","params":{"delta":"fast"}}))
         .await;
     tokio::time::timeout(Duration::from_millis(50), waiter)
@@ -1649,7 +1640,7 @@ async fn sse_events_disables_proxy_buffering_and_codex_notify_drains_without_pol
         .expect("Codex 投影推入事件应微秒级唤醒直推循环");
     let batch = controller
         .engines
-        .harness
+        .codex()
         .drain_events(cursor, &epoch)
         .await;
     assert_eq!(batch["events"].as_array().unwrap().len(), 1);
@@ -1691,14 +1682,13 @@ async fn ws_read_mux_and_server_timing_work_end_to_end() {
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
     let (_directory, state) = login_lock_test_state();
     let controller = state.controller;
-    controller.tunnel.running.store(true, Ordering::SeqCst);
+    controller.tunnel.set_running(true);
+    controller.engines.set_harness_connected(true);
     controller
-        .engines
-        .harness_connected
-        .store(true, Ordering::SeqCst);
-    controller.auth.access_policy.write().unwrap().enabled = true;
+        .auth
+        .update_access_policy_for_test(|policy| policy.enabled = true);
     {
-        let mut auth = controller.auth.state.lock().await;
+        let mut auth = controller.auth.lock_state().await;
         let key_id = auth.access_key.as_ref().unwrap().id.clone();
         auth.devices.push(Device {
             id: "ws-rpc-device".into(),
@@ -1993,14 +1983,13 @@ async fn http2_prior_knowledge_and_expanded_ws_rpc_enforce_boundaries() {
 
     let (_directory, state) = login_lock_test_state();
     let controller = state.controller;
-    controller.tunnel.running.store(true, Ordering::SeqCst);
+    controller.tunnel.set_running(true);
+    controller.engines.set_harness_connected(true);
     controller
-        .engines
-        .harness_connected
-        .store(true, Ordering::SeqCst);
-    controller.auth.access_policy.write().unwrap().enabled = true;
+        .auth
+        .update_access_policy_for_test(|policy| policy.enabled = true);
     {
-        let mut auth = controller.auth.state.lock().await;
+        let mut auth = controller.auth.lock_state().await;
         let key_id = auth.access_key.as_ref().unwrap().id.clone();
         auth.devices.push(Device {
             id: "ws-h2-device".into(),
@@ -2213,7 +2202,7 @@ fn publish_backend_event_attaches_queue_and_history_images_for_claude_and_antigr
         directory.path().to_owned(),
     )
     .unwrap();
-    let mut rx = controller.tunnel.events.subscribe();
+    let mut rx = controller.tunnel.subscribe_events();
 
     // 1) Claude 与 Antigravity 的 thread/queue/changed 必须自动登记 queuedMessages 与 queuedEdits 图片。
     for (source, thread_id) in [

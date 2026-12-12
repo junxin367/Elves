@@ -6,7 +6,7 @@ import { formatDurationMs } from "../../format.js";
 import { $ } from "../../ui/dom.js";
 import { loadSidebar, reloadThread, selectThread } from "../../core/actions.js";
 import { readMainSessionState } from "../../core/pane-registry.js";
-import { connected, nativeConnectionVersion, pageLeaving, session } from "../../core/state.js";
+import { getConnected, getNativeConnectionVersion, getPageLeaving, session } from "../../core/state.js";
 import { privateInputScope } from "./capabilities.js";
 import { isElvesClient } from "../main-navigation.js";
 
@@ -73,20 +73,20 @@ export function cancelConnectionProbe({ preserveDisplay = false } = {}) {
 export function currentChannelMeasurements() {
   return remoteChannelRoutes().map(route => {
     const measurement = channelRtts.get(route.origin);
-    const current = connected && measurement?.deviceId === session?.device.id
-      && measurement.nativeVersion === nativeConnectionVersion
+    const current = getConnected() && measurement?.deviceId === session?.device.id
+      && measurement.nativeVersion === getNativeConnectionVersion()
       && measurement.connectionVersion === connectionCycleVersion
       && measurement.latencyVersion >= connectionLatencyFloor
       && route.origin === measurement.origin;
     return current ? measurement : { ...route, status: "unknown", deviceId: session?.device.id,
-      nativeVersion: nativeConnectionVersion, connectionVersion: connectionCycleVersion, latencyVersion: connectionLatencyVersion };
+      nativeVersion: getNativeConnectionVersion(), connectionVersion: connectionCycleVersion, latencyVersion: connectionLatencyVersion };
   });
 }
 export function markMessageChannelUnavailable(origin, observed) {
-  if (!connected || pageLeaving) return;
+  if (!getConnected() || getPageLeaving()) return;
   const previous = observed.find(measurement => measurement.origin === origin);
   if (!previous || previous.deviceId !== session?.device.id
-      || previous.nativeVersion !== nativeConnectionVersion || previous.connectionVersion !== connectionCycleVersion
+      || previous.nativeVersion !== getNativeConnectionVersion() || previous.connectionVersion !== connectionCycleVersion
       || previous.latencyVersion < connectionLatencyFloor) return;
   const latest = currentChannelMeasurements().find(measurement => measurement.origin === origin);
   // 旧发送结果不能覆盖后续已完成的连接测量，也不能污染新入口。
@@ -97,8 +97,8 @@ export function markMessageChannelUnavailable(origin, observed) {
 export function renderConnectionIndicator() {
   setRemoteChannelMeasurements(currentChannelMeasurements());
   const node = $("#connection-state"); if (!node) return;
-  const measured = connected && connectionRtt?.deviceId === session?.device.id
-    && connectionRtt.nativeVersion === nativeConnectionVersion
+  const measured = getConnected() && connectionRtt?.deviceId === session?.device.id
+    && connectionRtt.nativeVersion === getNativeConnectionVersion()
     && connectionRtt.connectionVersion === connectionCycleVersion ? connectionRtt : null;
   const activeRoutes = remoteChannelRoutes();
   const dual = activeRoutes.length > 1;
@@ -112,7 +112,7 @@ export function renderConnectionIndicator() {
   const reconnecting = typeof connectionReconnecting === "boolean" && connectionReconnecting;
   node.disabled = probing;
   node.setAttribute("aria-busy", String(probing));
-  renderConnectionLatency(node, { connected, measured, measurements, dual, reconnecting });
+  renderConnectionLatency(node, { connected: getConnected(), measured, measurements, dual, reconnecting });
 }
 function renderConnectionLatency(node, { connected, measured, measurements, dual, reconnecting = false }) {
   const ready = measurement => measurement?.status === "ready"
@@ -302,7 +302,7 @@ export function withRecoveryErrorSilence(task) {
   return Promise.resolve().then(task).finally(() => { recoveryErrorSilenceDepth--; });
 }
 export async function refreshAll({ fresh = false } = {}) {
-  if (!session || pageLeaving || document.hidden) return;
+  if (!session || getPageLeaving() || document.hidden) return;
   const generation = foregroundReadGeneration;
   if (refreshRequest?.deviceId === session.device.id && refreshRequest.generation === generation) {
     if (fresh) refreshRequest.again = true;
@@ -334,7 +334,7 @@ export async function refreshAll({ fresh = false } = {}) {
 export function recordRuntimeDiagnostic(name, fields = {}) {
   recordDiagnostic(name, {
     threadId: readMainSessionState().selectedId, visible: !document.hidden, online: navigator.onLine !== false,
-    pageLeaving, connected, readyState: stream?.readyState ?? EventSource.CLOSED,
+    pageLeaving: getPageLeaving(), connected: getConnected(), readyState: stream?.readyState ?? EventSource.CLOSED,
     generation: foregroundReadGeneration, ...fields
   });
 }

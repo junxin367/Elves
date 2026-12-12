@@ -263,7 +263,9 @@ impl CodexHarness {
         {
             return Ok(false);
         }
-        let generation = frame["_generation"].as_str().unwrap_or("");
+        let generation = frame[elves_protocol_types::internal_keys::KEY_GENERATION]
+            .as_str()
+            .unwrap_or("");
         let projection = self.projection.read().await;
         if !generation.is_empty() && generation != projection.generation {
             return Ok(false);

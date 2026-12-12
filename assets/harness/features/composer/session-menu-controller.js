@@ -8,7 +8,7 @@ import { closeComposerMenus, loadModels, loadPaneSkillChoices, loadSkillChoices 
 import * as actionGuards from "../../core/action-guards.js";
 import { closeOverlaysForOwner, pathContainsNode, registerOverlay } from "../../core/overlay-coordinator.js";
 import { conversationPaneFromNode } from "../../core/pane-registry.js";
-import { connected, nativeConnectionVersion, session } from "../../core/state.js";
+import { getConnected, getNativeConnectionVersion, session } from "../../core/state.js";
 import { randomId } from "../../core/util.js";
 import { activeDateTimePicker, closeDateTimePicker } from "../../ui/datetime.js";
 import { element } from "../../ui/dom.js";
@@ -374,7 +374,7 @@ export function createSessionMenuController({
     }
     closeSessionModelMenu();
     closeSessionSkillMenu();
-    const paneOnline = pane.primaryMain ? connected : (typeof backendConnected === "function" ? backendConnected(activePaneBackend()) : connected);
+    const paneOnline = pane.primaryMain ? getConnected() : (typeof backendConnected === "function" ? backendConnected(activePaneBackend()) : getConnected());
     if (!keepFileMention) {
       closeSessionFileMentionMenu();
     } else if (fileMentionMenu && !fileMentionMenu.hidden && !paneOnline && fileMentionPhase === "loading") {
@@ -699,11 +699,11 @@ export function createSessionMenuController({
     const cached = !!paneCatalog.loadedAt;
     const owner = privateInputScope(session);
     const contextKey = modelContextKey(instanceId);
-    const connectionGeneration = nativeConnectionVersion;
+    const connectionGeneration = getNativeConnectionVersion();
     const isIsolated = backend === "claude" || backend === "antigravity";
     const current = () => !isDisposed() && modelMenu.isConnected && !modelMenu.hidden
       && privateInputScope(session) === owner && modelContextKey(activePaneInstanceId()) === contextKey
-      && nativeConnectionVersion === connectionGeneration;
+      && getNativeConnectionVersion() === connectionGeneration;
     modelMenu.inert = false;
     modelMenu.hidden = false;
     if (modelMenu.hasAttribute("popover") && !modelMenu.matches?.(":popover-open")) modelMenu.showPopover();
@@ -784,7 +784,7 @@ export function createSessionMenuController({
     const runningCompactAllowed = backend === "claude" ? claudeNativeQueue(t, backend)
       : backend === "antigravity" ? t?.capabilities?.compact !== false
       : false;
-    const paneOnline = pane.primaryMain ? connected : (typeof backendConnected === "function" ? backendConnected(backend) : connected);
+    const paneOnline = pane.primaryMain ? getConnected() : (typeof backendConnected === "function" ? backendConnected(backend) : getConnected());
     return !!session && !creatingNow() && !!id && t?.id === id && !isReadOnly() && paneOnline
       && !state.sending && !state.stopping && !state.compactingSubmit
       && !activity?.busy && !activity?.stopping && !hasPendingReceipt()
@@ -1588,7 +1588,7 @@ export function createSessionMenuController({
       return;
     }
 
-    const paneOnline = pane.primaryMain ? connected : (typeof backendConnected === "function" ? backendConnected(activePaneBackend()) : connected);
+    const paneOnline = pane.primaryMain ? getConnected() : (typeof backendConnected === "function" ? backendConnected(activePaneBackend()) : getConnected());
     const localItems = qStr ? [] : buildLocalEmptyQueryItems(target);
     if (!paneOnline) {
       cancelPendingFileMentionRequest();
@@ -1835,8 +1835,8 @@ export function createSessionMenuController({
     const goalReason = state.selectedGoal ? "" : goalComposerReason();
     const scheduledSupported = session?.capabilities?.scheduledMessages === true;
     const paneOnline = pane.primaryMain
-      ? connected
-      : (typeof backendConnected === "function" ? backendConnected(backend) : connected);
+      ? getConnected()
+      : (typeof backendConnected === "function" ? backendConnected(backend) : getConnected());
     const activity = !creating && id && typeof receiptActivityForThread === "function"
       ? receiptActivityForThread(id)
       : null;
@@ -1904,7 +1904,7 @@ export function createSessionMenuController({
     const resolvedGuards = guardEvaluator
       ? guardEvaluator({ scheduledAtMs: null, supportsScheduled: scheduledSupported, supportsGoal: goalVisible })
       : (typeof actionGuards.evaluateComposerGuards === "function" ? actionGuards.evaluateComposerGuards(guardSnapshot) : null);
-    // 仅在旧 VM 源码切片剥离 import（无 action-guards.js 运行时）时退回等价离散判定，确保历史 harness-ui-state 用例零回归。
+    // 【向后兼容过渡（计划退役：v0.3.0 或 2026-06-30 前随局部 mock 测试收口后移除）】局部 mock 剥离 core/action-guards.js 导出时退回等价离散判定。
     const fallbackScheduledDisabled = resolvedGuards
       ? null
       : (creating || deleting || !!state.selectedGoal || editing || readOnly || !id || !paneOnline || enabled === false || busySending || busyStopping);
@@ -1952,7 +1952,7 @@ export function createSessionMenuController({
   }
 
   function refreshAntigravityCatalogForMenu() {
-    const paneOnline = pane.primaryMain ? connected : (typeof backendConnected === "function" ? backendConnected(activePaneBackend()) : connected);
+    const paneOnline = pane.primaryMain ? getConnected() : (typeof backendConnected === "function" ? backendConnected(activePaneBackend()) : getConnected());
     if (activePaneBackend() !== "antigravity" || !session || !paneOnline || isReadOnly()) return;
     if (!capabilities.fixedThread) {
       ensureAntigravityCommandCatalog({ interactive: true });

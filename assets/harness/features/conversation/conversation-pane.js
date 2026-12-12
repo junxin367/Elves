@@ -23,7 +23,7 @@ import {
   getPaneDispatchErrors, isWorkspaceVisible, registerConversationPane, registerMainConversationPane,
   setFocusedConversationPane, unregisterConversationPane, unregisterMainConversationPane
 } from "../../core/pane-registry.js";
-import { connected, pageLeaving, session, transportConnected } from "../../core/state.js";
+import { getConnected, getPageLeaving, session, getTransportConnected } from "../../core/state.js";
 import { randomId } from "../../core/util.js";
 import { hydrateToolOutput } from "../api.js";
 import { sendSyncSatisfied } from "../composer/send-state.js";
@@ -61,9 +61,8 @@ import {
   clearStreamPacer, flushStreamPacer, registerStreamPacerListener, seedStreamPacerFromTurns, unregisterStreamPacerListener
 } from "./stream-pacer.js";
 import { mountTaskPlanScroll, taskPlanScrollHandled } from "./task-plan-scroll.js";
-import { createUserMessageNav } from "./user-message-nav.js";
 import {
-  WINDOW_MODES, collectSelectionPinnedTurnIds, createWindowedTranscriptController
+  WINDOW_MODES, bindWindowStateAccessors, collectSelectionPinnedTurnIds, createWindowedTranscriptController
 } from "./windowed-transcript.js";
 
 function statusTypeOf(status) {
@@ -480,6 +479,7 @@ export function createSessionPanel({
   let initialFollowMessages = true;
   let initialHistoryScrollTop = 0;
   let scrollFollow = null;
+  const windowController = createWindowedTranscriptController();
   const state = {
     threadId: initialThreadId,
     bindingEpoch: 0,
@@ -500,7 +500,6 @@ export function createSessionPanel({
     sessionPlan: null,
     claudeOrder: null,
     claudeOrderVersion: 0,
-    historyCursor: null,
     lifecycle: createSessionLifecycleState({ ephemeral: initialState?.ephemeral }),
     get historyInitialized() { return this.lifecycle.historyFetch.initialized; },
     get historyError() { return this.lifecycle.historyFetch.error; },
@@ -551,15 +550,12 @@ export function createSessionPanel({
     notifiedFastMode: undefined,
     knownTurnCount: null,
     sideHistoryVersion: null,
-    windowHasOlder: false,
-    windowHasNewer: false,
-    windowTotalTurns: null,
     pendingRenderDirty: false,
     pendingScrollKeep: true
   };
+  bindWindowStateAccessors(state, windowController);
   root.dataset.bindingEpoch = String(state.bindingEpoch);
 
-  const windowController = createWindowedTranscriptController();
   const windowSpacers = new Map();
   const MAX_SHRINK_BACKFILL_FRAMES = 6;
   let windowSyncFrame = null;
@@ -585,10 +581,10 @@ export function createSessionPanel({
   const lifecycleAbort = new AbortController();
   let opened = false;
   const isPaneConnectionAvailable = () => (registerMain
-    ? connected === true
+    ? getConnected() === true
     : (typeof backendConnected === "function"
       ? backendConnected(state.thread || (state.threadId ? { id: state.threadId } : null))
-      : connected === true));
+      : getConnected() === true));
   let lastConnectionAvailable = isPaneConnectionAvailable();
   let messageFrame = null;
   let pendingStreamFrame = null;
@@ -601,6 +597,7 @@ export function createSessionPanel({
   let widthAnchor = null;
   let composerController = null;
   let userMessageNav = null;
+  let userMessageNavLoading = false;
   let lastTabStateSignature = "";
   let ownedMediaPreviewDialog = null;
   // 显式记录本面板实际获取的 (scope, threadId) 租约，确保登出/换授权时即使全局 session 已先置空也能准确归还旧 scope 租约。
@@ -634,7 +631,7 @@ export function createSessionPanel({
   const currentThreadId = () => state.threadId || "";
 
   const isScopeValid = () => {
-    if (disposed || pageLeaving) return false;
+    if (disposed || getPageLeaving()) return false;
     const scope = activeScope();
     if (!scope) return false;
     return capabilities.fixedThread ? privateInputScope(session) === scope : true;
@@ -775,9 +772,6 @@ export function createSessionPanel({
     pendingJumpTargetScroll = true;
     lastProgrammaticJumpTop = null;
     hadSelectionPins = false;
-    state.windowHasOlder = false;
-    state.windowHasNewer = false;
-    state.windowTotalTurns = null;
   }
 
   function getRenderedTurnNode(turnId) {
@@ -941,8 +935,8 @@ export function createSessionPanel({
       renderedTurnIds: Array.isArray(summary.visibleTurnIds) ? [...summary.visibleTurnIds] : [],
       windowPlan: lastWindowPlan,
       followMessages: state.followMessages,
-      hasOlder: windowController.mode === WINDOW_MODES.DETACHED ? windowController.hasOlder : Boolean(state.historyCursor),
-      hasNewer: windowController.mode === WINDOW_MODES.DETACHED ? windowController.hasNewer : false
+      hasOlder: windowController.hasOlder,
+      hasNewer: windowController.hasNewer
     };
     for (const listener of [...transcriptRenderListeners]) {
       try {
@@ -1108,9 +1102,9 @@ export function createSessionPanel({
     const closed = state.thread.sideThreadClosed === true;
     // 用户要求侧边标签显示真实执行状态：沿用原生状态及等待判断，不把发送中、排队或待确认占位当成执行中。
     const paneOnline = registerMain
-      ? connected
-      : (typeof backendConnected === "function" ? backendConnected(state.thread || { id }) : connected);
-    const running = paneOnline && !pageLeaving && !closed && !missing
+      ? getConnected()
+      : (typeof backendConnected === "function" ? backendConnected(state.thread || { id }) : getConnected());
+    const running = paneOnline && !getPageLeaving() && !closed && !missing
       && ["active", "inProgress", "running"].includes(type)
       && attention !== "waiting";
     const composerReady = capabilities.writable && composerController?.isComposerReady?.() === true;
@@ -1575,7 +1569,7 @@ export function createSessionPanel({
       historyLoadVisibleItems = false;
       const id = currentThreadId();
       if (disposed || !visible || !id || !messagesEl?.isConnected || !state.historyInitialized
-          || state.transcriptChecking || state.historyLoading || state.historyAutoFailed || pageLeaving) return;
+          || state.transcriptChecking || state.historyLoading || state.historyAutoFailed || getPageLeaving()) return;
       const box = messagesEl.getBoundingClientRect();
       for (const node of messagesEl.querySelectorAll(".history-load[data-history-page='older']")) {
         if (node.dataset.turnId && node.closest("details:not([open])")) continue;
@@ -1602,7 +1596,7 @@ export function createSessionPanel({
     // 侧边面板按自身线程所属后端与传输在线态独立判定可用性，避免主面板切去离线后端时锁死或误解锁跨后端侧边面板；
     // 未驱动 transportConnected 的独立测试直接传 available 布尔值时仍沿用入参。
     const id = currentThreadId();
-    const next = !registerMain && typeof transportConnected === "boolean" && typeof backendConnected === "function"
+    const next = !registerMain && typeof getTransportConnected() === "boolean" && typeof backendConnected === "function"
       ? backendConnected(state.thread || (id ? { id } : null))
       : available === true;
     // sessionTools.updateContext() 会在主会话每次按键/updateComposer 时透传 setConnection；
@@ -2933,8 +2927,8 @@ export function createSessionPanel({
       syncPresence();
       const id = currentThreadId();
       const paneOnline = registerMain
-        ? connected
-        : (typeof backendConnected === "function" ? backendConnected(state.thread || (id ? { id } : null)) : connected);
+        ? getConnected()
+        : (typeof backendConnected === "function" ? backendConnected(state.thread || (id ? { id } : null)) : getConnected());
       if (opened && paneOnline && !dataController.isEnded() && capabilities.poll) {
         dataController.scheduleReload(120);
         dataController.schedulePoll();
@@ -2965,6 +2959,7 @@ export function createSessionPanel({
       if (visible) {
         composerController?.refitMenus?.();
         updateScrollControl();
+        ensureUserMessageNav();
         userMessageNav?.refresh?.();
       }
     },
@@ -3208,34 +3203,28 @@ export function createSessionPanel({
       ...(initialState.running === true ? { status: { type: "active" } } : {})
     };
   }
-  if (paneMode === "main" && root && messagesEl && typeof createUserMessageNav === "function") {
-    userMessageNav = createUserMessageNav({
-      hostEl: root,
-      messagesEl,
-      getThreadId: () => currentThreadId(),
-      getOwnerScope: () => activeScope(),
-      getTurns: () => state.turns,
-      getTurnNode: turnId => getRenderedTurnNode(turnId),
-      jumpToTurn: jumpOptions => pane.jumpToTurn(jumpOptions),
-      // ARCH-004 Phase 4（P1-3 + OPT-012 导航滚动收口）：导航栏全部滚动经受控原语执行，
-      // 自动脱附贴底并武装编程式导航保护窗口，杜绝近底导航误触发 reengage 与已读上报；
-      // 拖扫命中本地已加载但虚拟卸载的轮次时走纯同步窗口估算偏移定位，不触发远程补载。
-      onBeforeScrollNavigate: () => {
-        scrollFollow?.setFollow?.(false);
-        setFollowMessages(false);
-      },
-      performNavigationScroll,
-      scrollToVirtualTurn,
-      isDesktopMain: () => !disposed
-        && visible
-        && paneMode === "main"
-        && !state.creating
-        && (typeof matchMedia !== "function" || matchMedia("(min-width:761px)").matches)
-    });
-    userMessageNav.mount();
-    onTranscriptRender(() => {
-      userMessageNav?.refresh?.();
-    });
+  const isDesktopMainForNav = () => !disposed && visible && paneMode === "main"
+    && !state.creating && (typeof matchMedia !== "function" || matchMedia("(min-width:761px)").matches);
+  // ARCH-R10：用户消息导航仅用于桌面宽屏主会话，按需动态加载（移动端与首屏登录/欢迎页不下载 93 KB）。
+  const ensureUserMessageNav = () => {
+    if (userMessageNav || userMessageNavLoading || !root || !messagesEl || !state.turns.length || !isDesktopMainForNav()) return;
+    userMessageNavLoading = true;
+    void import("./user-message-nav.js").then(mod => {
+      if (disposed || userMessageNav || typeof mod?.createUserMessageNav !== "function") return;
+      userMessageNav = mod.createUserMessageNav({
+        hostEl: root, messagesEl,
+        getThreadId: () => currentThreadId(), getOwnerScope: () => activeScope(),
+        getTurns: () => state.turns, getTurnNode: turnId => getRenderedTurnNode(turnId),
+        jumpToTurn: jumpOptions => pane.jumpToTurn(jumpOptions),
+        onBeforeScrollNavigate: () => { scrollFollow?.setFollow?.(false); setFollowMessages(false); },
+        performNavigationScroll, scrollToVirtualTurn, isDesktopMain: isDesktopMainForNav
+      });
+      userMessageNav.mount();
+      userMessageNav.refresh?.();
+    }).catch(() => { userMessageNavLoading = false; });
+  };
+  if (paneMode === "main" && root && messagesEl) {
+    onTranscriptRender(() => { ensureUserMessageNav(); userMessageNav?.refresh?.(); });
   }
 
   syncSubagentMetaBar();

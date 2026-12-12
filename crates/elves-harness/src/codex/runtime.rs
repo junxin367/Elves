@@ -6,6 +6,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
+use elves_protocol_types::internal_keys::*;
 use serde_json::{Value, json};
 use tokio::io::AsyncBufReadExt;
 use tokio::sync::{Mutex, mpsc, oneshot};
@@ -42,12 +43,15 @@ fn is_empty_rollout_metadata_failure(failure: &anyhow::Error) -> bool {
     failure
         .downcast_ref::<super::super::ApiError>()
         .is_some_and(|error| {
-            let message = error.message.to_ascii_lowercase();
             error.status_code() == 503
                 && !error.outcome_unknown
-                && message.contains("failed to read session metadata")
-                && message.contains("rollout at ")
-                && message.trim_end().ends_with(" is empty")
+                && (error.error_kind()
+                    == elves_protocol_types::ElvesErrorKind::EmptyRolloutMetadata
+                    || elves_protocol_types::classify_codex_rpc_error(
+                        None,
+                        Some(error.status_code()),
+                        &error.message,
+                    ) == elves_protocol_types::ElvesErrorKind::EmptyRolloutMetadata)
         })
 }
 
@@ -244,12 +248,14 @@ impl Runtime {
         self.reads.clear().await;
         let reader_reads = self.reads.clone();
         // _server 是私有服务代次：同一代次重连时，原生会话和后台终端仍在服务里运行，需要重新接上。
+        let mut connected = json!({
+            "method": "harness/connected",
+        });
+        connected[KEY_SERVER] = json!(server.as_ref().map(|server| server.generation.clone()));
+        connected[KEY_GENERATION] = json!(generation);
+        connected[KEY_GENERATION_INDEX] = json!(generation_index);
         self.events
-            .send(
-                json!({"method":"harness/connected","_generation":generation,
-                "_generationIndex":generation_index,
-                "_server":server.as_ref().map(|server| server.generation.clone())}),
-            )
+            .send(connected)
             .await
             .context("会话事件接收器已关闭")?;
         let codex_home = service.codex_home.clone();
@@ -269,7 +275,7 @@ impl Runtime {
                         continue;
                     }
                     // 在接收原生事件时固定时间，生成计时不能被后续目录刷新、队列核对或落盘等待拉长。
-                    frame["_generationObservedAtMs"] = json!(crate::now_ms());
+                    frame[KEY_GENERATION_OBSERVED_AT_MS] = json!(crate::now_ms());
                     if let Some(id) = frame["params"]["threadId"]
                         .as_str()
                         .or_else(|| frame["params"]["thread"]["id"].as_str())
@@ -290,8 +296,8 @@ impl Runtime {
                         reader_reads.invalidate("model/list").await;
                         reader_reads.invalidate("config/read").await;
                     }
-                    frame["_generation"] = json!(&reader_generation);
-                    frame["_generationIndex"] = json!(generation_index);
+                    frame[KEY_GENERATION] = json!(&reader_generation);
+                    frame[KEY_GENERATION_INDEX] = json!(generation_index);
                     if events.send(frame).await.is_err() {
                         break;
                     }
@@ -305,10 +311,10 @@ impl Runtime {
             reader_pending.lock().await.clear();
             let _ = child.start_kill();
             let _ = child.wait().await;
-            let _ = events
-                .send(json!({"method":"harness/disconnected",
-                "_generation":reader_generation,"_generationIndex":generation_index}))
-                .await;
+            let mut disconnected = json!({"method": "harness/disconnected"});
+            disconnected[KEY_GENERATION] = json!(reader_generation);
+            disconnected[KEY_GENERATION_INDEX] = json!(generation_index);
+            let _ = events.send(disconnected).await;
         });
         let connection = Arc::new(Connection {
             generation,
@@ -915,20 +921,23 @@ impl Connection {
             .context("请求已派发，等待执行引擎响应超时")?
             .context("请求已派发，执行引擎连接中断")?;
         if let Some(error) = frame.get("error") {
-            let rejected = matches!(error["code"].as_i64(), Some(-32600 | -32601 | -32602));
+            let rpc_code = error["code"].as_i64();
+            let rejected = matches!(rpc_code, Some(-32600 | -32601 | -32602));
+            let http_status = if rejected { 409 } else { 503 };
+            let raw_msg = error["message"].as_str().unwrap_or("未知错误");
+            let error_kind = elves_protocol_types::classify_codex_rpc_error(
+                rpc_code,
+                Some(http_status),
+                raw_msg,
+            );
             // 引擎内部错误可能出现在写入之后，不能当作“尚未发送”而允许重放。
             let failure = anyhow::Error::from(
-                super::super::ApiError::new(
-                    if rejected { 409 } else { 503 },
-                    format!(
-                        "Codex 操作失败：{}",
-                        error["message"].as_str().unwrap_or("未知错误")
-                    ),
-                )
-                .with_outcome_unknown(guard.is_some() && !rejected),
+                super::super::ApiError::new(http_status, format!("Codex 操作失败：{raw_msg}"))
+                    .with_error_kind(error_kind)
+                    .with_outcome_unknown(guard.is_some() && !rejected),
             );
             // 仅 -32601 允许兼容旧引擎；权限、参数、内部错误或超时不能伪装成不支持置顶。
-            return Err(if error["code"] == -32601 {
+            return Err(if rpc_code == Some(-32601) {
                 failure.context(UnsupportedMethod)
             } else {
                 failure

@@ -1383,7 +1383,9 @@ fn classify_ws_err(err: WsError, payload_len: usize) -> TurnAttempt {
         return TurnAttempt::TooBig(payload_len);
     }
     let msg = err.to_string();
-    if msg.contains("1009") || msg.to_ascii_lowercase().contains("too big") {
+    if elves_protocol_types::classify_websocket_error_text(&msg)
+        == elves_protocol_types::ElvesErrorKind::PayloadTooLarge
+    {
         return TurnAttempt::TooBig(payload_len);
     }
     TurnAttempt::RetryFresh(msg)

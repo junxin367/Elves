@@ -24,7 +24,7 @@ const noop = () => {};
 const asyncNoop = async () => {};
 
 function createStateMock(overrides = {}) {
-  return {
+  const base = {
     app: null,
     session: null,
     sidebar: null,
@@ -34,6 +34,18 @@ function createStateMock(overrides = {}) {
     nativeConnectionVersion: 0,
     pageLeaving: false,
     stopping: false,
+  };
+  const readField = key => (Object.prototype.hasOwnProperty.call(overrides, key) ? overrides[key] : base[key]);
+  const state = {
+    app: readField("app"),
+    session: readField("session"),
+    getSidebar: () => readField("sidebar"),
+    getConnected: () => readField("connected"),
+    getTransportConnected: () => readField("transportConnected"),
+    getBusy: () => readField("busy"),
+    getNativeConnectionVersion: () => readField("nativeConnectionVersion"),
+    getPageLeaving: () => readField("pageLeaving"),
+    getStopping: () => readField("stopping"),
     setSession: noop,
     setSidebar: noop,
     setConnected: noop,
@@ -58,8 +70,14 @@ function createStateMock(overrides = {}) {
     subscribeCoreStateSelector: () => noop,
     batchCoreState: fn => fn?.(),
     resetCoreStateStore: noop,
-    ...overrides,
   };
+  const omitted = new Set(["sidebar", "connected", "busy", "transportConnected", "nativeConnectionVersion", "pageLeaving", "stopping"]);
+  for (const key of Object.getOwnPropertyNames(overrides)) {
+    if (omitted.has(key)) continue;
+    const desc = Object.getOwnPropertyDescriptor(overrides, key);
+    if (desc) Object.defineProperty(state, key, desc);
+  }
+  return state;
 }
 
 function createActionsMock(overrides = {}) {
@@ -3178,7 +3196,7 @@ test("指令编辑将CRLF规范为textarea文本并恢复原换行，不制造�
       "ui/icons.js": { icon: name => element("span", "ui-icon", name) },
       "ui/select.js": { setSelectOptions: select.setSelectOptions },
       "ui/dialog.js": { confirmAction: async () => true },
-      "core/state.js": { connected: true, session: { device: { id: "crlf-device" } } },
+      "core/state.js": { getConnected: () => true, session: { device: { id: "crlf-device" } } },
       "features/session/capabilities.js": { privateInputScope: () => "crlf-device" },
       "features/session/instance-catalog.js": {
         loadSessionInstances: async () => ({
@@ -4759,7 +4777,7 @@ async function instructionSettingsHarness(api) {
       "ui/icons.js": { icon: name => element("span", "ui-icon", name) },
       "ui/select.js": { setSelectOptions: select.setSelectOptions },
       "ui/dialog.js": { confirmAction: async () => true },
-      "core/state.js": { connected: true, session: { device: { id: "instruction-device" } } },
+      "core/state.js": { getConnected: () => true, session: { device: { id: "instruction-device" } } },
       "features/session/capabilities.js": { privateInputScope: () => "instruction-device" },
       "features/session/instance-catalog.js": {
         loadSessionInstances: force => api("/api/settings/environments", { force }),

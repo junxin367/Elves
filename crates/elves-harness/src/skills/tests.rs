@@ -957,7 +957,9 @@ fn antigravity_junction_plan_merges_same_parent_handles_alias_and_preserves_manu
         Some(canonical_root),
     )
     .unwrap();
-    let json1 = step1.updated_skills_json.expect("should add managed entries");
+    let json1 = step1
+        .updated_skills_json
+        .expect("should add managed entries");
     let manifest1 = step1.updated_manifest.expect("should update manifest");
     assert!(json1.starts_with('\u{feff}'));
     assert!(json1.contains("\r\n"));
@@ -967,7 +969,8 @@ fn antigravity_junction_plan_merges_same_parent_handles_alias_and_preserves_manu
     assert!(!manifest1.skills.contains_key("covered-manual"));
     assert!(!manifest1.skills.contains_key("self-agents"));
 
-    let doc1: serde_json::Value = serde_json::from_str(json1.trim_start_matches('\u{feff}')).unwrap();
+    let doc1: serde_json::Value =
+        serde_json::from_str(json1.trim_start_matches('\u{feff}')).unwrap();
     assert_eq!(doc1["inherits"], json!("./base.json"));
     assert_eq!(doc1["customMeta"], json!(42));
     let entries1 = doc1["entries"].as_array().unwrap();
@@ -1020,10 +1023,13 @@ fn antigravity_junction_plan_merges_same_parent_handles_alias_and_preserves_manu
     let json2 = step2
         .updated_skills_json
         .expect("should exclude and trim include_only");
-    let manifest2 = step2.updated_manifest.expect("should drop my-ego from manifest");
+    let manifest2 = step2
+        .updated_manifest
+        .expect("should drop my-ego from manifest");
     assert!(!manifest2.skills.contains_key("my-ego"));
     assert!(manifest2.skills.contains_key("ego-sibling"));
-    let doc2: serde_json::Value = serde_json::from_str(json2.trim_start_matches('\u{feff}')).unwrap();
+    let doc2: serde_json::Value =
+        serde_json::from_str(json2.trim_start_matches('\u{feff}')).unwrap();
     assert_eq!(doc2["exclude"], json!(["my-ego"]));
     let ego_entry2 = doc2["entries"]
         .as_array()
@@ -1049,7 +1055,8 @@ fn antigravity_junction_plan_merges_same_parent_handles_alias_and_preserves_manu
     .unwrap();
     let json3 = step3.updated_skills_json.expect("should restore my-ego");
     let manifest3 = step3.updated_manifest.expect("should re-add my-ego");
-    let doc3: serde_json::Value = serde_json::from_str(json3.trim_start_matches('\u{feff}')).unwrap();
+    let doc3: serde_json::Value =
+        serde_json::from_str(json3.trim_start_matches('\u{feff}')).unwrap();
     assert!(doc3.get("exclude").is_none());
     assert!(manifest3.skills.contains_key("my-ego"));
 
@@ -1081,8 +1088,12 @@ fn antigravity_junction_plan_merges_same_parent_handles_alias_and_preserves_manu
         Some(canonical_root),
     )
     .unwrap();
-    let json4 = step4.updated_skills_json.expect("should reclaim deleted/uninstalled");
-    let manifest4 = step4.updated_manifest.expect("manifest should become empty");
+    let json4 = step4
+        .updated_skills_json
+        .expect("should reclaim deleted/uninstalled");
+    let manifest4 = step4
+        .updated_manifest
+        .expect("manifest should become empty");
     assert!(manifest4.skills.is_empty());
     let doc4: serde_json::Value = serde_json::from_str(&json4).unwrap();
     let entries4 = doc4["entries"].as_array().unwrap();
@@ -1244,7 +1255,10 @@ fn antigravity_junction_windows_real_filesystem_multihop_and_errors() {
             !is_windows_ntfs_junction(&symlink_path),
             "标准目录符号链接（0xA000000C）不得被误判为 NTFS Directory Junction"
         );
-        assert_eq!(resolve_windows_ntfs_junction_parent(&symlink_path), Ok(None));
+        assert_eq!(
+            resolve_windows_ntfs_junction_parent(&symlink_path),
+            Ok(None)
+        );
     }
 
     // 3. 复现 ego lite 三层联接链：保留中间 `active_version_dir` 稳定升级联接，严禁击穿为 `0.6.4.33`
@@ -1386,12 +1400,16 @@ async fn antigravity_junction_windows_sync_reconcile_zero_write_and_recovery() {
     let text1 = std::fs::read_to_string(&skills_json_path).unwrap();
     assert!(text1.starts_with('\u{feff}'));
     assert!(text1.contains("\r\n"));
-    let doc1: serde_json::Value = serde_json::from_str(text1.trim_start_matches('\u{feff}')).unwrap();
+    let doc1: serde_json::Value =
+        serde_json::from_str(text1.trim_start_matches('\u{feff}')).unwrap();
     assert_eq!(doc1["inherits"], json!("./corp.json"));
     let entries1 = doc1["entries"].as_array().unwrap();
     assert_eq!(entries1.len(), 2);
     assert_eq!(entries1[0], json!({ "path": "~/.codex/skills" }));
-    assert_eq!(entries1[1]["include_only"], json!(["ego-browser", "helper-real"]));
+    assert_eq!(
+        entries1[1]["include_only"],
+        json!(["ego-browser", "helper-real"])
+    );
     assert!(
         entries1[1]["path"]
             .as_str()
@@ -1433,7 +1451,8 @@ async fn antigravity_junction_windows_sync_reconcile_zero_write_and_recovery() {
     .unwrap();
     assert!(wrote_disable);
     let text2 = std::fs::read_to_string(&skills_json_path).unwrap();
-    let doc2: serde_json::Value = serde_json::from_str(text2.trim_start_matches('\u{feff}')).unwrap();
+    let doc2: serde_json::Value =
+        serde_json::from_str(text2.trim_start_matches('\u{feff}')).unwrap();
     assert_eq!(doc2["exclude"], json!(["my-helper"]));
     assert_eq!(doc2["entries"][1]["include_only"], json!(["ego-browser"]));
     assert!(!load_manifest(&state_dir).skills.contains_key("my-helper"));
@@ -1444,7 +1463,8 @@ async fn antigravity_junction_windows_sync_reconcile_zero_write_and_recovery() {
         reconcile_local_antigravity_junctions_best_effort(&state_dir, &gemini_root, None).await;
     assert!(changed3);
     let text3 = std::fs::read_to_string(&skills_json_path).unwrap();
-    let doc3: serde_json::Value = serde_json::from_str(text3.trim_start_matches('\u{feff}')).unwrap();
+    let doc3: serde_json::Value =
+        serde_json::from_str(text3.trim_start_matches('\u{feff}')).unwrap();
     assert_eq!(doc3["entries"], json!([{ "path": "~/.codex/skills" }]));
     assert!(load_manifest(&state_dir).skills.is_empty());
 
@@ -1460,7 +1480,8 @@ async fn antigravity_junction_windows_sync_reconcile_zero_write_and_recovery() {
         reconcile_local_antigravity_junctions_best_effort(&state_dir, &gemini_root, None).await;
     assert!(changed4);
     let text4 = std::fs::read_to_string(&skills_json_path).unwrap();
-    let doc4: serde_json::Value = serde_json::from_str(text4.trim_start_matches('\u{feff}')).unwrap();
+    let doc4: serde_json::Value =
+        serde_json::from_str(text4.trim_start_matches('\u{feff}')).unwrap();
     assert_eq!(doc4["entries"].as_array().unwrap().len(), 2);
     assert_eq!(doc4["entries"][1]["include_only"], json!(["ego-v2"]));
 
@@ -1670,7 +1691,10 @@ fn antigravity_junction_manifest_failure_rolls_back_skills_json_or_reports_outco
     )
     .unwrap_err();
     assert!(!err_manifest_only.outcome_unknown);
-    assert_eq!(std::fs::read_to_string(&skills_json_path).unwrap(), orig_text);
+    assert_eq!(
+        std::fs::read_to_string(&skills_json_path).unwrap(),
+        orig_text
+    );
 
     // 4. skills.json 已落盘、manifest 失败且回滚也失败 -> 必须返回 outcome_unknown 强制触发读缓存失效
     let state_rb_fail = dir.path().join("state-rb-fail");
@@ -1784,10 +1808,7 @@ async fn antigravity_junction_write_instance_skill_local_integration() {
 
     // 使用隔离临时 state_dir 初始化 HarnessController 与本机桌面授权
     let controller = crate::HarnessController::new(state_dir.clone()).unwrap();
-    controller
-        .auth
-        .desktop_running
-        .store(true, std::sync::atomic::Ordering::Release);
+    controller.auth.set_desktop_running_for_test(true);
     let device = crate::Device {
         id: "test-desktop".into(),
         name: "Test Desktop".into(),
@@ -1799,7 +1820,10 @@ async fn antigravity_junction_write_instance_skill_local_integration() {
         public_origin: None,
         client_id_hash: String::new(),
     };
-    *controller.auth.desktop_device.lock().await = Some(device.clone());
+    controller
+        .auth
+        .set_desktop_device_for_test(Some(device.clone()))
+        .await;
     let auth = controller.authorization(device, Some("skillsSettings"));
 
     let target = SkillTarget {
@@ -1859,7 +1883,12 @@ async fn antigravity_junction_write_instance_skill_local_integration() {
             .unwrap()
             .contains("active_version_dir")
     );
-    assert!(!doc1["entries"][1]["path"].as_str().unwrap().contains("2.0.0"));
+    assert!(
+        !doc1["entries"][1]["path"]
+            .as_str()
+            .unwrap()
+            .contains("2.0.0")
+    );
     assert_eq!(load_manifest(&state_dir).skills.len(), 2);
 
     // 2. 经 write_instance_skill(Disable + write_disable_override=true) 关闭异名联接 `my-ego`：

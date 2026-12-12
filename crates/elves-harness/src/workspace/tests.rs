@@ -303,7 +303,6 @@ async fn fixture_repo_in(
         Device, HarnessController, RemoteAccessSettings, configure_access_key, hash, now_ms,
     };
     use std::sync::Arc;
-    use std::sync::atomic::Ordering;
     let root = std::fs::canonicalize(fixture.path()).unwrap();
     if initialize_git {
         assert!(
@@ -331,9 +330,9 @@ async fn fixture_repo_in(
         read_only: true,
         ..RemoteAccessSettings::default()
     });
-    controller.tunnel.running.store(true, Ordering::SeqCst);
+    controller.tunnel.set_running(true);
     let device = {
-        let mut auth = controller.auth.state.lock().await;
+        let mut auth = controller.auth.lock_state().await;
         let device = Device {
             id: "workspace-detail-device".into(),
             name: "工作区详情回归".into(),
@@ -542,14 +541,14 @@ async fn workspace_preview_expiry_rotation_and_in_place_change_stop_existing_str
     let mut stream = get().await.unwrap().into_body().into_data_stream();
     assert!(stream.next().await.unwrap().is_ok());
     {
-        let mut a = s.controller.auth.state.lock().await;
+        let mut a = s.controller.auth.lock_state().await;
         a.devices[0].expires_at_ms = crate::now_ms() - 1;
     }
     assert!(stream.next().await.unwrap().is_err());
     assert_eq!(get().await.unwrap_err().status_code(), 401);
     drop(stream);
     {
-        let mut a = s.controller.auth.state.lock().await;
+        let mut a = s.controller.auth.lock_state().await;
         a.devices[0].expires_at_ms = crate::now_ms() + 120000;
     }
     let mut stream = get().await.unwrap().into_body().into_data_stream();
@@ -590,7 +589,6 @@ async fn workspace_preview_expiry_rotation_and_in_place_change_stop_existing_str
 #[tokio::test]
 async fn workspace_preview_remote_http_scope_ranges_and_revocation() {
     use std::io::{Seek, SeekFrom, Write};
-    use std::sync::atomic::Ordering;
     let (_root, _data, repo) = fixture_repo().await;
     let (state, headers) = fixture_web_state(&repo);
     let mut f = File::create(repo.root.join("sample.mp4")).unwrap();
@@ -693,7 +691,7 @@ async fn workspace_preview_remote_http_scope_ranges_and_revocation() {
     let mut b = repo.authorization.device.clone();
     b.id = "second-device".into();
     b.token_hash = crate::hash("test-second-cookie");
-    state.controller.auth.state.lock().await.devices.push(b);
+    state.controller.auth.lock_state().await.devices.push(b);
     let mut bh = HeaderMap::new();
     bh.insert(
         header::COOKIE,
@@ -766,11 +764,7 @@ async fn workspace_preview_remote_http_scope_ranges_and_revocation() {
     drop(third);
     let mut local = state.clone();
     local.desktop = true;
-    state
-        .controller
-        .auth
-        .desktop_running
-        .store(true, Ordering::SeqCst);
+    state.controller.auth.set_desktop_running_for_test(true);
     let connected = crate::desktop::connect(local.clone()).await.unwrap();
     let cookie = connected.headers()[header::SET_COOKIE]
         .to_str()
@@ -817,8 +811,7 @@ async fn workspace_preview_remote_http_scope_ranges_and_revocation() {
     state
         .controller
         .auth
-        .state
-        .lock()
+        .lock_state()
         .await
         .devices
         .retain(|d| d.id != repo.authorization.device.id);
@@ -852,11 +845,7 @@ async fn workspace_preview_remote_http_scope_ranges_and_revocation() {
             .status(),
         200
     );
-    state
-        .controller
-        .tunnel
-        .running
-        .store(false, Ordering::SeqCst);
+    state.controller.tunnel.set_running(false);
     lh.insert(header::RANGE, "bytes=-4".parse().unwrap());
     let lr = preview::media::content(
         State(local.clone()),
@@ -1155,7 +1144,7 @@ async fn workspace_multirepo_routes_include_ignored_children_and_scope_same_name
     .await;
     assert!(legacy.get("repositories").is_none());
     assert_eq!(legacy["files"].as_array().unwrap().len(), 2);
-    state.controller.auth.state.lock().await.devices.clear();
+    state.controller.auth.lock_state().await.devices.clear();
     assert_eq!(
         changes(State(state), headers, Json(request))
             .await
@@ -1986,7 +1975,7 @@ async fn project_files_reject_outside_paths_and_revoked_devices() {
         .status_code(),
         404
     );
-    state.controller.auth.state.lock().await.devices.clear();
+    state.controller.auth.lock_state().await.devices.clear();
     assert_eq!(
         file(
             State(state),
@@ -4293,7 +4282,7 @@ async fn workspace_live_reads_keep_content_versions_and_recheck_authorization() 
     )
     .await;
     assert_eq!(moved["files"][0]["section"], "staged");
-    state.controller.auth.state.lock().await.devices.clear();
+    state.controller.auth.lock_state().await.devices.clear();
     assert_eq!(
         change(State(state), headers, Json(detail_query))
             .await
@@ -4311,8 +4300,8 @@ async fn workspace_live_native_notifications_invalidate_shared_reads() {
     };
     let (_fixture, _state_dir, repo) = fixture_repo().await;
     let controller = &repo.authorization.controller;
-    let registry = &controller.workspace.workspace_changes;
-    let mut events = controller.tunnel.events.subscribe();
+    let registry = &controller.workspace.changes();
+    let mut events = controller.tunnel.subscribe_events();
     let file = repo.root.join("live.txt");
     std::fs::write(&file, b"first\n").unwrap();
     let calls = AtomicUsize::new(0);
@@ -4617,7 +4606,7 @@ async fn workspace_conditional_handlers_still_validate_resource_and_authorizatio
         .status_code(),
         404
     );
-    state.controller.auth.state.lock().await.devices.clear();
+    state.controller.auth.lock_state().await.devices.clear();
     assert_eq!(
         changes(
             State(state.clone()),
@@ -6400,7 +6389,7 @@ async fn mention_search_does_not_cache_timed_out_or_cancelled_partial_index() {
         web_state
             .controller
             .workspace
-            .workspace_mention_index
+            .mention_index()
             .get(&root, Some(1))
             .is_none(),
         "超时空索引绝不能污染 9 秒缓存"
@@ -6426,7 +6415,7 @@ async fn mention_search_does_not_cache_timed_out_or_cancelled_partial_index() {
         web_state
             .controller
             .workspace
-            .workspace_mention_index
+            .mention_index()
             .get(&root, Some(1))
             .is_none(),
         "超时残缺索引绝不能写入 9 秒缓存"
@@ -6451,7 +6440,7 @@ async fn mention_search_does_not_cache_timed_out_or_cancelled_partial_index() {
         web_state
             .controller
             .workspace
-            .workspace_mention_index
+            .mention_index()
             .get(&root, Some(1))
             .is_some(),
         "受限上限截断的有效索引应当缓存"

@@ -354,7 +354,7 @@ pub(super) async fn start(
         Err(error) if error.downcast_ref::<StartFailure>() == Some(&StartFailure::PortInUse) => {
             let program = ensure_program(
                 &controller.state_dir,
-                &controller.tunnel.primary.frp_download,
+                &controller.tunnel.primary().frp_download,
             )
             .await?;
             super::frp_recovery::release_local_mapping(&controller.state_dir, &program, &saved)
@@ -414,7 +414,7 @@ async fn start_once(
     anyhow::ensure!(!saved.token.is_empty(), "请先保存 FRP Token");
     let program = ensure_program(
         &controller.state_dir,
-        &controller.tunnel.primary.frp_download,
+        &controller.tunnel.primary().frp_download,
     )
     .await?;
     let tls = if https && saved.config.https_mode == HttpsMode::LocalCertificate {

@@ -26,10 +26,10 @@ async fn harness_history_running_turn_restores_all_messages() {
     assert_eq!(requests[2]["params"]["cursor"], "items:80");
     controller
         .engines
-        .harness
+        .codex()
         .enabled
         .store(false, Ordering::Release);
-    controller.engines.harness.release().await;
+    controller.engines.codex().release().await;
 }
 
 #[tokio::test]
@@ -85,10 +85,10 @@ async fn harness_history_finished_turn_keeps_input_and_advances_item_cursor() {
         assert_eq!(requests[3]["params"]["cursor"], "items:80");
         controller
             .engines
-            .harness
+            .codex()
             .enabled
             .store(false, Ordering::Release);
-        controller.engines.harness.release().await;
+        controller.engines.codex().release().await;
     }
 }
 
@@ -114,10 +114,10 @@ async fn harness_history_rejects_cursor_cycles_and_invalid_client_cursor() {
     assert_eq!(harness_history_requests(directory.path()).len(), 3);
     controller
         .engines
-        .harness
+        .codex()
         .enabled
         .store(false, Ordering::Release);
-    controller.engines.harness.release().await;
+    controller.engines.codex().release().await;
 }
 
 #[tokio::test]
@@ -131,10 +131,10 @@ async fn harness_history_rejects_items_from_another_turn() {
     assert!(error.to_string().contains("归属"));
     controller
         .engines
-        .harness
+        .codex()
         .enabled
         .store(false, Ordering::Release);
-    controller.engines.harness.release().await;
+    controller.engines.codex().release().await;
 }
 
 async fn harness_history_fixture(
@@ -164,7 +164,7 @@ async fn harness_history_fixture(
             json!({"id":item_id,"type":"commandExecution","command":"echo check","status":"completed"})
         }
     }).collect();
-    controller.engines.harness.seed_test_history(
+    controller.engines.codex().seed_test_history(
         json!({"threadId":id,"turns":[{"id":"history-turn","status":status,"startedAt":1000,"items":items}],
             "cursorLoop":cursor_loop,"foreignTurn":foreign_turn})).await.unwrap();
     (directory, authorization, id)
@@ -329,8 +329,8 @@ async fn background_task_api_confirms_native_receipts_and_excludes_foreground_te
             .any(|q| q["method"] == "thread/backgroundTerminals/terminate"
                 || q["method"] == "turn/interrupt")
     );
-    ctrl.engines.harness.enabled.store(false, Ordering::Release);
-    ctrl.engines.harness.release().await;
+    ctrl.engines.codex().enabled.store(false, Ordering::Release);
+    ctrl.engines.codex().release().await;
 }
 
 #[tokio::test]
@@ -361,7 +361,7 @@ async fn background_task_api_rejects_codex_terminals_and_quarantines_legacy_reco
     let legacy = json!({"id":"A","status":"completed","elapsedMs":522,"exitCode":0,
         "command":"git status --short --branch","nativeProcessId":"111"});
     ctrl.engines
-        .harness
+        .codex()
         .seed_test_background_records(
             t,
             vec![
@@ -372,7 +372,7 @@ async fn background_task_api_rejects_codex_terminals_and_quarantines_legacy_reco
         .await
         .unwrap();
     ctrl.engines
-        .harness
+        .codex()
         .seed_test_background_records(
             other,
             vec![json!({
@@ -419,13 +419,15 @@ async fn background_task_api_rejects_codex_terminals_and_quarantines_legacy_reco
         )
         .is_err()
     );
-    ctrl.auth.access_policy.write().unwrap().read_only = true;
+    ctrl.auth
+        .update_access_policy_for_test(|policy| policy.read_only = true);
     assert!(
         ctrl.call_authorized("stopBackgroundTask", payload.clone(), &auth)
             .await
             .is_err()
     );
-    ctrl.auth.access_policy.write().unwrap().read_only = false;
+    ctrl.auth
+        .update_access_policy_for_test(|policy| policy.read_only = false);
     let stopped = ctrl
         .call_authorized("stopBackgroundTask", payload, &auth)
         .await
@@ -465,8 +467,8 @@ async fn background_task_api_rejects_codex_terminals_and_quarantines_legacy_reco
                 || m == "turn/interrupt")),
         "后台任务入口不得查询并误收终端，也不能补查旧记录或停止普通命令"
     );
-    ctrl.engines.harness.enabled.store(false, Ordering::Release);
-    ctrl.engines.harness.release().await;
+    ctrl.engines.codex().enabled.store(false, Ordering::Release);
+    ctrl.engines.codex().release().await;
 }
 
 #[tokio::test]
@@ -476,7 +478,7 @@ async fn harness_external_writer_read_preserves_history_and_recovers_without_res
     let id = uuid::Uuid::new_v4().to_string();
     controller
         .engines
-        .harness
+        .codex()
         .seed_test_subagents(json!({"rows":[{
             "id":id,"name":"外部持有的会话","cwd":directory.path(),"ephemeral":false,
             "threadSource":"user","source":"vscode","status":{"type":"idle"},
@@ -552,10 +554,10 @@ async fn harness_external_writer_read_preserves_history_and_recovers_without_res
     drop(owner);
     controller
         .engines
-        .harness
+        .codex()
         .enabled
         .store(false, Ordering::Release);
-    controller.engines.harness.release().await;
+    controller.engines.codex().release().await;
 }
 
 fn harness_history_requests(directory: &FsPath) -> Vec<Value> {
@@ -577,7 +579,7 @@ async fn harness_fork_history_is_persistent_inclusive_paginated_and_idempotent()
     })).collect();
     controller
         .engines
-        .harness
+        .codex()
         .seed_test_history(json!({"threadId":id,"turns":turns}))
         .await
         .unwrap();
@@ -707,7 +709,7 @@ async fn harness_fork_history_is_persistent_inclusive_paginated_and_idempotent()
             .any(|frame| frame["method"] == "thread/turns/list"
                 && frame["params"]["cursor"] == "turns:100")
     );
-    controller.engines.harness.release().await;
+    controller.engines.codex().release().await;
 }
 
 #[tokio::test]
@@ -718,7 +720,7 @@ async fn harness_fork_guards_side_running_foreign_turn_and_destination() {
     // 否则下面的 createSideThread 会因缺少模式记录返回 503。
     controller
         .engines
-        .harness
+        .codex()
         .seed_test_history(json!({"threadId":id,"contexts":[{"turn_id":"history-turn",
             "collaboration_mode":{"mode":"default","settings":{"developer_instructions":null}}}]}))
         .await
@@ -781,7 +783,7 @@ async fn harness_fork_guards_side_running_foreign_turn_and_destination() {
             .iter()
             .any(|frame| frame["method"] == "turn/interrupt")
     );
-    controller.engines.harness.release().await;
+    controller.engines.codex().release().await;
 }
 
 #[tokio::test]
@@ -834,7 +836,7 @@ async fn harness_fork_name_failure_keeps_created_thread_and_inherits_permissions
             .count(),
         1
     );
-    controller.engines.harness.release().await;
+    controller.engines.codex().release().await;
 }
 
 #[tokio::test]
@@ -851,7 +853,7 @@ async fn harness_history_edit_reverts_paginated_suffix_and_preserves_original_in
     })).collect();
     controller
         .engines
-        .harness
+        .codex()
         .seed_test_history(json!({"threadId":id,"turns":turns}))
         .await
         .unwrap();
@@ -940,7 +942,7 @@ async fn harness_history_edit_reverts_paginated_suffix_and_preserves_original_in
             .await
             .is_err()
     );
-    controller.engines.harness.release().await;
+    controller.engines.codex().release().await;
 }
 
 #[tokio::test]
@@ -969,7 +971,7 @@ async fn harness_history_edit_rejects_stale_foreign_and_running_targets_before_r
             .await
             .is_err()
     );
-    controller.engines.harness.seed_test_history(json!({"threadId":id,"turns":[{
+    controller.engines.codex().seed_test_history(json!({"threadId":id,"turns":[{
         "id":"history-turn","status":"inProgress","items":[{"id":"item-000","type":"userMessage",
             "content":[{"type":"text","text":"继续"}]}]
     }]})).await.unwrap();
@@ -984,7 +986,7 @@ async fn harness_history_edit_rejects_stale_foreign_and_running_targets_before_r
             .iter()
             .any(|frame| frame["method"] == "thread/revert")
     );
-    controller.engines.harness.release().await;
+    controller.engines.codex().release().await;
 }
 
 #[tokio::test]
@@ -1031,7 +1033,7 @@ async fn harness_history_edit_unknown_send_confirms_only_the_same_new_message_wi
             .count(),
         1
     );
-    controller.engines.harness.release().await;
+    controller.engines.codex().release().await;
 }
 
 #[tokio::test]
@@ -1255,7 +1257,7 @@ async fn harness_history_edit_allows_paused_queue_and_blocks_unconfirmed_message
         blocked_err.to_string().contains("未确认消息"),
         "存在未确认消息时必须返回拒绝提示: {blocked_err:#}"
     );
-    controller.engines.harness.release().await;
+    controller.engines.codex().release().await;
 }
 
 #[tokio::test]
@@ -1359,7 +1361,7 @@ async fn harness_session_permissions_persist_and_override_only_the_selected_thre
         .await
         .unwrap();
     assert_eq!(detail["thread"]["permissionMode"], "auto");
-    controller.engines.harness.release().await;
+    controller.engines.codex().release().await;
 }
 
 #[tokio::test]
@@ -1443,7 +1445,7 @@ async fn harness_new_session_defaults_use_independent_config_and_ignore_app_pref
         .await
         .unwrap();
     assert_eq!(detail["thread"]["permissionMode"], "auto");
-    controller.engines.harness.release().await;
+    controller.engines.codex().release().await;
 }
 
 #[tokio::test]
@@ -1453,7 +1455,7 @@ async fn harness_external_writer_rejection_never_delegates_or_reports_a_false_st
     let id = uuid::Uuid::new_v4().to_string();
     controller
         .engines
-        .harness
+        .codex()
         .seed_test_subagents(json!({"rows":[{
             "id":id,"name":"external-writer","cwd":directory.path(),"ephemeral":false,
             "forkedFromId":null,"threadSource":"user","source":"vscode",
@@ -1497,7 +1499,7 @@ async fn harness_external_writer_rejection_never_delegates_or_reports_a_false_st
         .await
         .unwrap();
     assert_eq!(queue["queuedMessages"], json!([]));
-    let audit = controller.engines.harness.audit.snapshot();
+    let audit = controller.engines.codex().audit.snapshot();
     for record in audit["records"]
         .as_array()
         .unwrap()
@@ -1506,7 +1508,7 @@ async fn harness_external_writer_rejection_never_delegates_or_reports_a_false_st
     {
         assert_eq!(record["transports"], json!(["app-server-stdio"]));
     }
-    controller.engines.harness.release().await;
+    controller.engines.codex().release().await;
 }
 
 #[tokio::test]
@@ -1532,7 +1534,7 @@ async fn harness_configured_permissions_are_resolved_on_server_and_preserve_appr
         turn["params"]["approvalPolicy"], "on-request",
         "不能接受客户端伪造的免审批配置"
     );
-    controller.engines.harness.release().await;
+    controller.engines.codex().release().await;
 }
 
 #[tokio::test]
@@ -1782,7 +1784,9 @@ async fn harness_fast_respects_account_admin_model_and_readonly_boundaries() {
         .await
         .unwrap();
     assert!(!saved_fast());
-    controller.auth.access_policy.write().unwrap().read_only = true;
+    controller
+        .auth
+        .update_access_policy_for_test(|policy| policy.read_only = true);
     let result = controller
         .call_authorized(
             "setFast",
@@ -1941,7 +1945,7 @@ async fn subagent_fixture() -> (tempfile::TempDir, HarnessAuthorization, String,
     authorization
         .controller
         .engines
-        .harness
+        .codex()
         .seed_test_subagents(seed.clone())
         .await
         .unwrap();
@@ -2000,7 +2004,7 @@ async fn harness_related_subagents_reuse_the_cached_summary_until_a_related_even
     assert_eq!(summary(&second), summary(&first));
     controller
         .engines
-        .harness
+        .codex()
         .push_test_event(
             json!({"method":"remote/relatedThreadsChanged","params":{"threadId":root}}),
         )
@@ -2012,7 +2016,7 @@ async fn harness_related_subagents_reuse_the_cached_summary_until_a_related_even
         "关联事件后按最新状态重建"
     );
     assert_eq!(summary(&third), summary(&first));
-    controller.engines.harness.release().await;
+    controller.engines.codex().release().await;
 }
 
 #[tokio::test]
@@ -2057,7 +2061,7 @@ async fn harness_subagents_restore_nested_archived_and_ephemeral_children_read_o
             .count()
             >= 2
     );
-    controller.engines.harness.release().await;
+    controller.engines.codex().release().await;
 }
 
 #[tokio::test]
@@ -2150,7 +2154,7 @@ async fn harness_subagent_history_pages_and_all_write_guards_remain_separate() {
         })
         .collect();
     assert!(child_writes.is_empty(), "{child_writes:?}");
-    controller.engines.harness.release().await;
+    controller.engines.codex().release().await;
 }
 
 #[tokio::test]
@@ -2164,7 +2168,7 @@ async fn harness_subagent_snapshot_unavailable_does_not_expire_an_active_child()
         seed["snapshotError"] = json!({"code":code,"message":message});
         controller
             .engines
-            .harness
+            .codex()
             .seed_test_subagents(seed.clone())
             .await
             .unwrap();
@@ -2183,7 +2187,7 @@ async fn harness_subagent_snapshot_unavailable_does_not_expire_an_active_child()
         assert_eq!(detail["thread"]["readOnly"], true);
         assert_eq!(detail["thread"]["status"]["type"], "active");
     }
-    controller.engines.harness.release().await;
+    controller.engines.codex().release().await;
 }
 
 #[tokio::test]
@@ -2202,7 +2206,7 @@ async fn harness_subagents_expiry_and_lookup_failures_do_not_restart_or_fake_emp
     seed["events"] = json!([{"method":"thread/closed","params":{"threadId":"agent-live"}}]);
     controller
         .engines
-        .harness
+        .codex()
         .seed_test_subagents(seed.clone())
         .await
         .unwrap();
@@ -2217,7 +2221,7 @@ async fn harness_subagents_expiry_and_lookup_failures_do_not_restart_or_fake_emp
     seed["listFailure"] = json!(true);
     controller
         .engines
-        .harness
+        .codex()
         .seed_test_subagents(seed)
         .await
         .unwrap();
@@ -2234,5 +2238,5 @@ async fn harness_subagents_expiry_and_lookup_failures_do_not_restart_or_fake_emp
             .await
             .is_ok()
     );
-    controller.engines.harness.release().await;
+    controller.engines.codex().release().await;
 }

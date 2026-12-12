@@ -789,7 +789,7 @@ test("软重连宽限态：已在线遇短波动保持 connected=true、顶栏�
         },
       });
       assert.equal(entered, true);
-      assert.equal(coreState.connected, true, "宽限期内不得把 connected 置为 false");
+      assert.equal(coreState.getConnected(), true, "宽限期内不得把 connected 置为 false");
       assert.equal(connState.connectionReconnecting, true);
       assert.equal(indicator.textContent, "重连中…");
       assert.equal(indicator.classes.has("pending"), true);
@@ -799,7 +799,7 @@ test("软重连宽限态：已在线遇短波动保持 connected=true、顶栏�
 
       // 2) 宽限期内探测返回失败且 preserveGrace=true 时，仍不提前降级硬离线
       await assert.rejects(connection.syncConnectionState(mockStream, { recoveryProbe: true, preserveGrace: true }));
-      assert.equal(coreState.connected, true);
+      assert.equal(coreState.getConnected(), true);
       assert.equal(scheduledRetiredCount, 0);
 
       // 3) 2 秒后网络恢复、WS 打开且探测成功：立即无缝恢复在线，且宽限到期后不再误触发硬离线
@@ -808,11 +808,11 @@ test("软重连宽限态：已在线遇短波动保持 connected=true、顶栏�
       mockStream.readyState = 1;
       const synced = await connection.syncConnectionState(mockStream, { recoveryProbe: true, preserveGrace: true });
       assert.equal(synced, true);
-      assert.equal(coreState.connected, true);
+      assert.equal(coreState.getConnected(), true);
       assert.equal(connState.connectionReconnecting, false);
       await clock.advance(5000);
       assert.equal(retiredCount, 0, "恢复后旧宽限计时器必须已撤销");
-      assert.equal(coreState.connected, true);
+      assert.equal(coreState.getConnected(), true);
 
       // 4) 再次进入宽限态且持续断网超过 4500ms：到期正式降级硬离线并退役读取
       mockStream.readyState = 0;
@@ -826,11 +826,11 @@ test("软重连宽限态：已在线遇短波动保持 connected=true、顶栏�
         },
       });
       await clock.advance(4499);
-      assert.equal(coreState.connected, true);
+      assert.equal(coreState.getConnected(), true);
       await clock.advance(1);
       assert.equal(retiredCount, 1);
       assert.equal(scheduledRetiredCount, 1);
-      assert.equal(coreState.connected, false, "持续断网超过宽限期必须正式降级为硬离线");
+      assert.equal(coreState.getConnected(), false, "持续断网超过宽限期必须正式降级为硬离线");
       assert.equal(indicator.textContent, "连接中断");
       assert.ok(sessionProbeCalls >= 2);
     }
@@ -844,7 +844,7 @@ test("硬离线时编辑框保持可编辑草稿不踢焦，仅禁用联机发�
   assert.match(composerEditorBindingsSource, /isReadOnly: \(\) => isPromptReadOnly\(\),/);
   assert.match(composerViewModelSource, /else if \(blockedBy === "offline"\) sendTitle = "连接中断，恢复连接后可发送";/);
   assert.match(composerViewModelSource, /sendBtn\.title = snap\.sendTitle;/);
-  assert.match(composerViewModelSource, /: !\(typeof paneOnline === "boolean" \? paneOnline : connected\) \? "连接已中断，可继续编辑草稿，恢复连接后发送…"/);
+  assert.match(composerViewModelSource, /: !\(typeof paneOnline === "boolean" \? paneOnline : getConnected\(\)\) \? "连接已中断，可继续编辑草稿，恢复连接后发送…"/);
   assert.match(
     composerViewModelSource,
     /const keepReadOnlyTips = !ownedElsewhere && !expired && !closed;\s*const keepDraftFocus = !\(typeof promptReadOnly === "boolean" \? promptReadOnly : readOnly\);\s*const readOnlyOverlayOptions = \{[\s\S]*?keepContextUsage: keepReadOnlyTips,[\s\S]*?keepApprovalComposerFocus: keepDraftFocus,/
@@ -1007,14 +1007,14 @@ test("第 1 轮回归：在线直接切网首探失败自动入宽限态、宽�
 
       // 1) 在线态直接 Wi-Fi↔5G 切网（未先入宽限态）发起 preserveGrace:true 探测失败：应自动进入宽限态而非硬离线
       await assert.rejects(connection.syncConnectionState(mockStream, { recoveryProbe: true, preserveGrace: true, reason: "route-change" }));
-      assert.equal(coreState.connected, true, "在线直接切网首探失败必须自动进入宽限态，不得直接打入硬离线");
+      assert.equal(coreState.getConnected(), true, "在线直接切网首探失败必须自动进入宽限态，不得直接打入硬离线");
       assert.equal(connState.connectionReconnecting, true);
       assert.deepEqual(indicator.children.map(c => c.textContent), ["zrok 重连中…", "ngrok 重连中…"]);
       assert.deepEqual(indicator.children.map(c => c.className), ["connection-route pending", "connection-route pending"]);
 
       // 2) 宽限期内切换会话调用 syncConnectionForActiveBackend：保持宽限态且不递增 connectionCycleVersion
       connection.syncConnectionForActiveBackend();
-      assert.equal(coreState.connected, true, "宽限期切换会话不得击穿宽限态");
+      assert.equal(coreState.getConnected(), true, "宽限期切换会话不得击穿宽限态");
       assert.equal(connState.connectionReconnecting, true);
       assert.equal(connState.connectionCycleVersion, cycle, "宽限期切换会话不得递增 connectionCycleVersion 废掉在途探测");
 
@@ -1028,7 +1028,7 @@ test("第 1 轮回归：在线直接切网首探失败自动入宽限态、宽�
       });
       await clock.advance(4500);
       assert.equal(expiredCalled, 1, "后传入的 onExpire 与更短截止时间必须生效");
-      assert.equal(coreState.connected, false);
+      assert.equal(coreState.getConnected(), false);
     }
   );
 });
@@ -1156,7 +1156,7 @@ test("第 2 轮回归：半开 OPEN 宽限期切会话不误清宽限、重复 o
       assert.equal(indicator.classes.has("online"), false, "核对完成前指示器绝不能闪绿");
       pendingResolve();
       await clock.flushMicrotasks();
-      assert.equal(coreState.connected, false, "最终核对失败后应正式转硬离线");
+      assert.equal(coreState.getConnected(), false, "最终核对失败后应正式转硬离线");
       assert.equal(expireCount, 0);
 
       // 3) 若离线态到期走 expireHandler：只执行最新 1 次回调（expireCount === 1 而非 11）
@@ -1249,10 +1249,10 @@ test("方案 A / 第 3 轮回归：单一网络事实源消除 300ms 延迟快�
       streamCalls.length = 0;
       for (const cb of winListeners.get("online")) cb();
       await clock.flushMicrotasks();
-      assert.equal(coreState.connected, true);
+      assert.equal(coreState.getConnected(), true);
       assert.equal(connState.connectionReconnecting, false, "online 恢复后应已退出宽限态");
       await clock.advance(500); // 跨过原 300ms 定时器到期点
-      assert.equal(coreState.connected, true, "t=300ms 陈旧 navigator.connection 快照绝不能反杀已恢复的在线连接");
+      assert.equal(coreState.getConnected(), true, "t=300ms 陈旧 navigator.connection 快照绝不能反杀已恢复的在线连接");
       assert.equal(connState.connectionReconnecting, false);
       assert.equal(streamCalls.some(c => c.online === false), false, "不得向底层派发过期离线信号");
 
@@ -1261,7 +1261,7 @@ test("方案 A / 第 3 轮回归：单一网络事实源消除 300ms 延迟快�
       connection.setConnection(false);
       fakeStream.readyState = 1;
       connection.syncConnectionForActiveBackend();
-      assert.equal(coreState.connected, false, "离线态切会话绝不能借残留 stream.readyState=OPEN 把硬离线复活成假在线");
+      assert.equal(coreState.getConnected(), false, "离线态切会话绝不能借残留 stream.readyState=OPEN 把硬离线复活成假在线");
 
       // (2c) P2-1: Android 原生权威联网（connected:true）遇 WebView 滞后 navigator.onLine=false 时，
       //      单一网络事实源立即可见，首探失败后 800ms 快探顺利执行且宽限到期能发起最终核对不误落硬离线
@@ -1283,7 +1283,7 @@ test("方案 A / 第 3 轮回归：单一网络事实源消除 300ms 延迟快�
       apiShouldFail = false;
       fakeStream.readyState = 1;
       await clock.advance(3500);
-      assert.equal(coreState.connected, true, "原生权威联网且流已 OPEN 时，宽限到期最终核对必须放行并恢复在线");
+      assert.equal(coreState.getConnected(), true, "原生权威联网且流已 OPEN 时，宽限到期最终核对必须放行并恢复在线");
       assert.equal(connState.connectionReconnecting, false);
     }
   );
@@ -1431,14 +1431,14 @@ test("终审 7 项回归：宽限尾段恢复不反杀、硬离线首探失败�
       for (const cb of winListeners.get("offline")) cb();
       fakeStream.readyState = 0; // 模拟 1.2s 后旧 WS 拆断
       await clock.advance(4200);
-      assert.equal(coreState.connected, true);
+      assert.equal(coreState.getConnected(), true);
       streamCalls.length = 0;
       navigator.onLine = true;
       // 新 WS 仍在握手（readyState=0），HTTP 探测正常返回
       for (const cb of winListeners.get("online")) cb();
       await clock.flushMicrotasks();
       await clock.advance(500); // 跨过原 t=4500ms 截止点（t=4700ms）
-      assert.equal(coreState.connected, true, "宽限尾段恢复在线后，原 4500ms 旧离线倒计时绝不能把正在握手的新连接反杀为硬离线");
+      assert.equal(coreState.getConnected(), true, "宽限尾段恢复在线后，原 4500ms 旧离线倒计时绝不能把正在握手的新连接反杀为硬离线");
       assert.equal(streamCalls.some(c => c.online === false && c.immediate), false, "恢复在线后绝不得再执行旧离线 immediate 拆流");
       assert.equal(streamCalls.some(c => c.reason === "resume-open" && c.online === true), true);
 
@@ -1528,7 +1528,7 @@ test("终审 7 项回归：宽限尾段恢复不反杀、硬离线首探失败�
       document.hidden = false;
       for (const cb of docListeners.get("visibilitychange")) cb();
       assert.equal(connState.isNetworkOnline(), false, "无滞后正常切 5G 后退后台断网回前台必须准确识别离线");
-      assert.equal(coreState.connected, true, "首次后台断网回前台应进入 4.5s 软重连宽限而非瞬间硬离线");
+      assert.equal(coreState.getConnected(), true, "首次后台断网回前台应进入 4.5s 软重连宽限而非瞬间硬离线");
       assert.equal(connState.connectionReconnecting, true);
 
       // (3d-4) 收尾 Bug 3: 断网宽限尾段 [4250ms, 4500ms] 收到原生 5G 恢复，同步撤销旧离线 onExpire，跨过 4500ms 绝不反杀硬离线
@@ -1543,7 +1543,7 @@ test("终审 7 项回归：宽限尾段恢复不反杀、硬离线首探失败�
         cb({ detail: { transport: "cellular", connected: true, changed: true, reason: "route-change" } });
       }
       await clock.advance(200); // 跨过原 t=4500ms（到达 t=4550ms，尚在 250ms 防抖前）
-      assert.equal(coreState.connected, true, "宽限尾段收到原生 5G 恢复必须同步延长宽限并撤销旧离线 onExpire，绝不提前反杀硬离线");
+      assert.equal(coreState.getConnected(), true, "宽限尾段收到原生 5G 恢复必须同步延长宽限并撤销旧离线 onExpire，绝不提前反杀硬离线");
       assert.equal(streamCalls.some(c => c.online === false && c.immediate), false);
 
       // (3e) Bug 4 [P1]: 5G 在线（原生 overrideOnline=true + 滞后 navigator.onLine=false）退后台 2 秒未切网再回前台，
@@ -1565,7 +1565,7 @@ test("终审 7 项回归：宽限尾段恢复不反杀、硬离线首探失败�
       await clock.flushMicrotasks();
       assert.equal(connState.isNetworkOnline(), true, "退后台不得无条件清除原生在线权威态");
       assert.equal(streamCalls.some(c => c.online === false && c.immediate), false, "网络未变切回前台绝不得当场拆毁健康 5G 连接");
-      assert.equal(coreState.connected, true);
+      assert.equal(coreState.getConnected(), true);
 
       // (3f) Bug 6 [P2]: startConnectionPoll 15s 轮询在滞后 navigator.onLine=false 下恢复在线后，
       //      必须校准 noteHttpNetworkReachable，随后切会话调用 syncConnectionForActiveBackend 绝不掉回硬离线
@@ -1575,10 +1575,10 @@ test("终审 7 项回归：宽限尾段恢复不反杀、硬离线首探失败�
       fakeStream.readyState = 1;
       lifecycle.startConnectionPoll("dev-r4");
       await clock.advance(15000);
-      assert.equal(coreState.connected, true, "15s 轮询证实服务与流在线后应恢复在线");
+      assert.equal(coreState.getConnected(), true, "15s 轮询证实服务与流在线后应恢复在线");
       assert.equal(connState.isNetworkOnline(), true, "15s 轮询恢复在线必须同步校准网络事实源");
       connection.syncConnectionForActiveBackend();
-      assert.equal(coreState.connected, true, "轮询恢复在线后切会话绝不得因滞后 navigator.onLine=false 掉回硬离线");
+      assert.equal(coreState.getConnected(), true, "轮询恢复在线后切会话绝不得因滞后 navigator.onLine=false 掉回硬离线");
       lifecycle.stopConnectionPoll();
 
       //     (6b) Bug 2: 断网后触发的新 readConnectionSession/startConnectionPoll 绝不复用断网前在途 sessionRequest 冒领新代次
@@ -1629,7 +1629,7 @@ test("终审 7 项回归：宽限尾段恢复不反杀、硬离线首探失败�
       await clock.advance(1500); // 跨过 1500ms 原生保护窗
       assert.equal(connState.isNetworkOnline(), true, "保护窗内被拦截的滞后 window.offline 必须同步补写 overrideOnline=true，到期绝不脑裂翻为 false");
       connection.syncConnectionForActiveBackend();
-      assert.equal(coreState.connected, true, "跨过 1500ms 后切会话不得误掉回硬离线");
+      assert.equal(coreState.getConnected(), true, "跨过 1500ms 后切会话不得误掉回硬离线");
       // 一旦 WebView navigator.onLine 追平回 true，isNetworkOnline() 立刻自动卸载 overrideOnline
       navigator.onLine = true;
       assert.equal(connState.isNetworkOnline(), true);
@@ -1766,7 +1766,7 @@ test("终审 7 项回归：宽限尾段恢复不反杀、硬离线首探失败�
       assert.equal(abortedSignals[0].aborted, true);
       const oldResult = await syncInFlight; // 必须静默 resolve false，绝不 reject 弹红错也不调用 setConnection(false)
       assert.equal(oldResult, false, "跨 networkGeneration 被主动中止的旧 syncConnectionState 必须静默返回 false");
-      assert.equal(coreState.connected, true, "跨代次主动中止旧请求绝不得击穿 4.5s 软重连宽限或将正常切网打入硬离线");
+      assert.equal(coreState.getConnected(), true, "跨代次主动中止旧请求绝不得击穿 4.5s 软重连宽限或将正常切网打入硬离线");
       assert.equal(connState.connectionReconnecting, true);
       connState.cancelConnectionProbe();
       await newerRead;

@@ -1,19 +1,24 @@
 //! Claude 原生历史、Token 统计与流式帧投影纯函数。
 
+use elves_protocol_types::{TurnMut, TurnRef, internal_keys::*};
+
 use super::*;
 
-pub(super) fn shared_history_has_new_content(previous: &[Value], current: &[Value]) -> bool {
+pub(super) fn shared_history_has_new_content<T: std::borrow::Borrow<Value>>(
+    previous: &[T],
+    current: &[Value],
+) -> bool {
     fn user_content_changed(old: &Value, current: &Value) -> bool {
         use std::borrow::Cow;
         use std::collections::HashSet;
         let accepted: Vec<_> = [old, current]
             .into_iter()
             .flat_map(|item| item["content"].as_array().into_iter().flatten())
-            .filter(|part| part["type"] == "image" && part["_nativePath"].is_string())
+            .filter(|part| part["type"] == "image" && part[KEY_NATIVE_PATH].is_string())
             .collect();
         let paths: HashSet<_> = accepted
             .iter()
-            .filter_map(|image| image["_nativePath"].as_str())
+            .filter_map(|image| image[KEY_NATIVE_PATH].as_str())
             .map(|path| format!("@{path}"))
             .collect();
         let urls: HashSet<_> = accepted
@@ -32,7 +37,7 @@ pub(super) fn shared_history_has_new_content(previous: &[Value], current: &[Valu
                 .filter_map(|part| {
                     // 用户要求修复历史缺图/隐藏上传路径不重置未读；已受理原图及内部关联元数据不是新增正文。
                     if part["type"] == "image"
-                        && (part["_nativePath"].is_string()
+                        && (part[KEY_NATIVE_PATH].is_string()
                             || part["url"].as_str().is_some_and(|url| urls.contains(url)))
                     {
                         return None;
@@ -58,12 +63,13 @@ pub(super) fn shared_history_has_new_content(previous: &[Value], current: &[Valu
         }
         visible(old, &paths, &urls) != visible(current, &paths, &urls)
     }
-    fn items(turns: &[Value]) -> HashMap<(&str, &str, &str), &Value> {
+    fn items<U: std::borrow::Borrow<Value>>(turns: &[U]) -> HashMap<(&str, &str, &str), &Value> {
         let mut result = HashMap::new();
         for turn in turns {
+            let turn = turn.borrow();
             // 原生用户 UUID 不随网页 client ID 补齐或连接代次改变；不能用展示轮次 ID 判断新消息。
-            let native_user = turn["_nativeUserId"]
-                .as_str()
+            let native_user = TurnRef::new(turn)
+                .native_user_id()
                 .or_else(|| turn["id"].as_str())
                 .unwrap_or("");
             for item in turn["items"].as_array().into_iter().flatten() {
@@ -105,8 +111,9 @@ pub(super) fn shared_history_has_new_content(previous: &[Value], current: &[Valu
     let previous_agent_texts: std::collections::HashSet<(&str, &str)> = previous
         .iter()
         .flat_map(|turn| {
-            let native_user = turn["_nativeUserId"]
-                .as_str()
+            let turn = turn.borrow();
+            let native_user = TurnRef::new(turn)
+                .native_user_id()
                 .or_else(|| turn["id"].as_str())
                 .unwrap_or("");
             turn["items"]
@@ -164,7 +171,7 @@ pub(super) fn shared_history_has_new_content(previous: &[Value], current: &[Valu
                             | "backgroundStatus"
                             | "statusOnly"
                             | "ambient"
-                            | "_sdkTaskResult"
+                            | KEY_SDK_TASK_RESULT
                             | "startedAtMs"
                             | "backgroundEndedAtMs"
                     ) && if key.1 == "claudeTaskNotification" && field == "type" {
@@ -188,11 +195,17 @@ pub(super) fn shared_history_has_new_content(previous: &[Value], current: &[Valu
     })
 }
 
-pub(super) fn repaired_history_baseline(previous: &[Value], frame: &Value) -> Option<Vec<Value>> {
+pub(super) fn repaired_history_baseline<T: std::borrow::Borrow<Value>>(
+    previous: &[T],
+    frame: &Value,
+) -> Option<Vec<Value>> {
     let rows = frame["messages"].as_array()?;
     let users: HashMap<_, _> = previous
         .iter()
-        .filter_map(|turn| turn["_nativeUserId"].as_str().map(|id| (id, turn)))
+        .filter_map(|turn_item| {
+            let turn = turn_item.borrow();
+            TurnRef::new(turn).native_user_id().map(|id| (id, turn))
+        })
         .collect();
     if !rows.iter().any(|row| {
         (row["isCompactSummary"] == true
@@ -207,7 +220,7 @@ pub(super) fn repaired_history_baseline(previous: &[Value], frame: &Value) -> Op
     // 用户要求内部摘要/中断假消息修复不误报未读：只修复原快照已见消息之前的归属，其后的真正新内容仍正常判断。
     let item_ids: std::collections::HashSet<_> = previous
         .iter()
-        .flat_map(|turn| turn["items"].as_array().into_iter().flatten())
+        .flat_map(|turn| turn.borrow()["items"].as_array().into_iter().flatten())
         .filter_map(|item| item["id"].as_str())
         .collect();
     let mut last_user = "";
@@ -243,12 +256,12 @@ pub(super) fn repaired_history_baseline(previous: &[Value], frame: &Value) -> Op
             || row["subtype"] == "turn_duration"
                 && users
                     .get(last_user)
-                    .is_some_and(|turn| turn["_nativeDone"] == true)
+                    .is_some_and(|turn| TurnRef::new(turn).native_done())
         {
             boundary = Some(index);
         }
     }
-    let mut repaired = previous.to_vec();
+    let mut repaired: Vec<Value> = previous.iter().map(|t| t.borrow().clone()).collect();
     for row in &rows[..=boundary?] {
         if row["type"] != "user" {
             continue;
@@ -459,15 +472,23 @@ pub(super) fn native_token_usage(messages: &[Value], initialization: &Value) -> 
     Value::Null
 }
 
-pub(super) fn restore_shared_images(previous: &[Value], current: &mut [Value]) {
+pub(super) fn restore_shared_images<T: std::borrow::Borrow<Value>>(
+    previous: &[T],
+    current: &mut [Value],
+) {
     // 用户要求重连不丢已受理原图：原图文件暂不可读时复用已持久化的图片；不把全历史 Base64 再塞进 initialize 控制帧。
     let old_turns: HashMap<_, _> = previous
         .iter()
-        .filter_map(|turn| turn["_nativeUserId"].as_str().map(|native| (native, turn)))
+        .filter_map(|turn_item| {
+            let turn = turn_item.borrow();
+            TurnRef::new(turn)
+                .native_user_id()
+                .map(|native| (native, turn))
+        })
         .collect();
     for turn in current {
-        let Some(old) = turn["_nativeUserId"]
-            .as_str()
+        let Some(old) = TurnRef::new(turn)
+            .native_user_id()
             .and_then(|native| old_turns.get(native))
         else {
             continue;
@@ -485,7 +506,7 @@ pub(super) fn restore_shared_images(previous: &[Value], current: &mut [Value]) {
             .flatten()
             .filter(|item| item["type"] == "userMessage")
             .flat_map(|item| item["content"].as_array().into_iter().flatten())
-            .filter(|image| image["type"] == "image" && image["_nativePath"].is_string())
+            .filter(|image| image["type"] == "image" && image[KEY_NATIVE_PATH].is_string())
             .collect();
         if images.is_empty() {
             continue;
@@ -494,8 +515,8 @@ pub(super) fn restore_shared_images(previous: &[Value], current: &mut [Value]) {
         parts.retain(|part| {
             !images.iter().any(|image| {
                 part["type"] == "image"
-                    && (part["_nativePath"] == image["_nativePath"]
-                        || part["_nativePath"].is_null() && part["url"] == image["url"])
+                    && (part[KEY_NATIVE_PATH] == image[KEY_NATIVE_PATH]
+                        || part[KEY_NATIVE_PATH].is_null() && part["url"] == image["url"])
             })
         });
         let at = parts
@@ -606,7 +627,7 @@ pub(super) fn project_shared_setting_changes(
         if (model_changed || effort_changed)
             && let Some(turn) = owner.and_then(|index| turns.get_mut(index))
         {
-            let native_user = turn["_nativeUserId"].as_str().unwrap_or("").to_owned();
+            let native_user = TurnRef::new(turn).native_user_id().unwrap_or("").to_owned();
             let response = row["message"]["id"]
                 .as_str()
                 .or_else(|| row["uuid"].as_str())
@@ -747,10 +768,17 @@ impl<'a, 'g> AnchoredHistoryProjector<'a, 'g> {
                         items.push(item);
                     }
                 }
-                None => self.turns.push(
-                    json!({"id":format!("event-{item_id}"),"_nativeUserId":row["uuid"],
-                    "_nativeDone":true,"status":"completed","itemsComplete":true,"items":[item]}),
-                ),
+                None => {
+                    let mut turn = json!({
+                        "id": format!("event-{item_id}"),
+                        "status": "completed",
+                        "itemsComplete": true,
+                        "items": [item]
+                    });
+                    turn[KEY_NATIVE_USER_ID] = row["uuid"].clone();
+                    TurnMut::new(&mut turn).set_native_done(true);
+                    self.turns.push(turn);
+                }
             }
             if let Some(id) = row["uuid"].as_str() {
                 let idx = self.turns.len() - 1;
@@ -886,14 +914,15 @@ impl<'a, 'g> AnchoredHistoryProjector<'a, 'g> {
             } else {
                 format!("goal-{native_uuid}")
             };
-            self.turns.push(json!({
+            let mut turn = json!({
                 "id": turn_id,
-                "_nativeUserId": row["uuid"],
-                "_nativeDone": true,
                 "status": "completed",
                 "itemsComplete": true,
                 "items": [item],
-            }));
+            });
+            turn[KEY_NATIVE_USER_ID] = row["uuid"].clone();
+            TurnMut::new(&mut turn).set_native_done(true);
+            self.turns.push(turn);
         }
         if !native_uuid.is_empty() {
             self.native_positions
@@ -954,11 +983,15 @@ impl<'a, 'g> AnchoredHistoryProjector<'a, 'g> {
                 items.push(item);
             }
         } else {
-            self.turns.push(
-                json!({"id":format!("compact-{}",row["uuid"].as_str().unwrap_or("")),
-                "_nativeUserId":row["uuid"],"_nativeDone":true,"status":"completed",
-                "itemsComplete":true,"items":[item]}),
-            );
+            let mut turn = json!({
+                "id": format!("compact-{}", row["uuid"].as_str().unwrap_or("")),
+                "status": "completed",
+                "itemsComplete": true,
+                "items": [item]
+            });
+            turn[KEY_NATIVE_USER_ID] = row["uuid"].clone();
+            TurnMut::new(&mut turn).set_native_done(true);
+            self.turns.push(turn);
         }
         if let Some(id) = row["uuid"].as_str() {
             self.native_positions
@@ -980,14 +1013,14 @@ impl<'a, 'g> AnchoredHistoryProjector<'a, 'g> {
                 self.turns
                     .len()
                     .checked_sub(1)
-                    .filter(|index| self.turns[*index]["_nativeDone"] != true)
+                    .filter(|index| !TurnRef::new(&self.turns[*index]).native_done())
             });
         if let Some(index) = owner {
             let turn = &mut self.turns[index];
             if turn["status"] != "failed" {
                 turn["status"] = json!("interrupted");
             }
-            turn["_nativeDone"] = json!(true);
+            TurnMut::new(turn).set_native_done(true);
             turn["turnCompletedAtMs"] = row["timestampMs"].clone();
             turn["nativeInterruption"] = json!({"source":"claude","id":row["uuid"],
                 "responseId":response,"text":text});
@@ -1025,7 +1058,9 @@ impl<'a, 'g> AnchoredHistoryProjector<'a, 'g> {
                 && self.web_image_paths.insert(path.to_owned())
                 && let Some(parts) = content.as_array_mut()
             {
-                parts.push(json!({"type":"image","url":image["url"],"_nativePath":path}));
+                let mut img = json!({"type": "image", "url": image["url"]});
+                img[KEY_NATIVE_PATH] = json!(path);
+                parts.push(img);
             }
         }
         for part in content.as_array_mut().into_iter().flatten() {
@@ -1039,15 +1074,17 @@ impl<'a, 'g> AnchoredHistoryProjector<'a, 'g> {
         let client_id = self.frame["clients"][native_user]
             .as_str()
             .unwrap_or(native_user);
-        let mut turn = json!({"id":client_id,"_nativeUserId":native_user,
-            "_nativeEditable":row["nativeEditable"] == true,
-            "_process":self.generation,"status":"completed","itemsView":"full","itemsComplete":true,
+        let mut turn = json!({"id":client_id,
+            "status":"completed","itemsView":"full","itemsComplete":true,
             "turnStartedAtMs":row["timestampMs"],
             "items":[{"id":client_id,"clientId":client_id,"type":"userMessage",
                 "content":content,"sentAtMs":row["timestampMs"]}]});
+        turn[KEY_NATIVE_USER_ID] = json!(native_user);
+        turn[KEY_NATIVE_EDITABLE] = json!(row["nativeEditable"] == true);
+        turn[KEY_PROCESS] = json!(self.generation);
         // 原生任务清单跨轮次延续：新轮次从上一轮的最终清单开始。
         if let Some(tasks) = self.turns.last().and_then(tools::carried_tasks) {
-            turn["_claudeTaskSeed"] = tasks;
+            turn[KEY_CLAUDE_TASK_SEED] = tasks;
         }
         self.turns.push(turn);
     }
@@ -1083,7 +1120,7 @@ impl<'a, 'g> AnchoredHistoryProjector<'a, 'g> {
                 }
             }
         } else if row["subtype"] == "turn_duration" {
-            turn["_nativeDone"] = json!(true);
+            TurnMut::new(turn).set_native_done(true);
             turn["turnCompletedAtMs"] = row["timestampMs"].clone();
             if row["durationMs"]
                 .as_u64()
@@ -1093,7 +1130,7 @@ impl<'a, 'g> AnchoredHistoryProjector<'a, 'g> {
             }
         } else if row["type"] == "system" && row["subtype"] == "api_retry" {
             // 记录当前轮次最新一次 API 重试信息；仅在轮次仍运行中时投影为原位重连条，不伪造终态错误。
-            turn["_claudeApiRetry"] = row.clone();
+            turn[KEY_CLAUDE_API_RETRY] = row.clone();
         } else if matches!(row["type"].as_str(), Some("assistant" | "user")) {
             if row["type"] == "assistant" && row["isApiErrorMessage"] == true {
                 // 用户要求统一错误展示且会话报错不能当作正常回复：API 错误行不再投影为普通 agentMessage，
@@ -1101,22 +1138,20 @@ impl<'a, 'g> AnchoredHistoryProjector<'a, 'g> {
                 let error_obj = claude_api_error_value(row, &content);
                 turn["status"] = json!("failed");
                 turn["error"] = error_obj;
-                turn["_nativeDone"] = json!(true);
+                TurnMut::new(turn).set_native_done(true);
                 if !row["timestampMs"].is_null() {
                     turn["turnCompletedAtMs"] = row["timestampMs"].clone();
                 }
-                if let Some(obj) = turn.as_object_mut() {
-                    obj.remove("_claudeApiRetry");
-                }
+                TurnMut::new(turn).remove_field(KEY_CLAUDE_API_RETRY);
                 if self.verify_replies
-                    && let Some(native_user) = turn["_nativeUserId"].as_str()
+                    && let Some(native_user) = TurnRef::new(turn).native_user_id()
                     && let Some(client) = self.frame["clients"][native_user].as_str()
                 {
                     self.reply_evidence.observe(client, native_user, row);
                 }
             } else {
                 if self.verify_replies
-                    && let Some(native_user) = turn["_nativeUserId"].as_str()
+                    && let Some(native_user) = TurnRef::new(turn).native_user_id()
                     && let Some(client) = self.frame["clients"][native_user].as_str()
                 {
                     self.reply_evidence.observe(client, native_user, row);
@@ -1126,10 +1161,8 @@ impl<'a, 'g> AnchoredHistoryProjector<'a, 'g> {
                 native_frame["message"]["content"] = content;
                 project_frame(turn, &native_frame);
                 subagents::observe_result(turn, &native_frame);
-                if row["type"] == "assistant"
-                    && let Some(obj) = turn.as_object_mut()
-                {
-                    obj.remove("_claudeApiRetry");
+                if row["type"] == "assistant" {
+                    TurnMut::new(turn).remove_field(KEY_CLAUDE_API_RETRY);
                 }
                 if self.frame["subagentReadOnly"] == true
                     && row["type"] == "assistant"
@@ -1139,7 +1172,7 @@ impl<'a, 'g> AnchoredHistoryProjector<'a, 'g> {
                     )
                 {
                     // 子代理原生 end_turn 结束的是本次输入轮次；不得把多次续聊合并，或将等待下一次输入计入执行耗时。
-                    turn["_nativeDone"] = json!(true);
+                    TurnMut::new(turn).set_native_done(true);
                     turn["turnCompletedAtMs"] = row["timestampMs"].clone();
                 }
             }
@@ -1176,18 +1209,18 @@ impl<'a, 'g> AnchoredHistoryProjector<'a, 'g> {
         let Some(turn) = self.turns.last_mut() else {
             return;
         };
-        if turn["_nativeDone"] == true || turn["status"] == "failed" {
+        if TurnRef::new(turn).native_done() || turn["status"] == "failed" {
             return;
         }
-        let accepted_without_reply = turn["_nativeUserId"]
-            .as_str()
+        let accepted_without_reply = TurnRef::new(turn)
+            .native_user_id()
             .is_some_and(|native| self.frame["clients"][native].is_string())
             && turn["items"]
                 .as_array()
                 .is_some_and(|items| items.iter().all(|item| item["type"] == "userMessage"));
         // 出字前停止：连接端依据终端输入框确认原生已撤回本条输入（见 claude_shared.py withdrawn_prompt）。
-        let withdrawn = turn["_nativeUserId"]
-            .as_str()
+        let withdrawn = TurnRef::new(turn)
+            .native_user_id()
             .is_some_and(|native| self.frame["native_status"]["withdrawnPrompt"] == native)
             && turn["items"]
                 .as_array()
@@ -1205,15 +1238,15 @@ impl<'a, 'g> AnchoredHistoryProjector<'a, 'g> {
         if withdrawn {
             // 用户要求如实显示“已撤回”，不能一直等待开始；沿用“结束且无回复”标记，排队续发同样暂停。
             turn["status"] = json!("completed");
-            turn["_nativeDone"] = json!(true);
-            turn["_nativeEndedWithoutReply"] = json!(true);
-            turn["_nativeWithdrawn"] = json!(true);
+            TurnMut::new(turn).set_native_done(true);
+            turn[KEY_NATIVE_ENDED_WITHOUT_REPLY] = json!(true);
+            turn[KEY_NATIVE_WITHDRAWN] = json!(true);
         } else if ended_without_reply {
             // 用户要求取消后不无限等待：必须有晚于本条原生输入的结束时间，单独 idle 或旧完成记录均不够。
             // 原生未给出取消原因时只陈述“已结束且无回复”，不伪造成功回复，也不移除已接收正文。
             turn["status"] = json!("completed");
-            turn["_nativeDone"] = json!(true);
-            turn["_nativeEndedWithoutReply"] = json!(true);
+            TurnMut::new(turn).set_native_done(true);
+            turn[KEY_NATIVE_ENDED_WITHOUT_REPLY] = json!(true);
             turn["turnCompletedAtMs"] = json!(ended_at);
         } else if matches!(
             self.frame["native_status"]["tempo"].as_str(),
@@ -1241,14 +1274,12 @@ impl<'a, 'g> AnchoredHistoryProjector<'a, 'g> {
         tools::settle_background(&mut self.turns, &self.frame["native_status"]);
         let latest = self.turns.len().checked_sub(1);
         for (index, turn) in self.turns.iter_mut().enumerate() {
-            turn["_metricsVersion"] = json!(2);
+            turn[KEY_METRICS_VERSION] = json!(2);
             let is_latest = Some(index) == latest;
             if is_latest {
                 apply_sdk_turn_error_fallback(turn, self.frame);
             }
-            let recorded_retry = turn
-                .as_object_mut()
-                .and_then(|obj| obj.remove("_claudeApiRetry"));
+            let recorded_retry = TurnMut::new(turn).remove_field(KEY_CLAUDE_API_RETRY);
             if is_latest && turn["status"] == "inProgress" && turn["error"].is_null() {
                 apply_live_claude_api_retry(turn, self.frame, recorded_retry.as_ref());
             }
@@ -1279,7 +1310,7 @@ impl<'a, 'g> AnchoredHistoryProjector<'a, 'g> {
         project_shared_setting_changes(self.frame, &mut self.turns, &self.native_owners);
         if let (Some(turn), Some(basis)) = (self.turns.last_mut(), shared_preview_basis(self.frame))
         {
-            turn["_nativePreviewBasis"] = json!(basis);
+            turn[KEY_NATIVE_PREVIEW_BASIS] = json!(basis);
         }
         // 保留最近可定位的原生 UUID 即可；无需为手机的单条开始通知常驻整份消息索引。
         let anchor = self.frame["compaction_anchor"].as_str().and_then(|uuid| {
@@ -1311,7 +1342,7 @@ fn apply_sdk_turn_error_fallback(turn: &mut Value, frame: &Value) {
         return;
     }
     let sdk_err = &frame["sdk_turn_error"];
-    let native_user = turn["_nativeUserId"].as_str().unwrap_or("");
+    let native_user = TurnRef::new(turn).native_user_id().unwrap_or("");
     let mapped_client = (!native_user.is_empty())
         .then(|| frame["clients"][native_user].as_str())
         .flatten();
@@ -1333,7 +1364,7 @@ fn apply_sdk_turn_error_fallback(turn: &mut Value, frame: &Value) {
                 && (matches!(
                     turn["status"].as_str(),
                     Some("pending" | "unknown" | "failed")
-                ) || turn["_nativeEndedWithoutReply"] == true);
+                ) || TurnRef::new(turn).native_ended_without_reply());
             let time_ok = match (sdk_err["atMs"].as_u64(), turn["turnStartedAtMs"].as_u64()) {
                 (Some(err_at), Some(started_at)) if started_at > 0 => err_at >= started_at,
                 _ => true,
@@ -1355,7 +1386,7 @@ fn apply_sdk_turn_error_fallback(turn: &mut Value, frame: &Value) {
         }
         turn["status"] = json!("failed");
         turn["error"] = err_obj;
-        turn["_nativeDone"] = json!(true);
+        TurnMut::new(turn).set_native_done(true);
         if turn["turnCompletedAtMs"].is_null() && !sdk_err["atMs"].is_null() {
             turn["turnCompletedAtMs"] = sdk_err["atMs"].clone();
         }
@@ -1371,7 +1402,7 @@ fn apply_live_claude_api_retry(turn: &mut Value, frame: &Value, recorded_retry: 
             if !retry.is_object() {
                 return false;
             }
-            let native_user = turn["_nativeUserId"].as_str().unwrap_or("");
+            let native_user = TurnRef::new(turn).native_user_id().unwrap_or("");
             let mapped_client = (!native_user.is_empty())
                 .then(|| frame["clients"][native_user].as_str())
                 .flatten();
@@ -1896,11 +1927,13 @@ pub(super) fn permission_request(thread: &str, id: &str, request: &Value) -> any
             json!(["accept", "decline"])
         };
         // 复用现有审批权限、请求版本与回执；未知原生弹窗只读提示，不开放任意终端输入。
-        return Ok(
-            json!({"id":id,"method":"item/commandExecution/requestApproval",
-            "params":{"threadId":thread,"nativeDialog":dialog,"availableDecisions":decisions},
-            "_claude":request}),
-        );
+        let mut req = json!({
+            "id": id,
+            "method": "item/commandExecution/requestApproval",
+            "params": {"threadId": thread, "nativeDialog": dialog, "availableDecisions": decisions}
+        });
+        req[KEY_CLAUDE] = request.clone();
+        return Ok(req);
     }
     if request["subtype"] != "can_use_tool" {
         return Err(error(409, "Claude 发出了尚未支持的控制请求，未自动批准"));
@@ -1916,20 +1949,33 @@ pub(super) fn permission_request(thread: &str, id: &str, request: &Value) -> any
                 q
             })
             .collect();
-        return Ok(json!({"id":id,"method":"item/tool/requestUserInput",
-            "params":{"threadId":thread,"questions":questions,"nativeQuestion":request["nativeQuestion"]},"_claude":request}));
+        let mut req = json!({
+            "id": id,
+            "method": "item/tool/requestUserInput",
+            "params": {"threadId": thread, "questions": questions, "nativeQuestion": request["nativeQuestion"]}
+        });
+        req[KEY_CLAUDE] = request.clone();
+        return Ok(req);
     }
-    Ok(
-        json!({"id":id,"method":"item/commandExecution/requestApproval",
-        "params":{"threadId":thread,"command":request["input"]["command"].as_str()
-            .map(str::to_owned).unwrap_or_else(|| format!("{} {}",request["tool_name"],request["input"])),
-            "reason":request["decision_reason"],"availableDecisions":["accept","decline","cancel"]},
-        "_claude":request}),
-    )
+    let mut req = json!({
+        "id": id,
+        "method": "item/commandExecution/requestApproval",
+        "params": {
+            "threadId": thread,
+            "command": request["input"]["command"]
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("{} {}", request["tool_name"], request["input"])),
+            "reason": request["decision_reason"],
+            "availableDecisions": ["accept", "decline", "cancel"]
+        }
+    });
+    req[KEY_CLAUDE] = request.clone();
+    Ok(req)
 }
 
 pub(super) fn project_frame(turn: &mut Value, frame: &Value) -> Vec<Value> {
-    turn["_metricsVersion"] = json!(2);
+    turn[KEY_METRICS_VERSION] = json!(2);
     crate::session_metrics::observe_claude(turn, frame);
     if !turn["items"].is_array() {
         return vec![];
@@ -2064,9 +2110,9 @@ pub(super) fn project_frame(turn: &mut Value, frame: &Value) -> Vec<Value> {
     } else if frame["type"] == "stream_event" {
         let event = &frame["event"];
         if event["type"] == "message_start" {
-            turn["_claudeMessage"] = event["message"]["id"].clone();
+            turn[KEY_CLAUDE_MESSAGE] = event["message"]["id"].clone();
         } else if event["type"] == "content_block_delta" {
-            let message = turn["_claudeMessage"].as_str().unwrap_or("assistant");
+            let message = turn[KEY_CLAUDE_MESSAGE].as_str().unwrap_or("assistant");
             let id = format!("{message}-{}", event["index"].as_u64().unwrap_or(0));
             let thinking = event["delta"]["type"] == "thinking_delta";
             let text = if thinking {

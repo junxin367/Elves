@@ -11,7 +11,7 @@ import {
   canMainPaneTakeFocus, getConversationPanesForThread, getMainPaneComposer, getMainPaneRef,
   notifySidePanesReceiptChanged, readMainSessionState
 } from "../../core/pane-registry.js";
-import { connected, session } from "../../core/state.js";
+import { getConnected, session } from "../../core/state.js";
 import { randomId } from "../../core/util.js";
 import { api, operationErrorState, receiptResultState } from "../api.js";
 import { pendingFeedbackReady } from "../composer/send-state.js";
@@ -36,7 +36,7 @@ function scheduleGoalEditReceipt(threadId = readMainSessionState().selectedId) {
     setGoalEditPollTimerFor(threadId, null);
     if (goalEditPendingFor(threadId)?.id !== record.id) return;
     // 切后台或离线时停止每 2s 空转轮询，等回前台/重连后由视图刷新重新续查。
-    const onlineNow = typeof backendConnected === "function" ? backendConnected({ id: threadId }) : connected;
+    const onlineNow = typeof backendConnected === "function" ? backendConnected({ id: threadId }) : getConnected();
     if ((typeof document !== "undefined" && document.hidden) || !onlineNow) return;
     void resolveGoalEditReceipt(threadId).catch(error => handleBackgroundGoalEditReceiptError(record, error));
   }, 2000));
@@ -78,7 +78,7 @@ export function resumePendingGoalEditReceipts() {
   if (!session?.device?.id || (typeof document !== "undefined" && document.hidden)) return;
   for (const [threadId, record] of [...goalEditPendings.entries()]) {
     if (record?.state !== "pending" || record.deviceId !== session.device.id) continue;
-    const online = typeof backendConnected === "function" ? backendConnected({ id: threadId }) : connected;
+    const online = typeof backendConnected === "function" ? backendConnected({ id: threadId }) : getConnected();
     maybeResumePendingGoalEditReceipt(threadId, record, online);
   }
 }
@@ -228,7 +228,7 @@ function beginGoalEdit(goal) {
   } : null);
   if (!baseline) { notice("当前目标不可编辑，请重新读取会话", true); return; }
   const editOnline = typeof backendConnected === "function"
-    ? backendConnected(readMainSessionState().thread || { id }) : connected;
+    ? backendConnected(readMainSessionState().thread || { id }) : getConnected();
   if (!pendingRecord && (threadReadOnly() || !editOnline)) {
     notice(threadReadOnly() ? "当前为只读访问，不能编辑目标" : "本机连接中断，不能编辑目标", true);
     return;
@@ -262,7 +262,7 @@ async function submitGoalEdit() {
   const id = readMainSessionState().selectedId;
   const draft = goalEditDraftFor(id);
   const submitOnline = typeof backendConnected === "function"
-    ? backendConnected(readMainSessionState().thread || { id: draft?.threadId || id }) : connected;
+    ? backendConnected(readMainSessionState().thread || { id: draft?.threadId || id }) : getConnected();
   if (!draft || goalEditPendingFor(id) || threadReadOnly(draft.threadId)
       || !submitOnline
       || readMainSessionState().selectedId !== draft.threadId
@@ -286,7 +286,7 @@ async function changeGoalState(operation, goal) {
   if (goal?.source === "antigravity") return;
   const id = readMainSessionState().selectedId, baseline = goalEditBaseline(goal);
   const isOnlineNow = () => typeof backendConnected === "function"
-    ? backendConnected(readMainSessionState().thread || { id }) : connected;
+    ? backendConnected(readMainSessionState().thread || { id }) : getConnected();
   if (!baseline || readMainSessionState().thread?.id !== id || goalEditPendingFor(id) || goalEditDraftFor(id)
       || threadReadOnly(id) || !isOnlineNow()) return;
   const payload = { threadId: id, operation, objective: baseline.objective,
@@ -430,7 +430,7 @@ function renderGoalEditor(goal, pendingRecord) {
     status.hidden = !status.textContent;
     status.classList.toggle("error-text", unavailable || baselineChanged && !record);
     const editorOnline = typeof backendConnected === "function"
-      ? backendConnected(readMainSessionState().thread || { id: draft.threadId }) : connected;
+      ? backendConnected(readMainSessionState().thread || { id: draft.threadId }) : getConnected();
     check.hidden = !record || unavailable || !feedbackReady;
     check.disabled = !editorOnline || !!goalEditReceiptRequestFor(draft.threadId);
     unlock.hidden = !record || !unavailable && !feedbackReady;
@@ -474,7 +474,7 @@ export function createGoalStatusController({
 
   const isPaneOnline = () => {
     const target = activeBackend() || activeThread() || (getThreadId() ? { id: getThreadId() } : null);
-    return typeof backendConnected === "function" ? backendConnected(target) : connected;
+    return typeof backendConnected === "function" ? backendConnected(target) : getConnected();
   };
   const readCompactGoal = () => {
     const current = activeThread();
@@ -727,7 +727,7 @@ function renderFullGoalStatus(root, { syncTimer = false } = {}) {
   const ready = !!mainState.thread?.id && mainState.thread.id === mainState.selectedId && Object.hasOwn(mainState.thread, "goal");
   const online = typeof backendConnected === "function"
     ? backendConnected(display || mainState.thread || (threadId ? { id: threadId } : null))
-    : connected;
+    : getConnected();
   const objective = typeof goal?.objective === "string" ? goal.objective.trim() : "";
   const status = typeof goal?.status === "string" ? goal.status : "";
   // 同时兼容 Codex("complete") 与 Claude("completed") 完成态，目标达成后立即收起顶部目标条。

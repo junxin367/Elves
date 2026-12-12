@@ -6,7 +6,7 @@ import { loadModels, scheduleMessages, updateComposer } from "../../core/actions
 import {
   notifyAllPanesSkillsUpdated, notifySidePanesSkillsUpdated, readMainSessionState
 } from "../../core/pane-registry.js";
-import { connected, pageLeaving, session } from "../../core/state.js";
+import { getConnected, getPageLeaving, session } from "../../core/state.js";
 import { readCache } from "../../core/stores.js";
 import { randomId } from "../../core/util.js";
 import { api, promoteReadPriority } from "../api.js";
@@ -106,13 +106,13 @@ function activeSkillCatalogContext() {
 
 export function scheduleCatalogRefresh() {
   stopCatalogRefresh();
-  if (!session || pageLeaving || document.hidden || navigator.onLine === false) return;
+  if (!session || getPageLeaving() || document.hidden || navigator.onLine === false) return;
   const instanceGateDefined = typeof activeInstanceId === "function" && typeof sessionInstanceEnabled === "function";
   const currentInstanceId = instanceGateDefined ? activeInstanceId() : "";
   // 与 models.js / syncBackendSkills 保持完全一致：activeInstanceId() 为空串或实例已停用时绝不调度 0ms 刷新防死循环。
   const currentInstanceEnabled = !instanceGateDefined || sessionInstanceEnabled(currentInstanceId);
   if (!currentInstanceEnabled) return;
-  const online = typeof connected === "undefined" || connected;
+  const online = getConnected() !== false;
   const deadlines = [], time = Date.now();
   const due = loadedAt => loadedAt + catalogCacheMs - catalogRefreshAheadMs;
   if (online && modelsLoadedAt && !modelsPromise) {
@@ -140,7 +140,7 @@ export function scheduleCatalogRefresh() {
 
 export function refreshCachedCatalogs({ deferMs = 0 } = {}) {
   stopCatalogRefresh();
-  if (!session || pageLeaving || document.hidden || navigator.onLine === false) return;
+  if (!session || getPageLeaving() || document.hidden || navigator.onLine === false) return;
   if (Number.isFinite(deferMs) && deferMs > 0) {
     // 切回前台或重连恢复瞬间错峰延后后台目录刷新，让 /api/session、sidebar、history 先完成首屏读取；
     // 复用统一 catalogRefreshTimer，切后台或断网时由 stopCatalogRefresh 自动清理。
@@ -300,7 +300,7 @@ async function hydrateSkillCatalogOnly(scope, payload, { paneScope = false } = {
     // 若读取磁盘期间连接刚恢复在线，自动续热一次后台加载，避免在线态被 hydrating 窗口吞掉。
     const targetOnline = paneScope && typeof backendConnected === "function"
       ? backendConnected(payload?.backend || payload?.threadId || null)
-      : (typeof connected === "undefined" || connected);
+      : getConnected() !== false;
     const online = targetOnline && navigator.onLine !== false;
     if (online) {
       if (paneScope) syncPaneSkills(scope, payload);
@@ -354,7 +354,7 @@ async function readSkillCatalog(scope, payload, force, {
     const extraRefreshNeeded = typeof effectiveForceRefreshIf === "function" && effectiveForceRefreshIf(cached) === true;
     const targetOnline = paneScope && typeof backendConnected === "function"
       ? backendConnected(payload?.backend || payload?.threadId || null)
-      : (typeof connected === "undefined" || connected);
+      : getConnected() !== false;
     const online = targetOnline && navigator.onLine !== false;
     const refreshBackground = extraRefreshNeeded ? effectiveBackground : true;
     const allowRefresh = extraRefreshNeeded
@@ -601,12 +601,12 @@ function syncSkillCatalogTarget(scope, payload, {
   allowOfflineHydrate = true,
   forceRefreshIf = null
 } = {}) {
-  if (!scope || !payload || !session || pageLeaving || document.hidden) return;
+  if (!scope || !payload || !session || getPageLeaving() || document.hidden) return;
   if (payload.instanceId && typeof sessionInstanceEnabled === "function" && !sessionInstanceEnabled(payload.instanceId)) return;
   const key = skillScopeKey(scope);
   const targetOnline = paneScope && typeof backendConnected === "function"
     ? backendConnected(payload?.backend || payload?.threadId || null)
-    : (typeof connected === "undefined" || connected);
+    : getConnected() !== false;
   const online = targetOnline && navigator.onLine !== false;
   if (skillCatalogUsable(scope)) {
     const cached = skillCatalogs.get(key);
@@ -648,7 +648,7 @@ function syncSkillCatalogTarget(scope, payload, {
 // 进入新建会话、切换会话/项目/实例及连接恢复时前置预热当前工作目录的 Skill 缓存（离线仅读持久化缓存，
 // 在线且新鲜不发网络，超 55 分钟/已失效或无缓存时以 background 优先级静默刷新并遵守失败退避）。
 export function syncBackendSkills({ interactive = false, syncFromComposer = false } = {}) {
-  if (!session || pageLeaving || document.hidden || !activeSkillContextWritable()) return;
+  if (!session || getPageLeaving() || document.hidden || !activeSkillContextWritable()) return;
   const context = resolveSkillTargetContext({ requireEnabledInstance: true });
   if (!context) return;
   syncSkillCatalogTarget(context.scope, context.payload, { paneScope: false, interactive, syncFromComposer });
@@ -662,8 +662,8 @@ export function syncPaneSkills(scope, payload, { interactive = false, syncFromCo
 // Antigravity 原生能力探测入口：复用统一目录同步管线 syncSkillCatalogTarget（不再维护独立旁路加载器），
 // 仅追加 Antigravity 原生 goal/fork 就绪短路与旧持久化快照缺少布尔型 fork 时的单次补探谓词。
 export function ensureAntigravityCommandCatalog({ interactive = false } = {}) {
-  if (!isAntigravity() || !session || !connected || threadReadOnly()) return;
-  if (typeof pageLeaving === "boolean" && pageLeaving) return;
+  if (!isAntigravity() || !session || !getConnected() || threadReadOnly()) return;
+  if (getPageLeaving()) return;
   if (typeof document === "object" && document?.hidden) return;
   if (typeof activeSkillContextWritable === "function" && !activeSkillContextWritable()) return;
   const mainState = readMainSessionState();

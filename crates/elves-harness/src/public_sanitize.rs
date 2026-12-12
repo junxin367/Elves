@@ -34,7 +34,7 @@ mod tests {
                     "id": "t-1",
                     "_nativeDone": true,
                     "_stopRequested": true,
-                    "items": [{ "id": "i-1", "_nativePreview": true, "result": { "_secret": 1, "_meta": { "v": 1 } } }]
+                    "items": [{ "id": "i-1", "_nativePreview": true, "_claudeAgentId": "strip", "result": { "_id": "user-doc-1", "_meta": { "v": 1 } } }]
                 }
             }
         });
@@ -42,8 +42,19 @@ mod tests {
         assert_no_leaked_internal_keys(&frame, SanitizeProfile::ClaudeCompat);
         assert_eq!(frame["params"]["turn"]["_nativeDone"], true);
         assert!(frame["params"]["turn"].get("_stopRequested").is_none());
-        assert!(frame["params"]["turn"]["items"][0]["result"].get("_secret").is_none());
-        assert_eq!(frame["params"]["turn"]["items"][0]["result"]["_meta"]["v"], 1);
+        assert!(
+            frame["params"]["turn"]["items"][0]
+                .get("_claudeAgentId")
+                .is_none()
+        );
+        assert_eq!(
+            frame["params"]["turn"]["items"][0]["result"]["_id"], "user-doc-1",
+            "工具 result 属于不透明用户载荷，必须原样保留 _id 等用户键"
+        );
+        assert_eq!(
+            frame["params"]["turn"]["items"][0]["result"]["_meta"]["v"],
+            1
+        );
 
         let mut thread = json!({ "id": "t-1", "_internal": 1, "turns": [] });
         sanitize_public_thread(&mut thread, SanitizeProfile::Strict);

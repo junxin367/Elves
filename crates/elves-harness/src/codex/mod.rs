@@ -14,6 +14,7 @@ mod goal_events;
 mod idle_reclaim;
 mod message_edit;
 mod naming;
+mod navigation;
 mod persistent_sides;
 mod pins;
 mod projection;
@@ -379,14 +380,17 @@ impl CodexHarness {
                         if matches!(
                             frame["method"].as_str(),
                             Some("harness/connected" | "harness/disconnected")
-                        ) || frame["_generation"] == service.projection.read().await.generation
+                        ) || frame[elves_protocol_types::internal_keys::KEY_GENERATION]
+                            == service.projection.read().await.generation
                         {
                             service.side_idle.lock().await.observe(&frame);
                             service.idle_reclaim.lock().await.observe(&frame);
                         }
                         service.observe_open_commands(&frame).await;
                         // 加载标记只属于当前独立引擎；收到卸载事件后清除旧代次记录。
-                        let generation = frame["_generation"].as_str().unwrap_or("");
+                        let generation = frame[elves_protocol_types::internal_keys::KEY_GENERATION]
+                            .as_str()
+                            .unwrap_or("");
                         if frame["method"] == "thread/deleted"
                             && generation == service.projection.read().await.generation
                         {
@@ -437,7 +441,8 @@ impl CodexHarness {
                         };
                         let affected = frame["params"]["threadId"].as_str().map(str::to_owned);
                         let generation_finished = frame["method"] == "turn/completed"
-                            && frame["_queueRecoveryCheck"] != true;
+                            && frame[elves_protocol_types::internal_keys::KEY_QUEUE_RECOVERY_CHECK]
+                                != true;
                         let is_compaction_end = frame["method"] == "turn/completed"
                             || (frame["method"] == "item/completed"
                                 && frame["params"]["item"]["type"] == "contextCompaction");
@@ -696,11 +701,12 @@ impl CodexHarness {
             .lock()
             .await
             .connected(&connection.generation, connection.generation_index);
-        self.projection
-            .write()
-            .await
-            .ingest(json!({"method":"harness/connected",
-            "_generation":connection.generation,"_generationIndex":connection.generation_index}));
+        let mut connected = json!({"method": "harness/connected"});
+        connected[elves_protocol_types::internal_keys::KEY_GENERATION] =
+            json!(connection.generation);
+        connected[elves_protocol_types::internal_keys::KEY_GENERATION_INDEX] =
+            json!(connection.generation_index);
+        self.projection.write().await.ingest(connected);
         Ok(())
     }
 
@@ -1242,9 +1248,13 @@ impl CodexHarness {
     /// 保活覆盖所有未结束命令，不能把这些命令推定为产品后台任务。只接受当前连接的事件。
     async fn observe_open_commands(self: &Arc<Self>, frame: &Value) {
         let method = frame["method"].as_str().unwrap_or("");
-        let generation = frame["_generation"].as_str().unwrap_or("");
+        let generation = frame[elves_protocol_types::internal_keys::KEY_GENERATION]
+            .as_str()
+            .unwrap_or("");
         if method == "harness/connected" {
-            let server = frame["_server"].as_str().map(str::to_owned);
+            let server = frame[elves_protocol_types::internal_keys::KEY_SERVER]
+                .as_str()
+                .map(str::to_owned);
             *self.connection_identity.lock().await = (generation.to_owned(), server.clone());
             self.open_commands
                 .lock()
@@ -2115,7 +2125,7 @@ impl CodexHarness {
         let Some(controller) = self.controller.get().and_then(Weak::upgrade) else {
             return;
         };
-        controller.engines.conversation_naming.accepted(
+        controller.engines.conversation_naming().accepted(
             "send",
             payload,
             result,
@@ -3177,7 +3187,7 @@ input.on('line', line => {
         .unwrap();
 
         {
-            let mut projection = controller.engines.harness.projection.write().await;
+            let mut projection = controller.engines.codex().projection.write().await;
             projection
                 .active
                 .insert(side_id.clone(), "blocking-turn".into());
@@ -3204,7 +3214,7 @@ input.on('line', line => {
         assert_eq!(queued["deliveryState"], "queued");
 
         let message = {
-            let mut projection = controller.engines.harness.projection.write().await;
+            let mut projection = controller.engines.codex().projection.write().await;
             projection.active.remove(&side_id);
             let side = projection.sides.threads.get_mut(&side_id).unwrap();
             side.queue.queue_gates.get_mut(&side_id).unwrap().phase = "ready".into();
@@ -3212,7 +3222,7 @@ input.on('line', line => {
         };
         controller
             .engines
-            .harness
+            .codex()
             .dispatch_side_queued(&side_id, &message, &authorization, false)
             .await
             .unwrap();
@@ -3238,10 +3248,10 @@ input.on('line', line => {
         assert_eq!(saved["records"][&side_id]["side"], true);
         controller
             .engines
-            .harness
+            .codex()
             .enabled
             .store(false, Ordering::Release);
-        controller.engines.harness.release().await;
+        controller.engines.codex().release().await;
     }
 
     #[test]

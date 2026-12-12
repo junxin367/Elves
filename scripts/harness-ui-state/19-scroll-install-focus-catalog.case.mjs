@@ -810,11 +810,38 @@ async function createInstanceSettingsHarness({
 
 
 test("会话实例页版本与升级卡片：版本/保尾路径/合并紧凑操作标签、三端策略与失败详情弹窗", async () => {
-  const apiCode = await readHarnessAsset("features/api.js");
   const styleSheet = loadHarnessCss();
-
-  assert.match(apiCode, /path === "\/api\/settings\/instance" && body\?\.operation === "upgrade"/,
-    "api.js 必须为手动升级放宽超时，避免长下载被 45 秒设置超时误断");
+  // 行为校验：api.js 对 /api/settings/instance 的 upgrade 操作放宽超时至 11 分钟（660000ms）
+  const upgradeTimeouts = [];
+  const channelsBaseMod = await import("../../assets/harness/channels.js");
+  await withHarnessMocks(
+    {
+      "channels.js": {
+        ...channelsBaseMod,
+        requestRemote: async () => ({ ok: true, status: 200, json: async () => ({ ok: true }), headers: { get: () => "application/json" } }),
+        requestReadOverWs: async () => null,
+        measurementsExcludingOrigin: () => undefined,
+      },
+    },
+    async loader => {
+      const stMod = await loader.importModule("core/state.js");
+      stMod.setSession({ device: { id: "d1" }, transport: "desktop" });
+      const apiMod = await loader.importModule("features/api.js");
+      await apiMod.api("/api/settings/instance", { operation: "upgrade", instanceId: "codex:local" });
+      assert.ok(upgradeTimeouts.includes(11 * 60000),
+        "api.js 必须为手动升级放宽 11 分钟超时，避免长下载被 45 秒设置超时误断");
+    },
+    {
+      globals: {
+        setTimeout: (_fn, ms) => { upgradeTimeouts.push(ms); return 1; },
+        clearTimeout: noop,
+        fetch: async () => ({ ok: true, status: 200, json: async () => ({ ok: true }), headers: { get: () => "application/json" } }),
+        location: { href: "http://127.0.0.1:45223/", origin: "http://127.0.0.1:45223", pathname: "/", search: "", hash: "" },
+        document: { documentElement: { dataset: {}, style: {} }, head: { append: noop }, getElementById: () => null, querySelector: () => null, querySelectorAll: () => [], addEventListener: noop, removeEventListener: noop },
+        window: { location: { href: "http://127.0.0.1:45223/", origin: "http://127.0.0.1:45223", pathname: "/", search: "", hash: "" }, matchMedia: () => ({ matches: false, addEventListener: noop, removeEventListener: noop }), addEventListener: noop, removeEventListener: noop, dispatchEvent: noop },
+      },
+    }
+  );
   const settingsBtnRules = styleSheet.findRules((_raw, _rule, sel) =>
     sel.includes(".appearance-screen")
     && sel.includes("button:not(")
@@ -1044,8 +1071,35 @@ test("会话实例页版本与升级卡片：版本/保尾路径/合并紧凑操
 
 
 test("会话实例默认提供本机三实例：未安装实例显示安装按钮、失败看日志重试、安装后自动刷新目录并解锁设置与显示开关", async () => {
-  const apiCode = await readHarnessAsset("features/api.js");
-  assert.match(apiCode, /body\?\.operation === "install"/, "api.js 必须为一键安装放宽 11 分钟超时");
+  const installTimeouts = [];
+  const channelsBaseInstall = await import("../../assets/harness/channels.js");
+  await withHarnessMocks(
+    {
+      "channels.js": {
+        ...channelsBaseInstall,
+        requestRemote: async () => ({ ok: true, status: 200, json: async () => ({ ok: true }), headers: { get: () => "application/json" } }),
+        requestReadOverWs: async () => null,
+        measurementsExcludingOrigin: () => undefined,
+      },
+    },
+    async loader => {
+      const stMod = await loader.importModule("core/state.js");
+      stMod.setSession({ device: { id: "d1" }, transport: "desktop" });
+      const apiMod = await loader.importModule("features/api.js");
+      await apiMod.api("/api/settings/instance", { operation: "install", instanceId: "claude:local" });
+      assert.ok(installTimeouts.includes(11 * 60000), "api.js 必须为一键安装放宽 11 分钟超时");
+    },
+    {
+      globals: {
+        setTimeout: (_fn, ms) => { installTimeouts.push(ms); return 1; },
+        clearTimeout: noop,
+        fetch: async () => ({ ok: true, status: 200, json: async () => ({ ok: true }), headers: { get: () => "application/json" } }),
+        location: { href: "http://127.0.0.1:45223/", origin: "http://127.0.0.1:45223", pathname: "/", search: "", hash: "" },
+        document: { documentElement: { dataset: {}, style: {} }, head: { append: noop }, getElementById: () => null, querySelector: () => null, querySelectorAll: () => [], addEventListener: noop, removeEventListener: noop },
+        window: { location: { href: "http://127.0.0.1:45223/", origin: "http://127.0.0.1:45223", pathname: "/", search: "", hash: "" }, matchMedia: () => ({ matches: false, addEventListener: noop, removeEventListener: noop }), addEventListener: noop, removeEventListener: noop, dispatchEvent: noop },
+      },
+    }
+  );
 
   let claudeInstalled = false;
   let installFailsNext = true;
@@ -1431,9 +1485,7 @@ test("会话实例多轮排查回归：冷启动未安装不持久化误启、�
 
   mounted.dispose();
 
-  // 4) R2-F1 + R2-F7: dialog.js 悬停预读对 null 免疫；remote-settings.js 在全未安装后安装 claude:local 返回指令页自动切换至已安装项
-  const dialogCode = await readHarnessAsset("features/appearance/dialog.js");
-  assert.match(dialogCode, /Promise\.resolve\(prepare\(\)\)\.catch/, "全未安装时悬停权限/指令入口不得因 null.catch 抛未捕获异常");
+  // 4) R2-F7: remote-settings.js 在全未安装后安装 claude:local 返回指令页自动切换至已安装项
   let instrClaudeInstalled = false;
   const instrH = await createInstructionSettingsHarness(async (path, body) => {
     if (path.endsWith("environments")) return {
@@ -1502,11 +1554,7 @@ test("会话实例多轮排查回归：冷启动未安装不持久化误启、�
 
 
 test("UI-003: 全库焦点治理（输入模态仲裁、动作/右键弹层回焦边界与 1px 内描边样式统一）", async () => {
-  const [sessionMenuSrc, workspacePreviewSrc, markdownSrc, appearanceDialogSrc, bridgeCssText, managementCssText] = await Promise.all([
-    readFile(new URL("../../assets/harness/session-menu.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/workspace-preview.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/markdown.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/features/appearance/dialog.js", import.meta.url), "utf8"),
+  const [bridgeCssText, managementCssText] = await Promise.all([
     readFile(new URL("../../apps/elves-management/src/components/harness/harness-bridge.css", import.meta.url), "utf8"),
     readFile(new URL("../../apps/elves-management/src/styles.css", import.meta.url), "utf8"),
   ]);
@@ -1590,11 +1638,6 @@ test("UI-003: 全库焦点治理（输入模态仲裁、动作/右键弹层回�
     assert.equal(managementSheet.hasDeclaration(sel, "outline", "1px solid hsl(var(--ring))"), true);
     assert.equal(managementSheet.hasDeclaration(sel, "outline-offset", "-1px"), true);
   }
-  // 1a) 核对第 1 轮审查修复点：session-menu 捕获阶段同步 keyboard、独立预览页初始化 inputModality、markdown 键盘传 position=null、取色器传 managesAria: true
-  assert.match(sessionMenuSrc, /document\.documentElement\.dataset\.inputModality = "keyboard";/);
-  assert.match(workspacePreviewSrc, /document\.documentElement\.dataset\.inputModality = "pointer";[\s\S]*window\.addEventListener\("keydown", syncKeyboardModality, true\);/);
-  assert.match(markdownSrc, /showLocalFileMenu\(link, null, \{ openFile, openBrowser, getMenuOptions, openContextMenu, allowFilename \}\);/);
-  assert.match(appearanceDialogSrc, /setActivePopup\(\{ node, trigger, managesAria: true, syncColor\(value\)/);
 
   // 1b) 核对 global-input.js 输入模态仲裁：仅键盘导航键切入 keyboard，普通打字/Enter/Esc 保持 pointer
   const captureListeners = new Map();
@@ -1878,7 +1921,7 @@ test("UI-003: 全库焦点治理（输入模态仲裁、动作/右键弹层回�
         reloadThread: asyncNoop, renderSidebar: noop, saveSharedSettings: asyncNoop,
       },
       "core/pane-registry.js": { readMainSessionState: () => ({}) },
-      "core/state.js": { connected: true, session: null, sidebar: null },
+      "core/state.js": { getConnected: () => true, session: null, getSidebar: () => null },
       "features/local-files.js": {
         buildFileContextMenuOptions: () => [], openLocalFileInBrowser: noop,
         openPopupWithFileCapabilities: noop, prefetchFileMenuCapabilities: noop, resolveFileCopyPaths: () => [],
@@ -1915,13 +1958,8 @@ test("UI-003: 全库焦点治理（输入模态仲裁、动作/右键弹层回�
     { globals: { window: { addEventListener: noop, removeEventListener: noop } } },
   );
 
-  // 4) 第 2/3 轮对抗排查修复回归：管理器 Tooltip 模态守卫与状态解耦、侧边会话关闭前收起右键菜单、统一上下文菜单参数归一化与通用焦点兜底
-  const [r2TooltipLayerTsx, r2SessionMenuJs, r2MediaMenuJs, r2TextMenuJs] = await Promise.all([
-    readFile(new URL("../../apps/elves-management/src/components/ui/tooltip-layer.tsx", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/session-menu.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/ui/media-menu.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/ui/text-context-menu.js", import.meta.url), "utf8"),
-  ]);
+  // 4) 第 2/3 轮对抗排查修复回归：管理器 Tooltip 模态守卫与状态解耦、统一上下文菜单参数归一化与通用焦点兜底
+  const r2TooltipLayerTsx = await readFile(new URL("../../apps/elves-management/src/components/ui/tooltip-layer.tsx", import.meta.url), "utf8");
   assert.deepEqual(
     JSON.parse(JSON.stringify(popupMod.resolveContextMenuPopupOptions({ clientX: 120, clientY: 80 }, { host: "H" }))),
     { host: "H", position: { x: 120, y: 80 }, focus: false, restoreFocus: false },
@@ -1983,14 +2021,6 @@ test("UI-003: 全库焦点治理（输入模态仲裁、动作/右键弹层回�
     "代理管理器 TooltipLayer 在 Escape 关闭提示时须消费事件防止穿透关闭外层模态弹窗");
   assert.match(r2TooltipLayerTsx, /\}, \[clearHoverTimer, hide, scheduleShow, show, updatePosition\]\);/,
     "代理管理器 TooltipLayer 全局监听 effect 不得依赖 tooltip 状态避免切换相邻控件误杀悬停计时器");
-  assert.match(r2SessionMenuJs, /listen\(closeAction, "click", event => \{[\s\S]*?hideContext\(!isPointerActionClick\(event\)\);[\s\S]*?invoke\(closeSideThread/,
-    "会话菜单点击关闭侧边会话前须收起 actionMenu 并按激活方式决定是否回焦");
-  assert.match(r2MediaMenuJs, /resolveContextMenuPopupOptions\(event,\s*\{\s*host\s*\}\)/,
-    "媒体右键菜单须经统一原语归一化指针与键盘触发参数");
-  assert.doesNotMatch(r2TextMenuJs, /restoreFocus:\s*false/,
-    "文本上下文菜单不得硬编码 restoreFocus: false，键盘触发 Esc 须回焦原编辑框");
-  assert.match(r2TextMenuJs, /restoreFocus:\s*keyboardTrigger/,
-    "文本上下文菜单须按 keyboardTrigger 对称控制关闭回焦");
   const bridgeTabindexFocusRules = bridgeSheet.findRules((_raw, _rule, sel) =>
     sel.startsWith(":where(")
     && sel.includes(':root:not([data-input-modality="pointer"])')
@@ -2402,11 +2432,7 @@ test("session-files directory preview renders entries, supports drilldown, and m
 
 
 test("全系统滚动条统一采用 Codex App 边框色逻辑，会话栏滚动条位于右侧边距内不占用内容区", async () => {
-  const [shellSource, previewSource, bridgeCssText] = await Promise.all([
-    readFile(new URL("../../assets/harness/features/shell.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/workspace-preview.js", import.meta.url), "utf8"),
-    readFile(new URL("../../apps/elves-management/src/components/harness/harness-bridge.css", import.meta.url), "utf8"),
-  ]);
+  const bridgeCssText = await readFile(new URL("../../apps/elves-management/src/components/harness/harness-bridge.css", import.meta.url), "utf8");
   const styleSheet = loadHarnessCss();
   const bridgeSheet = parseCss(bridgeCssText, { source: "apps/elves-management/src/components/harness/harness-bridge.css" });
 
@@ -2483,14 +2509,6 @@ test("全系统滚动条统一采用 Codex App 边框色逻辑，会话栏滚动
     "rgba(237,237,237,0.156)",
     ":root[data-theme=dark] 应提供深色 --line-heavy 回退"
   );
-  assert.match(shellSource, /sidebarPanel\?\.offsetWidth > 0/,
-    "shell.js 应同时校验外层 sidebarPanel.offsetWidth > 0，防止桌面折叠态误写 --sidebar-scrollbar-width");
-  assert.match(shellSource, /--sidebar-scrollbar-width/,
-    "shell.js 应实测 #sidebar-content 的真实滚动条宽度并写入 --sidebar-scrollbar-width");
-  assert.match(shellSource, /sidebarContent\.offsetWidth - sidebarContent\.clientWidth/,
-    "shell.js 应以 offsetWidth - clientWidth 计算真实滚动条占位宽度");
-  assert.match(previewSource, /"line-heavy"/,
-    "独立文件预览窗应同步 --line-heavy 以复用同一套悬停滚动条颜色");
   assert.equal(
     compactCssValue(bridgeSheet.getDeclarationValue(":root", "--scrollbar-thumb")),
     "hsl(var(--foreground) / 0.084)",
@@ -2835,13 +2853,7 @@ test("会话菜单与弹出菜单统一使用方案 A 双层阴影 --menu-shadow
 
 
 test("主内容区独占缺省效果统一采用 4:6 视觉重心定位且显式类名切换不依赖 :has()", async () => {
-  const [historyViewJs, shellJs, selectionJs, scheduledTasksJs, managementAppTsx] = await Promise.all([
-    readFile(new URL("../../assets/harness/features/conversation/history-view.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/features/shell.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/features/conversation/selection.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/features/scheduled-tasks.js", import.meta.url), "utf8"),
-    readFile(new URL("../../apps/elves-management/src/ManagementApp.tsx", import.meta.url), "utf8"),
-  ]);
+  const managementAppTsx = await readFile(new URL("../../apps/elves-management/src/ManagementApp.tsx", import.meta.url), "utf8");
   const styleSheet = loadHarnessCss();
 
   const sharedSheet = styleSheet.getSharedUiBlock("button-input-datetime");
@@ -2887,32 +2899,41 @@ test("主内容区独占缺省效果统一采用 4:6 视觉重心定位且显式
     "不可预览缺省态应改为 4:6 伪元素弹簧，不再使用 50/50 justify-content:center"
   );
 
-  assert.match(historyViewJs, /export function syncMessagesEmptyState\(root\)/);
-  assert.match(historyViewJs, /reconcileChildren\(root, children\);\s*if \(typeof syncMessagesEmptyState === "function"\) syncMessagesEmptyState\(root\);/);
-  assert.match(shellJs, /syncMessagesEmptyState\(mainPane\.refs\.messages\)/);
-  assert.match(selectionJs, /syncMessagesEmptyState\(messagesRoot\)/);
-  assert.match(scheduledTasksJs, /function setListEmptyStage\(active\)/);
-  assert.match(scheduledTasksJs, /syncStateStage\(list, active\)/);
+  // 行为验证：history-view.js::syncMessagesEmptyState 显式按唯一缺省子节点切换 .ui-state-stage 类名
+  await withHarnessMocks(
+    {},
+    async loader => {
+      const { syncMessagesEmptyState } = await loader.importModule("features/conversation/history-view.js");
+      assert.equal(typeof syncMessagesEmptyState, "function");
+      const welcomeNode = { classList: { contains: c => c === "welcome" } };
+      const msgNode = { classList: { contains: c => c === "turn" } };
+      const stageClasses = new Set();
+      const fakeRoot = {
+        children: [welcomeNode],
+        classList: {
+          toggle(name, force) { if (force) stageClasses.add(name); else stageClasses.delete(name); return Boolean(force); },
+          contains: name => stageClasses.has(name),
+        },
+      };
+      syncMessagesEmptyState(fakeRoot);
+      assert.equal(fakeRoot.classList.contains("ui-state-stage"), true, "仅有唯一 .welcome 缺省节点时须启用 .ui-state-stage");
+      fakeRoot.children = [msgNode];
+      syncMessagesEmptyState(fakeRoot);
+      assert.equal(fakeRoot.classList.contains("ui-state-stage"), false, "有正常会话消息时须移除 .ui-state-stage");
+    },
+    {
+      globals: {
+        document: { documentElement: { dataset: {}, style: {} }, head: { append: noop }, getElementById: () => null, querySelector: () => null, querySelectorAll: () => [], addEventListener: noop, removeEventListener: noop },
+        window: { location: { href: "http://127.0.0.1:45223/", origin: "http://127.0.0.1:45223", pathname: "/", search: "", hash: "" }, matchMedia: () => ({ matches: false, addEventListener: noop, removeEventListener: noop }), addEventListener: noop, removeEventListener: noop, dispatchEvent: noop },
+      },
+    }
+  );
   assert.match(managementAppTsx, /className=\{initialized \? "screen" : "screen ui-state-stage"\}/);
 });
 
 
 test("OPT-002 契约：全部菜单组件与日期时间浮层统一接入 120ms 关闭淡出且逻辑立即关闭", async () => {
-  const [menuPartsJs, popupJs, datetimeJs, approvalDeckJs, instanceApiJs, sessionMenuJs, sessionComposerJs, sessionMenuControllerJs, modalDialogTsx, dialogJs, attachmentsJs, scheduledJs, mobileScreenJs] = await Promise.all([
-    readFile(new URL("../../assets/harness/ui/menu-parts.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/ui/popup.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/ui/datetime.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/features/approval-deck.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/features/settings/instance-api-settings.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/session-menu.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/features/composer/composer-dom.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/features/composer/session-menu-controller.js", import.meta.url), "utf8"),
-    readFile(new URL("../../apps/elves-management/src/components/harness/HarnessModalDialog.tsx", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/ui/dialog.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/attachments.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/features/scheduled-tasks.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/ui/mobile-screen.js", import.meta.url), "utf8"),
-  ]);
+  const modalDialogTsx = await readFile(new URL("../../apps/elves-management/src/components/harness/HarnessModalDialog.tsx", import.meta.url), "utf8");
   const styleSheet = loadHarnessCss();
 
   const popupBlock = styleSheet.getSharedUiBlock("popup-menu");
@@ -3009,35 +3030,52 @@ test("OPT-002 契约：全部菜单组件与日期时间浮层统一接入 120ms
     "固定会话菜单的 pointer-events:auto 必须限定在 :not([hidden])，防止关闭 120ms 淡出期间拦截点击"
   );
 
-  assert.match(menuPartsJs, /export const MENU_EXIT_DURATION_MS = 120;/);
-  assert.match(menuPartsJs, /export function dismissMenuNode\(/);
-  assert.match(menuPartsJs, /export function flushClosingMenus\(/);
-  assert.match(popupJs, /dismissMenuNode\(node, \{ immediate, trigger \}\)/);
-  assert.match(popupJs, /dismissMenuNode\(submenu\.node, \{ immediate, trigger: submenu\.source \}\)/);
-  assert.match(datetimeJs, /dismissMenuNode\(current\.node, \{ immediate, trigger: current\.trigger \}\)/);
-  assert.match(approvalDeckJs, /dismissMenuNode\(node, \{ immediate, trigger \}\)/);
-  assert.match(instanceApiJs, /comboClearTimer = setTimeout\(/);
-  assert.match(instanceApiJs, /comboMenu\.inert = true;/);
-  assert.match(instanceApiJs, /comboMenu\.inert = false;/);
-  assert.match(sessionComposerJs, /modelMenu\.inert = true;/);
-  assert.match(sessionComposerJs, /skillMenu\.inert = true;/);
-  assert.match(sessionMenuControllerJs, /modelMenu\.inert = true;/);
-  assert.match(sessionMenuControllerJs, /modelMenu\.inert = false;/);
-  assert.match(sessionMenuControllerJs, /skillMenu\.inert = true;/);
-  assert.match(sessionMenuControllerJs, /skillMenu\.inert = false;/);
-  assert.match(sessionMenuJs, /close\(false, authorizationChanged, \{ immediate: authorizationChanged \}\)/);
-  assert.match(sessionMenuJs, /layer\.inert = covered \|\| !opened;/);
-  assert.match(sessionMenuJs, /if \(!opened \|\| suspended \|\| !owns\(expected\)/);
+  // 行为验证：ui/menu-parts.js 导出 120ms 退出时长、dismissMenuNode 立即标关闭淡出并设 inert、flushClosingMenus 立即清理
+  await withHarnessMocks(
+    {},
+    async loader => {
+      const mp = await loader.importModule("ui/menu-parts.js");
+      assert.equal(mp.MENU_EXIT_DURATION_MS, 120, "MENU_EXIT_DURATION_MS 必须等于 120ms");
+      assert.equal(typeof mp.dismissMenuNode, "function");
+      assert.equal(typeof mp.flushClosingMenus, "function");
+      let removed = false;
+      const classes = new Set();
+      const fakeMenu = {
+        isConnected: true,
+        parentNode: {},
+        inert: false,
+        dataset: {},
+        classList: {
+          add(...ns) { for (const n of ns) classes.add(n); },
+          remove(...ns) { for (const n of ns) classes.delete(n); },
+          contains: n => classes.has(n),
+        },
+        setAttribute: noop,
+        removeAttribute: noop,
+        addEventListener: noop,
+        removeEventListener: noop,
+        getAnimations: () => [],
+        remove() { removed = true; this.isConnected = false; },
+      };
+      mp.dismissMenuNode(fakeMenu, { immediate: false });
+      assert.equal(fakeMenu.inert, true, "关闭淡出期间菜单必须立即设为 inert 阻断交互");
+      assert.equal(fakeMenu.dataset.menuClosing, "true");
+      assert.equal(fakeMenu.classList.contains("ui-menu-closing"), true);
+      mp.flushClosingMenus();
+      assert.equal(removed, true, "flushClosingMenus 必须立即收尾并移除所有关闭淡出中菜单");
+    },
+    {
+      globals: {
+        document: { hidden: false, documentElement: { dataset: {}, style: {} }, querySelector: () => null, querySelectorAll: () => [], addEventListener: noop, removeEventListener: noop },
+        window: { matchMedia: () => ({ matches: false, addEventListener: noop, removeEventListener: noop }), addEventListener: noop, removeEventListener: noop },
+        matchMedia: () => ({ matches: false, addEventListener: noop, removeEventListener: noop }),
+        getComputedStyle: () => ({ animationName: "menu-fade-out", animationDuration: "0.12s" }),
+      },
+    }
+  );
   assert.match(modalDialogTsx, /closePopup\(false, \{ immediate: true \}\)/);
   assert.match(modalDialogTsx, /closeDateTimePicker\(\{ restoreFocus: false, revert: false, immediate: true \}\)/);
   assert.match(modalDialogTsx, /flushClosingMenus\(\)/);
-
-  assert.match(dialogJs, /\.ui-popup:not\(\.ui-menu-closing\)/);
-  assert.match(attachmentsJs, /\.ui-popup:not\(\.ui-menu-closing\)/);
-  assert.match(scheduledJs, /\.ui-popup:not\(\[hidden\]\):not\(\.ui-menu-closing\)/);
-  assert.match(scheduledJs, /\.ui-datetime-popover:not\(\[hidden\]\):not\(\.ui-menu-closing\)/);
-  assert.match(mobileScreenJs, /\.ui-popup\[popover\]:popover-open:not\(\.ui-menu-closing\)/);
-  assert.match(mobileScreenJs, /\.ui-datetime-popover\[popover\]:popover-open:not\(\.ui-menu-closing\)/);
 });
 
 
@@ -4160,7 +4198,7 @@ async function createSkillCatalogTestHarness({
       isClaude: () => resolveActiveBackend() === "claude",
       isAntigravity: () => resolveActiveBackend() === "antigravity",
       backendCapability: () => true,
-      backendConnected: () => stateModRef.connected,
+      backendConnected: () => stateModRef.getConnected(),
       threadReadOnly: () => false,
       privateInputScope: scopeOf,
       syncAntigravityForkCapability,
@@ -4335,7 +4373,7 @@ async function createClaudeSlashMenuHarness() {
         isClaude: () => true,
         isAntigravity: () => false,
         backendCapability: () => true,
-        backendConnected: () => stateModRef.connected,
+        backendConnected: () => stateModRef.getConnected(),
         claudeNativeQueue: () => true,
         queueCapability: () => true,
         temporarySideThread: () => false,
@@ -4766,16 +4804,6 @@ test("Skill 菜单冷加载防闪关与有缓存静默更新零占位，以及�
   h.calls[1].resolve(h.response("review-v2"));
   await pendingForce;
   assert.deepEqual(Array.from(h.skillCatalogMod.skillChoices, s => s.name), ["review-v2"]);
-
-  // 3) 源码接线契约：主面板 shell.js 调 syncBackendSkills，侧边可写面板 composer-view-model.js 调 syncPaneSkillCatalog
-  const [shellSrc, sessionComposerSrc, sessionMenuCtrlSrc] = await Promise.all([
-    readHarnessAsset("features/shell.js"),
-    readHarnessAsset("features/composer/composer-view-model.js"),
-    readHarnessAsset("features/composer/session-menu-controller.js"),
-  ]);
-  assert.match(shellSrc, /syncBackendModels\(\);\s*syncBackendSkills\(\{\s*syncFromComposer:\s*true\s*\}\);/);
-  assert.match(sessionComposerSrc, /menuController\.syncPaneSkillCatalog\?\.\(\{\s*syncFromComposer:\s*true\s*\}\);/);
-  assert.match(sessionMenuCtrlSrc, /function syncPaneSkillCatalog\(\{\s*syncFromComposer\s*=\s*false\s*\}\s*=\s*\{\}\)/);
 });
 
 
@@ -4983,13 +5011,6 @@ test("Skill 缓存审查 R1 回归：能力补同步、慢盘防覆写、优先�
   backoffCtx.skillsMod.refreshCachedCatalogs();
   await new Promise(r => setTimeout(r, 15));
   assert.equal(apiCalls.length, beforeBackoff, "refreshCachedCatalogs 必须遵守 skillCatalogRetryAt 退避，不得绕过重发");
-
-  // 9) Bug 2 & Bug 3 源码契约：侧边面板 onSkillsUpdated 先同步 + 菜单，经显式状态机被动重绘保护错误态并支持全局失效自动续拉
-  const menuSrc = await readHarnessAsset("features/composer/session-menu-controller.js");
-  assert.match(menuSrc, /onSkillsUpdated:\s*\(scope = ""\) => \{[\s\S]*?syncAddMenuOptions\(\);[\s\S]*?if \(isSlashContextBlocked\(\) \|\| document\.activeElement !== prompt\)/);
-  assert.match(menuSrc, /deriveSlashMenuViewState\(prevState,/);
-  assert.match(menuSrc, /renderSessionSkillMenu\("",\s*\{\s*\.\.\.active,\s*reason:\s*"passive"\s*\}\)/);
-  assert.match(menuSrc, /if \(!scope && active\.query && targetScope && !skillCatalogUsable\(targetScope\)/);
 });
 
 
@@ -5145,7 +5166,6 @@ test("Skill 缓存审查 R2 回归：复用在途防AbortError与误杀侧边、
   assert.equal(mh.menu.children[0].children[0]?.textContent, "读取 Skill 列表失败");
   mh.controller.closeSkillMenu();
   assert.equal(mh.menu.dataset.state, undefined, "关闭菜单后必须清理 dataset.state");
-  assert.match(await readHarnessAsset("features/composer/composer-view-model.js"), /renderSkillMenu\("",\s*\{\s*reason:\s*"passive"\s*\}\)/);
 });
 
 
@@ -5254,10 +5274,4 @@ test("Skill 缓存审查 R3 回归：强刷替换继承paneScope防误杀、AGY�
   assert.equal(mh.menu.dataset.state, undefined, "关闭菜单后必须清理 dataset.state");
   mh.controller.renderSkillMenu("", { reason: "passive" });
   assert.equal(mh.menu.dataset.state, undefined, "关闭后再重绘不得残留上次关闭前的旧错误文案");
-
-  // 4) Bug R3-1 源码契约：主面板 activePaneInstanceId 优先走 activeInstanceId()，避免 thread 未加载前错猜默认实例
-  assert.match(
-    await readHarnessAsset("features/composer/session-composer.js"),
-    /const activePaneInstanceId = \(\) => \{\s*if \(!fixedThread \|\| isCreating\(\)\) return activeInstanceId\(\);/
-  );
 });

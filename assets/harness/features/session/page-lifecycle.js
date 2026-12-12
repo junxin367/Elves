@@ -6,7 +6,7 @@ import { selectThread, showWelcome } from "../../core/actions.js";
 import {
   canMainPaneTakeFocus, getMainPaneRef, notifySidePanesVisibilityChanged, readMainSessionState
 } from "../../core/pane-registry.js";
-import { connected, pageLeaving, session, setPageLeaving } from "../../core/state.js";
+import { getConnected, getPageLeaving, session, setPageLeaving } from "../../core/state.js";
 import { cancelAllQuestionAutoAdvance } from "../approval-deck.js";
 import { recoverQuestionReceipts } from "../approval-requests.js";
 import { resetClaudeUsage, syncClaudeUsage } from "../composer/claude-usage.js";
@@ -105,7 +105,7 @@ function installPromptFocusTracking() {
 }
 let resumedFromLeaveVisible = false;
 function resumePage({ fromVisibility = false } = {}) {
-  const wasLeaving = pageLeaving;
+  const wasLeaving = getPageLeaving();
   setPageLeaving(false);
   if (typeof setConnectionWasReconnectingBeforeHide === "function") setConnectionWasReconnectingBeforeHide(false);
   recordRuntimeDiagnostic("page.resume");
@@ -139,7 +139,7 @@ export function retryConnectionRecovery({ suppressStreamErrors = false, recovery
   const networkOnline = typeof isNetworkOnline === "function"
     ? isNetworkOnline()
     : globalThis.navigator?.onLine !== false;
-  if (pageLeaving || document.hidden || !networkOnline || initialAuthenticationRequired || connecting) return;
+  if (getPageLeaving() || document.hidden || !networkOnline || initialAuthenticationRequired || connecting) return;
   if (!session) { void connect().catch(handleInitialConnectionError); return; }
   if (recoveryProbe) {
     void probeConnectionRecovery({ quiet, preserveGrace, reason }).catch(() => {
@@ -188,7 +188,7 @@ function installNetworkEnvironmentListeners() {
     changed = true,
     generation = null
   } = {}) => {
-    if (pageLeaving || document.hidden || initialAuthenticationRequired || connecting || !session) return;
+    if (getPageLeaving() || document.hidden || initialAuthenticationRequired || connecting || !session) return;
     // 若在防抖窗内已收到更新的网络权威事件（如 window.online/offline 或更新一轮原生事件），丢弃陈旧回调。
     if (generation !== null && typeof networkAuthority === "object" && networkAuthority
         && generation !== networkAuthority.generation) return;
@@ -198,7 +198,7 @@ function installNetworkEnvironmentListeners() {
       ? online
       : (typeof isNetworkOnline === "function" ? isNetworkOnline() : globalThis.navigator?.onLine !== false);
     if (!effectiveOnline) {
-      if (connected && typeof beginConnectionGrace === "function") {
+      if (getConnected() && typeof beginConnectionGrace === "function") {
         if (typeof setConnectionOfflinePending === "function") setConnectionOfflinePending(true);
         beginConnectionGrace({
           reason: "offline",
@@ -231,7 +231,7 @@ function installNetworkEnvironmentListeners() {
     }
     // 断网宽限期尾段恢复在线：立刻撤销旧离线拆流处理器并刷新在线恢复宽限窗口，
     // 防止旧倒计时在 100~300ms 后到期反杀正在握手的新 WS。
-    if (connected && typeof connectionReconnecting === "boolean" && connectionReconnecting
+    if (getConnected() && typeof connectionReconnecting === "boolean" && connectionReconnecting
         && typeof beginConnectionGrace === "function") {
       beginConnectionGrace({
         reason,
@@ -240,11 +240,11 @@ function installNetworkEnvironmentListeners() {
         extend: true
       });
     }
-    const willProbe = !connected || connectionReconnecting || changed;
+    const willProbe = !getConnected() || connectionReconnecting || changed;
     if (willProbe) {
       // 交由 probeConnectionRecovery 统一执行一次 stream.noteNetworkChange(..., { deferOpen: true })，
       // 避免同次切网连发两次 noteNetworkChange，同时确保原生断网恢复必清 explicitOffline。
-      const keepQuietGrace = connected;
+      const keepQuietGrace = getConnected();
       void probeConnectionRecovery({
         quiet: keepQuietGrace,
         preserveGrace: keepQuietGrace,
@@ -281,7 +281,7 @@ function installNetworkEnvironmentListeners() {
     const nextSignature = readBrowserNetworkSignature();
     const changed = nextSignature !== lastBrowserNetworkSignature;
     lastBrowserNetworkSignature = nextSignature;
-    if (!changed && connected && !connectionReconnecting) return;
+    if (!changed && getConnected() && !connectionReconnecting) return;
     scheduleNetworkEnvironmentProbe({
       reason: "route-change",
       authoritative: false,
@@ -299,7 +299,7 @@ function installNetworkEnvironmentListeners() {
     const generation = typeof setNetworkAuthority === "function"
       ? setNetworkAuthority({ online: isOnline, priority: 3, reason })
       : null;
-    if (isOnline && !pageLeaving && !document.hidden && !initialAuthenticationRequired && session) {
+    if (isOnline && !getPageLeaving() && !document.hidden && !initialAuthenticationRequired && session) {
       // 原生恢复联网瞬间同步撤销旧离线待确认态与 onExpire 并延长恢复宽限窗口，
       // 杜绝宽限尾段 [graceEnd - 250ms, graceEnd] 内旧倒计时抢在 250ms 防抖回调前反杀打入硬离线。
       if (typeof connectionOfflinePending === "boolean" && connectionOfflinePending
@@ -307,7 +307,7 @@ function installNetworkEnvironmentListeners() {
         setConnectionOfflinePending(false);
         retireForegroundReads("网络已切换");
       }
-      if (connected && typeof connectionReconnecting === "boolean" && connectionReconnecting
+      if (getConnected() && typeof connectionReconnecting === "boolean" && connectionReconnecting
           && typeof beginConnectionGrace === "function") {
         beginConnectionGrace({
           reason,
@@ -342,7 +342,7 @@ export function installPageLifecycle() {
       // 经历过短暂网卡 offline 后再切回新网络时，退役可能死挂在旧网卡上的陈旧只读请求并立即在新网络无缝续读。
       retireForegroundReads("网络已切换");
     }
-    const softGrace = connected && typeof connectionReconnecting === "boolean" && connectionReconnecting;
+    const softGrace = getConnected() && typeof connectionReconnecting === "boolean" && connectionReconnecting;
     if (softGrace && typeof beginConnectionGrace === "function") {
       // 宽限期尾段收到 online 立即撤销旧离线 onExpire 并延长恢复宽限，避免反杀正在握手的新连接。
       beginConnectionGrace({
@@ -368,7 +368,7 @@ export function installPageLifecycle() {
     if (session) {
       // 用户要求手机端 Wi-Fi 切换和短暂网络波动不直接锁死交互：
       // 已在线时先进入 4.5s 软重连宽限期，不立即中断输入、弹窗或置灰按钮；持续离线超时后再真正硬离线并退役读取。
-      if (connected && typeof beginConnectionGrace === "function") {
+      if (getConnected() && typeof beginConnectionGrace === "function") {
         if (typeof setConnectionOfflinePending === "function") setConnectionOfflinePending(true);
         beginConnectionGrace({
           reason: "offline",
@@ -442,7 +442,7 @@ export function installPageLifecycle() {
     syncClientUnreadBadge();
     recordRuntimeDiagnostic("page.visible");
     restorePromptFocus();
-    if (pageLeaving) { resumedFromLeaveVisible = false; resumePage({ fromVisibility: true }); return; }
+    if (getPageLeaving()) { resumedFromLeaveVisible = false; resumePage({ fromVisibility: true }); return; }
     if (resumedFromLeaveVisible) { resumedFromLeaveVisible = false; return; }
     const wasReconnectingBeforeHide = typeof connectionWasReconnectingBeforeHide === "boolean"
       && connectionWasReconnectingBeforeHide;
@@ -460,7 +460,7 @@ export function installPageLifecycle() {
     if (session && !networkOnline) {
       // 切后台期间断网回前台：先确立业务离线/宽限态，再单向驱动底层流立即拆除陈旧后台连接
       //（防止 stream.readyState 停留假 OPEN 导致切会话将硬离线复活为假在线，且不触发多余宽限闪变）。
-      if (wasReconnectingBeforeHide || !connected || typeof beginConnectionGrace !== "function") {
+      if (wasReconnectingBeforeHide || !getConnected() || typeof beginConnectionGrace !== "function") {
         setConnection(false);
       } else {
         if (typeof setConnectionOfflinePending === "function") setConnectionOfflinePending(true);

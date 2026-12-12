@@ -1,5 +1,5 @@
-// ARCH-004 Phase 4 纯核心窗口化转录算法与双模式状态机（零 DOM 强依赖）：
-// - 双模式状态机：LIVE_TAIL（实时尾随流式） ↔ DETACHED（分离历史窗口，禁止后台刷新裁剪非连续轮次）；
+// ARCH-004 Phase 4 / ARCH-R11 统一历史窗口模型（零 DOM 强依赖）：
+// - 双模式状态机：LIVE_TAIL（实时连续尾窗口，统一承载连续尾收敛与分页游标） ↔ DETACHED（分离历史窗口，保持独立锚点与边界元数据）；
 // - 累积高度二分切片 + 上下 1.5x 视口 overscan + 短会话（<= 18 轮）零虚拟化快速路径；
 // - 跨轮划词选区 / 行内编辑 / 流式执行 / 定位锚点 Pin 保护，确保绝不被虚拟卸载且总高度守恒；
 // - 贴底坐标系往返换算与 OPT-012 万级导航条 64 项稳定密度分组器。
@@ -43,6 +43,7 @@ export const DEFAULT_NAV_GROUP_SIZE = 64;
  * @typedef {Object} DetachedWindowParams
  * @property {string | null} [anchorTurnId]
  * @property {number | null} [anchorTurnSeq]
+ * @property {string | null} [olderCursor]
  * @property {boolean} [hasOlder]
  * @property {boolean} [hasNewer]
  * @property {number | null} [totalTurns]
@@ -308,6 +309,85 @@ function buildWindowSegments(list, offsets, renderedIndices) {
   return segments;
 }
 
+function normalizeOlderCursor(value) {
+  return typeof value === "string" && value ? value : null;
+}
+
+// 计算 LIVE_TAIL 从权威轮次列表末尾向前延伸的连续已加载区间边界游标。
+export function computeContiguousTailOlderCursor(order, turnsMap) {
+  if (!Array.isArray(order)) return undefined;
+  if (!order.length) return null;
+  if (!turnsMap || typeof turnsMap.has !== "function") return undefined;
+  if (!order.some(id => turnsMap.has(id))) return undefined;
+  let first = order.length;
+  while (first > 0 && turnsMap.has(order[first - 1])) --first;
+  return first === 0 ? null : String(first);
+}
+
+// ARCH-R11：按 LIVE_TAIL 窗口不变量收敛连续尾部、清理空洞前孤立旧轮次与事件并保留末尾实时新轮。
+export function reconcileLiveTailTurns(order, turnsMap, { transcriptEvents = null, enforceContiguousTail = true } = {}) {
+  if (!Array.isArray(order) || !turnsMap || typeof turnsMap.has !== "function" || Object.isFrozen(turnsMap)) {
+    return { olderCursor: undefined, totalTurns: Array.isArray(order) ? order.length : 0, prunedTurnIds: [] };
+  }
+  const known = new Set(order);
+  const beforeIds = enforceContiguousTail ? new Set(turnsMap.keys()) : null;
+  let keepFrom = 0;
+  if (enforceContiguousTail && order.length) {
+    let first = order.length;
+    while (first > 0 && turnsMap.has(order[first - 1])) --first;
+    if (first < order.length) keepFrom = first;
+  }
+  const entries = order.slice(keepFrom).filter(id => turnsMap.has(id)).map(id => [id, turnsMap.get(id)]);
+  entries.push(...[...turnsMap].filter(([id]) => !known.has(id)));
+  turnsMap.clear();
+  for (const [id, turn] of entries) turnsMap.set(id, turn);
+  const prunedTurnIds = [];
+  if (beforeIds) {
+    for (const prevId of beforeIds) {
+      if (turnsMap.has(prevId)) continue;
+      prunedTurnIds.push(prevId);
+      if (transcriptEvents && typeof transcriptEvents.entries === "function") {
+        for (const [key, event] of transcriptEvents) {
+          if (event?.turnId === prevId) transcriptEvents.delete(key);
+        }
+      }
+    }
+  }
+  return {
+    olderCursor: computeContiguousTailOlderCursor(order, turnsMap),
+    totalTurns: order.length,
+    prunedTurnIds
+  };
+}
+
+// ARCH-R11：将 state 的窗口边界与游标字段绑定为 windowController 的单源透明访问器。
+export function bindWindowStateAccessors(targetState, controller) {
+  if (!targetState || !controller) return targetState;
+  Object.defineProperties(targetState, {
+    historyCursor: {
+      enumerable: true, configurable: true,
+      get() { return controller.olderCursor; },
+      set(value) { controller.setOlderCursor(value); }
+    },
+    windowHasOlder: {
+      enumerable: true, configurable: true,
+      get() { return controller.hasOlder; },
+      set(value) { controller.updateWindowMeta({ hasOlder: Boolean(value) }); }
+    },
+    windowHasNewer: {
+      enumerable: true, configurable: true,
+      get() { return controller.hasNewer; },
+      set(value) { controller.updateWindowMeta({ hasNewer: Boolean(value) }); }
+    },
+    windowTotalTurns: {
+      enumerable: true, configurable: true,
+      get() { return controller.totalTurns > 0 ? controller.totalTurns : null; },
+      set(value) { controller.updateWindowMeta({ totalTurns: value ?? null }); }
+    }
+  });
+  return targetState;
+}
+
 /**
  * 创建窗口化转录双模式控制器。
  *
@@ -330,6 +410,8 @@ export function createWindowedTranscriptController(options = {}) {
   let anchorTurnId = null;
   /** @type {number | null} */
   let anchorTurnSeq = null;
+  /** @type {string | null} */
+  let olderCursor = null;
   let hasOlder = false;
   let hasNewer = false;
   let totalTurns = 0;
@@ -521,82 +603,64 @@ export function createWindowedTranscriptController(options = {}) {
     return estimatedTurnHeight;
   }
 
-  /**
-   * 进入分离历史窗口模式（如经导航条跳定位至万级历史中间段），
-   * 自动将定位锚点轮次纳入保护集，并关闭后台刷新非连续轮次裁剪门禁。
-   *
-   * @param {DetachedWindowParams} [params]
-   */
+  function setOlderCursor(nextCursor) {
+    olderCursor = normalizeOlderCursor(nextCursor);
+    if (mode === WINDOW_MODES.LIVE_TAIL) hasOlder = olderCursor !== null;
+    return olderCursor;
+  }
+
   function enterDetachedWindow(params = {}) {
     const input = params && typeof params === "object" ? params : {};
     mode = WINDOW_MODES.DETACHED;
-    anchorTurnId = typeof input.anchorTurnId === "string" && input.anchorTurnId.trim()
-      ? input.anchorTurnId.trim()
-      : null;
-    anchorTurnSeq = typeof input.anchorTurnSeq === "number" && Number.isInteger(input.anchorTurnSeq) && input.anchorTurnSeq >= 0
-      ? input.anchorTurnSeq
-      : null;
+    anchorTurnId = typeof input.anchorTurnId === "string" && input.anchorTurnId.trim() ? input.anchorTurnId.trim() : null;
+    anchorTurnSeq = typeof input.anchorTurnSeq === "number" && Number.isInteger(input.anchorTurnSeq) && input.anchorTurnSeq >= 0 ? input.anchorTurnSeq : null;
+    olderCursor = Object.hasOwn(input, "olderCursor") ? normalizeOlderCursor(input.olderCursor) : null;
     if (typeof input.hasOlder === "boolean") hasOlder = input.hasOlder;
     if (typeof input.hasNewer === "boolean") hasNewer = input.hasNewer;
-    if (typeof input.totalTurns === "number" && Number.isInteger(input.totalTurns) && input.totalTurns >= 0) {
-      totalTurns = input.totalTurns;
-    }
+    if (typeof input.totalTurns === "number" && Number.isInteger(input.totalTurns) && input.totalTurns >= 0) totalTurns = input.totalTurns;
     setPinnedTurns("anchor", anchorTurnId ? [anchorTurnId] : null);
   }
 
-  /**
-   * 回到实时尾随模式（`live-tail`），清空历史锚点与 `hasNewer` 标志，恢复实时同步裁剪许可。
-   *
-   * @param {{ hasOlder?: boolean | null, totalTurns?: number | null }} [params]
-   */
   function returnToLiveTail(params = {}) {
     const input = params && typeof params === "object" ? params : {};
     mode = WINDOW_MODES.LIVE_TAIL;
     anchorTurnId = null;
     anchorTurnSeq = null;
     hasNewer = false;
-    if (typeof input.hasOlder === "boolean") hasOlder = input.hasOlder;
-    if (typeof input.totalTurns === "number" && Number.isInteger(input.totalTurns) && input.totalTurns >= 0) {
-      totalTurns = input.totalTurns;
-    }
+    olderCursor = Object.hasOwn(input, "olderCursor") ? normalizeOlderCursor(input.olderCursor) : null;
+    hasOlder = typeof input.hasOlder === "boolean" ? input.hasOlder : olderCursor !== null;
+    if (typeof input.totalTurns === "number" && Number.isInteger(input.totalTurns) && input.totalTurns >= 0) totalTurns = input.totalTurns;
+    else if (!Object.hasOwn(input, "totalTurns") || input.totalTurns === null) totalTurns = 0;
     setPinnedTurns("anchor", null);
   }
 
-  /**
-   * 局部更新窗口边界元数据（翻页加载更早/更新轮次后调用）。
-   *
-   * @param {DetachedWindowParams} [patch]
-   */
   function updateWindowMeta(patch = {}) {
     const input = patch && typeof patch === "object" ? patch : {};
+    if (Object.hasOwn(input, "olderCursor")) {
+      olderCursor = normalizeOlderCursor(input.olderCursor);
+      if (mode === WINDOW_MODES.LIVE_TAIL && !Object.hasOwn(input, "hasOlder")) hasOlder = olderCursor !== null;
+    }
     if (typeof input.hasOlder === "boolean") hasOlder = input.hasOlder;
-    if (typeof input.hasNewer === "boolean") {
-      hasNewer = mode === WINDOW_MODES.DETACHED ? input.hasNewer : false;
-    }
-    if (typeof input.totalTurns === "number" && Number.isInteger(input.totalTurns) && input.totalTurns >= 0) {
-      totalTurns = input.totalTurns;
-    }
+    if (typeof input.hasNewer === "boolean") hasNewer = mode === WINDOW_MODES.DETACHED ? input.hasNewer : false;
+    if (typeof input.totalTurns === "number" && Number.isInteger(input.totalTurns) && input.totalTurns >= 0) totalTurns = input.totalTurns;
+    else if (Object.hasOwn(input, "totalTurns") && input.totalTurns === null) totalTurns = 0;
     if (Object.hasOwn(input, "anchorTurnId")) {
-      anchorTurnId = typeof input.anchorTurnId === "string" && input.anchorTurnId.trim()
-        ? input.anchorTurnId.trim()
-        : null;
+      anchorTurnId = typeof input.anchorTurnId === "string" && input.anchorTurnId.trim() ? input.anchorTurnId.trim() : null;
       setPinnedTurns("anchor", mode === WINDOW_MODES.DETACHED && anchorTurnId ? [anchorTurnId] : null);
     }
     if (Object.hasOwn(input, "anchorTurnSeq")) {
-      anchorTurnSeq = typeof input.anchorTurnSeq === "number" && Number.isInteger(input.anchorTurnSeq) && input.anchorTurnSeq >= 0
-        ? input.anchorTurnSeq
-        : null;
+      anchorTurnSeq = typeof input.anchorTurnSeq === "number" && Number.isInteger(input.anchorTurnSeq) && input.anchorTurnSeq >= 0 ? input.anchorTurnSeq : null;
     }
   }
 
-  /**
-   * 架构核心门禁：仅在 `live-tail` 模式允许后台刷新裁剪非连续轮次；
-   * 在 `detached-window` 模式下返回 `false`，防止用户跳定位看历史时被后台轮询清空当前窗口。
-   *
-   * @returns {boolean}
-   */
-  function shouldAllowPruneNonContiguous() {
-    return mode === WINDOW_MODES.LIVE_TAIL;
+  // LIVE_TAIL 统一连续尾收敛与游标对齐；DETACHED 仅同步总轮数。
+  function reconcileLiveTail(order, turnsMap, { transcriptEvents = null, enforceContiguousTail = true, syncOlderCursor = true } = {}) {
+    if (!Array.isArray(order)) return { applied: false, mode, olderCursor, totalTurns, prunedTurnIds: [] };
+    totalTurns = order.length;
+    if (mode !== WINDOW_MODES.LIVE_TAIL) return { applied: false, mode, olderCursor, totalTurns, prunedTurnIds: [] };
+    const reconciled = reconcileLiveTailTurns(order, turnsMap, { transcriptEvents, enforceContiguousTail });
+    if (syncOlderCursor && reconciled.olderCursor !== undefined) setOlderCursor(reconciled.olderCursor);
+    return { applied: true, mode, ...reconciled };
   }
 
   /**
@@ -790,6 +854,7 @@ export function createWindowedTranscriptController(options = {}) {
     mode = WINDOW_MODES.LIVE_TAIL;
     anchorTurnId = null;
     anchorTurnSeq = null;
+    olderCursor = null;
     hasOlder = false;
     hasNewer = false;
     totalTurns = 0;
@@ -803,6 +868,7 @@ export function createWindowedTranscriptController(options = {}) {
     get mode() { return mode; },
     get anchorTurnId() { return anchorTurnId; },
     get anchorTurnSeq() { return anchorTurnSeq; },
+    get olderCursor() { return olderCursor; },
     get hasOlder() { return hasOlder; },
     get hasNewer() { return hasNewer; },
     get totalTurns() { return totalTurns; },
@@ -812,10 +878,13 @@ export function createWindowedTranscriptController(options = {}) {
     get maxRenderTurns() { return defaultMaxRenderTurns; },
     heightByTurnId,
     pinnedTurnIds,
+    isDetached: () => mode === WINDOW_MODES.DETACHED,
+    isLiveTail: () => mode === WINDOW_MODES.LIVE_TAIL,
+    setOlderCursor,
     enterDetachedWindow,
     returnToLiveTail,
     updateWindowMeta,
-    shouldAllowPruneNonContiguous,
+    reconcileLiveTail,
     setMeasuredHeight,
     recordTurnHeight: setMeasuredHeight,
     recordMeasuredHeights,
@@ -836,13 +905,13 @@ export function createWindowedTranscriptController(options = {}) {
       mode,
       anchorTurnId,
       anchorTurnSeq,
+      olderCursor,
       hasOlder,
       hasNewer,
       totalTurns,
       minWindowTurns: defaultMinWindowTurns,
       heightCacheSize: heightByTurnId.size,
-      pinnedTurnIds: [...pinnedTurnIds],
-      allowPruneNonContiguous: shouldAllowPruneNonContiguous()
+      pinnedTurnIds: [...pinnedTurnIds]
     })
   };
 }

@@ -731,11 +731,11 @@ function createCommonBaseMocks({
       setModelsScope: noop, setModelLoadError: noop, defaultModelEffort: () => "",
     }),
     "core/state.js": () => ({
-      app: null, session: null, sidebar: null, setSession: noop, setSidebar: noop,
-      connected: true, busy: false, setConnected: noop,
-      transportConnected: true, setTransportConnected: noop, setBusy: noop,
-      nativeConnectionVersion: 1, setNativeConnectionVersion: noop,
-      pageLeaving: false, setPageLeaving: noop, stopping: false, setStopping: noop,
+      app: null, session: null, getSidebar: () => null, setSession: noop, setSidebar: noop,
+      getConnected: () => true, getBusy: () => false, setConnected: noop,
+      getTransportConnected: () => true, setTransportConnected: noop, setBusy: noop,
+      getNativeConnectionVersion: () => 1, setNativeConnectionVersion: noop,
+      getPageLeaving: () => false, setPageLeaving: noop, getStopping: () => false, setStopping: noop,
       coreStateStore: { getState: () => ({}), subscribe: () => noop },
       syncCoreStateStore: noop, updateConnectionState: noop, getCoreState: () => ({}),
       getCoreStateRevision: () => 0, subscribeCoreState: () => noop,
@@ -1885,11 +1885,11 @@ async function connectionRecoveryHarness({ useRealTransport = false } = {}) {
   const context = {
     get session() { return stateMod.session; },
     set session(v) { stateMod.setSession(v); },
-    get connected() { return stateMod.connected; },
+    get connected() { return stateMod.getConnected(); },
     set connected(v) { stateMod.setConnected(v); },
-    get pageLeaving() { return stateMod.pageLeaving; },
+    get pageLeaving() { return stateMod.getPageLeaving(); },
     set pageLeaving(v) { stateMod.setPageLeaving(v); },
-    get nativeConnectionVersion() { return stateMod.nativeConnectionVersion; },
+    get nativeConnectionVersion() { return stateMod.getNativeConnectionVersion(); },
     set nativeConnectionVersion(v) { stateMod.setNativeConnectionVersion(v); },
     get connectionCycleVersion() { return connStateMod.connectionCycleVersion; },
     set connectionCycleVersion(v) { connStateMod.setConnectionCycleVersion(v); },
@@ -2473,11 +2473,11 @@ async function sideCreationNavigationHarness() {
   const context = {
     get session() { return stateMod.session; },
     set session(v) { stateMod.setSession(v); },
-    get sidebar() { return stateMod.sidebar; },
+    get sidebar() { return stateMod.getSidebar(); },
     set sidebar(v) { stateMod.setSidebar(v); },
-    get connected() { return stateMod.connected; },
+    get connected() { return stateMod.getConnected(); },
     set connected(v) { stateMod.setConnected(v); },
-    get pageLeaving() { return stateMod.pageLeaving; },
+    get pageLeaving() { return stateMod.getPageLeaving(); },
     set pageLeaving(v) { stateMod.setPageLeaving(v); },
     get selectedId() { return mainState.selectedId; },
     set selectedId(v) { mainState.selectedId = v; },
@@ -3384,7 +3384,7 @@ async function delayFeedbackHarness() {
     set selectedId(v) { mainState.selectedId = v; },
     get selectionVersion() { return mainState.selectionVersion; },
     set selectionVersion(v) { mainState.selectionVersion = v; },
-    get pageLeaving() { return stateMod.pageLeaving; },
+    get pageLeaving() { return stateMod.getPageLeaving(); },
     set pageLeaving(v) { stateMod.setPageLeaving(v); },
     get document() { return doc; },
     get pending() { return pendingStateMod.pending; },
@@ -3933,10 +3933,10 @@ test("发送状态诊断区分未读完整、回执和压缩锁定，只在状�
         "session-files.js": { createWorkspaceBranch: asyncNoop },
         "core/overlay-coordinator.js": { registerOverlay: () => noop },
         "core/state.js": {
-          connected: true,
-          pageLeaving: false,
+          getConnected: () => true,
+          getPageLeaving: () => false,
           session: { device: { id: "device-a" } },
-          sidebar: null,
+          getSidebar: () => null,
         },
         "features/approval-deck.js": {
           cancelQuestionAutoAdvance: noop,
@@ -4813,7 +4813,7 @@ test("新建侧边快捷键兼容 Ctrl+Alt+S 与 Cmd+Option+S，手机、只读�
     createCommonBaseMocks({
       paneRegMock: paneReg.mock,
       extra: {
-        "core/state.js": { connected: true, pageLeaving: false, session: { device: { id: "d1" }, capabilities: { serviceSideThreads: true } }, sidebar: null },
+        "core/state.js": { getConnected: () => true, getPageLeaving: () => false, session: { device: { id: "d1" }, capabilities: { serviceSideThreads: true } }, getSidebar: () => null },
         "core/stores.js": { readCache: { get: async () => null }, transcriptCache: { remove: noop } },
         "core/util.js": { randomId: () => "op-shortcut" },
         "ui/mobile-screen.js": {
@@ -4928,7 +4928,7 @@ test("隐藏的侧边标签即使请求打开确认也不标记已读，显示�
         historyError: "", transcriptChecking: false, followMessages: true, messageVersion: 1,
       }).mock,
       extra: {
-        "core/state.js": { connected: true, session: { device: { id: "fixture-device" } }, sidebar: null },
+        "core/state.js": { getConnected: () => true, session: { device: { id: "fixture-device" } }, getSidebar: () => null },
         "features/session/capabilities.js": { isActiveThread: () => false, threadActionReadOnly: () => false },
         "features/sidebar/deletion-state.js": { threadDeleted: () => false, threadDeletionLocked: () => false },
         "features/sidebar/list-state.js": {
@@ -4996,7 +4996,7 @@ test("页面可见性监听同步主页面与所有同文档侧边面板租约�
       paneRegMock: sidePaneReg.mock,
       api: async (path, payload) => { presenceCalls.push({ path, payload }); return { ok: true }; },
       extra: {
-        "core/state.js": { connected: true, pageLeaving: false, session: sessionObj },
+        "core/state.js": { getConnected: () => true, getPageLeaving: () => false, session: sessionObj },
         "core/util.js": { randomId: () => "view-1" },
         "features/composer/prompt-editor.js": { focusPromptEnd: () => false, focusPromptEditor: p => p?.focus?.({ preventScroll: true }) },
         "features/session/capabilities.js": {
@@ -5074,8 +5074,8 @@ test("侧边查看租约只为可见页面与同文档可见面板续期，隐�
       api: async (path, payload) => { calls.push({ path, payload }); return { ok: true }; },
       extra: {
         "core/state.js": {
-          connected: true,
-          pageLeaving: false,
+          getConnected: () => true,
+          getPageLeaving: () => false,
           session: { device: { id: "device" }, capabilities: { sideIdleRelease: true } },
         },
         "core/util.js": { randomId: () => `page-id-${++idSeq}` },
@@ -5149,10 +5149,10 @@ test("主会话和侧边的完整请求快照同步审批与异步问答，旧�
       paneRegMock: paneReg.mock,
       extra: {
         "core/state.js": {
-          connected: true,
-          pageLeaving: false,
+          getConnected: () => true,
+          getPageLeaving: () => false,
           session: { device: { id: "device" } },
-          sidebar: sidebarObj,
+          getSidebar: () => sidebarObj,
         },
         "features/session/capabilities.js": {
           antigravityThreadId: () => false,
@@ -5239,7 +5239,7 @@ test("审批面板变化同步主侧栏，并支持按 target 隔离渲染同文
       doc,
       paneRegMock: paneReg.mock,
       extra: {
-        "core/state.js": { connected: true, session: { device: { id: "device" } } },
+        "core/state.js": { getConnected: () => true, session: { device: { id: "device" } } },
         "features/approval-deck.js": {
           applyCompactApprovalDeck: (r, cards) => r.replaceChildren(...cards),
           collectExistingApprovalCards: () => new Map(),
@@ -6285,7 +6285,7 @@ test("模型目录统一保存 Fast 档位、实例限制和缓存身份，Ultra
       assert.equal(writes[0][2].defaults.fastModeAvailability.available, true);
       assert.equal(writes[0][2].defaults.fastModelAliases["API别名"], "gpt-6.1-sol");
       assert.equal(writes[0][2].defaults.fastModeOwner,
-        JSON.stringify(["device-a", "codex:local", stateMod.nativeConnectionVersion]));
+        JSON.stringify(["device-a", "codex:local", stateMod.getNativeConnectionVersion()]));
     },
     { globals: { document: doc, window: { addEventListener: noop, removeEventListener: noop } } }
   );
@@ -6539,7 +6539,7 @@ test("服务连接变化后，旧模型读取晚到不能覆盖新目录", async
       stateMod.setSession({ device: { id: "model-device" } });
       const oldRead = modelsMod.loadModels(true);
       await settle();
-      stateMod.setNativeConnectionVersion(stateMod.nativeConnectionVersion + 1);
+      stateMod.setNativeConnectionVersion(stateMod.getNativeConnectionVersion() + 1);
       optStateMod.clearModelCatalogEntries();
       optStateMod.setModelsPromise(null);
       const newRead = modelsMod.loadModels(true);

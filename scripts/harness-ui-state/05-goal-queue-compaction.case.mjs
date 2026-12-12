@@ -7,7 +7,7 @@ import {
   createHarnessModuleLoader as rawCreateHarnessModuleLoader,
   withHarnessMocks as rawWithHarnessMocks,
 } from "../harness-esm-loader.mjs";
-import { messageActionState } from "../../assets/harness/message-actions.js";
+import { messageActionState } from "../../assets/harness/features/messages/message-actions.js";
 import { normalizeBackgroundTasks, taskNoticeText } from "../../assets/harness/background-tasks.js";
 
 let cachedApiPureHelpers = null;
@@ -2789,7 +2789,7 @@ test("排队消息取回接入真实 receipt-context 活动锁：主/侧面板�
   coreStateMod.setSession({ device: { id: "dev-real" }, capabilities: { queuedWithdrawDraft: true } });
   actionsMod.registerActions({
     closeComposerMenus: noop,
-    updateComposer: () => { busyHistory.push(["main", coreStateModRef.busy]); },
+    updateComposer: () => { busyHistory.push(["main", coreStateModRef.getBusy()]); },
     mutate: async (action, payload) => {
       calls.push({ action, payload });
       return {
@@ -2804,7 +2804,7 @@ test("排队消息取回接入真实 receipt-context 活动锁：主/侧面板�
   assert.equal(calls.length, 1);
   assert.equal(calls[0].action, "removeQueued");
   assert.equal(mainPrompt.value, "主面板排队消息");
-  assert.equal(coreStateMod.busy, false, "取回结束后应释放主面板 busy");
+  assert.equal(coreStateMod.getBusy(), false, "取回结束后应释放主面板 busy");
   assert.ok(busyHistory.some(([surface, isBusy]) => surface === "main" && isBusy === true), "取回期间应真实进入 busy 态");
 
   // 2) 侧边面板：receiptActivityForThread("t-side").busy 为 true 时同样不得自锁
@@ -2823,7 +2823,7 @@ test("排队消息取回接入真实 receipt-context 活动锁：主/侧面板�
   assert.equal(await concurrentRun, false, "异步准备期间同线程插入外部并发写活动必须被 hasOtherBusy 拦截");
   assert.equal(calls.length, 2, "被并发拦截时不得继续发送 removeQueued");
   finishExternal();
-  assert.equal(coreStateMod.busy, false);
+  assert.equal(coreStateMod.getBusy(), false);
 
   fallbackGate = null;
   assert.equal(await queuedEditMod.beginQueuedMessageEdit("t-main", { id: "q-old-ok", text: "老服务兜底", createdAt: 400 }), true);
@@ -3784,7 +3784,7 @@ test("已确认压缩先于线程执行状态到达时，空输入显示可用�
     device: { id: "device-a" },
     capabilities: { fastMode: true, serviceFastMode: true },
   });
-  const fastOwner = JSON.stringify(["device-a", "codex:local", h.coreStateMod.nativeConnectionVersion]);
+  const fastOwner = JSON.stringify(["device-a", "codex:local", h.coreStateMod.getNativeConnectionVersion()]);
   h.optionsStateMod.setModelDefaults({
     fastModeOwner: fastOwner,
     fastModeAvailability: { available: true },

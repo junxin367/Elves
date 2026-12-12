@@ -1,4 +1,6 @@
 use super::*;
+use elves_protocol_types::TurnRef;
+use elves_protocol_types::internal_keys::*;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum AgyGoalCommand {
@@ -290,16 +292,16 @@ fn match_goal_sentinel_at(rest: &str) -> Option<(usize, &'static str)> {
 
 /// 剥离 Antigravity 原生 `/goal` 在非代码块正文中输出的 `<!-- GOAL_COMPLETE -->` / `<!-- GOAL_CANCELLED -->` 哨兵标记，
 /// 返回清理后的正文及命中的目标终态（`completed` / `cancelled`）；代码块与行内代码中的示例文本原样保留。
-pub(super) fn strip_goal_sentinel_markers(text: &str) -> (String, Option<&'static str>) {
-    if text.is_empty() || !text.contains("<!--") {
-        return (text.to_owned(), None);
+pub(super) fn strip_goal_sentinel_markers(markdown: &str) -> (String, Option<&'static str>) {
+    if markdown.is_empty() || !markdown.contains("<!--") {
+        return (markdown.to_owned(), None);
     }
     let mut open_fence: Option<(char, usize)> = None;
     let mut inline_len: Option<usize> = None;
     let mut out_lines: Vec<String> = Vec::new();
     let mut matched_outcome: Option<&'static str> = None;
 
-    for raw_line in text.split('\n') {
+    for raw_line in markdown.split('\n') {
         let was_fenced = open_fence.is_some();
         open_fence = advance_fence_state(open_fence, raw_line.trim_start());
         if (!was_fenced && open_fence.is_some())
@@ -364,7 +366,7 @@ pub(super) fn strip_goal_sentinel_markers(text: &str) -> (String, Option<&'stati
         }
     }
     if matched_outcome.is_none() {
-        return (text.to_owned(), None);
+        return (markdown.to_owned(), None);
     }
     let result = out_lines.join("\n").trim_end_matches('\n').to_owned();
     (result, matched_outcome)
@@ -572,24 +574,26 @@ pub(super) fn is_local_turn(turn: &Value) -> bool {
 }
 
 pub(super) fn is_inherited_turn(turn: &Value) -> bool {
-    turn["_agyInheritedHistory"] == true
+    TurnRef::new(turn).agy_inherited_history()
 }
 
 /// 为“分支到新聊天”准备继承历史轮次：标记 `_agyInheritedHistory: true` 并清理运行期瞬态键，
 /// 防止后续新会话独立 `transcript.jsonl` 覆写继承历史，或将继承末轮误判为可 `/rewind` 目标。
-pub(super) fn prepare_inherited_turns(source_turns: &[Value]) -> Vec<Value> {
+pub(super) fn prepare_inherited_turns<T: std::borrow::Borrow<Value>>(
+    source_turns: &[T],
+) -> Vec<Value> {
     source_turns
         .iter()
         .map(|turn| {
-            let mut copy = turn.clone();
+            let mut copy = turn.borrow().clone();
             if let Some(obj) = copy.as_object_mut() {
-                obj.insert("_agyInheritedHistory".into(), json!(true));
-                obj.remove("_stopRequested");
-                obj.remove("_pendingUserItem");
-                obj.remove("_pendingPrompts");
-                obj.remove("_sessionMissing");
-                obj.remove("_sideBoundaryInjected");
-                obj.remove("_sideBoundarySteeringId");
+                obj.insert(KEY_AGY_INHERITED_HISTORY.into(), json!(true));
+                obj.remove(KEY_STOP_REQUESTED);
+                obj.remove(KEY_PENDING_USER_ITEM);
+                obj.remove(KEY_PENDING_PROMPTS);
+                obj.remove(KEY_SESSION_MISSING);
+                obj.remove(KEY_SIDE_BOUNDARY_INJECTED);
+                obj.remove(KEY_SIDE_BOUNDARY_STEERING_ID);
             }
             if let Some(items) = copy["items"].as_array_mut() {
                 for item in items.iter_mut() {
@@ -804,7 +808,7 @@ pub(super) fn match_saved_turn(
             }
         }
     }
-    if allow_step_fallback && let Some(last_step) = saved["_acpUsage"]["lastStepIndex"].as_u64() {
+    if allow_step_fallback && let Some(last_step) = saved[KEY_ACP_USAGE]["lastStepIndex"].as_u64() {
         return parsed_turns
             .iter()
             .rposition(|pt| parsed_turn_step_index(pt).is_some_and(|step| step <= last_step));
@@ -817,12 +821,16 @@ pub(super) fn match_saved_turn(
 /// - 优先从当前会话的最后一轮倒序寻找内容/步骤锚点；
 /// - 若最后一轮自身未落盘（如 429 拒绝或纯图片输入），必须结合前缀时间水线过滤，
 ///   仅接纳严格晚于水线的轮次，防止重复追加历史或误追合成测试数据。
-pub(super) fn find_external_tail_start(prefix: &[Value], parsed_turns: &[Value]) -> Option<usize> {
+pub(super) fn find_external_tail_start<T: std::borrow::Borrow<Value>>(
+    prefix: &[T],
+    parsed_turns: &[Value],
+) -> Option<usize> {
     if parsed_turns.is_empty() {
         return None;
     }
     let current: Vec<&Value> = prefix
         .iter()
+        .map(std::borrow::Borrow::borrow)
         .filter(|turn| !is_inherited_turn(turn))
         .collect();
     if current.is_empty() {
@@ -839,7 +847,7 @@ pub(super) fn find_external_tail_start(prefix: &[Value], parsed_turns: &[Value])
         };
         let mut start = matched_idx + 1;
         if rev_offset == 0 {
-            if let Some(last_step) = saved["_acpUsage"]["lastStepIndex"].as_u64() {
+            if let Some(last_step) = saved[KEY_ACP_USAGE]["lastStepIndex"].as_u64() {
                 while start < parsed_turns.len()
                     && parsed_turn_step_index(&parsed_turns[start])
                         .is_some_and(|step| step <= last_step)
@@ -870,13 +878,14 @@ pub(super) fn find_external_tail_start(prefix: &[Value], parsed_turns: &[Value])
 }
 
 /// 按原生输入的文本和时间归属匹配统计，不以数组长度或“最后一轮”猜测所属轮次。
-pub(super) fn match_usage_turns(
-    saved_turns: &[Value],
+pub(super) fn match_usage_turns<T: std::borrow::Borrow<Value>>(
+    saved_turns: &[T],
     parsed_turns: &[Value],
     include_empty_native: bool,
 ) -> BTreeMap<usize, Vec<usize>> {
     let mut inputs: HashMap<String, Vec<(u64, usize)>> = HashMap::new();
-    for (index, turn) in saved_turns.iter().enumerate() {
+    for (index, turn_item) in saved_turns.iter().enumerate() {
+        let turn = turn_item.borrow();
         if is_inherited_turn(turn) {
             continue;
         }
@@ -915,13 +924,13 @@ pub(super) fn match_usage_turns(
         saved_turns[..index]
             .iter()
             .rev()
-            .find_map(|t| t["turnStartedAtMs"].as_u64().filter(|&ms| ms > 0))
+            .find_map(|t| t.borrow()["turnStartedAtMs"].as_u64().filter(|&ms| ms > 0))
             .map(|ms| ms / 1000 * 1000)
     };
     let next_saved_sec = |index: usize| -> Option<u64> {
         saved_turns[index + 1..]
             .iter()
-            .find_map(|t| t["turnStartedAtMs"].as_u64().filter(|&ms| ms > 0))
+            .find_map(|t| t.borrow()["turnStartedAtMs"].as_u64().filter(|&ms| ms > 0))
             .map(|ms| ms / 1000 * 1000)
     };
     // 为每个同指纹托管输入槽位记录占用标记，实现保序分配：
@@ -939,7 +948,7 @@ pub(super) fn match_usage_turns(
             continue;
         }
         // 统计缓存只保留输入指纹，完整历史读取仍使用原生正文；不在 2 秒热路径长期复制用户消息。
-        let fingerprint = native["_metricsUserHash"]
+        let fingerprint = native[KEY_METRICS_USER_HASH]
             .as_str()
             .map(str::to_owned)
             .unwrap_or_else(|| {
@@ -1015,7 +1024,7 @@ pub(super) fn match_usage_turns(
             {
                 used[slot] = true;
             }
-            if include_empty_native || native["_acpUsage"].is_object() {
+            if include_empty_native || native[KEY_ACP_USAGE].is_object() {
                 matched
                     .entry(*owners.iter().next().unwrap())
                     .or_default()
@@ -1027,7 +1036,7 @@ pub(super) fn match_usage_turns(
 }
 
 pub(super) fn usage_can_lead_transcript(turn: &Value) -> bool {
-    let usage = &turn["_acpUsage"];
+    let usage = &turn[KEY_ACP_USAGE];
     if usage["source"] == "transcript"
         || usage["source"] == "usage-update"
         || usage["promptScope"] == "unknown"
@@ -1047,44 +1056,55 @@ pub(super) fn usage_can_lead_transcript(turn: &Value) -> bool {
                 && usage["turnId"] == turn["id"]))
 }
 
-pub(super) fn sync_turn_usage_from_transcript(saved_turns: &mut [Value], parsed_turns: &[Value]) {
-    for (index, native_indices) in match_usage_turns(saved_turns, parsed_turns, false) {
-        let turn = &mut saved_turns[index];
+pub(super) fn sync_turn_usage_from_transcript<
+    T: std::borrow::Borrow<Value> + crate::turn_cache::TurnMut,
+>(
+    saved_turns: &mut [T],
+    parsed_turns: &[Value],
+) {
+    let matched = match_usage_turns(saved_turns, parsed_turns, false);
+    for (index, native_indices) in matched {
         let mut incoming = transcript_metrics::combine(
             &native_indices
                 .iter()
-                .map(|i| parsed_turns[*i]["_acpUsage"].clone())
+                .map(|i| parsed_turns[*i][KEY_ACP_USAGE].clone())
                 .collect::<Vec<_>>(),
         );
-        let previous = &turn["_acpUsage"];
-        if usage_can_lead_transcript(turn)
-            && let Some(previous_total) = transcript_metrics::total(previous)
-            && transcript_metrics::total(&incoming).is_none_or(|total| total < previous_total)
         {
-            continue;
-        }
-        if let (Some(tokens), Some(started)) = (
-            incoming["lastStepTokens"].as_u64(),
-            incoming["lastObservedAtMs"].as_u64(),
-        ) {
-            if let Some(at) = turn["_acpUsageObservations"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .rev()
-                .find(|o| {
-                    o["tokens"] == tokens
-                        && o["atMs"]
-                            .as_u64()
-                            .is_some_and(|at| at >= started.saturating_add(1000))
-                })
-                .and_then(|o| o["atMs"].as_u64())
+            let turn_ro = saved_turns[index].as_value();
+            let previous = &turn_ro[KEY_ACP_USAGE];
+            if usage_can_lead_transcript(turn_ro)
+                && let Some(previous_total) = transcript_metrics::total(previous)
+                && transcript_metrics::total(&incoming).is_none_or(|total| total < previous_total)
             {
-                // 只在用量一致且排除秒级时间歧义时采用真实通知时间；created_at 是请求开始时间，不当作响应完成时间。
-                incoming["lastResponseObservedAtMs"] = json!(at);
+                continue;
+            }
+            if let (Some(tokens), Some(started)) = (
+                incoming["lastStepTokens"].as_u64(),
+                incoming["lastObservedAtMs"].as_u64(),
+            ) {
+                if let Some(at) = turn_ro[KEY_ACP_USAGE_OBSERVATIONS]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .rev()
+                    .find(|o| {
+                        o["tokens"] == tokens
+                            && o["atMs"]
+                                .as_u64()
+                                .is_some_and(|at| at >= started.saturating_add(1000))
+                    })
+                    .and_then(|o| o["atMs"].as_u64())
+                {
+                    // 只在用量一致且排除秒级时间歧义时采用真实通知时间；created_at 是请求开始时间，不当作响应完成时间。
+                    incoming["lastResponseObservedAtMs"] = json!(at);
+                }
+            }
+            if *previous == incoming {
+                continue;
             }
         }
-        turn["_acpUsage"] = incoming;
+        saved_turns[index].as_value_mut()[KEY_ACP_USAGE] = incoming;
     }
 }
 
@@ -1092,19 +1112,22 @@ pub(super) fn sync_turn_usage_from_transcript(saved_turns: &mut [Value], parsed_
 /// - 优先复用 `match_usage_turns(..., true)` 的指纹与时间窗保序归属（取每组最后一个带有效锚点的原生轮次）；
 /// - 其余仍缺锚点的非继承轮次再尝试无步号兜底的精确匹配；
 /// - 只补齐空缺，绝不覆写已由流式事件或先前回填写入的有效 `_agyForkMessageId`。
-pub(super) fn sync_turn_fork_message_ids_from_transcript(
-    saved_turns: &mut [Value],
+pub(super) fn sync_turn_fork_message_ids_from_transcript<
+    T: std::borrow::Borrow<Value> + crate::turn_cache::TurnMut,
+>(
+    saved_turns: &mut [T],
     parsed_turns: &[Value],
 ) {
     let valid_fork_id = |turn: &Value| -> Option<String> {
-        turn["_agyForkMessageId"]
+        turn[KEY_AGY_FORK_MESSAGE_ID]
             .as_str()
             .map(str::trim)
             .filter(|s| !s.is_empty() && s.len() <= 64 && !s.chars().any(char::is_control))
             .map(str::to_owned)
     };
-    for (index, native_indices) in match_usage_turns(saved_turns, parsed_turns, true) {
-        if valid_fork_id(&saved_turns[index]).is_some() {
+    let matched = match_usage_turns(saved_turns, parsed_turns, true);
+    for (index, native_indices) in matched {
+        if valid_fork_id(saved_turns[index].as_value()).is_some() {
             continue;
         }
         if let Some(mid) = native_indices
@@ -1112,17 +1135,21 @@ pub(super) fn sync_turn_fork_message_ids_from_transcript(
             .rev()
             .find_map(|&native_idx| valid_fork_id(&parsed_turns[native_idx]))
         {
-            saved_turns[index]["_agyForkMessageId"] = json!(mid);
+            saved_turns[index].as_value_mut()[KEY_AGY_FORK_MESSAGE_ID] = json!(mid);
         }
     }
-    for saved in saved_turns.iter_mut() {
-        if is_inherited_turn(saved) || valid_fork_id(saved).is_some() {
-            continue;
-        }
-        if let Some(native_idx) = match_saved_turn_by_content(saved, parsed_turns)
-            && let Some(mid) = valid_fork_id(&parsed_turns[native_idx])
-        {
-            saved["_agyForkMessageId"] = json!(mid);
+    for saved_slot in saved_turns.iter_mut() {
+        let mid_opt = {
+            let saved = saved_slot.as_value();
+            if is_inherited_turn(saved) || valid_fork_id(saved).is_some() {
+                None
+            } else {
+                match_saved_turn_by_content(saved, parsed_turns)
+                    .and_then(|native_idx| valid_fork_id(&parsed_turns[native_idx]))
+            }
+        };
+        if let Some(mid) = mid_opt {
+            saved_slot.as_value_mut()[KEY_AGY_FORK_MESSAGE_ID] = json!(mid);
         }
     }
 }
@@ -1130,14 +1157,15 @@ pub(super) fn sync_turn_fork_message_ids_from_transcript(
 /// 多轮会话原位 `/rewind` 截断末轮后，从剩余有效前缀恢复末步上下文占用与步号水位：
 /// - 保留既有同模型原生 `modelContextWindow` 与来源；
 /// - 若剩余前缀最后一步之后存在自动/手动压缩项（`contextCompaction`），保守返回空值避免展示压缩前旧上下文。
-pub(super) fn restore_prefix_token_usage_after_rewind(
-    remaining_turns: &[Value],
+pub(super) fn restore_prefix_token_usage_after_rewind<T: std::borrow::Borrow<Value>>(
+    remaining_turns: &[T],
     existing_usage: &Value,
     fallback_model: &str,
 ) -> (Option<u64>, Value) {
     let mut found: Option<(usize, u64, Option<u64>, String)> = None;
-    for (idx, turn) in remaining_turns.iter().enumerate().rev() {
-        if let Some(usage) = turn.get("_acpUsage").filter(|v| v.is_object())
+    for (idx, turn_item) in remaining_turns.iter().enumerate().rev() {
+        let turn = turn_item.borrow();
+        if let Some(usage) = TurnRef::new(turn).acp_usage().filter(|v| v.is_object())
             && let Some(step_total) = usage["lastStepTokens"].as_u64().filter(|&v| v > 0)
         {
             let step_idx = usage["lastStepIndex"].as_u64();
@@ -1153,29 +1181,31 @@ pub(super) fn restore_prefix_token_usage_after_rewind(
     let Some((turn_idx, step_total, step_idx, model)) = found else {
         return (None, Value::Null);
     };
-    let tail_has_compaction = remaining_turns[turn_idx..]
-        .iter()
-        .enumerate()
-        .any(|(rel, turn)| {
-            let Some(items) = turn["items"].as_array() else {
-                return false;
-            };
-            if rel > 0 {
-                return items.iter().any(|item| item["type"] == "contextCompaction");
-            }
-            items
-                .last()
-                .is_some_and(|item| item["type"] == "contextCompaction")
-                || items.iter().any(|item| {
-                    item["type"] == "contextCompaction"
-                        && step_idx.is_some_and(|s| {
-                            item["stepIndex"]
-                                .as_u64()
-                                .or_else(|| item["step"].as_u64())
-                                .is_some_and(|cp| cp > s)
-                        })
-                })
-        });
+    let tail_has_compaction =
+        remaining_turns[turn_idx..]
+            .iter()
+            .enumerate()
+            .any(|(rel, turn_item)| {
+                let turn = turn_item.borrow();
+                let Some(items) = turn["items"].as_array() else {
+                    return false;
+                };
+                if rel > 0 {
+                    return items.iter().any(|item| item["type"] == "contextCompaction");
+                }
+                items
+                    .last()
+                    .is_some_and(|item| item["type"] == "contextCompaction")
+                    || items.iter().any(|item| {
+                        item["type"] == "contextCompaction"
+                            && step_idx.is_some_and(|s| {
+                                item["stepIndex"]
+                                    .as_u64()
+                                    .or_else(|| item["step"].as_u64())
+                                    .is_some_and(|cp| cp > s)
+                            })
+                    })
+            });
     if tail_has_compaction {
         return (None, Value::Null);
     }
@@ -1210,25 +1240,24 @@ pub(super) fn restore_prefix_token_usage_after_rewind(
 }
 
 /// 完整原生分支提供会话覆盖；实时用量只能替换匹配输入范围，不能用全会话较大值压住回退。
-pub(super) fn reconciled_session_usage(
-    saved_turns: &[Value],
+pub(super) fn reconciled_session_usage<T: std::borrow::Borrow<Value>>(
+    saved_turns: &[T],
     snapshot: &transcript_metrics::Snapshot,
 ) -> Value {
     let mut replaced = HashSet::new();
     let mut usages = Vec::new();
     // 纳入 USER_INPUT 已落盘但 PLANNER_RESPONSE 尚未刷盘的原生轮次，避免已确认的 PromptResponse.usage 被遗漏而出现 turnTokens > totalTokens。
     for (index, native_indices) in match_usage_turns(saved_turns, &snapshot.turns, true) {
-        let usage = &saved_turns[index]["_acpUsage"];
-        if usage_can_lead_transcript(&saved_turns[index])
-            && transcript_metrics::total(usage).is_some()
-        {
+        let saved_turn = saved_turns[index].borrow();
+        let usage = &saved_turn[KEY_ACP_USAGE];
+        if usage_can_lead_transcript(saved_turn) && transcript_metrics::total(usage).is_some() {
             replaced.extend(native_indices);
             usages.push(usage.clone());
         }
     }
     for (index, turn) in snapshot.turns.iter().enumerate() {
-        if !replaced.contains(&index) && turn["_acpUsage"].is_object() {
-            usages.push(turn["_acpUsage"].clone());
+        if !replaced.contains(&index) && turn[KEY_ACP_USAGE].is_object() {
+            usages.push(turn[KEY_ACP_USAGE].clone());
         }
     }
     if snapshot.unassigned_usage.is_object() {
@@ -1250,7 +1279,7 @@ pub(super) fn sanitize_emitted_item(mut item: Value) -> Value {
 /// 剥离内部投影字段并将 `_agySubagentNativeId` 装饰为前端可点击的 `agentThreadId`（同步防自引用）。
 pub(super) fn decorate_emitted_item(thread_id: &str, parent_native_id: &str, item: Value) -> Value {
     let subagent_native = item
-        .get("_agySubagentNativeId")
+        .get(KEY_AGY_SUBAGENT_NATIVE_ID)
         .and_then(Value::as_str)
         .map(str::to_owned);
     let mut clean = sanitize_emitted_item(item);
@@ -1265,8 +1294,8 @@ pub(super) fn decorate_emitted_item(thread_id: &str, parent_native_id: &str, ite
 
 /// 对升级前已由 Elves 托管落盘的受保护前缀轮次做只增不删的 `questionAnswers` 回填：
 /// 按同轮用户消息文本与题干序列严格匹配，绝不覆盖已有 `questionAnswers`，也不新增伪造项。
-pub(super) fn sync_turn_question_answers_from_transcript(
-    saved_turns: &mut [Value],
+pub(super) fn sync_turn_question_answers_from_transcript<T: crate::turn_cache::TurnMut>(
+    saved_turns: &mut [T],
     parsed_turns: &[Value],
 ) {
     let turn_user_text = |turn: &Value| -> String {
@@ -1288,8 +1317,8 @@ pub(super) fn sync_turn_question_answers_from_transcript(
             .unwrap_or_default()
     };
     let mut parsed_cursor = 0usize;
-    for saved in saved_turns.iter_mut() {
-        let saved_user = turn_user_text(saved);
+    for saved_slot in saved_turns.iter_mut() {
+        let saved_user = turn_user_text(saved_slot.as_value());
         if saved_user.is_empty() {
             continue;
         }
@@ -1320,7 +1349,22 @@ pub(super) fn sync_turn_question_answers_from_transcript(
         if native_answers.is_empty() {
             continue;
         }
-        let Some(saved_items) = saved["items"].as_array_mut() else {
+        let has_missing_answer = saved_slot
+            .as_value()
+            .get("items")
+            .and_then(Value::as_array)
+            .is_some_and(|items| {
+                items.iter().any(|item| {
+                    item["type"] == "dynamicToolCall"
+                        && item["source"] == "antigravity"
+                        && item["tool"] == "ask_question"
+                        && !item.get("questionAnswers").is_some_and(Value::is_array)
+                })
+            });
+        if !has_missing_answer {
+            continue;
+        }
+        let Some(saved_items) = saved_slot.as_value_mut()["items"].as_array_mut() else {
             continue;
         };
         let mut used = vec![false; native_answers.len()];

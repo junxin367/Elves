@@ -6,7 +6,7 @@ import { $ } from "../../ui/dom.js";
 import { notice } from "../../ui/notice.js";
 import { loadModels, refreshSkillCatalog, renderSidebar, updateComposer } from "../../core/actions.js";
 import { getMainPaneRef } from "../../core/pane-registry.js";
-import { connected, session } from "../../core/state.js";
+import { getConnected, session } from "../../core/state.js";
 import { api } from "../api.js";
 import { applyAppearance } from "../appearance/apply.js";
 import { appearance, legacySharedAppearance, syncAppearanceThemeControls } from "../appearance/theme.js";
@@ -303,7 +303,7 @@ export function saveSharedSettings(patch, options = {}) {
 async function saveSharedSettingsNow(patch, { initialize = false, base: suppliedBase, expectedRevision }, requestedScope, requestedEpoch) {
   const scope = privateInputScope(session);
   if (!scope || scope !== requestedScope || state.epoch !== requestedEpoch
-      || state.scope !== scope || !state.ready || session?.readOnly || !initialize && !connected)
+      || state.scope !== scope || !state.ready || session?.readOnly || !initialize && !getConnected())
     throw new Error(state.error || "共享设置尚未就绪，或当前访问为只读、未连接。");
   // 含草稿的设置页保留开始编辑时的基线，避免其他端更新后用新版本号静默覆盖旧草稿。
   const base = structuredClone(suppliedBase ?? state.settings),

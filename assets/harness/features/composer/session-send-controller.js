@@ -10,7 +10,7 @@ import { applyQueuedSendResult, loadModels, loadSidebar, mutate, resolvePending,
 import * as actionGuards from "../../core/action-guards.js";
 import { loadDeferredModule } from "../../core/lazy-page.js";
 import { readMainSessionState } from "../../core/pane-registry.js";
-import { connected, nativeConnectionVersion, pageLeaving, session } from "../../core/state.js";
+import { getConnected, getNativeConnectionVersion, getPageLeaving, session } from "../../core/state.js";
 import { recoveryStore } from "../../core/stores.js";
 import { randomId } from "../../core/util.js";
 import { isAndroidContainer } from "../../platform.js";
@@ -157,7 +157,7 @@ export function createSessionSendController({
   const isPaneOnlineNow = () => (typeof pane !== "undefined" && !pane.primaryMain
     && typeof backendConnected === "function" && typeof activePaneBackend === "function"
     ? backendConnected(activePaneBackend())
-    : connected);
+    : getConnected());
 
   // ARCH-003 / UI-010 集中式门禁快照：发送、定时发送、目标模式与停止任务统一向 core/action-guards.js 输送同源状态，
   // 消除发送控制器、+ 菜单与定时时间弹窗之间各自拼装条件导致的可用性漂移。
@@ -559,7 +559,7 @@ export function createSessionSendController({
       }));
       return guard.allowed ? "" : guard.reason;
     }
-    // 局部 mock 或未注入 core/action-guards.js 时的侧边目标防御性降级兜底规则。
+    // 【向后兼容过渡（计划退役：v0.3.0 或 2026-06-30 前随局部 mock 测试收口后移除）】局部 mock 或未注入 core/action-guards.js 时的侧边目标防御性降级兜底规则。
     const t = activeThread();
     if (!supportsSessionGoalComposer(t, { creating: creatingNow(), fixedThread: capabilities.fixedThread === true })) {
       return "当前会话不支持目标模式";
@@ -671,7 +671,7 @@ export function createSessionSendController({
     if (!record || promptOptimizations.get(record.scopeKey) !== record || record.state !== "pending") {
       return { valid: false, notifyServer: false };
     }
-    if ((typeof pageLeaving === "boolean" && pageLeaving)
+    if (getPageLeaving()
         || session?.device?.id !== record.deviceId
         || (record.ownerScope && currentAuthScope() !== record.ownerScope)) {
       return { valid: false, notifyServer: false };
@@ -1122,7 +1122,7 @@ export function createSessionSendController({
       : { models, defaults: modelDefaults, loadedAt: modelsLoadedAt, error: modelLoadError };
     const fastDefaults = fastCatalog.defaults || modelDefaults;
     const fastModels = Array.isArray(fastCatalog.models) ? fastCatalog.models : models;
-    const fastOwner = JSON.stringify([currentScope(), instanceId, nativeConnectionVersion]);
+    const fastOwner = JSON.stringify([currentScope(), instanceId, getNativeConnectionVersion()]);
     const directoryReady = fastDefaults.fastModeOwner === fastOwner && catalogUsable({ loadedAt: fastCatalog.loadedAt });
     const availability = directoryReady ? fastDefaults.fastModeAvailability : null;
     // 用户要求选择不支持 Fast 的模型时隐藏按钮；沿用实际请求模型及目录能力判断，切回支持模型后恢复原偏好。
@@ -1184,7 +1184,7 @@ export function createSessionSendController({
         ? receiptActivityForPayload({ backend: activePaneBackend(), instanceId, projectId: creationProject })
         : null);
     const paneOnline = typeof pane !== "undefined" && !pane.primaryMain && typeof backendConnected === "function" && typeof activePaneBackend === "function"
-      ? backendConnected(activePaneBackend()) : connected;
+      ? backendConnected(activePaneBackend()) : getConnected();
     // 用户要求编辑消息或队列草稿时也可选择 Fast；只锁实际保存、提交待确认及不可写状态，不以编辑标记禁用。
     fastBtn.disabled = (!fastState.supported && !fastState.canDisable) || fastState.busy
       || !paneOnline || !sessionInstanceEnabled(instanceId) || isReadOnly()
@@ -1211,7 +1211,7 @@ export function createSessionSendController({
         ? receiptActivityForPayload({ backend: activePaneBackend(), instanceId: activePaneInstanceId(), projectId: creationProject })
         : null);
     const paneOnline = typeof pane !== "undefined" && !pane.primaryMain && typeof backendConnected === "function" && typeof activePaneBackend === "function"
-      ? backendConnected(activePaneBackend()) : connected;
+      ? backendConnected(activePaneBackend()) : getConnected();
     if (!fastState.visible || fastBtn.hidden || fastBtn.disabled || fastState.writing || isReadOnly()
         || !paneOnline || state.sending || state.stopping || activity?.busy || activity?.stopping
         || hasPendingReceipt()) return;
@@ -1228,7 +1228,7 @@ export function createSessionSendController({
     if (nextEnabled ? !fastState.supported : (!fastState.supported && !fastState.canDisable)) return;
     const instanceId = activePaneInstanceId();
     const startScope = currentScope();
-    const startConnectionVersion = nativeConnectionVersion;
+    const startConnectionVersion = getNativeConnectionVersion();
     const prefKey = fastState.prefKey;
     if (prefKey && remoteFastWrites.has(prefKey)) return;
     const op = { key: prefKey, threadId: id };
@@ -1243,7 +1243,7 @@ export function createSessionSendController({
         enabled: nextEnabled
       });
       const sameOwner = isScopeValid() && currentScope() === startScope
-        && nativeConnectionVersion === startConnectionVersion && activePaneInstanceId() === instanceId;
+        && getNativeConnectionVersion() === startConnectionVersion && activePaneInstanceId() === instanceId;
       if (!sameOwner) return;
       if (result?.threadId !== id || result?.model !== model || result?.supported !== true || result?.enabled !== nextEnabled) {
         throw new Error("Fast 设置尚未确认，请重新读取会话");
@@ -1251,7 +1251,7 @@ export function createSessionSendController({
       rememberRemoteFastPreference(id, nextEnabled);
     } catch (error) {
       const sameOwner = isScopeValid() && currentScope() === startScope
-        && nativeConnectionVersion === startConnectionVersion && activePaneInstanceId() === instanceId;
+        && getNativeConnectionVersion() === startConnectionVersion && activePaneInstanceId() === instanceId;
       if (sameOwner) {
         notice(error?.message || "Fast 设置保存失败", true);
         const reloadOpts = capabilities.fixedThread
@@ -1275,7 +1275,7 @@ export function createSessionSendController({
     const backend = activePaneBackend();
     const activity = id ? receiptActivityForThread(id) : null;
     const paneOnline = typeof pane !== "undefined" && !pane.primaryMain && typeof backendConnected === "function"
-      ? backendConnected(backend) : connected;
+      ? backendConnected(backend) : getConnected();
     if (!id || !t || creatingNow() || isReadOnly() || !paneOnline
         || state.sending || state.stopping || activity?.busy || activity?.stopping
         || hasPendingReceipt() || compactionLocked(id) || state.compactingSubmit) return;
@@ -1339,7 +1339,7 @@ export function createSessionSendController({
     const working = !!ownershipOp;
     const releasing = working && ownershipOp.action === "release";
     const paneOnline = typeof pane !== "undefined" && !pane.primaryMain && typeof backendConnected === "function" && typeof activePaneBackend === "function"
-      ? backendConnected(activePaneBackend()) : connected;
+      ? backendConnected(activePaneBackend()) : getConnected();
     if (ownershipRetryBtn) {
       ownershipRetryBtn.disabled = !paneOnline || working;
       ownershipRetryBtn.textContent = working && !releasing ? "重试中…" : "重试";
@@ -1355,16 +1355,16 @@ export function createSessionSendController({
 
   async function retryOwnership() {
     const paneOnline = typeof pane !== "undefined" && !pane.primaryMain && typeof backendConnected === "function" && typeof activePaneBackend === "function"
-      ? backendConnected(activePaneBackend()) : connected;
+      ? backendConnected(activePaneBackend()) : getConnected();
     if (ownershipOp || !isScopeValid() || !paneOnline) return;
     const startId = currentThreadId();
     const startToken = pane.bindingToken;
     const startEpoch = pane.bindingEpoch;
     const startScope = currentScope();
-    const startConnectionVersion = nativeConnectionVersion;
+    const startConnectionVersion = getNativeConnectionVersion();
     const sameTarget = () => isScopeValid() && currentThreadId() === startId
       && pane.bindingToken === startToken && pane.bindingEpoch === startEpoch
-      && currentScope() === startScope && nativeConnectionVersion === startConnectionVersion;
+      && currentScope() === startScope && getNativeConnectionVersion() === startConnectionVersion;
     const op = { action: "retry", id: startId };
     ownershipOp = op;
     syncOwnershipButtons();
@@ -1389,15 +1389,15 @@ export function createSessionSendController({
     const id = currentThreadId();
     const t = activeThread();
     const paneOnline = typeof pane !== "undefined" && !pane.primaryMain && typeof backendConnected === "function" && typeof activePaneBackend === "function"
-      ? backendConnected(activePaneBackend()) : connected;
+      ? backendConnected(activePaneBackend()) : getConnected();
     if (!id || ownershipOp || !isScopeValid() || !paneOnline || !isThreadReleasableElsewhere(t, session)) return;
     const startToken = pane.bindingToken;
     const startEpoch = pane.bindingEpoch;
     const startScope = currentScope();
-    const startConnectionVersion = nativeConnectionVersion;
+    const startConnectionVersion = getNativeConnectionVersion();
     const sameTarget = () => isScopeValid() && currentThreadId() === id
       && pane.bindingToken === startToken && pane.bindingEpoch === startEpoch
-      && currentScope() === startScope && nativeConnectionVersion === startConnectionVersion;
+      && currentScope() === startScope && getNativeConnectionVersion() === startConnectionVersion;
     const holders = (t.externalHolders || []).map(externalHolderLabelFor);
     const scopeText = holders.length ? ` ${holders.length} 个进程：${holders.join("、")}` : "其他进程";
     // 用户要求关闭其他占用前必须确认：它会结束别的应用的进程，弹窗写明影响范围；Elves 自己的会话进程不受影响。
@@ -1477,7 +1477,7 @@ export function createSessionSendController({
         ? receiptActivityForPayload({ backend, instanceId, projectId: creationProject })
         : null);
     const isOnlineNow = () => (typeof pane !== "undefined" && !pane.primaryMain && typeof backendConnected === "function" && typeof activePaneBackend === "function"
-      ? backendConnected(activePaneBackend()) : connected);
+      ? backendConnected(activePaneBackend()) : getConnected());
     const notifyPreSendBlock = guard => {
       const codes = actionGuards.ACTION_GUARD_CODES || null;
       if (guard.code === (codes?.PENDING_RECEIPT || "pending_receipt")) {
@@ -1600,14 +1600,14 @@ export function createSessionSendController({
     const instancePreferences = isolatedNewChat ? rememberedNewChatSettings() : null;
     if (instancePreferences && (instancePreferences.model || instancePreferences.reasoningEffort || instancePreferences.permissionMode)) {
       const prefScope = newChatPreferenceScope(), project = creationProject,
-        connection = nativeConnectionVersion, settingsVer = modelSettingsVersion,
+        connection = getNativeConnectionVersion(), settingsVer = modelSettingsVersion,
         instanceSettingsVer = typeof getModelSettingsVersion === "function" ? getModelSettingsVersion(instanceId) : 0,
         targetAntigravity = backend === "antigravity";
       const needsModels = Boolean(instancePreferences.model || instancePreferences.reasoningEffort);
       const current = () => currentAuthorization() && creatingNow()
         && (targetAntigravity ? activePaneBackend() === "antigravity" : activePaneBackend() === "claude")
         && newChatPreferenceScope() === prefScope && creationProject === project
-        && pane.bindingEpoch === startEpoch && nativeConnectionVersion === connection
+        && pane.bindingEpoch === startEpoch && getNativeConnectionVersion() === connection
         && modelSettingsVersion === settingsVer
         && (typeof getModelSettingsVersion !== "function" || getModelSettingsVersion(instanceId) === instanceSettingsVer);
       let loadedModels;
@@ -2171,7 +2171,7 @@ export function createSessionSendController({
     const id = currentThreadId();
     const activity = id ? receiptActivityForThread(id) : null;
     const paneOnline = typeof pane !== "undefined" && !pane.primaryMain && typeof backendConnected === "function" && typeof activePaneBackend === "function"
-      ? backendConnected(activePaneBackend()) : connected;
+      ? backendConnected(activePaneBackend()) : getConnected();
     const stopGuard = typeof actionGuards.canStopTurn === "function" && typeof buildComposerGuardSnapshot === "function"
       ? actionGuards.canStopTurn(buildComposerGuardSnapshot({
           creating: false,
@@ -2233,7 +2233,7 @@ export function createSessionSendController({
     const instanceId = t ? conversationInstanceId(t) : "";
     const instanceReady = !instanceId || sessionInstanceEnabled(instanceId);
     const paneOnline = typeof pane !== "undefined" && !pane.primaryMain && typeof backendConnected === "function"
-      ? backendConnected(backend) : connected;
+      ? backendConnected(backend) : getConnected();
     return backend === "codex"
       && session?.capabilities?.codexTurnRetry === true
       && !!id
@@ -2264,7 +2264,7 @@ export function createSessionSendController({
     const instanceId = t ? conversationInstanceId(t) : "";
     const activity = id ? receiptActivityForThread(id) : null;
     const paneOnline = typeof pane !== "undefined" && !pane.primaryMain && typeof backendConnected === "function" && typeof activePaneBackend === "function"
-      ? backendConnected(activePaneBackend()) : connected;
+      ? backendConnected(activePaneBackend()) : getConnected();
     if (!id || !turnId || !paneOnline || (instanceId && !sessionInstanceEnabled(instanceId))
         || hasActiveRetryForThread(id) || isReadOnly() || threadDeletionLocked(id) || threadDeleted(id)
         || state.sending || state.stopping || isFastWritingNow() || hasPendingReceipt()

@@ -593,7 +593,7 @@ mod tests {
         let (directory, authorization) = crate::tests::service_dispatch_fixture().await;
         let folder = directory.path().join("菜单项目");
         std::fs::create_dir(&folder).unwrap();
-        let harness = &authorization.controller.engines.harness;
+        let harness = &authorization.controller.engines.codex();
         let project = harness
             .add_local_folder(folder.to_str().unwrap())
             .await

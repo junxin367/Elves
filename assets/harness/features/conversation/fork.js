@@ -2,7 +2,7 @@
 import { closeComposerMenus, loadSidebar, mutate, selectThread, updateComposer } from "../../core/actions.js";
 import * as actionGuards from "../../core/action-guards.js";
 import { getMainPaneRef, readMainSessionState } from "../../core/pane-registry.js";
-import { busy, connected, session, stopping } from "../../core/state.js";
+import { getBusy, getConnected, session, getStopping } from "../../core/state.js";
 import { pending } from "./pending-state.js";
 import { receiptNotice } from "./receipt-context.js";
 import { focusPromptEditor } from "../composer/prompt-editor.js";
@@ -39,7 +39,7 @@ export function forkAvailable(id = readMainSessionState().selectedId) {
     return actionGuards.canForkOrRewind({
       thread,
       threadId: id || null,
-      connected: Boolean(connected),
+      connected: Boolean(getConnected()),
       readOnly: Boolean(session?.readOnly === true || thread?.readOnly === true),
       creating: false,
       hasThread: Boolean(id),
@@ -48,12 +48,12 @@ export function forkAvailable(id = readMainSessionState().selectedId) {
       running,
       compacting,
       hasPendingRequests,
-      busySending: Boolean(busy),
-      busyStopping: Boolean(stopping),
+      busySending: Boolean(getBusy()),
+      busyStopping: Boolean(getStopping()),
       pendingReceipt: Boolean(pending)
     }).allowed;
   }
-  return Boolean(connected && !busy && !stopping && !pending && !running && !compacting && !hasPendingRequests);
+  return Boolean(getConnected() && !getBusy() && !getStopping() && !pending && !running && !compacting && !hasPendingRequests);
 }
 export function validForkResult(result, sourceId) {
   return result?.ok === true && result.status === "created" && result.sourceThreadId === sourceId

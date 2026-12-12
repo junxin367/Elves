@@ -318,8 +318,8 @@ impl SettledTurn {
 /// 按时间正序比对快照前后的权威全量 `turns`（专供 Claude 共享模式使用）：
 /// - 返回本帧新进入终态的全部轮次（含单帧快回合与单帧多终态，天然正序、逐轮隔离不串轮）；
 /// - 返回附着于既有终态轮次末尾的新完成手动 `/compact` ID 列表。
-pub(crate) fn diff_settled_and_compactions(
-    old_turns: &[Value],
+pub(crate) fn diff_settled_and_compactions<T: std::borrow::Borrow<Value>>(
+    old_turns: &[T],
     new_turns: &[Value],
 ) -> (Vec<SettledTurn>, Vec<String>) {
     let mut settled = Vec::new();
@@ -331,7 +331,10 @@ pub(crate) fn diff_settled_and_compactions(
         if !signals::is_terminal_turn_status(turn["status"].as_str()) {
             continue;
         }
-        let old = old_turns.iter().find(|t| t["id"].as_str() == Some(tid));
+        let old = old_turns
+            .iter()
+            .map(std::borrow::Borrow::borrow)
+            .find(|t| t["id"].as_str() == Some(tid));
         let was_terminal =
             old.is_some_and(|t| signals::is_terminal_turn_status(t["status"].as_str()));
         if !was_terminal {
@@ -882,8 +885,11 @@ fn extract_turn_for_refresh(turn: &Value) -> Option<ExtractedTurn> {
 
 /// 按“最新轮次倒序保底 + 用户优先 + 剥离助手过程播报”构建刷新上下文，
 /// 避免旧轮长篇助手播报或单轮多条引导耗尽 12,000 字符配额并截断最新用户需求。
-pub(super) fn refresh_context(turns: &[Value]) -> RefreshContext {
-    let extracted: Vec<ExtractedTurn> = turns.iter().filter_map(extract_turn_for_refresh).collect();
+pub(super) fn refresh_context<T: std::borrow::Borrow<Value>>(turns: &[T]) -> RefreshContext {
+    let extracted: Vec<ExtractedTurn> = turns
+        .iter()
+        .filter_map(|t| extract_turn_for_refresh(t.borrow()))
+        .collect();
     let valid_turns = extracted.len();
     let mut remaining = REFRESH_TOTAL_CHARS;
     let mut selected = Vec::new();
@@ -1045,33 +1051,37 @@ pub(super) fn clip_anchor(text: &str) -> String {
 
 /// 提取包含首条有效用户文字的该轮终态助手答复摘要（最多 300 字符），
 /// 供首条过短/配图泛指延迟至 `turn/completed` 命名时辅助识别真实主题。
-pub(super) fn first_turn_assistant_summary(turns: &[Value]) -> Option<String> {
+pub(super) fn first_turn_assistant_summary<T: std::borrow::Borrow<Value>>(
+    turns: &[T],
+) -> Option<String> {
     turns
         .iter()
-        .filter_map(extract_turn_for_refresh)
+        .filter_map(|t| extract_turn_for_refresh(t.borrow()))
         .next()
         .and_then(|turn| turn.assistant_summary)
 }
 
-pub(super) fn first_user_message(turns: &[Value]) -> Option<String> {
+pub(super) fn first_user_message<T: std::borrow::Borrow<Value>>(turns: &[T]) -> Option<String> {
     turns
         .iter()
-        .flat_map(|turn| turn["items"].as_array().into_iter().flatten())
+        .flat_map(|turn| turn.borrow()["items"].as_array().into_iter().flatten())
         .filter(|item| item["type"] == "userMessage")
         .find_map(|item| first_user_text(&item_text(item)))
 }
 
 /// 提取未做 `FIRST_INPUT_CHARS` 截断的首条有效用户消息全文，专供 `quote_refs::matches_default_title`
 /// 在首条携带长引用（≥ 2,000 字，仍在合法 12,000 字上限内）时完整跳过前置引用块比对后置纯提问。
-pub(super) fn first_user_message_raw(turns: &[Value]) -> Option<String> {
+pub(super) fn first_user_message_raw<T: std::borrow::Borrow<Value>>(turns: &[T]) -> Option<String> {
     turns
         .iter()
-        .flat_map(|turn| turn["items"].as_array().into_iter().flatten())
+        .flat_map(|turn| turn.borrow()["items"].as_array().into_iter().flatten())
         .filter(|item| item["type"] == "userMessage")
         .find_map(|item| ordinary_text(&item_text(item)).map(str::to_owned))
 }
 
-pub(super) fn first_side_user_message(turns: &[Value]) -> Option<String> {
+pub(super) fn first_side_user_message<T: std::borrow::Borrow<Value>>(
+    turns: &[T],
+) -> Option<String> {
     first_user_message(turns)
 }
 
@@ -1107,7 +1117,7 @@ pub(super) fn side_title_from_message(text: &str) -> String {
 }
 
 fn item_text(item: &Value) -> String {
-    item["_namingPrompt"]
+    item[elves_protocol_types::internal_keys::KEY_NAMING_PROMPT]
         .as_str()
         .or_else(|| item["text"].as_str())
         .or_else(|| item["content"].as_str())
@@ -1133,7 +1143,7 @@ pub(super) async fn status_value(
     let status = state
         .controller
         .engines
-        .conversation_naming
+        .conversation_naming()
         .runtime
         .lock()
         .unwrap_or_else(|e| e.into_inner())

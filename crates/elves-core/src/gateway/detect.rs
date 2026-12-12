@@ -363,18 +363,13 @@ pub fn detect_chat_token_field_swap(status: u16, body: &[u8]) -> Option<ChatToke
     None
 }
 
-/// Anthropic `output_config.effort` 档位从低到高排序（供降级与上限钳位共用）。
-const ANTHROPIC_EFFORT_ORDER: &[&str] = &["low", "medium", "high", "xhigh", "max", "ultra"];
+/// Anthropic `output_config.effort` 档位从低到高排序（复用协议层单一真源，供降级与上限钳位共用）。
+use elves_protocol_types::ANTHROPIC_EFFORT_ORDER;
 
 /// 检测 Anthropic 400 是否因思考签名无效、不可修改或 `redacted_thinking` 无效被拒绝。
 pub fn is_invalid_thinking_signature_error(status: u16, body: &[u8]) -> bool {
-    if status != 400 {
-        return false;
-    }
-    let text = String::from_utf8_lossy(body).to_ascii_lowercase();
-    (text.contains("signature") && (text.contains("thinking") || text.contains("invalid")))
-        || (text.contains("thinking") && text.contains("cannot be modified"))
-        || (text.contains("redacted_thinking") && text.contains("invalid"))
+    elves_protocol_types::classify_anthropic_http_error(status, body)
+        == elves_protocol_types::ElvesErrorKind::InvalidThinkingSignature
 }
 
 /// 检测 Anthropic 兼容网关是否因 DeepSeek 带工具历史缺失 `reasoning_content` 而返回 400 拒绝。
@@ -420,49 +415,16 @@ pub fn is_deepseek_thinking_tool_history_rejection(
 
 /// 检测 Anthropic 400 是否因拒绝高档 `output_config.effort` 触发参数错误。
 pub fn is_anthropic_effort_rejected_error(status: u16, body: &[u8]) -> bool {
-    if status != 400 {
-        return false;
-    }
-    let text = String::from_utf8_lossy(body).to_ascii_lowercase();
-    text.contains("effort")
-        && (text.contains("output_config")
-            || text.contains("invalid")
-            || text.contains("unsupported")
-            || text.contains("not supported")
-            || text.contains("must be")
-            || text.contains("expected"))
+    elves_protocol_types::classify_anthropic_http_error(status, body)
+        == elves_protocol_types::ElvesErrorKind::EffortUnsupported
 }
 
 /// 将 Anthropic 请求体中的 `output_config.effort` 降档：若错误文案列出了有效档位则按完整词边界直降到最高有效档，否则逐档下调。
 pub fn step_down_anthropic_body_effort(body: &mut Value, err_bytes: &[u8]) -> Option<String> {
     let cur = body
         .pointer("/output_config/effort")
-        .and_then(Value::as_str)?
-        .trim()
-        .to_ascii_lowercase();
-    let cur_idx = ANTHROPIC_EFFORT_ORDER.iter().position(|&e| e == cur)?;
-    if cur_idx == 0 {
-        return None;
-    }
-    // 若上游错误文案直接列出了有效档位列表，按完整词边界取低于当前档位的最高有效档位（避免 `"xhigh"` 误命中子串 `"high"`）。
-    let msg = String::from_utf8_lossy(err_bytes).to_ascii_lowercase();
-    let next = if msg.contains("valid level")
-        || msg.contains("valid values")
-        || msg.contains("must be one of")
-    {
-        let tokens: Vec<&str> = msg
-            .split(|c: char| !c.is_ascii_alphanumeric())
-            .filter(|t| !t.is_empty())
-            .collect();
-        ANTHROPIC_EFFORT_ORDER[..cur_idx]
-            .iter()
-            .rev()
-            .copied()
-            .find(|cand| tokens.contains(cand))
-            .unwrap_or(ANTHROPIC_EFFORT_ORDER[cur_idx - 1])
-    } else {
-        ANTHROPIC_EFFORT_ORDER[cur_idx - 1]
-    };
+        .and_then(Value::as_str)?;
+    let next = elves_protocol_types::step_down_anthropic_effort_from_error(cur, err_bytes)?;
     if let Some(cfg) = body.get_mut("output_config").and_then(Value::as_object_mut) {
         cfg.insert("effort".to_string(), Value::String(next.to_string()));
         return Some(next.to_string());

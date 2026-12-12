@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use std::sync::mpsc as std_mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use elves_protocol_types::internal_keys::*;
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc as tokio_mpsc;
@@ -69,11 +70,12 @@ impl LocalSdkReader {
 
     pub(super) fn read_messages(&mut self) {
         self.session.read_messages();
-        let has_waiting = self
-            .session
-            .pending
-            .iter()
-            .any(|intent| intent.get("_nativeUuid").and_then(Value::as_str).is_some());
+        let has_waiting = self.session.pending.iter().any(|intent| {
+            intent
+                .get(KEY_NATIVE_UUID)
+                .and_then(Value::as_str)
+                .is_some()
+        });
         if !has_waiting {
             return;
         }
@@ -100,7 +102,7 @@ impl LocalSdkReader {
         let mut matched_updates: Vec<(String, Value)> = Vec::new();
         for intent in self.session.pending.drain(..) {
             let matched_uuid = intent
-                .get("_nativeUuid")
+                .get(KEY_NATIVE_UUID)
                 .and_then(Value::as_str)
                 .and_then(|nu| by_uuid.get(nu).copied())
                 .and_then(|idx| {
@@ -306,17 +308,17 @@ impl LocalSdkReader {
             .filter_map(|p| p.get("text").and_then(Value::as_str))
             .collect::<Vec<_>>()
             .join("\n");
-        let intent = json!({
+        let mut intent = json!({
             "id": client_id,
             "clientUserMessageId": client_id,
             "text": plain_text,
             "content": content,
-            "_nativeText": text,
-            "_nativeUuid": native_uuid,
-            "_after": self.session.messages.len(),
-            "_afterOffset": self.session.log_offset,
             "deliveryConfirmed": false,
         });
+        intent[KEY_AFTER] = json!(self.session.messages.len());
+        intent[KEY_AFTER_OFFSET] = json!(self.session.log_offset);
+        intent[KEY_NATIVE_TEXT] = json!(text);
+        intent[KEY_NATIVE_UUID] = json!(native_uuid);
         self.session.pending.push(intent.clone());
         self.emit(&json!({
             "type": "shared_delivery_intent",
@@ -328,7 +330,7 @@ impl LocalSdkReader {
     fn sdk_delivered(&mut self, request: &Value) -> Result<Value, ReaderError> {
         let target_uuid = request.get("uuid").and_then(Value::as_str);
         for intent in &mut self.session.pending {
-            if intent.get("_nativeUuid").and_then(Value::as_str) == target_uuid
+            if intent.get(KEY_NATIVE_UUID).and_then(Value::as_str) == target_uuid
                 && let Some(obj) = intent.as_object_mut()
             {
                 obj.insert("deliveryConfirmed".to_owned(), Value::Bool(true));
@@ -342,7 +344,7 @@ impl LocalSdkReader {
         let target_uuid = request.get("uuid").and_then(Value::as_str);
         self.session
             .pending
-            .retain(|intent| intent.get("_nativeUuid").and_then(Value::as_str) != target_uuid);
+            .retain(|intent| intent.get(KEY_NATIVE_UUID).and_then(Value::as_str) != target_uuid);
         self.poll(true, false);
         Ok(json!({}))
     }

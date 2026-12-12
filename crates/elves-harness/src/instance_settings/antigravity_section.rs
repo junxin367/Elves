@@ -106,8 +106,11 @@ pub(super) async fn antigravity_settings(
         .check()
         .await
         .map_err(crate::authorization_error)?;
-    let (settings_epoch, instance_revision) =
-        state.controller.engines.shared_settings.instance_version();
+    let (settings_epoch, instance_revision) = state
+        .controller
+        .engines
+        .shared_settings()
+        .instance_version();
     let side_supported = probe
         .catalog
         .as_ref()
@@ -117,7 +120,7 @@ pub(super) async fn antigravity_settings(
                 state
                     .controller
                     .engines
-                    .antigravity
+                    .antigravity()
                     .cached_side_support(cfg)
                     .await
             }
@@ -298,14 +301,14 @@ async fn apply_antigravity_write(
         state
             .controller
             .engines
-            .antigravity
+            .antigravity()
             .on_context_settings_changed(instance)
             .await;
     }
     state
         .controller
         .engines
-        .shared_settings
+        .shared_settings()
         .instance_settings_changed(&state.controller, instance, &payload["settings"]);
     Ok(())
 }
@@ -476,7 +479,7 @@ async fn save_antigravity_general_or_models_change(
                         state
                             .controller
                             .engines
-                            .antigravity
+                            .antigravity()
                             .cached_side_support(cfg)
                             .await
                     }
@@ -687,7 +690,7 @@ async fn populate_antigravity_general_runtime(
         state
             .controller
             .engines
-            .antigravity
+            .antigravity()
             .active_session_count(instance)
             .await
     } else {

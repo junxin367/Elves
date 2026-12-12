@@ -1510,8 +1510,8 @@ test("真实 index.html 端到端验收（阶段 B1）：PC 与手机双宽度�
       const mp = reg.getMainConversationPane();
       return {
         hash: location.hash,
-        connected: st.connected,
-        pageLeaving: st.pageLeaving,
+        connected: st.getConnected(),
+        pageLeaving: st.getPageLeaving(),
         docHidden: document.hidden,
         selectedId: st.selectedId,
         creating: st.creating,

@@ -1,4 +1,5 @@
 //! 排队编辑与普通发送共用的输入内容；恢复用元数据不参与原生执行。
+use elves_protocol_types::internal_keys::*;
 use serde_json::{Value, json};
 
 use super::ApiError;
@@ -69,14 +70,14 @@ pub(crate) fn prompt(payload: &Value) -> &Value {
 /// 含引用时优先取纯提问（空正文仅引用时取首条引用脱壳摘要），避免首行 `> [AI]` 污染标题。
 pub(crate) fn title_prompt(payload: &Value) -> &Value {
     payload
-        .get("_quoteTitleSource")
+        .get(KEY_QUOTE_TITLE_SOURCE)
         .unwrap_or_else(|| prompt(payload))
 }
 
 /// 供 AI 自动命名使用的源文本：纯提问置于最前避免被截断，末尾附极简引用出处摘要。
 pub(crate) fn naming_prompt(payload: &Value) -> &Value {
     payload
-        .get("_quoteNamingSource")
+        .get(KEY_QUOTE_NAMING_SOURCE)
         .unwrap_or_else(|| title_prompt(payload))
 }
 
@@ -164,7 +165,7 @@ pub(crate) fn fingerprint(action: &str, payload: &Value) -> String {
 }
 
 pub(crate) fn operation_fingerprint(action: &str, payload: &Value) -> String {
-    payload["_queueEditFingerprint"]
+    payload[KEY_QUEUE_EDIT_FINGERPRINT]
         .as_str()
         .map(str::to_owned)
         .unwrap_or_else(|| fingerprint(action, payload))
@@ -173,7 +174,7 @@ pub(crate) fn operation_fingerprint(action: &str, payload: &Value) -> String {
 const MAX_DRAFT_ORDER: u64 = 100_000;
 
 fn has_valid_optional_order(obj: &serde_json::Map<String, Value>) -> bool {
-    obj.get("_order")
+    obj.get(KEY_ORDER)
         .is_none_or(|value| value.as_u64().is_some_and(|n| n <= MAX_DRAFT_ORDER))
 }
 
@@ -208,7 +209,7 @@ pub(crate) fn validate_draft(payload: &Value) -> Result<(), ApiError> {
                     || skills.iter().any(|s| {
                         s.as_object()
                             .is_none_or(|obj| !has_valid_optional_order(obj))
-                            || s["_offset"].as_u64().is_none_or(|n| n > 128 * 1024)
+                            || s[KEY_OFFSET].as_u64().is_none_or(|n| n > 128 * 1024)
                             || s["name"]
                                 .as_str()
                                 .is_none_or(|s| s.is_empty() || s.len() > 256)
@@ -239,8 +240,8 @@ pub(crate) fn validate_draft(payload: &Value) -> Result<(), ApiError> {
                         "name",
                         "isDir",
                         "projectId",
-                        "_offset",
-                        "_order",
+                        KEY_OFFSET,
+                        KEY_ORDER,
                         "promptRange",
                     ]
                     .contains(&k.as_str())
@@ -271,7 +272,7 @@ pub(crate) fn validate_draft(payload: &Value) -> Result<(), ApiError> {
                     }),
                 };
                 let offset_ok = obj
-                    .get("_offset")
+                    .get(KEY_OFFSET)
                     .and_then(Value::as_u64)
                     .is_some_and(|n| n <= 128 * 1024);
                 let order_ok = has_valid_optional_order(obj);
@@ -348,8 +349,13 @@ pub(crate) fn edit_content(
 ) -> anyhow::Result<Value> {
     validate_draft(edit)?;
     let mut updated = original.clone();
+    if !updated.is_object() {
+        return Err(ApiError::new(400, "排队消息载荷必须是对象").into());
+    }
     updated["prompt"] = prompt(edit).clone();
-    updated.as_object_mut().unwrap().remove("inputPrompt");
+    if let Some(obj) = updated.as_object_mut() {
+        obj.remove("inputPrompt");
+    }
     // 用户要求明确增删 Skill/文件/引用；新协议的空数组表示清空，旧客户端省略字段仍保留原内容。
     if let Some(skills) = edit.get("skills") {
         updated["skills"] = skills.clone();
@@ -365,7 +371,9 @@ pub(crate) fn edit_content(
                 )
                 .into());
             }
-            updated.as_object_mut().unwrap().remove("quotes");
+            if let Some(obj) = updated.as_object_mut() {
+                obj.remove("quotes");
+            }
         }
     } else {
         // 严禁省略顶层 quotes 仅通过 composerDraft.quotes 写入引用（避免绕过顶层组装、/goal 目标模式拒绝与 128 KiB 校验）。
@@ -381,25 +389,29 @@ pub(crate) fn edit_content(
                 ApiError::new(409, "该排队消息包含引用内容，请更新客户端或撤回后重新编辑").into(),
             );
         }
-        if edit.get("composerDraft").is_some() {
-            updated.as_object_mut().unwrap().remove("quotes");
+        if edit.get("composerDraft").is_some()
+            && let Some(obj) = updated.as_object_mut()
+        {
+            obj.remove("quotes");
         }
     }
-    let updated_obj = updated.as_object_mut().unwrap();
-    updated_obj.remove("_agyExternalMediaBlocks");
+    let updated_obj = updated
+        .as_object_mut()
+        .ok_or_else(|| ApiError::new(400, "排队消息载荷必须是对象"))?;
+    updated_obj.remove(KEY_AGY_EXTERNAL_MEDIA_BLOCKS);
     for internal_key in [
-        "_workspaceMentions",
-        "_quoteTitleSource",
-        "_quoteNamingSource",
+        KEY_WORKSPACE_MENTIONS,
+        KEY_QUOTE_TITLE_SOURCE,
+        KEY_QUOTE_NAMING_SOURCE,
     ] {
         updated_obj.remove(internal_key);
         if let Some(value) = edit.get(internal_key) {
             updated_obj.insert(internal_key.into(), value.clone());
         }
     }
-    updated.as_object_mut().unwrap().remove("composerDraft");
+    updated_obj.remove("composerDraft");
     if let Some(draft) = edit.get("composerDraft") {
-        updated["composerDraft"] = draft.clone();
+        updated_obj.insert("composerDraft".into(), draft.clone());
     }
     let originals: Vec<_> = original["files"].as_array().into_iter().flatten().collect();
     let retained = edit["retainedFileSources"].as_array();

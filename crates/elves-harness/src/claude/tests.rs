@@ -1994,9 +1994,8 @@ async fn shared_unread_background_state_changes_remain_read_after_restart() {
     restored
         .change(|saved| {
             let c = saved.conversations.get_mut(&c.id).unwrap();
-            for item in c
-                .turns
-                .iter_mut()
+            for item in (&mut c.turns)
+                .into_iter()
                 .flat_map(|turn| turn["items"].as_array_mut().into_iter().flatten())
             {
                 for field in ["statusOnly", "ambient", "backgroundSummary"] {
@@ -2026,7 +2025,7 @@ async fn shared_unread_background_state_changes_remain_read_after_restart() {
         item["type"] = json!("backgroundTaskContinuation");
     }
     assert!(
-        !shared_history_has_new_content(&read.turns, &continuation),
+        !shared_history_has_new_content(read.turns.as_arcs(), &continuation),
         "同一已读通知改为续跑行不能变成新消息"
     );
     continuation
@@ -2035,7 +2034,7 @@ async fn shared_unread_background_state_changes_remain_read_after_restart() {
         .find(|item| item["type"] == "backgroundTaskContinuation")
         .unwrap()["summary"] = json!("新的后台结果");
     assert!(
-        shared_history_has_new_content(&read.turns, &continuation),
+        shared_history_has_new_content(read.turns.as_arcs(), &continuation),
         "真实新增摘要仍须提示未读"
     );
 }
@@ -2234,7 +2233,7 @@ async fn compaction_start_reaches_the_client_without_the_large_history_or_a_pend
     let (_dir, service, mut c) = fixture();
     let (_auth_dir, auth) = crate::tests::service_dispatch_fixture().await;
     let _ = service.controller.set(Arc::downgrade(&auth.controller));
-    let mut rx = auth.controller.tunnel.events.subscribe();
+    let mut rx = auth.controller.tunnel.subscribe_events();
     c.shared = true;
     c.turns.clear();
     service
@@ -2368,7 +2367,7 @@ async fn shared_usage_persists_notifies_and_updates_after_compaction_without_nat
     let (directory, service, mut c) = fixture();
     let (_auth_directory, auth) = crate::tests::service_dispatch_fixture().await;
     let _ = service.controller.set(Arc::downgrade(&auth.controller));
-    let mut events = auth.controller.tunnel.events.subscribe();
+    let mut events = auth.controller.tunnel.subscribe_events();
     c.shared = true;
     c.turns.clear();
     service
@@ -4900,7 +4899,7 @@ async fn mark_read_short_circuits_when_already_read_without_disk_write() {
         .await
         .unwrap();
     let before_changes = crate::storage::test_changes(directory.path());
-    let mut events = auth.controller.tunnel.events.subscribe();
+    let mut events = auth.controller.tunnel.subscribe_events();
 
     let resp = service
         .command("markRead", &json!({ "threadId": c.id }), &auth)
@@ -5188,7 +5187,7 @@ async fn claude_public_exports_strip_leaked_internal_keys_and_keep_contract_keys
     let (_dir, service, mut c) = fixture();
     let (_auth_dir, auth) = crate::tests::service_dispatch_fixture().await;
     let _ = service.controller.set(Arc::downgrade(&auth.controller));
-    let mut rx = auth.controller.tunnel.events.subscribe();
+    let mut rx = auth.controller.tunnel.subscribe_events();
 
     c.shared = true;
     let raw_turn = json!({

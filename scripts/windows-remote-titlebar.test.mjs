@@ -104,7 +104,7 @@ test("会话窗口页面标题同步顶部会话标题，重命名、切换和�
     };
     return withHarnessMocks(
       {
-        "core/state.js": { connected: true, pageLeaving: false, session: null },
+        "core/state.js": { getConnected: () => true, getPageLeaving: () => false, session: null },
         "core/pane-registry.js": {
           canMainPaneTakeFocus: () => false,
           getMainPaneRef: () => null,

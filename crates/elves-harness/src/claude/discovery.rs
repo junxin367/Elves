@@ -1,3 +1,5 @@
+use elves_protocol_types::{TurnRef, internal_keys::*};
+
 use super::*;
 
 impl Claude {
@@ -162,7 +164,11 @@ impl Claude {
                     c.config.instance_id() == config_owned.instance_id()
                         && c.discovered
                         && !c.deleted
-                        && (c.turns.has_any_content() || busy_ids.contains(&c.id))
+                        && (c.turns.has_any_content(
+                            &service.directory,
+                            &c.id,
+                            service.session_store.get().map(Arc::as_ref),
+                        ) || busy_ids.contains(&c.id))
                         && rows.iter().any(|row| {
                             row["nativeId"] == c.native_id
                                 && (row["updatedAt"].as_u64().unwrap_or(0) > c.updated_at
@@ -184,7 +190,11 @@ impl Claude {
                             && c.discovered
                             && !c.deleted
                             && c.native_title.is_empty()
-                            && !c.turns.has_any_content()
+                            && !c.turns.has_any_content(
+                                &service.directory,
+                                &c.id,
+                                service.session_store.get().map(Arc::as_ref),
+                            )
                     })
                     .map(|c| c.id.clone()),
             );
@@ -548,7 +558,7 @@ impl Claude {
                 return Ok(());
             }
         } else if let Some(controller) = self.controller.get().and_then(Weak::upgrade)
-            && controller.auth.access_policy.read().unwrap().read_only
+            && controller.auth.is_read_only()
         {
             return Ok(());
         }
@@ -1035,11 +1045,12 @@ impl Claude {
             .as_array()
             .filter(|rows| !rows.is_empty())
             .map(|rows| {
-                let mut ledger = json!({"_metricsRequests":{}});
+                let mut ledger = json!({});
+                ledger[KEY_METRICS_REQUESTS] = json!({});
                 for usage in rows {
                     crate::session_metrics::observe_claude(&mut ledger, usage);
                 }
-                ledger["_metricsRequests"].clone()
+                ledger[KEY_METRICS_REQUESTS].clone()
             });
         // 仅收录实际包含非空用量对象的轮次，避免 user 行已落盘但 assistant 用量未落盘的进行中轮次
         // 以 Value::Null 命中 by_id 并提前封顶 _metricsVersion = 2。
@@ -1047,9 +1058,10 @@ impl Claude {
             .iter()
             .filter_map(|turn| {
                 let id = turn["id"].as_str()?;
-                let requests = turn["_metricsRequests"]
-                    .is_object()
-                    .then(|| turn["_metricsRequests"].clone())?;
+                let requests = TurnRef::new(turn)
+                    .metrics_requests()
+                    .filter(|v| v.is_object())
+                    .cloned()?;
                 Some((id, requests))
             })
             .collect();
@@ -1096,8 +1108,10 @@ impl Claude {
             // 正文尚未加载进内存时，直接基于只读投影与退役账本返回统计，不改写正文、未读或回执状态。
             let mut readonly_turns = projected;
             if !c.spent_requests.is_empty() {
-                readonly_turns
-                    .push(json!({"_metricsRetired":true,"_metricsRequests":c.spent_requests}));
+                let mut retired = json!({});
+                retired[KEY_METRICS_RETIRED] = json!(true);
+                retired[KEY_METRICS_REQUESTS] = json!(c.spent_requests);
+                readonly_turns.push(retired);
             }
             return Ok(crate::session_metrics::with_cache_expiry(
                 crate::session_metrics::claude_at(&readonly_turns, c.active().then(now_ms)),
@@ -1105,24 +1119,25 @@ impl Claude {
             ));
         }
         let last_index = c.turns.len().saturating_sub(1);
-        for (idx, turn) in c.turns.untracked().iter_mut().enumerate() {
-            // 已确认过费用来源的轮次直接跳过，避免滞后磁盘快照覆写实时统计。
-            if crate::session_metrics::claude_billing_checked(turn) {
+        for (idx, turn_arc) in c.turns.untracked_arcs_mut().iter_mut().enumerate() {
+            // 已确认过费用来源的轮次直接跳过，避免滞后磁盘快照覆写实时统计或触发无谓单轮 COW。
+            if crate::session_metrics::claude_billing_checked(turn_arc) {
                 continue;
             }
+            let turn = Arc::make_mut(turn_arc);
             if let Some(requests) = turn["id"].as_str().and_then(|id| by_id.get(id)) {
-                if turn["_metricsVersion"] == 2 {
+                if TurnRef::new(turn).metrics_version() == Some(2) {
                     // 旧 v2 的原生用量仍有效；仅按同一请求身份和用量补费用，不覆盖并发实时数据。
                     crate::session_metrics::restore_claude_billing(turn, requests);
                 } else {
-                    turn["_metricsRequests"] = requests.clone();
+                    turn[KEY_METRICS_REQUESTS] = requests.clone();
                 }
                 if !matches!(
                     turn["status"].as_str(),
                     Some("inProgress" | "pending" | "unknown")
                 ) || crate::session_metrics::claude_billing_checked(turn)
                 {
-                    turn["_metricsVersion"] = json!(3);
+                    turn[KEY_METRICS_VERSION] = json!(3);
                 }
             } else {
                 // 仅对执行中/待定轮次（或缺少状态的末轮）保持未封顶等待日志落盘；
@@ -1132,7 +1147,7 @@ impl Claude {
                     Some("inProgress" | "pending" | "unknown")
                 ) || (idx == last_index && turn["status"].is_null());
                 if !still_pending {
-                    turn["_metricsVersion"] = json!(3);
+                    turn[KEY_METRICS_VERSION] = json!(3);
                 }
             }
         }
@@ -1158,6 +1173,149 @@ impl Claude {
         }
         self.sync_discovered(id, authorization).await?;
         let c = self.conversation(id).await?;
+        if let Some(bridge) = self.session_store.get() {
+            return self
+                .history_via_session_store(bridge, &c, id, payload)
+                .await;
+        }
+        self.history_from_memory_turns(&c, id, payload, false)
+    }
+
+    /// ARCH-R02 阶段 A：Claude `/api/read/history` 与 Read-Over-WS `history` 的 SQLite 主读路径。
+    /// 冷会话仅在首次读取时按需惰性导入 SQLite（绝不唤醒内存 `OnceLock`），超阈值工具输出返回
+    /// `deferOutput` 存根由前端按需经 `/api/read/hydrateOutput` 补齐。
+    async fn history_via_session_store(
+        self: &Arc<Self>,
+        bridge: &Arc<crate::session_store_bridge::SessionStoreBridge>,
+        c: &Conversation,
+        id: &str,
+        payload: &Value,
+    ) -> anyhow::Result<Value> {
+        let source = bridge
+            .resolve_fresh_read_source(id, self.loaded_session_store_memory_snapshot(id), || {
+                self.export_session_store_snapshot(id)
+            })
+            .await?;
+        match source {
+            crate::session_store_bridge::FreshReadSource::Deleted => {
+                return Err(error(404, "Claude 会话已永久删除"));
+            }
+            crate::session_store_bridge::FreshReadSource::Syncing => {
+                return Err(ApiError::new(503, "会话记录正在同步中，请稍后重试")
+                    .with_error_code(crate::session_store_bridge::SESSION_STORE_SYNCING_ERROR_CODE)
+                    .into());
+            }
+            crate::session_store_bridge::FreshReadSource::Memory(mem) => {
+                return self.history_from_turns_slice(c, id, &mem.turns, payload, true);
+            }
+            crate::session_store_bridge::FreshReadSource::Sqlite => {}
+        }
+
+        if !payload["turnId"].is_null() {
+            let turn_id = payload["turnId"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| error(400, "Claude 轮次标识无效"))?;
+            if !payload["itemCursor"].is_null() {
+                return Err(error(400, "Claude 消息分页游标无效"));
+            }
+            let window = bridge
+                .query_turns_around_id(id.to_owned(), turn_id.to_owned(), 0, 0)
+                .await?
+                .ok_or_else(|| error(404, "Claude 会话轮次不存在"))?;
+            let mut turn = window
+                .turns
+                .into_iter()
+                .next()
+                .map(elves_session_store::StoredTurn::into_internal_turn)
+                .ok_or_else(|| error(404, "Claude 会话轮次不存在"))?;
+            super::project_claude_displayed_turn(&mut turn, c.shared, c.live_preview.as_ref());
+            let items = turn["items"].as_array().cloned().unwrap_or_default();
+            return Ok(json!({
+                "ok": true,
+                "scope": "items",
+                "threadId": id,
+                "turnId": turn_id,
+                "data": items,
+                "itemsPageComplete": true,
+                "itemsComplete": true,
+                "itemsNextCursor": Value::Null,
+                "transcriptEvents": [],
+                "backend": "claude",
+            }));
+        }
+
+        let cursor = match &payload["cursor"] {
+            Value::Null => None,
+            Value::String(value) => Some(
+                value
+                    .parse::<usize>()
+                    .map_err(|_| error(400, "Claude 历史游标无效"))?,
+            ),
+            _ => return Err(error(400, "Claude 历史游标无效")),
+        };
+        let page_limit = crate::service_history::parse_history_page_limit(&payload["limit"], 10)
+            .map_err(|msg| error(400, msg))?;
+        let page = bridge
+            .query_history_page(id.to_owned(), cursor, page_limit, true)
+            .await?;
+        if page.cursor_out_of_range {
+            return Err(error(400, "Claude 历史游标无效"));
+        }
+        let turns: Vec<Value> = page
+            .turns_desc
+            .into_iter()
+            .map(|stored| {
+                let mut turn = stored.into_internal_turn();
+                super::project_claude_displayed_turn(&mut turn, c.shared, c.live_preview.as_ref());
+                turn
+            })
+            .collect();
+        Ok(json!({
+            "ok": true,
+            "threadId": id,
+            "data": turns,
+            // 用户要求修复中断假消息；HTTP 分页也提供完整有效 ID，旧缓存无需等待事件流才能退役错误轮次。
+            "turnIds": page.turn_ids,
+            "nextCursor": if page.start_index == 0 { Value::Null } else { json!(page.start_index.to_string()) },
+            "transcriptEvents": [],
+            "backend": "claude",
+            "sessionPlan": page.latest_plan.unwrap_or_else(|| json!([])),
+        }))
+    }
+
+    fn history_from_memory_turns(
+        &self,
+        c: &Conversation,
+        id: &str,
+        payload: &Value,
+        defer_outputs: bool,
+    ) -> anyhow::Result<Value> {
+        self.history_from_turns_slice(c, id, &c.turns, payload, defer_outputs)
+    }
+
+    fn history_from_turns_slice<T: std::borrow::Borrow<Value>>(
+        &self,
+        c: &Conversation,
+        id: &str,
+        turns_slice: &[T],
+        payload: &Value,
+        defer_outputs: bool,
+    ) -> anyhow::Result<Value> {
+        let project_one = |turn_seq: usize, raw: &Value| -> anyhow::Result<Value> {
+            let mut turn = if defer_outputs {
+                crate::session_store_bridge::defer_turn_outputs_for_view(
+                    raw,
+                    i64::try_from(turn_seq).unwrap_or(i64::MAX),
+                    crate::session_store_bridge::DEFAULT_DEFER_OUTPUT_BYTES,
+                )?
+                .0
+            } else {
+                raw.clone()
+            };
+            super::project_claude_displayed_turn(&mut turn, c.shared, c.live_preview.as_ref());
+            Ok(turn)
+        };
         // 与 Codex/Antigravity 一致支持按 turnId 返回 scope="items"，供重试失效图片重新向内存注册。
         if !payload["turnId"].is_null() {
             let turn_id = payload["turnId"]
@@ -1167,12 +1325,13 @@ impl Claude {
             if !payload["itemCursor"].is_null() {
                 return Err(error(400, "Claude 消息分页游标无效"));
             }
-            let turn = c
-                .turns
+            let (seq, turn) = turns_slice
                 .iter()
-                .find(|turn| turn["id"] == turn_id)
+                .enumerate()
+                .find(|(_, turn)| turn.borrow()["id"] == turn_id)
+                .map(|(seq, turn)| (seq, turn.borrow()))
                 .ok_or_else(|| error(404, "Claude 会话轮次不存在"))?;
-            let items = c.displayed_turn(turn)["items"]
+            let items = project_one(seq, turn)?["items"]
                 .as_array()
                 .cloned()
                 .unwrap_or_default();
@@ -1190,11 +1349,11 @@ impl Claude {
             }));
         }
         let end = match &payload["cursor"] {
-            Value::Null => c.turns.len(),
+            Value::Null => turns_slice.len(),
             Value::String(value) => value
                 .parse::<usize>()
                 .ok()
-                .filter(|n| *n <= c.turns.len())
+                .filter(|n| *n <= turns_slice.len())
                 .ok_or_else(|| error(400, "Claude 历史游标无效"))?,
             _ => return Err(error(400, "Claude 历史游标无效")),
         };
@@ -1202,16 +1361,15 @@ impl Claude {
         let page_limit = crate::service_history::parse_history_page_limit(&payload["limit"], 10)
             .map_err(|msg| error(400, msg))?;
         let start = end.saturating_sub(page_limit);
-        let turns: Vec<_> = c.turns[start..end]
-            .iter()
-            .rev()
-            .map(|turn| c.displayed_turn(turn))
-            .collect();
+        let mut turns = Vec::with_capacity(end.saturating_sub(start));
+        for seq in (start..end).rev() {
+            turns.push(project_one(seq, turns_slice[seq].borrow())?);
+        }
         Ok(json!({"ok":true,"threadId":id,"data":turns,
             // 用户要求修复中断假消息；HTTP 分页也提供完整有效 ID，旧缓存无需等待事件流才能退役错误轮次。
-            "turnIds":c.turns.iter().map(|turn| &turn["id"]).collect::<Vec<_>>(),
+            "turnIds":turns_slice.iter().map(|turn| &turn.borrow()["id"]).collect::<Vec<_>>(),
             "nextCursor":if start == 0 {Value::Null} else {json!(start.to_string())},
-            "transcriptEvents":[],"backend":"claude","sessionPlan":tools::session_plan(&c.turns)}))
+            "transcriptEvents":[],"backend":"claude","sessionPlan":tools::session_plan(turns_slice)}))
     }
 
     pub async fn background_tasks(

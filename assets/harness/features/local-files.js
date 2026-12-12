@@ -11,7 +11,7 @@ import { notice } from "../ui/notice.js";
 import { copyText } from "../ui/clipboard.js";
 import { activePopup, cancelPendingPopup, openDeferredPopup, openPopup } from "../ui/popup.js";
 import { readMainSessionState } from "../core/pane-registry.js";
-import { pageLeaving, session } from "../core/state.js";
+import { getPageLeaving, session } from "../core/state.js";
 import {
   buildWorkspaceTargetMenuDescriptors,
   inferWorkspaceTargetFallbackCapabilities
@@ -82,7 +82,7 @@ export function installLocalFileOpenListener() {
 
 function localFileMenuOwner() {
   const scope = privateInputScope(session), threadId = currentFileBrowserThreadId();
-  if (!scope || !threadId || pageLeaving || readMainSessionState().thread?.id !== readMainSessionState().selectedId) return null;
+  if (!scope || !threadId || getPageLeaving() || readMainSessionState().thread?.id !== readMainSessionState().selectedId) return null;
   const item = { ...readMainSessionState().thread, id: threadId };
   return { item, key: JSON.stringify([scope, readMainSessionState().selectedId, threadId, readMainSessionState().thread.cwd || "",
     readMainSessionState().thread.instanceId || "", readMainSessionState().thread.wslDistribution || "", readMainSessionState().thread.wslUser || ""]) };
@@ -764,7 +764,7 @@ export function localFileReferenceActions({ openFile, getThread = null, getThrea
   const customOwner = typeof getThread === "function" || typeof getThreadId === "function";
   const sourceId = customOwner ? (getThreadId?.() || getThread?.()?.id || null) : (!readMainSessionState().creating ? readMainSessionState().selectedId : null);
   const currentOwner = () => {
-    if (!scope || !sourceId || pageLeaving || privateInputScope(session) !== scope) return null;
+    if (!scope || !sourceId || getPageLeaving() || privateInputScope(session) !== scope) return null;
     if (customOwner) {
       const targetId = getThreadId?.() || sourceId;
       const targetThread = getThread?.() || null;

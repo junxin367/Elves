@@ -33,8 +33,8 @@ fn valid_thread_id(thread_id: &str) -> bool {
 }
 
 fn extract_truncated_session_meta_id(prefix: &[u8]) -> Option<String> {
-    let text = match std::str::from_utf8(prefix) {
-        Ok(text) => text,
+    let raw_head = match std::str::from_utf8(prefix) {
+        Ok(value) => value,
         // 128 KiB 按字节截断可能正好落在中文等多字节 UTF-8 字符中间，尾部不完整时截取合法前缀；
         // 若中间出现非法字节（error_len().is_some()）仍保守 fail-closed 返回 None。
         Err(err) if err.error_len().is_none() => {
@@ -42,11 +42,11 @@ fn extract_truncated_session_meta_id(prefix: &[u8]) -> Option<String> {
         }
         Err(_) => return None,
     };
-    if !text.contains("\"session_meta\"") {
+    if !raw_head.contains("\"session_meta\"") {
         return None;
     }
-    let payload_pos = text.find("\"payload\"")?;
-    let rest = &text[payload_pos..];
+    let payload_pos = raw_head.find("\"payload\"")?;
+    let rest = &raw_head[payload_pos..];
     let id_key_pos = rest.find("\"id\"")?;
     let after_key = rest[id_key_pos + 4..].trim_start();
     let after_colon = after_key.strip_prefix(':')?.trim_start();
@@ -298,11 +298,11 @@ fn read_usage(path: &Path) -> std::io::Result<Option<Value>> {
 }
 
 fn usage_from_line(line: &[u8]) -> Option<Value> {
-    let text = std::str::from_utf8(line).ok()?;
-    if !text.contains("\"token_count\"") {
+    let raw_line = std::str::from_utf8(line).ok()?;
+    if !raw_line.contains("\"token_count\"") {
         return None;
     }
-    let event: Value = serde_json::from_str(text).ok()?;
+    let event: Value = serde_json::from_str(raw_line).ok()?;
     if event["type"] != "event_msg" || event["payload"]["type"] != "token_count" {
         return None;
     }

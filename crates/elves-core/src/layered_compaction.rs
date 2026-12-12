@@ -2247,19 +2247,18 @@ pub fn remote_compaction_v2_failure_response(
                 "usage": null
             })
         });
-    let object = response
-        .as_object_mut()
-        .expect("remote compaction failure response must be an object");
-    object.insert("status".to_string(), json!("failed"));
-    object.insert("output".to_string(), json!([]));
-    object.remove("incomplete_details");
-    object.insert(
-        "error".to_string(),
-        json!({
-            "code": code,
-            "message": message
-        }),
-    );
+    if let Some(object) = response.as_object_mut() {
+        object.insert("status".to_string(), json!("failed"));
+        object.insert("output".to_string(), json!([]));
+        object.remove("incomplete_details");
+        object.insert(
+            "error".to_string(),
+            json!({
+                "code": code,
+                "message": message
+            }),
+        );
+    }
     response
 }
 

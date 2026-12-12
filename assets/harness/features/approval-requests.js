@@ -5,7 +5,7 @@ import { mutate, reloadThread, renderApprovals, renderSidebar } from "../core/ac
 import {
   getConversationPanesForThread, notifySidePanesApprovalChanged, readMainSessionState
 } from "../core/pane-registry.js";
-import { connected, pageLeaving, session, sidebar } from "../core/state.js";
+import { getConnected, getPageLeaving, session, getSidebar } from "../core/state.js";
 import { randomId } from "../core/util.js";
 import { api, operationErrorState, receiptResultState } from "./api.js";
 import { receiptNotice } from "./conversation/receipt-context.js";
@@ -28,8 +28,8 @@ function replaceRequestSnapshot(target, state) {
 }
 function updateSidebarRequestSnapshot(id, state) {
   // 用户要求未打开的主会话同样提醒；更新同一授权下最近、置顶和项目中的同一会话，不新增角标计数。
-  for (const item of [...(sidebar?.recent || []), ...(sidebar?.pinnedThreads || []),
-    ...(sidebar?.projects || []).flatMap(project => project.threads || [])])
+  for (const item of [...(getSidebar()?.recent || []), ...(getSidebar()?.pinnedThreads || []),
+    ...(getSidebar()?.projects || []).flatMap(project => project.threads || [])])
     if (item.id === id) replaceRequestSnapshot(item, state);
 }
 function pruneResolvedQuestionReceipts(id, activeRequests) {
@@ -173,7 +173,7 @@ export function invalidateBlockingRequests(id, requestId, resolved = false, pane
 export async function submitBlockingRequest(requestThreadId, request, action, value,
   identity = blockingApprovalIdentity(requestThreadId, request), options = null) {
   const activeThread = options?.thread || readMainSessionState().thread;
-  const targetOnline = typeof backendConnected === "function" ? backendConnected(activeThread || requestThreadId) : connected;
+  const targetOnline = typeof backendConnected === "function" ? backendConnected(activeThread || requestThreadId) : getConnected();
   if (!targetOnline || threadReadOnly(requestThreadId) || !approvalsAllowed(activeThread || requestThreadId) || activeThread?.id !== requestThreadId) return;
   const current = (activeThread.requests || []).find(value => value.id === request.id && value.method === request.method);
   if (!current || blockingApprovalIdentity(requestThreadId, current) !== identity) return;
@@ -271,7 +271,7 @@ async function applyQuestionReceipt(key, receipt, options = null) {
   }
 }
 export async function recoverQuestionReceipts() {
-  if (!session || pageLeaving || document.hidden || navigator.onLine === false) return;
+  if (!session || getPageLeaving() || document.hidden || navigator.onLine === false) return;
   const scope = privateInputScope(session), deviceId = session.device.id, checks = [];
   for (const [key, record] of questionReplyReceipts) {
     if (record.deviceId !== deviceId) continue;
@@ -308,7 +308,7 @@ export async function recoverQuestionReceipts() {
 export async function submitAsyncQuestion(requestThreadId, request, answers,
   { skip = false, thread: targetThread = null, onRefresh = null, onReload = null } = {}) {
   const activeThread = targetThread || readMainSessionState().thread;
-  const targetOnline = typeof backendConnected === "function" ? backendConnected(activeThread || requestThreadId) : connected;
+  const targetOnline = typeof backendConnected === "function" ? backendConnected(activeThread || requestThreadId) : getConnected();
   if (!targetOnline || threadReadOnly(requestThreadId) || !approvalsAllowed(activeThread || requestThreadId) || activeThread?.id !== requestThreadId) return;
   const key = JSON.stringify([session.device.id, requestThreadId, request.id]);
   if (questionReplyReceipts.has(key) || request.params?.submissionState) return;

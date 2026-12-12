@@ -1,4 +1,4 @@
-//! Elves 独立叶级规范化 SQLite WAL 会话存储与持久化 Token 账本 crate（ARCH-001 后段）。
+//! Elves 独立叶级规范化 SQLite WAL 会话存储 crate（ARCH-001 后段 / ARCH-R03）。
 //!
 //! 架构边界约束：
 //! - 严格零反向依赖：仅依赖基础数据/压缩/SQLite 库与 `elves-protocol-types`，
@@ -11,7 +11,6 @@
 pub mod blob_codec;
 pub mod legacy_import;
 pub mod schema;
-pub mod token_ledger;
 pub mod turn_store;
 
 use anyhow::Context;
@@ -22,24 +21,25 @@ use std::path::Path;
 pub use blob_codec::{
     CODEC_GZIP, DEFAULT_DEFER_OUTPUT_BYTES, DEFAULT_DEFER_PREVIEW_CHARS, DeferExtractionResult,
     DeferredBlobRecord, DeferredOutputStub, build_text_preview, compress_utf8, compute_blob_id,
-    decompress_utf8, deferred_stub_blob_id, extract_and_defer_turn_outputs,
+    decompress_utf8, defer_turn_outputs_for_view, deferred_stub_blob_id,
+    extract_and_defer_turn_outputs, extract_and_defer_turn_outputs_with_existing,
+    find_deferred_output_in_turns, rehydrate_deferred_turn_outputs,
 };
 pub use legacy_import::{
-    LegacyImportReport, import_legacy_session_json, import_legacy_session_json_with_threshold,
+    IncrementalSyncReport, IncrementalTurnPatch, LegacyImportReport, import_legacy_session_json,
+    import_legacy_session_json_with_threshold, is_metrics_retired_turn,
+    sync_session_turns_incremental, sync_session_turns_incremental_with_threshold,
 };
 pub use schema::{
     REQUIRED_TABLES, SCHEMA_VERSION, configure_connection, init_schema, verify_schema,
 };
-pub use token_ledger::{
-    CoverageStatus, TokenLedgerEntry, TokenUsageBreakdown, TokenUsageProjection,
-    list_token_entries, mark_branch_inactive, project_token_usage, record_missing_usage_gap,
-    upsert_token_entry,
-};
 pub use turn_store::{
-    DeleteSessionReport, SessionMeta, StoredTurn, TurnIndexEntry, TurnWindow, UpsertTurnOptions,
-    UpsertTurnReceipt, delete_session, get_session_meta, hydrate_output, list_user_index,
-    query_turns_around, query_turns_around_id, update_existing_session_meta, upsert_session_meta,
-    upsert_turn,
+    DeleteSessionReport, HistoryPageSnapshot, SessionMeta, StoredTurn, TurnIndexEntry, TurnWindow,
+    UpsertTurnOptions, UpsertTurnReceipt, build_user_index_from_turns, delete_session,
+    get_max_content_generation, get_session_meta, hydrate_output, list_user_index,
+    load_session_turns_hydrated, query_history_page, query_latest_turn_plan, query_turns_around,
+    query_turns_around_from_turns, query_turns_around_id, update_existing_session_meta,
+    upsert_session_meta, upsert_turn,
 };
 
 /// 独立持有一个已配置 SQLite WAL 连接的会话存储门面。
@@ -49,7 +49,7 @@ pub struct SessionStore {
 }
 
 impl SessionStore {
-    /// 打开（或创建）磁盘上的 SQLite WAL 会话数据库并幂等初始化 5 张规范化表。
+    /// 打开（或创建）磁盘上的 SQLite WAL 会话数据库并幂等初始化 4 张规范化表。
     pub fn open(path: impl AsRef<Path>) -> anyhow::Result<Self> {
         let path = path.as_ref();
         if let Some(parent) = path.parent()
@@ -112,6 +112,10 @@ impl SessionStore {
         get_session_meta(&self.conn, session_id)
     }
 
+    pub fn get_max_content_generation(&self) -> anyhow::Result<u64> {
+        get_max_content_generation(&self.conn)
+    }
+
     pub fn upsert_turn(
         &self,
         session_id: &str,
@@ -166,51 +170,15 @@ impl SessionStore {
         query_turns_around_id(&self.conn, session_id, turn_id, before, after)
     }
 
+    pub fn load_session_turns_hydrated(
+        &self,
+        session_id: &str,
+    ) -> anyhow::Result<Option<Vec<Value>>> {
+        load_session_turns_hydrated(&self.conn, session_id)
+    }
+
     pub fn delete_session(&self, session_id: &str) -> anyhow::Result<DeleteSessionReport> {
         delete_session(&self.conn, session_id)
-    }
-
-    pub fn upsert_token_entry(&self, entry: &TokenLedgerEntry) -> anyhow::Result<()> {
-        upsert_token_entry(&self.conn, entry)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn record_missing_usage_gap(
-        &self,
-        session_id: &str,
-        entry_id: &str,
-        turn_seq: Option<i64>,
-        source: &str,
-        model: &str,
-        recorded_at_ms: i64,
-        active_branch: bool,
-    ) -> anyhow::Result<()> {
-        record_missing_usage_gap(
-            &self.conn,
-            session_id,
-            entry_id,
-            turn_seq,
-            source,
-            model,
-            recorded_at_ms,
-            active_branch,
-        )
-    }
-
-    pub fn mark_branch_inactive(
-        &self,
-        session_id: &str,
-        from_turn_seq: i64,
-    ) -> anyhow::Result<usize> {
-        mark_branch_inactive(&self.conn, session_id, from_turn_seq)
-    }
-
-    pub fn project_token_usage(&self, session_id: &str) -> anyhow::Result<TokenUsageProjection> {
-        project_token_usage(&self.conn, session_id)
-    }
-
-    pub fn list_token_entries(&self, session_id: &str) -> anyhow::Result<Vec<TokenLedgerEntry>> {
-        list_token_entries(&self.conn, session_id)
     }
 
     pub fn import_legacy_session_json(
@@ -222,6 +190,19 @@ impl SessionStore {
             &self.conn,
             meta,
             legacy_json,
+            self.defer_threshold_bytes,
+        )
+    }
+
+    pub fn sync_turns_incremental(
+        &self,
+        meta: &SessionMeta,
+        patch: &IncrementalTurnPatch<'_>,
+    ) -> anyhow::Result<IncrementalSyncReport> {
+        sync_session_turns_incremental_with_threshold(
+            &self.conn,
+            meta,
+            patch,
             self.defer_threshold_bytes,
         )
     }

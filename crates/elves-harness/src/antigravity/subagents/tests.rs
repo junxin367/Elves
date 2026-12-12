@@ -1991,7 +1991,7 @@ fn discovers_run_workflow_children_from_summary_db_while_excluding_rewound_subag
     );
 
     // turns_subagent_signature 必须覆盖 run_workflow 状态变更。
-    let sig_empty = turns_subagent_signature(&[]);
+    let sig_empty = turns_subagent_signature(&[] as &[Value]);
     let sig_wf = turns_subagent_signature(&[json!({
         "id": "t1",
         "turnStartedAtMs": 1000,
@@ -2424,7 +2424,14 @@ async fn agy_014_default_limits_discover_63_64_65_and_100_subagents_without_trun
         for i in 1..=total {
             let child_id_str = agy_test_uuid(0x0140 + total as u32, i);
             let sec = (i as u64) * 10;
-            write_child_transcript_state(&gemini_root, &parent_native, &child_id_str, sec, true, &[]);
+            write_child_transcript_state(
+                &gemini_root,
+                &parent_native,
+                &child_id_str,
+                sec,
+                true,
+                &[],
+            );
             children.push((child_id_str, format!("Worker {i}"), sec, true));
         }
         write_parent_spawns(&gemini_root, &parent_native, &children, false);
@@ -2599,7 +2606,7 @@ fn agy_014_custom_max_count_exact_boundary_deduplicates_and_reports_truncation()
     let exact_at_capacity_ghost = scan_parent_subagents_with_limits(
         &parent_tid,
         &parent_native,
-        &[],
+        &[] as &[Value],
         Some(&gemini_root),
         false,
         false,
@@ -2631,7 +2638,7 @@ fn agy_014_custom_max_count_exact_boundary_deduplicates_and_reports_truncation()
     let overflow = scan_parent_subagents_with_limits(
         &parent_tid,
         &parent_native,
-        &[],
+        &[] as &[Value],
         Some(&gemini_root),
         false,
         true,
@@ -2639,7 +2646,10 @@ fn agy_014_custom_max_count_exact_boundary_deduplicates_and_reports_truncation()
         limits,
     );
     assert_eq!(overflow.entries.len(), 3);
-    assert!(!overflow.complete, "第 4 个有效新候选被截断时绝不能伪报完整");
+    assert!(
+        !overflow.complete,
+        "第 4 个有效新候选被截断时绝不能伪报完整"
+    );
     let err = overflow
         .error
         .as_deref()
@@ -2684,7 +2694,7 @@ fn agy_014_custom_max_depth_reports_deep_truncation_without_false_positives() {
     let ok_depth = scan_parent_subagents_with_limits(
         &parent_tid,
         &parent_native,
-        &[],
+        &[] as &[Value],
         Some(&gemini_root),
         false,
         true,
@@ -2712,7 +2722,7 @@ fn agy_014_custom_max_depth_reports_deep_truncation_without_false_positives() {
     let deep_truncated = scan_parent_subagents_with_limits(
         &parent_tid,
         &parent_native,
-        &[],
+        &[] as &[Value],
         Some(&gemini_root),
         false,
         true,
@@ -2720,7 +2730,10 @@ fn agy_014_custom_max_depth_reports_deep_truncation_without_false_positives() {
         depth_limit,
     );
     assert_eq!(deep_truncated.entries.len(), 2);
-    assert!(!deep_truncated.complete, "存在超深层后代被跳过时必须标记不完整");
+    assert!(
+        !deep_truncated.complete,
+        "存在超深层后代被跳过时必须标记不完整"
+    );
     let err = deep_truncated
         .error
         .as_deref()
@@ -2757,7 +2770,7 @@ fn agy_014_custom_max_depth_reports_deep_truncation_without_false_positives() {
     let shared_scan = scan_parent_subagents_with_limits(
         &shared_parent_tid,
         &shared_parent,
-        &[],
+        &[] as &[Value],
         Some(&gemini_root),
         true,
         true,
@@ -2879,7 +2892,11 @@ async fn agy_014_count_guardrail_protects_active_subagent_over_older_completed_e
                 .is_some_and(|s| s.contains("3"))
         );
         let active = related["subagents"].as_array().unwrap();
-        assert_eq!(active.len(), 1, "无父回信场景下最早的长寿命活跃项也应被抢救保留");
+        assert_eq!(
+            active.len(),
+            1,
+            "无父回信场景下最早的长寿命活跃项也应被抢救保留"
+        );
         assert_eq!(active[0]["nativeId"], c1_live);
         let completed = related["completedSubagents"].as_array().unwrap();
         assert_eq!(completed.len(), 2);
@@ -3034,7 +3051,7 @@ fn agy_014_combined_count_depth_enqueued_truncation_zero_depth_ghost_and_bfs_ord
         let combined = scan_parent_subagents_with_limits(
             &parent_tid,
             &parent_native,
-            &[],
+            &[] as &[Value],
             Some(&gemini_root),
             true,
             true,
@@ -3051,7 +3068,10 @@ fn agy_014_combined_count_depth_enqueued_truncation_zero_depth_ghost_and_bfs_ord
             .as_deref()
             .expect("数量与深度联合截断必须提供清晰中文提示");
         assert!(
-            err.contains("3") && err.contains("2") && err.contains("深度") && err.contains("未完整"),
+            err.contains("3")
+                && err.contains("2")
+                && err.contains("深度")
+                && err.contains("未完整"),
             "仅在 enqueued 未进入 visited 的深层节点必须仍触发联合截断提示: {err}"
         );
     }
@@ -3073,7 +3093,7 @@ fn agy_014_combined_count_depth_enqueued_truncation_zero_depth_ghost_and_bfs_ord
         let scan_zero = scan_parent_subagents_with_limits(
             &parent_tid,
             &parent_native,
-            &[],
+            &[] as &[Value],
             Some(&gemini_root),
             false,
             false,
@@ -3154,7 +3174,7 @@ fn agy_014_combined_count_depth_enqueued_truncation_zero_depth_ghost_and_bfs_ord
         let ordered = scan_parent_subagents_with_limits(
             &parent_tid,
             &parent_native,
-            &[],
+            &[] as &[Value],
             Some(&gemini_root),
             true,
             true,
@@ -3248,7 +3268,7 @@ fn agy_014_dag_shared_descendant_relaxes_depth_parent_and_bfs_order() {
     let scanned = scan_parent_subagents_with_limits(
         &parent_tid,
         &parent_native,
-        &[],
+        &[] as &[Value],
         Some(&gemini_root),
         true,
         true,

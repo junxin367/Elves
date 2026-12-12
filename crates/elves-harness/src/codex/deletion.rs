@@ -231,8 +231,7 @@ impl CodexHarness {
             {
                 let confirmed = controller
                     .auth
-                    .state
-                    .lock()
+                    .lock_state()
                     .await
                     .receipts
                     .get(&format!("{}:{request_id}", previous.device_id))

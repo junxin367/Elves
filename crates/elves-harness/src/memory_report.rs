@@ -19,6 +19,8 @@ pub(crate) const REPORT_INTERVAL: Duration = Duration::from_secs(10 * 60);
 const STATE_FILES: &[&str] = &[
     "harness.db",
     "harness.db-journal",
+    "session-store.db",
+    "session-store.db-wal",
     "claude-public-model-prices.json",
 ];
 const STATE_DIRECTORIES: &[&str] = &["claude-session-turns", "antigravity-session-turns"];

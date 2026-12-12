@@ -53,7 +53,7 @@ function withComposerPromptModules(fn) {
         readMainComposerState: () => ({ selectedSkills: [] }),
         readMainSessionState: () => ({}),
       },
-      "core/state.js": { pageLeaving: false, session: null },
+      "core/state.js": { getPageLeaving: () => false, session: null },
       "features/main-navigation.js": { isElvesClient: () => false },
       "features/approval-deck.js": { expandComposerForApprovalEditing() {} },
       "features/composer/skill-catalog.js": { setSelectedSkills() {} },
@@ -504,7 +504,7 @@ test("[会话右键引用提速] 预热在途去重、缓存同步命中、WSL/m
         }),
       },
       "core/state.js": {
-        pageLeaving: false,
+        getPageLeaving: () => false,
         session: {
           transport: "remote",
           readOnly: false,
@@ -606,9 +606,9 @@ test("[全站右键菜单提速] 打开方式预热去重与文本编辑器共�
       "ui/popup.js": { activePopup: null, closePopup() {}, openPopup() {}, renderPopup() {} },
       "core/pane-registry.js": { readMainSessionState: () => ({}) },
       "core/state.js": {
-        nativeConnectionVersion: 1,
-        pageLeaving: false,
-        sidebar: { recent: [item] },
+        getNativeConnectionVersion: () => 1,
+        getPageLeaving: () => false,
+        getSidebar: () => ({ recent: [item] }),
         session: { transport: "desktop", device: { id: "dev-1" }, capabilities: { workspaceOpenIn: true } },
       },
       "core/util.js": { randomId: () => "id-1" },
@@ -666,7 +666,7 @@ test("[全站右键菜单提速] 打开方式预热去重与文本编辑器共�
       "ui/popup.js": { closePopup() {}, openPopup() {}, togglePopup() {} },
       "core/actions.js": { closeComposerMenus() {}, loadSidebar: async () => {}, mutate: async () => {}, reloadThread: async () => {}, renderSidebar() {}, saveSharedSettings: async () => {} },
       "core/pane-registry.js": { readMainSessionState: () => ({}) },
-      "core/state.js": { connected: true, session: null, sidebar: null },
+      "core/state.js": { getConnected: () => true, session: null, getSidebar: () => null },
       "features/local-files.js": { buildFileContextMenuOptions: () => [], openLocalFileInBrowser() {}, openPopupWithFileCapabilities() {}, prefetchFileMenuCapabilities() {}, resolveFileCopyPaths: () => ({}) },
       "features/composer/drafts.js": { recoveryGeneration: 0 },
       "features/session/capabilities.js": { anyBackendConnected: () => true, normalizeRelatedView: v => v, privateInputScope: () => "scope", validRelatedThreadId: () => false },
@@ -1070,7 +1070,7 @@ test("[R1-P1] ARCH-005 local-files.js：目录链接禁止误放行「打开文�
         })
       },
       "core/state.js": {
-        pageLeaving: false,
+        getPageLeaving: () => false,
         session: { transport: "desktop", device: { id: "dev-1" }, capabilities: {} }
       },
       "features/api.js": { api: async () => ({ ok: true }) },

@@ -1,5 +1,7 @@
 //! Antigravity 会话创建、轮次派发/完成、队列投递/后台排空与分叉/元数据变更。
 
+use elves_protocol_types::{TurnMut, TurnRef, internal_keys::*};
+
 use super::*;
 
 impl Antigravity {
@@ -191,7 +193,7 @@ impl Antigravity {
         if let Some(controller) = self.controller.get().and_then(Weak::upgrade) {
             controller
                 .engines
-                .conversation_naming
+                .conversation_naming()
                 .remember_owner(&id, &authorization.device.id);
         }
         let mut no_guard = None;
@@ -471,7 +473,7 @@ impl Antigravity {
             .prepare_dispatch_receipt_and_blocks(thread_id, runtime, built.blocks, &client_msg_id)
             .await?;
         if prep.injected_side_boundary {
-            turn["_sideBoundaryInjected"] = json!(true);
+            turn[KEY_SIDE_BOUNDARY_INJECTED] = json!(true);
         }
         let (confirmation, received) = oneshot::channel();
         self.commit_dispatched_turn(
@@ -489,7 +491,7 @@ impl Antigravity {
         if let Some(controller) = self.controller.get().and_then(Weak::upgrade) {
             controller
                 .tunnel
-                .send_timing_tracker
+                .send_timing_tracker()
                 .register_current(thread_id, Some(&turn_id));
         }
 
@@ -554,29 +556,30 @@ impl Antigravity {
                 "editable": false,
             }
         });
-        if payload["_namingInput"] == true {
+        if payload[KEY_NAMING_INPUT] == true {
             // 取回编辑后按本次真正派发的原文统计，不能沿用入队时的旧文字。
-            user_item["_namingPrompt"] = crate::queue_input::naming_prompt(payload).clone();
+            user_item[KEY_NAMING_PROMPT] = crate::queue_input::naming_prompt(payload).clone();
         }
-        if let Some(title_src) = payload.get("_quoteTitleSource") {
-            user_item["_quoteTitleSource"] = title_src.clone();
+        if let Some(title_src) = payload.get(KEY_QUOTE_TITLE_SOURCE) {
+            user_item[KEY_QUOTE_TITLE_SOURCE] = title_src.clone();
         }
         let external_media_meta = projection::external_media_metadata_from_payload(payload);
         if !external_media_meta.is_empty() {
             // 经 `/rewind` 编辑重发的外部音频/视频/PDF 须延续 `_agyExternalMedia` 元数据（展示层会剥离内部键），
             // 确保换绑新原生会话或二次 `/rewind` 编辑时不会静默丢附件。
-            user_item["_agyExternalMedia"] = json!(external_media_meta);
+            user_item[KEY_AGY_EXTERNAL_MEDIA] = json!(external_media_meta);
         }
-        let turn = json!({
+        let mut turn = json!({
             "id": turn_id,
             "status": "inProgress",
             "turnStartedAtMs": now,
             "startedAt": now,
             "items": [],
-            "_pendingUserItem": user_item,
-            "_pendingPrompts": 1,
-            "_generationTiming": crate::generation_metrics::GenerationTiming::new(turn_id),
         });
+        turn[KEY_PENDING_USER_ITEM] = user_item.clone();
+        turn[KEY_PENDING_PROMPTS] = json!(1);
+        turn[KEY_GENERATION_TIMING] =
+            json!(crate::generation_metrics::GenerationTiming::new(turn_id));
         (user_item, turn)
     }
 
@@ -950,32 +953,33 @@ impl Antigravity {
             {
                 return;
             }
-            let Some(turn) = c.turns.iter_mut().find(|t| t["id"] == turn_id) else {
+            let Some(turn) = c.turns.find_mut(|t| t["id"] == turn_id) else {
                 return;
             };
             if native.is_some()
-                && (turn["_pendingPrompts"] != 1 || turn["_promptError"].is_object())
+                && (TurnRef::new(turn).pending_prompts() != 1
+                    || TurnRef::new(turn)
+                        .prompt_error()
+                        .is_some_and(Value::is_object))
             {
                 return;
             }
-            let Some(item) = turn
-                .as_object_mut()
-                .and_then(|t| t.remove("_pendingUserItem"))
-            else {
+            let Some(item) = TurnMut::new(turn).clear_pending_user_item() else {
                 return;
             };
-            let injected_side_boundary = turn
-                .as_object_mut()
-                .and_then(|t| t.remove("_sideBoundaryInjected"))
+            let injected_side_boundary = TurnMut::new(turn)
+                .remove_field(KEY_SIDE_BOUNDARY_INJECTED)
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
             if let Some(timing) = &timing {
                 timing.checkpoint("agy_confirmation_evidence", json!({"confirmBy":confirm_by}));
             }
-            turn["items"]
-                .as_array_mut()
-                .unwrap()
-                .insert(0, item.clone());
+            if !turn["items"].is_array() {
+                turn["items"] = json!([]);
+            }
+            if let Some(items) = turn["items"].as_array_mut() {
+                items.insert(0, item.clone());
+            }
             if injected_side_boundary && let Some(side) = c.side.as_mut() {
                 side.boundary_injected = true;
             }
@@ -988,7 +992,7 @@ impl Antigravity {
             if let Some(side) = c.side.as_mut()
                 && !side.initial_title_applied
                 && c.title == sides::SIDE_DEFAULT_TITLE
-                && let Some(text) = item["_quoteTitleSource"]
+                && let Some(text) = item[KEY_QUOTE_TITLE_SOURCE]
                     .as_str()
                     .filter(|s| !s.trim().is_empty())
                     .map(str::to_owned)
@@ -1022,10 +1026,10 @@ impl Antigravity {
         }
         self.publish(json!({"method":"item/updated",
             "params":{"threadId":thread_id,"turnId":turn_id,"item":sanitize_emitted_item(item.clone())}}));
-        if let Some(prompt) = item["_namingPrompt"].as_str()
+        if let Some(prompt) = item[KEY_NAMING_PROMPT].as_str()
             && let Some(controller) = self.controller.get().and_then(Weak::upgrade)
         {
-            controller.engines.conversation_naming.accepted_existing(thread_id,
+            controller.engines.conversation_naming().accepted_existing(thread_id,
                 &json!({"threadId":thread_id,"clientUserMessageId":item["clientId"],"prompt":prompt}),
                 &json!({"ok":true,"threadId":thread_id,"clientUserMessageId":item["clientId"],
                     "confirmed":true,"deliveryState":"accepted"}));
@@ -1091,7 +1095,7 @@ impl Antigravity {
             } => (final_turn, token_usage_event),
         };
         if let Some(controller) = self.controller.get().and_then(Weak::upgrade) {
-            controller.engines.conversation_naming.on_turn_settled(
+            controller.engines.conversation_naming().on_turn_settled(
                 thread_id,
                 crate::conversation_naming::SettledTurn::from_turn(&final_turn, Some(turn_id)),
             );
@@ -1136,49 +1140,51 @@ impl Antigravity {
             .conversations
             .get_mut(thread_id)
             .filter(|c| c.can_accept_runtime_write())
-            .and_then(|c| c.turns.iter_mut().find(|t| t["id"] == turn_id))
+            .and_then(|c| c.turns.find_mut(|t| t["id"] == turn_id))
         else {
             drop(saved);
             self.clear_turn_steering_signals(turn_id);
             return None;
         };
         if session_missing_hint {
-            turn["_sessionMissing"] = json!(true);
+            turn[KEY_SESSION_MISSING] = json!(true);
         }
         match result {
             Ok(value) => {
                 if value["usage"].is_object() {
-                    turn["_promptUsage"] = value["usage"].clone();
-                    turn["_agyPromptUsageResponses"] = json!(
-                        turn["_agyPromptUsageResponses"]
+                    turn[KEY_PROMPT_USAGE] = value["usage"].clone();
+                    turn[KEY_AGY_PROMPT_USAGE_RESPONSES] = json!(
+                        turn[KEY_AGY_PROMPT_USAGE_RESPONSES]
                             .as_u64()
                             .unwrap_or(0)
                             .saturating_add(1)
                     );
                 }
                 if matches!(value["stopReason"].as_str(), Some("cancelled" | "canceled")) {
-                    turn["_promptStop"] = value["stopReason"].clone();
+                    turn[KEY_PROMPT_STOP] = value["stopReason"].clone();
                 }
             }
             // 原生最终错误连同来源一起保存，重进会话仍显示原文；不把 CLI 内部重试日志投影为失败。
             Err(err) => {
                 if acp::is_session_not_found(&err) {
-                    turn["_sessionMissing"] = json!(true);
+                    turn[KEY_SESSION_MISSING] = json!(true);
                 }
-                turn["_promptError"] = acp::turn_error(&err);
+                turn[KEY_PROMPT_ERROR] = acp::turn_error(&err);
             }
         }
-        let remaining = turn["_pendingPrompts"]
+        let remaining = turn[KEY_PENDING_PROMPTS]
             .as_u64()
             .unwrap_or(1)
             .saturating_sub(1);
-        turn["_pendingPrompts"] = json!(remaining);
+        TurnMut::new(turn).set_pending_prompts(remaining);
         if remaining > 0 {
             // 官方 `agy acp` 受理运行中引导后（FinishSteer），会立即让前序在途 session/prompt 以 end_turn 返回；
             // 仅当本次是干净 end_turn、本轮未请求手动停止且无报错时，才向在途引导发出让位信号。
             let notify_superseded = clean_end_turn
-                && turn["_stopRequested"] != true
-                && !turn["_promptError"].is_object();
+                && !TurnRef::new(turn).stop_requested()
+                && !TurnRef::new(turn)
+                    .prompt_error()
+                    .is_some_and(Value::is_object);
             let _ = self.persist_locked(&mut saved, Some(thread_id)).await;
             drop(saved);
             if notify_superseded {
@@ -1186,32 +1192,29 @@ impl Antigravity {
             }
             return None;
         }
-        let turn_missing_session = turn
-            .as_object_mut()
-            .and_then(|obj| obj.remove("_sessionMissing"))
+        let turn_missing_session = TurnMut::new(turn)
+            .remove_field(KEY_SESSION_MISSING)
             .is_some_and(|v| v == true);
-        let injected_side_boundary = turn
-            .as_object_mut()
-            .and_then(|obj| obj.remove("_sideBoundaryInjected"))
+        let injected_side_boundary = TurnMut::new(turn)
+            .remove_field(KEY_SIDE_BOUNDARY_INJECTED)
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        if let Some(obj) = turn.as_object_mut() {
-            obj.remove("_sideBoundarySteeringId");
-        }
+        TurnMut::new(turn).remove_field(KEY_SIDE_BOUNDARY_STEERING_ID);
         // 回执观察期结束后才返回原生拒绝，也要让同一条消息的只读查询结案。已经有接受证据或仅断线均不能据此判拒绝。
-        if let Some(pending) = turn
-            .as_object_mut()
-            .and_then(|obj| obj.remove("_pendingUserItem"))
-            && turn["_promptError"]["source"] == "antigravity"
+        if let Some(pending) = TurnMut::new(turn).clear_pending_user_item()
+            && turn[KEY_PROMPT_ERROR]["source"] == "antigravity"
             && pending["clientId"].is_string()
         {
-            turn["_rejectedInputId"] = pending["clientId"].clone();
+            turn[KEY_REJECTED_INPUT_ID] = pending["clientId"].clone();
         }
-        let outcome = if turn["_promptError"].is_object() {
-            Err(turn["_promptError"].clone())
+        let outcome = if TurnRef::new(turn)
+            .prompt_error()
+            .is_some_and(Value::is_object)
+        {
+            Err(turn[KEY_PROMPT_ERROR].clone())
         } else {
             Ok(
-                json!({"stopReason":turn["_promptStop"].as_str().unwrap_or("end_turn"),"usage":turn["_promptUsage"]}),
+                json!({"stopReason":turn[KEY_PROMPT_STOP].as_str().unwrap_or("end_turn"),"usage":turn[KEY_PROMPT_USAGE]}),
             )
         };
         Some((outcome, turn_missing_session, injected_side_boundary))
@@ -1276,7 +1279,7 @@ impl Antigravity {
         else {
             return FinalizeTurnLockedOutcome::Rejected;
         };
-        let Some(turn) = c.turns.iter_mut().find(|t| t["id"] == turn_id) else {
+        let Some(turn) = c.turns.find_mut(|t| t["id"] == turn_id) else {
             if c.active_turn_id.as_deref() == Some(turn_id) {
                 c.active_turn_id = None;
             }
@@ -1321,7 +1324,7 @@ impl Antigravity {
             u["turnId"] = turn["id"].clone();
             // UI-002：只给已确认单次 prompt 的最终回执授予本轮覆盖，旧存量数字和
             // 多 prompt 共用轮次均不能靠取最大值冒充全轮；后者等待原生逐调用账本。
-            let single = turn["_agyPromptUsageResponses"].as_u64() == Some(1)
+            let single = turn[KEY_AGY_PROMPT_USAGE_RESPONSES].as_u64() == Some(1)
                 && turn["items"]
                     .as_array()
                     .into_iter()
@@ -1333,7 +1336,7 @@ impl Antigravity {
             if !c.model.is_empty() {
                 u["model"] = json!(c.model);
             }
-            turn["_acpUsage"] = u.clone();
+            TurnMut::new(turn).set_acp_usage(u.clone());
             // PromptResponse.usage 是整轮所有模型调用的累计总和，不能覆盖单次请求上下文占用 c.token_usage.last；
             // 仅当原生明确提供上下文占用（used）或窗口容量（size）时才更新上下文视图并广播。
             if let Some(normalized) = projection::normalize_context_usage_from_prompt(&u) {
@@ -1353,7 +1356,7 @@ impl Antigravity {
             side.boundary_injected = true;
         }
         // 受管轮次由用户手动停止结束时同步写入停止冷却时间戳，阻止紧随其后的迟到审批被误放行。
-        if interrupted || turn["_stopRequested"] == true {
+        if interrupted || TurnRef::new(turn).stop_requested() {
             c.passive_wakeup.recent_stopped_at_ms = Some(now);
         }
         // 不在 finish_turn 提前清零 rewound_transcript_len：ACP PromptResponse 可能先于 JSONL 落盘，
@@ -1609,7 +1612,7 @@ impl Antigravity {
         if let Some(controller) = self.controller.get().and_then(Weak::upgrade) {
             controller
                 .engines
-                .conversation_naming
+                .conversation_naming()
                 .accepted_existing(id, &msg.payload, &response);
         }
         Ok(response)
@@ -1903,13 +1906,13 @@ impl Antigravity {
         let mut prev_pending_prompts = None;
         let active_meta = active_turn_idx.map(|idx| {
             let turn = &mut c.turns[idx];
-            let prev = turn["_pendingPrompts"].as_u64().unwrap_or(1);
+            let prev = turn[KEY_PENDING_PROMPTS].as_u64().unwrap_or(1);
             prev_pending_prompts = Some((idx, prev));
-            turn["_pendingPrompts"] = json!(prev + 1);
+            TurnMut::new(turn).set_pending_prompts(prev + 1);
             if steering_boundary_valid {
                 // 在持有 saved 写锁的临界区内原子登记在途分界引导 ID，
                 // 防止首条引导尚未收到回执前并发进来的第二条引导重复注入 `<side_conversation_boundary>`。
-                turn["_sideBoundarySteeringId"] = json!(msg.id);
+                turn[KEY_SIDE_BOUNDARY_STEERING_ID] = json!(msg.id);
             }
             // ACP 引导与原请求共用输出通道且缺少逐请求身份；不能把交错输出合成可靠生成时长。
             crate::generation_metrics::update_turn(turn, |timing| timing.disconnect());
@@ -1922,12 +1925,11 @@ impl Antigravity {
                 && let Some(conv) = saved.conversations.get_mut(id)
                 && let Some(turn) = conv.turns.get_mut(idx)
             {
-                turn["_pendingPrompts"] = json!(prev);
+                TurnMut::new(turn).set_pending_prompts(prev);
                 if steering_boundary_valid
-                    && turn["_sideBoundarySteeringId"].as_str() == Some(msg.id.as_str())
-                    && let Some(obj) = turn.as_object_mut()
+                    && turn[KEY_SIDE_BOUNDARY_STEERING_ID].as_str() == Some(msg.id.as_str())
                 {
-                    obj.remove("_sideBoundarySteeringId");
+                    TurnMut::new(turn).remove_field(KEY_SIDE_BOUNDARY_STEERING_ID);
                 }
                 saved.publish_now();
             }
@@ -2580,16 +2582,18 @@ impl Antigravity {
     /// 其次对非继承轮次复用经本地转录核实的 `_acpUsage.lastStepIndex`（覆盖 >32 MiB 跳过全量重读或旧存档），
     /// 最后兼容兜底从 `agy-local-turn-<N>` 推导 `step-<N>`；绝不构造无依据的假 ID。
     fn extract_turn_fork_message_id(turn: &Value) -> Option<String> {
-        if let Some(mid) = turn["_agyForkMessageId"]
-            .as_str()
+        let turn_ref = TurnRef::new(turn);
+        if let Some(mid) = turn_ref
+            .agy_fork_message_id()
             .map(str::trim)
             .filter(|s| !s.is_empty() && s.len() <= 64 && !s.chars().any(char::is_control))
         {
             return Some(mid.to_owned());
         }
         if !is_inherited_turn(turn)
-            && turn["_acpUsage"]["source"] == "transcript"
-            && let Some(step) = turn["_acpUsage"]["lastStepIndex"].as_u64()
+            && let Some(usage) = turn_ref.acp_usage()
+            && usage["source"] == "transcript"
+            && let Some(step) = usage["lastStepIndex"].as_u64()
         {
             return Some(format!("step-{step}"));
         }

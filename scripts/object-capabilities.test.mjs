@@ -857,7 +857,7 @@ test("生产接入联动 1：features/local-files.js 真实经 core/object-capab
       "ui/clipboard.js": { copyText: text => { copied.push(text); return Promise.resolve(true); } },
       "ui/popup.js": { activePopup: null, cancelPendingPopup: () => false, openDeferredPopup: () => () => {}, openPopup: () => {} },
       "core/pane-registry.js": { readMainSessionState: () => ({ creating: false, selectedId: "t1", thread: null }) },
-      "core/state.js": { pageLeaving: false, session: { transport: "desktop", readOnly: false, device: { id: "d1" }, capabilities: {} } },
+      "core/state.js": { getPageLeaving: () => false, session: { transport: "desktop", readOnly: false, device: { id: "d1" }, capabilities: {} } },
       "features/api.js": { api: () => Promise.resolve({}) },
       "features/session/capabilities.js": { privateInputScope: () => "scope1" },
       "features/session/open-in.js": { applicationIcon: name => ({ icon: name }), fileOpenInMenu: () => null },
@@ -1329,7 +1329,7 @@ test("生产接入联动 2c：tool-output.js 无 onHydrate 场景下连续渲染
   );
 });
 
-test("生产接入联动 3a：message-actions.js 注入 describeMessageObject 与未注入独立调用 100% 一致（含三后端/只读/分支禁用联动）", async () => {
+test("生产接入联动 3a：features/messages/message-actions.js 直接静态使用 describeMessageObject（含三后端/只读/分支禁用联动）", async () => {
   await withHarnessMocks(
     {
       "ui/popup.js": {
@@ -1339,7 +1339,7 @@ test("生产接入联动 3a：message-actions.js 注入 describeMessageObject �
       }
     },
     async loader => {
-      const { messageActionState, renderMessageActions } = await loader.importModule("message-actions.js");
+      const { messageActionState, renderMessageActions } = await loader.importModule("features/messages/message-actions.js");
       const sentAtMs = new Date(2026, 2, 5, 14, 30, 0).getTime();
 
       // 辅助断言：任意入参在注入 describeMessageObject 与未注入独立调用下必须返回 100% 严格等价结果
@@ -1572,7 +1572,7 @@ test("生产接入联动 3a：message-actions.js 注入 describeMessageObject �
   );
 });
 
-test("生产接入联动 3b：features/conversation/history-view.js 真实渲染链路向 message-actions.js 注入 describeMessageObject", async () => {
+test("生产接入联动 3b：features/conversation/history-view.js 真实渲染链路向 features/messages/message-actions.js 传入 describeMessageObject", async () => {
   const noop = () => {};
   const asyncNoop = async () => {};
   const createHistoryNode = (tag = "div", className = "", text = null) => {
@@ -1601,13 +1601,13 @@ test("生产接入联动 3b：features/conversation/history-view.js 真实渲染
   const threadObj = { id: "thread-hv-1", capabilities: { forkHistory: true, messageEdit: true, fork: true } };
   const observedInjections = [];
 
-  // 先真实加载原生 message-actions.js 以便在其外层做透明观测，同时保持真实 DOM 渲染逻辑完整运行
+  // 先真实加载原生 features/messages/message-actions.js 以便在其外层做透明观测，同时保持真实 DOM 渲染逻辑完整运行
   await withHarnessMocks(
     {
       "ui/popup.js": { activePopup: null, closePopup: noop, togglePopup: noop }
     },
     async maLoader => {
-      const realMessageActions = await maLoader.importModule("message-actions.js");
+      const realMessageActions = await maLoader.importModule("features/messages/message-actions.js");
       await withHarnessMocks(
         {
           "markdown.js": {
@@ -1616,7 +1616,7 @@ test("生产接入联动 3b：features/conversation/history-view.js 真实渲染
             settleScrollAfterContentChange: () => false,
             stripGoalSentinelForDisplay: v => v
           },
-          "message-actions.js": {
+          "features/messages/message-actions.js": {
             renderMessageActions: (rootNode, item, options, callbacks) => {
               observedInjections.push({ itemId: item?.id, itemType: item?.type, describeMessage: options?.describeMessage });
               return realMessageActions.renderMessageActions(rootNode, item, options, callbacks);
@@ -1641,7 +1641,7 @@ test("生产接入联动 3b：features/conversation/history-view.js 真实渲染
             getMainConversationPane: () => null,
             readMainSessionState: () => ({ selectedId: "thread-hv-1", thread: threadObj })
           },
-          "core/state.js": { busy: false, connected: true, session: { id: "s-hv", device: { id: "d-hv" } }, stopping: false },
+          "core/state.js": { getBusy: () => false, getConnected: () => true, session: { id: "s-hv", device: { id: "d-hv" } }, getStopping: () => false },
           "core/stores.js": { readCache: { get: async () => null }, transcriptCache: { get: () => null } },
           "features/approval-state.js": { blockingRequestState: () => ({ generation: 0 }), replaceBlockingRequests: noop },
           "features/composer/options-state.js": { setSelectedEffort: noop, setSelectedModel: noop },

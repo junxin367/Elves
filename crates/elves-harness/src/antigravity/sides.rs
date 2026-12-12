@@ -255,16 +255,19 @@ pub(super) fn build_side_first_prompt_boundary(parent_native_id: Option<&str>) -
 
 /// 统计当前侧边会话中在本次普通消息之前已存在的斜杠命令用户消息条数（如首条 `/goal`、`/learn`），
 /// 供顺延注入 `<side_conversation_boundary>` 时避免将前置侧边斜杠任务误划为父历史。
-pub(super) fn count_prior_side_slash_user_messages(turns: &[Value]) -> usize {
+pub(super) fn count_prior_side_slash_user_messages<T: std::borrow::Borrow<Value>>(
+    turns: &[T],
+) -> usize {
     turns
         .iter()
+        .map(std::borrow::Borrow::borrow)
         .filter(|turn| !is_inherited_turn(turn))
         .flat_map(|turn| {
             turn["items"]
                 .as_array()
                 .into_iter()
                 .flatten()
-                .chain(turn.get("_pendingUserItem"))
+                .chain(turn.get(elves_protocol_types::internal_keys::KEY_PENDING_USER_ITEM))
         })
         .filter(|item| item["type"] == "userMessage")
         .filter(|item| {
@@ -275,11 +278,12 @@ pub(super) fn count_prior_side_slash_user_messages(turns: &[Value]) -> usize {
 
 /// 判断侧边会话当前是否有在途的首条物理分界注入（仅统计 `inProgress` 轮次上的 `_sideBoundaryInjected` 或
 /// `_sideBoundarySteeringId`），既防止两条并发在途引导各写一次分界，也避免重启/中断恢复后的残留键卡死后续补发。
-pub(super) fn has_in_flight_side_boundary(turns: &[Value]) -> bool {
-    turns.iter().any(|turn| {
+pub(super) fn has_in_flight_side_boundary<T: std::borrow::Borrow<Value>>(turns: &[T]) -> bool {
+    turns.iter().any(|turn_item| {
+        let turn = turn_item.borrow();
         turn["status"] == "inProgress"
-            && (turn["_sideBoundaryInjected"] == true
-                || turn["_sideBoundarySteeringId"]
+            && (turn[elves_protocol_types::internal_keys::KEY_SIDE_BOUNDARY_INJECTED] == true
+                || turn[elves_protocol_types::internal_keys::KEY_SIDE_BOUNDARY_STEERING_ID]
                     .as_str()
                     .is_some_and(|id| !id.is_empty()))
     })
@@ -508,8 +512,11 @@ pub(super) fn build_side_system_prompt_with_skills(
 }
 
 /// 读取轮次列表中的最大时间戳（毫秒），用于防御性过滤分支转录中可能混入的父历史步骤。
-fn latest_turn_timestamp_ms(turns: &[Value]) -> Option<u64> {
-    turns.iter().filter_map(turn_timestamp_ms).max()
+fn latest_turn_timestamp_ms<T: std::borrow::Borrow<Value>>(turns: &[T]) -> Option<u64> {
+    turns
+        .iter()
+        .filter_map(|t| turn_timestamp_ms(t.borrow()))
+        .max()
 }
 
 fn turn_timestamp_ms(turn: &Value) -> Option<u64> {
@@ -550,9 +557,8 @@ pub(super) fn sanitize_side_local_turns(
             if item["type"] != "userMessage" {
                 continue;
             }
-            let content_truncated = item
-                .as_object_mut()
-                .and_then(|obj| obj.remove("_agyContentTruncated"))
+            let content_truncated = elves_protocol_types::ItemMut::new(item)
+                .remove_field(elves_protocol_types::internal_keys::KEY_AGY_CONTENT_TRUNCATED)
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
             let Some(parts) = item["content"].as_array_mut() else {
@@ -931,8 +937,8 @@ impl Antigravity {
                     json!({ "type": "idle" })
                 };
                 // 冷侧边会话正文未加载时优先复用已建索引的持久化摘要；旧存档未建索引（None）时按需计算防止丢红三角。
-                let last_turn_outcome = if let Some(turns) = c.turns.loaded_slice() {
-                    crate::service_history::latest_turn_outcome(turns, active)
+                let last_turn_outcome = if let Some(turns) = c.turns.loaded_arc() {
+                    crate::service_history::latest_turn_outcome(&turns, active)
                 } else if active {
                     Value::Null
                 } else if let Some(cached) = decode_cached_outcome(&c.last_turn_outcome) {
@@ -1088,8 +1094,8 @@ impl Antigravity {
             let waiting_unknown = has_waiting && !waiting_approval && !waiting_reply;
             let active = c.active();
             // 冷侧边会话正文未加载时优先复用已建索引的持久化摘要；旧存档未建索引（None）时按需计算防止丢红三角。
-            let outcome = if let Some(turns) = c.turns.loaded_slice() {
-                crate::service_history::latest_turn_outcome(turns, active)
+            let outcome = if let Some(turns) = c.turns.loaded_arc() {
+                crate::service_history::latest_turn_outcome(&turns, active)
             } else if active {
                 Value::Null
             } else if let Some(cached) = decode_cached_outcome(&c.last_turn_outcome) {
@@ -1191,7 +1197,7 @@ impl Antigravity {
             crate::instance_settings::persistent_sides_enabled(&self.directory, &inst_id)?;
 
         // 计算分叉末轮时间戳，用于防御性过滤未来 agy 版本可能回写进分支转录的父历史步骤。
-        let fork_parent_latest_turn_ms = latest_turn_timestamp_ms(&parent.turns);
+        let fork_parent_latest_turn_ms = latest_turn_timestamp_ms(parent.turns.as_arcs());
 
         // 复用同上下文共享 `agy acp` 宿主执行 `session/fork`（若 Skills/MCP 指纹变更，
         // acquire_shared_host 会先温和 Draining 旧宿主并拉起最新宿主，不打断运行中的父会话）；

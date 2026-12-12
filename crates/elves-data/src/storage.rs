@@ -16,7 +16,7 @@ const ROLLOUT_SUMMARY_TAIL_SCAN_BYTES: u64 = 2 * 1024 * 1024;
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// 统一只读 SQLite 连接原语：不创建空库，启用 `NO_MUTEX`、5 秒忙等待与 `PRAGMA query_only = ON`。
-fn open_readonly_sqlite(path: &Path) -> rusqlite::Result<Connection> {
+pub(crate) fn open_readonly_sqlite(path: &Path) -> rusqlite::Result<Connection> {
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let conn = Connection::open_with_flags(path, flags)?;
     conn.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
@@ -25,7 +25,7 @@ fn open_readonly_sqlite(path: &Path) -> rusqlite::Result<Connection> {
 }
 
 /// 统一读写已有 SQLite 连接原语：不隐式创建空库，启用 `NO_MUTEX` 与 5 秒忙等待。
-fn open_readwrite_sqlite(path: &Path) -> rusqlite::Result<Connection> {
+pub(crate) fn open_readwrite_sqlite(path: &Path) -> rusqlite::Result<Connection> {
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let conn = Connection::open_with_flags(path, flags)?;
     conn.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
@@ -932,11 +932,8 @@ impl SQLiteStorageAdapter {
                 "summary": Value::Object(summary),
                 "contextUsage": root_usage.last_request_context_usage,
             });
-            if include_history {
-                response
-                    .as_object_mut()
-                    .expect("thread usage response should be an object")
-                    .insert("history".to_string(), json!(root_usage.history));
+            if include_history && let Some(object) = response.as_object_mut() {
+                object.insert("history".to_string(), json!(root_usage.history));
             }
             Ok(response)
         })();
@@ -1913,11 +1910,8 @@ fn rollout_only_usage_value(
         "summary": Value::Object(summary),
         "contextUsage": report.last_request_context_usage,
     });
-    if include_history {
-        response
-            .as_object_mut()
-            .expect("rollout usage response should be an object")
-            .insert("history".to_string(), json!(report.history));
+    if include_history && let Some(object) = response.as_object_mut() {
+        object.insert("history".to_string(), json!(report.history));
     }
     Ok(response)
 }

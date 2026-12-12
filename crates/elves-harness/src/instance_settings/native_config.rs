@@ -728,7 +728,10 @@ pub(super) async fn claude_mcp(
             Some(json!({"id":name,"name":name,"description":status,"canToggle":false}))
         })
         .collect::<Vec<_>>();
-    if rows.is_empty() && !text.to_ascii_lowercase().contains("no mcp servers") {
+    if rows.is_empty()
+        && elves_protocol_types::classify_claude_mcp_list_output(&text)
+            != elves_protocol_types::ElvesErrorKind::NotConfigured
+    {
         return Err(ApiError::new(
             503,
             "Claude CLI 返回的 MCP 列表格式尚未支持，未将其显示为空列表",
@@ -833,7 +836,7 @@ pub(super) async fn settings_capabilities(
         match state
             .controller
             .engines
-            .harness
+            .codex()
             .settings_features(force_reload)
             .await
         {

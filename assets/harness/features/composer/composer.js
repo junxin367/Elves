@@ -9,7 +9,7 @@ import * as actionGuards from "../../core/action-guards.js";
 import {
   getMainConversationPane, getMainPaneComposer, getMainPaneRef, readMainComposerState, readMainSessionState
 } from "../../core/pane-registry.js";
-import { busy, connected, pageLeaving, session, stopping } from "../../core/state.js";
+import { getBusy, getConnected, getPageLeaving, session, getStopping } from "../../core/state.js";
 import { api } from "../api.js";
 import { compactionLocked } from "../conversation/compaction.js";
 import { pending } from "../conversation/pending-state.js";
@@ -37,7 +37,7 @@ import {
 export function syncPendingFeedbackTimer() {
   clearPendingFeedbackTimer();
   const record = pending;
-  if (!session || pageLeaving || document.hidden || !record || !receiptInView(record)
+  if (!session || getPageLeaving() || document.hidden || !record || !receiptInView(record)
       || record.deviceId !== session.device.id || record.invalid || record.recoveryUnavailable
       || !pendingFeedbackReady(record)
       || !(["send", "editMessage"].includes(record.action)
@@ -48,7 +48,7 @@ export function syncPendingFeedbackTimer() {
   const version = readMainSessionState().selectionVersion, scope = privateInputScope(session);
   setPendingFeedbackTimer(setTimeout(() => {
     setPendingFeedbackTimer(null);
-    if (pageLeaving || document.hidden || pending !== record
+    if (getPageLeaving() || document.hidden || pending !== record
         || version !== readMainSessionState().selectionVersion
         || scope !== privateInputScope(session)) return;
     updateComposer();
@@ -129,7 +129,7 @@ export function buildMainComposerGuardSnapshot(overrides = {}) {
   const rawSnapshot = {
     thread,
     threadId: selectedId || null,
-    connected: Boolean(connected),
+    connected: Boolean(getConnected()),
     instanceEnabled,
     readOnly,
     ownedElsewhere,
@@ -139,8 +139,8 @@ export function buildMainComposerGuardSnapshot(overrides = {}) {
     backend,
     running: !creating && Boolean(isActiveThread()),
     compacting,
-    busySending: Boolean(composerState.sending || busy || activity?.busy),
-    busyStopping: Boolean(composerState.stopping || stopping || activity?.stopping),
+    busySending: Boolean(composerState.sending || getBusy() || activity?.busy),
+    busyStopping: Boolean(composerState.stopping || getStopping() || activity?.stopping),
     pendingReceipt,
     quotaLimited: Boolean(thread?.quotaLimited),
     goalMode: Boolean(composerState.selectedGoal),
@@ -172,6 +172,7 @@ export function canScheduleMainComposerMessage(overrides = {}) {
   if (typeof actionGuards.canScheduleMessage === "function") {
     return actionGuards.canScheduleMessage(snapshot);
   }
+  // 【向后兼容过渡（计划退役：v0.3.0 或 2026-06-30 前随局部 mock 测试收口至真实 core/action-guards.js 后移除，已在架构优化方向索引退役清理台账登记）】
   return {
     // 与 core/action-guards.js:408 保持三态口径一致：仅明确为 false 时视为实例停用。
     allowed: Boolean(snapshot.supportsScheduled && snapshot.instanceEnabled !== false && snapshot.connected
@@ -356,7 +357,7 @@ export function syncComposerMetrics(metricsNode = null) {
   }
   renderComposerMetrics();
   clearTimeout(state.timer); state.timer = null;
-  if (!connected) { state.controller?.abort(); return; }
+  if (!getConnected()) { state.controller?.abort(); return; }
   if (state.pending) return;
   // 统计只在可见的当前会话后台读取；执行中每 2 秒、空闲每 15 秒，发送与停止均不等待统计。
   const interval = active ? 2000 : 15000;

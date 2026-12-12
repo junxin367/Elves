@@ -6,7 +6,7 @@
 
 import { LONG_PASTE_TEXT_THRESHOLD } from "../../attachments.js";
 import { isAndroidContainer } from "../../platform.js";
-import { sidebar } from "../../core/state.js";
+import { getSidebar } from "../../core/state.js";
 import { randomId } from "../../core/util.js";
 import { copyRichContent, copyText } from "../../ui/clipboard.js";
 import { notice } from "../../ui/notice.js";
@@ -356,7 +356,7 @@ export function bindComposerEditor({
       isReadOnly: () => isPromptReadOnly(),
       allowSkills: () => true,
       allowedSkillBackend: () => activePaneBackend(),
-      resolveProjectName: pid => (pid ? ((sidebar?.projects || []).find(p => p?.id === pid)?.name || "") : ""),
+      resolveProjectName: pid => (pid ? ((getSidebar()?.projects || []).find(p => p?.id === pid)?.name || "") : ""),
       getCurrentProjectId: () => (isCreating() ? String(projectSelect?.value || "").trim() : ""),
       onDocChanged: ({ extracted, isHistoryStep, inputType, composing, syncSource }) => {
         state.selectedSkills = extracted.skills;
@@ -498,7 +498,7 @@ export function bindComposerEditor({
           } else if (isDir) {
             sessionTools?.open?.("files", mentionProjectId ? { projectId: mentionProjectId } : undefined);
             const projName = mentionProjectId
-              ? ((sidebar?.projects || []).find(p => p?.id === mentionProjectId)?.name || "")
+              ? ((getSidebar()?.projects || []).find(p => p?.id === mentionProjectId)?.name || "")
               : "";
             notice(`已打开工作区文件树：${projName ? `${projName} · ` : ""}${targetPath}/`);
           } else {

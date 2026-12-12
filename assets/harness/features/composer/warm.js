@@ -2,7 +2,7 @@
 
 import { mutate } from "../../core/actions.js";
 import { getMainPaneRef, readMainSessionState } from "../../core/pane-registry.js";
-import { busy, connected, session } from "../../core/state.js";
+import { getBusy, getConnected, session } from "../../core/state.js";
 import { isActiveThread, isClaude, threadReadOnly } from "../session/capabilities.js";
 import { promptDomText } from "./prompt-editor.js";
 
@@ -13,7 +13,7 @@ export function warmSessionOnInput() {
   const id = readMainSessionState().selectedId;
   // 只对已打开、当前空闲且可编辑的 Claude 会话、编辑框里确有文字时提交；旧版服务端没有声明能力就不发请求。
   // 是否已有原生会话、是否被别的应用占用由服务端核对，不满足时静默跳过；这里的失败也不提示，发送时照常启动并再次核对。
-  if (!id || !session || !connected || readMainSessionState().creating || busy || !isClaude() || readMainSessionState().thread?.id !== id
+  if (!id || !session || !getConnected() || readMainSessionState().creating || getBusy() || !isClaude() || readMainSessionState().thread?.id !== id
       || session.capabilities?.warmSession !== true || threadReadOnly(id) || isActiveThread()
       || !promptDomText(getMainPaneRef("prompt")).trim()) return;
   const now = Date.now();

@@ -25,7 +25,7 @@ const elapsedTime = row => Number.isFinite(row.elapsedMs)?row.elapsedMs:Number.i
 // 严守仓库分层门禁（scripts/check-harness-assets.mjs 禁止 root 层反向依赖 core/）：
 // - ARCH-005 统一能力描述器优先使用由上层注入的 core/object-capabilities.js::describeTaskObject 与 buildTaskActionDescriptors；
 // - 未注入独立调用时走下方与 describeTaskObject / buildTaskActionDescriptors 语义等价的纯 root 降级实现；
-// - 退役条件：待 assets/harness/task-views.js 迁入 features/ 后直接静态导入 core/object-capabilities.js 并删除本降级实现。
+// - 退役期限（v0.3.0 或 2026-06-30 前）：待 session-tools 与 assets/harness/task-views.js 迁入 features/ 后直接静态导入 core/object-capabilities.js 并删除本降级实现（已在架构优化方向索引退役清理台账登记）。
 function normalizeStopReceiptStateForDescriptor(row, stopState) {
   if (stopState?.label === "正在请求停止") return "requesting";
   if (stopState?.label === "已请求停止") return "requested";

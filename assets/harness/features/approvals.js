@@ -8,7 +8,7 @@ import { icon } from "../ui/icons.js";
 import { createActionInput, createTextarea, createTextInput } from "../ui/input.js";
 import { notice } from "../ui/notice.js";
 import { getMainPaneRef, notifySidePanesApprovalChanged, readMainSessionState } from "../core/pane-registry.js";
-import { connected, session } from "../core/state.js";
+import { getConnected, session } from "../core/state.js";
 import { reloadThread, renderQueueArea, renderSidebar, updateComposer } from "../core/actions.js";
 import { recoverQuestionReceipts, submitAsyncQuestion, submitBlockingRequest } from "./approval-requests.js";
 import { applyCompactApprovalDeck, collectExistingApprovalCards } from "./approval-deck.js";
@@ -88,7 +88,7 @@ function renderAsyncQuestion(card, request, requestThreadId, target = null) {
   const key = JSON.stringify([session.device.id, requestThreadId, request.id]);
   const receipt = questionReplyReceipts.get(key);
   const submissionState = receipt?.state || request.params?.submissionState;
-  const targetOnline = typeof backendConnected === "function" ? backendConnected(target?.thread || requestThreadId) : connected;
+  const targetOnline = typeof backendConnected === "function" ? backendConnected(target?.thread || requestThreadId) : getConnected();
   const allowed = !threadReadOnly(requestThreadId) && approvalsAllowed(target?.thread || requestThreadId) && targetOnline;
   const draft = questionDrafts.get(key) || new Map();
   questionDrafts.set(key, draft);
@@ -211,7 +211,7 @@ function renderAsyncQuestion(card, request, requestThreadId, target = null) {
             target?.onRefresh?.();
             if (typeof renderSidebar === "function") renderSidebar();
             if (typeof notifySidePanesApprovalChanged === "function") notifySidePanesApprovalChanged(requestThreadId);
-            const liveOnline = typeof backendConnected === "function" ? backendConnected(target?.thread || requestThreadId) : connected;
+            const liveOnline = typeof backendConnected === "function" ? backendConnected(target?.thread || requestThreadId) : getConnected();
             if (liveOnline) {
               if (target?.onReload) void target.onReload().catch(() => {});
               if (typeof reloadThread === "function" && readMainSessionState().selectedId === requestThreadId) {
@@ -250,7 +250,7 @@ export function renderApprovals() {
   const activeThreadId = activeThread?.id || null;
   const readOnly = activeThreadId ? threadReadOnly(activeThreadId) : threadReadOnly();
   const requests = activeThread?.requests || [];
-  const targetOnline = typeof backendConnected === "function" ? backendConnected(activeThread || activeThreadId) : connected;
+  const targetOnline = typeof backendConnected === "function" ? backendConnected(activeThread || activeThreadId) : getConnected();
   const signature = JSON.stringify([session?.device.id, activeThreadId, requests, readOnly, approvalsAllowed(activeThread || activeThreadId), targetOnline,
     activeThreadId ? [blockingRequestState(activeThreadId).epoch, blockingRequestState(activeThreadId).sourceVersion] : null,
     [...approvalReplies].filter(([, reply]) => reply.deviceId === session?.device.id && reply.threadId === activeThreadId)
@@ -304,7 +304,7 @@ function renderApprovalCards(root, activeThread, target = null) {
     const requestThreadId = activeThread.id;
     const asyncQuestion = request.method === "remote/requestUserInputAsync";
     const questionKey = asyncQuestion ? JSON.stringify([session.device.id, requestThreadId, request.id]) : null;
-    const targetOnline = typeof backendConnected === "function" ? backendConnected(activeThread || requestThreadId) : connected;
+    const targetOnline = typeof backendConnected === "function" ? backendConnected(activeThread || requestThreadId) : getConnected();
     const requestSignature = JSON.stringify([blockingApprovalIdentity(requestThreadId, request),
       request.params?.nativeQuestion ? request.params.questions?.map(question => question.multiSelect === true) : null,
       readOnly, approvalsAllowed(activeThread || requestThreadId), targetOnline,

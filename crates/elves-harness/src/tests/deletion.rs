@@ -918,10 +918,10 @@ async fn harness_delete_receipt_confirms_success_and_replays_without_deleting_ag
     );
     controller
         .engines
-        .harness
+        .codex()
         .enabled
         .store(false, Ordering::Release);
-    controller.engines.harness.release().await;
+    controller.engines.codex().release().await;
 }
 
 #[tokio::test]
@@ -969,10 +969,10 @@ async fn harness_delete_failure_is_not_upgraded_to_success() {
     assert_eq!(thread["thread"]["id"], id);
     controller
         .engines
-        .harness
+        .codex()
         .enabled
         .store(false, Ordering::Release);
-    controller.engines.harness.release().await;
+    controller.engines.codex().release().await;
 }
 
 #[tokio::test]
@@ -983,7 +983,7 @@ async fn harness_delete_unloaded_thread_uses_only_app_server_and_keeps_rejection
     // 导入一条由其他客户端创建、从未在本服务 resume 的主会话，覆盖旧 owner IPC 误路由。
     controller
         .engines
-        .harness
+        .codex()
         .seed_test_subagents(json!({"rows":[{
             "id":id,"name":"busy-delete","cwd":directory.path(),
             "ephemeral":false,"forkedFromId":null,"threadSource":"user","source":"vscode",
@@ -1029,7 +1029,7 @@ async fn harness_delete_unloaded_thread_uses_only_app_server_and_keeps_rejection
     assert_eq!(completed["state"], "completed");
     assert_eq!(completed["result"]["deleted"], true);
     assert_eq!(delete("delete-owned").await.unwrap(), rejected);
-    let audit = controller.engines.harness.audit.snapshot();
+    let audit = controller.engines.codex().audit.snapshot();
     let records: Vec<_> = audit["records"]
         .as_array()
         .unwrap()
@@ -1049,10 +1049,10 @@ async fn harness_delete_unloaded_thread_uses_only_app_server_and_keeps_rejection
     );
     controller
         .engines
-        .harness
+        .codex()
         .enabled
         .store(false, Ordering::Release);
-    controller.engines.harness.release().await;
+    controller.engines.codex().release().await;
 }
 
 async fn deletion_fixture() -> (tempfile::TempDir, HarnessAuthorization, String) {
@@ -1133,10 +1133,10 @@ async fn harness_delete_parent_closes_idle_service_sides() {
     );
     controller
         .engines
-        .harness
+        .codex()
         .enabled
         .store(false, Ordering::Release);
-    controller.engines.harness.release().await;
+    controller.engines.codex().release().await;
 }
 
 #[tokio::test]
@@ -1228,10 +1228,10 @@ async fn harness_delete_running_side_is_rejected_until_explicitly_stopped() {
     );
     controller
         .engines
-        .harness
+        .codex()
         .enabled
         .store(false, Ordering::Release);
-    controller.engines.harness.release().await;
+    controller.engines.codex().release().await;
 }
 
 #[tokio::test]
@@ -1308,10 +1308,10 @@ async fn harness_delete_side_close_failure_keeps_parent_and_allows_retry() {
     );
     controller
         .engines
-        .harness
+        .codex()
         .enabled
         .store(false, Ordering::Release);
-    controller.engines.harness.release().await;
+    controller.engines.codex().release().await;
 }
 
 #[tokio::test]
@@ -1346,7 +1346,7 @@ async fn harness_delete_concurrent_new_requests_delete_once_and_never_resume() {
         frame["method"].as_str(),
         Some("thread/resume" | "thread/unsubscribe")
     )));
-    controller.engines.harness.release().await;
+    controller.engines.codex().release().await;
 }
 
 #[tokio::test]
@@ -1372,8 +1372,7 @@ async fn harness_delete_unknown_blocks_new_ids_writes_and_survives_restart() {
     other_device.id = "delete-other-device".into();
     controller
         .auth
-        .state
-        .lock()
+        .lock_state()
         .await
         .devices
         .push(other_device.clone());
@@ -1424,7 +1423,7 @@ async fn harness_delete_unknown_blocks_new_ids_writes_and_survives_restart() {
             .count(),
         1
     );
-    controller.engines.harness.release().await;
+    controller.engines.codex().release().await;
 }
 
 #[tokio::test]
@@ -1481,7 +1480,7 @@ async fn harness_delete_busy_and_preflight_failures_never_dispatch_delete() {
                 Some("thread/delete" | "thread/unsubscribe" | "turn/interrupt")
             ))
     );
-    controller.engines.harness.release().await;
+    controller.engines.codex().release().await;
 }
 
 #[tokio::test]
@@ -1492,7 +1491,7 @@ async fn harness_delete_accepts_thread_left_in_system_error() {
     let controller = &authorization.controller;
     controller
         .engines
-        .harness
+        .codex()
         .seed_test_history(json!({"threadId":id,"nativeStatus":{"type":"systemError"}}))
         .await
         .unwrap();
@@ -1507,7 +1506,7 @@ async fn harness_delete_accepts_thread_left_in_system_error() {
         .unwrap();
     assert_eq!(deleted["state"], "completed", "{deleted}");
     assert_eq!(deleted["result"]["deleted"], true, "{deleted}");
-    controller.engines.harness.release().await;
+    controller.engines.codex().release().await;
 }
 
 #[tokio::test]
@@ -1543,7 +1542,7 @@ async fn harness_delete_native_success_survives_cleanup_failure_and_clears_only_
     // 只恢复隔离引擎故意阻塞的空目录；随后重复请求仅重做本地清理，不重放原生删除。
     std::fs::remove_file(directory.path().join("test-storage-codex.blocked")).unwrap();
     // 模拟清理失败后重启：磁盘仍是 pending，但独立成功回执可证明原生删除已完成。
-    let original = controller.auth.state.lock().await.receipts
+    let original = controller.auth.lock_state().await.receipts
         [&format!("{}:delete-cleanup", authorization.device.id)]
         .clone();
     let receipt_directory = tempfile::tempdir().unwrap();
@@ -1616,7 +1615,7 @@ async fn harness_delete_native_success_survives_cleanup_failure_and_clears_only_
             .count(),
         1
     );
-    controller.engines.harness.release().await;
+    controller.engines.codex().release().await;
 }
 
 #[tokio::test]
@@ -1639,7 +1638,7 @@ async fn harness_delete_late_native_confirmation_recovers_only_original_receipt(
     assert_eq!(remove().await.unwrap()["state"], "unknown");
     controller
         .engines
-        .harness
+        .codex()
         .seed_test_history(json!({"threadId":id,"events":[
             {"method":"thread/deleted","params":{"threadId":id}}
         ]}))
@@ -1657,7 +1656,7 @@ async fn harness_delete_late_native_confirmation_recovers_only_original_receipt(
     .await
     .unwrap();
     assert_eq!(recovered["result"]["deleted"], true);
-    let original = controller.auth.state.lock().await.receipts
+    let original = controller.auth.lock_state().await.receipts
         [&format!("{}:delete-late", authorization.device.id)]
         .clone();
     for changed_field in ["device", "request", "operation"] {
@@ -1671,13 +1670,13 @@ async fn harness_delete_late_native_confirmation_recovers_only_original_receipt(
         assert_eq!(
             controller
                 .engines
-                .harness
+                .codex()
                 .recover_delete_receipt(&altered, value)
                 .await["state"],
             "unknown"
         );
     }
-    controller.engines.harness.seed_test_history(json!({"threadId":id,"events":[
+    controller.engines.codex().seed_test_history(json!({"threadId":id,"events":[
         {"method":"thread/started","params":{"thread":{"id":id,"ephemeral":false,"source":"appServer","threadSource":"user","cwd":directory.path()}}},
         {"method":"thread/status/changed","params":{"threadId":id,"status":{"type":"active"}}}
     ]})).await.unwrap();
@@ -1707,7 +1706,7 @@ async fn harness_delete_late_native_confirmation_recovers_only_original_receipt(
             .unwrap()["deleted"],
         true
     );
-    controller.engines.harness.release().await;
+    controller.engines.codex().release().await;
 }
 
 #[tokio::test]
@@ -1738,7 +1737,7 @@ async fn harness_delete_unsupported_is_known_failure_but_descendant_errors_are_u
             .unwrap();
         assert_eq!(result["state"], expected_state);
         assert_ne!(result["result"]["deleted"], true);
-        controller.engines.harness.release().await;
+        controller.engines.codex().release().await;
     }
 }
 
@@ -1777,7 +1776,7 @@ async fn harness_delete_intent_persistence_failure_does_not_dispatch() {
             .unwrap()["result"]["deleted"],
         true
     );
-    controller.engines.harness.release().await;
+    controller.engines.codex().release().await;
 }
 
 #[tokio::test]
@@ -1817,7 +1816,7 @@ async fn harness_delete_disconnect_retains_protection_without_reconnecting_to_de
             .count(),
         1
     );
-    controller.engines.harness.release().await;
+    controller.engines.codex().release().await;
 }
 
 #[test]

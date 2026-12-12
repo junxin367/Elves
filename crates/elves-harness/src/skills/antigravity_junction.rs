@@ -168,18 +168,20 @@ pub(crate) fn fold_windows_path_key(raw: &str) -> String {
     }
 
     let bytes = lower.as_bytes();
-    let (prefix, rest, rooted) =
-        if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'/'
-        {
-            // 2. Windows 盘符根路径：`c:/...`
-            (&lower[..3], &lower[3..], true)
-        } else if let Some(after_root) = lower.strip_prefix('/') {
-            // 3. 单斜杠根路径：`/...`
-            ("/", after_root, true)
-        } else {
-            // 4. 纯相对路径
-            ("", lower.as_str(), false)
-        };
+    let (prefix, rest, rooted) = if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && bytes[2] == b'/'
+    {
+        // 2. Windows 盘符根路径：`c:/...`
+        (&lower[..3], &lower[3..], true)
+    } else if let Some(after_root) = lower.strip_prefix('/') {
+        // 3. 单斜杠根路径：`/...`
+        ("/", after_root, true)
+    } else {
+        // 4. 纯相对路径
+        ("", lower.as_str(), false)
+    };
 
     let mut stack: Vec<&str> = Vec::new();
     for seg in rest.split('/') {
@@ -338,12 +340,8 @@ pub(crate) fn plan_antigravity_skills_json_update(
     let mut doc: Value = if clean.trim().is_empty() {
         json!({})
     } else {
-        serde_json::from_str(clean).map_err(|_| {
-            SkillError::new(
-                422,
-                "Antigravity skills.json 格式无效，未修改配置文件",
-            )
-        })?
+        serde_json::from_str(clean)
+            .map_err(|_| SkillError::new(422, "Antigravity skills.json 格式无效，未修改配置文件"))?
     };
     let Some(root) = doc.as_object_mut() else {
         return Err(SkillError::new(
@@ -467,8 +465,7 @@ pub(crate) fn plan_antigravity_skills_json_update(
         AntigravityExcludeOp::Delete(id) => Some(windows_folder_key(id)),
         _ => None,
     };
-    let canonical_root_key =
-        canonical_root.map(|p| fold_windows_path_key(&p.to_string_lossy()));
+    let canonical_root_key = canonical_root.map(|p| fold_windows_path_key(&p.to_string_lossy()));
 
     // 第三步：计算目标托管清单 `next_manifest`（仅纳入启用态、非自指且未被用户手工 `entries` 覆盖的外部 Junction）。
     let mut next_manifest = ManagedJunctionManifest::default();
@@ -491,13 +488,10 @@ pub(crate) fn plan_antigravity_skills_json_update(
         if canonical_root_key.as_deref() == Some(p_key.as_str()) {
             continue;
         }
-        let covered_by_manual = existing_entries
-            .iter()
-            .enumerate()
-            .any(|(idx, item)| {
-                !managed_entry_parent_by_idx.contains_key(&idx)
-                    && manual_entry_covers(item, &p_key, &f_key, home_dir)
-            });
+        let covered_by_manual = existing_entries.iter().enumerate().any(|(idx, item)| {
+            !managed_entry_parent_by_idx.contains_key(&idx)
+                && manual_entry_covers(item, &p_key, &f_key, home_dir)
+        });
         if covered_by_manual {
             continue;
         }

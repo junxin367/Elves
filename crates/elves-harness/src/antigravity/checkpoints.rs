@@ -1,5 +1,6 @@
 //! AGY 自动压缩只认原生转录的完成检查点，不从上下文用量变化或消息正文猜测。
 
+use elves_protocol_types::{TurnMut, TurnRef, internal_keys::*};
 use serde_json::{Value, json};
 
 /// AGY 原生转录 `CHECKPOINT.created_at` 为步骤开始时间；自动压缩后同轮下一步骤的 `created_at`
@@ -353,24 +354,35 @@ impl Checkpoint {
 }
 
 /// 只合并已核实的检查点。托管轮把标记单独保存，不能打断 ACP 正在拼接的最后一段思考或回复。
-pub(super) fn merge(turns: &mut [Value], checkpoints: &[Checkpoint]) -> bool {
+pub(super) fn merge<T: crate::turn_cache::TurnMut>(
+    turns: &mut [T],
+    checkpoints: &[Checkpoint],
+) -> bool {
     merge_evidence(turns, checkpoints, |_, _| {})
 }
 
-pub(super) fn recent_updates(turns: &mut [Value], checkpoints: &[Checkpoint]) -> Vec<Value> {
-    let Some(last) = turns.last().filter(|t| {
-        t["id"]
-            .as_str()
-            .is_some_and(|id| id.starts_with("agy-turn-"))
-    }) else {
+pub(super) fn recent_updates<T: crate::turn_cache::TurnMut>(
+    turns: &mut [T],
+    checkpoints: &[Checkpoint],
+) -> Vec<Value> {
+    let Some(last) = turns
+        .last()
+        .map(crate::turn_cache::TurnMut::as_value)
+        .filter(|t| {
+            t["id"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("agy-turn-"))
+        })
+    else {
         return vec![];
     };
     // 前台只检查末轮新增的边界；同秒重复输入仍需经过全部可能轮次的唯一归属验证。
     let fresh: Vec<_> = checkpoints
         .iter()
         .filter(|cp| {
-            !last["_agyCheckpoints"]
-                .as_array()
+            !TurnRef::new(last)
+                .agy_checkpoints()
+                .and_then(Value::as_array)
                 .is_some_and(|items| items.contains(&cp.item))
                 && cp.owns(last)
         })
@@ -382,7 +394,7 @@ pub(super) fn recent_updates(turns: &mut [Value], checkpoints: &[Checkpoint]) ->
     changed
         .into_iter()
         .map(|(index, mut item)| {
-            let turn = &turns[index];
+            let turn = turns[index].as_value();
             if let Some(items) = turn["items"].as_array() {
                 // 与历史投影共用同一个插入位置，只随事件发下一个正文 ID，不复制整轮回复。
                 let at = insertion_index(items, &item);
@@ -396,58 +408,67 @@ pub(super) fn recent_updates(turns: &mut [Value], checkpoints: &[Checkpoint]) ->
         .collect()
 }
 
-fn merge_evidence<'a>(
-    turns: &mut [Value],
+fn merge_evidence<'a, T: crate::turn_cache::TurnMut>(
+    turns: &mut [T],
     checkpoints: impl IntoIterator<Item = &'a Checkpoint>,
     mut on_change: impl FnMut(usize, &Value),
 ) -> bool {
     let mut changed = false;
     for cp in checkpoints {
         // 已从转录导入的条目按原生步骤和时间对齐，不重复生成，也不移动任何已有消息。
-        if let Some((index, item)) = turns
-            .iter_mut()
+        let matched_local = turns
+            .iter()
             .enumerate()
             .filter(|(_, t)| {
-                t["_agyInheritedHistory"] != true
-                    && t["id"]
+                let tv = t.as_value();
+                !TurnRef::new(tv).agy_inherited_history()
+                    && tv["id"]
                         .as_str()
                         .is_some_and(|id| id.starts_with("agy-local-"))
             })
-            .filter_map(|(index, t)| Some((index, t.get_mut("items")?.as_array_mut()?)))
-            .flat_map(|(index, items)| items.iter_mut().map(move |i| (index, i)))
-            .find(|(_, i)| {
-                i["id"] == cp.item["id"]
-                    && i["type"] == "contextCompaction"
-                    && i["recordedAtMs"]
-                        .as_u64()
-                        .or_else(|| i["completedAtMs"].as_u64())
-                        == Some(cp.at)
-            })
-        {
-            if replace_checkpoint(item, cp, None) {
+            .find_map(|(index, t)| {
+                let items = t.as_value().get("items")?.as_array()?;
+                let item_idx = items.iter().position(|i| {
+                    i["id"] == cp.item["id"]
+                        && i["type"] == "contextCompaction"
+                        && i["recordedAtMs"]
+                            .as_u64()
+                            .or_else(|| i["completedAtMs"].as_u64())
+                            == Some(cp.at)
+                })?;
+                Some((index, item_idx))
+            });
+        if let Some((index, item_idx)) = matched_local {
+            let turn = turns[index].as_value_mut();
+            if let Some(item) = turn
+                .get_mut("items")
+                .and_then(Value::as_array_mut)
+                .and_then(|arr| arr.get_mut(item_idx))
+                && replace_checkpoint(item, cp, None)
+            {
                 changed = true;
                 on_change(index, item);
             }
             continue;
         }
-        let mut matches = turns
-            .iter()
-            .enumerate()
-            .filter(|(_, t)| t["_agyInheritedHistory"] != true && cp.owns(t));
+        let mut matches = turns.iter().enumerate().filter(|(_, t)| {
+            let tv = t.as_value();
+            !TurnRef::new(tv).agy_inherited_history() && cp.owns(tv)
+        });
         let Some((index, _)) = matches.next() else {
             continue;
         };
         if matches.next().is_some() {
             continue;
         }
-        let turn = &mut turns[index];
+        let turn = turns[index].as_value_mut();
         // 下一步 PLANNER_RESPONSE 尚未刷盘前，复用本轮已收到的同用量 ACP 观测时间戳对齐秒级结束时间，
         // 与落盘后下一步骤 created_at 差值保持一致，避免实时与重读后数字跳动。
         let observed_duration = observed_checkpoint_duration(turn, cp);
-        if !turn["_agyCheckpoints"].is_array() {
-            turn["_agyCheckpoints"] = json!([]);
+        if !turn[KEY_AGY_CHECKPOINTS].is_array() {
+            turn[KEY_AGY_CHECKPOINTS] = json!([]);
         }
-        let Some(events) = turn["_agyCheckpoints"].as_array_mut() else {
+        let Some(events) = turn[KEY_AGY_CHECKPOINTS].as_array_mut() else {
             continue;
         };
         if let Some(old) = events.iter_mut().find(|i| i["id"] == cp.item["id"]) {
@@ -490,7 +511,9 @@ fn observed_checkpoint_duration(turn: &Value, cp: &Checkpoint) -> Option<u64> {
         return None;
     }
     let total = cp.summary_total()?;
-    let observations = turn["_acpUsageObservations"].as_array()?;
+    let observations = TurnRef::new(turn)
+        .acp_usage_observations()
+        .and_then(Value::as_array)?;
     let at_ms = observations.iter().find_map(|obs| {
         (obs["tokens"].as_u64() == Some(total))
             .then(|| obs["atMs"].as_u64())
@@ -556,10 +579,7 @@ fn insertion_index(items: &[Value], event: &Value) -> usize {
 }
 
 pub(super) fn display(turn: &mut Value) {
-    let Some(mut events) = turn
-        .as_object_mut()
-        .and_then(|obj| obj.remove("_agyCheckpoints"))
-    else {
+    let Some(mut events) = TurnMut::new(turn).remove_field(KEY_AGY_CHECKPOINTS) else {
         return;
     };
     let (Some(events), Some(items)) = (events.as_array_mut(), turn["items"].as_array_mut()) else {

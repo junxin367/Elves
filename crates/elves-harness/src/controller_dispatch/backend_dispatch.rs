@@ -18,12 +18,12 @@ impl HarnessController {
         mut payload: Value,
         authorization: &HarnessAuthorization,
     ) -> anyhow::Result<Value> {
-        if self.tunnel.closing.load(Ordering::Acquire) {
+        if self.tunnel.is_closing() {
             return Err(ApiError::new(503, "远程服务正在关闭，操作尚未派发").into());
         }
         // 剥离仅限服务端内部写入的受信任多模态还原字段，防止客户端请求体伪造绕过暂存区与路径归属校验。
         if let Some(obj) = payload.as_object_mut() {
-            obj.remove("_agyExternalMediaBlocks");
+            obj.remove(elves_protocol_types::internal_keys::KEY_AGY_EXTERNAL_MEDIA_BLOCKS);
         }
         let action_kind = HarnessAction::parse(action);
         let target = self
@@ -108,9 +108,11 @@ impl HarnessController {
             HarnessAction::Command(CommandAction::Queue(
                 QueueAction::Edit | QueueAction::CancelEdit
             ))
-        ) && payload.get("_queueEditFingerprint").is_none()
+        ) && payload
+            .get(elves_protocol_types::internal_keys::KEY_QUEUE_EDIT_FINGERPRINT)
+            .is_none()
         {
-            payload["_queueEditFingerprint"] =
+            payload[elves_protocol_types::internal_keys::KEY_QUEUE_EDIT_FINGERPRINT] =
                 json!(queue_input::fingerprint(action_kind.as_str(), payload));
         }
         let instance_id = payload
@@ -183,9 +185,9 @@ impl HarnessController {
         if let Some(id) = &instance_id {
             let expected = if let Some(tid) = thread_id.as_deref() {
                 if claude_thread {
-                    self.engines.claude.instance_id(tid).await?
+                    self.engines.claude().instance_id(tid).await?
                 } else if antigravity_thread {
-                    self.engines.antigravity.instance_id(tid).await?
+                    self.engines.antigravity().instance_id(tid).await?
                 } else {
                     "codex:local".into()
                 }
@@ -268,7 +270,7 @@ impl HarnessController {
                 };
                 let target_paths = self
                     .engines
-                    .claude
+                    .claude()
                     .local_input_paths(target.thread_id.as_deref(), config, paths)
                     .await
                     .map_err(|error| {
@@ -296,7 +298,7 @@ impl HarnessController {
                 };
                 let target_paths = self
                     .engines
-                    .antigravity
+                    .antigravity()
                     .local_input_paths(target.thread_id.as_deref(), config, paths)
                     .await
                     .map_err(|error| {
@@ -319,13 +321,7 @@ impl HarnessController {
     }
 
     fn is_readonly_remote_device(&self, authorization: &HarnessAuthorization) -> bool {
-        authorization.device.key_id != desktop::DEVICE_KEY_ID
-            && self
-                .auth
-                .access_policy
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .read_only
+        authorization.device.key_id != desktop::DEVICE_KEY_ID && self.auth.is_read_only()
     }
 
     fn readonly_catalog_guard(
@@ -378,13 +374,13 @@ impl HarnessController {
             .ok_or_else(|| ApiError::new(400, "缺少会话 ID"))?;
         authorization.check().await?;
         let mut metrics = if target.claude_thread {
-            self.engines.claude.session_metrics(id).await?
+            self.engines.claude().session_metrics(id).await?
         } else if target.antigravity_thread {
-            self.engines.antigravity.session_metrics(id).await?
-        } else if let Some(mut side) = self.engines.harness.side_session_metrics(&id).await {
+            self.engines.antigravity().session_metrics(id).await?
+        } else if let Some(mut side) = self.engines.codex().side_session_metrics(&id).await {
             let live = self
                 .engines
-                .harness
+                .codex()
                 .session_live_turn(id)
                 .await
                 .map(|(turn, _)| turn);
@@ -396,9 +392,9 @@ impl HarnessController {
             let fallback_turn =
                 side_turn.filter(|prev| primary_turn.as_deref() != Some(prev.as_str()));
             if let Some(turn) = primary_turn
-                && let Some(home) = self.engines.harness.live_codex_home_dir().await
+                && let Some(home) = self.engines.codex().live_codex_home_dir().await
             {
-                let filters = self.engines.harness.side_session_timing_filters(&id).await;
+                let filters = self.engines.codex().side_session_timing_filters(&id).await;
                 let directory = self.state_dir.clone();
                 let thread = id.to_owned();
                 let owner = turn.clone();
@@ -443,7 +439,7 @@ impl HarnessController {
         };
         if !target.claude_thread && !target.antigravity_thread {
             self.engines
-                .harness
+                .codex()
                 .apply_generation_metrics(id, &mut metrics)
                 .await;
         }
@@ -475,7 +471,7 @@ impl HarnessController {
         let verify_account = payload["verifyAccount"] == true;
         if target.claude_thread {
             self.engines
-                .claude
+                .claude()
                 .session_subscription_usage_with_mode(
                     target.thread_id.as_deref().unwrap(),
                     allow_probe,
@@ -487,16 +483,16 @@ impl HarnessController {
             let config = if let Some(id) = &target.instance_id {
                 self.claude_instance_config(id).await?
             } else {
-                self.engines.claude.config()?
+                self.engines.claude().config()?
             };
             self.engines
-                .claude
+                .claude()
                 .subscription_usage_with_mode(config, allow_probe, include_local, manual_refresh)
                 .await
         } else if target.antigravity_thread {
             // 用户要求 AGY 自动查询：所属实例后台 TUI 负责采集，服务端按账号合并 60 秒内的请求。
             self.engines
-                .antigravity
+                .antigravity()
                 .session_subscription_usage_for_request(
                     target.thread_id.as_deref().unwrap(),
                     allow_probe,
@@ -514,7 +510,7 @@ impl HarnessController {
                 self.antigravity_default_config().await?
             };
             self.engines
-                .antigravity
+                .antigravity()
                 .subscription_usage_for_request(
                     config,
                     allow_probe,
@@ -540,7 +536,7 @@ impl HarnessController {
         // 用户要求 Antigravity 必须通过官方 CLI 的 ACP 协议获取账号与统计信息，不绕过 CLI。
         if target.antigravity_thread {
             self.engines
-                .antigravity
+                .antigravity()
                 .session_account_usage(target.thread_id.as_deref().unwrap(), allow_probe)
                 .await
                 .map_err(antigravity::api_error)
@@ -551,7 +547,7 @@ impl HarnessController {
                 self.antigravity_default_config().await?
             };
             self.engines
-                .antigravity
+                .antigravity()
                 .account_usage(config, allow_probe)
                 .await
                 .map_err(antigravity::api_error)
@@ -580,7 +576,7 @@ impl HarnessController {
             );
         }
         execution::Scope::new(
-            self.engines.harness.audit.clone(),
+            self.engines.codex().audit.clone(),
             action_kind.as_str(),
             payload,
             Some(authorization),
@@ -594,22 +590,22 @@ impl HarnessController {
             match action_kind {
                 HarnessAction::Read(ReadAction::Thread) => {
                     self.engines
-                        .antigravity
+                        .antigravity()
                         .detail_authorized(id, Some(authorization))
                         .await
                 }
                 HarnessAction::Read(ReadAction::History) => {
                     self.engines
-                        .antigravity
+                        .antigravity()
                         .history_authorized(payload, Some(authorization))
                         .await
                 }
                 HarnessAction::Read(ReadAction::WorkspaceContext) => {
-                    self.engines.antigravity.workspace(id).await
+                    self.engines.antigravity().workspace(id).await
                 }
                 HarnessAction::Read(ReadAction::Models) => {
                     self.engines
-                        .antigravity
+                        .antigravity()
                         .session_models(
                             id,
                             payload["includeAvailable"] == true,
@@ -619,23 +615,25 @@ impl HarnessController {
                 }
                 HarnessAction::Read(ReadAction::Skills) => {
                     self.engines
-                        .antigravity
+                        .antigravity()
                         .session_skills(id, payload["forceReload"] == true)
                         .await
                 }
-                HarnessAction::Read(ReadAction::Queue) => self.engines.antigravity.queue(id).await,
+                HarnessAction::Read(ReadAction::Queue) => {
+                    self.engines.antigravity().queue(id).await
+                }
                 HarnessAction::Read(ReadAction::QueueEdit) => {
-                    self.engines.antigravity.queue_edit_state(payload).await
+                    self.engines.antigravity().queue_edit_state(payload).await
                 }
                 HarnessAction::Read(ReadAction::SendState) => {
-                    self.engines.antigravity.queue_send_state(payload).await
+                    self.engines.antigravity().queue_send_state(payload).await
                 }
                 HarnessAction::Read(ReadAction::RelatedThreads) => {
-                    self.engines.antigravity.related_threads(id).await
+                    self.engines.antigravity().related_threads(id).await
                 }
                 HarnessAction::Read(ReadAction::SidePresence) => {
                     self.engines
-                        .antigravity
+                        .antigravity()
                         .side_presence(payload, authorization)
                         .await
                 }
@@ -643,7 +641,7 @@ impl HarnessController {
                     ReadAction::BackgroundTaskRecords | ReadAction::BackgroundTaskDetail,
                 ) => {
                     self.engines
-                        .antigravity
+                        .antigravity()
                         .task_records(id, payload["taskId"].as_str())
                         .await
                 }
@@ -655,7 +653,7 @@ impl HarnessController {
                 .into()),
                 HarnessAction::Command(cmd) => {
                     self.engines
-                        .antigravity
+                        .antigravity()
                         .command_action(*cmd, payload, authorization)
                         .await
                 }
@@ -664,7 +662,7 @@ impl HarnessController {
                 }
                 HarnessAction::Other(_) => {
                     self.engines
-                        .antigravity
+                        .antigravity()
                         .command(action_kind.as_str(), payload, authorization)
                         .await
                 }
@@ -697,7 +695,7 @@ impl HarnessController {
             .await?;
         let _backend_stage = send_timing::stage("backendTotalMs");
         execution::Scope::new(
-            self.engines.harness.audit.clone(),
+            self.engines.codex().audit.clone(),
             action_kind.as_str(),
             payload,
             Some(authorization),
@@ -711,19 +709,19 @@ impl HarnessController {
             match action_kind {
                 HarnessAction::Read(ReadAction::Models) => {
                     self.engines
-                        .antigravity
+                        .antigravity()
                         .models_in(selected_config, &cwd, payload["forceReload"] == true)
                         .await
                 }
                 HarnessAction::Read(ReadAction::Skills) => {
                     self.engines
-                        .antigravity
+                        .antigravity()
                         .skills_in(selected_config, &cwd, payload["forceReload"] == true)
                         .await
                 }
                 HarnessAction::Command(CommandAction::Create) => {
                     self.engines
-                        .antigravity
+                        .antigravity()
                         .create_in(selected_config, payload, &cwd, authorization)
                         .await
                 }
@@ -752,7 +750,7 @@ impl HarnessController {
             return Err(ApiError::new(403, "Claude 子代理仅支持只读查看，请返回主会话操作").into());
         }
         execution::Scope::new(
-            self.engines.harness.audit.clone(),
+            self.engines.codex().audit.clone(),
             action_kind.as_str(),
             payload,
             Some(authorization),
@@ -766,22 +764,22 @@ impl HarnessController {
             match action_kind {
                 HarnessAction::Read(ReadAction::Thread) => {
                     self.engines
-                        .claude
+                        .claude()
                         .detail_authorized(id, Some(authorization))
                         .await
                 }
                 HarnessAction::Read(ReadAction::History) => {
                     self.engines
-                        .claude
+                        .claude()
                         .history_authorized(payload, Some(authorization))
                         .await
                 }
                 HarnessAction::Read(ReadAction::WorkspaceContext) => {
-                    self.engines.claude.workspace(id).await
+                    self.engines.claude().workspace(id).await
                 }
                 HarnessAction::Read(ReadAction::Models) => {
                     self.engines
-                        .claude
+                        .claude()
                         .session_models(
                             id,
                             payload["includeAvailable"] == true,
@@ -791,19 +789,19 @@ impl HarnessController {
                 }
                 HarnessAction::Read(ReadAction::Skills) => {
                     self.engines
-                        .claude
+                        .claude()
                         .session_skills(id, payload["forceReload"] == true)
                         .await
                 }
-                HarnessAction::Read(ReadAction::Queue) => self.engines.claude.queue(id).await,
+                HarnessAction::Read(ReadAction::Queue) => self.engines.claude().queue(id).await,
                 HarnessAction::Read(ReadAction::QueueEdit) => {
-                    self.engines.claude.queue_edit_state(payload).await
+                    self.engines.claude().queue_edit_state(payload).await
                 }
                 HarnessAction::Read(ReadAction::SendState) => {
-                    self.engines.claude.queue_send_state(payload).await
+                    self.engines.claude().queue_send_state(payload).await
                 }
                 HarnessAction::Read(ReadAction::RelatedThreads) => {
-                    self.engines.claude.related_threads(id).await
+                    self.engines.claude().related_threads(id).await
                 }
                 HarnessAction::Read(
                     ReadAction::BackgroundTaskRecords
@@ -811,13 +809,13 @@ impl HarnessController {
                     | ReadAction::BackgroundTasks,
                 ) => {
                     self.engines
-                        .claude
+                        .claude()
                         .background_tasks(action_kind.as_str(), payload, authorization)
                         .await
                 }
                 HarnessAction::Command(cmd) => {
                     self.engines
-                        .claude
+                        .claude()
                         .command_action(*cmd, payload, authorization)
                         .await
                 }
@@ -826,7 +824,7 @@ impl HarnessController {
                 }
                 HarnessAction::Other(_) => {
                     self.engines
-                        .claude
+                        .claude()
                         .command(action_kind.as_str(), payload, authorization)
                         .await
                 }
@@ -861,7 +859,7 @@ impl HarnessController {
             .await?;
         let _backend_stage = send_timing::stage("backendTotalMs");
         execution::Scope::new(
-            self.engines.harness.audit.clone(),
+            self.engines.codex().audit.clone(),
             action_kind.as_str(),
             payload,
             Some(authorization),
@@ -876,22 +874,22 @@ impl HarnessController {
                 HarnessAction::Read(ReadAction::ProjectTrust) => {
                     let config = match selected_config {
                         Some(config) => config,
-                        None => self.engines.claude.config()?,
+                        None => self.engines.claude().config()?,
                     };
                     self.engines
-                        .claude
+                        .claude()
                         .project_trust(config, &cwd, None, None)
                         .await
                 }
                 HarnessAction::Read(ReadAction::Models) => {
                     if let Some(config) = selected_config {
                         self.engines
-                            .claude
+                            .claude()
                             .models_in(config, &cwd, payload["forceReload"] == true)
                             .await
                     } else {
                         self.engines
-                            .claude
+                            .claude()
                             .models(&cwd, payload["forceReload"] == true)
                             .await
                     }
@@ -899,22 +897,22 @@ impl HarnessController {
                 HarnessAction::Read(ReadAction::Skills) => {
                     let config = match selected_config {
                         Some(config) => config,
-                        None => self.engines.claude.config()?,
+                        None => self.engines.claude().config()?,
                     };
                     self.engines
-                        .claude
+                        .claude()
                         .skills_in(config, &cwd, payload["forceReload"] == true)
                         .await
                 }
                 HarnessAction::Command(CommandAction::Create) => {
                     if let Some(config) = selected_config {
                         self.engines
-                            .claude
+                            .claude()
                             .create_in(config, payload, &cwd, authorization)
                             .await
                     } else {
                         self.engines
-                            .claude
+                            .claude()
                             .create(payload, &cwd, authorization)
                             .await
                     }

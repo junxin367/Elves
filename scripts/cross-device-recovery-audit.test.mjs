@@ -88,10 +88,10 @@ test("[P0-2 & P1-5] 异步问答同版本读取不复活已答问题，快照消
   await withHarnessMocks(
     {
       "core/state.js": {
-        connected: true,
-        pageLeaving: false,
+        getConnected: () => true,
+        getPageLeaving: () => false,
         session: { device: { id: "dev-1" } },
-        sidebar: { recent: [], pinnedThreads: [], projects: [] },
+        getSidebar: () => ({ recent: [], pinnedThreads: [], projects: [] }),
       },
       "core/actions.js": {
         mutate: async fn => fn(),
@@ -292,8 +292,8 @@ test("[P0-3 & P2-8] 定时撤回回执 404 标记 receiptMissing 并开放人工
         selectThread: async () => {},
       },
       "core/state.js": {
-        connected: true,
-        nativeConnectionVersion: 1,
+        getConnected: () => true,
+        getNativeConnectionVersion: () => 1,
         session: { device: { id: "dev-1" } },
       },
       "core/stores.js": {
@@ -534,12 +534,12 @@ test("[P1-4] 空闲历史行内编辑在目标消失或外部新轮次/压缩时
         }),
       },
       "core/state.js": {
-        busy: false,
-        connected: true,
-        pageLeaving: false,
+        getBusy: () => false,
+        getConnected: () => true,
+        getPageLeaving: () => false,
         session: { device: { id: "dev-1" } },
-        sidebar: { recent: [], pinnedThreads: [], projects: [] },
-        stopping: false,
+        getSidebar: () => ({ recent: [], pinnedThreads: [], projects: [] }),
+        getStopping: () => false,
       },
       "core/stores.js": {
         readCache: { delete: async () => {} },
@@ -769,8 +769,8 @@ test("[P1-6] 目标恢复遇 404 删会话与跨会话待确认不死锁，旧�
         readMainSessionState: () => ({ selectedId: "thread-a", creating: false }),
       },
       "core/state.js": {
-        busy: false,
-        connected: true,
+        getBusy: () => false,
+        getConnected: () => true,
         session: { device: { id: "dev-1" } },
       },
       "core/stores.js": { recoveryStore: {} },
@@ -891,8 +891,8 @@ test("[P1-6] 目标恢复遇 404 删会话与跨会话待确认不死锁，旧�
         readMainSessionState: () => ({ selectedId: qeSelectedId, queueVersion: 1 }),
       },
       "core/state.js": {
-        busy: false,
-        connected: true,
+        getBusy: () => false,
+        getConnected: () => true,
         session: { device: { id: "dev-1" } },
       },
       "features/api.js": {

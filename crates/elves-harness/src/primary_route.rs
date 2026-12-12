@@ -218,7 +218,7 @@ impl HarnessController {
         let active = frp_tunnel::Saved::load(&self.state_dir, true).unwrap_or_default();
         let mut frp = saved.public();
         frp["configMatchesActive"] = json!(saved == active);
-        let download = self.tunnel.primary.frp_download.status();
+        let download = self.tunnel.primary().frp_download.status();
         for field in [
             "version",
             "downloadedBytes",
@@ -241,10 +241,10 @@ impl HarnessController {
         frp["running"] = json!(live.frp.is_some());
         frp["error"] = json!(live.frp_error);
         json!({
-            "provider":self.tunnel.primary.provider(),
+            "provider":self.tunnel.primary().provider(),
             "publicUrl":self.public_origin(),
-            "switching":self.tunnel.primary.busy.load(Ordering::SeqCst),
-            "error":self.tunnel.primary.last_error.read().unwrap_or_else(|e|e.into_inner()).clone(),
+            "switching":self.tunnel.primary().busy.load(Ordering::SeqCst),
+            "error":self.tunnel.primary().last_error.read().unwrap_or_else(|e|e.into_inner()).clone(),
             "frp":frp
         })
     }
@@ -257,7 +257,7 @@ impl HarnessController {
         if let Some(running) = live.frp.take() {
             running.stop().await;
         }
-        self.tunnel.primary.set_ingress(None);
+        self.tunnel.primary().set_ingress(None);
     }
 
     pub(super) async fn reconcile_primary(
@@ -265,7 +265,7 @@ impl HarnessController {
         live: &mut LiveService,
         settings: &RemoteAccessSettings,
     ) {
-        let enabled = self.tunnel.running.load(Ordering::SeqCst);
+        let enabled = self.tunnel.is_running();
         let target = super::zrok_target(settings);
         if !enabled {
             self.stop_frp(live).await;
@@ -273,20 +273,20 @@ impl HarnessController {
             live.ngrok.stop().await;
             return;
         }
-        if self.tunnel.primary.busy.load(Ordering::SeqCst) {
+        if self.tunnel.primary().busy.load(Ordering::SeqCst) {
             if !settings.ngrok_enabled {
                 live.ngrok.reconcile(false, &target).await;
             }
             return;
         }
-        match self.tunnel.primary.provider() {
+        match self.tunnel.primary().provider() {
             Provider::Zrok => {
                 self.stop_frp(live).await;
                 live.zrok.reconcile(true, &target).await;
                 let status = live.zrok.status();
                 *self
                     .tunnel
-                    .channels
+                    .channels()
                     .primary
                     .write()
                     .unwrap_or_else(|e| e.into_inner()) = status["publicUrl"]
@@ -305,7 +305,7 @@ impl HarnessController {
                 live.ngrok.reconcile(settings.ngrok_enabled, &target).await;
                 if live.frp.as_mut().is_some_and(|running| !running.alive()) {
                     live.frp = None;
-                    self.tunnel.primary.set_ingress(None);
+                    self.tunnel.primary().set_ingress(None);
                     live.frp_error = Some("FRP 连接已结束，等待自动重试".into());
                     // A failed replacement must not silently restore the old FRP mapping.
                     live.frp_retry_at = u64::MAX;
@@ -318,7 +318,7 @@ impl HarnessController {
                     let result = live.frp_start.take().unwrap().await;
                     match result {
                         Ok(Ok(running)) => {
-                            self.tunnel.primary.set_ingress(Some(&running));
+                            self.tunnel.primary().set_ingress(Some(&running));
                             live.frp = Some(running);
                             live.frp_error = None;
                         }
@@ -335,12 +335,19 @@ impl HarnessController {
                     let controller = self.clone();
                     let settings = settings.clone();
                     live.frp_start = Some(tokio::spawn(async move {
-                        let _operation = controller.tunnel.primary.operation.lock().await;
+                        let _operation = controller.tunnel.primary().operation.lock().await;
                         let saved = frp_tunnel::Saved::load(&controller.state_dir, true)?;
-                        let generation =
-                            controller.tunnel.primary.generation.load(Ordering::SeqCst);
-                        controller.tunnel.primary.busy.store(true, Ordering::SeqCst);
-                        let _trial = Trial(&controller.tunnel.primary);
+                        let generation = controller
+                            .tunnel
+                            .primary()
+                            .generation
+                            .load(Ordering::SeqCst);
+                        controller
+                            .tunnel
+                            .primary()
+                            .busy
+                            .store(true, Ordering::SeqCst);
+                        let _trial = Trial(&controller.tunnel.primary());
                         let https = saved.https_configured();
                         let running =
                             frp_tunnel::start(&controller, &settings, saved, https).await?;
@@ -351,8 +358,12 @@ impl HarnessController {
                             )
                             .await?;
                         anyhow::ensure!(
-                            controller.tunnel.running.load(Ordering::SeqCst)
-                                && controller.tunnel.primary.generation.load(Ordering::SeqCst)
+                            controller.tunnel.is_running()
+                                && controller
+                                    .tunnel
+                                    .primary()
+                                    .generation
+                                    .load(Ordering::SeqCst)
                                     == generation,
                             "远程配置已变化"
                         );
@@ -367,7 +378,7 @@ impl HarnessController {
         let nonce = uuid::Uuid::new_v4().simple().to_string();
         *self
             .tunnel
-            .primary
+            .primary()
             .probe
             .write()
             .unwrap_or_else(|e| e.into_inner()) = Some(Probe {
@@ -431,7 +442,7 @@ impl HarnessController {
         action: &str,
         payload: Value,
     ) -> anyhow::Result<Value> {
-        let _operation = self.tunnel.primary.try_operation()?;
+        let _operation = self.tunnel.primary().try_operation()?;
         if action == "saveFrp" {
             let saved = frp_tunnel::Saved::from_payload(&self.state_dir, payload)?;
             saved.store(&self.state_dir, false)?;
@@ -446,39 +457,38 @@ impl HarnessController {
             .load()?
             .remote_access;
         if apply && !settings.enabled {
-            let _live = self.tunnel.live.lock().await;
+            let _live = self.tunnel.lock_live().await;
             anyhow::ensure!(
-                !self.tunnel.running.load(Ordering::SeqCst),
+                !self.tunnel.is_running(),
                 "远程服务尚未完成停止，请稍后保存主入口选择"
             );
             self.tunnel
-                .primary
+                .primary()
                 .save_stopped(&self.state_dir, provider)?;
             return Ok(
                 json!({"status":"ok","message":"主链路选择已保存，启用远程会话网页后验证并启动。"}),
             );
         }
         anyhow::ensure!(
-            settings.enabled && self.tunnel.running.load(Ordering::SeqCst),
+            settings.enabled && self.tunnel.is_running(),
             "请先启用远程会话网页"
         );
-        let original = self.tunnel.primary.provider();
-        let generation = self.tunnel.primary.generation.load(Ordering::SeqCst);
-        self.tunnel.primary.busy.store(true, Ordering::SeqCst);
-        let _trial = Trial(&self.tunnel.primary);
+        let original = self.tunnel.primary().provider();
+        let generation = self.tunnel.primary().generation.load(Ordering::SeqCst);
+        self.tunnel.primary().busy.store(true, Ordering::SeqCst);
+        let _trial = Trial(&self.tunnel.primary());
         *self
             .tunnel
-            .primary
+            .primary()
             .last_error
             .write()
             .unwrap_or_else(|e| e.into_inner()) = None;
         let result = self
             .run_primary_trial(provider, apply, original, generation, &settings)
             .await;
-        if original == Provider::Frp && self.tunnel.primary.provider() == Provider::Frp {
+        if original == Provider::Frp && self.tunnel.primary().provider() == Provider::Frp {
             self.tunnel
-                .live
-                .lock()
+                .lock_live()
                 .await
                 .zrok
                 .reconcile(false, &super::zrok_target(&settings))
@@ -486,7 +496,7 @@ impl HarnessController {
         }
         if let Err(error) = &result {
             if original == Provider::Frp && provider == Provider::Frp {
-                let mut live = self.tunnel.live.lock().await;
+                let mut live = self.tunnel.lock_live().await;
                 if live.frp.is_none() && live.frp_start.is_none() {
                     live.frp_error = Some(error.to_string());
                     live.frp_retry_at = now_ms() + 30_000;
@@ -494,7 +504,7 @@ impl HarnessController {
             }
             *self
                 .tunnel
-                .primary
+                .primary()
                 .last_error
                 .write()
                 .unwrap_or_else(|e| e.into_inner()) = Some(error.to_string());
@@ -517,7 +527,7 @@ impl HarnessController {
                 let saved = frp_tunnel::Saved::load(&self.state_dir, false)?;
                 saved.config.validate()?;
                 let https = saved.https_configured();
-                let mut live = self.tunnel.live.lock().await;
+                let mut live = self.tunnel.lock_live().await;
                 let reused_id = if let Some(running) = live.frp.as_mut() {
                     if running.saved == saved && running.alive() {
                         Some(running.id.clone())
@@ -545,7 +555,7 @@ impl HarnessController {
                 }
             }
             Provider::Zrok => {
-                let mut live = self.tunnel.live.lock().await;
+                let mut live = self.tunnel.lock_live().await;
                 let origin = live
                     .zrok
                     .start_for_primary(&super::zrok_target(settings))
@@ -558,15 +568,15 @@ impl HarnessController {
         };
         self.probe_entry(&origin, ingress).await?;
         anyhow::ensure!(
-            self.tunnel.running.load(Ordering::SeqCst)
-                && self.tunnel.primary.generation.load(Ordering::SeqCst) == generation,
+            self.tunnel.is_running()
+                && self.tunnel.primary().generation.load(Ordering::SeqCst) == generation,
             "验证期间远程配置已变化，未应用切换"
         );
         if (apply && provider != original) || replaced_active_frp {
-            let mut live = self.tunnel.live.lock().await;
+            let mut live = self.tunnel.lock_live().await;
             anyhow::ensure!(
-                self.tunnel.running.load(Ordering::SeqCst)
-                    && self.tunnel.primary.generation.load(Ordering::SeqCst) == generation,
+                self.tunnel.is_running()
+                    && self.tunnel.primary().generation.load(Ordering::SeqCst) == generation,
                 "远程配置已变化，未应用切换"
             );
             match provider {
@@ -580,7 +590,7 @@ impl HarnessController {
                 ),
             }
             self.tunnel
-                .primary
+                .primary()
                 .commit(&self.state_dir, provider, candidate.as_ref())?;
             match provider {
                 Provider::Frp => {
@@ -676,10 +686,10 @@ mod tests {
         let controller =
             HarnessController::with_test_backend(Arc::new(Bridge), directory.path().into())
                 .unwrap();
-        controller.tunnel.running.store(true, Ordering::SeqCst);
+        controller.tunnel.set_running(true);
         controller
             .tunnel
-            .primary
+            .primary()
             .selection
             .write()
             .unwrap()
@@ -688,7 +698,7 @@ mod tests {
             enabled: true,
             ..Default::default()
         };
-        let mut live = controller.tunnel.live.lock().await;
+        let mut live = controller.tunnel.lock_live().await;
         live.frp_retry_at = u64::MAX;
         controller.reconcile_primary(&mut live, &settings).await;
         assert_eq!(live.ngrok.status()["configured"], true);
@@ -698,20 +708,24 @@ mod tests {
         controller.reconcile_primary(&mut live, &settings).await;
         assert_eq!(live.ngrok.status()["state"], "starting");
 
-        controller.tunnel.primary.busy.store(true, Ordering::SeqCst);
+        controller
+            .tunnel
+            .primary()
+            .busy
+            .store(true, Ordering::SeqCst);
         settings.ngrok_enabled = false;
         controller.reconcile_primary(&mut live, &settings).await;
         assert_eq!(live.ngrok.status()["state"], "stopped");
         assert!(
             controller
                 .tunnel
-                .channels
+                .channels()
                 .secondary
                 .read()
                 .unwrap()
                 .is_none()
         );
-        assert_eq!(controller.tunnel.primary.provider(), Provider::Frp);
+        assert_eq!(controller.tunnel.primary().provider(), Provider::Frp);
         assert_eq!(std::fs::read(token_path).unwrap(), token_config);
     }
 
@@ -721,9 +735,10 @@ mod tests {
         let controller =
             HarnessController::with_test_backend(Arc::new(Bridge), directory.path().into())
                 .unwrap();
-        *controller.tunnel.public_origin.write().unwrap() =
-            Some("https://existing.shares.zrok.io".into());
-        *controller.tunnel.primary.probe.write().unwrap() = Some(Probe {
+        controller
+            .tunnel
+            .set_public_origin_for_test(Some("https://existing.shares.zrok.io".into()));
+        *controller.tunnel.primary().probe.write().unwrap() = Some(Probe {
             origin: "http://trial.example.com:39400".into(),
             nonce: "unique-probe".into(),
             ingress: Some("trial".into()),
@@ -792,8 +807,8 @@ mod tests {
                 .status(),
             200
         );
-        assert_eq!(controller.tunnel.primary.provider(), Provider::Zrok);
-        *controller.tunnel.primary.probe.write().unwrap() = None;
+        assert_eq!(controller.tunnel.primary().provider(), Provider::Zrok);
+        *controller.tunnel.primary().probe.write().unwrap() = None;
         assert_eq!(
             client
                 .get(format!("{url}/api/entry-check?challenge=unique-probe"))
@@ -814,12 +829,12 @@ mod tests {
         let controller =
             HarnessController::with_test_backend(Arc::new(Bridge), directory.path().into())
                 .unwrap();
-        *controller.tunnel.primary.selection.write().unwrap() = Selection {
+        *controller.tunnel.primary().selection.write().unwrap() = Selection {
             provider: Provider::Frp,
             origin: Some("https://entry.example.com:39399".into()),
             ingress: Some("verified".into()),
         };
-        *controller.tunnel.channels.secondary.write().unwrap() =
+        *controller.tunnel.channels().secondary.write().unwrap() =
             Some("https://second.ngrok-free.app".into());
         let (plain, plain_task) = server(controller.clone(), None).await;
         let (verified, verified_task) = server(controller.clone(), Some("verified")).await;
@@ -989,7 +1004,7 @@ mod tests {
         active.store(directory.path(), true).unwrap();
         active.store(directory.path(), false).unwrap();
         {
-            let live = controller.tunnel.live.lock().await;
+            let live = controller.tunnel.lock_live().await;
             assert_eq!(
                 controller.primary_status(&live)["frp"]["configMatchesActive"],
                 true
@@ -999,7 +1014,7 @@ mod tests {
         changed.config.remote_port = 39401;
         changed.config.public_origin = "http://entry.example.com:39401".into();
         changed.store(directory.path(), false).unwrap();
-        let live = controller.tunnel.live.lock().await;
+        let live = controller.tunnel.lock_live().await;
         assert_eq!(
             controller.primary_status(&live)["frp"]["configMatchesActive"],
             false
@@ -1017,14 +1032,14 @@ mod tests {
             enabled: true,
             ..Default::default()
         });
-        controller.tunnel.running.store(true, Ordering::SeqCst);
+        controller.tunnel.set_running(true);
         let origin = "http://entry.example.com:39399";
-        *controller.tunnel.primary.selection.write().unwrap() = Selection {
+        *controller.tunnel.primary().selection.write().unwrap() = Selection {
             provider: Provider::Frp,
             origin: Some(origin.into()),
             ingress: Some("verified-http".into()),
         };
-        *controller.tunnel.channels.secondary.write().unwrap() =
+        *controller.tunnel.channels().secondary.write().unwrap() =
             Some("https://second.ngrok-free.app".into());
         let (url, task) = server(controller.clone(), Some("verified-http")).await;
         let (plain, plain_task) = server(controller.clone(), None).await;
@@ -1064,7 +1079,7 @@ mod tests {
         assert!(cookie.contains("SameSite=Strict"));
         assert!(!cookie.contains("; Secure"));
         assert_eq!(
-            controller.auth.state.lock().await.devices[0]
+            controller.auth.lock_state().await.devices[0]
                 .public_origin
                 .as_deref(),
             Some(origin)
@@ -1087,12 +1102,7 @@ mod tests {
         image::RgbaImage::from_pixel(64, 48, image::Rgba([40, 120, 200, 255]))
             .save(&image_path)
             .unwrap();
-        let image_id = controller
-            .workspace
-            .images
-            .write()
-            .unwrap()
-            .register(image_path);
+        let image_id = controller.workspace.register_image_for_test(image_path);
         let mut image_etag = None;
         for suffix in ["", "/thumbnail"] {
             let media_url = format!("{url}/api/images/{image_id}{suffix}");

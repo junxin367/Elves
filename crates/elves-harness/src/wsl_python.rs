@@ -955,10 +955,7 @@ mod tests {
     }
 
     fn is_wsl_python_bootstrap_arg(code: &str, dash_c_pos: usize, arg_expr: &str) -> bool {
-        let compact: String = arg_expr
-            .chars()
-            .filter(|ch| !ch.is_whitespace())
-            .collect();
+        let compact: String = arg_expr.chars().filter(|ch| !ch.is_whitespace()).collect();
         if is_trusted_bootstrap_expr(&compact) {
             return true;
         }
@@ -1436,7 +1433,11 @@ fn bad_inline_untrusted_bootstrap() {
             8,
             "应精准捕获全部 8 处绕过 wsl_python 的直接 python -c 调用，实际：{violations:#?}"
         );
-        assert!(violations.iter().all(|v| v.rs_file.ends_with("forbidden.rs")));
+        assert!(
+            violations
+                .iter()
+                .all(|v| v.rs_file.ends_with("forbidden.rs"))
+        );
         assert!(violations.iter().any(|v| v.arg_expr == "SCRIPT"));
         assert!(violations.iter().any(|v| v.arg_expr.contains("import sys")));
         assert!(violations.iter().any(|v| v.arg_expr == "INLINE_SCRIPT"));

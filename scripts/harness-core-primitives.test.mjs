@@ -813,11 +813,11 @@ test("composer-rules.js：resolveEffectiveSessionSendMode 与 core/action-guards
 });
 
 // ---------------------------------------------------------------------------
-// 4. core/state.js 响应式 coreStateStore 与全部 7 个旧 setter 实时同步契约
+// 4. core/state.js 响应式 coreStateStore 单一真相源（无同名 export let 双写）
 // ---------------------------------------------------------------------------
 
-test("core/state.js：全部 7 个旧 setter 实时同步 coreStateStore 且严格递增 getCoreStateRevision", async () => {
-  // 通过 harness-esm-loader.mjs 加载真实 core/state.js + core/store.js，验证 7 个旧 setter 实时镜像、
+test("core/state.js：全部 setter 仅写入 coreStateStore、读取函数与 Store 单源一致且严格递增 getCoreStateRevision", async () => {
+  // 通过 harness-esm-loader.mjs 加载真实 core/state.js + core/store.js，验证无同名模块变量副本、
   // 单调 revision 递增、选择订阅与批处理契约。
   await withHarnessMocks(
     {
@@ -825,12 +825,19 @@ test("core/state.js：全部 7 个旧 setter 实时同步 coreStateStore 且严�
     },
     async loader => {
       const stateMod = await loader.importModule("core/state.js");
+      // ARCH-R09 硬门禁：core/state.js 不再导出任何与 coreStateStore 同名的模块级 export let 副本
+      for (const retiredExport of [
+        "sidebar", "connected", "transportConnected", "busy",
+        "stopping", "pageLeaving", "nativeConnectionVersion"
+      ]) {
+        assert.equal(retiredExport in stateMod, false, `core/state.js 不得再保留与 Store 同名的导出变量 ${retiredExport}`);
+      }
       assert.equal(stateMod.getCoreStateRevision(), 0);
       assert.equal(Object.isFrozen(stateMod.getCoreState()), true);
-      assert.equal(stateMod.getCoreState().connected, false);
-      assert.equal(stateMod.getCoreState().transportConnected, null);
+      assert.equal(stateMod.getConnected(), false);
+      assert.equal(stateMod.getTransportConnected(), null);
       assert.equal(stateMod.getCoreState().activeRoute, "sessions");
-      assert.equal(stateMod.getCoreState().sidebar, null);
+      assert.equal(stateMod.getSidebar(), null);
 
       const allEvents = [];
       const routeHits = [];
@@ -842,7 +849,7 @@ test("core/state.js：全部 7 个旧 setter 实时同步 coreStateStore 且严�
         (next, prev, ctx) => routeHits.push({ next, prev, rev: ctx.revision })
       );
 
-      // 1) 逐一验证全部 7 个旧 setter 实时写入 coreStateStore 并递增 revision
+      // 1) 逐一验证全部 7 个 setter 写入 coreStateStore 并递增 revision
       let rev = stateMod.getCoreStateRevision();
 
       // (1) setSession：同时兼容 session.device.readOnly 与 session.readOnly
@@ -861,14 +868,14 @@ test("core/state.js：全部 7 个旧 setter 实时同步 coreStateStore 且严�
       const sidebarSnap = { projects: [{ id: "p-1", name: "Elves" }], threads: [] };
       stateMod.setSidebar(sidebarSnap);
       assert.equal(stateMod.getCoreStateRevision(), ++rev, "setSidebar 必须实时同步并递增 revision");
-      assert.equal(stateMod.sidebar, sidebarSnap);
+      assert.equal(stateMod.getSidebar(), sidebarSnap);
       assert.equal(stateMod.getCoreState().sidebar, sidebarSnap);
       assert.equal(allEvents.at(-1)?.ctx.meta, "setSidebar");
 
       // (3) setConnected
       stateMod.setConnected(true);
       assert.equal(stateMod.getCoreStateRevision(), ++rev, "setConnected 必须实时同步并递增 revision");
-      assert.equal(stateMod.connected, true);
+      assert.equal(stateMod.getConnected(), true);
       assert.equal(stateMod.getCoreState().connected, true);
       assert.equal(allEvents.at(-1)?.ctx.meta, "setConnected");
 
@@ -879,28 +886,28 @@ test("core/state.js：全部 7 个旧 setter 实时同步 coreStateStore 且严�
       // (4) setBusy
       stateMod.setBusy(true);
       assert.equal(stateMod.getCoreStateRevision(), ++rev, "setBusy 必须实时同步并递增 revision");
-      assert.equal(stateMod.busy, true);
+      assert.equal(stateMod.getBusy(), true);
       assert.equal(stateMod.getCoreState().busy, true);
       assert.equal(allEvents.at(-1)?.ctx.meta, "setBusy");
 
       // (5) setNativeConnectionVersion
       stateMod.setNativeConnectionVersion(7);
       assert.equal(stateMod.getCoreStateRevision(), ++rev, "setNativeConnectionVersion 必须实时同步并递增 revision");
-      assert.equal(stateMod.nativeConnectionVersion, 7);
+      assert.equal(stateMod.getNativeConnectionVersion(), 7);
       assert.equal(stateMod.getCoreState().nativeConnectionVersion, 7);
       assert.equal(allEvents.at(-1)?.ctx.meta, "setNativeConnectionVersion");
 
       // (6) setPageLeaving
       stateMod.setPageLeaving(true);
       assert.equal(stateMod.getCoreStateRevision(), ++rev, "setPageLeaving 必须实时同步并递增 revision");
-      assert.equal(stateMod.pageLeaving, true);
+      assert.equal(stateMod.getPageLeaving(), true);
       assert.equal(stateMod.getCoreState().pageLeaving, true);
       assert.equal(allEvents.at(-1)?.ctx.meta, "setPageLeaving");
 
       // (7) setStopping
       stateMod.setStopping(true);
       assert.equal(stateMod.getCoreStateRevision(), ++rev, "setStopping 必须实时同步并递增 revision");
-      assert.equal(stateMod.stopping, true);
+      assert.equal(stateMod.getStopping(), true);
       assert.equal(stateMod.getCoreState().stopping, true);
       assert.equal(allEvents.at(-1)?.ctx.meta, "setStopping");
 
@@ -910,14 +917,14 @@ test("core/state.js：全部 7 个旧 setter 实时同步 coreStateStore 且严�
       stateMod.setStopping(false);
       rev = stateMod.getCoreStateRevision();
 
-      // 2) setTransportConnected 直接实时同步至 coreStateStore
+      // 2) setTransportConnected 直接写入 coreStateStore
       assert.equal(stateMod.setTransportConnected(true), true);
-      assert.equal(stateMod.transportConnected, true);
+      assert.equal(stateMod.getTransportConnected(), true);
       assert.equal(stateMod.getCoreState().transportConnected, true);
       assert.equal(stateMod.getCoreStateRevision(), rev + 1);
       assert.equal(routeHits.length, 0, "更新传输层在线态不应误触发 activeRoute 选择器");
 
-      // 3) updateConnectionState 在单事务内合并更新连接态、版本与模块级导出变量
+      // 3) updateConnectionState 与直接 coreStateStore.patchState 均直接反映到读取函数（单一真相源证明）
       assert.equal(
         stateMod.updateConnectionState({
           connected: false,
@@ -928,12 +935,17 @@ test("core/state.js：全部 7 个旧 setter 实时同步 coreStateStore 且严�
         }, "ws-reconnecting"),
         true
       );
-      assert.equal(stateMod.connected, false, "updateConnectionState 必须反向同步既有模块级 connected 导出");
-      assert.equal(stateMod.nativeConnectionVersion, 9);
+      assert.equal(stateMod.getConnected(), false, "updateConnectionState 写入后 getConnected() 必须立即可见");
+      assert.equal(stateMod.getNativeConnectionVersion(), 9);
       assert.equal(stateMod.getCoreState().connected, false);
       assert.equal(stateMod.getCoreState().serverVersion, "0.26.4");
       assert.equal(stateMod.getCoreState().appVersion, "0.26.4-web");
       assert.equal(allEvents.at(-1)?.ctx.meta, "ws-reconnecting");
+
+      stateMod.coreStateStore.patchState({ connected: true, busy: true }, "direct-store-patch");
+      assert.equal(stateMod.getConnected(), true, "直接写 coreStateStore 后 getConnected() 必须实时返回最新值");
+      assert.equal(stateMod.getBusy(), true, "直接写 coreStateStore 后 getBusy() 必须实时返回最新值");
+      stateMod.coreStateStore.patchState({ connected: false, busy: false }, "direct-store-restore");
 
       // 4) setSession + syncCoreStateStore 合并路由与可见性
       stateMod.setSession({ device: { id: "dev-store-1" }, readOnly: true });
@@ -964,10 +976,10 @@ test("core/state.js：全部 7 个旧 setter 实时同步 coreStateStore 且严�
       // 6) resetCoreStateStore 恢复初始化基线快照并归零基础标志
       assert.equal(stateMod.resetCoreStateStore("logout"), true);
       assert.equal(stateMod.session, null);
-      assert.equal(stateMod.sidebar, null);
-      assert.equal(stateMod.connected, false);
-      assert.equal(stateMod.transportConnected, null);
-      assert.equal(stateMod.busy, false);
+      assert.equal(stateMod.getSidebar(), null);
+      assert.equal(stateMod.getConnected(), false);
+      assert.equal(stateMod.getTransportConnected(), null);
+      assert.equal(stateMod.getBusy(), false);
       assert.equal(stateMod.getCoreState().activeRoute, "sessions");
       assert.equal(stateMod.getCoreState().deviceId, "");
       assert.equal(stateMod.getCoreState().readOnly, false);
@@ -1141,12 +1153,12 @@ test("UI-010 真实模块集成：额度受限 + 排队消息 / 队列暂停 / �
         })
       },
       "core/state.js": {
-        busy: false,
-        connected: true,
-        nativeConnectionVersion: 1,
-        pageLeaving: false,
+        getBusy: () => false,
+        getConnected: () => true,
+        getNativeConnectionVersion: () => 1,
+        getPageLeaving: () => false,
         session: { device: { id: "dev-ui-010" }, readOnly: false, capabilities: { scheduledMessages: true, sessionSendMode: true } },
-        stopping: false
+        getStopping: () => false
       },
       "core/stores.js": { recoveryStore: { put: async () => {}, remove: async () => {} } },
       "core/util.js": { randomId: () => "id-1" },
@@ -1367,9 +1379,9 @@ test("UI-010 真实模块集成：session-send-controller.js 与 session-aux-con
       "core/lazy-page.js": { loadDeferredModule: async () => ({}) },
       "core/pane-registry.js": { readMainSessionState: () => ({ selectionToken: "tok-side" }) },
       "core/state.js": {
-        connected: true,
-        nativeConnectionVersion: 1,
-        pageLeaving: false,
+        getConnected: () => true,
+        getNativeConnectionVersion: () => 1,
+        getPageLeaving: () => false,
         session: {
           device: { id: "dev-side-ui010" },
           readOnly: false,
@@ -1875,10 +1887,10 @@ test("UI-010 四入口单源一致回归：session-menu-controller / scheduled-m
         })
       },
       "core/state.js": {
-        busy: false,
-        connected: true,
-        nativeConnectionVersion: 1,
-        pageLeaving: false,
+        getBusy: () => false,
+        getConnected: () => true,
+        getNativeConnectionVersion: () => 1,
+        getPageLeaving: () => false,
         session: {
           device: { id: "dev-four-entry" },
           readOnly: false,
@@ -1890,7 +1902,7 @@ test("UI-010 四入口单源一致回归：session-menu-controller / scheduled-m
             compact: true
           }
         },
-        stopping: false
+        getStopping: () => false
       },
       "core/stores.js": { recoveryStore: { put: async () => {}, remove: async () => {} } },
       "core/util.js": { randomId: () => "rand-four-entry" },
@@ -2675,10 +2687,10 @@ test("[P1-2] 真实 composer.js + scheduled-message.js + instances.js + capabili
         readMainSessionState: () => mainSessionState
       },
       "core/state.js": {
-        busy: false,
-        connected: true,
-        nativeConnectionVersion: 1,
-        pageLeaving: false,
+        getBusy: () => false,
+        getConnected: () => true,
+        getNativeConnectionVersion: () => 1,
+        getPageLeaving: () => false,
         session: {
           device: { id: "dev-p1-2" },
           readOnly: false,
@@ -2690,9 +2702,9 @@ test("[P1-2] 真实 composer.js + scheduled-message.js + instances.js + capabili
             sessionSendMode: true
           }
         },
-        sidebar: null,
-        stopping: false,
-        transportConnected: true
+        getSidebar: () => null,
+        getStopping: () => false,
+        getTransportConnected: () => true
       },
       "core/stores.js": { recoveryStore: { put: async () => {}, remove: async () => {} } },
       "core/util.js": { randomId: () => "rand-p1-2" },
@@ -2863,19 +2875,19 @@ test("[P1-2] 真实 composer.js + scheduled-message.js + instances.js + capabili
         readMainSessionState: () => fallbackSessionState
       },
       "core/state.js": {
-        busy: false,
-        connected: true,
-        nativeConnectionVersion: 1,
-        pageLeaving: false,
+        getBusy: () => false,
+        getConnected: () => true,
+        getNativeConnectionVersion: () => 1,
+        getPageLeaving: () => false,
         session: {
           device: { id: "dev-p1-2-fb" },
           readOnly: false,
           serviceConnected: true,
           capabilities: { claudeSessions: true, antigravitySessions: true, scheduledMessages: true }
         },
-        sidebar: null,
-        stopping: false,
-        transportConnected: true
+        getSidebar: () => null,
+        getStopping: () => false,
+        getTransportConnected: () => true
       },
       "core/stores.js": { recoveryStore: { put: async () => {}, remove: async () => {} } },
       "core/util.js": { randomId: () => "rand-p1-2-fb" },
@@ -3033,16 +3045,16 @@ test("[P2-5] UI-010 四入口 instanceEnabled 三态边界（undefined/null/true
         })
       },
       "core/state.js": {
-        busy: false,
-        connected: true,
-        nativeConnectionVersion: 1,
-        pageLeaving: false,
+        getBusy: () => false,
+        getConnected: () => true,
+        getNativeConnectionVersion: () => 1,
+        getPageLeaving: () => false,
         session: {
           device: { id: "dev-tristate" },
           readOnly: false,
           capabilities: { scheduledMessages: true, sessionSendMode: true, goalComposer: true, localFileInput: true, compact: true }
         },
-        stopping: false
+        getStopping: () => false
       },
       "core/stores.js": { recoveryStore: { put: async () => {}, remove: async () => {} } },
       "core/util.js": { randomId: () => "rand-tristate" },
@@ -3430,7 +3442,7 @@ test("[P2-5] UI-010 四入口 instanceEnabled 三态边界（undefined/null/true
       "core/actions.js": { loadModels: async () => [] },
       "core/overlay-coordinator.js": { registerOverlay: () => () => {} },
       "core/pane-registry.js": { canPaneTakeFocus: () => true, setFocusedConversationPane() {} },
-      "core/state.js": { connected: true, pageLeaving: false, session: { device: { id: "dev-wire" }, capabilities: {} }, sidebar: null },
+      "core/state.js": { getConnected: () => true, getPageLeaving: () => false, session: { device: { id: "dev-wire" }, capabilities: {} }, getSidebar: () => null },
       "core/util.js": { randomId: () => "rand-wire" },
       "ui/button.js": { createButton: ({ label = "", className = "" } = {}) => makeRichEl("button", className, label) },
       "ui/clipboard.js": { copyRichContent: async () => true, copyText: async () => true },
@@ -3695,32 +3707,32 @@ test("[P2-6] core/state.js：遗留 harness-source/VM 夹具已永久删除，7 
         assert.equal(afterSessionSnap.appVersion, "0.26.9-web");
 
         assert.equal(stateMod.setSidebar(nextSidebar), nextSidebar);
-        assert.equal(stateMod.sidebar, nextSidebar);
+        assert.equal(stateMod.getSidebar(), nextSidebar);
         assert.equal(stateMod.getCoreStateRevision(), startRev + 2);
         assert.deepEqual(stateMod.getCoreState().sidebar, nextSidebar);
 
         assert.equal(stateMod.setConnected(true), true);
-        assert.equal(stateMod.connected, true);
+        assert.equal(stateMod.getConnected(), true);
         assert.equal(stateMod.getCoreStateRevision(), startRev + 3);
         assert.equal(stateMod.getCoreState().connected, true);
 
         assert.equal(stateMod.setBusy(true), true);
-        assert.equal(stateMod.busy, true);
+        assert.equal(stateMod.getBusy(), true);
         assert.equal(stateMod.getCoreStateRevision(), startRev + 4);
         assert.equal(stateMod.getCoreState().busy, true);
 
         assert.equal(stateMod.setNativeConnectionVersion(42), 42);
-        assert.equal(stateMod.nativeConnectionVersion, 42);
+        assert.equal(stateMod.getNativeConnectionVersion(), 42);
         assert.equal(stateMod.getCoreStateRevision(), startRev + 5);
         assert.equal(stateMod.getCoreState().nativeConnectionVersion, 42);
 
         assert.equal(stateMod.setPageLeaving(true), true);
-        assert.equal(stateMod.pageLeaving, true);
+        assert.equal(stateMod.getPageLeaving(), true);
         assert.equal(stateMod.getCoreStateRevision(), startRev + 6);
         assert.equal(stateMod.getCoreState().pageLeaving, true);
 
         assert.equal(stateMod.setStopping(true), true);
-        assert.equal(stateMod.stopping, true);
+        assert.equal(stateMod.getStopping(), true);
         assert.equal(stateMod.getCoreStateRevision(), startRev + 7);
         assert.equal(stateMod.getCoreState().stopping, true);
 
@@ -3737,12 +3749,12 @@ test("[P2-6] core/state.js：遗留 harness-source/VM 夹具已永久删除，7 
         assert.equal(snap.readOnly, stateMod.session.device.readOnly);
         assert.equal(snap.serverVersion, stateMod.session.serverVersion);
         assert.equal(snap.appVersion, stateMod.session.appVersion);
-        assert.deepEqual(snap.sidebar, stateMod.sidebar);
-        assert.equal(snap.connected, stateMod.connected);
-        assert.equal(snap.busy, stateMod.busy);
-        assert.equal(snap.nativeConnectionVersion, stateMod.nativeConnectionVersion);
-        assert.equal(snap.pageLeaving, stateMod.pageLeaving);
-        assert.equal(snap.stopping, stateMod.stopping);
+        assert.deepEqual(snap.sidebar, stateMod.getSidebar());
+        assert.equal(snap.connected, stateMod.getConnected());
+        assert.equal(snap.busy, stateMod.getBusy());
+        assert.equal(snap.nativeConnectionVersion, stateMod.getNativeConnectionVersion());
+        assert.equal(snap.pageLeaving, stateMod.getPageLeaving());
+        assert.equal(snap.stopping, stateMod.getStopping());
       } finally {
         unsub();
       }
@@ -3754,7 +3766,7 @@ test("[P2-6] core/state.js：遗留 harness-source/VM 夹具已永久删除，7 
 test("[R2-Rust P2-3] features/sidebar/list-state.js：normalizeTurnOutcome 限流识别与余额/账单排除词与后端完全对称", async () => {
   await withHarnessMocks(
     {
-      "core/state.js": { sidebar: null, session: null, connected: true, transportConnected: true },
+      "core/state.js": { getSidebar: () => null, session: null, getConnected: () => true, getTransportConnected: () => true },
       "features/session/capabilities.js": { antigravityThreadId: () => false, claudeThreadId: () => false },
       "session-status.js": { sessionAttentionState: () => "idle", sessionScheduledLabel: () => "", sessionWaitingLabel: () => "" }
     },
@@ -3835,7 +3847,7 @@ test("[Fix Wave 3 · StructFix-2] 跨语言防漂移契约：list-state.js 与 s
 
   await withHarnessMocks(
     {
-      "core/state.js": { sidebar: null, session: null, connected: true, transportConnected: true },
+      "core/state.js": { getSidebar: () => null, session: null, getConnected: () => true, getTransportConnected: () => true },
       "features/session/capabilities.js": { antigravityThreadId: () => false, claudeThreadId: () => false },
       "session-status.js": { sessionAttentionState: () => "idle", sessionScheduledLabel: () => "", sessionWaitingLabel: () => "" }
     },
@@ -4101,7 +4113,7 @@ test("[R1-P0] related.js：collectStyleSheetCssText 递归展开 @import / @laye
         getMainPaneRef: () => null,
         readMainSessionState: () => ({ selectedId: "t1", thread: null, creating: false, selectionVersion: 1 })
       },
-      "core/state.js": { connected: true, pageLeaving: false, session: null, sidebar: null },
+      "core/state.js": { getConnected: () => true, getPageLeaving: () => false, session: null, getSidebar: () => null },
       "core/stores.js": { readCache: { remove: async () => {} }, transcriptCache: { remove: noop } },
       "core/util.js": { randomId: () => "id-1" },
       "features/api.js": { api: async () => ({}), operationErrorState: () => "failed", receiptResultState: () => "ok" },

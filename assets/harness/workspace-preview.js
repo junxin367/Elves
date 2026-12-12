@@ -1,7 +1,6 @@
 import { activateRemoteChannels, clearRemoteChannels, requestRemote } from "./channels.js";
 import { safeInlineImageSource, closeActiveMediaPreviews, fitMediaPreview, bindMediaPreviewDismiss, mediaPreviewContainsPoint, openVideoPreview } from "./attachments.js";
 import { desktopWindowBridge } from "./platform.js";
-import { mountWorkspacePreview } from "./session-tools.js";
 import { createButton } from "./ui/button.js";
 import { icon } from "./ui/icons.js";
 import { enableImagePreviewZoom } from "./ui/image-zoom.js";
@@ -237,7 +236,10 @@ function startPreviewPage() {
         workspaceChangesLive: session.capabilities?.workspaceChangesLive === true,
         cacheScope: JSON.stringify([session.device.id, session.device.createdAtMs ?? null]),
         readOnly: !!session.readOnly, ...(target.threadId ? { threadId: target.threadId } : { creating: true, projectId: target.projectId }) };
-      // 此页仅执行现有文件读取接口，不启动会话、轮询聊天、恢复输入回执或复制主窗口草稿。
+      // 此页仅执行现有文件读取接口，不启动会话、轮询聊天、恢复输入回执或复制主窗口草稿；
+      // 按需动态导入 session-tools.js，避免主工作区引用 openWorkspacePreviewWindow 时把工具面板静态拉进首屏（ARCH-R10）。
+      const { mountWorkspacePreview } = await import("./session-tools.js");
+      if (version !== generation || controller.signal.aborted) return;
       renderer = mountWorkspacePreview({ workspace: host, getContext: () => context, openImagePreview: previewImage,
         openVideoPreview: (trigger, source, poster, name, fileAccess = null) => openVideoPreview(trigger, source, poster, name, () => {}, fileAccess),
         onUnauthorized: () => showError("访问授权已失效，请在原会话窗口重新登录后重试。"),

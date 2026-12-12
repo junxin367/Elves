@@ -1,7 +1,7 @@
 // 侧栏列表状态：本地已读、未读角标计时、侧栏读取请求与折叠分组。
 
 import { normalizeBackgroundTasks } from "../../background-tasks.js";
-import { sidebar } from "../../core/state.js";
+import { getSidebar } from "../../core/state.js";
 import { antigravityThreadId, claudeThreadId } from "../session/capabilities.js";
 import { sessionAttentionState, sessionScheduledLabel, sessionWaitingLabel } from "../../session-status.js";
 
@@ -68,9 +68,9 @@ function forEachSidebarThread(value, callback) {
     for (const item of project.threads || []) callback(item);
 }
 function updateSidebarThread(id, callback) {
-  if (!sidebar || typeof id !== "string" || !id) return false;
+  if (!getSidebar() || typeof id !== "string" || !id) return false;
   let changed = false;
-  forEachSidebarThread(sidebar, item => {
+  forEachSidebarThread(getSidebar(), item => {
     if (item.id !== id) return;
     changed = callback(item) || changed;
   });
@@ -446,18 +446,18 @@ export function sidebarActiveQueueFromSnapshot(snapshot) {
     && head.submission?.status !== "outcome-unknown";
 }
 export function applySidebarThreadQueue(id, snapshot) {
-  if (!sidebar || typeof id !== "string" || !id || !Array.isArray(snapshot?.queuedMessages)) return false;
+  if (!getSidebar() || typeof id !== "string" || !id || !Array.isArray(snapshot?.queuedMessages)) return false;
   const nextActive = sidebarActiveQueueFromSnapshot(snapshot);
   const directChanged = updateSidebarThread(id, item => {
     const previous = item.hasActiveQueue === true;
     item.hasActiveQueue = nextActive;
     return previous !== nextActive;
   });
-  const parentId = sidebar.sideThreadParents?.[id];
+  const parentId = getSidebar().sideThreadParents?.[id];
   if (typeof parentId === "string" && parentId && parentId !== id) {
     if (nextActive) sidebarSideActiveQueues.set(id, true);
     else sidebarSideActiveQueues.delete(id);
-    const parentHasActiveQueue = Object.entries(sidebar.sideThreadParents || {})
+    const parentHasActiveQueue = Object.entries(getSidebar().sideThreadParents || {})
       .some(([sideId, ownerId]) => ownerId === parentId && sidebarSideActiveQueues.get(sideId) === true);
     const parentChanged = updateSidebarThread(parentId, item => {
       const previous = item.sideThreadAttention?.activeQueue === true;
@@ -534,7 +534,7 @@ export function sidebarRecentDateGroups(items, now = Date.now()) {
   // 空日期分组由 appendSection 跳过，但固定返回顺序，避免跨周、跨月时改变位置。
   return [...groups, history];
 }
-export function markSidebarThreadReadLocally(id, value = sidebar) {
+export function markSidebarThreadReadLocally(id, value = getSidebar()) {
   if (!value || typeof id !== "string" || !id) return false;
   let changed = false;
   const parents = new Set((value.unreadSideThreads || [])

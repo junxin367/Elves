@@ -56,7 +56,7 @@ impl MarkdownExportService {
         }
         let thread_id = normalize_session_id(&session.session_id);
         let result = (|| -> anyhow::Result<ExportResult> {
-            let db = Connection::open(db_path)?;
+            let db = crate::storage::open_readonly_sqlite(db_path)?;
             let record = match lookup_thread_record(&db, db_path, &thread_id)? {
                 ThreadLookup::Found(record) => record,
                 ThreadLookup::Missing => return Ok(failed(&thread_id, "未找到对应会话")),

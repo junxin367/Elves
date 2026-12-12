@@ -683,7 +683,7 @@ test("真实无头 Chromium 端到端验收（OPT-003 + OPT-010）：设置页 3
       const st = await import("/core/state.js");
       const ss = await import("/features/settings/shared-state.js");
       return {
-        connected: st.connected,
+        connected: st.getConnected(),
         session: st.session ? { readOnly: st.session.readOnly, caps: st.session.capabilities } : null,
         sharedReady: ss.sharedSettingsState.ready,
         sharedError: ss.sharedSettingsState.error,

@@ -356,15 +356,7 @@ impl ScheduledTasks {
     }
 
     pub(crate) async fn tick(self: &Arc<Self>, controller: &Arc<HarnessController>) {
-        if controller
-            .tunnel
-            .closing
-            .load(std::sync::atomic::Ordering::Acquire)
-            || !controller
-                .auth
-                .desktop_running
-                .load(std::sync::atomic::Ordering::Acquire)
-        {
+        if controller.tunnel.is_closing() || !controller.auth.is_desktop_running() {
             return;
         }
         let due = self.claim_due(super::now_ms()).await;
@@ -380,7 +372,7 @@ impl ScheduledTasks {
             let service = Arc::clone(self);
             let controller = Arc::clone(controller);
             tokio::spawn(async move {
-                let device = controller.auth.desktop_device.lock().await.clone();
+                let device = controller.auth.desktop_device_snapshot().await;
                 let Some(device) = device else {
                     service
                         .finish_error_with_thread(

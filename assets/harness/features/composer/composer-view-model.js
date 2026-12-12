@@ -9,7 +9,7 @@ import { formatReasoningEffortLabel } from "../../display-labels.js";
 import { isAndroidContainer } from "../../platform.js";
 import { loadModels } from "../../core/actions.js";
 import * as actionGuards from "../../core/action-guards.js";
-import { connected, pageLeaving, session } from "../../core/state.js";
+import { getConnected, getPageLeaving, session } from "../../core/state.js";
 import { element } from "../../ui/dom.js";
 import { icon } from "../../ui/icons.js";
 import { composerTooltips } from "../../ui/tooltip.js";
@@ -68,7 +68,7 @@ function hasBackgroundTasksNow(ctx) {
   const id = getThreadId();
   const t = activeThread();
   const paneOnline = typeof pane !== "undefined" && !pane.primaryMain && typeof backendConnected === "function"
-    ? backendConnected(activePaneBackend()) : connected;
+    ? backendConnected(activePaneBackend()) : getConnected();
   if (isCreating() || !paneOnline || !id || t?.id !== id) return false;
   if (typeof sessionMenu !== "undefined" && typeof sessionMenu?.hasBackgroundTasks === "function") {
     return sessionMenu.hasBackgroundTasks() === true;
@@ -434,7 +434,7 @@ export function deriveComposerSnapshot(ctx, prepared) {
   const sendAriaBusy = String(busySending || busyStopping || receiptSending);
 
   const paneOnline = typeof pane !== "undefined" && !pane.primaryMain && typeof backendConnected === "function"
-    ? backendConnected(backend) : connected;
+    ? backendConnected(backend) : getConnected();
   const paneCatalog = fixedThread && typeof readModelCatalogForInstance === "function"
     ? readModelCatalogForInstance(instanceId)
     : { models, defaults: modelDefaults, loadedAt: modelsLoadedAt, retryAt: 0, error: modelLoadError, promise: modelsPromise };
@@ -474,7 +474,7 @@ export function deriveComposerSnapshot(ctx, prepared) {
   const rawBlockedGuardSnapshot = {
     thread: t,
     threadId: id || null,
-    connected: Boolean(typeof paneOnline === "boolean" ? paneOnline : connected),
+    connected: Boolean(typeof paneOnline === "boolean" ? paneOnline : getConnected()),
     instanceEnabled: sessionTypeEnabled,
     readOnly: Boolean(readOnly),
     closed: Boolean(closed),
@@ -534,7 +534,7 @@ export function deriveComposerSnapshot(ctx, prepared) {
 
   // 用户要求主会话和侧边队列编辑时仍可选择后续模型；执行中选择不写进排队消息，后续新发送才应用。
   const modelBtnDisabled = !sessionTypeEnabled || readOnly || closed || deleting
-    || (editing && (busySending || busyStopping || hasPendingReceipt || !(typeof paneOnline === "boolean" ? paneOnline : connected)));
+    || (editing && (busySending || busyStopping || hasPendingReceipt || !(typeof paneOnline === "boolean" ? paneOnline : getConnected())));
   const backendSelectDisabled = !creating || readOnly || busySending || busyStopping || hasPendingReceipt;
 
   // 用户要求当前会话存在后台任务时，编辑区内所有提示文字（只读、压缩、目标及各实例运行/空闲提示）统一加上“后台任务执行中，”前缀。
@@ -555,7 +555,7 @@ export function deriveComposerSnapshot(ctx, prepared) {
         : "";
     return typeof deleting === "boolean" && deleting ? "此会话正在删除或待核对删除结果，可在侧栏菜单核对…"
       : (typeof promptReadOnly === "boolean" ? promptReadOnly : readOnly) ? threadReadOnlyMessage(t)
-      : !(typeof paneOnline === "boolean" ? paneOnline : connected) ? "连接已中断，可继续编辑草稿，恢复连接后发送…"
+      : !(typeof paneOnline === "boolean" ? paneOnline : getConnected()) ? "连接已中断，可继续编辑草稿，恢复连接后发送…"
       : compacting && !editing && !goalMode
         ? (queueOnly ? "继续输入，发送后会排队等待压缩完成…" : "可继续编辑草稿，压缩期间暂不能发送…")
       : goalMode && goalAllowed ? goalComposerPlaceholder
@@ -704,8 +704,8 @@ function applyComposerSnapshot(ctx, snap) {
       getOwnerScope(),
       snap.id || null,
       snap.blockedBy,
-      pageLeaving,
-      typeof snap.paneOnline === "boolean" ? snap.paneOnline : connected,
+      getPageLeaving(),
+      typeof snap.paneOnline === "boolean" ? snap.paneOnline : getConnected(),
       stream?.readyState
     ]);
     if (diagnosticState !== composerDiagnosticState) {

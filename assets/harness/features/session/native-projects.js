@@ -1,7 +1,7 @@
 // 原生“添加文件夹”只交付已登记的项目 ID；页面确认展示后才退役原生待处理选择。
 import { loadSidebar, showWelcome, startNewChat } from "../../core/actions.js";
 import { readMainSessionState } from "../../core/pane-registry.js";
-import { session, sidebar } from "../../core/state.js";
+import { session, getSidebar } from "../../core/state.js";
 import { notice } from "../../ui/notice.js";
 import { showConversationPage } from "../main-navigation.js";
 import { privateInputScope } from "./capabilities.js";
@@ -29,7 +29,7 @@ export function openPendingNativeProject() {
         await bridge.projectNavigation(pending.requestId);
         return;
       }
-      if (!sidebar?.projects?.some(project => project.id === pending.projectId)) {
+      if (!getSidebar()?.projects?.some(project => project.id === pending.projectId)) {
         throw new Error("所选文件夹尚未出现在项目列表，请刷新后重试。");
       }
       if (await showConversationPage() === false) return;

@@ -116,7 +116,7 @@ test("前端双层引导状态模型：live-ingest、history 合并、sent-displ
       },
       "core/state.js": {
         session: { device: { id: "dev-1" }, accessScope: "local" },
-        pageLeaving: false,
+        getPageLeaving: () => false,
       },
       "core/pane-registry.js": {
         dispatchToSubscribedPanes() {},

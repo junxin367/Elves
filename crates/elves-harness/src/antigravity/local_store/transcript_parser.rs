@@ -1,3 +1,5 @@
+use elves_protocol_types::{TurnMut, internal_keys::*};
+
 use super::*;
 
 /// 解析 Antigravity `transcript.jsonl` / `transcript_full.jsonl` 内容为 Elves 轮次。
@@ -381,16 +383,17 @@ impl<'a> TranscriptRowParser<'a> {
             if effective_ts > 0 {
                 user_item["sentAtMs"] = json!(effective_ts);
             }
-            self.turns.push(json!({
+            let mut turn = json!({
                 "id": format!("agy-local-turn-{step_index}"),
                 "status": "completed",
                 "createdAt": effective_ts,
                 "completedAt": effective_ts,
                 "turnStartedAtMs": effective_ts,
                 "turnCompletedAtMs": effective_ts,
-                "_nativeRequestTimestamps": true,
                 "items": [user_item],
-            }));
+            });
+            turn[KEY_NATIVE_REQUEST_TIMESTAMPS] = json!(true);
+            self.turns.push(turn);
         }
     }
 
@@ -444,10 +447,10 @@ impl<'a> TranscriptRowParser<'a> {
             "content": content,
         });
         if crate::antigravity::subagents::entry_content_truncated(entry) {
-            user_item["_agyContentTruncated"] = json!(true);
+            user_item[KEY_AGY_CONTENT_TRUNCATED] = json!(true);
         }
         if !external_media.is_empty() {
-            user_item["_agyExternalMedia"] = json!(external_media);
+            user_item[KEY_AGY_EXTERNAL_MEDIA] = json!(external_media);
         }
         if ts_ms > 0 {
             user_item["sentAtMs"] = json!(ts_ms);
@@ -464,11 +467,11 @@ impl<'a> TranscriptRowParser<'a> {
             "completedAt": ts_ms,
             "turnStartedAtMs": ts_ms,
             "turnCompletedAtMs": ts_ms,
-            "_nativeRequestTimestamps": true,
             "items": [user_item],
         });
+        turn[KEY_NATIVE_REQUEST_TIMESTAMPS] = json!(true);
         if let Some(real_step) = entry["step_index"].as_u64() {
-            turn["_agyForkMessageId"] = json!(format!("step-{real_step}"));
+            turn[KEY_AGY_FORK_MESSAGE_ID] = json!(format!("step-{real_step}"));
         }
         self.turns.push(turn);
         true
@@ -498,8 +501,15 @@ impl<'a> TranscriptRowParser<'a> {
             // 用户要求在发生处看见自动压缩：已有轮次时插在前后内容之间，不另起一轮或挪到最终回复后。
             if self.turns.is_empty() {
                 // 无用户气泡的原生系统会话，首个可见事件也按实际步骤显示。
-                self.turns.push(json!({"id":format!("agy-local-turn-{step_index}"),"status":"completed",
-                    "createdAt":ts_ms,"turnStartedAtMs":ts_ms,"_nativeRequestTimestamps":true,"items":[]}));
+                let mut turn = json!({
+                    "id": format!("agy-local-turn-{step_index}"),
+                    "status": "completed",
+                    "createdAt": ts_ms,
+                    "turnStartedAtMs": ts_ms,
+                    "items": []
+                });
+                turn[KEY_NATIVE_REQUEST_TIMESTAMPS] = json!(true);
+                self.turns.push(turn);
             }
             if let Some(items) = self
                 .turns
@@ -548,16 +558,17 @@ impl<'a> TranscriptRowParser<'a> {
             item["durationMs"] = json!(ms);
             item["compactionDurationSource"] = json!("native");
         }
-        self.turns.push(json!({
+        let mut turn = json!({
             "id": format!("agy-local-compact-turn-{step_index}"),
             "status": "completed",
             "createdAt": ts_ms,
             "completedAt": ts_ms,
             "turnStartedAtMs": ts_ms,
             "turnCompletedAtMs": ts_ms,
-            "_nativeRequestTimestamps": true,
             "items": [item],
-        }));
+        });
+        turn[KEY_NATIVE_REQUEST_TIMESTAMPS] = json!(true);
+        self.turns.push(turn);
         true
     }
 
@@ -596,16 +607,17 @@ impl<'a> TranscriptRowParser<'a> {
             .filter(|calls| !calls.is_empty());
 
         if self.turns.is_empty() {
-            self.turns.push(json!({
+            let mut turn = json!({
                 "id": format!("agy-local-turn-{step_index}"),
                 "status": if planner_canceled { "interrupted" } else { "completed" },
                 "createdAt": ts_ms,
                 "completedAt": ts_ms,
                 "turnStartedAtMs": ts_ms,
                 "turnCompletedAtMs": ts_ms,
-                "_nativeRequestTimestamps": true,
                 "items": [],
-            }));
+            });
+            turn[KEY_NATIVE_REQUEST_TIMESTAMPS] = json!(true);
+            self.turns.push(turn);
         }
         let turn_idx = self.turns.len() - 1;
         if let Some(step) = entry["step_index"].as_u64() {
@@ -624,7 +636,7 @@ impl<'a> TranscriptRowParser<'a> {
         // agy 1.5.28+ 按轮次 `session/fork` 使用 `step-<step_index>` 定位轮次终点，
         // 仅写入真实原生 `step_index`（绝不拿物理行号伪造）。
         if let Some(real_step) = entry["step_index"].as_u64() {
-            turn["_agyForkMessageId"] = json!(format!("step-{real_step}"));
+            turn[KEY_AGY_FORK_MESSAGE_ID] = json!(format!("step-{real_step}"));
         }
         // agy 1.5.22 起被取消/中断的 PLANNER_RESPONSE 会直接写入转录；
         // 还原为 `interrupted`，若后续同轮出现正常 `DONE` 的 PLANNER_RESPONSE 再恢复为 `completed`。
@@ -722,12 +734,13 @@ impl<'a> TranscriptRowParser<'a> {
             return false;
         }
         if self.turns.is_empty() {
-            self.turns.push(json!({
+            let mut turn = json!({
                 "id": format!("agy-local-turn-{step_index}"),
                 "status": "completed",
-                "_nativeRequestTimestamps": true,
                 "items": [],
-            }));
+            });
+            turn[KEY_NATIVE_REQUEST_TIMESTAMPS] = json!(true);
+            self.turns.push(turn);
         }
         let mut item = json!({
             "id": format!("agy-local-error-{step_index}"),
@@ -830,16 +843,17 @@ impl<'a> TranscriptRowParser<'a> {
             if ts_ms > 0 {
                 user_item["sentAtMs"] = json!(ts_ms);
             }
-            self.turns.push(json!({
+            let mut turn = json!({
                 "id": format!("agy-local-turn-{step_index}"),
                 "status": if is_canceled_step_status(entry_status) { "interrupted" } else { "completed" },
                 "createdAt": ts_ms,
                 "completedAt": ts_ms,
                 "turnStartedAtMs": ts_ms,
                 "turnCompletedAtMs": ts_ms,
-                "_nativeRequestTimestamps": true,
                 "items": [user_item],
-            }));
+            });
+            turn[KEY_NATIVE_REQUEST_TIMESTAMPS] = json!(true);
+            self.turns.push(turn);
         }
     }
 
@@ -851,12 +865,13 @@ impl<'a> TranscriptRowParser<'a> {
         }
         for (index, turn) in self.turns.iter_mut().enumerate() {
             if let Some(usages) = groups.get(&index) {
-                turn["_acpUsage"] = crate::antigravity::transcript_metrics::combine(usages);
+                TurnMut::new(turn)
+                    .set_acp_usage(crate::antigravity::transcript_metrics::combine(usages));
             } else if self.usage_complete {
-                turn["_agyNoModelUsage"] = json!(true);
+                turn[KEY_AGY_NO_MODEL_USAGE] = json!(true);
             }
             if !self.usage_complete {
-                turn["_agyUsageIncomplete"] = json!(true);
+                turn[KEY_AGY_USAGE_INCOMPLETE] = json!(true);
             }
         }
         let all = crate::antigravity::transcript_metrics::combine(

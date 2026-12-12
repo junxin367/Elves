@@ -12,9 +12,8 @@
 
 use anyhow::Context;
 use std::collections::{BTreeMap, BTreeSet};
-use std::ops::{Deref, DerefMut};
+use std::ops::{Deref, Index, IndexMut, Range, RangeFrom, RangeFull, RangeTo, RangeToInclusive};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -22,78 +21,69 @@ use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 
 use super::{Conversation, Saved};
+use crate::session_store_bridge::{SessionStoreBridge, TurnDirtyLog};
+use crate::turn_cache::{
+    BoundedTurnCache, SharedTurnVec, TurnLoadOutcome, TurnLoader, TurnSlot, empty_shared_turn_vec,
+    wrap_turns, wrap_turns_reusing_old,
+};
 
 const MAIN_FILE: &str = "remote-claude-sessions.json";
 const TURNS_DIRECTORY: &str = "claude-session-turns";
 /// 单个文件的大小上限；主存档与每个正文文件各自计算。
 pub(super) const MAX_FILE_BYTES: usize = 64 * 1024 * 1024;
 
-/// 共享会话正文按需懒加载单元：启动期不反序列化已完结冷会话的 `claude-session-turns/<id>.json`，
-/// 首次通过 `Deref`/`DerefMut` 访问该会话正文时再单次读盘加载；
-/// 仅在成功解析、明确 `NotFound` 或明确 JSON 损坏时落入 `OnceLock`，遇到瞬时 IO 占锁错误绝不缓存，
-/// 既允许后续读重试，又在写盘前阻止以空数组覆盖未确认的非空侧文件。
-pub(super) struct LazyTurnsCell {
+/// Claude 共享会话正文冷加载器（ARCH-R02 阶段 B）：
+/// 1. 若已挂载 `session_store` 且 SQLite 已导入该会话，直接从 SQLite 读回并解压还原完整原文；
+/// 2. 否则惰性回退读旧 `claude-session-turns/<id>.json`（不删除、不截断旧文件）；
+/// 3. 遇瞬时 IO/SQLite 占锁错误返回 `Err(())` 绝不缓存空结果，防止后续覆盖历史。
+struct ClaudeTurnLoader {
     path: PathBuf,
     conversation_id: String,
-    /// 串行化未命中 `OnceLock` 时的冷读盘与状态写入，消除并发读者/写者之间的 TOCTOU 竞态。
-    load_lock: StdMutex<()>,
-    loaded: OnceLock<Arc<Vec<Value>>>,
-    corrupt: AtomicBool,
-    /// 独立追踪“损坏侧文件尚未回写修复”，写盘确认后清零；与 `corrupt` 解耦以免破坏重连首帧 `baseline_rebuild`。
-    corrupt_flush_pending: AtomicBool,
-    transient_io_error: AtomicBool,
-    empty_fallback: Arc<Vec<Value>>,
+    session_store: Arc<OnceLock<Arc<SessionStoreBridge>>>,
 }
 
-impl LazyTurnsCell {
-    fn new(path: PathBuf, conversation_id: String) -> Self {
-        Self {
-            path,
-            conversation_id,
-            load_lock: StdMutex::new(()),
-            loaded: OnceLock::new(),
-            corrupt: AtomicBool::new(false),
-            corrupt_flush_pending: AtomicBool::new(false),
-            transient_io_error: AtomicBool::new(false),
-            empty_fallback: Arc::new(Vec::new()),
-        }
-    }
-
-    fn try_get_or_load(&self) -> Result<&Arc<Vec<Value>>, ()> {
-        if let Some(arc) = self.loaded.get() {
-            return Ok(arc);
-        }
-        let _guard = self.load_lock.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(arc) = self.loaded.get() {
-            return Ok(arc);
+impl TurnLoader for ClaudeTurnLoader {
+    fn load_turns(&self) -> Result<TurnLoadOutcome, ()> {
+        if let Some(bridge) = self.session_store.get() {
+            match bridge.load_session_turns_hydrated_blocking(&self.conversation_id) {
+                Ok(Some(turns)) => {
+                    return Ok(TurnLoadOutcome {
+                        turns,
+                        corrupt: false,
+                    });
+                }
+                Ok(None) => {}
+                Err(failure) => {
+                    report(
+                        "claude.store.sqlite-turns-unreadable",
+                        json!({"conversation": self.conversation_id, "error": failure.to_string()}),
+                    );
+                    return Err(());
+                }
+            }
         }
         match std::fs::read(&self.path) {
             Ok(bytes) => match serde_json::from_slice::<Vec<Value>>(&bytes) {
-                Ok(items) => {
-                    let _ = self.loaded.set(Arc::new(items));
-                    self.transient_io_error.store(false, Ordering::Release);
-                    Ok(self.loaded.get().unwrap())
-                }
+                Ok(turns) => Ok(TurnLoadOutcome {
+                    turns,
+                    corrupt: false,
+                }),
                 Err(failure) => {
-                    self.corrupt.store(true, Ordering::Release);
-                    self.corrupt_flush_pending.store(true, Ordering::Release);
                     report(
                         "claude.store.turns-corrupt",
                         json!({"conversation": self.conversation_id, "error": failure.to_string()}),
                     );
-                    let _ = self.loaded.set(Arc::new(Vec::new()));
-                    self.transient_io_error.store(false, Ordering::Release);
-                    Ok(self.loaded.get().unwrap())
+                    Ok(TurnLoadOutcome {
+                        turns: Vec::new(),
+                        corrupt: true,
+                    })
                 }
             },
-            Err(failure) if failure.kind() == std::io::ErrorKind::NotFound => {
-                let _ = self.loaded.set(Arc::new(Vec::new()));
-                self.transient_io_error.store(false, Ordering::Release);
-                Ok(self.loaded.get().unwrap())
-            }
+            Err(failure) if failure.kind() == std::io::ErrorKind::NotFound => Ok(TurnLoadOutcome {
+                turns: Vec::new(),
+                corrupt: false,
+            }),
             Err(failure) => {
-                // 瞬时 IO 占锁错误不写入 OnceLock，允许后续访问重试；同时标记瞬时失败防止写盘覆写历史。
-                self.transient_io_error.store(true, Ordering::Release);
                 report(
                     "claude.store.turns-unreadable",
                     json!({"conversation": self.conversation_id, "error": failure.to_string()}),
@@ -102,23 +92,20 @@ impl LazyTurnsCell {
             }
         }
     }
-
-    fn get_or_load(&self) -> &Arc<Vec<Value>> {
-        self.try_get_or_load().unwrap_or(&self.empty_fallback)
-    }
 }
 
-/// 会话正文。可变访问（`DerefMut`、`&mut` 迭代）都会递增 `rev`，`flushed` 记录已写入侧文件的版本，
-/// 两者不同即表示侧文件落后。`apart` 为真时主存档只写空数组，正文由侧文件保存。
-///
-/// 正文按写时复制共享（2026-11-29 内存优化）：`conversation(id)` 取副本、启动重连收集会话、持久修改保存回滚副本
-/// 都会克隆整个会话，原先每次都深拷贝全部正文（最大的会话侧文件 26 MB，解析后约为其数倍）。现在克隆只增加引用计数，
-/// 只有经 `DerefMut`、`untracked` 或 `&mut` 迭代真正修改、且正文仍被其他副本共享时才复制一次。
-/// 不要改回直接持有 `Vec<Value>`，也不要用 `Arc::get_mut` 之类在共享时静默失败的写法。
-#[derive(Default, Clone)]
+/// 会话正文（ARCH-R02 阶段 B / MEM-001 M1+M2）：
+/// - 按轮次共享写时复制：`SharedTurnVec = Arc<Vec<Arc<Value>>>`。克隆整个会话为 O(1) 外层引用计数；
+///   修改单轮（`get_mut`/`last_mut`/`index_mut`/`push`）仅复制外层指针数组与被改单轮，其余未改轮次严格 0 拷贝。
+/// - 可驱逐有界缓存：已持久化的共享会话由 `slot: Option<Arc<TurnSlot>>` 托管，`staged` 在提交落盘后清空，
+///   `view_pin` 在 `Clone` 时永远重置为空，保证 `SavedStore` 稳态不滞留强引用、`BoundedTurnCache` 可真实释放内存。
 pub(super) struct Turns {
-    items: Arc<Vec<Value>>,
-    lazy: Option<Arc<LazyTurnsCell>>,
+    /// 仅在持写锁修改期间或非侧文件内联/测试会话中持有正文；托管于 `slot` 且已提交落盘后为 `None`。
+    staged: Option<SharedTurnVec>,
+    /// 指向 `BoundedTurnCache` 中的可驱逐按需槽位（彻底替换永久 `OnceLock`）。
+    slot: Option<Arc<TurnSlot>>,
+    /// 局部借用视图缓存（供 `Deref`/`Index` 返回 `&Value`）；`Clone` 时永远重置为空，绝不向 `published` 传染强引用。
+    view_pin: OnceLock<SharedTurnVec>,
     rev: u64,
     flushed: Option<u64>,
     finished_serial: u64,
@@ -129,187 +116,515 @@ pub(super) struct Turns {
     corrupt_flush_pending: bool,
     /// 记录是否在 materialize 时遭遇瞬时 IO 读取失败，落盘前拒绝覆盖非空侧文件以保护历史。
     io_load_failed: bool,
+    /// ARCH-R01：记录自上次领走镜像任务以来变更的原始轮次下标，仅同步脏轮次而不重写整会话。
+    mirror_dirty: TurnDirtyLog,
+}
+
+impl Default for Turns {
+    fn default() -> Self {
+        Self {
+            staged: Some(empty_shared_turn_vec()),
+            slot: None,
+            view_pin: OnceLock::new(),
+            rev: 0,
+            flushed: None,
+            finished_serial: 0,
+            apart: false,
+            corrupt_loaded: false,
+            corrupt_flush_pending: false,
+            io_load_failed: false,
+            mirror_dirty: TurnDirtyLog::default(),
+        }
+    }
+}
+
+impl Clone for Turns {
+    fn clone(&self) -> Self {
+        Self {
+            staged: self.staged.clone(),
+            slot: self.slot.clone(),
+            // 关键：克隆绝不传染局部 `view_pin` 强引用，确保 `SavedSlot::publish` 后的快照可随缓存驱逐彻底释放内存。
+            view_pin: OnceLock::new(),
+            rev: self.rev,
+            flushed: self.flushed,
+            finished_serial: self.finished_serial,
+            apart: self.apart,
+            corrupt_loaded: self.corrupt_loaded,
+            corrupt_flush_pending: self.corrupt_flush_pending,
+            io_load_failed: self.io_load_failed,
+            mirror_dirty: self.mirror_dirty.clone(),
+        }
+    }
 }
 
 impl Turns {
-    /// 以新内容整体替换并记入改动；调用方已确认内容有变化时使用，省去再比较一遍整份正文。
-    pub(super) fn set(&mut self, items: Vec<Value>) {
-        self.items = Arc::new(items);
-        self.lazy = None;
-        self.corrupt_loaded = false;
-        self.corrupt_flush_pending = false;
-        self.io_load_failed = false;
-        self.rev += 1;
+    fn attach_unloaded_slot(&mut self, slot: Arc<TurnSlot>) {
+        self.staged = None;
+        self.slot = Some(slot);
+        self.view_pin = OnceLock::new();
     }
 
-    /// 固有清空方法：优先于 `DerefMut` 拦截 `turns.clear()`，避免删除/重绑冷会话时触发无意义冷读盘
-    /// 或在瞬时 IO 读锁错误释放后从保留的 `lazy` 单元格复活已清空历史。
-    pub(super) fn clear(&mut self) {
-        self.set(Vec::new());
+    /// 写入提交落盘成功后调用：将最新 `SharedTurnVec` 存回有界缓存槽并释放 `SavedStore` 上的 `staged` 强引用。
+    pub(super) fn commit_to_slot(&mut self, active: bool) {
+        if let Some(slot) = self.slot.as_ref() {
+            if let Some(arc) = self.staged.take() {
+                slot.store_committed(arc, active);
+            } else {
+                slot.set_dirty(false);
+                slot.set_active(active);
+            }
+            self.view_pin = OnceLock::new();
+        }
     }
 
-    /// 可失败的物化入口：将懒加载态安全提升到 `self.items` 并返回权威切片；
-    /// 遇瞬时 IO 读锁错误时保留 `self.lazy` 允许锁释放后自愈，若内存已在空兜底上发生写入分叉则拒绝写盘。
-    pub(super) fn try_materialize(&mut self) -> Result<&[Value], ()> {
-        if self.io_load_failed && !self.items.is_empty() {
+    /// 若尚未挂载 `TurnSlot`（例如新建共享会话首次落盘），为其绑定有界缓存槽。
+    pub(super) fn ensure_slot(
+        &mut self,
+        id: &str,
+        path: PathBuf,
+        cache: &Arc<BoundedTurnCache>,
+        session_store: &Arc<OnceLock<Arc<SessionStoreBridge>>>,
+    ) {
+        if self.slot.is_none() {
+            let loader = Arc::new(ClaudeTurnLoader {
+                path,
+                conversation_id: id.to_owned(),
+                session_store: Arc::clone(session_store),
+            });
+            self.slot = Some(TurnSlot::new(id.to_owned(), Arc::clone(cache), loader));
+        }
+    }
+
+    fn current_arc(&self) -> &SharedTurnVec {
+        if let Some(ref staged) = self.staged {
+            return staged;
+        }
+        self.view_pin.get_or_init(|| {
+            if let Some(slot) = self.slot.as_ref() {
+                slot.try_get_or_load()
+                    .unwrap_or_else(|()| empty_shared_turn_vec())
+            } else {
+                empty_shared_turn_vec()
+            }
+        })
+    }
+
+    fn try_materialize_staged(&mut self) -> Result<&SharedTurnVec, ()> {
+        if self.io_load_failed && self.staged.as_ref().is_some_and(|s| !s.is_empty()) {
             return Err(());
         }
-        if let Some(cell) = self.lazy.as_ref() {
-            match cell.try_get_or_load() {
+        if self.staged.is_some() {
+            if self.io_load_failed {
+                return Err(());
+            }
+            return Ok(self.staged.as_ref().unwrap());
+        }
+        if let Some(slot) = self.slot.as_ref() {
+            match slot.try_get_or_load() {
                 Ok(arc) => {
-                    self.items = arc.clone();
-                    if cell.corrupt.load(Ordering::Acquire) {
+                    if slot.was_corrupt() {
                         self.corrupt_loaded = true;
-                        if cell.corrupt_flush_pending.load(Ordering::Acquire) {
+                        if slot.needs_corrupt_flush() {
                             self.corrupt_flush_pending = true;
                             self.flushed = None;
                         }
                     }
                     self.io_load_failed = false;
-                    self.lazy = None;
-                    Ok(self.items.as_slice())
+                    self.view_pin = OnceLock::new();
+                    self.staged = Some(arc);
+                    Ok(self.staged.as_ref().unwrap())
                 }
                 Err(()) => {
                     self.io_load_failed = true;
                     Err(())
                 }
             }
-        } else if self.io_load_failed {
-            Err(())
         } else {
-            Ok(self.items.as_slice())
+            self.staged = Some(empty_shared_turn_vec());
+            Ok(self.staged.as_ref().unwrap())
         }
     }
 
-    /// 内部将懒加载态提升到已加载的 `self.items`，供不可失败的 `DerefMut` / `untracked` 使用。
-    fn materialize(&mut self) {
-        let _ = self.try_materialize();
+    fn ensure_staged_with_dirty(
+        &mut self,
+        mark_dirty: bool,
+    ) -> (
+        &mut Vec<Arc<Value>>,
+        &mut crate::session_store_bridge::TurnDirtyLog,
+    ) {
+        if self.try_materialize_staged().is_err() && self.staged.is_none() {
+            self.staged = Some(empty_shared_turn_vec());
+        }
+        self.view_pin = OnceLock::new();
+        if mark_dirty && let Some(slot) = self.slot.as_ref() {
+            slot.set_dirty(true);
+        }
+        (
+            Arc::make_mut(self.staged.as_mut().unwrap()),
+            &mut self.mirror_dirty,
+        )
+    }
+
+    fn ensure_staged_mut(&mut self, mark_dirty: bool) -> &mut Vec<Arc<Value>> {
+        self.ensure_staged_with_dirty(mark_dirty).0
+    }
+
+    pub(super) fn sync_slot_active(&self, active: bool) {
+        if let Some(slot) = self.slot.as_ref() {
+            slot.set_active(active);
+        }
+    }
+
+    /// 固有只读方法（优先级高于 `Deref<Target = [Arc<Value>]>`，无缝返回 `&Value`）。
+    pub(super) fn len(&self) -> usize {
+        self.current_arc().len()
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.current_arc().is_empty()
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn first(&self) -> Option<&Value> {
+        self.current_arc().first().map(Arc::as_ref)
+    }
+
+    pub(super) fn last(&self) -> Option<&Value> {
+        self.current_arc().last().map(Arc::as_ref)
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn get(&self, index: usize) -> Option<&Value> {
+        self.current_arc().get(index).map(Arc::as_ref)
+    }
+
+    pub(super) fn iter(&self) -> impl DoubleEndedIterator<Item = &Value> + ExactSizeIterator {
+        self.current_arc().iter().map(Arc::as_ref)
+    }
+
+    pub(super) fn as_arcs(&self) -> &[Arc<Value>] {
+        self.current_arc().as_slice()
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn to_vec(&self) -> Vec<Value> {
+        self.current_arc().iter().map(|t| (**t).clone()).collect()
+    }
+
+    /// 以新内容整体替换并记入改动；已加载时优先复用未变轮次的 `Arc<Value>` 并通过纯内存逐轮比对精确记录变化下标。
+    pub(super) fn set(&mut self, items: Vec<Value>) {
+        let old_arc = self.loaded_arc();
+        if let Some(ref old) = old_arc {
+            if items.len() < old.len() {
+                self.mirror_dirty.mark_truncated();
+            }
+            for (idx, item) in items.iter().enumerate() {
+                if old.get(idx).map(Arc::as_ref) != Some(item) {
+                    self.mirror_dirty.mark_index(idx);
+                }
+            }
+        } else {
+            self.mirror_dirty.mark_full();
+        }
+        let wrapped = wrap_turns_reusing_old(items, old_arc.as_deref().map(Vec::as_slice));
+        self.staged = Some(wrapped);
+        self.view_pin = OnceLock::new();
+        if let Some(slot) = self.slot.as_ref() {
+            slot.set_dirty(true);
+            slot.clear_corrupt_flush_pending();
+        }
+        self.corrupt_loaded = false;
+        self.corrupt_flush_pending = false;
+        self.io_load_failed = false;
+        self.rev += 1;
+    }
+
+    /// 固有清空方法：避免删除/重绑冷会话时触发无意义冷读盘，同时注销旧缓存条目释放内存。
+    pub(super) fn clear(&mut self) {
+        self.mirror_dirty.mark_truncated();
+        if let Some(slot) = self.slot.as_ref() {
+            slot.clear_and_unregister();
+            slot.set_dirty(true);
+        }
+        self.staged = Some(empty_shared_turn_vec());
+        self.view_pin = OnceLock::new();
+        self.corrupt_loaded = false;
+        self.corrupt_flush_pending = false;
+        self.io_load_failed = false;
+        self.rev += 1;
+    }
+
+    /// 固有追加方法：O(1) 仅将新增轮次下标标脏，其余既有轮次保持原 `Arc` 指针零拷贝。
+    pub(super) fn push(&mut self, value: Value) {
+        self.rev += 1;
+        let (vec, dirty) = self.ensure_staged_with_dirty(true);
+        let new_idx = vec.len();
+        vec.push(Arc::new(value));
+        dirty.mark_index(new_idx);
+    }
+
+    /// 固有末轮可变引用：O(1) 外层指针复制 + 仅对末轮单轮 `Arc::make_mut`，其余轮次 0 拷贝。
+    pub(super) fn last_mut(&mut self) -> Option<&mut Value> {
+        self.rev += 1;
+        let (vec, dirty) = self.ensure_staged_with_dirty(true);
+        let len = vec.len();
+        if len > 0 {
+            dirty.mark_index(len - 1);
+        }
+        vec.last_mut().map(Arc::make_mut)
+    }
+
+    /// 固有按索引可变引用：O(1) 外层指针复制 + 仅对目标轮次单轮 `Arc::make_mut`。
+    #[allow(dead_code)]
+    pub(super) fn get_mut(&mut self, index: usize) -> Option<&mut Value> {
+        self.rev += 1;
+        let (vec, dirty) = self.ensure_staged_with_dirty(true);
+        if index < vec.len() {
+            dirty.mark_index(index);
+        }
+        vec.get_mut(index).map(Arc::make_mut)
+    }
+
+    /// 固有截断方法：仅记录缩容标记而不把未变前缀标脏。
+    #[allow(dead_code)]
+    pub(super) fn truncate(&mut self, len: usize) {
+        self.rev += 1;
+        let (vec, dirty) = self.ensure_staged_with_dirty(true);
+        if len < vec.len() {
+            dirty.mark_truncated();
+            vec.truncate(len);
+        }
+    }
+
+    /// 固有弹出末轮方法：仅记录缩容标记。
+    #[allow(dead_code)]
+    pub(super) fn pop(&mut self) -> Option<Value> {
+        self.rev += 1;
+        let (vec, dirty) = self.ensure_staged_with_dirty(true);
+        let popped = vec.pop().map(|arc| Arc::unwrap_or_clone(arc));
+        if popped.is_some() {
+            dirty.mark_truncated();
+        }
+        popped
+    }
+
+    /// 仅当正文已在内存（`staged` 或 `TurnSlot` 缓存命中）时返回按轮次共享 `SharedTurnVec`，绝不唤醒冷会话读盘。
+    pub(super) fn loaded_arc(&self) -> Option<SharedTurnVec> {
+        if let Some(ref staged) = self.staged {
+            return Some(Arc::clone(staged));
+        }
+        self.slot.as_ref().and_then(|slot| slot.get_if_loaded())
+    }
+
+    /// 是否存在尚未被镜像/提交领走的内存轮次改动。
+    pub(super) fn has_unmirrored_dirty(&self) -> bool {
+        !self.mirror_dirty.is_empty()
+    }
+
+    /// 领走并清空已累积的脏轮次记录（在提交增量写入时调用）。
+    pub(super) fn take_mirror_dirty(&mut self) -> TurnDirtyLog {
+        std::mem::take(&mut self.mirror_dirty)
+    }
+
+    /// 可失败的物化入口：确保正文可用并返回 `SharedTurnVec`，遇瞬时 IO/SQLite 读错时拒绝写盘保护历史。
+    pub(super) fn try_materialize_arc(&mut self) -> Result<SharedTurnVec, ()> {
+        self.try_materialize_staged().map(Arc::clone)
+    }
+
+    /// 兼容原切片物化入口（仅用于无 SQLite 挂载时的老同步侧文件落盘）。
+    pub(super) fn try_materialize(&mut self) -> Result<&[Arc<Value>], ()> {
+        self.try_materialize_staged().map(|arc| arc.as_slice())
     }
 
     pub(super) fn was_corrupt(&self) -> bool {
-        self.corrupt_loaded
-            || self
-                .lazy
-                .as_ref()
-                .is_some_and(|cell| cell.corrupt.load(Ordering::Acquire))
+        self.corrupt_loaded || self.slot.as_ref().is_some_and(|slot| slot.was_corrupt())
     }
 
     pub(super) fn needs_corrupt_flush(&self) -> bool {
         self.corrupt_flush_pending
             || self
-                .lazy
+                .slot
                 .as_ref()
-                .is_some_and(|cell| cell.corrupt_flush_pending.load(Ordering::Acquire))
+                .is_some_and(|slot| slot.needs_corrupt_flush())
     }
 
     pub(super) fn clear_corrupt_flush_pending(&mut self) {
         self.corrupt_flush_pending = false;
-        if let Some(cell) = self.lazy.as_ref() {
-            cell.corrupt_flush_pending.store(false, Ordering::Release);
+        if let Some(slot) = self.slot.as_ref() {
+            slot.clear_corrupt_flush_pending();
         }
     }
 
-    fn current_arc(&self) -> &Arc<Vec<Value>> {
-        match &self.lazy {
-            Some(cell) if !(self.io_load_failed && !self.items.is_empty()) => cell.get_or_load(),
-            _ => &self.items,
-        }
-    }
-
-    /// 当前会话正文是否已加载到内存（供侧栏、保存元数据与内存统计判断，不唤醒冷会话读盘）。
+    /// 当前会话正文是否已加载到内存（绝不唤醒冷会话读盘）。
     pub(super) fn is_loaded(&self) -> bool {
-        self.lazy
-            .as_ref()
-            .is_none_or(|cell| cell.loaded.get().is_some())
+        self.staged.is_some() || self.slot.as_ref().is_none_or(|slot| slot.is_loaded())
     }
 
-    /// 仅当正文已在内存时返回切片，绝不触发磁盘懒加载。
-    pub(super) fn loaded_slice(&self) -> Option<&[Value]> {
-        match &self.lazy {
-            None => Some(self.items.as_slice()),
-            Some(cell) => cell.loaded.get().map(|arc| arc.as_slice()),
+    /// 轻量判断会话是否已有正文内容：已加载看内存；未加载时优先按主键查 SQLite `session_meta.turn_count`（阶段 C 真源），
+    /// 尚未入库时才惰性回退检查旧侧文件长度是否大于空数组 `[]`（2 字节），不读盘解析 JSON。
+    pub(super) fn has_any_content(
+        &self,
+        directory: &Path,
+        id: &str,
+        session_store: Option<&SessionStoreBridge>,
+    ) -> bool {
+        if let Some(loaded) = self.loaded_arc() {
+            return !loaded.is_empty();
         }
-    }
-
-    /// 轻量判断会话是否已有正文内容：已加载看内存切片，未加载仅检查侧文件长度是否大于空数组 `[]`（2 字节），不读盘解析 JSON。
-    pub(super) fn has_any_content(&self) -> bool {
-        if let Some(slice) = self.loaded_slice() {
-            return !slice.is_empty();
+        if let Some(turn_count) =
+            session_store.and_then(|bridge| bridge.session_turn_count_blocking(id))
+        {
+            return turn_count > 0;
         }
-        self.lazy
-            .as_ref()
-            .is_some_and(|cell| std::fs::metadata(&cell.path).is_ok_and(|meta| meta.len() > 2))
+        turns_path(directory, id)
+            .is_some_and(|path| std::fs::metadata(&path).is_ok_and(|meta| meta.len() > 2))
     }
 
-    /// 不记入改动的可变访问：启动归一化（每次加载都会重复且幂等）和只补内存数字的统计回填使用，
-    /// 它们自己不应触发写盘，改动会随后续任意一次落盘一并写出。
-    pub(super) fn untracked(&mut self) -> &mut Vec<Value> {
-        self.materialize();
-        Arc::make_mut(&mut self.items)
+    /// 不记入改动的按轮次共享可变切片（启动归一化与统计回填使用；调用方经 `TurnMut` 仅克隆实际改动的轮次）。
+    pub(super) fn untracked_arcs_mut(&mut self) -> &mut Vec<Arc<Value>> {
+        self.ensure_staged_mut(false)
+    }
+
+    /// 记入改动的按轮次共享可变切片（仅供需跨多轮按需 COW 的 `observe_claude_generation_timings` 等调用）。
+    pub(super) fn tracked_arcs_mut(&mut self) -> &mut Vec<Arc<Value>> {
+        if self.try_materialize_staged().is_err() && self.staged.is_none() {
+            self.staged = Some(empty_shared_turn_vec());
+        }
+        if let Some(ref staged) = self.staged {
+            self.mirror_dirty.capture_diff_baseline(staged);
+        }
+        self.rev += 1;
+        self.ensure_staged_mut(true)
     }
 }
 
 impl From<Vec<Value>> for Turns {
     fn from(items: Vec<Value>) -> Self {
+        let mut mirror_dirty = TurnDirtyLog::default();
+        if !items.is_empty() {
+            mirror_dirty.mark_full();
+        }
         Self {
-            items: Arc::new(items),
-            lazy: None,
+            staged: Some(wrap_turns(items)),
+            slot: None,
+            view_pin: OnceLock::new(),
+            mirror_dirty,
             ..Self::default()
         }
     }
 }
 
 impl Deref for Turns {
-    type Target = Vec<Value>;
+    type Target = [Arc<Value>];
 
-    fn deref(&self) -> &Vec<Value> {
-        self.current_arc().as_ref()
+    fn deref(&self) -> &[Arc<Value>] {
+        self.current_arc().as_slice()
     }
 }
 
-impl DerefMut for Turns {
-    fn deref_mut(&mut self) -> &mut Vec<Value> {
-        self.materialize();
+impl Index<usize> for Turns {
+    type Output = Value;
+
+    fn index(&self, index: usize) -> &Self::Output {
+        self.current_arc()[index].as_ref()
+    }
+}
+
+impl Index<Range<usize>> for Turns {
+    type Output = [Arc<Value>];
+
+    fn index(&self, range: Range<usize>) -> &Self::Output {
+        &self.current_arc()[range]
+    }
+}
+
+impl Index<RangeFrom<usize>> for Turns {
+    type Output = [Arc<Value>];
+
+    fn index(&self, range: RangeFrom<usize>) -> &Self::Output {
+        &self.current_arc()[range]
+    }
+}
+
+impl Index<RangeTo<usize>> for Turns {
+    type Output = [Arc<Value>];
+
+    fn index(&self, range: RangeTo<usize>) -> &Self::Output {
+        &self.current_arc()[range]
+    }
+}
+
+impl Index<RangeToInclusive<usize>> for Turns {
+    type Output = [Arc<Value>];
+
+    fn index(&self, range: RangeToInclusive<usize>) -> &Self::Output {
+        &self.current_arc()[range]
+    }
+}
+
+impl Index<RangeFull> for Turns {
+    type Output = [Arc<Value>];
+
+    fn index(&self, _: RangeFull) -> &Self::Output {
+        self.current_arc().as_slice()
+    }
+}
+
+impl IndexMut<usize> for Turns {
+    fn index_mut(&mut self, index: usize) -> &mut Self::Output {
         self.rev += 1;
-        Arc::make_mut(&mut self.items)
+        let (vec, dirty) = self.ensure_staged_with_dirty(true);
+        if index < vec.len() {
+            dirty.mark_index(index);
+        }
+        Arc::make_mut(&mut vec[index])
     }
 }
 
 impl<'a> IntoIterator for &'a Turns {
     type Item = &'a Value;
-    type IntoIter = std::slice::Iter<'a, Value>;
+    type IntoIter =
+        std::iter::Map<std::slice::Iter<'a, Arc<Value>>, fn(&'a Arc<Value>) -> &'a Value>;
 
     fn into_iter(self) -> Self::IntoIter {
-        self.current_arc().iter()
+        self.current_arc().iter().map(Arc::as_ref)
     }
 }
 
 impl<'a> IntoIterator for &'a mut Turns {
     type Item = &'a mut Value;
-    type IntoIter = std::slice::IterMut<'a, Value>;
+    type IntoIter = std::iter::Map<
+        std::slice::IterMut<'a, Arc<Value>>,
+        fn(&'a mut Arc<Value>) -> &'a mut Value,
+    >;
 
     fn into_iter(self) -> Self::IntoIter {
-        self.materialize();
-        self.rev += 1;
-        Arc::make_mut(&mut self.items).iter_mut()
+        self.tracked_arcs_mut().iter_mut().map(Arc::make_mut)
     }
 }
 
 impl PartialEq for Turns {
     fn eq(&self, other: &Self) -> bool {
-        self.current_arc().as_slice() == other.current_arc().as_slice()
+        let a = self.current_arc();
+        let b = other.current_arc();
+        Arc::ptr_eq(a, b)
+            || (a.len() == b.len()
+                && a.iter()
+                    .zip(b.iter())
+                    .all(|(x, y)| Arc::ptr_eq(x, y) || x == y))
     }
 }
 
 impl PartialEq<Vec<Value>> for Turns {
     fn eq(&self, other: &Vec<Value>) -> bool {
-        self.current_arc().as_slice() == other.as_slice()
+        let a = self.current_arc();
+        a.len() == other.len() && a.iter().zip(other.iter()).all(|(x, y)| x.as_ref() == y)
     }
 }
 
 impl PartialEq<Turns> for Vec<Value> {
     fn eq(&self, other: &Turns) -> bool {
-        self.as_slice() == other.current_arc().as_slice()
+        other == self
     }
 }
 
@@ -322,17 +637,22 @@ impl std::fmt::Debug for Turns {
 impl Serialize for Turns {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         if self.apart {
-            // 当前会话结构保留 `turns` 数组；分离正文只存侧文件，不把正文重复写入元数据记录。
+            // 当前会话结构保留 `turns` 数组；分离正文只存 SQLite/侧文件，不把正文重复写入元数据记录。
             serializer.collect_seq(std::iter::empty::<&Value>())
         } else {
-            self.current_arc().as_slice().serialize(serializer)
+            crate::turn_cache::SerializeTurns(self.current_arc().as_slice()).serialize(serializer)
         }
     }
 }
 
 impl<'de> Deserialize<'de> for Turns {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        Vec::<Value>::deserialize(deserializer).map(Self::from)
+        Vec::<Value>::deserialize(deserializer).map(|items| Self {
+            staged: Some(wrap_turns(items)),
+            slot: None,
+            view_pin: OnceLock::new(),
+            ..Self::default()
+        })
     }
 }
 
@@ -481,10 +801,15 @@ impl Conversations {
         }
     }
 
-    /// 绑定共享会话的正文侧文件，并把刚从主存档读出的内容标记为已落盘。
-    /// 启动优化：仅对重启前处于活跃/排队状态的极少数会话立即读盘收尾，其余已完结历史会话挂载 `LazyTurnsCell` 按需懒加载，
-    /// 避免 45223 监听前同步反序列化全部历史正文。
-    pub(super) fn load_turns(&mut self, directory: &Path) -> anyhow::Result<()> {
+    /// 绑定共享会话的正文有界缓存槽（ARCH-R02 阶段 B / MEM-001 M1）：
+    /// 仅对重启前处于活跃/排队状态的极少数会话按需预载，其余全部已完结历史会话仅挂轻量 `TurnSlot`，
+    /// 0 字节读盘、0 字节 JSON 解析；超出预算时按 LRU 淘汰空闲会话。
+    pub(super) fn load_turns_with_cache(
+        &mut self,
+        directory: &Path,
+        cache: &Arc<BoundedTurnCache>,
+        session_store: &Arc<OnceLock<Arc<SessionStoreBridge>>>,
+    ) -> anyhow::Result<()> {
         self.rev = 0;
         self.flushed = Some(0);
         self.undo = None;
@@ -497,45 +822,48 @@ impl Conversations {
                 continue;
             };
             anyhow::ensure!(
-                conversation.turns.items.is_empty(),
+                conversation
+                    .turns
+                    .staged
+                    .as_ref()
+                    .is_none_or(|arc| arc.is_empty()),
                 "Claude 存档包含旧内联正文，请运行升级安装程序"
             );
             conversation.turns.apart = true;
+            let loader = Arc::new(ClaudeTurnLoader {
+                path: path.clone(),
+                conversation_id: conversation.id.clone(),
+                session_store: Arc::clone(session_store),
+            });
+            let slot = TurnSlot::new(conversation.id.clone(), Arc::clone(cache), loader);
             let eager = conversation.native_status["tempo"] == "active"
                 || conversation.last_turn_status == "inProgress"
                 || conversation.remote_queue.has_messages();
             if !eager {
-                conversation.turns.lazy =
-                    Some(Arc::new(LazyTurnsCell::new(path, conversation.id.clone())));
+                conversation.turns.attach_unloaded_slot(slot);
                 continue;
             }
-            match std::fs::read(&path) {
-                Ok(bytes) => match serde_json::from_slice::<Vec<Value>>(&bytes) {
-                    Ok(items) => {
-                        conversation.turns.items = Arc::new(items);
-                        conversation.turns.lazy = None;
-                    }
-                    Err(failure) => {
-                        // 侧文件只是缓存：损坏时按空正文处理，等原生历史重新投影后覆盖。
+            match slot.try_get_or_load() {
+                Ok(_) => {
+                    if slot.was_corrupt() {
                         conversation.turns.flushed = None;
-                        report(
-                            "claude.store.turns-corrupt",
-                            json!({"conversation":conversation.id,"error":failure.to_string()}),
-                        );
                     }
-                },
-                // 没有侧文件等同空正文（新发现的会话，或尚未读取过历史）。
-                Err(failure) if failure.kind() == std::io::ErrorKind::NotFound => {}
-                Err(failure) => {
+                    conversation.turns.attach_unloaded_slot(slot);
+                }
+                Err(()) => {
                     conversation.turns.flushed = None;
-                    report(
-                        "claude.store.turns-unreadable",
-                        json!({"conversation":conversation.id,"error":failure.to_string()}),
-                    );
+                    conversation.turns.attach_unloaded_slot(slot);
                 }
             }
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn load_turns(&mut self, directory: &Path) -> anyhow::Result<()> {
+        let cache = BoundedTurnCache::with_configured_limit();
+        let store = Arc::new(OnceLock::new());
+        self.load_turns_with_cache(directory, &cache, &store)
     }
 }
 
@@ -562,9 +890,116 @@ pub(super) struct Marks {
     turns: Vec<(String, u64)>,
 }
 
+/// ARCH-R02 阶段 C（用户拍板 D1 选项 B）SQLite 主写准备结果：
+/// 仅序列化轻量元数据记录（不含正文），正文经单一写入者直写 SQLite WAL，已停止写入旧 `{id}.json`；
+/// 旧 `{id}.json` 仅保留只读惰性导入（计划保留至 `v0.3.0` 或正式发版满 90 天后评估移除，不删除既有用户旧文件）。
+pub(super) struct PreparedSqlitePrimary {
+    pub(super) main_file: Option<(PathBuf, Vec<u8>)>,
+    pub(super) sidecar_ids: Vec<String>,
+    pub(super) marks: Marks,
+}
+
 impl Saved {
-    /// 序列化尚未落盘的改动。`only` 为 `Some` 时只写这些会话的正文（持久修改只等自己触碰的会话，
-    /// 其余会话的正文留给合并落盘），为 `None` 时写出全部。必须在持有会话锁时调用。
+    /// ARCH-R02 阶段 C（D1 选项 B）主写准备（已挂载 `session_store` 时启用）：
+    /// 不再序列化或写入旧 `{id}.json`，仅校验物化与元数据一致性，正文经 SQLite 单一写入者按脏轮次原子提交。
+    pub(super) fn prepare_sqlite_primary(
+        &mut self,
+        directory: &Path,
+        only: Option<&BTreeSet<String>>,
+        cache: &Arc<BoundedTurnCache>,
+        session_store: &Arc<OnceLock<Arc<SessionStoreBridge>>>,
+    ) -> anyhow::Result<Option<PreparedSqlitePrimary>> {
+        let conversations = &mut self.conversations;
+        let main_rev = conversations.rev;
+        let mut main_dirty = conversations.flushed != Some(main_rev);
+        let mut sidecar_ids = Vec::new();
+        let mut turns = Vec::new();
+        for (key, conversation) in conversations.map.iter_mut() {
+            let path = turns_path(directory, &conversation.id).filter(|_| conversation.shared);
+            let apart = path.is_some();
+            let moved = conversation.turns.apart != apart;
+            if moved {
+                conversation.turns.apart = apart;
+                main_dirty = true;
+            }
+            if let Some(ref p) = path {
+                conversation
+                    .turns
+                    .ensure_slot(&conversation.id, p.clone(), cache, session_store);
+            }
+            if let Some(loaded) = conversation.turns.loaded_arc() {
+                let last = loaded
+                    .last()
+                    .and_then(|turn| turn["status"].as_str())
+                    .unwrap_or("");
+                if conversation.last_turn_status != last {
+                    conversation.last_turn_status = last.to_owned();
+                    main_dirty = true;
+                }
+                let outcome = crate::service_history::latest_turn_outcome(&loaded, false);
+                if conversation.last_turn_outcome != outcome {
+                    conversation.last_turn_outcome = outcome;
+                    main_dirty = true;
+                }
+            }
+            if path.is_none() {
+                continue;
+            }
+            let unconfirmed =
+                conversation.turns.flushed.is_none() || conversation.turns.needs_corrupt_flush();
+            let dirty = conversation.turns.flushed != Some(conversation.turns.rev);
+            let targeted = only.is_some_and(|ids| ids.contains(key));
+            if !(moved || unconfirmed || dirty && (only.is_none() || targeted)) {
+                continue;
+            }
+            if conversation.turns.try_materialize_arc().is_err() {
+                if moved || targeted {
+                    anyhow::bail!(
+                        "Claude 会话 {} 正文读取失败，已阻止覆盖写入以保护历史记录",
+                        conversation.id
+                    );
+                }
+                report(
+                    "claude.store.turns-flush-skipped",
+                    json!({"conversation": conversation.id}),
+                );
+                continue;
+            }
+            sidecar_ids.push(key.clone());
+            turns.push((key.clone(), conversation.turns.rev));
+        }
+        let main_file = if main_dirty {
+            let bytes = serde_json::to_vec(&*self)?;
+            anyhow::ensure!(
+                bytes.len() <= MAX_FILE_BYTES,
+                "Claude 会话记录已达 64 MiB，未截断历史"
+            );
+            Some((directory.join(MAIN_FILE), bytes))
+        } else {
+            None
+        };
+        if main_file.is_none() && sidecar_ids.is_empty() {
+            return Ok(None);
+        }
+        let serial = self
+            .conversations
+            .next_write_serial
+            .checked_add(1)
+            .context("Claude 存档写入批次已达上限")?;
+        self.conversations.next_write_serial = serial;
+        Ok(Some(PreparedSqlitePrimary {
+            main_file,
+            sidecar_ids,
+            marks: Marks {
+                serial,
+                main: main_dirty.then_some(main_rev),
+                turns,
+            },
+        }))
+    }
+
+    /// 序列化尚未落盘的改动（仅用于未挂载 SQLite 的独立单测路径）。`only` 为 `Some` 时只写这些会话的正文，
+    /// 为 `None` 时写出全部。必须在持有会话锁时调用。
     pub(super) fn prepare(
         &mut self,
         directory: &Path,
@@ -583,9 +1018,7 @@ impl Saved {
                 conversation.turns.apart = apart;
                 main_dirty = true;
             }
-            // 供独立服务判断安装前是否仍有执行中的会话与侧栏红三角展示：
-            // 仅当正文已在内存时重算并同步回元数据；未加载的冷会话沿用已持久化的字段，绝不因保存其他会话而读盘唤醒全部历史。
-            if let Some(loaded) = conversation.turns.loaded_slice() {
+            if let Some(loaded) = conversation.turns.loaded_arc() {
                 let last = loaded
                     .last()
                     .and_then(|turn| turn["status"].as_str())
@@ -594,7 +1027,7 @@ impl Saved {
                     conversation.last_turn_status = last.to_owned();
                     main_dirty = true;
                 }
-                let outcome = crate::service_history::latest_turn_outcome(loaded, false);
+                let outcome = crate::service_history::latest_turn_outcome(&loaded, false);
                 if conversation.last_turn_outcome != outcome {
                     conversation.last_turn_outcome = outcome;
                     main_dirty = true;
@@ -603,8 +1036,6 @@ impl Saved {
             let Some(path) = path else {
                 continue;
             };
-            // 刚改为侧文件存放的会话，以及落盘状态未知（从未确认、上次写入失败、或损坏待回写修复）的会话，
-            // 必须随任何一次主存档写入一起写出，否则主存档已清空正文而侧文件缺失或过期。
             let unconfirmed =
                 conversation.turns.flushed.is_none() || conversation.turns.needs_corrupt_flush();
             let dirty = conversation.turns.flushed != Some(conversation.turns.rev);
@@ -612,9 +1043,6 @@ impl Saved {
             if !(moved || unconfirmed || dirty && (only.is_none() || targeted)) {
                 continue;
             }
-            // 先执行可失败物化再序列化，彻底消除 Check-Before-Load 漏洞：
-            // 针对当前显式修改的目标会话或内联迁移，读失败必须整体中止并回滚；
-            // 全局合并落盘（only == None）或顺带修复其他会话时遇单会话瞬时读锁错误，仅跳过该会话等待锁释放重试，不阻塞其他健康会话。
             let Ok(slice) = conversation.turns.try_materialize() else {
                 if moved || targeted {
                     anyhow::bail!(
@@ -628,7 +1056,7 @@ impl Saved {
                 );
                 continue;
             };
-            let bytes = serde_json::to_vec(slice)?;
+            let bytes = serde_json::to_vec(&crate::turn_cache::SerializeTurns(slice))?;
             anyhow::ensure!(
                 bytes.len() <= MAX_FILE_BYTES,
                 "Claude 会话正文已达 64 MiB，未截断历史"
@@ -642,7 +1070,6 @@ impl Saved {
                 bytes.len() <= MAX_FILE_BYTES,
                 "Claude 会话记录已达 64 MiB，未截断历史"
             );
-            // 主存档放最后：侧文件先落盘，崩溃时不会出现主存档已清空正文而侧文件缺失的状态。
             files.push((directory.join(MAIN_FILE), bytes));
         }
         if files.is_empty() {
@@ -664,14 +1091,19 @@ impl Saved {
         }))
     }
 
-    /// 写入结束后更新落盘版本。失败时把对应文件标为“落盘状态未知”，下次一定重写。
+    /// 写入结束后更新落盘版本；写入成功时将已落盘会话正文提交回有界缓存槽并释放 `SavedStore` 强引用。
     pub(super) fn finish(&mut self, marks: &Marks, written: bool) {
-        // 用户要求失败后可恢复：较晚失败也推进确认顺序，旧成功回执不能解除侧文件的修复标记。
         if let Some(rev) = marks.main
             && marks.serial > self.conversations.finished_serial
         {
             self.conversations.flushed = written.then_some(rev);
             self.conversations.finished_serial = marks.serial;
+        }
+        if written {
+            // 同步全部会话的活跃态标记，确保仅发生状态切换（active → idle）未改正文时也能立即允许 LRU 驱逐。
+            for conversation in self.conversations.map.values() {
+                conversation.turns.sync_slot_active(conversation.active());
+            }
         }
         for (id, rev) in &marks.turns {
             if let Some(conversation) = self.conversations.map.get_mut(id)
@@ -680,6 +1112,8 @@ impl Saved {
                 conversation.turns.flushed = written.then_some(*rev);
                 if written {
                     conversation.turns.clear_corrupt_flush_pending();
+                    let active = conversation.active();
+                    conversation.turns.commit_to_slot(active);
                 }
                 conversation.turns.finished_serial = marks.serial;
             }
@@ -773,22 +1207,39 @@ mod tests {
 
     #[test]
     fn cloned_turns_share_the_body_until_one_copy_is_written() {
-        let mut original = Turns::from(vec![json!({"id":"turn-1","status":"inProgress"})]);
+        let mut original = Turns::from(vec![
+            json!({"id":"turn-1","status":"inProgress"}),
+            json!({"id":"turn-keep","status":"completed"}),
+        ]);
         let copy = original.clone();
         assert!(
-            Arc::ptr_eq(&original.items, &copy.items),
-            "克隆只增加引用，不复制正文"
+            Arc::ptr_eq(&original.loaded_arc().unwrap(), &copy.loaded_arc().unwrap()),
+            "克隆只增加外层引用，不复制正文"
         );
 
         original.push(json!({"id":"turn-2"}));
-        assert_eq!(original.len(), 2);
-        assert_eq!(copy.len(), 1, "修改一份不能影响仍在使用的副本");
-        assert!(!Arc::ptr_eq(&original.items, &copy.items));
-        assert_eq!(original.rev, 1, "经 DerefMut 的修改仍记入改动");
+        assert_eq!(original.len(), 3);
+        assert_eq!(copy.len(), 2, "修改一份不能影响仍在使用的副本");
+        assert!(
+            Arc::ptr_eq(&original.as_arcs()[0], &copy.as_arcs()[0]),
+            "追加新轮次时既有轮次必须保持按轮次共享 0 拷贝"
+        );
+        assert!(Arc::ptr_eq(&original.as_arcs()[1], &copy.as_arcs()[1]));
+        assert_eq!(original.rev, 1, "修改仍记入改动");
+
+        // 修改第 0 轮仅分离第 0 轮，第 1 轮继续零拷贝共享。
+        let mut single_edit = copy.clone();
+        single_edit[0]["status"] = json!("completed");
+        assert!(!Arc::ptr_eq(&single_edit.as_arcs()[0], &copy.as_arcs()[0]));
+        assert!(Arc::ptr_eq(&single_edit.as_arcs()[1], &copy.as_arcs()[1]));
 
         let mut silent = copy.clone();
-        silent.untracked()[0]["status"] = json!("completed");
-        assert_eq!(copy[0]["status"], "inProgress", "不记改动的写入同样先复制");
+        Arc::make_mut(&mut silent.untracked_arcs_mut()[0])["status"] = json!("completed");
+        assert_eq!(
+            copy[0]["status"], "inProgress",
+            "不记改动的写入同样先按单轮复制"
+        );
+        assert!(Arc::ptr_eq(&silent.as_arcs()[1], &copy.as_arcs()[1]));
         assert_eq!(silent.rev, 0);
 
         let mut iterated = copy.clone();
@@ -797,7 +1248,13 @@ mod tests {
         }
         assert_eq!(copy[0]["status"], "inProgress");
         assert_eq!(iterated.rev, 1);
-        assert_eq!(copy, vec![json!({"id":"turn-1","status":"inProgress"})]);
+        assert_eq!(
+            copy,
+            vec![
+                json!({"id":"turn-1","status":"inProgress"}),
+                json!({"id":"turn-keep","status":"completed"})
+            ]
+        );
     }
 
     #[test]
@@ -914,7 +1371,8 @@ mod tests {
         write_files(&first.files).unwrap();
         let id = format!("claude-{A}");
         let mut replacement = saved.conversations[&id].clone();
-        replacement.turns.untracked()[0]["items"][0]["text"] = json!("重新读取的正文");
+        Arc::make_mut(&mut replacement.turns.untracked_arcs_mut()[0])["items"][0]["text"] =
+            json!("重新读取的正文");
         saved.conversations.insert(id.clone(), replacement);
         saved.finish(&first.marks, true);
         let pending = saved.prepare(directory.path(), None).unwrap().unwrap();

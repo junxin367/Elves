@@ -13,7 +13,7 @@ import {
   canMainPaneTakeFocus, getMainConversationPane, getMainPaneAttachments, getMainPaneComposer, getMainPaneRef, readMainSessionState
 } from "../../core/pane-registry.js";
 import {
-  connected, pageLeaving, session, sidebar
+  getConnected, getPageLeaving, session, getSidebar
 } from "../../core/state.js";
 import { readCache, transcriptCache } from "../../core/stores.js";
 import {
@@ -87,10 +87,10 @@ export async function startNewChat(projectId, { focus = true, closeSidebar = tru
   cancelMessageEdit({ focus: false });
   if (!session || session.readOnly) return;
   if (closeSidebar) closeMobileSidebar({ focus: false });
-  if (projectId === undefined && readMainSessionState().selectedId && !sidebar) {
+  if (projectId === undefined && readMainSessionState().selectedId && !getSidebar()) {
     const version = readMainSessionState().selectionVersion, id = readMainSessionState().selectedId, deviceId = session.device.id;
     try { await loadSidebar(); } catch {}
-    const globalOnline = typeof anyBackendConnected === "function" ? anyBackendConnected() : connected;
+    const globalOnline = typeof anyBackendConnected === "function" ? anyBackendConnected() : getConnected();
     if (version !== readMainSessionState().selectionVersion || readMainSessionState().selectedId !== id || session?.device.id !== deviceId
         || session.readOnly || !globalOnline) return;
   }
@@ -345,10 +345,10 @@ export async function selectThread(id, { closeSidebar = true, force = false, rel
   const streamConnecting = typeof EventSource !== "undefined"
     && stream?.readyState === EventSource.CONNECTING && !inErrorBackoff;
   const offlineFallback = (typeof navigator !== "undefined" && navigator.onLine === false)
-    || (!connected && !streamConnecting);
+    || (!getConnected() && !streamConnecting);
   const readTranscript = !force && !initialSide && !preparedView && !cached && offlineFallback;
-  const summary = [...(sidebar?.recent || []), ...(sidebar?.pinnedThreads || []),
-    ...(sidebar?.projects || []).flatMap(project => project.threads || [])].find(item => item.id === id);
+  const summary = [...(getSidebar()?.recent || []), ...(getSidebar()?.pinnedThreads || []),
+    ...(getSidebar()?.projects || []).flatMap(project => project.threads || [])].find(item => item.id === id);
   // 首次点击尚未缓存详情的会话（例如新发现的 Antigravity 会话）时，立即用侧栏摘要补齐 instanceId、backend 与 cwd，
   // 避免等待 /api/read/thread 返回前误判实例未启用、延迟加载模型目录或重复触发 open-in-targets。
   if (summary && !hadCachedDisplay) rememberThreadDisplay(summary, { persist: false });
@@ -364,7 +364,7 @@ export async function selectThread(id, { closeSidebar = true, force = false, rel
   // 确保主干数据优先占领浏览器连接槽位，且不被 50ms 磁盘读与退出动画延后首包 RTT。
   let mainReadPromise = null;
   const startCoreReads = () => {
-    if (initialSide || pageLeaving || document.hidden || !mainPane || mainReadPromise) return;
+    if (initialSide || getPageLeaving() || document.hidden || !mainPane || mainReadPromise) return;
     if (typeof warmMarkdownRenderer === "function") void warmMarkdownRenderer();
     mainReadPromise = mainPane.reloadThread({
       skipInitialHistoryIfFresh: liveFresh,
@@ -443,7 +443,7 @@ export async function selectThread(id, { closeSidebar = true, force = false, rel
     sessionMenu.resume();
   }
   if (initialSide) return;
-  if (pageLeaving || document.hidden) {
+  if (getPageLeaving() || document.hidden) {
     cancelPrestartedRead();
     return;
   }

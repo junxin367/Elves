@@ -803,11 +803,11 @@ pub(super) async fn access_boundary_response(
         .as_ref()
         .is_some_and(|origin| origin_matches_host(origin, host));
     let active_frp = !state.desktop
-        && state.controller.tunnel.primary.provider() == primary_route::Provider::Frp;
+        && state.controller.tunnel.primary().provider() == primary_route::Provider::Frp;
     let accepted_frp_ingress = state
         .controller
         .tunnel
-        .primary
+        .primary()
         .permits_frp(frp_ingress.as_deref());
     if request.uri().path() == "/api/entry-check"
         || !active_host
@@ -817,7 +817,7 @@ pub(super) async fn access_boundary_response(
             state
                 .controller
                 .tunnel
-                .primary
+                .primary()
                 .probe_response(host, frp_ingress.as_deref(), &request)
         {
             return response;
@@ -832,7 +832,7 @@ pub(super) async fn access_boundary_response(
     let secondary_origins = if state.desktop {
         Vec::new()
     } else {
-        state.controller.tunnel.channels.origins()
+        state.controller.tunnel.channels().origins()
     };
     let mut origins = allowed_origins(&state.settings);
     origins.extend(external_origin.iter().cloned());
@@ -1003,7 +1003,7 @@ pub(super) async fn access_boundary_response(
     let headers = response.headers_mut();
     headers.insert(
         "x-codex-channel-server",
-        HeaderValue::from_str(&state.controller.tunnel.channels.epoch).unwrap(),
+        HeaderValue::from_str(&state.controller.tunnel.channels().epoch).unwrap(),
     );
     headers.insert(
         "access-control-expose-headers",
@@ -1056,15 +1056,7 @@ pub(super) async fn authorized(state: &WebState, headers: &HeaderMap) -> Result<
     if state.desktop {
         return desktop::authorize(state, headers).await;
     }
-    if !state.controller.tunnel.running.load(Ordering::SeqCst)
-        || !state
-            .controller
-            .auth
-            .access_policy
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .enabled
-    {
+    if !state.controller.tunnel.is_running() || !state.controller.auth.access_policy().enabled {
         return Err(ApiError::new(503, "远程会话网页已关闭"));
     }
     if !state.controller.accepting_requests() {
@@ -1123,7 +1115,7 @@ pub(super) async fn connect(
         android_app: payload["clientKind"] == "android-app",
     };
     let key = {
-        let mut auth = state.controller.auth.state.lock().await;
+        let mut auth = state.controller.auth.lock_state().await;
         let (_store, key, locked) =
             state.controller.access_key_snapshot().await.map_err(|_| {
                 ApiError::new(503, "访问密钥无法读取，请在本机客户端的远程会话页检查")
@@ -1141,10 +1133,8 @@ pub(super) async fn connect(
     let permit = state
         .controller
         .auth
-        .key_checks
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| ApiError::new(429, "连接验证繁忙，请稍后再试"))?;
+        .try_acquire_key_check_permit()
+        .ok_or_else(|| ApiError::new(429, "连接验证繁忙，请稍后再试"))?;
     // Dropping an HTTP request must not discard an already running verification.
     tokio::spawn(async move {
         let valid = tokio::task::spawn_blocking(move || {
@@ -1167,7 +1157,7 @@ pub(super) fn login_locked_error() -> ApiError {
 }
 
 pub(super) async fn login_status(State(state): State<WebState>) -> Result<Json<Value>, ApiError> {
-    let mut auth = state.controller.auth.state.lock().await;
+    let mut auth = state.controller.auth.lock_state().await;
     let (_store, key, locked) = state
         .controller
         .access_key_snapshot()
@@ -1199,7 +1189,7 @@ pub(super) async fn complete_login(
 ) -> Result<Response, ApiError> {
     // Every controller path takes auth before the file lock. Keep both until the
     // outcome and any device authorization are committed, including key rotation.
-    let mut auth = state.controller.auth.state.lock().await;
+    let mut auth = state.controller.auth.lock_state().await;
     let (store, key, locked) = state
         .controller
         .access_key_snapshot()
@@ -1348,26 +1338,22 @@ pub(super) async fn session(
             allow_approvals: true,
         }
     } else {
-        *state
-            .controller
-            .auth
-            .access_policy
-            .read()
-            .unwrap_or_else(|error| error.into_inner())
+        state.controller.auth.access_policy()
     };
     let diagnostics_request = state
         .controller
         .tunnel
-        .diagnostics
+        .diagnostics()
         .pending_for(&device.id)
         .await;
-    let service_connected = state
+    let service_connected = state.controller.engines.is_harness_connected();
+    let native_write_available = service_connected;
+    let shared_settings = state
         .controller
         .engines
-        .harness_connected
-        .load(Ordering::SeqCst);
-    let native_write_available = service_connected;
-    let shared_settings = state.controller.engines.shared_settings.snapshot().await?;
+        .shared_settings()
+        .snapshot()
+        .await?;
     let mut response = json!({"ok":true,"device":device.public(),
         "sharedSettings":shared_settings,
         "serviceConnected":service_connected,
@@ -1375,8 +1361,8 @@ pub(super) async fn session(
         "toolRuntime":crate::tool_runtime::current().diagnostic_value(),
         "readOnly":policy.read_only,"allowApprovals":policy.allow_approvals && native_write_available,
         "claudeAllowApprovals":policy.allow_approvals,
-        "claudeWslDistribution":state.controller.engines.claude.wsl_distribution(),
-        "claudeInstanceId":state.controller.engines.claude.config().ok().map(|config| config.instance_id()),
+        "claudeWslDistribution":state.controller.engines.claude().wsl_distribution(),
+        "claudeInstanceId":state.controller.engines.claude().config().ok().map(|config| config.instance_id()),
         "diagnosticsRequest":diagnostics_request,
         "capabilities":{"imageInput":native_write_available,"localFileInput":true,"queuedImageRemoval":native_write_available,
         "queuedImageEditing":native_write_available,"queueEditRecovery":native_write_available,
@@ -1934,15 +1920,15 @@ pub(super) async fn execute_read_value(
         "scheduledMessage" => {
             controller
                 .engines
-                .scheduled_messages
+                .scheduled_messages()
                 .draft_snapshot(&payload, &authorization)
                 .await?
         }
-        "scheduledTasks" => controller.engines.scheduled_tasks.snapshot().await?,
+        "scheduledTasks" => controller.engines.scheduled_tasks().snapshot().await?,
         "scheduledTaskPreview" => {
             controller
                 .engines
-                .scheduled_tasks
+                .scheduled_tasks()
                 .preview_schedule(&payload)
                 .await?
         }
@@ -1950,7 +1936,7 @@ pub(super) async fn execute_read_value(
             let thread_id = notification_thread_id(&payload["threadId"]).unwrap();
             controller
                 .engines
-                .scheduled_messages
+                .scheduled_messages()
                 .snapshot(thread_id)
                 .await?
         }
@@ -2028,7 +2014,7 @@ pub(super) async fn execute_read_value(
             if let Some(tid) = history_thread_id.as_deref().filter(|s| !s.is_empty()) {
                 controller_clone
                     .engines
-                    .quote_refs
+                    .quote_refs()
                     .ensure_thread_loaded(tid);
             }
             if action_clone == "history" || action_clone == "turnsAround" {
@@ -2342,14 +2328,13 @@ pub(super) async fn receipt(
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
     let device = authorized(&state, &headers).await?;
-    let auth = state.controller.auth.state.lock().await;
-    let receipt = auth
-        .receipts
-        .get(&format!("{}:{id}", device.id))
+    let receipt = state
+        .controller
+        .auth
+        .lookup_receipt(&format!("{}:{id}", device.id))
+        .await
         .ok_or_else(|| ApiError::new(404, "未找到此请求回执"))?;
-    let receipt = receipt.clone();
     let value = receipt_value(&receipt);
-    drop(auth);
     let value = state
         .controller
         .recover_delete_receipt(&receipt, value)
@@ -2416,11 +2401,8 @@ pub(super) async fn image_response(
             state
                 .controller
                 .workspace
-                .image_preview_slots
-                .clone()
-                .acquire_owned()
-                .await
-                .map_err(|_| ApiError::new(503, "图片预览暂不可用"))?,
+                .acquire_image_preview_slot()
+                .await?,
         )
     } else {
         None
@@ -2434,22 +2416,13 @@ pub(super) async fn image_response(
             return Ok(source);
         }
         let key: [u8; 32] = Sha256::digest(&source.bytes).into();
-        let cached = controller
-            .workspace
-            .image_previews
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .get(&key);
-        if let Some(cached) = cached {
+        if let Some(cached) = controller.workspace.lookup_image_preview(&key) {
             return Ok(cached.unwrap_or(source));
         }
         let preview = image_preview::thumbnail(&source);
         controller
             .workspace
-            .image_previews
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .insert(key, preview.clone());
+            .store_image_preview(key, preview.clone());
         Ok::<_, ApiError>(preview.unwrap_or(source))
     })
     .await

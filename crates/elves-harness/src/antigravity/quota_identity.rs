@@ -958,7 +958,7 @@ impl Antigravity {
         {
             controller
                 .engines
-                .shared_settings
+                .shared_settings()
                 .instance_settings_changed(&controller, &id, &serde_json::json!({}));
         }
         ObserveOutcome {

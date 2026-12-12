@@ -514,7 +514,7 @@ pub(super) async fn load_mention_change_set(
     if let Some(hot) = state
         .controller
         .workspace
-        .workspace_changes
+        .changes()
         .hot_change_statuses(root)
         .await
     {
@@ -770,7 +770,7 @@ pub(super) fn finalize_mention_index_build(
     state
         .controller
         .workspace
-        .workspace_mention_index
+        .mention_index()
         .insert(root.clone(), snapshot.clone());
     Ok((root, snapshot))
 }
@@ -831,13 +831,13 @@ pub(crate) async fn mention_search_value(
         let watch_generation = state
             .controller
             .workspace
-            .workspace_changes
+            .changes()
             .current_generation(&root)
             .await;
         if let Some(cached) = state
             .controller
             .workspace
-            .workspace_mention_index
+            .mention_index()
             .get(&root, watch_generation)
         {
             return Ok::<_, ApiError>((root, cached));
@@ -845,21 +845,19 @@ pub(crate) async fn mention_search_value(
         let permit = state
             .controller
             .workspace
-            .workspace_mention_search_slots
-            .clone()
-            .acquire_owned()
+            .acquire_mention_search_slot()
             .await
             .map_err(|_| ApiError::new(503, "工作区文件检索繁忙，请稍后重试"))?;
         let watch_generation = state
             .controller
             .workspace
-            .workspace_changes
+            .changes()
             .current_generation(&root)
             .await;
         if let Some(cached) = state
             .controller
             .workspace
-            .workspace_mention_index
+            .mention_index()
             .get(&root, watch_generation)
         {
             return Ok((root, cached));

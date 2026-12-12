@@ -30,24 +30,25 @@ impl HarnessController {
         quote_refs::strip_internal_fields(&mut payload);
         if action == "editQueued" {
             // 必须在组装引用改写 prompt/quotes 前基于客户端原始输入预计算指纹，保证与浏览器只读核对一致。
-            payload["_queueEditFingerprint"] = json!(queue_input::fingerprint(action, &payload));
+            payload[elves_protocol_types::internal_keys::KEY_QUEUE_EDIT_FINGERPRINT] =
+                json!(queue_input::fingerprint(action, &payload));
         }
         if action == "nameConversation" {
             return self
                 .engines
-                .conversation_naming
+                .conversation_naming()
                 .request(&payload, authorization)
                 .await;
         }
         // 手动命名与自动标题写回共用锁；用户开始手动改名即停止该会话的后续自动更新。
         let _naming_serial = if action == "rename" {
             let id = payload["threadId"].as_str().unwrap_or("");
-            let lock = self.engines.conversation_naming.rename_lock(id).await;
+            let lock = self.engines.conversation_naming().rename_lock(id).await;
             let guard = lock.lock_owned().await;
             authorization
                 .prepare_dispatch()
                 .await?
-                .commit(|| self.engines.conversation_naming.manual(id))?;
+                .commit(|| self.engines.conversation_naming().manual(id))?;
             Some(guard)
         } else {
             None
@@ -64,7 +65,7 @@ impl HarnessController {
         if action.ends_with("ScheduledTask") {
             return self
                 .engines
-                .scheduled_tasks
+                .scheduled_tasks()
                 .action(self, action, &payload, authorization)
                 .await;
         }
@@ -77,7 +78,7 @@ impl HarnessController {
         ) {
             return self
                 .engines
-                .scheduled_messages
+                .scheduled_messages()
                 .action(self, action, &payload, authorization)
                 .await;
         }
@@ -95,14 +96,14 @@ impl HarnessController {
         ) {
             // 提示词优化按设置中选定的 Codex / Claude 实例独立执行，不进入当前会话执行引擎准入。
             return execution::Scope::new(
-                self.engines.harness.audit.clone(),
+                self.engines.codex().audit.clone(),
                 action,
                 &payload,
                 Some(authorization),
             )
             .recorded(async {
                 self.engines
-                    .prompt_optimization
+                    .prompt_optimization()
                     .call(action, payload, &self.state_dir, authorization)
                     .await
             })

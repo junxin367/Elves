@@ -20,7 +20,7 @@ impl HarnessController {
         tid: &str,
         authorization: &HarnessAuthorization,
     ) -> Option<Value> {
-        let quote_refs_lookup = self.engines.quote_refs.clone();
+        let quote_refs_lookup = self.engines.quote_refs().clone();
         let tid_owned = tid.to_owned();
         let (resolved_saved, legacy_rel_paths) = tokio::task::spawn_blocking(move || {
             quote_refs_lookup.workspace_file_targets_for_thread(&tid_owned)
@@ -200,7 +200,7 @@ impl HarnessController {
             // 有 target_project_id 时拉取目标项目全部 roots 与 Git 工作区根，消除别名与多 root 误判跨项目。
             if wsl_distro.is_none() && payload["instanceId"].as_str().is_none_or(str::is_empty) {
                 if payload["backend"] == "claude" {
-                    wsl_distro = self.engines.claude.wsl_distribution();
+                    wsl_distro = self.engines.claude().wsl_distribution();
                 } else if payload["backend"] == "antigravity"
                     && let Ok(cfg) = self.antigravity_default_config().await
                     && !cfg.distribution.is_empty()
@@ -600,8 +600,9 @@ impl HarnessController {
                 draft.remove("quotes");
             }
         }
-        payload["_quoteTitleSource"] = json!(title_source);
-        payload["_quoteNamingSource"] = json!(naming_source);
+        payload[elves_protocol_types::internal_keys::KEY_QUOTE_TITLE_SOURCE] = json!(title_source);
+        payload[elves_protocol_types::internal_keys::KEY_QUOTE_NAMING_SOURCE] =
+            json!(naming_source);
         let target_tid = (action != "create")
             .then(|| {
                 payload["threadId"]
@@ -612,7 +613,7 @@ impl HarnessController {
             .flatten();
         let pending_key =
             client_msg_id.unwrap_or_else(|| format!("{action}-quote-{}", uuid::Uuid::new_v4()));
-        self.engines.quote_refs.stage_pending(
+        self.engines.quote_refs().stage_pending(
             &pending_key,
             target_tid.as_deref(),
             assembled.entry.clone(),
@@ -631,7 +632,7 @@ impl HarnessController {
         authorization: &HarnessAuthorization,
     ) {
         let source_has_quotes = {
-            let quote_refs_check = self.engines.quote_refs.clone();
+            let quote_refs_check = self.engines.quote_refs().clone();
             let source_owned = source_id.to_owned();
             tokio::task::spawn_blocking(move || quote_refs_check.has_entries(&source_owned))
                 .await
@@ -716,7 +717,7 @@ impl HarnessController {
         } else {
             None
         };
-        let quote_refs_fork = self.engines.quote_refs.clone();
+        let quote_refs_fork = self.engines.quote_refs().clone();
         let source_owned = source_id.to_owned();
         let new_owned = new_id.to_owned();
         let _ = tokio::task::spawn_blocking(move || {

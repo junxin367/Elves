@@ -16,7 +16,7 @@ import {
   getMainConversationPane, getMainPaneComposer, getMainPaneRef,
   readMainComposerState, readMainSessionState
 } from "../../core/pane-registry.js";
-import { busy, connected, session, stopping } from "../../core/state.js";
+import { getBusy, getConnected, session, getStopping } from "../../core/state.js";
 import { readCache, transcriptCache } from "../../core/stores.js";
 import { randomId } from "../../core/util.js";
 import { rememberDraft } from "../composer/drafts.js";
@@ -260,7 +260,7 @@ export function isLocalMessageEditInFlight(threadId = readMainSessionState().sel
     || (typeof receiptForPayload === "function" ? receiptForPayload({ threadId }) : null)
     || pending;
   if (receipt?.action === "editMessage" && receipt.payload?.threadId === threadId) return true;
-  return Boolean(editingMessage?.threadId === threadId && (editingMessage.submitting || busy));
+  return Boolean(editingMessage?.threadId === threadId && (editingMessage.submitting || getBusy()));
 }
 function clearTurnAuxState(id) {
   const paneState = typeof getMainConversationPane === "function" ? getMainConversationPane()?.state : null;
@@ -611,7 +611,7 @@ export function beginMessageEdit(threadId, item) {
     ? actionGuards.canEditLastMessage({
         thread,
         threadId: threadId || null,
-        connected: Boolean(connected),
+        connected: Boolean(getConnected()),
         readOnly: Boolean(threadReadOnly(threadId)),
         creating: false,
         hasThread: Boolean(threadId && threadId === selectedId && thread?.id === threadId),
@@ -621,14 +621,14 @@ export function beginMessageEdit(threadId, item) {
         compacting: Boolean(compactionLocked()),
         editingMessage: false,
         editingQueued: false,
-        busySending: Boolean(busy),
-        busyStopping: Boolean(stopping),
+        busySending: Boolean(getBusy()),
+        busyStopping: Boolean(getStopping()),
         pendingReceipt: Boolean(pending)
       })
     : {
         allowed: !(threadId !== selectedId || thread?.id !== threadId || metadata?.editable !== true
           || threadReadOnly(threadId) || !threadSentMessageEditAllowed(threadId)
-          || !connected || busy || stopping || pending || compactionLocked() || isActiveThread())
+          || !getConnected() || getBusy() || getStopping() || pending || compactionLocked() || isActiveThread())
       };
   if (!editGuard.allowed) return;
   if (editingMessage || editingQueuedMessage) {
@@ -727,10 +727,10 @@ export function updateMessageEditor({ followEnd = false } = {}) {
     edit.submitting
     || (pending && pending.action === "editMessage" && pending.payload?.threadId === edit.threadId)
   );
-  const locked = busy || !!pending || submitting;
+  const locked = getBusy() || !!pending || submitting;
   const stale = messageEditStale(edit);
-  const unavailable = !connected || threadReadOnly(edit.threadId) || !threadSentMessageEditAllowed(edit.threadId)
-    || stopping || compactionLocked() || isActiveThread() || stale;
+  const unavailable = !getConnected() || threadReadOnly(edit.threadId) || !threadSentMessageEditAllowed(edit.threadId)
+    || getStopping() || compactionLocked() || isActiveThread() || stale;
   const { selectedModel: chosenModel, selectedEffort: chosenEffort } = readMainComposerState();
   const unsupportedModelSettings = !!(chosenModel && chosenModel !== thread?.model
     || chosenEffort && chosenEffort !== thread?.reasoningEffort)
@@ -754,10 +754,10 @@ export function updateMessageEditor({ followEnd = false } = {}) {
         edit.submitting
         || (pending && pending.action === "editMessage" && pending.payload?.threadId === edit.threadId)
       );
-      if (busy || !!pending || curSubmitting) return false;
+      if (getBusy() || !!pending || curSubmitting) return false;
       return Boolean(
-        connected && !threadReadOnly(edit.threadId) && threadSentMessageEditAllowed(edit.threadId)
-        && !stopping && !compactionLocked() && !isActiveThread() && !messageEditStale(edit)
+        getConnected() && !threadReadOnly(edit.threadId) && threadSentMessageEditAllowed(edit.threadId)
+        && !getStopping() && !compactionLocked() && !isActiveThread() && !messageEditStale(edit)
       );
     };
     renderComposerQuotesBar(edit.quotesBar, edit.quotes, {
@@ -987,7 +987,7 @@ export function messageEditor() {
     };
     input.onkeydown = event => {
       if (event.isComposing || event.keyCode === 229) return;
-      if (event.key === "Escape" && !busy && !pending) { event.preventDefault(); cancelMessageEdit(); return; }
+      if (event.key === "Escape" && !getBusy() && !pending) { event.preventDefault(); cancelMessageEdit(); return; }
       // 用户拍板（OPT-010，2026-12-08）：历史消息行内编辑框同步跟随发送快捷键设置，
       // 避免切换为 Enter 发送后按 Ctrl + Enter 换行却误触发历史提交/文件回退；Enter 模式下同步保留 Shift + Enter 兼容换行。
       const shortcutMode = normalizeSendShortcut(sharedSettingsState.settings?.sendShortcut);
@@ -1046,7 +1046,7 @@ async function launchAgyOnboardingTerminal(edit) {
   const targetOnboarding = edit?.onboarding || null;
   if (!edit || editingMessage !== edit || !targetOnboarding || targetOnboarding.launching) return;
   if (!(session?.transport === "desktop" && session?.capabilities?.agyOnboardingTerminal === true)) return;
-  if (busy || stopping || pending || edit.submitting || !connected
+  if (getBusy() || getStopping() || pending || edit.submitting || !getConnected()
       || threadReadOnly(edit.threadId) || !threadSentMessageEditAllowed(edit.threadId)
       || compactionLocked() || isActiveThread() || messageEditStale(edit)) {
     updateMessageEditor();
@@ -1082,7 +1082,7 @@ export function queuedEditSubmittingAction(pane = null) {
   const activeReceipt = isSidePane ? (threadId ? receiptForPayload({ threadId }) : null) : pending;
   const isBusy = isSidePane
     ? Boolean(pane.composer?.state?.sending || (threadId ? receiptActivityForThread(threadId)?.busy : false))
-    : busy;
+    : getBusy();
   if (edit?.state !== "editing" || !isBusy || edit.threadId !== threadId
       || !queuedActionBusy.has(`${edit.threadId}:${edit.message.id}`)
       || activeReceipt?.deviceId !== session?.device.id || activeReceipt?.payload?.threadId !== edit.threadId
@@ -1093,8 +1093,8 @@ async function submitMessageEdit() {
   const edit = editingMessage;
   const mainState = readMainSessionState();
   const thread = mainState.thread;
-  if (!edit || busy || stopping || pending || edit.submitting || edit.onboarding?.launching
-      || threadReadOnly(edit.threadId) || !threadSentMessageEditAllowed(edit.threadId) || !connected
+  if (!edit || getBusy() || getStopping() || pending || edit.submitting || edit.onboarding?.launching
+      || threadReadOnly(edit.threadId) || !threadSentMessageEditAllowed(edit.threadId) || !getConnected()
       || edit.threadId !== mainState.selectedId || thread?.id !== mainState.selectedId || compactionLocked() || isActiveThread()) return;
   if (messageEditStale(edit)) {
     edit.error = thread.capabilities?.messageEditHistory === true
@@ -1163,7 +1163,7 @@ async function submitMessageEdit() {
   try {
     if (editingMessage !== edit || mainState.selectedId !== edit.threadId || version !== mainState.selectionVersion
         || threadReadOnly(edit.threadId) || !threadSentMessageEditAllowed(edit.threadId)
-        || !connected || compactionLocked() || isActiveThread())
+        || !getConnected() || compactionLocked() || isActiveThread())
       throw new Error("会话状态已变化，请重新核对后编辑");
     if (typeof noteLocalMessageEditStarted === "function")
       noteLocalMessageEditStarted(edit.threadId, edit.clientUserMessageId);

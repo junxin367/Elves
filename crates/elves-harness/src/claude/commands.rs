@@ -173,7 +173,7 @@ impl Claude {
         authorization
             .controller
             .engines
-            .conversation_naming
+            .conversation_naming()
             .remember_owner(&c.id, &authorization.device.id);
         let started = if goal {
             self.dispatch_native_command(
@@ -351,7 +351,7 @@ impl Claude {
                     .iter()
                     .find(|turn| {
                         turn["id"] == payload["turnId"]
-                            && turn["_nativeEditable"] == true
+                            && elves_protocol_types::TurnRef::new(turn).native_editable()
                             && turn["items"].as_array().is_some_and(|items| {
                                 items.iter().any(|item| {
                                     item["type"] == "userMessage"
@@ -365,7 +365,10 @@ impl Claude {
                 {
                     return Err(error(409, "原生历史已变化，请重新打开编辑"));
                 }
-                let edit = json!({"native_user_id":turn["_nativeUserId"],"history_head":c.native_history_head});
+                let edit = json!({
+                    "native_user_id": turn[elves_protocol_types::internal_keys::KEY_NATIVE_USER_ID],
+                    "history_head": c.native_history_head
+                });
                 let original = turn["items"]
                     .as_array()
                     .unwrap()
@@ -556,7 +559,7 @@ impl Claude {
                             .and_then(|c| c.turns.last_mut())
                             .filter(|t| t["status"] == "inProgress")
                         {
-                            turn["_stopRequested"] = json!(true);
+                            elves_protocol_types::TurnMut::new(turn).set_stop_requested(true);
                         }
                         Ok(())
                     })

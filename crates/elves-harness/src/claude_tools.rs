@@ -8,6 +8,8 @@
 //! 结构化补丁、后台任务 ID、任务 ID 由连接端 `claude_shared.py` 的 `native_tool_result` 精简后转发，
 //! 两侧字段需同步核对。
 
+use elves_protocol_types::TurnRef;
+use elves_protocol_types::internal_keys::*;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 
@@ -212,7 +214,7 @@ pub(super) fn apply_command_receipts(turns: &mut [Value], receipts: &Value) {
         if let Some(output) = receipt["output"].as_str() {
             item["backgroundOutput"] = json!(output);
             item["backgroundOutputTruncated"] = receipt["outputTruncated"].clone();
-            item["_sdkTaskResult"] = json!(true);
+            item[KEY_SDK_TASK_RESULT] = json!(true);
         }
         if matches!(
             item["backgroundStatus"].as_str(),
@@ -230,17 +232,20 @@ pub(super) fn apply_command_receipts(turns: &mut [Value], receipts: &Value) {
                     item[key] = receipt[field].clone();
                 }
             }
-            item["_sdkTaskResult"] = json!(true);
+            item[KEY_SDK_TASK_RESULT] = json!(true);
         }
     }
 }
 
 /// SDK 的终态可能不写入 JSONL；旧快照或重启不能把同一命令恢复为“已转入后台”。
-pub(super) fn retain_command_receipts(previous: &[Value], turns: &mut [Value]) {
+pub(super) fn retain_command_receipts<T: std::borrow::Borrow<Value>>(
+    previous: &[T],
+    turns: &mut [Value],
+) {
     let receipts: HashMap<_, _> = previous
         .iter()
-        .flat_map(|t| t["items"].as_array().into_iter().flatten())
-        .filter(|item| item["_sdkTaskResult"] == true)
+        .flat_map(|t| t.borrow()["items"].as_array().into_iter().flatten())
+        .filter(|item| item[KEY_SDK_TASK_RESULT] == true)
         .filter_map(|item| Some((item["id"].as_str()?, item)))
         .collect();
     if receipts.is_empty() {
@@ -262,7 +267,7 @@ pub(super) fn retain_command_receipts(previous: &[Value], turns: &mut [Value]) {
         if item["backgroundOutput"].is_null() && old["backgroundOutput"].is_string() {
             item["backgroundOutput"] = old["backgroundOutput"].clone();
             item["backgroundOutputTruncated"] = old["backgroundOutputTruncated"].clone();
-            item["_sdkTaskResult"] = json!(true);
+            item[KEY_SDK_TASK_RESULT] = json!(true);
         }
         if !matches!(
             item["backgroundStatus"].as_str(),
@@ -277,7 +282,7 @@ pub(super) fn retain_command_receipts(previous: &[Value], turns: &mut [Value]) {
             "exitCode",
             "startedAtMs",
             "backgroundEndedAtMs",
-            "_sdkTaskResult",
+            KEY_SDK_TASK_RESULT,
         ] {
             if let Some(value) = old.get(field) {
                 item[field] = value.clone();
@@ -325,21 +330,37 @@ pub(super) fn notification_turn(
             _ => {}
         }
     }
-    Some(
-        json!({"id":uuid,"_nativeUserId":uuid,"_nativeEditable":false,"_claudeAutoTurn":true,
-        "_process":generation,"status":"completed","itemsView":"full","itemsComplete":true,
-        "turnStartedAtMs":row["timestampMs"],
-        "items":[{"id":format!("{uuid}-notification"),"type":"claudeTaskNotification","source":"claude",
-            "kind":kind,"taskId":task,"status":status,"summary":summary,
-            "event":notification["event"],"statusOnly":notification["statusOnly"] == true,"ambient":notification["ambient"]==true,
-            "completedAtMs":row["timestampMs"]}]}),
-    )
+    let mut turn = json!({
+        "id": uuid,
+        "status": "completed",
+        "itemsView": "full",
+        "itemsComplete": true,
+        "turnStartedAtMs": row["timestampMs"],
+        "items": [{
+            "id": format!("{uuid}-notification"),
+            "type": "claudeTaskNotification",
+            "source": "claude",
+            "kind": kind,
+            "taskId": task,
+            "status": status,
+            "summary": summary,
+            "event": notification["event"],
+            "statusOnly": notification["statusOnly"] == true,
+            "ambient": notification["ambient"] == true,
+            "completedAtMs": row["timestampMs"]
+        }]
+    });
+    turn[KEY_NATIVE_USER_ID] = json!(uuid);
+    turn[KEY_NATIVE_EDITABLE] = json!(false);
+    turn[KEY_CLAUDE_AUTO_TURN] = json!(true);
+    turn[KEY_PROCESS] = json!(generation);
+    Some(turn)
 }
 
 /// 用户要求只有成功完成并真正唤醒原生模型才显示续跑行；不能按通知后的时间顺序认领另一分支的回复。
 pub(super) fn confirm_task_continuation(turn: &mut Value, row: &Value) {
-    if turn["_claudeAutoTurn"] != true
-        || turn["_nativeDone"] == true
+    if turn[KEY_CLAUDE_AUTO_TURN] != true
+        || TurnRef::new(turn).native_done()
         || row["type"] != "assistant"
         || row["isApiErrorMessage"] == true
         || row["message"]["model"]
@@ -433,18 +454,19 @@ pub(super) fn push_notification(
     let item = turn["items"][0].clone();
     let item_id = item["id"].as_str().unwrap_or_default().to_owned();
     if let Some(last) = turns.last_mut().filter(|last| {
-        last["_claudeAutoTurn"] == true
-            && last["_nativeDone"] != true
+        last[KEY_CLAUDE_AUTO_TURN] == true
+            && !TurnRef::new(last).native_done()
             && last["items"].as_array().is_some_and(|items| {
                 items
                     .iter()
                     .all(|item| item["type"] == "claudeTaskNotification")
             })
-    }) {
-        last["items"].as_array_mut().unwrap().push(item);
+    }) && let Some(items) = last["items"].as_array_mut()
+    {
+        items.push(item);
     } else {
         if let Some(tasks) = turns.last().and_then(carried_tasks) {
-            turn["_claudeTaskSeed"] = tasks;
+            turn[KEY_CLAUDE_TASK_SEED] = tasks;
         }
         turns.push(turn);
     }
@@ -530,10 +552,12 @@ fn unified_diff(patch: &Value) -> String {
 
 /// 记录任务清单工具调用并重算轮次计划；同一调用重复投影时按 ID 合并。
 pub(super) fn observe_plan_call(turn: &mut Value, block: &Value) {
-    if !turn["_claudePlanCalls"].is_array() {
-        turn["_claudePlanCalls"] = json!([]);
+    if !turn[KEY_CLAUDE_PLAN_CALLS].is_array() {
+        turn[KEY_CLAUDE_PLAN_CALLS] = json!([]);
     }
-    let calls = turn["_claudePlanCalls"].as_array_mut().unwrap();
+    let Some(calls) = turn[KEY_CLAUDE_PLAN_CALLS].as_array_mut() else {
+        return;
+    };
     match calls.iter_mut().find(|call| call["id"] == block["id"]) {
         Some(call) => call["input"] = block["input"].clone(),
         None => calls.push(
@@ -546,14 +570,14 @@ pub(super) fn observe_plan_call(turn: &mut Value, block: &Value) {
 
 /// 任务清单工具结果：成功时记下原生任务 ID；失败时返回通用失败卡片，保留原生报错原文。
 pub(super) fn observe_plan_result(turn: &mut Value, block: &Value, frame: &Value) -> Option<Value> {
-    let index = turn["_claudePlanCalls"]
+    let index = turn[KEY_CLAUDE_PLAN_CALLS]
         .as_array()?
         .iter()
         .position(|call| call["id"] == block["tool_use_id"])?;
     let native =
         Some(&frame["nativeToolResult"]).filter(|meta| meta["toolUseId"] == block["tool_use_id"]);
     let failed = block["is_error"] == true || native.is_some_and(|meta| meta["success"] == false);
-    let call = &mut turn["_claudePlanCalls"][index];
+    let call = &mut turn[KEY_CLAUDE_PLAN_CALLS][index];
     call["state"] = json!(if failed { "failed" } else { "done" });
     if let Some(task) = native.and_then(|meta| meta["createdTaskId"].as_str()) {
         call["taskId"] = json!(task);
@@ -568,29 +592,34 @@ pub(super) fn observe_plan_result(turn: &mut Value, block: &Value, frame: &Value
 
 /// 原生任务清单属于整个会话：新轮次从上一轮的最终清单开始，只在调用过清单工具的轮次显示计划。
 pub(super) fn carried_tasks(previous: &Value) -> Option<Value> {
-    [&previous["_claudeTasks"], &previous["_claudeTaskSeed"]]
+    [&previous[KEY_CLAUDE_TASKS], &previous[KEY_CLAUDE_TASK_SEED]]
         .into_iter()
         // 用户要求明确清空后不能恢复旧清单：空的最终状态优先于本轮开始时的旧 seed。
         .find(|tasks| tasks.is_array())
         .cloned()
 }
 
-pub(super) fn session_plan(turns: &[Value]) -> Value {
+pub(super) fn session_plan<T: std::borrow::Borrow<Value>>(turns: &[T]) -> Value {
     // 用户要求 Claude 最新清单不受正文分页影响；从完整原生投影取最后一次快照，
     // 包含显式空清单。回退后的 turns 已只含有效分支，不从旧缓存或正文推断。
     turns
         .iter()
         .rev()
-        .find_map(|turn| turn.get("plan").filter(|plan| plan.is_array()).cloned())
+        .find_map(|turn| {
+            turn.borrow()
+                .get("plan")
+                .filter(|plan| plan.is_array())
+                .cloned()
+        })
         .unwrap_or_else(|| json!([]))
 }
 
 fn recompute_plan(turn: &mut Value) {
-    let mut tasks = turn["_claudeTaskSeed"]
+    let mut tasks = turn[KEY_CLAUDE_TASK_SEED]
         .as_array()
         .cloned()
         .unwrap_or_default();
-    for call in turn["_claudePlanCalls"].as_array().into_iter().flatten() {
+    for call in turn[KEY_CLAUDE_PLAN_CALLS].as_array().into_iter().flatten() {
         if call["state"] == "failed" {
             continue;
         }
@@ -642,7 +671,7 @@ fn recompute_plan(turn: &mut Value) {
             .map(|task| json!({"step":task["subject"],"status":task["status"]}))
             .collect::<Vec<_>>()
     );
-    turn["_claudeTasks"] = json!(tasks);
+    turn[KEY_CLAUDE_TASKS] = json!(tasks);
 }
 
 fn subject(value: &Value) -> Option<String> {

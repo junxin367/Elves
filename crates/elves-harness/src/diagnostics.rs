@@ -797,10 +797,8 @@ impl HarnessController {
     ) -> anyhow::Result<HarnessAuthorization> {
         let device = self
             .auth
-            .desktop_device
-            .lock()
+            .desktop_device_snapshot()
             .await
-            .clone()
             .context("Elves 本机桌面身份尚未初始化，请先打开一次 Elves 窗口后再执行本机快照")?;
         Ok(HarnessAuthorization {
             controller: self.clone(),
@@ -818,8 +816,8 @@ impl HarnessController {
         if mode == "audit" {
             return Ok(json!({
                 "status":"ok","processId":std::process::id(),"buildId":crate::assets::DIAGNOSTIC_BUILD_ID,
-                "serviceConnected":self.engines.harness_connected.load(Ordering::SeqCst),
-                "execution":self.engines.harness.audit.snapshot()
+                "serviceConnected":self.engines.is_harness_connected(),
+                "execution":self.engines.codex().audit.snapshot()
             }));
         }
         if mode == "harnessSnapshot" {
@@ -849,7 +847,7 @@ impl HarnessController {
             if crate::antigravity::Antigravity::owns_id(thread_id) {
                 let inspection = self
                     .engines
-                    .antigravity
+                    .antigravity()
                     .admin_inspect_thread(thread_id)
                     .await?;
                 return Ok(json!({
@@ -882,7 +880,7 @@ impl HarnessController {
             }
             let result = self
                 .engines
-                .antigravity
+                .antigravity()
                 .admin_reload_thread_from_disk(thread_id)
                 .await?;
             return Ok(json!({
@@ -908,7 +906,7 @@ impl HarnessController {
             let reason = payload["reason"].as_str();
             let result = self
                 .engines
-                .antigravity
+                .antigravity()
                 .admin_rebind_native_id(thread_id, new_native_id, reason)
                 .await?;
             return Ok(json!({
@@ -917,22 +915,9 @@ impl HarnessController {
             }));
         }
         self.reload_access_key().await?;
-        let auth = self.auth.state.lock().await;
-        let active = auth
-            .devices
-            .iter()
-            .filter(|device| {
-                device.expires_at_ms > now_ms()
-                    && auth
-                        .access_key
-                        .as_ref()
-                        .is_some_and(|key| key.id == device.key_id)
-            })
-            .take(MAX_DEVICES)
-            .map(|device| (device.id.clone(), device.name.clone()))
-            .collect::<Vec<_>>();
+        let active = self.auth.active_remote_devices_for_diagnostics().await;
         let active_ids = active.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>();
-        let mut diagnostics = self.tunnel.diagnostics.state.lock().await;
+        let mut diagnostics = self.tunnel.diagnostics().state.lock().await;
         diagnostics
             .pending
             .retain(|id, pending| active_ids.contains(id) && pending.expires_at_ms > now_ms());
@@ -1045,7 +1030,7 @@ pub(super) async fn upload(
         .take(MAX_DEVICES)
         .map(|device| device.id.clone())
         .collect::<Vec<_>>();
-    let mut diagnostics = state.controller.tunnel.diagnostics.state.lock().await;
+    let mut diagnostics = state.controller.tunnel.diagnostics().state.lock().await;
     diagnostics
         .pending
         .retain(|id, pending| active.contains(id) && pending.expires_at_ms > now_ms());
@@ -1178,8 +1163,8 @@ mod tests {
             enabled: true,
             ..Default::default()
         });
-        controller.tunnel.running.store(true, Ordering::SeqCst);
-        let mut auth = controller.auth.state.try_lock().unwrap();
+        controller.tunnel.set_running(true);
+        let mut auth = controller.auth.try_lock_state_for_test().unwrap();
         let key_id = auth.access_key.as_ref().unwrap().id.clone();
         let mut headers = Vec::new();
         for (id, token) in [
@@ -1659,7 +1644,7 @@ mod tests {
     async fn diagnostics_request_upload_read_rate_limit_expiry_and_revocation() {
         let (directory, state, headers_a, headers_b) = test_state();
         let controller = &state.controller;
-        let mut events = controller.tunnel.events.subscribe();
+        let mut events = controller.tunnel.subscribe_events();
         let first = controller
             .admin(
                 "diagnostics",
@@ -1679,7 +1664,7 @@ mod tests {
         assert_eq!(
             controller
                 .tunnel
-                .diagnostics
+                .diagnostics()
                 .pending_for("device-b")
                 .await
                 .unwrap()["requestId"],
@@ -1688,7 +1673,7 @@ mod tests {
         assert!(
             controller
                 .tunnel
-                .diagnostics
+                .diagnostics()
                 .pending_for("device-a")
                 .await
                 .is_none()
@@ -1759,7 +1744,7 @@ mod tests {
         assert!(
             controller
                 .tunnel
-                .diagnostics
+                .diagnostics()
                 .pending_for("device-a")
                 .await
                 .is_none()
@@ -1775,7 +1760,7 @@ mod tests {
         );
         controller
             .tunnel
-            .diagnostics
+            .diagnostics()
             .state
             .lock()
             .await
@@ -1857,9 +1842,10 @@ mod tests {
     async fn diagnostics_http_preserves_auth_origin_body_and_media_ticket_boundaries() {
         let (_directory, state, headers, _) = test_state();
         let controller = state.controller.clone();
-        *controller.tunnel.public_origin.write().unwrap() =
-            Some("https://diagnostics.shares.zrok.io".into());
-        *controller.tunnel.channels.secondary.write().unwrap() =
+        controller
+            .tunnel
+            .set_public_origin_for_test(Some("https://diagnostics.shares.zrok.io".into()));
+        *controller.tunnel.channels().secondary.write().unwrap() =
             Some("https://diagnostics.ngrok-free.app".into());
         let discovery = channels::discover(State(state.clone()), headers.clone())
             .await

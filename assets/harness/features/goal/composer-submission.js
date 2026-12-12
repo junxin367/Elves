@@ -10,7 +10,7 @@ import {
   getConversationPanesForThread, getMainPaneRef,
   readMainSessionState
 } from "../../core/pane-registry.js";
-import { busy, connected, session } from "../../core/state.js";
+import { getBusy, getConnected, session } from "../../core/state.js";
 import { recoveryStore } from "../../core/stores.js";
 import { api } from "../api.js";
 import { clearSubmittedDraft, restoreDraft } from "../composer/draft-restore.js";
@@ -174,13 +174,13 @@ export async function manuallyResolveGoalComposer(record) {
     findInstalledReceipt()
     || (id && goalComposerRecoveries.get(id)?.id === record.id)
   );
-  if (!isCurrentRecord() || record.deviceId !== session?.device.id || busy || !connected) return;
+  if (!isCurrentRecord() || record.deviceId !== session?.device.id || getBusy() || !getConnected()) return;
   // 精简解锁说明，保留本机核对、草稿处理和结果未知时禁止重发的边界。
   const description = id
     ? "本机核对首条消息和目标后，仅继续设置目标，不重建会话或重发。未完成目标请从目标栏编辑。"
     : "本机确认未创建会话、未执行首条消息后解锁，草稿保留。无法确认时保留回执，勿重复提交。";
   if (!await confirmAction("核对目标提交", description, "已在本机核对，解除锁定", true)
-      || !isCurrentRecord() || record.deviceId !== session?.device.id || busy || !connected) return;
+      || !isCurrentRecord() || record.deviceId !== session?.device.id || getBusy() || !getConnected()) return;
   if (id) {
     try {
       const read = await api("/api/read/thread", { threadId: id });
@@ -235,7 +235,7 @@ export function renderGoalComposerRecovery(root) {
   if (readMainSessionState().selectedId !== recoveryThreadId) {
     const open = createButton({
       label: "打开已创建会话", accessibleLabel: "打开已创建会话中的目标草稿，不会重建或重发首条",
-      variant: "text", size: "sm", disabled: !connected,
+      variant: "text", size: "sm", disabled: !getConnected(),
       onClick: () => void selectThread(recoveryThreadId, { closeSidebar: false }),
     });
     box.append(open);
@@ -246,7 +246,7 @@ export function renderGoalComposerRecovery(root) {
   if (record.recoveryState === "unknown") {
     const check = createButton({
       label: "查原回执", accessibleLabel: "只查询原目标提交回执，不会重新设置目标",
-      variant: "text", size: "sm", disabled: !connected,
+      variant: "text", size: "sm", disabled: !getConnected(),
       onClick: async () => {
         if (pending?.id === record.id) return resolvePending();
         try {
@@ -262,7 +262,7 @@ export function renderGoalComposerRecovery(root) {
     const hasOtherThreadPending = Boolean(threadReceipt && threadReceipt.id !== record.id);
     const confirm = createButton({
       label: "已人工核对", accessibleLabel: "在本机核对后解除目标设置锁定",
-      variant: "text", size: "sm", disabled: !connected || busy || hasOtherThreadPending,
+      variant: "text", size: "sm", disabled: !getConnected() || getBusy() || hasOtherThreadPending,
       onClick: async () => {
         const liveReceipt = recoveryThreadId && typeof receiptForPayload === "function"
           ? receiptForPayload({ threadId: recoveryThreadId })
@@ -277,9 +277,9 @@ export function renderGoalComposerRecovery(root) {
   const restore = createButton({
     label: "恢复目标草稿", accessibleLabel: "将本次保留的目标草稿恢复到输入框",
     variant: "text", size: "sm",
-    disabled: busy || !!editingMessage || !!editingQueuedMessage || threadReadOnly() || threadDeletionLocked(),
+    disabled: getBusy() || !!editingMessage || !!editingQueuedMessage || threadReadOnly() || threadDeletionLocked(),
     onClick: () => {
-      if (busy || editingMessage || editingQueuedMessage || threadReadOnly() || threadDeletionLocked()) return;
+      if (getBusy() || editingMessage || editingQueuedMessage || threadReadOnly() || threadDeletionLocked()) return;
       const current = snapshotDraft(), payload = goalPayloadForThread(record, readMainSessionState().selectedId);
       if (!matchingDraft(current, payload) && (current.text || current.skills.length || current.attachments.length || current.goalMode)) {
         notice("当前输入已有其他草稿，请先保留该草稿，再恢复本次目标。", true); return;

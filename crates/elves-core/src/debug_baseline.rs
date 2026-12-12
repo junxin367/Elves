@@ -34,11 +34,8 @@ const HARNESS_DB_APPLICATION_ID: i64 = 0x454c5653;
 const HARNESS_DB_FORMAT_VERSION: i64 = 1;
 
 /// Debug 副本中必须清空的运行态表，避免重放正式版正在排队发送的消息或未完成操作回执。
-const SANITIZE_RUNTIME_TABLES: &[&str] = &[
-    "message_queues",
-    "operation_receipts",
-    "operation_records",
-];
+const SANITIZE_RUNTIME_TABLES: &[&str] =
+    &["message_queues", "operation_receipts", "operation_records"];
 
 /// 执行 `--reset-debug-state` 时需先清理的 Debug 状态文件（均位于 `~/.elves-debug` 内）。
 /// 刻意保留 `desktop/settings.json`（仅存窗口坐标/大小），避免重同步基线时打乱用户的正式版/Debug 分屏位置。
@@ -222,8 +219,9 @@ pub fn reset_debug_baseline(
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => {
-                    return Err(error)
-                        .with_context(|| format!("重置 Debug 状态前清理失败：{}", candidate.display()));
+                    return Err(error).with_context(|| {
+                        format!("重置 Debug 状态前清理失败：{}", candidate.display())
+                    });
                 }
             }
         }
@@ -275,9 +273,9 @@ pub fn seed_debug_baseline(
         if is_regular_non_link_file(&src_settings) {
             match copy_and_sanitize_settings(&src_settings, &target_dir.join(SETTINGS_FILE)) {
                 Ok(()) => report.copied_settings = true,
-                Err(error) => report
-                    .warnings
-                    .push(format!("同步 settings.json 失败，已改用 Debug 默认配置：{error:#}")),
+                Err(error) => report.warnings.push(format!(
+                    "同步 settings.json 失败，已改用 Debug 默认配置：{error:#}"
+                )),
             }
         }
 
@@ -291,9 +289,9 @@ pub fn seed_debug_baseline(
             } else {
                 match snapshot_and_sanitize_harness_db(&src_db, target_dir) {
                     Ok(()) => report.copied_harness_db = true,
-                    Err(error) => report
-                        .warnings
-                        .push(format!("同步 harness.db 快照失败，已改用空白数据库：{error:#}")),
+                    Err(error) => report.warnings.push(format!(
+                        "同步 harness.db 快照失败，已改用空白数据库：{error:#}"
+                    )),
                 }
             }
         }
@@ -507,7 +505,10 @@ mod tests {
 
         // 二次非强制调用应幂等跳过
         let second = seed_debug_baseline(&prod, &debug, false).unwrap();
-        assert_eq!(second.skipped_reason.as_deref(), Some("already_initialized"));
+        assert_eq!(
+            second.skipped_reason.as_deref(),
+            Some("already_initialized")
+        );
     }
 
     #[test]

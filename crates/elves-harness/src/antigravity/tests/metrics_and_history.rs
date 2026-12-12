@@ -741,7 +741,7 @@ fn restore_prefix_token_usage_after_rewind_recovers_last_step_and_respects_compa
 
     // 单轮清空后无剩余前缀，返回空值。
     let (step_empty, usage_empty) =
-        restore_prefix_token_usage_after_rewind(&[], &existing, "gemini-4-neon");
+        restore_prefix_token_usage_after_rewind(&[] as &[Value], &existing, "gemini-4-neon");
     assert_eq!(step_empty, None);
     assert!(usage_empty.is_null());
 }
@@ -2457,7 +2457,7 @@ async fn antigravity_detail_history_fingerprint_and_page_limit() {
 
 #[tokio::test]
 async fn mark_read_short_circuits_when_already_read_and_shared_turns_cow() {
-    // 1) SharedTurns：clone 零深拷贝共享 Arc，写入时写时复制互不干扰。
+    // 1) SharedTurns：clone 零深拷贝共享 Arc，写入时按轮次写时复制（既有轮次 0 拷贝）互不干扰。
     let shared_a: SharedTurns = vec![json!({ "id": "t-1", "status": "completed" })].into();
     let mut shared_b = shared_a.clone();
     assert!(
@@ -2467,7 +2467,11 @@ async fn mark_read_short_circuits_when_already_read_and_shared_turns_cow() {
     shared_b.push(json!({ "id": "t-2", "status": "completed" }));
     assert!(
         !Arc::ptr_eq(shared_a.items_arc(), shared_b.items_arc()),
-        "写入时应触发 Arc::make_mut 写时复制"
+        "写入时应触发外层指针数组写时复制"
+    );
+    assert!(
+        Arc::ptr_eq(&shared_a.as_arcs()[0], &shared_b.as_arcs()[0]),
+        "未修改的既有轮次必须保持同一 Arc 指针（按轮次共享 0 拷贝）"
     );
     assert_eq!(shared_a.len(), 1);
     assert_eq!(shared_b.len(), 2);
@@ -2535,7 +2539,7 @@ async fn mark_read_short_circuits_when_already_read_and_shared_turns_cow() {
         ag.persist_locked(&mut saved, None).await.unwrap();
     }
     let before_changes = crate::storage::test_changes(dir.path());
-    let mut events = auth.controller.tunnel.events.subscribe();
+    let mut events = auth.controller.tunnel.subscribe_events();
 
     let resp = ag
         .command("markRead", &json!({ "threadId": id }), &auth)

@@ -7,7 +7,7 @@ import {
   getAllRegisteredConversationPanes, notifyAllPanesModelsUpdated, notifySidePanesModelsUpdated,
   readMainComposerState, readMainSessionState
 } from "../../core/pane-registry.js";
-import { nativeConnectionVersion, session } from "../../core/state.js";
+import { getNativeConnectionVersion, session } from "../../core/state.js";
 import { api } from "../api.js";
 import { awaitCatalogReplacement } from "./catalog-resource.js";
 import { modelContext, modelContextKey } from "./model-catalog.js";
@@ -40,7 +40,7 @@ export async function loadModels(force = false, { includeAvailable = false, sync
     ? modelContext({ ...overrideContext, instanceId: targetInstanceId })
     : modelContext();
   const targetKey = modelContextKey(targetInstanceId);
-  const connectionGeneration = nativeConnectionVersion;
+  const connectionGeneration = getNativeConnectionVersion();
   const settingsVersion = modelSettingsVersion;
   const instanceSettingsVersion = typeof getModelSettingsVersion === "function" ? getModelSettingsVersion(targetKey) : 0;
 
@@ -60,7 +60,7 @@ export async function loadModels(force = false, { includeAvailable = false, sync
   // 确保主面板切走实例后在途请求仍能正常回填 entry + L1/L2 并把结果返回给并发等待的侧边面板。
   const isInstanceValid = () => !!scope
     && privateInputScope(session) === scope
-    && nativeConnectionVersion === connectionGeneration
+    && getNativeConnectionVersion() === connectionGeneration
     && modelSettingsVersion === settingsVersion
     && (typeof getModelSettingsVersion !== "function" || getModelSettingsVersion(targetKey) === instanceSettingsVersion)
     && sessionInstanceEnabled(targetInstanceId)

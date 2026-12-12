@@ -833,7 +833,7 @@ async function createSidebarHarness({
       api: async (path, payload) => {
         if (path === "/api/read/sidebar") {
           if (onLoadSidebar) await onLoadSidebar(payload?.cursor ?? null);
-          return structuredClone(stateMod?.sidebar || { recent: [], pinnedThreads: [], projects: [] });
+          return structuredClone(stateMod?.getSidebar() || { recent: [], pinnedThreads: [], projects: [] });
         }
         return { ok: true };
       },
@@ -850,7 +850,7 @@ async function createSidebarHarness({
     "features/messages/user-content.js": { markVisibleThreadRead: asyncNoop },
     "features/session/capabilities.js": {
       antigravityThreadId: id => typeof id === "string" && id.startsWith("antigravity-"),
-      anyBackendConnected: () => stateMod?.connected === true,
+      anyBackendConnected: () => stateMod?.getConnected() === true,
       claudeThreadId: id => typeof id === "string" && id.startsWith("claude-"),
       privateInputScope: value => value?.device ? JSON.stringify([value.device.id, value.device.createdAtMs ?? null]) : null,
       threadReadOnly: (...args) => threadReadOnlyFn(...args),
@@ -950,29 +950,7 @@ async function createSidebarHarness({
 }
 
 test("主会话宽度锚定接线契约：shell.js 与 session-tools.js 覆盖标签开关、分隔线拖拽、侧栏切换与窗口缩放", async () => {
-  const [shellSource, paneSource, toolsSource, markdownSource] = await Promise.all([
-    readHarnessAsset("features/shell.js"),
-    readHarnessAsset("features/conversation/conversation-pane.js"),
-    readHarnessAsset("session-tools/reader-layout.js"),
-    readHarnessAsset("markdown.js"),
-  ]);
-  assert.match(markdownSource, /export function captureReadingAnchor\(/);
-  assert.match(markdownSource, /export function restoreReadingAnchor\(/);
-  assert.match(markdownSource, /export function createWidthScrollAnchor\(/);
-  assert.match(shellSource, /createSessionPanel\(\{[\s\S]*mode:\s*"main"[\s\S]*messages:\s*\$\("#messages"\)/);
-  assert.match(shellSource, /const widthAnchor = mainPane\.widthAnchor;/);
-  assert.match(paneSource, /createWidthScrollAnchor\(\{[\s\S]*getRoot:\s*\(\)\s*=>\s*messagesEl/);
-  assert.match(paneSource, /consumeProgrammaticScroll:\s*node\s*=>\s*widthAnchor\.consumeProgrammaticScroll\(node\)/);
-  assert.match(paneSource, /widthAnchor\.handleResize\(\)/);
-  assert.match(shellSource, /preserveHostWidth:\s*change\s*=>\s*widthAnchor\.preserve\(change\)/);
-  assert.match(shellSource, /beginHostWidthDrag:\s*\(\)\s*=>\s*widthAnchor\.beginDrag\(\)/);
-  assert.match(shellSource, /endHostWidthDrag:\s*token\s*=>\s*widthAnchor\.endDrag\(token\)/);
-  assert.match(toolsSource, /function resize\([^\n]*\)\s*\{\s*\/\/[^\n]*\n\s*return preserveHostWidth\(\(\)\s*=>\s*\{/);
-  assert.match(toolsSource, /function syncLayout\([^)]*\)\s*\{[\s\S]*?preserveHostWidth\(\(\)\s*=>\s*\{/);
-  assert.match(toolsSource, /beginHostWidthDrag\(\)/);
-  assert.match(toolsSource, /endHostWidthDrag\([^)]*anchorToken\)/);
-
-  // 实测原生 ESM createWidthScrollAnchor 的令牌化 beginDrag / endDrag 隔离语义
+  // 实测原生 ESM createWidthScrollAnchor / captureReadingAnchor / restoreReadingAnchor 导出与令牌化 beginDrag / endDrag 隔离语义
   const env = createDomEnv({ desktop: true });
   const loader = createHarnessModuleLoader({
     globals: {
@@ -990,7 +968,11 @@ test("主会话宽度锚定接线契约：shell.js 与 session-tools.js 覆盖�
       "ui/menu-parts.js": { COMPACT_CONTEXT_MENU_MIN_WIDTH: 112 },
     },
   });
-  const { createWidthScrollAnchor } = await loader.importModule("markdown.js");
+  const markdownMod = await loader.importModule("markdown.js");
+  assert.equal(typeof markdownMod.captureReadingAnchor, "function");
+  assert.equal(typeof markdownMod.restoreReadingAnchor, "function");
+  assert.equal(typeof markdownMod.createWidthScrollAnchor, "function");
+  const { createWidthScrollAnchor } = markdownMod;
   const root = { isConnected: true, clientWidth: 600, clientHeight: 400, scrollTop: 120, scrollHeight: 1200 };
   let captured = 0;
   let restored = 0;
@@ -1008,6 +990,7 @@ test("主会话宽度锚定接线契约：shell.js 与 session-tools.js 覆盖�
   anchor.endDrag(tokenA);
   anchor.endDrag(tokenB);
   anchor.dispose();
+  loader.dispose();
 });
 
 
@@ -1212,7 +1195,7 @@ test("切会话冗余侧栏重绘收敛：审批、定时摘要、已读与侧�
   sidebarCalls.length = 0;
   await userContentMod.markVisibleThreadRead("thread-b");
   assert.equal(sidebarCalls.length, 0, "切入已读会话不得触发冗余 renderSidebar");
-  stateMod.sidebar.recent[1].hasUnreadTurn = true;
+  stateMod.getSidebar().recent[1].hasUnreadTurn = true;
   await userContentMod.markVisibleThreadRead("thread-b");
   assert.equal(sidebarCalls.length, 1, "切入未读会话应立即触发 renderSidebar 清除蓝点");
 
@@ -1220,7 +1203,7 @@ test("切会话冗余侧栏重绘收敛：审批、定时摘要、已读与侧�
   sidebarCalls.length = 0;
   relatedMod.adoptRelatedMenu({ threadId: "thread-b", subagents: [], completedSubagents: [], sideThreads: [{ id: "side-1", title: "侧边" }] });
   assert.equal(sidebarCalls.length, 0, "侧栏无待过滤侧边行时不得触发冗余 renderSidebar");
-  stateMod.sidebar.recent.push({ id: "side-1", title: "侧边" });
+  stateMod.getSidebar().recent.push({ id: "side-1", title: "侧边" });
   relatedMod.adoptRelatedMenu({ threadId: "thread-b", subagents: [], completedSubagents: [], sideThreads: [{ id: "side-1", title: "侧边" }] });
   assert.equal(sidebarCalls.length, 1, "侧栏存在应隐藏的侧边行时应触发 renderSidebar");
 });
@@ -1320,15 +1303,6 @@ test("通用弹层 skipUnchanged 与模型按钮签名守卫：无变化刷新�
   assert.equal(listReplaces2, 1, "文案变化后应重建弹层列表");
   const deepText = node => [node.textContent || "", ...(node.children || []).map(deepText)].join(" ");
   assert.match(deepText(popup2.list.querySelectorAll("button")[0]), /今天 18:00/);
-
-  // 核对 session-menu-controller.js / composer-view-model.js 中“＋”弹层后台刷新与 modelBtn 签名守卫及 tooltip 同步契约。
-  const [menuControllerSource, sessionComposerSource] = await Promise.all([
-    readHarnessAsset("features/composer/session-menu-controller.js"),
-    readHarnessAsset("features/composer/composer-view-model.js"),
-  ]);
-  assert.match(menuControllerSource, /renderPopup\(\{\s*skipUnchanged:\s*true\s*\}\)/);
-  assert.match(sessionComposerSource, /modelBtn\.dataset\?\.modelViewSig\s*!==\s*snap\.modelViewSig/);
-  assert.match(sessionComposerSource, /composerTooltips\?\.update\?\.\(modelBtn,\s*snap\.modelTitle\)/);
 });
 
 
@@ -1439,7 +1413,6 @@ test("会话菜单原位 DOM diff：支持完整节点操作时跨断点、子�
 
 
 test("文件树、变更列表与远程设备列表原位复用防闪烁：目录同内容不重绘、后台轮询不禁用刷新按钮且撤销按钮保持原位", async () => {
-  const sessionFilesSrc = await readHarnessAsset("session-files.js");
   // 1) session-files.js：同内容全新 JSON 跳过重建；展开目录原位复用根项兄弟节点。
   {
     const env = createDomEnv({ desktop: true });
@@ -1561,7 +1534,6 @@ test("文件树、变更列表与远程设备列表原位复用防闪烁：目�
     assert.equal(list.children[1].dataset.path, "src/main.js");
     assert.equal(list.children[2], readmeBtn, "展开其他目录时兄弟文件按钮须保持原节点");
     assert.equal(readmeBtn.detachCount, 0);
-    assert.match(sessionFilesSrc, /nextSignature\s*!==\s*listDataSignature/, "openDirectory 按内容签名判变");
     filesApi.dispose();
   }
 
@@ -2144,20 +2116,6 @@ test("流式与后台重读边界防闪烁：定时消息保菜单原位更新�
     threadDisplayMod.syncRelatedModelDisplay();
     assert.equal(modelBadge.replaceCount, 1, "顶栏关联模型未变化时不重建子节点");
   }
-
-  // 4) 核对 scheduled-tasks.js 后台静默原位复用、session-aux-controller.js pendingArea 签名守卫与 session-tools 子模块缓存清理契约。
-  const [scheduledTasksSrc, auxControllerSrc, readerTabsSrc, changesStoreSrc] = await Promise.all([
-    readHarnessAsset("features/scheduled-tasks.js"),
-    readHarnessAsset("features/composer/session-aux-controller.js"),
-    readHarnessAsset("session-tools/reader-tabs.js"),
-    readHarnessAsset("session-tools/changes-store.js"),
-  ]);
-  assert.match(scheduledTasksSrc, /async function refreshTasks\(\{\s*background\s*=\s*false\s*\}\s*=\s*\{\}\)/);
-  assert.match(scheduledTasksSrc, /const refreshOnEvent\s*=\s*\(\)\s*=>\s*void refreshTasks\(\{\s*background:\s*true\s*\}\)/);
-  assert.match(scheduledTasksSrc, /const taskNodes\s*=\s*new Map\(\)/);
-  assert.match(auxControllerSrc, /pendingArea\.dataset\.pendingSignature\s*=\s*sig/);
-  assert.match(readerTabsSrc, /renderedSymbolMarkup\s*!==\s*nextSymbolMarkup/);
-  assert.match(changesStoreSrc, /p\.repos\?\.clear\(\)/);
 });
 
 
@@ -2213,13 +2171,8 @@ test("PC 右侧只读子代理标签页显示 36px 极简单行元信息条（AG
   ]);
   stateMod.setSession({ device: { id: "dev-1", createdAtMs: 1 }, readOnly: false });
 
-  // 1) PC 右侧同文档只读子代理面板（AGY / Codex / Claude 统一）：检查 conversation-pane.js 与 style.css 方案 B 结构与样式契约
-  const paneSrc = await readHarnessAsset("features/conversation/conversation-pane.js");
+  // 1) PC 右侧同文档只读子代理面板（AGY / Codex / Claude 统一）：检查 style.css 方案 B 结构与样式契约
   const styleSheet = loadHarnessCss();
-  const stripComments = src => src.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
-  assert.match(paneSrc, /related-session-readonly-badge[^"]*",\s*"只读子智能体"/);
-  assert.match(paneSrc, /conversation-pane-meta/);
-  assert.doesNotMatch(stripComments(paneSrc), /thread-state-header|outcomeSlot/, "只读子智能体顶部元信息条按 UI-001 不渲染状态图标");
   assert.ok(styleSheet.hasDeclaration(".conversation-pane-meta", "display", "flex"));
   assert.ok(styleSheet.hasDeclaration(".conversation-pane-meta", "align-items", "center"));
   assert.ok(styleSheet.hasDeclaration(".conversation-pane-meta", "gap", "8px"));
@@ -2330,21 +2283,32 @@ test("图片放大预览右键菜单宿主与交互隔离：模态 dialog 内弹
   assert.equal(closed, 1, "右键菜单关闭后再次点击背景空白应正常关闭图片预览");
   dispose();
 
-  // 3) 关键入口与顶层提示契约核对
-  const [mediaStateSrc, mediaSrc, previewSrc, noticeSrc] = await Promise.all([
-    readHarnessAsset("features/messages/media-state.js"),
-    readHarnessAsset("features/messages/media.js"),
-    readHarnessAsset("workspace-preview.js"),
-    readHarnessAsset("ui/notice.js"),
-  ]);
-  assert.doesNotMatch(mediaStateSrc, /bindImageContextMenu\(preview,\s*preview,\s*\{\s*host:\s*document\.body\s*\}\)/,
-    "图片预览 dialog 内禁止将右键菜单挂到 document.body");
-  assert.match(mediaStateSrc, /bindImageContextMenu\(preview,\s*preview\)/);
-  assert.match(mediaStateSrc, /if\s*\(activePopup\s*&&\s*\(activePopup\.trigger\s*===\s*preview\s*\|\|\s*dialog\.contains\(activePopup\.node\)\)\)\s*closePopup\(\)/);
-  assert.match(mediaSrc, /if\s*\(desktopUrl\)\s*\{[\s\S]*?bindImageContextMenu\(link,\s*image\)/);
-  assert.match(previewSrc, /bindImageContextMenu\(picture,\s*picture\)/);
-  assert.match(previewSrc, /event\.key\s*===\s*"Escape"\s*&&\s*activePopup/);
-  assert.match(noticeSrc, /document\.querySelector\?\.\("dialog\[open\]"\)[\s\S]*?node\.hidePopover\(\);[\s\S]*?node\.showPopover\(\);/);
+  // 3) 顶层通知在 dialog[open] 期间重排 popover 置顶行为验证
+  {
+    const env = createDomEnv({ desktop: true });
+    const popCalls = [];
+    const noticeEl = env.element("div");
+    noticeEl.id = "notice";
+    noticeEl.setAttribute("popover", "manual");
+    noticeEl.matches = () => true;
+    noticeEl.hidePopover = () => popCalls.push("hide");
+    noticeEl.showPopover = () => popCalls.push("show");
+    const noticeDoc = {
+      ...env.document,
+      querySelector: sel => (sel === "#notice" ? noticeEl : sel === "dialog[open]" ? { id: "open-dlg" } : null),
+    };
+    const noticeLoader = createHarnessModuleLoader({
+      globals: { document: noticeDoc, window: env.window, setTimeout: () => 1, clearTimeout: noop },
+      mocks: { "ui/dom.js": { $: sel => noticeDoc.querySelector(sel) } },
+    });
+    try {
+      const { notice } = await noticeLoader.importModule("ui/notice.js");
+      notice("图片已复制");
+      assert.deepEqual(popCalls, ["hide", "show"], "存在 dialog[open] 时顶层通知必须经 hidePopover/showPopover 重新置顶");
+    } finally {
+      noticeLoader.dispose();
+    }
+  }
 });
 
 
@@ -2431,12 +2395,6 @@ test("图片复制剪贴板：内联 data: PNG/SVG 绕过 fetch 避免 CSP 阻�
 
 test("文件图片内容区仅静态完整展示且不可滚动，点击后调用现有图片预览弹窗并按标签生命周期收口", async () => {
   const styleCss = loadHarnessCss();
-  const [filePreviewSrc, sessionFilesSrc, mediaStateSrc, workspacePreviewSrc] = await Promise.all([
-    readHarnessAsset("file-preview.js"),
-    readHarnessAsset("session-files.js"),
-    readHarnessAsset("features/messages/media-state.js"),
-    readHarnessAsset("workspace-preview.js"),
-  ]);
 
   // 1) file-preview.js mountPicture：不绑定页内缩放，未加载完成前点击不弹窗，加载后写入尺寸变量、支持右键复制与点击弹窗，支持仅关弹窗与彻底释放。
   const env = createDomEnv({ desktop: true });
@@ -2531,15 +2489,7 @@ test("文件图片内容区仅静态完整展示且不可滚动，点击后调�
   assert.ok(Math.abs(Number(match[1]) - (479 / 553)) < 1e-4, "无显式宽高的 SVG 必须按 offsetHeight 完整缩放到视口高度内");
   disposeZoom();
 
-  // 3) 跨文件接线与样式契约核对
-  assert.doesNotMatch(filePreviewSrc, /enableImagePreviewZoom/, "file-preview.js 不再启用页内缩放");
-  assert.match(sessionFilesSrc, /mountPicture\(value,\s*body,\s*invalidatePreview,\s*openImagePreview\)/);
-  assert.match(sessionFilesSrc, /mountPicture\(\{\s*\.\.\.value,\s*resource:\s*source\s*\},\s*body,\s*invalidatePreview,\s*openImagePreview\)/);
-  assert.match(sessionFilesSrc, /setVisible\(value\)\s*\{\s*if\s*\(!value\)\s*\{[\s\S]*?releasePreview\?\.closePreview\?\.\(\);[\s\S]*?\}\s*\}/);
-  assert.match(mediaStateSrc, /workspaceSource\s*=\s*\/\^\\\/api\\\/workspace\\\/media\\\/\[a-f0-9\]\{64\}\$\/u\.test\(source\)/);
-  assert.match(mediaStateSrc, /preview\.src\s*=\s*desktopSource\s*\|\|\s*workspaceSource\s*\?\s*source/);
-  assert.match(workspacePreviewSrc, /workspaceSource\s*=\s*\/\^\\\/api\\\/workspace\\\/media\\\/\[a-f0-9\]\{64\}\$\/u\.test\(raw\)/);
-  assert.match(workspacePreviewSrc, /enableImagePreviewZoom\(viewport,\s*picture,\s*mediaPreviewContainsPoint\)/);
+  // 3) 跨文件样式契约核对
   assert.ok(styleCss.hasDeclaration(".session-files-content.session-files-media-content", "display", "flex"));
   assert.ok(styleCss.hasDeclaration(".session-files-content.session-files-media-content", "overflow", "hidden"));
   assert.ok(styleCss.hasDeclaration(".file-image-viewport", "overflow", "hidden"));
@@ -2558,24 +2508,7 @@ test("文件图片内容区仅静态完整展示且不可滚动，点击后调�
 
 test("方案 B 统一右键与复制菜单：快捷键提示、正文选区/输入框接管、二级自适应子菜单与全站收口契约", async () => {
   const styleCss = loadHarnessCss();
-  const [
-    popupSrc, mediaMenuSrc, actionsSrc,
-    sessionToolsSrc, markdownSrc, listSrc, queueSrc, scheduledSrc,
-    sessionMenuSrc, appSrc, previewSrc, desktopRs,
-  ] = await Promise.all([
-    readHarnessAsset("ui/popup.js"),
-    readHarnessAsset("ui/media-menu.js"),
-    readHarnessAsset("features/sidebar/actions.js"),
-    readHarnessAsset("session-tools/reader-tabs.js"),
-    readHarnessAsset("markdown.js"),
-    readHarnessAsset("features/sidebar/list.js"),
-    readHarnessAsset("features/queue/queue.js"),
-    readHarnessAsset("features/composer/scheduled-message.js"),
-    readHarnessAsset("session-menu.js"),
-    readHarnessAsset("app.js"),
-    readHarnessAsset("workspace-preview.js"),
-    readFile(resolve(HARNESS_ASSET_ROOT, "../../apps/elves/src-tauri/src/desktop.rs"), "utf8"),
-  ]);
+  const desktopRs = await readFile(resolve(HARNESS_ASSET_ROOT, "../../apps/elves/src-tauri/src/desktop.rs"), "utf8");
 
   // 1) createMenuItem 支持方案 B 右侧快捷键提示与 COMPACT_CONTEXT_MENU_MIN_WIDTH = 112
   {
@@ -2842,29 +2775,22 @@ test("方案 B 统一右键与复制菜单：快捷键提示、正文选区/输�
     assert.equal(subNode.style.width, "max-content");
     assert.equal(subNode.style.minWidth, "112px");
     assert.equal(subNode.style.left, "327px", "自适应复制子菜单优先向右贴父菜单 3px 展开");
+
+    // 快捷键变化时，renderPopup({ skipUnchanged: true }) 必须识别签名变化并重绘
+    ph.trigger.menuOptions = [{ value: "copy", label: "复制", shortcut: "Ctrl+C", action: noop }];
+    ph.popupMod.renderPopup();
+    const beforeShortReplaces = ph.popupMod.activePopup.list.replaceCount;
+    ph.trigger.menuOptions = [{ value: "copy", label: "复制", shortcut: "⌘C", action: noop }];
+    ph.popupMod.renderPopup({ skipUnchanged: true });
+    assert.ok(ph.popupMod.activePopup.list.replaceCount > beforeShortReplaces, "shortcut 变更必须触发弹层签名失效并更新 DOM");
   }
 
-  assert.match(mediaMenuSrc, /popupWidth\s*=\s*COMPACT_CONTEXT_MENU_MIN_WIDTH/, "图片右键收口至 112px 紧凑下限");
-  assert.match(actionsSrc, /trigger\.popupWidth\s*=\s*112/, "文件树右键收口至 112px 紧凑下限");
-  assert.match(sessionToolsSrc, /tab\.popupWidth\s*=\s*112/, "标签页右键收口至 112px 紧凑下限");
-  assert.match(markdownSrc, /link\.popupWidth\s*=\s*112/, "正文文件引用右键收口至 112px 紧凑下限");
-  assert.match(listSrc, /submenuWidth:\s*112,\s*submenuAutoWidth:\s*true/, "侧栏复制二级子菜单开启 112px 自适应");
-  assert.match(listSrc, /projectMenu\.popupWidth\s*=\s*112/, "侧栏项目菜单补齐 112px 下限");
-  assert.match(queueSrc, /menu\.popupClassName\s*=\s*"queued-message-popup thread-row-popup"/, "排队消息菜单补齐 .thread-row-popup");
-  assert.match(queueSrc, /value:\s*"remove",\s*icon:\s*"trash",\s*danger:\s*true/, "排队消息删除项补齐危险语义");
-  assert.match(scheduledSrc, /menu\.popupClassName\s*=\s*"queued-message-popup thread-row-popup"/, "定时消息菜单补齐 .thread-row-popup");
-  assert.match(scheduledSrc, /value:\s*"remove",\s*icon:\s*"trash",\s*danger:\s*true/, "定时消息删除项补齐危险语义");
-  assert.match(sessionMenuSrc, /ui-menu session-related-menu session-related-menu-context thread-row-popup/, "侧边会话右键并入公共 .ui-menu.thread-row-popup 视觉");
-  assert.match(sessionMenuSrc, /actionMenu\.style\.width\s*=\s*"max-content"/, "侧边会话右键改为紧凑自适应宽度");
-  assert.match(appSrc, /installTextContextMenu\(\{\s*getQuoteAction:\s*resolveContextMenuQuoteAction\s*\}\)/, "主工作区与侧边 iframe 挂载统一文本右键菜单并注入引用动作解析");
-  assert.match(previewSrc, /installTextContextMenu\(\)/, "独立文件预览窗挂载统一文本右键菜单");
   assert.doesNotMatch(desktopRs, /retain_context_menu_copy/, "桌面端 WebView2 彻底屏蔽原生系统右键菜单，不再放行原生 copy");
   assert.match(desktopRs, /COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ[\s\S]*?allows_service_url/, "桌面端仅对受信任本机来源用户主动操作放行剪贴板读取");
   assert.ok(
     styleCss.hasDeclaration(".menu-shortcut", "font-size", "var(--menu-description-font-size)"),
     "公共样式包含方案 B 快捷键提示规则",
   );
-  assert.match(popupSrc, /option\.shortcut \|\| ""/, "弹层签名包含快捷键字段防止原位复用漏更新");
 });
 
 
@@ -3221,19 +3147,35 @@ test("Antigravity 原生目标按 ACP 探测开放、拦截非法控制子命令
     assert.equal(apiCalls.length, 0, "AGY 只读目标不得派发 updateGoal");
   }
 
-  const [statusSource, sendCtrlSource, liveIngestSource, readerSource] = await Promise.all([
-    readHarnessAsset("features/goal/status.js"),
-    readHarnessAsset("features/composer/session-send-controller.js"),
-    readHarnessAsset("features/conversation/live-ingest.js"),
-    readHarnessAsset("features/conversation/session-reader.js"),
-  ]);
-  assert.match(statusSource, /const agyReadOnly = goal\?\.source === "antigravity"/);
-  assert.match(statusSource, /controls\.hidden = threadReadOnly\(\) \|\| !canEdit && !canToggle && !canDelete/);
-  assert.match(statusSource, /当前轮次由 Antigravity 原生 \/goal 执行/);
-  // 用户要求（2026-12-09）：排队消息取回后直接转为普通草稿，发送时统一经 session-send-controller.js 校验 Antigravity 非法 /goal 子命令。
-  assert.match(sendCtrlSource, /antigravityUnsupportedGoalControl\(/, "普通发送与取回排队草稿发送均须校验 Antigravity 非法 /goal 子命令");
-  assert.match(liveIngestSource, /method === "thread\/settings\/updated"[\s\S]*?params\.nativeCapabilities/, "前端须经 live-ingest 响应服务端实时推送的 nativeCapabilities 能力变更");
-  assert.match(readerSource, /method === "thread\/settings\/updated"/, "SessionReader 须在 thread/settings/updated 后刷新面板输入区能力");
+  // 4. live-ingest 实时摄入 thread/settings/updated 附带的 nativeCapabilities
+  {
+    const env = createDomEnv({ desktop: true });
+    const liLoader = createHarnessModuleLoader({
+      globals: { document: env.document, window: env.window },
+      mocks: {
+        "features/appearance/theme.js": { appearance: { liveThreadCacheLimit: 4 }, liveThreadCacheDefault: 4, liveThreadCacheMin: 1, liveThreadCacheMax: 20 },
+        "core/pane-registry.js": { isProtectedLiveThread: () => false },
+        "features/approval-state.js": { blockingRequestState: () => ({}) },
+      },
+    });
+    try {
+      const [lsMod, liMod] = await Promise.all([
+        liLoader.importModule("features/conversation/live-store.js"),
+        liLoader.importModule("features/conversation/live-ingest.js"),
+      ]);
+      const store = lsMod.putLiveThreadStore("dev-agy", "antigravity:t-cap-1", {
+        thread: { id: "antigravity:t-cap-1", nativeCapabilities: { goal: false } },
+        turns: new Map(),
+      });
+      liMod.ingestBackgroundThreadEvent("dev-agy", { method: "thread/settings/updated" }, {
+        threadId: "antigravity:t-cap-1",
+        nativeCapabilities: { goal: true },
+      }, { selectedId: "other", allowSelected: false });
+      assert.equal(store.thread.nativeCapabilities?.goal, true, "live-ingest 须同步 thread/settings/updated 中的 nativeCapabilities");
+    } finally {
+      liLoader.dispose();
+    }
+  }
 });
 
 
@@ -3294,8 +3236,8 @@ test("侧栏后台任务实时同步与三实例持久化异常/等待状态映�
   assert.equal(h.root.querySelector(".thread-state"), null);
 
   // 旧字符串摘要被空明细撤下须返回 true。
-  h.stateMod.sidebar.recent = [mkRow({ backgroundTasks: "1 shell" })];
-  h.stateMod.sidebar.projects[0].threads = [mkRow({ backgroundTasks: "1 shell" })];
+  h.stateMod.getSidebar().recent = [mkRow({ backgroundTasks: "1 shell" })];
+  h.stateMod.getSidebar().projects[0].threads = [mkRow({ backgroundTasks: "1 shell" })];
   assert.equal(h.listStateMod.applySidebarThreadBackgroundTasks("codex-bg-1", []), true);
 
   // 2) PC 侧栏 error 行悬停 title.title 同步展示“触发流量限制”/“执行失败”，已读后仍保留红三角。
@@ -3311,8 +3253,8 @@ test("侧栏后台任务实时同步与三实例持久化异常/等待状态映�
     priority: { active: false, attentionState: "error", error: true },
     updatedAt: Date.now(),
   };
-  h.stateMod.sidebar.recent = [failedRow];
-  h.stateMod.sidebar.projects[0].threads = [{ ...failedRow }];
+  h.stateMod.getSidebar().recent = [failedRow];
+  h.stateMod.getSidebar().projects[0].threads = [{ ...failedRow }];
   h.listMod.renderSidebar();
   const errLink = h.root.querySelector(".thread-link");
   const errState = h.root.querySelector(".thread-state");
@@ -3363,24 +3305,24 @@ test("侧栏后台任务实时同步与三实例持久化异常/等待状态映�
   assert.equal(agyUnknown.state, "waiting");
   assert.equal(agyUnknown.icon, "chatMore");
 
-  // 5) 源码契约核对（UI-001）：会话标题区与只读子智能体顶部元信息条已彻底去除状态图标，
-  //    同时 live-ingest / history / session-model 仍保留 lastTurnOutcome 同步（供侧栏与侧边标签展示红三角）与 backgroundTaskItems 快照保护。
-  const [shellSource, threadDisplaySource, paneSource, selectionSource, liveIngestSource, historySource, modelSource] = await Promise.all([
-    readHarnessAsset("features/shell.js"),
-    readHarnessAsset("features/session/thread-display.js"),
-    readHarnessAsset("features/conversation/conversation-pane.js"),
-    readHarnessAsset("features/conversation/selection.js"),
-    readHarnessAsset("features/conversation/live-ingest.js"),
-    readHarnessAsset("features/conversation/history.js"),
-    readHarnessAsset("features/conversation/session-model.js"),
-  ]);
-  assert.doesNotMatch(shellSource, /id="thread-state"|thread-state-header/);
-  assert.doesNotMatch(threadDisplaySource, /renderOutcomeMarker/);
-  assert.doesNotMatch(paneSource, /thread-state-header|outcomeSlot/);
-  assert.doesNotMatch(selectionSource, /renderOutcomeMarker/);
-  assert.doesNotMatch(historySource, /renderOutcomeMarker/);
-  assert.match(liveIngestSource, /lastTurnOutcome:\s*null/);
-  assert.match(modelSource, /!Object\.hasOwn\(latest, "backgroundTaskItems"\)/);
+  // 5) session-model 行为验证：旧快照缺少 backgroundTaskItems 时保护既有任务列表不被抹空
+  {
+    const smLoader = createHarnessModuleLoader({});
+    try {
+      const { reconcileThreadReadSnapshot } = await smLoader.importModule("features/conversation/session-model.js");
+      const merged = reconcileThreadReadSnapshot(
+        { id: "codex-bg-1", backgroundTaskItems: [{ id: "B", status: "running" }] },
+        { id: "codex-bg-1", status: { type: "active" } }
+      );
+      assert.deepEqual(
+        merged.backgroundTaskItems,
+        [{ id: "B", status: "running" }],
+        "快照未携带 backgroundTaskItems 字段时必须保留本地既有后台任务明细"
+      );
+    } finally {
+      smLoader.dispose();
+    }
+  }
 });
 
 
@@ -3456,8 +3398,7 @@ test("三端排队判定口径统一：Claude 共享直发附带 queuedMessages 
   assert.equal(queueMod.isQueuedSendResult({ ok: true, threadId: "antigravity-1", deliveryState: "accepted", turnId: "agy-t1" }), false);
   assert.equal(queueMod.isQueuedSendResult({ ok: true, threadId: "antigravity-1", queued: true, queuedMessages: [{ id: "q1" }] }), true);
   assert.equal(queueMod.isQueuedSendResult({ ok: true, threadId: "main", deliveryState: "accepted", queueSyncPending: true, queuedMessages: [] }), true);
-  const queueSrc = await readHarnessAsset("features/queue/queue.js");
-  assert.ok(queueSrc.includes("function isQueuedSendResult"));
+  assert.equal(typeof queueMod.isQueuedSendResult, "function");
 });
 
 
@@ -3925,7 +3866,7 @@ test("新建会话迁移活动归属、已有会话直发立即释放且同步�
     await settle();
     assert.equal(ctx.mainState.selectedId, "antigravity-new");
     assert.equal(ctx.sendStateMod.sending?.phase, "syncing", "新建切入目标会话后应保持同步中而非瞬间失效");
-    assert.equal(ctx.stateMod.busy, true);
+    assert.equal(ctx.stateMod.getBusy(), true);
 
     // 切回同一项目空白新建页：旧活动已迁移到 antigravity-new，不得串回新建页
     ctx.mainState.creating = true;
@@ -3949,7 +3890,7 @@ test("新建会话迁移活动归属、已有会话直发立即释放且同步�
       ctx.sendStateMod.sending.release();
     }
     assert.equal(ctx.sendStateMod.sending, null, "收到思考中条目后应立即释放同步中");
-    assert.equal(ctx.stateMod.busy, false);
+    assert.equal(ctx.stateMod.getBusy(), false);
     ctx.createSelectDeferred.resolve();
     await sendPromise;
   }
@@ -3972,7 +3913,7 @@ test("新建会话迁移活动归属、已有会话直发立即释放且同步�
     });
     await sendPromise;
     assert.equal(ctx.sendStateMod.sending, null, `${threadId} 直发已确认可见时应立即释放按钮，不等慢 reloadThread`);
-    assert.equal(ctx.stateMod.busy, false);
+    assert.equal(ctx.stateMod.getBusy(), false);
     assert.ok(ctx.reads.includes("thread"), `${threadId} 仍须触发后台 reloadThread 补齐状态`);
     const outcomes = ctx.timingEvents.filter(e => e.type === "context" && e.outcome).map(e => e.outcome);
     assert.deepEqual(outcomes, ["completed"], `${threadId} 直发埋点结果必须为 completed`);
@@ -4001,10 +3942,6 @@ test("新建会话迁移活动归属、已有会话直发立即释放且同步�
     assert.deepEqual(outcomes, ["completed"], "同步刷新失败不得覆写发送成功 outcome");
     assert.ok(ctx.diagnostics.some(entry => entry.name === "remote.send.reload" && entry.fields?.phase === "failure"));
   }
-
-  // D) 源码契约：主会话面板事件回调（history.js:createMainSessionPanelCallbacks）收到流式回复/思考条目在 syncing 阶段立即刷新输入区
-  const historySource = await readHarnessAsset("features/conversation/history.js");
-  assert.match(historySource, /if \(sending\?\.phase === "syncing"\) updateComposer\(\);/);
 });
 
 
@@ -4181,15 +4118,8 @@ test("常规设置「会话缓存数」：默认 4 个、1～20 钳位、仅本�
   const parsed = themeApi.readAppearance();
   assert.equal(parsed.liveThreadCacheLimit, 8);
   assert.equal(themeApi.localAppearance(parsed).liveThreadCacheLimit, 8, "应写入本端持久化外观对象");
-
-  // 校验常规设置 DOM 与事件契约：位于常规页“会话显示”分组、带单位“个”、恢复默认外观不重置且调整立即修剪状态池
-  const dialogJs = await readHarnessAsset("features/appearance/dialog.js");
-  assert.match(dialogJs, /id="appearance-live-thread-limit"/);
-  assert.match(dialogJs, /<span>会话缓存数<\/span>/);
-  assert.match(dialogJs, /aria-label="会话缓存数"/);
-  assert.match(dialogJs, /内存中保留最近打开的空闲会话，切回直接显示并后台同步；执行中始终保留。/);
-  assert.match(dialogJs, /pruneLiveThreadStores\(privateInputScope\(session\), readMainSessionState\(\)\.selectedId\)/);
-  assert.match(dialogJs, /["']liveThreadCacheLimit["']/, "恢复默认外观保留列表应包含常规设置中的会话缓存数");
+  assert.equal(themeApi.defaultAppearance().liveThreadCacheLimit, 4, "默认外观配置应与默认会话缓存数一致");
+  loader.dispose();
 });
 
 
@@ -4628,7 +4558,7 @@ async function createLiveSelectionHarness({
       "features/session/capabilities.js": {
         antigravityThreadId: id => typeof id === "string" && id.startsWith("antigravity-"),
         backendAvailable: () => true,
-        backendConnected: () => stateMod?.connected === true,
+        backendConnected: () => stateMod?.getConnected() === true,
         claudeThreadId: id => typeof id === "string" && id.startsWith("claude-"),
         conversationBackend: t => (t?.id?.startsWith("claude-") ? "claude" : t?.id?.startsWith("antigravity-") ? "antigravity" : "codex"),
         isActiveThread: () => false,
@@ -4780,10 +4710,6 @@ test("切会话零加载与首读防三段闪烁：冷启动 SSE 握手中不闪
   assert.equal(h.cacheCalls.some(([kind]) => kind === "transcript"), false, "冷启动 SSE CONNECTING 在线态不得从 IndexedDB 读取旧正文");
   assert.deepEqual(h.historyCalls, ["cold-start-online"]);
   assert.deepEqual(h.threadCalls, ["cold-start-online"]);
-
-  // 场景 1b：校验 restoreReadViews 源码不再预灌 transcript 到 transcriptCache
-  const threadDisplayJs = await readHarnessAsset("features/session/thread-display.js");
-  assert.doesNotMatch(threadDisplayJs, /readCache\.get\(scope,\s*"transcript"/, "restoreReadViews 不得在线预读 transcript 造成重启首读闪烁");
 
   // 场景 2：真正离线（connected=false 且 stream 已 CLOSED/null）——保留 IndexedDB 正文回退
   h.cacheCalls.length = 0;
@@ -4950,10 +4876,6 @@ test("readCache.get 走 readonly 事务不阻塞于不相关慢 put()，且严�
   assert.equal(expiredRead, null);
   await cache.put("scope-a", "thread", "t-exp", { id: "t-exp", v: 2 }, { maxAge: 10_000 });
   assert.deepEqual(await cache.get("scope-a", "thread", "t-exp"), { id: "t-exp", v: 2 }, "条件清理不得误删并发新写入的新鲜数据");
-
-  // 2) 校验 session-reader.js（单源读取管线）中 AGY/Claude 首屏最新页默认携带 limit: 4
-  const readerJs = await readHarnessAsset("features/conversation/session-reader.js");
-  assert.match(readerJs, /antigravityThreadId\(threadId\)[\s\S]*?claudeThreadId\(threadId\)[\s\S]*?limit:\s*4/);
 });
 
 

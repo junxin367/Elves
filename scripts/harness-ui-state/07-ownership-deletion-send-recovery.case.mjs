@@ -957,9 +957,9 @@ async function createThreadOwnershipHarness({ claude = false, remote = false, le
     set thread(v) { thread = v; },
     get session() { return stateMod.session; },
     set session(v) { stateMod.setSession(v); },
-    get connected() { return stateMod.connected; },
+    get connected() { return stateMod.getConnected(); },
     set connected(v) { stateMod.setConnected(v); },
-    get nativeConnectionVersion() { return stateMod.nativeConnectionVersion; },
+    get nativeConnectionVersion() { return stateMod.getNativeConnectionVersion(); },
     set nativeConnectionVersion(v) { stateMod.setNativeConnectionVersion(v); },
     threadOwnedElsewhere: (...args) => capMod.threadOwnedElsewhere(...args),
     threadReadOnly: (...args) => capMod.threadReadOnly(...args),
@@ -1545,7 +1545,7 @@ async function createSidebarDeletionHarness({
     assert.equal(mainState.selectedId, control.id);
     assert.equal(draftsMod.drafts.get(control.id), "另一会话草稿");
     assert.equal(deletionStateMod.threadDeletions.get(deletionStateMod.threadDeletionKey(control.id, "device-a")), controlRecord);
-    assert.equal(stateMod.sidebar.recent.some(item => item.id === control.id), true);
+    assert.equal(stateMod.getSidebar().recent.some(item => item.id === control.id), true);
     assert.equal(removedDrafts.some(record => record.id === control.id), false);
   };
 
@@ -2908,10 +2908,10 @@ test("过期侧边阅读后提交已读，清除父会话蓝点并保留其它�
   assert.equal(h.mainState.thread.hasUnreadTurn, false);
   assert.equal(parent.sideThreadAttention.unread, false);
   assert.equal(otherParent.sideThreadAttention.unread, true);
-  assert.deepEqual(h.stateMod.sidebar.unreadSideThreads.map(item => item.id), ["other-side"]);
+  assert.deepEqual(h.stateMod.getSidebar().unreadSideThreads.map(item => item.id), ["other-side"]);
 
   parent.sideThreadAttention.unread = true;
-  h.stateMod.sidebar.unreadSideThreads.push(
+  h.stateMod.getSidebar().unreadSideThreads.push(
     { id: "side", parentThreadId: "parent" },
     { id: "same-parent-side", parentThreadId: "parent" }
   );
@@ -3379,7 +3379,7 @@ test("删除成功回执后迟到详情409只保留成功提示，不恢复会�
   assert.equal(deletionStateMod.threadDeleted(target.id), true);
   assert.equal(mainState.selectedId, null);
   assert.equal(draftsMod.drafts.has(target.id), false);
-  assert.equal(stateMod.sidebar.recent.some(item => item.id === target.id), false);
+  assert.equal(stateMod.getSidebar().recent.some(item => item.id === target.id), false);
   assert.deepEqual(locations, ["/"]);
   read.reject(Object.assign(new Error(`Codex 操作失败：thread not loaded: ${target.id}`), { code: 409 }));
   await settle();
@@ -3407,7 +3407,7 @@ test("删除挂起期间同设备同会话的原生删除事实先生效，迟�
   assert.equal(confirmed.state, "deleted");
   assert.equal(confirmed.id, "original-delete-receipt");
   assert.equal(h.draftsMod.drafts.has(h.target.id), false);
-  assert.equal(h.stateMod.sidebar.recent.some(item => item.id === h.target.id), false);
+  assert.equal(h.stateMod.getSidebar().recent.some(item => item.id === h.target.id), false);
   h.failReply();
   await deletion;
   assert.equal(h.deletionStateMod.threadDeletions.get(key), confirmed);
@@ -3429,7 +3429,7 @@ test("删除尚无原生确认时迟到HTTP失败保留原回执unknown并弹出
   assert.equal(record.state, "unknown");
   assert.equal(h.persisted().find(item => item.threadId === h.target.id).state, "unknown");
   assert.equal(h.draftsMod.drafts.get(h.target.id), "删除目标草稿");
-  assert.equal(h.stateMod.sidebar.recent.some(item => item.id === h.target.id), true);
+  assert.equal(h.stateMod.getSidebar().recent.some(item => item.id === h.target.id), true);
   assert.deepEqual(h.notices, [{ message: "Failed to fetch", error: true }]);
   assert.equal(h.calls.length, 1);
   h.assertControlRetained();
@@ -3445,7 +3445,7 @@ test("其他 Codex 持有明确拒绝删除时展示简洁提示，解除锁定�
   await deletion;
   assert.equal(h.deletionStateMod.threadDeletions.has(h.deletionStateMod.threadDeletionKey(h.target.id)), false);
   assert.equal(h.draftsMod.drafts.get(h.target.id), "删除目标草稿");
-  assert.equal(h.stateMod.sidebar.recent.some(item => item.id === h.target.id), true);
+  assert.equal(h.stateMod.getSidebar().recent.some(item => item.id === h.target.id), true);
   assert.deepEqual(h.notices, [{ message, error: true }]);
   assert.equal(h.calls.length, 1);
   h.assertControlRetained();
@@ -3492,7 +3492,7 @@ test("服务模式返回明确删除回执后立即清理目标，不提示未�
   });
   await deletion;
   assert.equal(h.deletionStateMod.threadDeleted(h.target.id), true);
-  assert.equal(h.stateMod.sidebar.recent.some(item => item.id === h.target.id), false);
+  assert.equal(h.stateMod.getSidebar().recent.some(item => item.id === h.target.id), false);
   assert.deepEqual(h.notices, [{ message: "会话已永久删除", error: false }]);
   assert.equal(refreshed, 1);
   assert.equal(h.calls.length, 1);
@@ -4171,7 +4171,7 @@ test("远程新建首条携带草稿 Fast 布尔值，开启时明确默认模�
     h.setInstanceId(() => "codex:local");
     h.setCurrentModelId(() => "gpt-default");
     const scope = JSON.stringify([h.stateMod.session.device.id, h.stateMod.session.device.createdAtMs]);
-    const fastOwner = JSON.stringify([scope, "codex:local", h.stateMod.nativeConnectionVersion]);
+    const fastOwner = JSON.stringify([scope, "codex:local", h.stateMod.getNativeConnectionVersion()]);
     h.optionsStateMod.setModelsScope(h.modelCatalogMod.modelContextKey("codex:local"));
     h.optionsStateMod.setModels([{ model: "gpt-default" }]);
     h.optionsStateMod.setModelDefaults({
@@ -4248,7 +4248,7 @@ test("仅当前会话保存 Fast 期间阻止抢先发送，其他会话的保�
   h.setInstanceId(() => "codex:local");
   h.setCurrentModelId(() => "gpt-5.4");
   const scope = JSON.stringify([h.stateMod.session.device.id, h.stateMod.session.device.createdAtMs]);
-  const fastOwner = JSON.stringify([scope, "codex:local", h.stateMod.nativeConnectionVersion]);
+  const fastOwner = JSON.stringify([scope, "codex:local", h.stateMod.getNativeConnectionVersion()]);
   h.optionsStateMod.setModelsScope(h.modelCatalogMod.modelContextKey("codex:local"));
   h.optionsStateMod.setModels([{ model: "gpt-5.4" }]);
   h.optionsStateMod.setModelDefaults({
@@ -4374,7 +4374,7 @@ test("Claude 新建入口先等待目录信任，确认才提交一次创建，�
       assert.equal(h.actions.length, 1);
       assert.equal(h.prompt.value, h.originalText);
       assert.equal(h.draftsMod.submittedDrafts.has(submittedPayload), false);
-      assert.equal(h.stateMod.busy, false);
+      assert.equal(h.stateMod.getBusy(), false);
     }
   }
 });
@@ -5261,7 +5261,7 @@ test("清理旧授权后立即允许新发送，旧发送迟到成功不能释�
   await settle();
   await h.draftRestoreMod.clearPrivateInputs();
   h.sendController.onRebind({ expectDraftRestore: false });
-  assert.equal(h.stateMod.busy, false);
+  assert.equal(h.stateMod.getBusy(), false);
   assert.equal(h.sendStateMod.sending, null);
 
   h.stateMod.setSession({ device: { id: "device-b", createdAtMs: 2 }, readOnly: false, capabilities: {} });
@@ -5275,14 +5275,14 @@ test("清理旧授权后立即允许新发送，旧发送迟到成功不能释�
 
   h.complete(0);
   await oldSend;
-  assert.equal(h.stateMod.busy, true);
+  assert.equal(h.stateMod.getBusy(), true);
   assert.equal(h.sendStateMod.sending, currentSending);
   assert.equal(h.draftsMod.drafts.get("main"), h.originalText);
   assert.deepEqual(h.notices, []);
 
   h.complete(1);
   await newSend;
-  assert.equal(h.stateMod.busy, false);
+  assert.equal(h.stateMod.getBusy(), false);
   assert.equal(h.sendStateMod.sending, null);
   assert.equal(h.draftsMod.drafts.has("main"), false);
 });

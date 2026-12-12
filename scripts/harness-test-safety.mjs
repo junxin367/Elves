@@ -5,7 +5,14 @@
 // 绕过 V8 堆上限直接打爆整机提交内存并拖垮宿主机上的 elves.exe。
 //
 // 本模块在加载时自动幂等安装全进程 `node:assert` / `node:assert/strict` / `assert.Assert` 安全防爆包装器：
-// 1. 断言通过快路径：直接按原语义（Object.is / util.isDeepStrictEqual）返回，零额外对象遍历开销；
+// 1. 通过/失败判定 100% 交还 Node 原生实现（ARCH-R08，禁止自写等价判定与二分图匹配）：
+//    - strictEqual / notStrictEqual：`Object.is`；
+//    - deepStrictEqual / notDeepStrictEqual：`util.isDeepStrictEqual`；
+//    - 宽松 equal / deepEqual / notEqual / notDeepEqual：调用原生 `assert.equal` / `assert.deepEqual(a, b, "<简短信息>")` 并捕获 AssertionError；
+//    - partialDeepStrictEqual：高危对象调用原生 `partialDeepStrictEqual(a, b, SENTINEL_ERROR)`（Node `innerFail` 遇 Error 实例在构造 AssertionError / myersDiff 前直接抛出）；
+//    - 已在 Node v22.23.4（2026-12-11）实测验证：带显式字符串 message 时宽松 `deepEqual` 不生成 diff（50k 行文本 0.08ms / 0MB、250 节点循环树 0.82ms / 0.13MB），
+//      但严格 `deepStrictEqual` 与 `partialDeepStrictEqual` 传字符串 message 仍会生成 diff，因此高危对象绝不调用带字符串或无参的原生严格断言；
+//      向 `partialDeepStrictEqual` 传入预分配哨兵 Error 时直接短路抛出哨兵（50k 行文本 0.02ms / 0MB、250 节点循环树 0.16ms / 0.01MB），零 diff。
 // 2. 普通小对象失败：按真实参数个数原样透传 Node 原生实现，100% 保留原生彩色 diff、重载语义与错误格式；
 // 3. 高危对象失败（模拟 DOM、循环引用、超大对象图、超大 TypedArray、超多行长文本、内建对象挂载大属性）：
 //    在构造 AssertionError 前先投影为有界可读摘要或安全 Error 镜像，彻底绕开 myersDiff 的 O(N²) 堆外爆炸，
@@ -50,10 +57,6 @@ function isCanonicalIndexKey(key, length) {
   if (code < 48 || code > 57) return false;
   const idx = Number(key);
   return Number.isInteger(idx) && idx >= 0 && idx < length && String(idx) === key;
-}
-
-function isSameValueZero(a, b) {
-  return Object.is(a, b) || (a === 0 && b === 0);
 }
 
 function isObjectLike(val) {
@@ -776,472 +779,48 @@ export function buildSafeErrorMirror(err, depth = 0, seen = new Set()) {
 }
 
 // ---------------------------------------------------------------------------
-// 语义保真的 partialDeepStrictEqual（对齐 Node 22 原生语义）
+// 原生判定桥接（ARCH-R08：通过/失败判定 100% 交还 Node 原生实现，包装层只负责裁剪报错）
 // ---------------------------------------------------------------------------
 
-function matchOwnExtraPropsPartial(actual, expected, seen, skipIndexLength = -1) {
-  for (const key of Object.keys(expected)) {
-    if (skipIndexLength >= 0 && isCanonicalIndexKey(key, skipIndexLength)) continue;
-    if (!Object.prototype.propertyIsEnumerable.call(actual, key)) return false;
-    if (!isPartialDeepStrictMatch(actual[key], expected[key], seen)) return false;
-  }
-  for (const sym of Object.getOwnPropertySymbols(expected)) {
-    const desc = Object.getOwnPropertyDescriptor(expected, sym);
-    if (!desc?.enumerable) continue;
-    if (!Object.prototype.propertyIsEnumerable.call(actual, sym)) return false;
-    if (!isPartialDeepStrictMatch(actual[sym], expected[sym], seen)) return false;
-  }
-  return true;
+// Node v22.23.4 实测：宽松 assert.equal / assert.deepEqual 传入显式简短字符串 message 时，
+// AssertionError 跳过 createErrDiff / myersDiff，不会在大对象或长文本上触发 O(N²) 堆外爆炸。
+const LOOSE_PROBE_MESSAGE = "__elves_safe_assert_probe__";
+
+// Node v22.23.4 实测：严格 partialDeepStrictEqual 即使传字符串 message 仍会生成 diff，
+// 但传入预分配 Error 实例作为 message 参数时，Node innerFail 会在构造 AssertionError 与 myersDiff 前直接抛出该哨兵 Error。
+const PARTIAL_PROBE_SENTINEL = new Error("__elves_partial_deep_strict_probe__");
+
+function isNativeAssertionFailure(err, OrigAssertionError) {
+  return err instanceof OrigAssertionError || err?.code === "ERR_ASSERTION";
 }
 
-const BIPARTITE_DENSE_CACHE_LIMIT = 250_000;
-
-// 通用 Kuhn 增广路二分图最大匹配（O(V * E) 多项式时间）：
-// 严格等价于回溯一对一匹配，但彻底避免大集合最坏情况 O(N!) 指数卡死；
-// 当 leftCount * rightCount > 250_000 时改用按需稀疏 Map 缓存（并在超过上限后停止写入直接计算），
-// 并复用单份 visitedStamp 数组，消除超大集合触发 GB 级 TypedArray 分配风险。
-export function hasCompleteBipartiteMatch(leftCount, rightCount, tryFastRightIndices, canMatch) {
-  if (leftCount === 0) return true;
-  if (rightCount < leftCount) return false;
-  const matchR = new Int32Array(rightCount).fill(-1);
-  const visitedStamp = new Int32Array(rightCount);
-  const totalPairs = leftCount * rightCount;
-  const useDenseCache = totalPairs <= BIPARTITE_DENSE_CACHE_LIMIT;
-  // 稠密模式：0 = 未知，1 = 可匹配，-1 = 不可匹配；稀疏模式：Map<idx, boolean> 且限制写入条目数
-  const denseCache = useDenseCache ? new Int8Array(totalPairs) : null;
-  const sparseCache = useDenseCache ? null : new Map();
-
-  function checkEdge(i, j) {
-    const idx = i * rightCount + j;
-    if (denseCache !== null) {
-      const cached = denseCache[idx];
-      if (cached !== 0) return cached === 1;
-      const ok = Boolean(canMatch(i, j));
-      denseCache[idx] = ok ? 1 : -1;
-      return ok;
-    }
-    if (sparseCache.has(idx)) return sparseCache.get(idx);
-    const ok = Boolean(canMatch(i, j));
-    if (sparseCache.size < BIPARTITE_DENSE_CACHE_LIMIT) {
-      sparseCache.set(idx, ok);
-    }
-    return ok;
-  }
-
-  function dfs(i, stamp) {
-    const fastIndices = tryFastRightIndices ? tryFastRightIndices(i) : null;
-    if (fastIndices) {
-      for (const j of fastIndices) {
-        if (visitedStamp[j] === stamp) continue;
-        if (!checkEdge(i, j)) continue;
-        visitedStamp[j] = stamp;
-        if (matchR[j] === -1 || dfs(matchR[j], stamp)) {
-          matchR[j] = i;
-          return true;
-        }
-      }
-    }
-    for (let j = 0; j < rightCount; j++) {
-      if (visitedStamp[j] === stamp) continue;
-      if (!checkEdge(i, j)) continue;
-      visitedStamp[j] = stamp;
-      if (matchR[j] === -1 || dfs(matchR[j], stamp)) {
-        matchR[j] = i;
-        return true;
-      }
-    }
-    return false;
-  }
-
-  for (let i = 0; i < leftCount; i++) {
-    if (!dfs(i, i + 1)) return false;
-  }
-  return true;
-}
-
-function matchSetPartial(actual, expected, seen) {
-  if (!(actual instanceof Set) || actual.size < expected.size) return false;
-  const actualVals = [...actual.values()];
-  const usedPrim = new Uint8Array(actualVals.length);
-  const objectExpected = [];
-
-  // 原始值先直接通过 actual.has(v) 一步到位校验并占位，剩余对象项进入一对一二分图匹配
-  for (const expVal of expected.values()) {
-    if (expVal === null || typeof expVal !== "object") {
-      if (!actual.has(expVal)) return false;
-      for (let j = 0; j < actualVals.length; j++) {
-        if (!usedPrim[j] && isSameValueZero(actualVals[j], expVal)) {
-          usedPrim[j] = 1;
-          break;
-        }
-      }
-    } else {
-      objectExpected.push(expVal);
-    }
-  }
-
-  if (objectExpected.length > 0) {
-    const remainingActual = [];
-    for (let j = 0; j < actualVals.length; j++) {
-      if (!usedPrim[j]) remainingActual.push(actualVals[j]);
-    }
-    const ok = hasCompleteBipartiteMatch(
-      objectExpected.length,
-      remainingActual.length,
-      i => {
-        const expVal = objectExpected[i];
-        const idx = remainingActual.findIndex(v => isSameValueZero(v, expVal));
-        return idx >= 0 ? [idx] : null;
-      },
-      (i, j) => isPartialDeepStrictMatch(remainingActual[j], objectExpected[i], seen)
-    );
-    if (!ok) return false;
-  }
-
-  return matchOwnExtraPropsPartial(actual, expected, seen);
-}
-
-function matchMapPartial(actual, expected, seen) {
-  if (!(actual instanceof Map) || actual.size < expected.size) return false;
-  const actualEntries = [...actual.entries()];
-  const usedPrim = new Uint8Array(actualEntries.length);
-  const objectEntries = [];
-
-  for (const [expKey, expVal] of expected.entries()) {
-    if (expKey === null || typeof expKey !== "object") {
-      if (!actual.has(expKey)) return false;
-      if (!isPartialDeepStrictMatch(actual.get(expKey), expVal, seen)) return false;
-      for (let j = 0; j < actualEntries.length; j++) {
-        if (!usedPrim[j] && isSameValueZero(actualEntries[j][0], expKey)) {
-          usedPrim[j] = 1;
-          break;
-        }
-      }
-    } else {
-      objectEntries.push([expKey, expVal]);
-    }
-  }
-
-  if (objectEntries.length > 0) {
-    const remainingEntries = [];
-    for (let j = 0; j < actualEntries.length; j++) {
-      if (!usedPrim[j]) remainingEntries.push(actualEntries[j]);
-    }
-    const ok = hasCompleteBipartiteMatch(
-      objectEntries.length,
-      remainingEntries.length,
-      i => {
-        const [expKey] = objectEntries[i];
-        if (!actual.has(expKey)) return null;
-        const idx = remainingEntries.findIndex(([actKey]) => isSameValueZero(actKey, expKey));
-        return idx >= 0 ? [idx] : null;
-      },
-      (i, j) => {
-        const [expKey, expVal] = objectEntries[i];
-        const [actKey, actVal] = remainingEntries[j];
-        return isPartialDeepStrictMatch(actKey, expKey, seen) && isPartialDeepStrictMatch(actVal, expVal, seen);
-      }
-    );
-    if (!ok) return false;
-  }
-
-  return matchOwnExtraPropsPartial(actual, expected, seen);
-}
-
-// 轻量安全的局部深比较，仅当 partialDeepStrictEqual 入参命中高危大对象/DOM 预算时替代原生入口防止失败路径爆内存。
-function isPartialDeepStrictMatch(actual, expected, seen = new WeakMap()) {
-  if (Object.is(actual, expected)) return true;
-  if (actual === null || expected === null || typeof actual !== "object" || typeof expected !== "object") {
-    return false;
-  }
-  if (isDeepStrictEqual(actual, expected)) return true;
-
-  let paired = seen.get(actual);
-  if (paired && paired.has(expected)) return true;
-  if (!paired) {
-    paired = new WeakSet();
-    seen.set(actual, paired);
-  }
-  paired.add(expected);
-
+function nativeIsLooseEqual(origLooseEqual, OrigAssertionError, actual, expected) {
   try {
-    if (expected instanceof Error) {
-      if (!(actual instanceof Error)) return false;
-      if (expected.name && actual.name !== expected.name) return false;
-      if (expected.message && actual.message !== expected.message) return false;
-      if ("cause" in expected) {
-        if (!("cause" in actual)) return false;
-        if (!isPartialDeepStrictMatch(actual.cause, expected.cause, seen)) return false;
-      }
-      if (typeof AggregateError === "function" && expected instanceof AggregateError) {
-        if (!(actual instanceof AggregateError)) return false;
-        if (!isPartialDeepStrictMatch(actual.errors, expected.errors, seen)) return false;
-      }
-      return matchOwnExtraPropsPartial(actual, expected, seen);
-    }
-
-    if (Array.isArray(expected)) {
-      if (!Array.isArray(actual) || actual.length < expected.length) return false;
-      let searchFrom = 0;
-      for (let i = 0; i < expected.length; i++) {
-        let matched = false;
-        for (let j = searchFrom; j < actual.length; j++) {
-          if (isPartialDeepStrictMatch(actual[j], expected[i], seen)) {
-            searchFrom = j + 1;
-            matched = true;
-            break;
-          }
-        }
-        if (!matched) return false;
-      }
-      return matchOwnExtraPropsPartial(actual, expected, seen, expected.length);
-    }
-
-    if (expected instanceof Map) {
-      return matchMapPartial(actual, expected, seen);
-    }
-
-    if (expected instanceof Set) {
-      return matchSetPartial(actual, expected, seen);
-    }
-
-    if (expected instanceof RegExp) {
-      if (!(actual instanceof RegExp)) return false;
-      if (actual.source !== expected.source
-        || actual.flags !== expected.flags
-        || actual.lastIndex !== expected.lastIndex) {
-        return false;
-      }
-      return matchOwnExtraPropsPartial(actual, expected, seen);
-    }
-
-    if (expected instanceof Date) {
-      if (!(actual instanceof Date)) return false;
-      if (!Object.is(actual.getTime(), expected.getTime())) return false;
-      return matchOwnExtraPropsPartial(actual, expected, seen);
-    }
-
-    if (expected instanceof URL) {
-      if (!(actual instanceof URL)) return false;
-      if (actual.href !== expected.href) return false;
-      return matchOwnExtraPropsPartial(actual, expected, seen);
-    }
-
-    if (ArrayBuffer.isView(expected)) {
-      if (!ArrayBuffer.isView(actual)) return false;
-      if (actual.constructor !== expected.constructor) return false;
-      if (actual.byteLength !== expected.byteLength) return false;
-      const actBytes = new Uint8Array(actual.buffer, actual.byteOffset, actual.byteLength);
-      const expBytes = new Uint8Array(expected.buffer, expected.byteOffset, expected.byteLength);
-      for (let i = 0; i < expBytes.length; i++) {
-        if (actBytes[i] !== expBytes[i]) return false;
-      }
-      const skipLen = expected instanceof DataView ? -1 : expected.length;
-      return matchOwnExtraPropsPartial(actual, expected, seen, skipLen);
-    }
-
-    if (expected instanceof ArrayBuffer) {
-      if (!(actual instanceof ArrayBuffer)) return false;
-      if (actual.constructor !== expected.constructor) return false;
-      if (actual.byteLength !== expected.byteLength) return false;
-      const actBytes = new Uint8Array(actual);
-      const expBytes = new Uint8Array(expected);
-      for (let i = 0; i < expBytes.length; i++) {
-        if (actBytes[i] !== expBytes[i]) return false;
-      }
-      return matchOwnExtraPropsPartial(actual, expected, seen);
-    }
-
-    return matchOwnExtraPropsPartial(actual, expected, seen);
-  } finally {
-    paired.delete(expected);
+    origLooseEqual(actual, expected, LOOSE_PROBE_MESSAGE);
+    return true;
+  } catch (err) {
+    if (isNativeAssertionFailure(err, OrigAssertionError)) return false;
+    throw err;
   }
 }
 
-// ---------------------------------------------------------------------------
-// 语义保真且带循环保护的宽松深比较 isDeepLooseEqual（对齐 Node 22 loose.deepEqual）
-// ---------------------------------------------------------------------------
-
-function getBoxedPrimitiveTag(obj) {
-  const tag = Object.prototype.toString.call(obj);
-  if (tag === "[object Number]" || tag === "[object String]"
-    || tag === "[object Boolean]" || tag === "[object Symbol]" || tag === "[object BigInt]") {
-    return tag;
-  }
-  return null;
-}
-
-function matchOwnKeysLoose(a, b, seen, skipIndexLengthA = -1, skipIndexLengthB = -1) {
-  const keysA = Object.keys(a).filter(k => !(skipIndexLengthA >= 0 && isCanonicalIndexKey(k, skipIndexLengthA)));
-  const keysB = Object.keys(b).filter(k => !(skipIndexLengthB >= 0 && isCanonicalIndexKey(k, skipIndexLengthB)));
-  if (keysA.length !== keysB.length) return false;
-  for (const k of keysA) {
-    if (!Object.prototype.propertyIsEnumerable.call(b, k)) return false;
-    if (!isDeepLooseEqual(a[k], b[k], seen)) return false;
-  }
-  return true;
-}
-
-function matchSetLoose(a, b, seen) {
-  if (a.size !== b.size) return false;
-  const valsA = [...a.values()];
-  const valsB = [...b.values()];
-  const ok = hasCompleteBipartiteMatch(
-    valsA.length,
-    valsB.length,
-    i => {
-      const va = valsA[i];
-      const idx = valsB.findIndex(vb => isSameValueZero(va, vb));
-      return idx >= 0 ? [idx] : null;
-    },
-    (i, j) => isDeepLooseEqual(valsA[i], valsB[j], seen)
-  );
-  if (!ok) return false;
-  return matchOwnKeysLoose(a, b, seen);
-}
-
-function matchMapLoose(a, b, seen) {
-  if (a.size !== b.size) return false;
-  const entriesA = [...a.entries()];
-  const entriesB = [...b.entries()];
-  const ok = hasCompleteBipartiteMatch(
-    entriesA.length,
-    entriesB.length,
-    i => {
-      const [ka] = entriesA[i];
-      const idx = entriesB.findIndex(([kb]) => isSameValueZero(ka, kb));
-      return idx >= 0 ? [idx] : null;
-    },
-    (i, j) => isDeepLooseEqual(entriesA[i][0], entriesB[j][0], seen)
-      && isDeepLooseEqual(entriesA[i][1], entriesB[j][1], seen)
-  );
-  if (!ok) return false;
-  return matchOwnKeysLoose(a, b, seen);
-}
-
-/**
- * 带循环保护的宽松深比较（对齐 Node 22 `assert.deepEqual` / `notDeepEqual` 语义，保留 `1 == "1"`、
- * `+0 == -0`、`NaN == NaN`、`null == undefined`、忽略原型与 Symbol 键等规则）。
- */
-export function isDeepLooseEqual(a, b, seen = new WeakMap()) {
-  if (a === b) return true;
-  const aIsObj = a !== null && typeof a === "object";
-  const bIsObj = b !== null && typeof b === "object";
-  if (!aIsObj && !bIsObj) {
-    // eslint-disable-next-line eqeqeq
-    return a == b || (Number.isNaN(a) && Number.isNaN(b));
-  }
-  if (aIsObj !== bIsObj) {
-    return false;
-  }
-
-  let paired = seen.get(a);
-  if (paired && paired.has(b)) return true;
-  if (!paired) {
-    paired = new WeakSet();
-    seen.set(a, paired);
-  }
-  paired.add(b);
-
+function nativeIsDeepLooseEqual(origLooseDeepEqual, OrigAssertionError, actual, expected) {
   try {
-    const aArr = Array.isArray(a);
-    const bArr = Array.isArray(b);
-    if (aArr !== bArr) return false;
-    if (aArr) {
-      if (a.length !== b.length) return false;
-      for (let i = 0; i < a.length; i++) {
-        if (!isDeepLooseEqual(a[i], b[i], seen)) return false;
-      }
-      return matchOwnKeysLoose(a, b, seen, a.length, b.length);
-    }
+    origLooseDeepEqual(actual, expected, LOOSE_PROBE_MESSAGE);
+    return true;
+  } catch (err) {
+    if (isNativeAssertionFailure(err, OrigAssertionError)) return false;
+    throw err;
+  }
+}
 
-    const aDate = a instanceof Date;
-    const bDate = b instanceof Date;
-    if (aDate !== bDate) return false;
-    if (aDate) {
-      const ta = a.getTime();
-      const tb = b.getTime();
-      if (ta !== tb && !(Number.isNaN(ta) && Number.isNaN(tb))) return false;
-      return matchOwnKeysLoose(a, b, seen);
-    }
-
-    const aRe = a instanceof RegExp;
-    const bRe = b instanceof RegExp;
-    if (aRe !== bRe) return false;
-    if (aRe) {
-      if (a.source !== b.source || a.flags !== b.flags || a.lastIndex !== b.lastIndex) return false;
-      return matchOwnKeysLoose(a, b, seen);
-    }
-
-    const aUrl = a instanceof URL;
-    const bUrl = b instanceof URL;
-    if (aUrl !== bUrl) return false;
-    if (aUrl) {
-      if (a.href !== b.href) return false;
-      return matchOwnKeysLoose(a, b, seen);
-    }
-
-    const aErr = a instanceof Error;
-    const bErr = b instanceof Error;
-    if (aErr !== bErr) return false;
-    if (aErr) {
-      if (a.name !== b.name || a.message !== b.message) return false;
-      if (("cause" in a) !== ("cause" in b)) return false;
-      if ("cause" in a && !isDeepLooseEqual(a.cause, b.cause, seen)) return false;
-      return matchOwnKeysLoose(a, b, seen);
-    }
-
-    const aView = ArrayBuffer.isView(a);
-    const bView = ArrayBuffer.isView(b);
-    if (aView !== bView) return false;
-    if (aView) {
-      if (a.constructor !== b.constructor || a.byteLength !== b.byteLength) return false;
-      const bytesA = new Uint8Array(a.buffer, a.byteOffset, a.byteLength);
-      const bytesB = new Uint8Array(b.buffer, b.byteOffset, b.byteLength);
-      for (let i = 0; i < bytesA.length; i++) {
-        if (bytesA[i] !== bytesB[i]) return false;
-      }
-      const skipA = a instanceof DataView ? -1 : a.length;
-      const skipB = b instanceof DataView ? -1 : b.length;
-      return matchOwnKeysLoose(a, b, seen, skipA, skipB);
-    }
-
-    const aBuf = a instanceof ArrayBuffer;
-    const bBuf = b instanceof ArrayBuffer;
-    if (aBuf !== bBuf) return false;
-    if (aBuf) {
-      if (a.byteLength !== b.byteLength) return false;
-      const bytesA = new Uint8Array(a);
-      const bytesB = new Uint8Array(b);
-      for (let i = 0; i < bytesA.length; i++) {
-        if (bytesA[i] !== bytesB[i]) return false;
-      }
-      return matchOwnKeysLoose(a, b, seen);
-    }
-
-    const aBoxed = getBoxedPrimitiveTag(a);
-    const bBoxed = getBoxedPrimitiveTag(b);
-    if (aBoxed !== bBoxed) return false;
-    if (aBoxed !== null) {
-      const va = a.valueOf();
-      const vb = b.valueOf();
-      if (!Object.is(va, vb) && !(va === 0 && vb === 0)) return false;
-      return matchOwnKeysLoose(a, b, seen);
-    }
-
-    const aSet = a instanceof Set;
-    const bSet = b instanceof Set;
-    if (aSet !== bSet) return false;
-    if (aSet) return matchSetLoose(a, b, seen);
-
-    const aMap = a instanceof Map;
-    const bMap = b instanceof Map;
-    if (aMap !== bMap) return false;
-    if (aMap) return matchMapLoose(a, b, seen);
-
-    return matchOwnKeysLoose(a, b, seen);
-  } finally {
-    paired.delete(b);
+function nativeIsPartialDeepStrictEqual(origPartialDeepStrictEqual, actual, expected) {
+  try {
+    origPartialDeepStrictEqual(actual, expected, PARTIAL_PROBE_SENTINEL);
+    return true;
+  } catch (err) {
+    if (err === PARTIAL_PROBE_SENTINEL) return false;
+    throw err;
   }
 }
 
@@ -1770,70 +1349,35 @@ function createSafeComparisonMethods(originals, AssertionError) {
     origFn: originals.loose.equal,
     AssertionError,
     operator: "==",
-    // eslint-disable-next-line eqeqeq
-    passes: (a, b) => a == b || (Number.isNaN(a) && Number.isNaN(b)),
+    passes: (a, b) => nativeIsLooseEqual(originals.loose.equal, originals.loose.AssertionError, a, b),
   });
   const safeLooseNotEqual = createGuardedComparator({
     origFn: originals.loose.notEqual,
     AssertionError,
     operator: "!=",
-    // eslint-disable-next-line eqeqeq
-    passes: (a, b) => a != b && (!Number.isNaN(a) || !Number.isNaN(b)),
+    passes: (a, b) => !nativeIsLooseEqual(originals.loose.equal, originals.loose.AssertionError, a, b),
   });
 
-  function safePartialDeepStrictEqual(actual, expected, message) {
-    if (arguments.length < 2) {
-      return invokeNativeAssertCleanStack(originals.strict.partialDeepStrictEqual, this, arguments, safePartialDeepStrictEqual);
-    }
-    if (!exceedsAssertDiffBudget(actual) && !exceedsAssertDiffBudget(expected)) {
-      return invokeNativeAssertCleanStack(originals.strict.partialDeepStrictEqual, this, arguments, safePartialDeepStrictEqual);
-    }
-    if (isPartialDeepStrictMatch(actual, expected)) return;
-    throwSafeAssertionError({
-      AssertionError,
-      actual,
-      expected,
-      message,
-      operator: "partialDeepStrictEqual",
-      stackStartFn: safePartialDeepStrictEqual,
-    });
-  }
+  const safePartialDeepStrictEqual = createGuardedComparator({
+    origFn: originals.strict.partialDeepStrictEqual,
+    AssertionError,
+    operator: "partialDeepStrictEqual",
+    passes: (a, b) => nativeIsPartialDeepStrictEqual(originals.strict.partialDeepStrictEqual, a, b),
+  });
 
-  function safeLooseDeepEqual(actual, expected, message) {
-    if (arguments.length < 2) {
-      return invokeNativeAssertCleanStack(originals.loose.deepEqual, this, arguments, safeLooseDeepEqual);
-    }
-    if (!exceedsAssertDiffBudget(actual) && !exceedsAssertDiffBudget(expected)) {
-      return invokeNativeAssertCleanStack(originals.loose.deepEqual, this, arguments, safeLooseDeepEqual);
-    }
-    if (isDeepLooseEqual(actual, expected)) return;
-    throwSafeAssertionError({
-      AssertionError,
-      actual,
-      expected,
-      message,
-      operator: "deepEqual",
-      stackStartFn: safeLooseDeepEqual,
-    });
-  }
+  const safeLooseDeepEqual = createGuardedComparator({
+    origFn: originals.loose.deepEqual,
+    AssertionError,
+    operator: "deepEqual",
+    passes: (a, b) => nativeIsDeepLooseEqual(originals.loose.deepEqual, originals.loose.AssertionError, a, b),
+  });
 
-  function safeLooseNotDeepEqual(actual, expected, message) {
-    if (arguments.length < 2) {
-      return invokeNativeAssertCleanStack(originals.loose.notDeepEqual, this, arguments, safeLooseNotDeepEqual);
-    }
-    if (!exceedsAssertDiffBudget(actual) && !exceedsAssertDiffBudget(expected)) {
-      return invokeNativeAssertCleanStack(originals.loose.notDeepEqual, this, arguments, safeLooseNotDeepEqual);
-    }
-    if (!isDeepLooseEqual(actual, expected)) return;
-    throwSafeAssertionError({
-      AssertionError,
-      actual,
-      expected,
-      message,
-      operator: "notDeepEqual",
-      stackStartFn: safeLooseNotDeepEqual,
-    });
-  }
+  const safeLooseNotDeepEqual = createGuardedComparator({
+    origFn: originals.loose.notDeepEqual,
+    AssertionError,
+    operator: "notDeepEqual",
+    passes: (a, b) => !nativeIsDeepLooseEqual(originals.loose.deepEqual, originals.loose.AssertionError, a, b),
+  });
 
   function safeMatch(string, regexp, message) {
     if (arguments.length < 2 || typeof string !== "string" || !(regexp instanceof RegExp)) {

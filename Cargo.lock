@@ -1298,6 +1298,7 @@ dependencies = [
  "chrono",
  "csv",
  "directories",
+ "elves-protocol-types",
  "flate2",
  "fs2",
  "futures-util",

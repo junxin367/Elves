@@ -885,7 +885,7 @@ fn migrate_claude(pending: &mut Pending, value: &mut Value) -> anyhow::Result<()
             for turn in turns.as_array_mut().context("Claude 正文不是轮次数组")? {
                 if let Some(items) = turn["items"].as_array_mut() {
                     items.retain(|item| {
-                        item["_nativePreview"] != true
+                        item[elves_protocol_types::internal_keys::KEY_NATIVE_PREVIEW] != true
                             && !item["id"]
                                 .as_str()
                                 .is_some_and(|id| id.starts_with("native-live-"))
@@ -1148,12 +1148,16 @@ fn prepare_data(pending: &mut Pending, report: &mut Report) -> anyhow::Result<()
             .filter(|s| !s.is_empty())
             .context("额度快照缺少账号范围")?
             .to_owned();
-        record.as_object_mut().unwrap().remove("version");
-        let mut values =
-            storage::read_document(&connection, Domain::Quota)?.unwrap_or_else(|| json!({}));
+        if let Some(obj) = record.as_object_mut() {
+            obj.remove("version");
+        }
+        let mut values = match storage::read_document(&connection, Domain::Quota)? {
+            Some(Value::Object(map)) => map,
+            _ => serde_json::Map::new(),
+        };
         let key = crate::quota_snapshot::scoped_key(&binding, &scope);
-        values.as_object_mut().unwrap().insert(key, record);
-        storage::replace_document(&mut connection, Domain::Quota, &values, None)?;
+        values.insert(key, record);
+        storage::replace_document(&mut connection, Domain::Quota, &Value::Object(values), None)?;
         *report.imported_records.entry("quota".into()).or_default() += 1;
     }
     for name in [

@@ -3,7 +3,7 @@
 import { element } from "../../ui/dom.js";
 import { clearMobileScreenRoutes } from "../../ui/mobile-screen.js";
 import { readMainSessionState } from "../../core/pane-registry.js";
-import { sidebar } from "../../core/state.js";
+import { getSidebar } from "../../core/state.js";
 import { isAntigravity, isClaude, normalizeRelatedView } from "../session/capabilities.js";
 import {
   conversationHistoryKey, conversationHistoryPosition, relatedExitTransition, relatedHistoryKey,
@@ -20,9 +20,9 @@ export let relatedSelectionVersion = 0;
 export function setRelatedSelectionVersion(value) { return relatedSelectionVersion = value; }
 export function selectedThreadProjectId() {
   const { selectedId } = readMainSessionState();
-  if (!selectedId || !sidebar) return "";
-  const projects = sidebar.projects || [];
-  const summary = [...(sidebar.recent || []), ...(sidebar.pinnedThreads || [])]
+  if (!selectedId || !getSidebar()) return "";
+  const projects = getSidebar().projects || [];
+  const summary = [...(getSidebar().recent || []), ...(getSidebar().pinnedThreads || [])]
     .find(item => item.id === selectedId);
   const projectId = summary?.projectId !== undefined ? summary.projectId
     : projects.find(project => project.threads?.some(item => item.id === selectedId))?.id;

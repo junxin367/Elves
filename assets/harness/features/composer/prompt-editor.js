@@ -9,7 +9,7 @@ import {
   canMainPaneTakeFocus, conversationPaneFromNode, getFocusedConversationPane,
   getMainPaneComposer, getMainPaneRef, readMainComposerState, readMainSessionState
 } from "../../core/pane-registry.js";
-import { pageLeaving, session } from "../../core/state.js";
+import { getPageLeaving, session } from "../../core/state.js";
 import { isElvesClient } from "../main-navigation.js";
 import { expandComposerForApprovalEditing } from "../approval-deck.js";
 import { setSelectedSkills } from "./skill-catalog.js";
@@ -141,6 +141,7 @@ export function promptPlainText(prompt = getMainPaneRef("prompt")) {
   return typeof prompt.value === "string" && !prompt.childNodes ? prompt.value : promptDomText(prompt);
 }
 
+// 【向后兼容空操作导出（计划退役：v0.3.0 或 2026-06-30 前随测试桩清理后删除，已在架构优化方向索引退役清理台账登记）】
 // ProseMirror 单源文档模型下无需维护旁路 canonical 文本缓存，保留空操作导出维持调用方兼容。
 export function forgetPromptCanonicalText() {}
 export function restorePromptCanonicalContent() {}
@@ -373,7 +374,7 @@ export function syncRequestedPromptEndFocus() {
   const prompt = getMainPaneRef("prompt");
   if (request.prompt !== prompt || !prompt?.isConnected || request.threadId !== readMainSessionState().selectedId
       || request.version !== readMainSessionState().selectionVersion || request.scope !== privateInputScope(session)
-      || pageLeaving || document.hidden || document.hasFocus?.() === false
+      || getPageLeaving() || document.hidden || document.hasFocus?.() === false
       || prompt.closest?.(".composer.is-compact-for-approval")
       || prompt.closest?.("[hidden],[inert]")
       || document.querySelector?.("dialog[open]") || !canAutoFocusPrompt(prompt, { allowEmpty: true })) {

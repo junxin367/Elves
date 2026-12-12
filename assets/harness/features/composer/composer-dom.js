@@ -4,7 +4,7 @@
 
 import { permissionOptions } from "../../permissions.js";
 import { isAndroidContainer } from "../../platform.js";
-import { createWorkspaceBranch } from "../../session-files.js";
+import { createWorkspaceBranch } from "../../ui/workspace-branch.js";
 import { randomId } from "../../core/util.js";
 import { createButton } from "../../ui/button.js";
 import { button, element } from "../../ui/dom.js";

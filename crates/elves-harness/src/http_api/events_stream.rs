@@ -11,7 +11,7 @@ pub(crate) async fn events(
             .split('&')
             .any(|parameter| parameter == "notifications=true")
     });
-    let receiver = state.controller.tunnel.events.subscribe();
+    let receiver = state.controller.tunnel.subscribe_events();
     let controller = state.controller.clone();
     let id = device.id.clone();
     let stream = stream::unfold(
@@ -176,7 +176,7 @@ pub(crate) async fn stream_websocket_events(
             diagnostic.close_code = code;
         }
     };
-    let mut receiver = controller.tunnel.events.subscribe();
+    let mut receiver = controller.tunnel.subscribe_events();
     let ready = controller
         .replay_for_device(&id, channels::replay(&controller, &uri))
         .await;

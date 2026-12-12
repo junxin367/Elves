@@ -707,10 +707,7 @@ pub(crate) async fn read_value(
         let permit = state
             .controller
             .workspace
-            .workspace_preview_slots
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| ApiError::new(429, "文件预览繁忙，请稍后重试"))?;
+            .try_acquire_workspace_preview_slot()?;
         let desktop = state.desktop;
         let (mut value, branch_dir) = tokio::task::spawn_blocking(move || {
             let _permit = permit;

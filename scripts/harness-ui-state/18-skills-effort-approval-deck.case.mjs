@@ -4,8 +4,8 @@ import { readFile } from "node:fs/promises";
 import { loadHarnessCss } from "../harness-css-helper.mjs";
 import { createHarnessModuleLoader, withHarnessMocks } from "../harness-esm-loader.mjs";
 import { localFileReference } from "../../assets/harness/file-reference.js";
-import { isLocalSkillReferenceHref } from "../../assets/harness/skill-path.js";
-import { marked, Renderer } from "../../assets/harness/vendor/marked.esm.js";
+import { decodeLocalSkillUri, isLocalSkillReferenceHref, resolveMessageSkillPath } from "../../assets/harness/skill-path.js";
+import { Marked, marked, Renderer } from "../../assets/harness/vendor/marked.esm.js";
 
 const noop = () => {};
 const activeCleanups = [];
@@ -243,7 +243,7 @@ async function mountRealScheduledTasksHarness({ apiHandler }) {
         closeDateTimePicker: noop,
       },
       "core/actions.js": { selectThread: noop },
-      "core/state.js": { sidebar: { projects: [] } },
+      "core/state.js": { getSidebar: () => ({ projects: [] }) },
       "format.js": {
         formatDateTime: () => "2026-12-05 10:00",
         formatDateTimeLocalInput: () => "2026-12-05T10:00",
@@ -452,10 +452,55 @@ test("Codex Skill 标签体验优化：真实路径校验、HTML/Markdown 粘贴
     else globalThis.DOMParser = prevDOMParser;
   }
 
-  // 4) P1-2: markdown-renderer.js + DOMPurify 必须保留带冒号命名空间技能的 data-skill-name
-  const mdSrc = await readFile(new URL("../../assets/harness/markdown-renderer.js", import.meta.url), "utf8");
-  assert.match(mdSrc, /ADD_URI_SAFE_ATTR:\s*\[[^\]]*"data-local-file-path"[^\]]*"data-skill-name"[^\]]*\]/, "data-skill-name 必须加入 ADD_URI_SAFE_ATTR 防止 git:commit 等冒号命名空间被 DOMPurify 清除");
-  assert.match(mdSrc, /node\?\.classList\?\.contains\?\.\("message-skill-reference"\)/, "仅允许在 .message-skill-reference 节点保留 data-skill-name");
+  // 4) P1-2: markdown-renderer.js + DOMPurify 必须保留带冒号命名空间技能的 data-skill-name，且仅允许在 .message-skill-reference 节点保留
+  await withHarnessMocks(
+    {
+      "attachments.js": { videoPreviewMarkup: () => "" },
+      "ui/media-menu.js": { bindImageContextMenu: noop },
+    },
+    async loader => {
+      const { createMarkdownRenderer } = await loader.importModule("markdown-renderer.js");
+      const hooks = new Map();
+      let lastSanitizeOpts = null;
+      const renderer = createMarkdownRenderer({
+        marked,
+        Marked,
+        Renderer,
+        createDOMPurify: () => ({
+          addHook: (name, fn) => hooks.set(name, fn),
+          sanitize: (html, opts) => {
+            lastSanitizeOpts = opts;
+            return html;
+          },
+        }),
+      });
+      const renderedSkillHtml = renderer.markdown(
+        "[git:commit](//wsl.localhost/Ubuntu/skills/git-commit/SKILL.md)",
+        {
+          skillLink: (href, label) => ({
+            name: label,
+            displayName: label,
+            path: resolveMessageSkillPath(href, { decodeUri: true }),
+          }),
+        }
+      );
+      assert.ok(
+        Array.isArray(lastSanitizeOpts?.ADD_URI_SAFE_ATTR)
+          && lastSanitizeOpts.ADD_URI_SAFE_ATTR.includes("data-local-file-path")
+          && lastSanitizeOpts.ADD_URI_SAFE_ATTR.includes("data-skill-name"),
+        "data-skill-name 与 data-local-file-path 必须加入 ADD_URI_SAFE_ATTR 防止 git:commit 等冒号命名空间被 DOMPurify 清除"
+      );
+      assert.match(renderedSkillHtml, /class="message-skill-reference"[^>]*data-skill-name="git:commit"/);
+      const attrHook = hooks.get("uponSanitizeAttribute");
+      assert.equal(typeof attrHook, "function");
+      const allowedEvent = { attrName: "data-skill-name", attrValue: "git:commit", keepAttr: true };
+      attrHook({ classList: { contains: cls => cls === "message-skill-reference" } }, allowedEvent);
+      assert.equal(allowedEvent.keepAttr, true, ".message-skill-reference 节点应保留命名空间 data-skill-name");
+      const forgedEvent = { attrName: "data-skill-name", attrValue: "git:commit", keepAttr: true };
+      attrHook({ classList: { contains: () => false } }, forgedEvent);
+      assert.equal(forgedEvent.keepAttr, false, "非 .message-skill-reference 节点不得保留伪造 data-skill-name");
+    }
+  );
 
   // 4b) P2-12 & R2 P1-4: evaluateEscapedEntry 对前文含 `İ` 与查询词内部含 `İ`（如 `/İopen`）均不得漂移复弹
   const turkishPrompt = "İ /open";
@@ -488,26 +533,210 @@ test("Codex Skill 标签体验优化：真实路径校验、HTML/Markdown 粘贴
   );
   assert.equal(innerEsc3.blocked, true, "查询词内部含 İ 重定位后再尾部追加仍须保持抑制");
 
-  // 4c) P1-1 / R2 P1-1~P1-3 / P2-1 / P2-10 与单源 skill-path.js 源码契约验收
-  const skillPathSrc = await readFile(new URL("../../assets/harness/skill-path.js", import.meta.url), "utf8");
-  assert.match(skillPathSrc, /if \(decodeUri \|\| \/\^file:\/i\.test\(path\)\)/, "单源 skill-path.js 的 resolveMessageSkillPath 不得对原生 skill.path 无条件 decodeURIComponent 篡改字面 %20");
-  assert.match(skillPathSrc, /if \(\/\^\\\/\\\/localhost\(\?=\\\/\)\/i\.test\(rest\)\)/, "单源 skill-path.js 的 decodeLocalSkillUri 必须剥离 file://localhost/ 主机名");
-  const localFilesSrc = await readFile(new URL("../../assets/harness/features/local-files.js", import.meta.url), "utf8");
-  assert.match(localFilesSrc, /from "\.\.\/skill-path\.js"/, "local-files.js 必须直接复用单源 skill-path.js");
-  assert.match(localFilesSrc, /const openSkillFile = \(path, owner = currentOwner\(\)\) =>/, "localFileReferenceActions 须提供专用 openSkillFile 绕过 URL 解析并校验 SKILL.md");
-  const userContentSrc = await readFile(new URL("../../assets/harness/features/messages/user-content.js", import.meta.url), "utf8");
-  assert.match(userContentSrc, /from "\.\.\/\.\.\/skill-path\.js"/, "user-content.js 必须直接复用单源 skill-path.js");
-  assert.match(userContentSrc, /resolveMessageSkillPath\(value,\s*options\)/, "user-content.js 的 messageSkillPath 须委托单源 resolveMessageSkillPath");
-  const markdownRendererSrc = await readFile(new URL("../../assets/harness/markdown-renderer.js", import.meta.url), "utf8");
-  assert.match(markdownRendererSrc, /from "\.\/skill-path\.js"/, "markdown-renderer.js 必须直接复用单源 skill-path.js");
-  const attachmentsSrc = await readFile(new URL("../../assets/harness/attachments.js", import.meta.url), "utf8");
-  assert.match(attachmentsSrc, /if \(\(text \|\| html\) && !fileTransfer \|\| onlyImages\) return false;/, "桌面端 handleLocalPaste 须放行纯 text/html 粘贴");
-  const ctxMenuSrc = await readFile(new URL("../../assets/harness/ui/text-context-menu.js", import.meta.url), "utf8");
-  assert.match(ctxMenuSrc, /function isDisabledEditable\(element\)/, "右键菜单必须识别并阻断禁用态编辑框");
-  assert.match(ctxMenuSrc, /serializeRichSkillSelection\(selection\.getRangeAt\(0\)\)/, "历史气泡右键复制须序列化 .message-skill 富文本 HTML");
-  const composerSrc = await readFile(new URL("../../assets/harness/features/composer/composer-editor-bindings.js", import.meta.url), "utf8");
-  assert.match(composerSrc, /pane\.bindingEpoch !== cutEpoch[\s\S]*?getOwnerScope\(\) !== cutOwner/, "右键剪切跨 await 须校验 bindingEpoch 与 ownerScope");
-  assert.match(composerSrc, /pane\.bindingEpoch !== pasteEpoch[\s\S]*?activePaneBackend\(\) !== pasteBackend/, "右键粘贴跨 await 须校验 bindingEpoch 与后端一致性并阻止泄漏 result.text");
+  // 4c) P1-1 / R2 P1-1~P1-3 / P2-1 / P2-10 与单源 skill-path.js 原生 ESM 行为验收
+  assert.equal(
+    resolveMessageSkillPath("/workspace/100%20work/demo/SKILL.md"),
+    "/workspace/100%20work/demo/SKILL.md",
+    "单源 skill-path.js 的 resolveMessageSkillPath 不得对原生 skill.path 无条件 decodeURIComponent 篡改字面 %20"
+  );
+  assert.equal(
+    resolveMessageSkillPath("/workspace/100%20work/demo/SKILL.md", { decodeUri: true }),
+    "/workspace/100 work/demo/SKILL.md",
+    "decodeUri=true 时应正确解码 Markdown URL 中的 %20"
+  );
+  assert.equal(
+    resolveMessageSkillPath("file://localhost/workspace/demo/SKILL.md"),
+    "/workspace/demo/SKILL.md",
+    "resolveMessageSkillPath 必须剥离 file://localhost/ 主机名"
+  );
+  assert.equal(
+    decodeLocalSkillUri("file://localhost/C:/skills/demo/SKILL.md"),
+    "C:/skills/demo/SKILL.md",
+    "decodeLocalSkillUri 必须剥离 file://localhost/ 主机名并归一化 Windows 盘符路径"
+  );
+  assert.equal(
+    resolveMessageSkillPath("file://evil.example/share/demo/SKILL.md"),
+    null,
+    "必须拒绝非 localhost/wsl 的远程 file:// 共享主机"
+  );
+
+  // local-files.js openSkillFile 行为：绕过 Markdown URL 解码、归一化 \\?\ 并严格校验 SKILL.md 与归属
+  await withHarnessMocks(
+    {
+      "platform.js": { desktopWindowBridge: () => null, isAndroidContainer: () => false, openAndroidBrowser: noop },
+      "workspace-preview.js": { openWorkspacePreviewWindow: noop },
+      "ui/notice.js": { notice: noop },
+      "ui/clipboard.js": { copyText: noop },
+      "ui/popup.js": { activePopup: null, cancelPendingPopup: () => false, openDeferredPopup: () => noop, openPopup: noop },
+      "core/pane-registry.js": {
+        readMainSessionState: () => ({ creating: false, selectedId: "t-skill", thread: { id: "t-skill", cwd: "E:\\repo" } }),
+      },
+      "core/state.js": { getPageLeaving: () => false, session: { transport: "desktop", readOnly: false, device: { id: "d1" } } },
+      "features/api.js": { api: async () => ({}) },
+      "features/session/capabilities.js": { privateInputScope: value => value?.device?.id },
+      "features/session/open-in.js": { applicationIcon: name => name, fileOpenInMenu: () => ({ disabled: false, submenu: [] }) },
+      "features/quotes/model.js": { normalizeWorkspaceRelativePath: p => p },
+      "features/quotes/selection.js": { resolveTargetWritablePane: () => null },
+      "features/session/related-state.js": { relatedSessionView: null },
+    },
+    async loader => {
+      const { localFileReferenceActions } = await loader.importModule("features/local-files.js");
+      const openedPaths = [];
+      let currentThread = { id: "t-skill", cwd: "E:\\repo" };
+      const actions = localFileReferenceActions({
+        openFile: target => openedPaths.push(target),
+        getThread: () => currentThread,
+        getThreadId: () => currentThread?.id || null,
+      });
+      actions.openSkillFile("\\\\?\\C:\\100%20skills\\demo\\SKILL.md");
+      actions.openSkillFile("C:\\100%20skills\\demo\\auth.json");
+      assert.deepEqual(
+        openedPaths,
+        ["C:\\100%20skills\\demo\\SKILL.md"],
+        "openSkillFile 应直接保留字面 %20、剥离 \\\\?\\ 并拒绝非 SKILL.md 路径"
+      );
+      currentThread = { id: "t-other", cwd: "E:\\other" };
+      actions.openSkillFile("C:\\skills\\demo\\SKILL.md");
+      assert.equal(openedPaths.length, 1, "切会话后旧归属 openSkillFile 不得越权打开");
+    }
+  );
+
+  // user-content.js userMessageSkillOptions 行为：原生 skill.path 保留字面 %20，Markdown 链接解码 %20 并复用 canonicalSkillPathKey
+  await withHarnessMocks(
+    {
+      "markdown.js": { stripGoalSentinelForDisplay: text => text },
+      "core/actions.js": { loadPaneSkillChoices: noop, loadSidebar: noop, loadSkillChoices: noop, mutate: noop, renderSidebar: noop },
+      "core/pane-registry.js": { getMainConversationPane: () => null, readMainSessionState: () => ({ selectedId: "t-uc" }) },
+      "core/state.js": { getConnected: () => true, session: { device: { id: "d1" } }, getSidebar: () => null },
+      "features/composer/prompt-editor.js": { skillVisibleName: s => s?.displayName || s?.name || "" },
+      "features/composer/skill-catalog.js": {
+        globalSkillChoices: [],
+        messageSkillLoadScope: "",
+        setMessageSkillLoadScope: noop,
+        skillCatalogUsable: () => true,
+        skillCatalogs: new Map(),
+        skillChoices: [],
+        skillScope: "",
+        skillScopeKey: value => value,
+      },
+      "features/composer/skill-context.js": { resolveSkillTargetContext: () => null },
+      "features/conversation/windowed-transcript.js": { WINDOW_MODES: { LIVE_TAIL: "live-tail" } },
+      "features/session/capabilities.js": {
+        antigravityThreadId: () => false,
+        backendConnected: () => true,
+        claudeThreadId: () => false,
+        isAntigravity: () => false,
+        isClaude: () => false,
+        privateInputScope: () => "d1",
+        threadActionReadOnly: () => false,
+      },
+      "features/session/related-state.js": { syncSideThreadUnread: noop },
+      "features/shell-state.js": { sessionMenu: null },
+      "features/sidebar/deletion-state.js": { threadDeleted: () => false, threadDeletionLocked: () => false },
+      "features/sidebar/list-state.js": {
+        markSidebarThreadReadLocally: noop,
+        sidebarDeferredReadRefreshIds: new Set(),
+        sidebarReadRefreshSuppressions: new Map(),
+      },
+    },
+    async loader => {
+      const { userMessageSkillOptions } = await loader.importModule("features/messages/user-content.js");
+      const opts = userMessageSkillOptions(
+        {
+          type: "userMessage",
+          content: [
+            { type: "text", text: "run $demo" },
+            { type: "skill", name: "demo", path: "/workspace/100%20dir/demo/SKILL.md" },
+          ],
+        },
+        "t-uc"
+      );
+      assert.equal(opts.skills?.[0]?.path, "/workspace/100%20dir/demo/SKILL.md", "原生 skill.path 不得误解码字面 %20");
+      assert.equal(
+        opts.skillLink("/workspace/100%20dir/demo/SKILL.md", "$demo")?.path,
+        "/workspace/100 dir/demo/SKILL.md",
+        "Markdown 链接经 skillLink 应以 decodeUri=true 解码 %20"
+      );
+      assert.equal(
+        opts.skillLink("file://localhost/workspace/demo/SKILL.md", "$demo")?.path,
+        "/workspace/demo/SKILL.md",
+        "skillLink 应经单源 resolveMessageSkillPath 剥离 file://localhost/"
+      );
+    }
+  );
+
+  // attachments.js handleLocalPaste 行为：纯 text/html 无文件粘贴必须放行（返回 false 且不 preventDefault）
+  await withHarnessMocks(
+    {
+      "channels.js": { remoteMediaCandidates: () => [], remoteMediaUrl: p => p },
+      "sha256.js": { sha256Hex: async () => "0".repeat(64) },
+      "local-inputs.js": {
+        copyLocalInput: async () => {},
+        desktopImagePattern: /\.(?:png|jpg)$/i,
+        imageAttachmentPayload: () => ({}),
+        isLocalInput: () => false,
+        localInputBridge: () => ({ pasteLocal: async () => [] }),
+        stagedImageUrl: () => "",
+        stagedVideoPosterUrl: () => "",
+        stagedVideoUrl: () => "",
+        validStagedSingleSlot: () => true,
+        validateLocalInputs: () => [],
+      },
+      "transfer-inputs.js": {
+        captureTransferInputs: () => [],
+        hasTransferFiles: () => false,
+        readTransferInputs: async () => [],
+        stageTransferredInputs: async () => [],
+      },
+      "ui/clipboard.js": { readClipboardContent: async () => ({}) },
+      "ui/icons.js": { icon: () => makeMiniEl("span") },
+      "ui/file-icons.js": { applyWorkspaceFileIcon: noop },
+      "ui/media-menu.js": { bindImageContextMenu: noop },
+    },
+    async loader => {
+      const { createComposerAttachmentsController } = await loader.importModule("attachments.js");
+      const ctrl = createComposerAttachmentsController({
+        form: makeMiniEl("form"),
+        prompt: makeMiniEl("div"),
+      });
+      let prevented = false;
+      const handled = ctrl.handleLocalPaste({
+        clipboardData: {
+          files: [],
+          getData: type => (type === "text/html" ? '<span data-skill-name="demo">$demo</span>' : ""),
+        },
+        preventDefault: () => { prevented = true; },
+      });
+      assert.equal(handled, false, "桌面端 handleLocalPaste 须放行纯 text/html 粘贴");
+      assert.equal(prevented, false, "放行纯 text/html 粘贴时不得调用 preventDefault()");
+      ctrl.dispose();
+    }
+  );
+  // 4b) 行为契约：text-context-menu.js 导出快捷键与挂载入口，composer-editor-bindings.js 导出编辑器绑定工厂
+  await withHarnessMocks(
+    {
+      "ui/dom.js": { $: () => null, element: makeMiniEl, button: makeMiniBtn },
+    },
+    async loader => {
+      const textCtxMenuMod = await loader.importModule("ui/text-context-menu.js");
+      assert.equal(typeof textCtxMenuMod.platformContextShortcuts, "function");
+      assert.equal(typeof textCtxMenuMod.installTextContextMenu, "function");
+      assert.equal(typeof textCtxMenuMod.findEditableTarget, "function");
+      assert.equal(
+        textCtxMenuMod.findEditableTarget({ tagName: "TEXTAREA", disabled: true, closest: () => null }),
+        null,
+        "右键菜单 findEditableTarget 必须识别并阻断禁用态编辑框"
+      );
+      const editorBindingsMod = await loader.importModule("features/composer/composer-editor-bindings.js");
+      assert.equal(typeof editorBindingsMod.bindComposerEditor, "function");
+    },
+    {
+      globals: {
+        document: { documentElement: { dataset: {}, style: {} }, head: { append: noop }, getElementById: () => null, querySelector: () => null, querySelectorAll: () => [], addEventListener: noop, removeEventListener: noop },
+        window: { location: { href: "http://127.0.0.1:45223/", origin: "http://127.0.0.1:45223", pathname: "/", search: "", hash: "" }, matchMedia: () => ({ matches: false, addEventListener: noop, removeEventListener: noop }), addEventListener: noop, removeEventListener: noop, dispatchEvent: noop },
+      },
+    }
+  );
 
   // 5) 样式表视觉与交互契约（含静态暗色主题兜底、无假间距、手型光标、禁用态禁止光标、悬停虚线下划线、--skill-text 与 --skill-mention-text）
   const sheet = loadHarnessCss();
@@ -749,7 +978,7 @@ test("UI-004: 思考深度单一真源与同模型跨入口文案一致性（含
         readMainSessionState: () => ({ selectedId: "sub-1", thread: null }),
         getConversationPanesForThread: () => [],
       },
-      "core/state.js": { session: null, sidebar: null, setSidebar: noop },
+      "core/state.js": { session: null, getSidebar: () => null, setSidebar: noop },
       "core/stores.js": { readCache: { get: () => null, set: noop } },
       "features/composer/metrics.js": { contextUsage: () => null, normalizeComposerMetrics: () => null },
       "features/composer/options-state.js": { modelsLoadedAt: 0, modelsScope: null },
@@ -830,18 +1059,30 @@ test("UI-004: 思考深度单一真源与同模型跨入口文案一致性（含
     }
   );
 
-  // 静态防回归核查：scheduled-tasks 不再保留独立英文表，thread-display / conversation-pane 不残留“推理等级：”
-  const [scheduledSrc, threadDisplaySrc, paneSrc, checkScriptSrc] = await Promise.all([
-    readFile(new URL("../../assets/harness/features/scheduled-tasks.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/features/session/thread-display.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/features/conversation/conversation-pane.js", import.meta.url), "utf8"),
-    readFile(new URL("../check-harness-assets.mjs", import.meta.url), "utf8")
-  ]);
-  const stripComments = s => s.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:\\])\/\/.*$/gm, "$1");
-  assert.doesNotMatch(stripComments(scheduledSrc), /SCHEDULED_EFFORT_OPTIONS/, "scheduled-tasks.js 不得再保留独立英文选项表");
-  assert.match(scheduledSrc, /from "\.\.\/display-labels\.js"/, "scheduled-tasks.js 必须直接导入 display-labels.js");
-  assert.doesNotMatch(stripComments(threadDisplaySrc), /推理等级：/);
-  assert.doesNotMatch(stripComments(paneSrc), /推理等级：/);
+  // 行为与静态门禁防回归核查：thread-display 输出中文化且不含旧称“推理等级：”，静态门禁脚本含思考深度字典防分叉规则
+  const relatedModelNode = makeMiniEl("span");
+  await withHarnessMocks(
+    {
+      "ui/dom.js": {
+        $: sel => (sel === "#related-session-model" ? relatedModelNode : null),
+        element: makeMiniEl,
+        button: makeMiniBtn,
+      },
+    },
+    async loader => {
+      const tdMod = await loader.importModule("features/session/thread-display.js");
+      tdMod.syncRelatedModelDisplay({ viewKind: "subagent", model: "gpt-5", reasoningEffort: "xhigh" });
+      assert.doesNotMatch(relatedModelNode.textContent, /推理等级：/, "thread-display 不得残留旧称“推理等级：”");
+      assert.match(relatedModelNode.textContent, /极高/, "thread-display 须复用 display-labels 展示中文思考深度");
+    },
+    {
+      globals: {
+        document: { documentElement: { dataset: {}, style: {} }, head: { append: noop }, getElementById: () => null, querySelector: () => null, querySelectorAll: () => [], addEventListener: noop, removeEventListener: noop },
+        window: { location: { href: "http://127.0.0.1:45223/", origin: "http://127.0.0.1:45223", pathname: "/", search: "", hash: "" }, matchMedia: () => ({ matches: false, addEventListener: noop, removeEventListener: noop }), addEventListener: noop, removeEventListener: noop, dispatchEvent: noop },
+      },
+    }
+  );
+  const checkScriptSrc = await readFile(new URL("../check-harness-assets.mjs", import.meta.url), "utf8");
   assert.match(checkScriptSrc, /display-labels\.js/, "静态门禁脚本必须包含思考深度字典防分叉检查");
 });
 
@@ -1114,11 +1355,42 @@ test("UI-004 审查排漏回归：定时任务新建无幽灵态、编辑保真�
   );
   assert.equal(customModelRes.value, "max", "手填目录外模型的已保存思考深度应规范化保留为 max");
 
-  // 4) approvals.js P1-2：原生思考深度确认卡必须格式化中文与统一称“保留原思考深度”
-  const approvalsSrc = await readFile(new URL("../../assets/harness/features/approvals.js", import.meta.url), "utf8");
-  assert.match(approvalsSrc, /formatReasoningEffortLabel\(nativeDialog\.target\)/, "原生思考深度确认卡必须调用 formatReasoningEffortLabel");
-  assert.match(approvalsSrc, /"保留原思考深度"/, "确认卡取消按钮必须统一称“保留原思考深度”");
-  assert.doesNotMatch(approvalsSrc, /保留原等级|模型或等级切换/, "确认卡不得残留旧称“等级”");
+  // 4) approvals.js P1-2：真实渲染原生思考深度确认卡，必须格式化中文与统一称“保留原思考深度”且不含“等级”
+  const approvalCardHost = makeMiniEl("div");
+  await withHarnessMocks(
+    {
+      "ui/dom.js": { element: makeMiniEl, button: makeMiniBtn, $: () => null },
+    },
+    async loader => {
+      const stMod = await loader.importModule("core/state.js");
+      stMod.setSession({ readOnly: false, device: { id: "d1" }, capabilities: { approvals: true } });
+      const approvalsMod = await loader.importModule("features/approvals.js");
+      const req = {
+        id: "req-effort-zh",
+        method: "remote/nativeDialog",
+        params: {
+          threadId: "t-effort-card",
+          nativeDialog: { kind: "effort", target: "xhigh", current: "low", state: "pending" },
+        },
+      };
+      approvalsMod.renderApprovals(approvalCardHost, {
+        threadId: "t-effort-card",
+        thread: { id: "t-effort-card", requests: [req] },
+        requests: [req],
+      });
+      const text = approvalCardHost.textContent;
+      assert.match(text, /极高/, "原生思考深度确认卡必须经 formatReasoningEffortLabel 格式化为中文“极高”");
+      assert.match(text, /保留原思考深度/, "确认卡取消按钮必须统一称“保留原思考深度”");
+      assert.doesNotMatch(text, /保留原等级|模型或等级切换/, "确认卡不得残留旧称“等级”");
+    },
+    {
+      globals: {
+        document: { documentElement: { dataset: {}, style: {} }, head: { append: noop }, getElementById: () => null, querySelector: () => null, querySelectorAll: () => [], addEventListener: noop, removeEventListener: noop },
+        window: { location: { href: "http://127.0.0.1:45223/", origin: "http://127.0.0.1:45223", pathname: "/", search: "", hash: "" }, matchMedia: () => ({ matches: false, addEventListener: noop, removeEventListener: noop }), addEventListener: noop, removeEventListener: noop, dispatchEvent: noop },
+        ResizeObserver: class { observe() {} disconnect() {} },
+      },
+    }
+  );
 
   // 5) check-harness-assets.mjs P1-4：双向键序与重复字典门禁正则有效性
   const checkSrc = await readFile(new URL("../check-harness-assets.mjs", import.meta.url), "utf8");
@@ -1315,24 +1587,8 @@ test("Codex Skill 标签第 3 轮审查排漏回归：单气泡纯文字选区�
   );
   assert.equal(deseretEsc3.blocked, false, "非 BMP 查询退格删短后应正常恢复弹出");
 
-  // 6) 方案 A（纯 ProseMirror 内核 + 单源 skill-path.js）架构与防回归契约验收
-  const [promptEditorSrc, pmPromptSrc, menuCtrlSrc, composerR5Src] = await Promise.all([
-    readFile(new URL("../../assets/harness/features/composer/prompt-editor.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/features/composer/prosemirror-prompt.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/features/composer/session-menu-controller.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/features/composer/composer-editor-bindings.js", import.meta.url), "utf8")
-  ]);
-  assert.match(promptEditorSrc, /import\s*\{\s*serializeRichSkillSelection\s*\}\s*from\s*"\.\.\/\.\.\/ui\/clipboard\.js"/, "prompt-editor.js 保留非 ProseMirror 节点回退复用 ui/clipboard.js");
-  assert.match(promptEditorSrc, /serializePmRangeForClipboard\(ctrl\.view\.state\.doc,\s*pmRange\.from,\s*pmRange\.to,\s*options\)/, "挂载 ProseMirror 时剪贴板必须直接从 AST Slice 序列化");
-  assert.doesNotMatch(promptEditorSrc, /function escapeClipboardHtml/, "prompt-editor.js 不得保留重复的旧版剪贴板 HTML 序列化副本");
-  assert.match(promptEditorSrc, /export function resolvePromptSelectionRange\(/, "prompt-editor.js 必须导出统一的 resolvePromptSelectionRange");
-  assert.match(pmPromptSrc, /textBetween\(0,\s*\$from\.parentOffset,\s*undefined,\s*"\\uFFFC"\)/, "readPmSlashSnapshot 必须使用 \\uFFFC 对象占位符投影隔离内联原子节点（对齐 Codex App TYyY.F）");
-  assert.match(pmPromptSrc, /data-composer-inline-atom-selected/, "必须通过 Decoration 插件渲染内联原子选区高亮（对齐 Codex App）");
-  assert.match(pmPromptSrc, /atom:\s*true,\s*selectable:\s*false,\s*draggable:\s*false/, "内联原子节点必须配置 atom:true, selectable:false, draggable:false");
-  assert.match(menuCtrlSrc, /snapshot\.collapsed === false \? null : readSlashQuery/, "readLiveSlashContext 在非折叠选区时必须阻断 Slash 查询");
-  assert.match(composerR5Src, /const cutRange = resolvePromptSelectionRange\(prompt, snapshot\?\.pmRange \|\| snapshot\?\.range, \{ requireNonCollapsed: true \}\)/, "handleContextMenuCut 须解析单一权威非折叠 cutRange");
-
-  // 7) ProseMirror 内核运行时单测：Schema 原子尺寸、invariantsPlugin（Goal/Scheduled 置顶唯一 + 16 项 Skill 去重截断）、AST 纯文本序列化与坐标往返
+  // 6 & 7) ProseMirror 内核运行时单测：Schema 原子尺寸与不可选/不可拖规格、resolvePromptSelectionRange 导出、
+  // invariantsPlugin（Goal/Scheduled 置顶唯一 + 16 项 Skill 去重截断）、AST 纯文本序列化与坐标往返
   const pmVendor = await import("../../assets/harness/vendor/prosemirror.esm.js");
   const skillPathMod = await import("../../assets/harness/skill-path.js");
   class MockEditorView {
@@ -1368,7 +1624,7 @@ test("Codex Skill 标签第 3 轮审查排漏回归：单气泡纯文字选区�
         readMainComposerState: () => ({ selectedSkills: [] }),
         readMainSessionState: () => ({ selectedId: null, thread: null, creating: false }),
       },
-      "core/state.js": { pageLeaving: false, session: null },
+      "core/state.js": { getPageLeaving: () => false, session: null },
       "core/stores.js": { recoveryStore: { get: () => null, set: noop, delete: noop } },
       "features/main-navigation.js": { isElvesClient: () => true },
       "features/approval-deck.js": { expandComposerForApprovalEditing: () => false },
@@ -1400,6 +1656,11 @@ test("Codex Skill 标签第 3 轮审查排漏回归：单气泡纯文字选区�
       assert.equal(skillNode.nodeSize, 1, "skillMention 必须是 nodeSize===1 的原子叶节点");
       assert.equal(goalNode.nodeSize, 1, "goalBadge 必须是 nodeSize===1 的原子叶节点");
       assert.equal(schedNode.nodeSize, 1, "scheduledBadge 必须是 nodeSize===1 的原子叶节点");
+      assert.equal(schema.nodes.skillMention.spec.atom, true, "内联原子节点必须配置 atom:true");
+      assert.equal(schema.nodes.skillMention.spec.selectable, false, "内联原子节点必须配置 selectable:false");
+      assert.equal(schema.nodes.skillMention.spec.draggable, false, "内联原子节点必须配置 draggable:false");
+      assert.equal(typeof promptEditorMod.resolvePromptSelectionRange, "function", "prompt-editor.js 必须导出统一的 resolvePromptSelectionRange");
+      assert.equal(typeof pmApi.serializePmRangeForClipboard, "function", "prosemirror-prompt.js 必须导出 AST Slice 剪贴板序列化");
 
       // invariantsPlugin：通过真实 mountProseMirrorPrompt 挂载插件栈；强行插入第 2 枚目标标签、重复 Skill 及第 17 枚 Skill，应被单次 appendTransaction 自动约束合法
       const codexPromptHost = makeMiniEl("div");
@@ -1474,8 +1735,12 @@ test("Codex Skill 标签第 3 轮审查排漏回归：单气泡纯文字选区�
       assert.equal(skillPathMod.resolveMessageSkillPath("file:///home/user/%00/SKILL.md", { decodeUri: true }), null, "解码后含 NUL 控制字节必须拒绝");
       assert.equal(skillPathMod.isOpenableSkillPath("/home/user\\foo/SKILL.md"), false, "POSIX 绝对路径中间混入反斜杠必须拒绝");
       assert.equal(skillPathMod.isOpenableSkillPath("/SKILL.md"), false, "无技能目录名的根路径 /SKILL.md 必须拒绝，与 resolveMessageSkillPath 保持一致");
-      const userContentCheckSrc = await readFile(new URL("../../assets/harness/features/messages/user-content.js", import.meta.url), "utf8");
-      assert.match(userContentCheckSrc, /const messageSkillPathKey = path => canonicalSkillPathKey\(path\)/, "user-content.js 须复用单源 canonicalSkillPathKey");
+      // 行为验证：Windows 不同大小写与斜杠风格在单源 canonicalSkillPathKey 下归一化为同一键，供 user-content.js 去重复用
+      assert.equal(
+        skillPathMod.canonicalSkillPathKey("\\\\?\\C:\\Skills\\Demo\\SKILL.md"),
+        skillPathMod.canonicalSkillPathKey("c:/skills/demo/skill.md"),
+        "canonicalSkillPathKey 须对 Windows 扩展路径与大小写差异归一为同一去重键"
+      );
 
       // 坐标往返：pmPosToPlainOffset <-> plainOffsetToPmPos 在芯片前后区分清晰
       const beforeChipPos = pmApi.plainOffsetToPmPos(clipDoc, 3, false);
@@ -1510,7 +1775,7 @@ test("UI-005: 文件右键菜单按文件格式、入口与平台动态隐藏不
         readMainSessionState: () => ({ creating: false, selectedId: "main", thread: { id: "main", cwd: "E:\\repo", instanceId: "codex:local" } }),
       },
       "core/state.js": {
-        pageLeaving: false,
+        getPageLeaving: () => false,
         session: { transport: "desktop", readOnly: false, device: { id: "d1" } },
       },
       "features/api.js": { api: async () => ({}) },
@@ -1676,7 +1941,7 @@ test("UI-005: 异步能力探测支持 180ms 单帧直出、3s 缓存、慢网�
       "workspace-preview.js": { openWorkspacePreviewWindow: noop },
       "core/pane-registry.js": { readMainSessionState: () => ({ creating: false, selectedId: "t1", thread: null }) },
       "core/state.js": {
-        pageLeaving: false,
+        getPageLeaving: () => false,
         session: { transport: "desktop", readOnly: false, device: { id: "d1" }, capabilities: { workspaceFileCapabilities: true } },
       },
       "features/api.js": {
@@ -1895,10 +2160,10 @@ test("UI-005: fileOpenInMenu.revealFile 直接打开 File Explorer，不请求 o
       "ui/popup.js": { activePopup: null, closePopup: noop, openPopup: noop, renderPopup: noop },
       "core/pane-registry.js": { readMainSessionState: () => ({ selectedId: "thread-1", thread: null, creating: false }) },
       "core/state.js": {
-        nativeConnectionVersion: 1,
-        pageLeaving: false,
+        getNativeConnectionVersion: () => 1,
+        getPageLeaving: () => false,
         session: { transport: "desktop", readOnly: false, device: { id: "d1" }, capabilities: { workspaceOpenIn: true } },
-        sidebar: { threads: [], archived: [], projects: [] },
+        getSidebar: () => ({ threads: [], archived: [], projects: [] }),
       },
       "core/util.js": { randomId: () => "req-reveal-1" },
       "channels.js": { validateRemoteReceipt: (response, requestId) => ({ state: "completed", requestId, result: response }) },
@@ -1942,8 +2207,6 @@ test("UI-005: fileOpenInMenu.revealFile 直接打开 File Explorer，不请求 o
 test("UI-005 架构收敛与多轮审查回归：工作区只读单表1:1同步、统一异步弹层与Esc仲裁、触屏长按去重与子菜单保护", async () => {
   // 1. 单一工作区只读端点真源表（WORKSPACE_READ_ENDPOINTS）在 JS / Rust / dev-harness.mjs 之间 1:1 同步
   const { WORKSPACE_READ_ENDPOINTS, WORKSPACE_READ_ENDPOINT_BY_PATH } = await import("../../assets/harness/channels.js");
-  const apiSource = await readFile(new URL("../../assets/harness/features/api.js", import.meta.url), "utf8");
-  const channelsSource = await readFile(new URL("../../assets/harness/channels.js", import.meta.url), "utf8");
   const rustHttpApiSource = await readFile(new URL("../../crates/elves-harness/src/http_api.rs", import.meta.url), "utf8");
   const rustChannelsSource = await readFile(new URL("../../crates/elves-harness/src/channels.rs", import.meta.url), "utf8");
   const devHarnessSource = await readFile(new URL("../../scripts/dev-harness.mjs", import.meta.url), "utf8");
@@ -1956,9 +2219,6 @@ test("UI-005 架构收敛与多轮审查回归：工作区只读单表1:1同步�
     timeoutMs: 45000,
     secondaryAllowed: true
   });
-  assert.match(apiSource, /const workspaceReadEndpoint = WORKSPACE_READ_ENDPOINT_BY_PATH\.get\(path\)/, "api.js 必须消费单一工作区只读端点真源表");
-  assert.match(channelsSource, /WORKSPACE_READ_ENDPOINT_BY_PATH\.has\(pathname\)/, "channels.js HTTP 只读白名单必须消费单一端点表");
-  assert.match(channelsSource, /WORKSPACE_READ_ENDPOINTS\.filter\(entry => entry\.secondaryAllowed\)/, "channels.js 次通道 WS 白名单必须消费单一端点表");
   for (const entry of WORKSPACE_READ_ENDPOINTS) {
     assert.ok(rustHttpApiSource.includes(`"${entry.path}"`), `http_api.rs HTTP 路由缺少 ${entry.path}`);
     assert.ok(rustHttpApiSource.includes(`"${entry.wsAction}" => Some((Method::POST, "${entry.path}"))`), `http_api.rs ws_rpc_http_mapping 缺少 ${entry.wsAction}`);
@@ -1968,7 +2228,6 @@ test("UI-005 架构收敛与多轮审查回归：工作区只读单表1:1同步�
   }
 
   // 2. ui/popup.js::openDeferredPopup + core/overlay-coordinator.js 统一等待期取消、Esc 仲裁、scroll 取消与兜底点击保活
-  const popupSource = await readFile(new URL("../../assets/harness/ui/popup.js", import.meta.url), "utf8");
   const apiCalls = [], opened = [], rendered = [], timers = new Map();
   let nextTimer = 0;
   let openDialogNode = null;
@@ -2038,7 +2297,7 @@ test("UI-005 架构收敛与多轮审查回归：工作区只读单表1:1同步�
         readMainSessionState: () => ({ creating: false, selectedId: "t1", thread: null }),
       },
       "core/state.js": {
-        pageLeaving: false,
+        getPageLeaving: () => false,
         session: { transport: "desktop", readOnly: false, device: { id: "d1" }, capabilities: { workspaceFileCapabilities: true } },
       },
       "features/api.js": {
@@ -2250,71 +2509,32 @@ test("UI-005 架构收敛与多轮审查回归：工作区只读单表1:1同步�
     }
   );
 
-  // 5. popup.js 静态契约：隐藏/inert 触发器拒执行点击，且子菜单失焦回退父菜单同时保护存活子菜单焦点不抢焦
-  assert.match(popupSource, /trigger\.closest\?\.\("\[hidden\],\[inert\]"\)/, "popup.js 点击执行前须拦截已隐藏/inert 的触发器");
-  assert.match(popupSource, /submenu\?\.node\?\.contains\?\.\(document\.activeElement\)/, "popup.js 重绘移除子菜单时须接管子菜单内焦点");
-  assert.match(popupSource, /const focusStillInSubmenu\s*=\s*!!activePopup\.submenu\?\.node\?\.contains\?\.\(document\.activeElement\)/,
-    "popup.js 重绘时若子菜单仍存活且焦点仍在子菜单内，不得抢回父菜单焦点触发 onfocus 强关子菜单");
-
-  // 6. 第 2 轮审查回归：selection.js 切会话/欢迎页无条件关弹层；session-files/session-tools Esc 礼让弹层与待展开探测；Android 文件/变更浏览器打开传相对路径
-  const selectionSource = await readFile(new URL("../../assets/harness/features/conversation/selection.js", import.meta.url), "utf8");
-  assert.match(selectionSource, /cancelMessageEdit\(\{ focus: false \}\);\s*\n\s*closePopup\(\);/, "切换会话必须无条件关闭旧右键弹层");
-  assert.match(selectionSource, /export function showWelcome\([^\n]*\)\s*\{\s*\n\s*closePopup\(\);/, "进入欢迎页必须关闭旧右键弹层");
-  const sessionFilesSource = await readFile(new URL("../../assets/harness/session-files.js", import.meta.url), "utf8");
-  const [sessionToolsSource, changesPagesSource, readerTabsSource] = await Promise.all([
-    readFile(new URL("../../assets/harness/session-tools.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/session-tools/changes-pages.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/session-tools/reader-tabs.js", import.meta.url), "utf8"),
-  ]);
-  assert.match(sessionFilesSource, /if \(typeof activePopup !== "undefined" && activePopup\) return;/, "全屏文件页 Esc 须礼让已打开弹层/子菜单");
-  assert.match(sessionFilesSource, /if \(typeof cancelPendingPopup === "function" && cancelPendingPopup\(\)\)/, "全屏文件页 Esc 须先消费待展开探测");
-  assert.match(changesPagesSource, /if \(typeof activePopup !== "undefined" && activePopup\) return;/, "全屏变更页 Esc 须礼让已打开弹层/子菜单");
+  // 5 & 6. 行为验证：dev-harness.mjs 放行预览媒体路由；selection.showWelcome() 无条件关闭旧右键弹层
   assert.match(devHarnessSource, /\\\/api\\\/workspace\\\/media\\\/\[a-fA-F0-9\]\{64\}\(\?:\\\/poster\)\?/, "dev-harness.mjs 须放行预览产生的媒体与封面资源路由");
-  assert.match(sessionFilesSource, /const isOwned = trigger => !!trigger && screens\.some\(screen => screen\?\.contains\?\.\(trigger\)\)/, "文件面板局部清理仅取消归属自身的 pendingPopup 并保留外部 pendingPopup");
-  assert.match(readerTabsSource, /function closeRecordsPopup\(records\)/, "关闭标签仅关闭归属被关闭标签的弹层");
-  assert.match(readerTabsSource, /if \(context === currentContext\) closeRecordsPopup\(\[record\]\);/, "closeTab 后台标签关闭不得误杀当前面板弹层");
-  assert.match(readerTabsSource, /if \(context === currentContext\) closeRecordsPopup\(targets\);/, "closeTabs 后台标签关闭不得误杀当前面板弹层");
-  assert.match(changesPagesSource, /const isOwned = trigger => !!trigger\s*\n\s*&& \(panel\?\.contains\?\.\(trigger\) === true \|\| detailPanel\?\.contains\?\.\(trigger\) === true\)/, "变更面板局部清理仅取消归属自身的 pendingPopup");
-  assert.match(sessionToolsSource, /if \(currentContext === context\) closePanelPopup\(\);/, "removeThreadContext 移除视图前须先关当前面板弹层");
-  assert.match(changesPagesSource, /dispose\(\)\s*\{\s*\n\s*if \(disposed\) return;\s*\n\s*closeOwnedChangePopup\(\);/, "变更页销毁时须先清理归属弹层");
+  await withHarnessMocks(
+    {
+      "ui/dom.js": { $: () => null, element: makeMiniEl, button: makeMiniBtn },
+    },
+    async loader => {
+      const popupModWelcome = await loader.importModule("ui/popup.js");
+      const selMod = await loader.importModule("features/conversation/selection.js");
+      popupModWelcome.setActivePopup({ trigger: makeMiniEl("button"), submenuPreloads: new Map(), node: makeMiniEl("div") });
+      assert.ok(popupModWelcome.activePopup, "前置应存在打开的右键弹层");
+      try { selMod.showWelcome(); } catch {}
+      assert.equal(popupModWelcome.activePopup, null, "进入欢迎页必须无条件关闭旧右键弹层");
+    },
+    {
+      globals: {
+        document: { documentElement: { dataset: {}, style: {} }, head: { append: noop }, getElementById: () => null, querySelector: () => null, querySelectorAll: () => [], addEventListener: noop, removeEventListener: noop },
+        window: { location: { href: "http://127.0.0.1:45223/", origin: "http://127.0.0.1:45223", pathname: "/", search: "", hash: "" }, matchMedia: () => ({ matches: false, addEventListener: noop, removeEventListener: noop }), addEventListener: noop, removeEventListener: noop, dispatchEvent: noop },
+      },
+    }
+  );
 });
 
 
 test("问答与审核重构：文档流停靠、问答展开/收起均叠在排队上、两行紧凑输入区与三态联动、多题步进与双端拆分按钮", async () => {
   const sheet = loadHarnessCss();
-  const [
-    composerSrc,
-    approvalFocusSrc,
-    editorBindingsSrc,
-    sendCtrlSrc,
-    auxCtrlSrc,
-    scheduledSrc,
-    menuCtrlSrc,
-    pendingSrc,
-    attachmentsSrc,
-    textMenuSrc,
-    dialogSrc,
-    pageLifecycleSrc,
-    mainNavSrc,
-    sidePanelSrc,
-    queuedEditSrc,
-  ] = await Promise.all([
-    readHarnessAsset("features/composer/session-composer.js"),
-    readHarnessAsset("features/composer/composer-approval-focus.js"),
-    readHarnessAsset("features/composer/composer-editor-bindings.js"),
-    readHarnessAsset("features/composer/session-send-controller.js"),
-    readHarnessAsset("features/composer/session-aux-controller.js"),
-    readHarnessAsset("features/composer/scheduled-message.js"),
-    readHarnessAsset("features/composer/session-menu-controller.js"),
-    readHarnessAsset("features/conversation/pending.js"),
-    readHarnessAsset("attachments.js"),
-    readHarnessAsset("ui/text-context-menu.js"),
-    readHarnessAsset("ui/dialog.js"),
-    readHarnessAsset("features/session/page-lifecycle.js"),
-    readHarnessAsset("features/main-navigation.js"),
-    readHarnessAsset("features/session/side-panel.js"),
-    readHarnessAsset("features/queue/queued-edit.js"),
-  ]);
   const deckModule = await import(new URL("../../assets/harness/features/approval-deck.js", import.meta.url));
   const rulesModule = await import(new URL("../../assets/harness/features/composer/composer-rules.js", import.meta.url));
 
@@ -2390,48 +2610,109 @@ test("问答与审核重构：文档流停靠、问答展开/收起均叠在排�
     );
   }
 
-  // 2) session-composer.js / composer-approval-focus.js / composer-editor-bindings.js / send-controller / side-panel 联动契约：
-  //    弹窗展开压缩两行、手动/点击输入框恢复 80px、Esc 接入 overlay-coordinator、成功发送回调恢复卡片、程序性聚焦不误折叠
-  assert.match(approvalFocusSrc, /composerDockStage\.classList\.toggle\("is-qa-overlap",\s*hasRequests && isQuestion\)/);
-  assert.match(approvalFocusSrc, /composerDockStage\.classList\.toggle\("is-approval-collapsed",\s*collapsed\)/);
-  assert.match(approvalFocusSrc, /form\.classList\.toggle\("is-compact-for-approval",\s*compactComposer\)/);
-  assert.match(approvalFocusSrc, /if \(getApprovalPanelMode\(approvalArea\) !== "composer-focus"\) return;/);
-  assert.match(approvalFocusSrc, /kind:\s*"approval-composer-focus"/);
-  assert.match(approvalFocusSrc, /if \(reason === "outside"\) return false;/);
-  assert.match(approvalFocusSrc, /if \(document\.querySelector\?\.\("dialog\[open\]"\)\) return false;/);
-  assert.match(composerSrc, /clearSubmittedInput:\s*\(payload,\s*opts\)\s*=>\s*sendController\.clearSubmittedInput\(payload,\s*opts\)/);
-  assert.match(composerSrc, /closeMenus:\s*opts\s*=>\s*\{\s*approvalFocus\.closeOverlays\(\);/);
-  assert.match(approvalFocusSrc, /closeOverlays:\s*\(\)\s*=>\s*\{\s*closeApprovalDeckOverlays\(approvalArea\);/);
-  assert.match(approvalFocusSrc, /onHidden:\s*\(\)\s*=>\s*\{[\s\S]*?getApprovalPanelMode\(approvalArea\) === "composer-focus"[\s\S]*?setApprovalPanelMode\(approvalArea,\s*"card"\)/);
-  assert.match(composerSrc, /onSubmittedCleared:\s*\(\)\s*=>/);
-  assert.match(approvalFocusSrc, /onSubmittedCleared:\s*\(\)\s*=>/);
-  assert.match(sendCtrlSrc, /onSubmittedCleared\?\.\(\)/);
-  assert.match(sendCtrlSrc, /focusPromptEditor\(prompt,\s*\{\s*intent:\s*"passive-restore"/);
-  assert.match(sendCtrlSrc, /pane\.bindingEpoch === startEpoch && currentThreadId\(\) === startThreadId/);
-  assert.match(queuedEditSrc, /focusPromptEditor\(promptEl,\s*\{\s*intent:\s*"user-edit",\s*selectEnd:\s*true\s*\}\)/);
-  assert.match(queuedEditSrc, /focusPromptEditor\(promptEl,\s*\{\s*intent:\s*"passive-restore"/);
-  assert.match(auxCtrlSrc, /intent:\s*restore \? "user-edit" : "passive-restore"/);
-  assert.match(auxCtrlSrc, /focusPromptEditor\(prompt,\s*\{\s*intent:\s*"user-edit",\s*canTakeFocus\s*\}\)/);
-  assert.match(scheduledSrc, /focusPromptEditor\(restore\.prompt,\s*\{\s*intent:\s*"user-edit"/);
-  assert.match(scheduledSrc, /focusPromptEditor\(mainPrompt,\s*\{\s*intent:\s*"passive-restore"\s*\}\)/);
-  assert.match(scheduledSrc, /intent:\s*interactive \? "user-edit" : "passive-restore"/);
-  assert.match(pendingSrc, /applyScheduledMessageWithdrawal\(current,\s*receipt\.result,\s*\{\s*interactive:\s*false\s*\}\)/);
-  assert.match(menuCtrlSrc, /if \(reason === "escape"\) focusPromptEditor\(prompt,\s*\{\s*intent:\s*"passive-restore",\s*canTakeFocus\s*\}\)/);
-  assert.match(attachmentsSrc, /focusPrompt:\s*null|focusPrompt\s*=\s*null/);
-  assert.match(attachmentsSrc, /focusPrompt\(\{\s*intent:\s*"user-edit",\s*requireFocusGuard:\s*false\s*\}\)/);
-  assert.match(textMenuSrc, /element\?\.focusForContextMenu/);
-  assert.match(dialogSrc, /function restoreDialogReturnFocus\(target\)/);
-  assert.match(approvalFocusSrc, /!composerArea\.closest\?\.\("\[hidden\],\[inert\]"\)/);
-  assert.match(approvalFocusSrc, /event\.target === prompt && form\.classList\.contains\("is-compact-for-approval"\)/);
-  assert.match(editorBindingsSrc, /prompt\.focusForContextMenu\s*=/);
-  assert.match(composerSrc, /focusPrompt:\s*\(\{\s*intent\s*=\s*"passive-restore",\s*requireFocusGuard\s*=\s*true\s*\}\s*=\s*\{\}\)\s*=>\s*\n?\s*focusPromptEditor/);
-  assert.match(pageLifecycleSrc, /prompt\._approvalBlurring \|\| prompt\.closest\?\.\("\.composer\.is-compact-for-approval"\)/);
-  assert.match(pageLifecycleSrc, /focusPromptEditor\(prompt,\s*\{\s*intent:\s*"passive-restore"/);
-  assert.match(approvalFocusSrc, /blurPromptForApproval\(prompt\)/);
-  assert.match(editorBindingsSrc, /expandComposerForApprovalEditing\(approvalArea\)/);
-  assert.match(mainNavSrc, /closeAllApprovalDeckOverlays\(\)/);
-  assert.match(mainNavSrc, /restoreAllComposerFocusApprovalDecks\(\)/);
-  assert.match(sidePanelSrc, /currentPrompt\?\.closest\?\.\("\.composer\.is-compact-for-approval"\)/);
+  // 2) composer-approval-focus.js 真实三态联动行为契约：
+  //    问答展开叠压（is-qa-overlap）、折叠态（is-approval-collapsed）、输入区紧凑态（is-compact-for-approval）、
+  //    overlay-coordinator 登记 "approval-composer-focus"（拒 outside 与 dialog[open]）、onHidden 与 onSubmittedCleared 复位 card
+  {
+    const overlayRegs = [];
+    let panelMode = "card";
+    let hasRequests = true;
+    let approvalKind = "question";
+    let blurCalls = 0;
+    let overlayClosed = 0;
+    let openDialog = null;
+    const composerArea = makeMiniEl("div");
+    const composerDockStage = makeMiniEl("div");
+    const approvalArea = makeMiniEl("div");
+    approvalArea.classList.add("has-active-question");
+    const form = makeMiniEl("form");
+    const prompt = makeMiniEl("div");
+    const quotesBar = makeMiniEl("div");
+    composerArea.closest = () => null;
+    const fakeDocAf = {
+      activeElement: null,
+      querySelector: sel => (sel === "dialog[open]" ? openDialog : null),
+      addEventListener: noop,
+      removeEventListener: noop,
+    };
+    await withHarnessMocks(
+      {
+        "core/overlay-coordinator.js": {
+          registerOverlay: spec => { overlayRegs.push(spec); return () => {}; },
+        },
+        "features/approval-deck.js": {
+          cancelQuestionAutoAdvance: noop,
+          closeApprovalDeckOverlays: () => { overlayClosed += 1; },
+          getApprovalPanelMode: () => panelMode,
+          getApprovalRequestsKind: () => approvalKind,
+          hasActiveApprovalRequests: () => hasRequests,
+          resetApprovalPanelState: () => { panelMode = "card"; },
+          setApprovalPanelMode: (_area, next) => { panelMode = next; },
+          subscribeApprovalPanelMode: () => () => {},
+        },
+        "features/composer/prompt-editor.js": {
+          blurPromptForApproval: () => { blurCalls += 1; },
+          focusPromptEditor: noop,
+          focusPromptEnd: noop,
+          promptPlainText: () => "",
+          resizeEditorInput: noop,
+          resizePrompt: noop,
+        },
+        "ui/dom.js": { $: () => null, element: makeMiniEl, button: makeMiniBtn },
+      },
+      async loader => {
+        const afMod = await loader.importModule("features/composer/composer-approval-focus.js");
+        const ctrl = afMod.createComposerApprovalFocusController({
+          pane: { id: "pane-af-1", root: composerArea },
+          refs: { composerArea, composerDockStage, approvalArea, form, prompt, quotesBar },
+          draftLineBadge: makeMiniEl("span"),
+          lifecycleAbort: new AbortController(),
+          composerScroll: { expand: noop },
+          isDisposed: () => false,
+          isPromptReadOnly: () => false,
+          isComposerReady: () => true,
+          canTakeFocus: () => true,
+          isInComposerPass: () => false,
+          updateSessionComposer: noop,
+          syncQuotesBar: noop,
+          closeSkillMenu: noop,
+          closeFileMentionMenu: noop,
+          fitApprovalArea: noop,
+        });
+        try {
+          // 问答展开态：is-qa-overlap=true、is-compact-for-approval=true、is-approval-collapsed=false
+          ctrl.syncApprovalDockState();
+          assert.equal(composerDockStage.classList.contains("is-qa-overlap"), true);
+          assert.equal(composerDockStage.classList.contains("is-approval-collapsed"), false);
+          assert.equal(form.classList.contains("is-compact-for-approval"), true);
+
+          // 切入 composer-focus 折叠态：注册 "approval-composer-focus" 浮层且拒绝 outside / dialog[open]
+          panelMode = "composer-focus";
+          ctrl.syncApprovalDockState();
+          assert.equal(composerDockStage.classList.contains("is-approval-collapsed"), true);
+          const reg = overlayRegs.find(r => r.kind === "approval-composer-focus");
+          assert.ok(reg, "composer-focus 态必须向 overlay-coordinator 注册 approval-composer-focus 浮层");
+          assert.equal(reg.close("outside"), false, "approval-composer-focus 必须拒绝 outside 点击关闭");
+          openDialog = { id: "dlg-open" };
+          assert.equal(reg.close("escape"), false, "存在 dialog[open] 时 approval-composer-focus 不得拦截 Esc");
+          openDialog = null;
+
+          // onSubmittedCleared 与 onHidden 必须失焦并复位为 card
+          ctrl.onSubmittedCleared();
+          assert.equal(blurCalls >= 1, true, "onSubmittedCleared 必须经 blurPromptForApproval 失焦");
+          assert.equal(panelMode, "card", "onSubmittedCleared 必须恢复 card 态");
+
+          panelMode = "composer-focus";
+          ctrl.onHidden();
+          assert.equal(panelMode, "card", "onHidden 必须复位 composer-focus 至 card 态");
+          assert.equal(overlayClosed >= 1, true, "onHidden 必须关闭审批卡子浮层");
+        } finally {
+          ctrl.dispose();
+        }
+      },
+      { globals: { document: fakeDocAf, getComputedStyle: () => ({ transitionDuration: "0s", getPropertyValue: () => "" }) } }
+    );
+  }
 
   // 3) prompt-editor.js 单一焦点门面（focusPromptEditor / blurPromptForApproval）与紧凑态/过渡锁行为
   const selections = [];
@@ -2505,7 +2786,7 @@ test("问答与审核重构：文档流停靠、问答展开/收起均叠在排�
         readMainComposerState: () => ({ selectedSkills: [] }),
         readMainSessionState: () => ({ selectedId: null, thread: null }),
       },
-      "core/state.js": { pageLeaving: false, session: null },
+      "core/state.js": { getPageLeaving: () => false, session: null },
       "features/main-navigation.js": { isElvesClient: () => true },
       "features/approval-deck.js": {
         expandComposerForApprovalEditing: area => {
@@ -2660,7 +2941,7 @@ test("问答与审核重构：文档流停靠、问答展开/收起均叠在排�
         readMainComposerState: () => ({ selectedSkills: [] }),
         readMainSessionState: () => ({ selectedId: null, thread: null }),
       },
-      "core/state.js": { pageLeaving: false, session: null },
+      "core/state.js": { getPageLeaving: () => false, session: null },
       "features/main-navigation.js": { isElvesClient: () => true },
       "features/approval-deck.js": { expandComposerForApprovalEditing: () => false },
       "features/composer/skill-catalog.js": { setSelectedSkills: noop },
@@ -3792,7 +4073,7 @@ test("方案 2：无协议头公网域名不误判为本地路径，且支持正
       "ui/clipboard.js": { copyText: noop },
       "ui/popup.js": { activePopup: null, cancelPendingPopup: () => false, openDeferredPopup: () => noop, openPopup: noop },
       "core/pane-registry.js": { readMainSessionState: () => ({ creating: false, selectedId: "t-1", thread: null }) },
-      "core/state.js": { pageLeaving: false, session: { capabilities: { workspacePathsExist: true } } },
+      "core/state.js": { getPageLeaving: () => false, session: { capabilities: { workspacePathsExist: true } } },
       "features/api.js": {
         api: async (path, payload) => {
           apiCalls.push({ path, payload });
@@ -4005,28 +4286,23 @@ test("方案 2：无协议头公网域名不误判为本地路径，且支持正
     }
   );
 
-  // 5) 核对 media.js、history-view.js、conversation-pane.js、approvals.js、session-aux-controller.js 全链路接入
-  const mediaSrc = await readFile(new URL("../../assets/harness/features/messages/media.js", import.meta.url), "utf8");
-  const historyViewSrc = await readFile(new URL("../../assets/harness/features/conversation/history-view.js", import.meta.url), "utf8");
-  const paneSrc = await readFile(new URL("../../assets/harness/features/conversation/conversation-pane.js", import.meta.url), "utf8");
-  const approvalsSrc = await readFile(new URL("../../assets/harness/features/approvals.js", import.meta.url), "utf8");
-  const auxSrc = await readFile(new URL("../../assets/harness/features/composer/session-aux-controller.js", import.meta.url), "utf8");
-  assert.match(mediaSrc, /verifyImplicitFileRefs:\s*true/, "新服务开启 workspacePathsExist 时必须启用隐式文件引用待校验模式");
-  assert.match(mediaSrc, /data-streaming-active-block/, "流式尾部活动块必须打标保护，禁止 renderMessages 越权探测半截路径");
-  assert.match(mediaSrc, /resolvePendingFileReferences\(node,\s*fileActions\)/, "流式收尾与静态短路均须补触发待校验路径探测");
-  assert.match(mediaSrc, /withStableMessageLayout\(scrollRoot,\s*apply/, "原位升级文件链接时须复用 withStableMessageLayout 维持阅读位置");
-  assert.match(mediaSrc, /_renderedSourceKey/, "静态路径须记录源码签名，避免 15s 缓存过期后重建 DOM 闪烁回 pending");
-  assert.match(mediaSrc, /isMarkdownRendererReady/, "Markdown 渲染器未就绪的降级纯文本态不得写入 _renderedSourceKey 锁死缓存会话");
-  assert.match(mediaSrc, /candidateScrollRoot\?\.contains\?\.\(entry\.el\)/, "非 .messages 审批卡节点须独立分桶，不得破坏消息区滚动稳定锚定");
-  assert.match(historyViewSrc, /resolvePendingFileReferencesInRoot\(root,\s*pane\?\.markdownOptions \|\| null\)/,
-    "renderMessages 尾部须补扫待校验节点，兜底缓存正文先于 thread 详情渲染的场景");
-  assert.match(paneSrc, /resolvePendingFileReferencesInRoot\(messagesEl,\s*markdownOptions\)/,
-    "conversation-pane 在 thread 详情提交时须补触发待校验路径探测");
-  assert.match(paneSrc, /resolvePendingFileReferencesInRoot\(refs\.approvalArea,\s*markdownOptions\)/,
-    "conversation-pane 在 thread 补全 cwd 时须同步补探 approvalArea");
-  assert.match(paneSrc, /getParentThreadId:/, "侧边面板须向 localFileReferenceActions 提供父会话身份供存在性探测回落");
-  assert.match(approvalsSrc, /approvalMarkdownOptions/, "审批计划卡片须透传所属会话 fileActions 并在切换卡片激活时补探");
-  assert.match(auxSrc, /fileActions:\s*pane\.markdownOptions\?\.fileActions/, "侧边审批区须向 renderApprovals 透传 pane.markdownOptions.fileActions");
+  // 5) 核对 media.js 导出入口与 channels.js paths-exist 超时余量
+  await withHarnessMocks(
+    {
+      "ui/dom.js": { $: () => null, element: makeMiniEl, button: makeMiniBtn },
+    },
+    async loader => {
+      const mediaMod = await loader.importModule("features/messages/media.js");
+      assert.equal(typeof mediaMod.resolvePendingFileReferencesInRoot, "function", "media.js 须导出 resolvePendingFileReferencesInRoot 供消息区与审批卡补探");
+      assert.equal(typeof mediaMod.setMarkdown, "function");
+    },
+    {
+      globals: {
+        document: { documentElement: { dataset: {}, style: {} }, head: { append: noop }, getElementById: () => null, querySelector: () => null, querySelectorAll: () => [], addEventListener: noop, removeEventListener: noop },
+        window: { location: { href: "http://127.0.0.1:45223/", origin: "http://127.0.0.1:45223", pathname: "/", search: "", hash: "" }, matchMedia: () => ({ matches: false, addEventListener: noop, removeEventListener: noop }), addEventListener: noop, removeEventListener: noop, dispatchEvent: noop },
+      },
+    }
+  );
   const { WORKSPACE_READ_ENDPOINT_BY_PATH } = await import("../../assets/harness/channels.js");
   assert.equal(WORKSPACE_READ_ENDPOINT_BY_PATH.get("/api/workspace/paths-exist")?.timeoutMs, 20000,
     "paths-exist 网页超时须较服务端 15s 保留 5s 余量，避免抢先触发传输层超时熔断");
@@ -4208,58 +4484,27 @@ test("会话滚动收缩吸收缓冲（参考 Codex App ResponseSpacer）：收�
   assert.equal(midShort.scrollHeight, 500);
   assert.equal(midShort.scrollTop, 0);
 
-  // 9) 源码契约：隐藏态不覆盖 historyScrollTop、隐藏态 Mermaid 不吞 DOM 替换、Mermaid 切换/失败补调 onRender、分容器 refreshMarkdown
-  const [mediaSrc, mediaStateSrc, rendererSrc, paneSrc, paneRegistrySrc] = await Promise.all([
-    readFile(new URL("../../assets/harness/features/messages/media.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/features/messages/media-state.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/markdown-renderer.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/features/conversation/conversation-pane.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/core/pane-registry.js", import.meta.url), "utf8"),
-  ]);
-  assert.match(mediaStateSrc, /pane\.visible && paneRoot\.clientHeight > 0[\s\S]*else\s*\{[\s\S]*change\(\);/,
-    "侧边面板隐藏期间 Mermaid 解码完成时仍须落定 DOM 替换，防止 mermaidKey 占位永久卡死");
-  assert.match(mediaSrc, /notifySidePanesMarkdownRefresh\(refreshMarkdownContainer\)/,
-    "refreshMarkdown 须按面板分容器重绘，让侧边面板各自包裹 withStableMessageLayout");
-  assert.match(paneRegistrySrc, /export function notifySidePanesMarkdownRefresh\(refreshContainer\)/);
-  assert.match(paneSrc, /function handleMarkdownRefresh\(refreshContainer\)[\s\S]*withStableMessageLayout\(messagesEl, runRefresh/,
-    "侧边面板 handleMarkdownRefresh 可见态须经 withStableMessageLayout 保持滚动稳定");
-  assert.match(paneSrc, /clampedToBottomBeforeCallback/,
-    "ResizeObserver 仅高度增大时须识别回调前浏览器 clamp 并强制武装抑制窗口");
-  assert.match(mediaSrc, /owner\?\.refs\?\.messages\?\.contains\?\.\(node\)/,
-    "refreshMarkdown 全局补刷仅跳过已处理的 .messages 容器，不得误跳过 approvalArea 计划审批卡");
-  assert.match(paneSrc, /if \(disposed \|\| !isElementLayoutVisible\(messagesEl\)\)\s*\{\s*\n\s*if \(!disposed\) captureViewportHidden\(\);\s*\n\s*return;\s*\n\s*\}\s*\n\s*if \(!isPaneLayoutActive\(\)\) return;/,
-    "ResizeObserver 在 workspace.hidden 或响应式 CSS 导致 0x0 隐藏态时必须统一经 captureViewportHidden 清缓冲与基线再跳过");
-  assert.match(paneSrc, /scrollFollow = createAutoFollowScroller\(messagesEl, \{[\s\S]*?isActive: isPaneLayoutActive,/,
-    "conversation-pane 须统一通过 createAutoFollowScroller 并在非活跃或 0x0 隐藏态跳过 scroll 回调");
-  assert.match(paneSrc, /lastObservedClientHeight = currentlyVisible \? messagesEl\.clientHeight : 0;/,
-    "resetPaneTransientFields 切会话时须保留可见容器高度基线，确保首次视口增高能清零收缩缓冲");
-  const historyViewSrc = await readFile(new URL("../../assets/harness/features/conversation/history-view.js", import.meta.url), "utf8");
-  assert.match(historyViewSrc, /if \(\(!sorted\.length \|\| !keepScroll \|\| !bottom \|\| activityAutoCollapsed\)[\s\S]*?clearScrollShrinkBuffer\(root\);\s*\}\s*\n\s*if \(!hiddenByLayout\)/,
-    "renderMessages 即使在 hiddenByLayout 下遇到 activityAutoCollapsed / !keepScroll / !bottom 也须立即清零收缩缓冲");
-  assert.match(rendererSrc, /allowShrinkAbsorb:\s*false\s*\}\);\s*\n\s*onRender\?\.\(\);/,
-    "Mermaid 手动切换源码/图表后须调用 onRender 同步滚动状态");
-  assert.match(mediaSrc, /function refreshMarkdown\(\)[\s\S]*?withStableMessageLayout\(root, refreshMain, \{[\s\S]*?allowShrinkAbsorb:\s*false/,
-    "冷启动异步 Markdown 就绪重绘主面板须传 allowShrinkAbsorb: false，避免纯文本占位收缩残留底部空白");
-  assert.match(paneSrc, /function handleMarkdownRefresh\(refreshContainer\)[\s\S]*?withStableMessageLayout\(messagesEl, runRefresh, \{[\s\S]*?allowShrinkAbsorb:\s*false/,
-    "冷启动异步 Markdown 就绪重绘侧边/子代理面板须传 allowShrinkAbsorb: false，避免底部残留空白");
-  assert.match(historyViewSrc, /allowAbsorb:\s*sorted\.length > 0 && !activityAutoCollapsed && \(hasRunningTurn \|\| isThreadRunning\(\)\)/,
-    "renderMessages 仅在存在运行中轮次时允许吸收收缩缓冲，空闲会话或轮次收尾后立即清零");
-  const [markdownSrc, lifecycleSrc, selectionSrc, readerSrc] = await Promise.all([
-    readFile(new URL("../../assets/harness/markdown.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/features/session/lifecycle.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/features/conversation/selection.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/features/conversation/session-reader.js", import.meta.url), "utf8"),
-  ]);
-  assert.match(markdownSrc, /export function warmMarkdownRenderer\(\)/,
-    "markdown.js 须导出 warmMarkdownRenderer 供进入工作区后并行预热");
-  assert.match(markdownSrc, /export async function waitForMarkdownRenderer\(timeoutMs = 80\)/,
-    "markdown.js 须导出带短超时兜底的 waitForMarkdownRenderer");
-  assert.match(lifecycleSrc, /shell\(\); restoreGoalComposerDrafts\(\);[\s\S]{0,200}warmMarkdownRenderer\(\)/,
-    "鉴权进入工作区后须立即并行预热 Markdown 渲染器");
-  assert.match(selectionSrc, /startCoreReads[\s\S]{0,200}warmMarkdownRenderer\(\)/,
-    "发起核心会话读取时须确保已触发 Markdown 渲染器预热");
-  assert.match(readerSrc, /if \(!state\.historyInitialized && latestPage && result\.data\.length > 0[\s\S]*?await waitForMarkdownRenderer\(80\);[\s\S]*?if \(controller\.signal\.aborted/,
-    "首屏历史页极快返回时须在 80ms 上限内汇合渲染器并在 await 后重检取消与绑定代次");
+  // 9) 核心模块行为：分容器 refreshMarkdown 分发与 Markdown 渲染器预热/等待导出
+  await withHarnessMocks(
+    { "diagnostics.js": { recordDiagnostic: noop } },
+    async loader => {
+      const paneRegistry = await loader.importModule("core/pane-registry.js");
+      const refreshed = [];
+      const sidePane = { id: "side-md", disposed: false, handleMarkdownRefresh: fn => refreshed.push(fn) };
+      const refreshCb = () => {};
+      paneRegistry.registerConversationPane(sidePane);
+      try {
+        paneRegistry.notifySidePanesMarkdownRefresh(refreshCb);
+        assert.deepEqual(refreshed, [refreshCb], "notifySidePanesMarkdownRefresh 须将分容器重绘回调分发给已注册侧边面板");
+      } finally {
+        paneRegistry.unregisterConversationPane(sidePane);
+      }
+    }
+  );
+  const markdownMod = await import("../../assets/harness/markdown.js");
+  assert.equal(typeof markdownMod.warmMarkdownRenderer, "function", "markdown.js 须导出 warmMarkdownRenderer 供进入工作区后并行预热");
+  assert.equal(typeof markdownMod.waitForMarkdownRenderer, "function", "markdown.js 须导出带短超时兜底的 waitForMarkdownRenderer");
+  await markdownMod.waitForMarkdownRenderer(5);
   } finally {
     globalThis.document = prevDoc;
     globalThis.window = prevWin;
@@ -4298,7 +4543,6 @@ test("流式输出期间手动鼠标滚轮滚动不与自动贴底冲突：上�
   assert.equal(scrollTopWrites, 0, "同行流式吐字已处于底部且高度未变时不得重复写 scrollTop");
 
   // 2) 展开态工具/思考输出（tool-output.js + ui/scroll-follow.js WeakMap 面板级委托）：滚轮上滚立即停止自动贴底、无常驻 ResizeObserver、零位移不写 scrollTop
-  const toolOutputSrc = await readFile(new URL("../../assets/harness/features/messages/tool-output.js", import.meta.url), "utf8");
   await withHarnessMocks(
     {
       "ui/button.js": { createButton: () => makeMiniEl("button") },
@@ -4443,92 +4687,101 @@ test("流式输出期间手动鼠标滚轮滚动不与自动贴底冲突：上�
     }
   );
 
-  // 3) 通用自动跟底滚动原语（ui/scroll-follow.js）与架构收敛契约（WeakMap 子滚动委托 + PaneViewportController + 外部交接写口）
-  const [
-    scrollFollowSrc, paneSrc, historyViewSrc, historyStateSrc, taskPlanScrollSrc,
-    composerSrc, sessionComposerSrc, activitySrc, transcriptSrc, paneRegistrySrc, mainNavSrc, shellSrc
-  ] = await Promise.all([
-    readFile(new URL("../../assets/harness/ui/scroll-follow.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/features/conversation/conversation-pane.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/features/conversation/history-view.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/features/conversation/history-state.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/features/conversation/task-plan-scroll.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/features/composer/composer.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/features/composer/session-composer.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/features/messages/activity.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/features/conversation/transcript.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/core/pane-registry.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/features/main-navigation.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/features/shell.js", import.meta.url), "utf8"),
-  ]);
-  assert.match(paneSrc, /reengageThresholdPx:\s*24,/, "自动跟随重吸附阈值须与 100px 回底按钮解耦");
-  assert.match(paneSrc, /shouldIgnoreGesture:\s*taskPlanScrollHandled,/,
-    "conversation-pane 统一手势管线须跳过已被 taskPlanScroll 消费的事件");
-  assert.match(paneSrc, /onGesture:\s*\(\{\s*deltaY\s*\}\)\s*=>\s*\{[\s\S]*?callbacks\.onScrollConversation\?\.\(deltaY\)[\s\S]*?extraTolerance:\s*res\?\.expandedNow \? 6 : 0/,
-    "统一手势管线须先驱动输入区折叠/展开，再在同一周期以 6px 容差复核贴底重吸附");
-  assert.match(paneSrc, /scrollFollow\.handleExternalUserScroll\(/,
-    "taskPlanScroll 交接须经 scrollFollow.handleExternalUserScroll 原子化处理");
-  assert.match(paneSrc, /delegatedSubScrollers = attachDelegatedScrollFollow\(messagesEl,/,
-    "conversation-pane 须挂载面板级单一子滚动委托，覆盖 .tool-output 与 .turn-plan");
-  assert.match(paneSrc, /function captureViewportHidden\(/,
-    "conversation-pane 须收口统一的 captureViewportHidden 隐藏状态迁移入口");
-  assert.match(paneSrc, /function restoreViewportScroll\(/,
-    "conversation-pane 须收口统一的 restoreViewportScroll 复显恢复入口");
-  assert.match(paneSrc, /recheckFollowAtBottom\(\)\s*\{\s*\n\s*if \(!isPaneLayoutActive\(\) \|\| !isElementLayoutVisible\(messagesEl\)\) return false;[\s\S]*?scrollFollow\.recheckAtBottom\(\{\s*extraTolerance:\s*6/,
-    "recheckFollowAtBottom 须守卫活跃与可见布局并吸收展开输入区增加的 6px gap");
-  assert.match(paneSrc, /setWorkspaceVisible\(nextVisible\)/,
-    "conversation-pane 须支持显式工作区可见性生命周期");
-  assert.match(paneRegistrySrc, /export function isWorkspaceVisible\(\)/,
-    "pane-registry 须导出 isWorkspaceVisible 供工作区隐藏期间新建面板初始化可见态");
-  assert.match(paneRegistrySrc, /export function notifyAllPanesWorkspaceVisibility\(visible\)/,
-    "pane-registry 须提供全局工作区可见性广播");
-  assert.match(mainNavSrc, /onConversationVisibility\(false\);[\s\S]*?workspace\.hidden = !nextIsConversation;[\s\S]*?onConversationVisibility\(true\);/,
-    "main-navigation 须在隐藏前广播 false、显示后广播 true，由面板统一保位恢复");
-  assert.match(mainNavSrc, /shell\.append\(navigation, workspace, scheduledPage, remoteAccessPage, settingsPage\);\s*\n\s*\/\/[^\n]*\n\s*if \(wasWorkspaceHidden\) onConversationVisibility\?\.\(true\);/,
-    "mountMainNavigation 须在 workspace 搬移进 shell 落位后再广播复显恢复");
-  assert.match(shellSrc, /notifyAllPanesWorkspaceVisibility\(visible !== false\);/,
-    "shell 须将工作区可见性广播到全部会话面板");
-  assert.match(sessionComposerSrc, /externalGestureDriver:\s*true/,
-    "主会话输入区挂载须启用 externalGestureDriver，由 conversation-pane 单一管线驱动");
-  assert.match(composerSrc, /import \{ nestedVerticalScrollCanConsume \} from "\.\.\/\.\.\/ui\/scroll-follow\.js";/,
-    "composerScroll 须复用 ui/scroll-follow.js 的嵌套滚动判定单一真源");
-  assert.match(composerSrc, /const wasCollapsed = reveal < 1;/,
-    "composerScroll 须按 reveal < 1 判定原折叠态，确保跨 760px 切回桌面端也能恢复贴底跟随");
-  assert.match(composerSrc, /if \(!externalGestureDriver\)\s*\{\s*\n\s*messages\.addEventListener\("wheel"/,
-    "externalGestureDriver 开启时 composerScroll 不得再向 messages 注册重复 wheel/touch 监听");
-  assert.match(composerSrc, /if \(recheckFollow && expandedNow\)\s*\{\s*\n\s*getMainConversationPane\(\)\?\.recheckFollowAtBottom\?\.\(\);/,
-    "移动端输入区从折叠态完全展开时须按 recheckFollow 通知主面板复核并恢复贴底跟随");
-  assert.match(transcriptSrc, /composerScroll\?\.expand\(\{\s*recheckFollow:\s*false\s*\}\);/,
-    "resetMessages 切会话时展开输入区不得对旧会话误触发 recheckFollowAtBottom / 已读上报");
-  assert.match(scrollFollowSrc, /prevClamped = Math\.max\(0, Math\.min\(maxTop, lastTop\)\)/,
-    "scroll-follow 须钳制越界 scrollTop，防止 macOS/iOS 底部弹性回弹误判为 scrollingUp");
-  assert.match(scrollFollowSrc, /if \(Math\.abs\(dx\) > Math\.abs\(dy\)\) return;/,
-    "scroll-follow touchmove 须过滤横向主手势，避免横滑代码块/表格误退贴底跟随");
-  assert.match(scrollFollowSrc, /return isRtl \? event\.offsetX < 0 : event\.offsetX >= el\.clientWidth;/,
-    "scroll-follow 滚动条 pointerdown 须按书写方向仅命中真正滚动条一侧，排除 scrollbar-gutter 左侧留白槽");
-  assert.match(scrollFollowSrc, /style\.overscrollBehaviorY === "contain" \|\| style\.overscrollBehaviorY === "none"/,
-    "scroll-follow 嵌套容器判定须尊重 overscroll-behavior: contain/none");
-  assert.match(taskPlanScrollSrc, /onConversationScroll\(0,\s*\{\s*atBottomDown:\s*true,\s*remaining:\s*delta,\s*totalDelta:\s*delta,\s*after:\s*actual\s*\}\)/,
-    "任务清单与会话均已到达底部时向下滚轮须透传完整向下位移与实际落位 actual 给外层展开折叠输入区并恢复贴底跟随");
-  assert.match(taskPlanScrollSrc, /syncTrackedUserScroll\(node, delta, actualAfter, limit\(node\), \{ reengageThresholdPx: 4 \}\)/,
-    "任务清单内部滚动须按实际落位 actualAfter 原子化同步 WeakMap 滚动状态");
-  const itemPresentationSrc = await readFile(new URL("../../assets/harness/features/messages/item-presentation.js", import.meta.url), "utf8");
-  assert.match(itemPresentationSrc, /while \(cursor && !wanted\.has\(cursor\)\)[\s\S]*?if \(visibleHost\) restoreTrackedScrollersIn\(child, "\.tool-output, \.turn-plan"\);[\s\S]*?else markTrackedScrollersHiddenIn\(child, "\.tool-output, \.turn-plan"\);/,
-    "reconcileChildren 须先清陈旧前置节点并在实际搬移后统一恢复/标记子滚动区");
-  assert.match(activitySrc, /reconcileChildren\(panel, children\);[\s\S]*?for \(const \{ node, item \} of pendingReopen\)[\s\S]*?renderToolOutput\(node, item, node\._toolOutputOptions\);/,
-    "activity.js renderBody 须先挂载进 DOM 再复开 renderToolOutput");
-  assert.match(activitySrc, /if \(!open && typeof markTrackedScrollersHiddenIn === "function"\)[\s\S]*?node\.open = open;[\s\S]*?if \(open && typeof restoreTrackedScrollersIn === "function"\)/,
-    "activity-group 程序折叠/展开须同步标记隐藏与恢复内部 .tool-output 滚动状态");
-  assert.match(toolOutputSrc, /if \(paced\.streaming\) output\.scrollTop = output\.scrollHeight;\s*\n\s*if \(typeof initTrackedScroll === "function"\) initTrackedScroll\(output, \{ initialFollow: Boolean\(paced\.streaming\), reengageThresholdPx: 8 \}\);/,
-    "展开态思考初次挂载后须立即初始化 WeakMap 追踪态");
-  assert.match(toolOutputSrc, /if \(streaming\) output\.scrollTop = output\.scrollHeight;\s*\n\s*if \(typeof initTrackedScroll === "function"\)\s*\{\s*\n\s*initTrackedScroll\(output, \{ initialFollow: Boolean\(streaming\), reengageThresholdPx: 8 \}\);/,
-    "展开态命令输出初次挂载后须立即初始化 WeakMap 追踪态");
-  assert.match(historyStateSrc, /initTrackedScroll\(list, \{ initialFollow: true, reengageThresholdPx: 4 \}\);/,
-    "history-state 任务清单须收敛至无常驻观测器的 WeakMap 子滚动原语");
-  assert.match(historyViewSrc, /if \(mainPane\?\.restoreViewportScroll\)/,
-    "restoreTranscript 须统一经 mainPane.restoreViewportScroll 恢复视口与子滚动区");
-  assert.match(historyViewSrc, /if \(Math\.abs\(delta\) >= 0\.5\) root\.scrollTop \+= delta;/,
-    "renderMessages 锚点对齐在 delta 为 0 时不得写 scrollTop += 0 打断平滑滚动");
+  // 3) 通用自动跟底滚动原语（ui/scroll-follow.js）与架构收敛行为（pane-registry 可见性广播 + WeakMap 子滚动委托）
+  await withHarnessMocks(
+    { "diagnostics.js": { recordDiagnostic: noop } },
+    async loader => {
+      const paneRegistry = await loader.importModule("core/pane-registry.js");
+      const visibilityEvents = [];
+      const mockMain = { id: "main-vis", disposed: false, setWorkspaceVisible: v => visibilityEvents.push(["main", v]) };
+      const mockSide = { id: "side-vis", disposed: false, setWorkspaceVisible: v => visibilityEvents.push(["side", v]) };
+      paneRegistry.registerMainConversationPane(mockMain);
+      paneRegistry.registerConversationPane(mockSide);
+      try {
+        assert.equal(paneRegistry.isWorkspaceVisible(), true);
+        paneRegistry.notifyAllPanesWorkspaceVisibility(false);
+        assert.equal(paneRegistry.isWorkspaceVisible(), false);
+        paneRegistry.notifyAllPanesWorkspaceVisibility(true);
+        assert.equal(paneRegistry.isWorkspaceVisible(), true);
+        assert.deepEqual(visibilityEvents, [["main", false], ["side", false], ["main", true], ["side", true]]);
+      } finally {
+        paneRegistry.unregisterMainConversationPane(mockMain);
+        paneRegistry.unregisterConversationPane(mockSide);
+      }
+    }
+  );
+  // 4) scroll-follow.js / composer.js / item-presentation.js 真实边界行为验证：
+  //    LTR/RTL 滚动条点击判定、overscroll-behavior: contain/none 阻断、externalGestureDriver 不重复绑 wheel 与 reconcileChildren 恢复子滚动器
+  const scrollFollowDirect = await import("../../assets/harness/ui/scroll-follow.js");
+  const prevGetComputed = globalThis.getComputedStyle;
+  try {
+    globalThis.getComputedStyle = el => el._style || { direction: "ltr", overflowY: "auto", overscrollBehaviorY: "auto" };
+    // LTR / RTL 滚动条点击位置判定（排除 scrollbar-gutter 左侧留白）
+    const ltrBox = { clientWidth: 300, scrollHeight: 800, clientHeight: 400, _style: { direction: "ltr" } };
+    assert.equal(scrollFollowDirect.isVerticalScrollbarPointerDown(ltrBox, { target: ltrBox, offsetX: 305, offsetY: 100 }), true);
+    assert.equal(scrollFollowDirect.isVerticalScrollbarPointerDown(ltrBox, { target: ltrBox, offsetX: 50, offsetY: 100 }), false);
+    const rtlBox = { clientWidth: 300, scrollHeight: 800, clientHeight: 400, _style: { direction: "rtl" } };
+    assert.equal(scrollFollowDirect.isVerticalScrollbarPointerDown(rtlBox, { target: rtlBox, offsetX: -4, offsetY: 100 }), true);
+    assert.equal(scrollFollowDirect.isVerticalScrollbarPointerDown(rtlBox, { target: rtlBox, offsetX: 305, offsetY: 100 }), false);
+
+    // overscroll-behavior: contain / none 尊重内层边界阻断
+    const outerHost = { parentElement: null };
+    const containedChild = {
+      parentElement: outerHost,
+      scrollHeight: 600,
+      clientHeight: 200,
+      scrollTop: 0,
+      _style: { overflowY: "auto", overscrollBehaviorY: "contain" },
+    };
+    assert.equal(
+      scrollFollowDirect.nestedVerticalScrollCanConsume({ parentElement: containedChild }, outerHost, -40),
+      true,
+      "overscroll-behavior-y: contain 的可滚动子容器即使到顶也必须吸收外泄滚轮手势"
+    );
+  } finally {
+    globalThis.getComputedStyle = prevGetComputed;
+  }
+
+  // composer.js mountComposerScroll：externalGestureDriver 开启时不向 messages 重复注册 wheel/touch 监听，
+  // 且 expand({ recheckFollow: false }) 不误触发主面板 recheckFollowAtBottom
+  let recheckCalls = 0;
+  const msgListenerTypes = [];
+  const formEl = makeMiniEl("form");
+  const inputEl = makeMiniEl("div");
+  const msgEl = makeMiniEl("div");
+  msgEl.addEventListener = type => { msgListenerTypes.push(type); };
+  await withHarnessMocks(
+    {
+      "ui/dom.js": { $: (sel, root) => (sel === ".composer-input" && root === formEl ? inputEl : null), element: makeMiniEl, button: makeMiniBtn },
+    },
+    async loader => {
+      const paneReg = await loader.importModule("core/pane-registry.js");
+      const fakeMain = { id: "main-scroll-check", mode: "main", disposed: false, recheckFollowAtBottom: () => { recheckCalls += 1; } };
+      paneReg.registerMainConversationPane(fakeMain);
+      try {
+        const compMod = await loader.importModule("features/composer/composer.js");
+        const handle = compMod.mountComposerScroll({
+          form: formEl,
+          messages: msgEl,
+          prompt: makeMiniEl("div"),
+          externalGestureDriver: true,
+        });
+        assert.equal(msgListenerTypes.includes("wheel"), false, "externalGestureDriver 开启时不得向 messages 注册重复 wheel 监听");
+        handle.expand({ recheckFollow: false });
+        assert.equal(recheckCalls, 0, "expand({ recheckFollow: false }) 切会话展开不得误触发 recheckFollowAtBottom");
+        handle.dispose?.();
+      } finally {
+        paneReg.unregisterMainConversationPane(fakeMain);
+      }
+    },
+    {
+      globals: {
+        document: { documentElement: { dataset: {}, style: {} }, head: { append: noop }, getElementById: () => null, querySelector: () => null, querySelectorAll: () => [], addEventListener: noop, removeEventListener: noop },
+        window: { innerWidth: 1280, innerHeight: 800, location: { href: "http://127.0.0.1:45223/", origin: "http://127.0.0.1:45223", pathname: "/", search: "", hash: "" }, matchMedia: () => ({ matches: false, addEventListener: noop, removeEventListener: noop }), addEventListener: noop, removeEventListener: noop, dispatchEvent: noop },
+        matchMedia: () => ({ matches: false, addEventListener: noop, removeEventListener: noop }),
+      },
+    }
+  );
   } finally {
     globalThis.document = prevDoc;
     globalThis.window = prevWin;

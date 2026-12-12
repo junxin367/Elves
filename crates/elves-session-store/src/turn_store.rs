@@ -7,7 +7,7 @@
 //! - 单条按需补水 `hydrate_output` 仅按主键 `(session_id, blob_id)` 解压对应大输出。
 
 use anyhow::{Context, ensure};
-use elves_protocol_types::TurnRef;
+use elves_protocol_types::{TurnRef, merge_turn_internal_meta, split_turn_internal_meta};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -15,8 +15,10 @@ use std::collections::HashSet;
 
 use crate::blob_codec::{
     DEFAULT_DEFER_OUTPUT_BYTES, MAX_HYDRATED_BLOB_BYTES, build_text_preview,
-    decompress_utf8_with_limit, extract_and_defer_turn_outputs,
+    decompress_utf8_with_limit, defer_turn_outputs_for_view,
+    extract_and_defer_turn_outputs_with_existing, turn_has_deferred_output,
 };
+use crate::legacy_import::is_metrics_retired_turn;
 use crate::schema::{SCHEMA_VERSION, with_savepoint};
 
 /// 用户轻目录 `user_preview` 最大预览字符数。
@@ -36,10 +38,13 @@ pub struct SessionMeta {
     pub turn_count: i64,
     pub legacy_source_mtime_ms: Option<i64>,
     pub schema_version: i64,
+    /// ARCH-R01：记录镜像最近一次提交落盘对应的内容代次，供只读端点与所属后端当前代次比对新鲜度。
+    #[serde(default)]
+    pub content_generation: u64,
 }
 
 impl SessionMeta {
-    /// 构造默认 `schema_version = SCHEMA_VERSION` 的会话元数据。
+    /// 构造默认 `schema_version = SCHEMA_VERSION`、`content_generation = 0` 的会话元数据。
     pub fn new(
         session_id: impl Into<String>,
         backend: impl Into<String>,
@@ -60,7 +65,13 @@ impl SessionMeta {
             turn_count: 0,
             legacy_source_mtime_ms: None,
             schema_version: SCHEMA_VERSION,
+            content_generation: 0,
         }
+    }
+
+    pub fn with_content_generation(mut self, content_generation: u64) -> Self {
+        self.content_generation = content_generation;
+        self
     }
 }
 
@@ -79,7 +90,10 @@ pub struct TurnIndexEntry {
     pub has_deferred_output: bool,
 }
 
-/// 窗口查询返回的轻量轮次记录（对应 `session_turns` 表 + 拆离标记）。
+/// 窗口查询返回的轻量轮次记录（对应 `session_turns` 公开载荷列 + 内部状态列 + 拆离标记）。
+///
+/// ARCH-R05 阶段 B：`payload` 仅存公开载荷（结构层私有 `_` 字段已物理分离至 `internal_meta`），
+/// 对外序列化自动跳过 `internal_meta`；需要后端展示投影或状态机续跑时调用 [`StoredTurn::into_internal_turn`]。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StoredTurn {
@@ -87,8 +101,25 @@ pub struct StoredTurn {
     pub turn_seq: i64,
     pub turn_id: String,
     pub payload: Value,
+    #[serde(skip)]
+    pub internal_meta: Value,
     pub updated_at_ms: i64,
     pub has_deferred_output: bool,
+}
+
+impl StoredTurn {
+    /// 将分离存储的 `internal_meta` 无损合并回 `payload`，供后端展示投影器或状态机消费。
+    pub fn into_internal_turn(mut self) -> Value {
+        merge_turn_internal_meta(&mut self.payload, &self.internal_meta);
+        self.payload
+    }
+
+    /// 借用视图版本：克隆 `payload` 并合并 `internal_meta`。
+    pub fn as_internal_turn(&self) -> Value {
+        let mut merged = self.payload.clone();
+        merge_turn_internal_meta(&mut merged, &self.internal_meta);
+        merged
+    }
 }
 
 /// 双向窗口定位结果（供虚拟列表锚点跳定位与按需翻页）。
@@ -101,6 +132,23 @@ pub struct TurnWindow {
     pub has_older: bool,
     pub has_newer: bool,
     pub total_turns: i64,
+}
+
+/// 单次 WAL 只读快照内的历史分页查询结果（供 `/api/read/history` SQLite 主读路径，ARCH-R02 阶段 A）。
+#[derive(Clone, Debug, PartialEq)]
+pub struct HistoryPageSnapshot {
+    /// 全量活跃轮次 ID 列表（按时间由旧到新升序）。
+    pub turn_ids: Vec<String>,
+    /// 当前分页窗口内的轻量轮次列表（按由新到旧降序，大输出已替换为 `deferOutput` 存根）。
+    pub turns_desc: Vec<StoredTurn>,
+    /// 本页在全量 `turn_ids` 中的起始下标（`0` 表示已到最早页，无下一页游标）。
+    pub start_index: usize,
+    /// 本页在全量 `turn_ids` 中的结束下标（开区间，`end_index == turn_ids.len()` 表示包含最新轮次）。
+    pub end_index: usize,
+    /// 调用方传入的 `cursor` 是否超出当前总轮次数（合法性由调用方映射为 HTTP 400）。
+    pub cursor_out_of_range: bool,
+    /// 当 `include_latest_plan = true` 时，同快照内查到的最新数组型 `plan` 字段（供 Claude `sessionPlan`）。
+    pub latest_plan: Option<Value>,
 }
 
 /// 单轮增量写入参数。
@@ -143,9 +191,13 @@ pub struct UpsertTurnReceipt {
     pub deferred_blob_ids: Vec<String>,
     pub removed_orphan_blobs: usize,
     pub has_deferred_output: bool,
+    /// 本轮实际触发 gzip 压缩的次数（命中既有 `blob_id` 跳过压缩时不计入）。
+    pub compression_calls: usize,
+    /// 本轮因已存在相同 `blob_id` 而跳过压缩与写入的复用大输出数。
+    pub skipped_existing_blobs: usize,
 }
 
-/// 级联删除会话时的 5 表清理统计。
+/// 级联删除会话时的 4 表清理统计。
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeleteSessionReport {
@@ -153,7 +205,6 @@ pub struct DeleteSessionReport {
     pub deleted_turn_index: usize,
     pub deleted_turns: usize,
     pub deleted_item_outputs: usize,
-    pub deleted_token_ledger: usize,
 }
 
 impl DeleteSessionReport {
@@ -162,18 +213,19 @@ impl DeleteSessionReport {
             || self.deleted_turn_index > 0
             || self.deleted_turns > 0
             || self.deleted_item_outputs > 0
-            || self.deleted_token_ledger > 0
     }
 }
 
 /// 幂等写入或更新会话元数据。
 pub fn upsert_session_meta(conn: &Connection, meta: &SessionMeta) -> anyhow::Result<()> {
     ensure!(!meta.session_id.trim().is_empty(), "session_id 不能为空");
+    let content_gen_sql = i64::try_from(meta.content_generation).unwrap_or(i64::MAX);
     conn.execute(
         "INSERT INTO session_meta (
             session_id, backend, instance_id, native_id, title,
-            created_at_ms, updated_at_ms, turn_count, legacy_source_mtime_ms, schema_version
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+            created_at_ms, updated_at_ms, turn_count, legacy_source_mtime_ms,
+            schema_version, content_generation
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
         ON CONFLICT(session_id) DO UPDATE SET
             backend = excluded.backend,
             instance_id = excluded.instance_id,
@@ -183,7 +235,8 @@ pub fn upsert_session_meta(conn: &Connection, meta: &SessionMeta) -> anyhow::Res
             updated_at_ms = excluded.updated_at_ms,
             turn_count = excluded.turn_count,
             legacy_source_mtime_ms = excluded.legacy_source_mtime_ms,
-            schema_version = excluded.schema_version",
+            schema_version = excluded.schema_version,
+            content_generation = MAX(session_meta.content_generation, excluded.content_generation)",
         params![
             meta.session_id,
             meta.backend,
@@ -199,6 +252,7 @@ pub fn upsert_session_meta(conn: &Connection, meta: &SessionMeta) -> anyhow::Res
             } else {
                 SCHEMA_VERSION
             },
+            content_gen_sql,
         ],
     )
     .with_context(|| format!("写入会话元数据失败：{}", meta.session_id))?;
@@ -248,11 +302,13 @@ pub fn get_session_meta(
 ) -> anyhow::Result<Option<SessionMeta>> {
     conn.query_row(
         "SELECT session_id, backend, instance_id, native_id, title,
-                created_at_ms, updated_at_ms, turn_count, legacy_source_mtime_ms, schema_version
+                created_at_ms, updated_at_ms, turn_count, legacy_source_mtime_ms,
+                schema_version, content_generation
          FROM session_meta
          WHERE session_id = ?1",
         params![session_id],
         |row| {
+            let content_gen_raw: i64 = row.get(10)?;
             Ok(SessionMeta {
                 session_id: row.get(0)?,
                 backend: row.get(1)?,
@@ -264,11 +320,24 @@ pub fn get_session_meta(
                 turn_count: row.get(7)?,
                 legacy_source_mtime_ms: row.get(8)?,
                 schema_version: row.get(9)?,
+                content_generation: u64::try_from(content_gen_raw.max(0)).unwrap_or(0),
             })
         },
     )
     .optional()
     .with_context(|| format!("查询会话元数据失败：{session_id}"))
+}
+
+/// 读取全库既有 `session_meta.content_generation` 的最大值，用于进程重启后继续严格单调递增分配内容代次。
+pub fn get_max_content_generation(conn: &Connection) -> anyhow::Result<u64> {
+    let max_val: i64 = conn
+        .query_row(
+            "SELECT COALESCE(MAX(content_generation), 0) FROM session_meta",
+            [],
+            |row| row.get(0),
+        )
+        .context("查询 session_meta 最大 content_generation 失败")?;
+    Ok(u64::try_from(max_val.max(0)).unwrap_or(0))
 }
 
 /// O(1) 单轮增量写入/覆写更新：自动压缩拆离大输出、清理同轮孤儿 Blob 并同步轻索引与 `session_meta.turn_count`。
@@ -305,16 +374,6 @@ fn upsert_turn_inner(
     ensure!(!session_id.trim().is_empty(), "session_id 不能为空");
     ensure!(turn_seq >= 0, "turn_seq 必须为非负整数");
 
-    let extraction =
-        extract_and_defer_turn_outputs(turn_payload, turn_seq, options.defer_threshold_bytes)?;
-    let turn_ref = TurnRef::new(&extraction.payload);
-    let turn_id = turn_ref
-        .turn_id()
-        .filter(|id| !id.trim().is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(|| format!("turn-{turn_seq}"));
-    let status = turn_ref.status_str().unwrap_or("unknown").to_owned();
-    let item_count = i64::try_from(turn_ref.items().count()).unwrap_or(i64::MAX);
     let (inferred_role, inferred_preview) = extract_role_and_user_preview(turn_payload);
     let role = options.role.clone().unwrap_or(inferred_role);
     let user_preview = options.user_preview.clone().unwrap_or(inferred_preview);
@@ -323,12 +382,31 @@ fn upsert_turn_inner(
         .or_else(|| extract_turn_created_at_ms(turn_payload))
         .unwrap_or(options.updated_at_ms);
 
-    let payload_json =
-        serde_json::to_string(&extraction.payload).context("序列化轻量轮次载荷失败")?;
-
     with_savepoint(conn, "elves_upsert_turn", |tx| {
-        // 先读取该轮已有的 blob_id，用于精准删除覆写后不再被引用的孤儿 Blob。
+        // 先读取该轮已有的 blob_id：一方面在拆离阶段跳过已存在相同 blob_id 的重复压缩与写库，
+        // 另一方面用于精准删除覆写后不再被引用的孤儿 Blob。
         let existing_blob_ids = load_turn_blob_ids(tx, session_id, turn_seq)?;
+        let mut extraction = extract_and_defer_turn_outputs_with_existing(
+            turn_payload,
+            turn_seq,
+            options.defer_threshold_bytes,
+            &existing_blob_ids,
+        )?;
+        let turn_ref = TurnRef::new(&extraction.payload);
+        let turn_id = turn_ref
+            .turn_id()
+            .filter(|id| !id.trim().is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("turn-{turn_seq}"));
+        let status = turn_ref.status_str().unwrap_or("unknown").to_owned();
+        let item_count = i64::try_from(turn_ref.items().count()).unwrap_or(i64::MAX);
+        // ARCH-R05 阶段 B：写入 SQLite 时将结构层私有 `_` 状态物理分离到 `internal_meta_json` 列，
+        // `payload_json` 仅存纯公开载荷，工具载荷中的用户 `_` 字段原样保留。
+        let internal_meta = split_turn_internal_meta(&mut extraction.payload);
+        let payload_json =
+            serde_json::to_string(&extraction.payload).context("序列化轻量公开轮次载荷失败")?;
+        let internal_meta_json =
+            serde_json::to_string(&internal_meta).context("序列化轮次内部状态元数据失败")?;
 
         for blob in &extraction.new_blobs {
             let raw_bytes = i64::try_from(blob.raw_bytes).unwrap_or(i64::MAX);
@@ -383,17 +461,19 @@ fn upsert_turn_inner(
         }
 
         tx.execute(
-            "INSERT INTO session_turns (session_id, turn_seq, turn_id, payload_json, updated_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5)
+            "INSERT INTO session_turns (session_id, turn_seq, turn_id, payload_json, internal_meta_json, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT(session_id, turn_seq) DO UPDATE SET
                 turn_id = excluded.turn_id,
                 payload_json = excluded.payload_json,
+                internal_meta_json = excluded.internal_meta_json,
                 updated_at_ms = excluded.updated_at_ms",
             params![
                 session_id,
                 turn_seq,
                 turn_id,
                 payload_json,
+                internal_meta_json,
                 options.updated_at_ms
             ],
         )
@@ -451,6 +531,8 @@ fn upsert_turn_inner(
                 .collect(),
             removed_orphan_blobs,
             has_deferred_output: extraction.has_deferred_output,
+            compression_calls: extraction.compression_calls,
+            skipped_existing_blobs: extraction.skipped_existing_blobs,
         })
     })
 }
@@ -629,8 +711,8 @@ fn query_turns_around_in_snapshot(
 
     let older_limit = i64::try_from(before.saturating_add(1)).unwrap_or(i64::MAX);
     let mut older_stmt = conn.prepare(
-        "SELECT t.session_id, t.turn_seq, t.turn_id, t.payload_json, t.updated_at_ms,
-                COALESCE(i.has_deferred_output, 0)
+        "SELECT t.session_id, t.turn_seq, t.turn_id, t.payload_json, t.internal_meta_json,
+                t.updated_at_ms, COALESCE(i.has_deferred_output, 0)
          FROM session_turns t
          LEFT JOIN session_turn_index i
            ON i.session_id = t.session_id AND i.turn_seq = t.turn_seq
@@ -653,8 +735,8 @@ fn query_turns_around_in_snapshot(
     let newer_take = 1usize.saturating_add(after);
     let newer_limit = i64::try_from(newer_take.saturating_add(1)).unwrap_or(i64::MAX);
     let mut newer_stmt = conn.prepare(
-        "SELECT t.session_id, t.turn_seq, t.turn_id, t.payload_json, t.updated_at_ms,
-                COALESCE(i.has_deferred_output, 0)
+        "SELECT t.session_id, t.turn_seq, t.turn_id, t.payload_json, t.internal_meta_json,
+                t.updated_at_ms, COALESCE(i.has_deferred_output, 0)
          FROM session_turns t
          LEFT JOIN session_turn_index i
            ON i.session_id = t.session_id AND i.turn_seq = t.turn_seq
@@ -728,7 +810,210 @@ pub fn query_turns_around_id(
     })
 }
 
-/// 事务级联清理指定会话在全部 5 张规范化表中的所有数据。
+/// ARCH-R02 阶段 A：在单一 WAL 只读快照内原子查询 `/api/read/history` 所需的一页轻量轮次、
+/// 全量 `turn_ids` 轻索引以及可选最新 `plan`（供 Claude `sessionPlan`），零整会话正文读入且不查 Blob 表。
+pub fn query_history_page(
+    conn: &Connection,
+    session_id: &str,
+    cursor: Option<usize>,
+    page_limit: usize,
+    include_latest_plan: bool,
+) -> anyhow::Result<HistoryPageSnapshot> {
+    with_readonly_snapshot(conn, |tx| {
+        let mut idx_stmt = tx
+            .prepare(
+                "SELECT turn_seq, turn_id
+                 FROM session_turn_index
+                 WHERE session_id = ?1
+                 ORDER BY turn_seq ASC",
+            )
+            .context("预编译 query_history_page 索引 SQL 失败")?;
+        let indexed: Vec<(i64, String)> = idx_stmt
+            .query_map(params![session_id], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<Result<Vec<_>, _>>()
+            .with_context(|| format!("读取历史分页轻索引失败：{session_id}"))?;
+
+        let total = indexed.len();
+        let turn_ids: Vec<String> = indexed.iter().map(|(_, id)| id.clone()).collect();
+        let end_index = match cursor {
+            None => total,
+            Some(n) if n <= total => n,
+            Some(_) => {
+                return Ok(HistoryPageSnapshot {
+                    turn_ids,
+                    turns_desc: Vec::new(),
+                    start_index: 0,
+                    end_index: 0,
+                    cursor_out_of_range: true,
+                    latest_plan: None,
+                });
+            }
+        };
+        let start_index = end_index.saturating_sub(page_limit);
+
+        let turns_desc = if start_index < end_index {
+            let min_seq = indexed[start_index].0;
+            let max_seq = indexed[end_index - 1].0;
+            let mut turn_stmt = tx
+                .prepare(
+                    "SELECT t.session_id, t.turn_seq, t.turn_id, t.payload_json, t.internal_meta_json,
+                            t.updated_at_ms, COALESCE(i.has_deferred_output, 0)
+                     FROM session_turns AS t
+                     LEFT JOIN session_turn_index AS i
+                       ON i.session_id = t.session_id AND i.turn_seq = t.turn_seq
+                     WHERE t.session_id = ?1 AND t.turn_seq >= ?2 AND t.turn_seq <= ?3
+                     ORDER BY t.turn_seq DESC",
+                )
+                .context("预编译 query_history_page 轮次 SQL 失败")?;
+            turn_stmt
+                .query_map(params![session_id, min_seq, max_seq], map_stored_turn)?
+                .collect::<Result<Vec<_>, _>>()
+                .with_context(|| format!("读取历史分页轻量轮次失败：{session_id}"))?
+        } else {
+            Vec::new()
+        };
+
+        let latest_plan = if include_latest_plan {
+            query_latest_turn_plan_in_snapshot(tx, session_id)?
+        } else {
+            None
+        };
+
+        Ok(HistoryPageSnapshot {
+            turn_ids,
+            turns_desc,
+            start_index,
+            end_index,
+            cursor_out_of_range: false,
+            latest_plan,
+        })
+    })
+}
+
+/// 在单一 WAL 只读快照内倒序查找会话最新一条带数组型 `plan` 字段的轮次快照（供 Claude `sessionPlan`）。
+pub fn query_latest_turn_plan(
+    conn: &Connection,
+    session_id: &str,
+) -> anyhow::Result<Option<Value>> {
+    with_readonly_snapshot(conn, |tx| {
+        query_latest_turn_plan_in_snapshot(tx, session_id)
+    })
+}
+
+fn query_latest_turn_plan_in_snapshot(
+    conn: &Connection,
+    session_id: &str,
+) -> anyhow::Result<Option<Value>> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT json_extract(payload_json, '$.plan')
+             FROM session_turns
+             WHERE session_id = ?1 AND json_type(payload_json, '$.plan') = 'array'
+             ORDER BY turn_seq DESC
+             LIMIT 1",
+            params![session_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .with_context(|| format!("读取最新会话计划失败：{session_id}"))?;
+    raw.map(|text| serde_json::from_str::<Value>(&text))
+        .transpose()
+        .with_context(|| format!("反序列化最新会话计划失败：{session_id}"))
+}
+
+/// ARCH-R02 阶段 B：在单一 WAL 只读快照内从 SQLite 主存储完整加载会话全部轮次并原位还原 `deferOutput` 原文。
+/// 若 `session_meta` 中尚无该会话记录，返回 `Ok(None)`（供调用方惰性回退导入旧 `{id}.json`）。
+pub fn load_session_turns_hydrated(
+    conn: &Connection,
+    session_id: &str,
+) -> anyhow::Result<Option<Vec<Value>>> {
+    with_readonly_snapshot(conn, |tx| {
+        let exists: Option<i64> = tx
+            .query_row(
+                "SELECT 1 FROM session_meta WHERE session_id = ?1 LIMIT 1",
+                params![session_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .with_context(|| format!("检查会话元数据存在性失败：{session_id}"))?;
+        if exists.is_none() {
+            return Ok(None);
+        }
+
+        let mut stmt = tx
+            .prepare(
+                "SELECT t.payload_json, t.internal_meta_json, COALESCE(i.has_deferred_output, 0)
+                 FROM session_turns AS t
+                 LEFT JOIN session_turn_index AS i
+                   ON i.session_id = t.session_id AND i.turn_seq = t.turn_seq
+                 WHERE t.session_id = ?1
+                 ORDER BY t.turn_seq ASC",
+            )
+            .context("预编译 load_session_turns_hydrated 轮次 SQL 失败")?;
+        let rows: Vec<(String, String, i64)> = stmt
+            .query_map(params![session_id], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()
+            .with_context(|| format!("读取 SQLite 会话全部轮次失败：{session_id}"))?;
+
+        let mut turns = Vec::with_capacity(rows.len());
+        let mut needs_blobs = false;
+        for (payload_json, internal_meta_json, has_deferred) in rows {
+            let mut turn: Value = serde_json::from_str(&payload_json)
+                .with_context(|| format!("反序列化 SQLite 轮次 JSON 失败：{session_id}"))?;
+            if internal_meta_json != "{}" && !internal_meta_json.is_empty() {
+                let internal_meta: Value = serde_json::from_str(&internal_meta_json)
+                    .with_context(|| format!("反序列化 SQLite 内部状态元数据失败：{session_id}"))?;
+                merge_turn_internal_meta(&mut turn, &internal_meta);
+            }
+            if has_deferred != 0 {
+                needs_blobs = true;
+            }
+            turns.push(turn);
+        }
+
+        if needs_blobs {
+            let mut blob_stmt = tx
+                .prepare(
+                    "SELECT blob_id, codec, compressed_blob
+                     FROM session_item_outputs
+                     WHERE session_id = ?1",
+                )
+                .context("预编译 load_session_turns_hydrated Blob SQL 失败")?;
+            let blob_rows: Vec<(String, String, Vec<u8>)> = blob_stmt
+                .query_map(params![session_id], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })?
+                .collect::<Result<Vec<_>, _>>()
+                .with_context(|| format!("批量读取 SQLite 大输出 Blob 失败：{session_id}"))?;
+            let mut blob_map: std::collections::HashMap<String, (String, Vec<u8>)> =
+                std::collections::HashMap::with_capacity(blob_rows.len());
+            for (blob_id, codec, compressed) in blob_rows {
+                blob_map.insert(blob_id, (codec, compressed));
+            }
+            let mut decompressed_cache: std::collections::HashMap<String, String> =
+                std::collections::HashMap::new();
+            for turn in &mut turns {
+                crate::blob_codec::rehydrate_deferred_turn_outputs(turn, &mut |blob_id| {
+                    if let Some(cached) = decompressed_cache.get(blob_id) {
+                        return Ok(Some(cached.clone()));
+                    }
+                    let Some((codec, compressed)) = blob_map.get(blob_id) else {
+                        return Ok(None);
+                    };
+                    let raw = crate::blob_codec::decompress_utf8(codec, compressed)?;
+                    decompressed_cache.insert(blob_id.to_owned(), raw.clone());
+                    Ok(Some(raw))
+                })?;
+            }
+        }
+
+        Ok(Some(turns))
+    })
+}
+
+/// 事务级联清理指定会话在全部 4 张规范化表中的所有数据。
 pub fn delete_session(conn: &Connection, session_id: &str) -> anyhow::Result<DeleteSessionReport> {
     with_savepoint(conn, "elves_delete_session", |tx| {
         let deleted_item_outputs = tx.execute(
@@ -743,10 +1028,6 @@ pub fn delete_session(conn: &Connection, session_id: &str) -> anyhow::Result<Del
             "DELETE FROM session_turn_index WHERE session_id = ?1",
             params![session_id],
         )?;
-        let deleted_token_ledger = tx.execute(
-            "DELETE FROM session_token_ledger WHERE session_id = ?1",
-            params![session_id],
-        )?;
         let deleted_meta = tx.execute(
             "DELETE FROM session_meta WHERE session_id = ?1",
             params![session_id],
@@ -756,22 +1037,22 @@ pub fn delete_session(conn: &Connection, session_id: &str) -> anyhow::Result<Del
             deleted_turn_index,
             deleted_turns,
             deleted_item_outputs,
-            deleted_token_ledger,
         })
     })
 }
 
-/// 内部辅助：截断移除 `turn_seq >= from_turn_seq` 的多余轮次、索引及大输出 Blob（用于旧文件重导缩容）。
+/// 内部辅助：截断移除 `turn_seq >= from_turn_seq` 的多余轮次、索引及大输出 Blob（用于缩容/回退），
+/// 返回实际被移除的 `session_turns` 行数。
 pub(crate) fn prune_turns_from(
     conn: &Connection,
     session_id: &str,
     from_turn_seq: i64,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<usize> {
     conn.execute(
         "DELETE FROM session_item_outputs WHERE session_id = ?1 AND turn_seq >= ?2",
         params![session_id, from_turn_seq],
     )?;
-    conn.execute(
+    let removed_turns = conn.execute(
         "DELETE FROM session_turns WHERE session_id = ?1 AND turn_seq >= ?2",
         params![session_id, from_turn_seq],
     )?;
@@ -779,7 +1060,156 @@ pub(crate) fn prune_turns_from(
         "DELETE FROM session_turn_index WHERE session_id = ?1 AND turn_seq >= ?2",
         params![session_id, from_turn_seq],
     )?;
-    Ok(())
+    Ok(removed_turns)
+}
+
+/// 纯内存轻用户消息目录投影（与 `list_user_index` 保持严格同口径、自动跳过 `_metricsRetired` 哨兵项）：
+/// 供只读端点在镜像落后且会话已加载在内存时直接从内存主数据返回最新目录，零 SQLite 读取且零 gzip 压缩。
+pub fn build_user_index_from_turns<T: std::borrow::Borrow<Value>>(
+    session_id: &str,
+    raw_turns: &[T],
+    default_updated_at_ms: i64,
+    defer_threshold_bytes: usize,
+) -> Vec<TurnIndexEntry> {
+    let mut entries = Vec::new();
+    let mut turn_seq = 0i64;
+    for raw_turn_item in raw_turns {
+        let raw_turn = raw_turn_item.borrow();
+        if is_metrics_retired_turn(raw_turn) {
+            continue;
+        }
+        let current_seq = turn_seq;
+        turn_seq += 1;
+        let turn_ref = TurnRef::new(raw_turn);
+        let turn_id = turn_ref
+            .turn_id()
+            .filter(|id| !id.trim().is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("turn-{current_seq}"));
+        let status = turn_ref.status_str().unwrap_or("unknown").to_owned();
+        let item_count = i64::try_from(turn_ref.items().count()).unwrap_or(i64::MAX);
+        let (role, user_preview) = extract_role_and_user_preview(raw_turn);
+        let created_at_ms = extract_turn_created_at_ms(raw_turn).unwrap_or(default_updated_at_ms);
+        let has_deferred_output = turn_has_deferred_output(raw_turn, defer_threshold_bytes);
+        entries.push(TurnIndexEntry {
+            session_id: session_id.to_owned(),
+            turn_seq: current_seq,
+            turn_id,
+            role,
+            user_preview,
+            created_at_ms,
+            status,
+            item_count,
+            has_deferred_output,
+        });
+    }
+    entries
+}
+
+/// 纯内存双向窗口定位（与 `query_turns_around` / `query_turns_around_id` 保持严格同口径）：
+/// 供只读端点在镜像落后且会话已加载在内存时直接从内存主数据取同一窗口；仅对窗口内少量轮次生成
+/// `deferOutput` 轻存根，不触发任何 gzip 压缩，也不遍历无关轮次正文。
+#[allow(clippy::too_many_arguments)]
+pub fn query_turns_around_from_turns<T: std::borrow::Borrow<Value>>(
+    session_id: &str,
+    raw_turns: &[T],
+    anchor_turn_seq: Option<i64>,
+    anchor_turn_id: Option<&str>,
+    before: usize,
+    after: usize,
+    default_updated_at_ms: i64,
+    defer_threshold_bytes: usize,
+) -> anyhow::Result<TurnWindow> {
+    let active_turns: Vec<&Value> = raw_turns
+        .iter()
+        .map(std::borrow::Borrow::borrow)
+        .filter(|turn| !is_metrics_retired_turn(turn))
+        .collect();
+    let total_turns = i64::try_from(active_turns.len()).unwrap_or(i64::MAX);
+    if active_turns.is_empty() {
+        return Ok(empty_turn_window(session_id));
+    }
+
+    let resolved_idx = if let Some(target_id) = anchor_turn_id {
+        let matched = active_turns.iter().enumerate().find_map(|(idx, turn)| {
+            let turn_id = TurnRef::new(turn)
+                .turn_id()
+                .filter(|id| !id.trim().is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("turn-{idx}"));
+            (turn_id == target_id).then_some(idx)
+        });
+        match matched {
+            Some(idx) => Some(idx),
+            None => anchor_turn_seq.map(|seq| resolve_memory_anchor_index(active_turns.len(), seq)),
+        }
+    } else {
+        anchor_turn_seq.map(|seq| resolve_memory_anchor_index(active_turns.len(), seq))
+    };
+
+    let Some(anchor_idx) = resolved_idx else {
+        return Ok(TurnWindow {
+            session_id: session_id.to_owned(),
+            anchor_turn_seq: None,
+            turns: Vec::new(),
+            has_older: false,
+            has_newer: false,
+            total_turns,
+        });
+    };
+
+    let start_idx = anchor_idx.saturating_sub(before);
+    let end_exclusive = anchor_idx
+        .saturating_add(1)
+        .saturating_add(after)
+        .min(active_turns.len());
+    let has_older = start_idx > 0;
+    let has_newer = end_exclusive < active_turns.len();
+
+    let mut turns = Vec::with_capacity(end_exclusive.saturating_sub(start_idx));
+    for (idx, raw_turn) in active_turns
+        .iter()
+        .enumerate()
+        .take(end_exclusive)
+        .skip(start_idx)
+    {
+        let seq = i64::try_from(idx).unwrap_or(i64::MAX);
+        let (mut light_payload, has_deferred_output) =
+            defer_turn_outputs_for_view(raw_turn, seq, defer_threshold_bytes)?;
+        let internal_meta = split_turn_internal_meta(&mut light_payload);
+        let turn_id = TurnRef::new(&light_payload)
+            .turn_id()
+            .filter(|id| !id.trim().is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("turn-{seq}"));
+        turns.push(StoredTurn {
+            session_id: session_id.to_owned(),
+            turn_seq: seq,
+            turn_id,
+            payload: light_payload,
+            internal_meta,
+            updated_at_ms: default_updated_at_ms,
+            has_deferred_output,
+        });
+    }
+
+    Ok(TurnWindow {
+        session_id: session_id.to_owned(),
+        anchor_turn_seq: Some(i64::try_from(anchor_idx).unwrap_or(i64::MAX)),
+        turns,
+        has_older,
+        has_newer,
+        total_turns,
+    })
+}
+
+fn resolve_memory_anchor_index(len: usize, anchor_turn_seq: i64) -> usize {
+    if anchor_turn_seq <= 0 {
+        return 0;
+    }
+    usize::try_from(anchor_turn_seq)
+        .unwrap_or(usize::MAX)
+        .min(len.saturating_sub(1))
 }
 
 fn load_turn_blob_ids(
@@ -801,13 +1231,22 @@ fn map_stored_turn(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredTurn> {
     let payload: Value = serde_json::from_str(&payload_text).map_err(|err| {
         rusqlite::Error::FromSqlConversionFailure(3, rusqlite::types::Type::Text, Box::new(err))
     })?;
+    let internal_meta_text: String = row.get(4)?;
+    let internal_meta: Value = if internal_meta_text == "{}" || internal_meta_text.is_empty() {
+        Value::Object(serde_json::Map::new())
+    } else {
+        serde_json::from_str(&internal_meta_text).map_err(|err| {
+            rusqlite::Error::FromSqlConversionFailure(4, rusqlite::types::Type::Text, Box::new(err))
+        })?
+    };
     Ok(StoredTurn {
         session_id: row.get(0)?,
         turn_seq: row.get(1)?,
         turn_id: row.get(2)?,
         payload,
-        updated_at_ms: row.get(4)?,
-        has_deferred_output: row.get::<_, i64>(5)? != 0,
+        internal_meta,
+        updated_at_ms: row.get(5)?,
+        has_deferred_output: row.get::<_, i64>(6)? != 0,
     })
 }
 

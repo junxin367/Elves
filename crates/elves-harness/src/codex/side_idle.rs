@@ -106,13 +106,17 @@ impl SideIdle {
         match frame["method"].as_str() {
             Some("harness/connected") => {
                 self.connected(
-                    frame["_generation"].as_str().unwrap_or(""),
-                    frame["_generationIndex"].as_u64().unwrap_or(0),
+                    frame[elves_protocol_types::internal_keys::KEY_GENERATION]
+                        .as_str()
+                        .unwrap_or(""),
+                    frame[elves_protocol_types::internal_keys::KEY_GENERATION_INDEX]
+                        .as_u64()
+                        .unwrap_or(0),
                 );
             }
-            Some("harness/disconnected") => self
-                .loaded
-                .retain(|_, side| frame["_generation"] != side.generation),
+            Some("harness/disconnected") => self.loaded.retain(|_, side| {
+                frame[elves_protocol_types::internal_keys::KEY_GENERATION] != side.generation
+            }),
             Some("thread/closed" | "thread/unloaded" | "thread/deleted") => {
                 if let Some(id) = frame["params"]["threadId"].as_str() {
                     self.loaded.remove(id);

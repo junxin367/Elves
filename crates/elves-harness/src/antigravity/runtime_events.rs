@@ -1,5 +1,7 @@
 //! Antigravity ACP 通知与反向请求泵、会话更新投影、被动唤醒收敛与审批取消。
 
+use elves_protocol_types::{ItemRef, TurnMut, TurnRef, internal_keys::*};
+
 use super::*;
 
 impl Antigravity {
@@ -465,13 +467,13 @@ impl Antigravity {
                 // 仅当通知携带真实输入/输出 Token 明细时更新 `_acpUsage`；纯上下文窗口通知（`{used, size}`）不得将轮次 Token 置零。
                 if let Some(used) = update["used"].as_u64() {
                     let turn = &mut c.turns[idx];
-                    if !turn["_acpUsageObservations"].is_array() {
-                        turn["_acpUsageObservations"] = json!([]);
+                    if !turn[KEY_ACP_USAGE_OBSERVATIONS].is_array() {
+                        turn[KEY_ACP_USAGE_OBSERVATIONS] = json!([]);
                     }
-                    let observations = turn["_acpUsageObservations"].as_array_mut().unwrap();
-                    if observations
-                        .last()
-                        .is_none_or(|previous| previous["tokens"] != used)
+                    if let Some(observations) = turn[KEY_ACP_USAGE_OBSERVATIONS].as_array_mut()
+                        && observations
+                            .last()
+                            .is_none_or(|previous| previous["tokens"] != used)
                     {
                         // 每轮只保留最近 64 次原生上下文通知，用于匹配末次模型调用的实测完成时间。
                         if observations.len() == 64 {
@@ -486,7 +488,7 @@ impl Antigravity {
                     actual["model"] = json!(c.model);
                     actual["source"] = json!("usage-update");
                     // 原生缺少缓存字段时保留未知；不能把 normalizer 的占位零写入计费明细。
-                    c.turns[idx]["_acpUsage"] = actual;
+                    TurnMut::new(&mut c.turns[idx]).set_acp_usage(actual);
                 }
                 usage_context = Some((c.model.clone(), c.config.instance_id(), merged));
             }
@@ -495,11 +497,12 @@ impl Antigravity {
                 && !c.compacting()
                 && (!effect.closed_items.is_empty() || !effect.changed_items.is_empty());
             for item in effect.closed_items.into_iter().chain(effect.changed_items) {
-                if item["type"] == "collabAgentToolCall"
-                    && item["source"] == "antigravity"
-                    && item["_agySubagentNativeId"].is_null()
-                    && item["displayStatus"] == "active"
-                    && (item["_agySpawnAccepted"] == true || item["completedAtMs"].is_u64())
+                let item_ref = ItemRef::new(&item);
+                if item_ref.is_type("collabAgentToolCall")
+                    && item_ref.source() == Some("antigravity")
+                    && item_ref.agy_subagent_native_id().is_none()
+                    && item_ref.display_status() == Some("active")
+                    && (item_ref.agy_spawn_accepted() || item_ref.completed_at_ms().is_some())
                 {
                     needs_live_subagent_bind = true;
                 }
@@ -1351,7 +1354,7 @@ impl Antigravity {
                     let active_turn_id = conv.effective_active_turn_id().map(str::to_owned);
                     let bound = subagents::bind_managed_turn_subagents(
                         &conv.native_id,
-                        &mut conv.turns,
+                        conv.turns.tracked_arcs_mut(),
                         &candidates,
                         active_turn_id.as_deref(),
                     );
@@ -1454,7 +1457,7 @@ impl Antigravity {
                         && subagents::turns_subagent_signature(&conv.turns) == expected_sig
                 }) {
                     let outcome = subagents::reconcile_turn_subagent_cards_with_changes(
-                        &mut conv.turns,
+                        conv.turns.tracked_arcs_mut(),
                         &resolved_owned,
                     );
                     if outcome.persisted_any {
@@ -1706,11 +1709,7 @@ impl Antigravity {
                 if let Some(c) = saved.conversations.get_mut(thread_id)
                     && c.active_turn_id.is_some()
                     && let Some(tid) = turn_id.as_deref()
-                    && let Some(turn) = c
-                        .turns
-                        .iter_mut()
-                        .rev()
-                        .find(|t| t["id"].as_str() == Some(tid))
+                    && let Some(turn) = c.turns.rfind_mut(|t| t["id"].as_str() == Some(tid))
                 {
                     let dispatch_now = now_ms();
                     if dispatch_now > 0 {
@@ -1750,7 +1749,7 @@ impl Antigravity {
             if c.active_turn_id.is_some() {
                 return c.turns.iter().any(|turn| {
                     turn_id.as_deref().is_some_and(|id| turn["id"] == id)
-                        && (turn["_stopRequested"] == true
+                        && (TurnRef::new(turn).stop_requested()
                             || matches!(turn["status"].as_str(), Some("interrupted" | "failed")))
                 });
             }
@@ -1819,11 +1818,8 @@ impl Antigravity {
                         if !c.passive_wakeup.in_post_stop_cooldown(fresh_now)
                             && let Some(tid_str) = turn_id.as_deref().filter(|s| !s.is_empty())
                         {
-                            if let Some(turn) = c
-                                .turns
-                                .iter_mut()
-                                .rev()
-                                .find(|t| t["id"].as_str() == Some(tid_str))
+                            if let Some(turn) =
+                                c.turns.rfind_mut(|t| t["id"].as_str() == Some(tid_str))
                             {
                                 crate::generation_metrics::update_turn(turn, |timing| {
                                     timing.invalidate()

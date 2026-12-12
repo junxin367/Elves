@@ -8,7 +8,7 @@ import {
   resolvePending, selectThread
 } from "../../core/actions.js";
 import { ACTION_GUARD_CODES, canScheduleMessage } from "../../core/action-guards.js";
-import { connected, nativeConnectionVersion, session } from "../../core/state.js";
+import { getConnected, getNativeConnectionVersion, session } from "../../core/state.js";
 import { recoveryStore } from "../../core/stores.js";
 import { randomId } from "../../core/util.js";
 import { recoveryStorageMessage } from "../../recovery-store.js";
@@ -112,8 +112,8 @@ export function createSessionAuxController({
   const currentScope = () => getOwnerScope();
   const currentKey = () => getDraftKey();
   const isPaneOnlineNow = () => (pane.primaryMain
-    ? connected
-    : (typeof backendConnected === "function" ? backendConnected(activePaneBackend()) : connected));
+    ? getConnected()
+    : (typeof backendConnected === "function" ? backendConnected(activePaneBackend()) : getConnected()));
 
   // ARCH-003 / UI-010 单源门禁：侧边与主会话定时弹窗均统一经 core/action-guards.js 的 canScheduleMessage 判定，
   // 额度受限、排队/暂停或运行中均不误拦截定时发送，仅在能力关闭、离线、只读、删除锁定、目标模式冲突或活跃编辑态时统一禁用。
@@ -170,7 +170,7 @@ export function createSessionAuxController({
     if (typeof canScheduleMessage === "function") {
       return canScheduleMessage(snapshot);
     }
-    // 局部 mock 或未注入 core/action-guards.js 时的防御性降级兜底，确保不与核心规则分叉。
+    // 【向后兼容过渡（计划退役：v0.3.0 或 2026-06-30 前随局部 mock 测试收口后移除）】局部 mock 或未注入 core/action-guards.js 时的防御性降级兜底，确保不与核心规则分叉。
     if (!snapshot.supportsScheduled) {
       return { allowed: false, code: "scheduled_unsupported", reason: "当前服务暂不支持定时发送" };
     }
@@ -590,7 +590,7 @@ export function createSessionAuxController({
           compact: true,
           disabled: !((typeof pane !== "undefined" && pane?.primaryMain === false && typeof backendConnected === "function")
             ? backendConnected(typeof activePaneBackend === "function" ? activePaneBackend() : backend)
-            : connected),
+            : getConnected()),
           onClick: () => void resolvePending(receipt)
         }));
       }
@@ -637,7 +637,7 @@ export function createSessionAuxController({
                 || privateInputScope(session) !== scope || generation !== recoveryGeneration) return;
             savePending(null, receipt);
             updateComposer();
-            const paneOnlineNow = pane.primaryMain ? connected : (typeof backendConnected === "function" ? backendConnected(activePaneBackend()) : connected);
+            const paneOnlineNow = pane.primaryMain ? getConnected() : (typeof backendConnected === "function" ? backendConnected(activePaneBackend()) : getConnected());
             if (pendingWithdrawal && paneOnlineNow && currentThreadId() === receipt.payload?.threadId) {
               if (capabilities.fullScheduledControls === true && typeof reloadScheduledMessages === "function") {
                 void reloadScheduledMessages(receipt.payload?.threadId).catch(() => {});
@@ -803,7 +803,7 @@ export function createSessionAuxController({
     const children = [...(stage.children || [])];
     const sig = children.length
       ? JSON.stringify([
-          id || "", creating, (pane.primaryMain ? connected : (typeof backendConnected === "function" ? backendConnected(activePaneBackend()) : connected)),
+          id || "", creating, (pane.primaryMain ? getConnected() : (typeof backendConnected === "function" ? backendConnected(activePaneBackend()) : getConnected())),
           receipt?.id || "", receipt?.receiptState || "", receipt?.action || "",
           compaction?.id || "", compaction?.state || "",
           children.map(summarizePendingNode)
@@ -878,7 +878,7 @@ export function createSessionAuxController({
       : backend === "antigravity" ? "antigravity-acp"
       : (t.viewKind === "side" || t.serviceSide === true ? "codex-side" : "codex-rollout");
     return {
-      key: JSON.stringify([currentScope(), instanceId, id, source, nativeConnectionVersion]),
+      key: JSON.stringify([currentScope(), instanceId, id, source, getNativeConnectionVersion()]),
       source,
       payload: { threadId: id, instanceId, backend }
     };
@@ -989,7 +989,7 @@ export function createSessionAuxController({
       }
     });
     composerTooltips?.update?.(metricsNode, description, content);
-    const paneOnline = () => (pane.primaryMain ? connected : (typeof backendConnected === "function" ? backendConnected(activePaneBackend()) : connected));
+    const paneOnline = () => (pane.primaryMain ? getConnected() : (typeof backendConnected === "function" ? backendConnected(activePaneBackend()) : getConnected()));
     if (!isDisposed() && paneOnline() && pane.visible && !document.hidden && metricsNode.isConnected
         && turnDuration?.live && composerTooltips?.isOpen?.(metricsNode)) {
       const nextTickMs = Math.max(50, 1000 - (turnDuration.durationMs % 1000) + 1);
@@ -1034,7 +1034,7 @@ export function createSessionAuxController({
     }
     // 与主面板 composer.js 对齐：每次同步都无条件刷新视图，确保轮次切换保留上一轮详情并在新轮到达后无缝更新、
     // 被动唤醒/转活跃立即启表、轮次结束立即冻结以及离线立即停表。
-    const paneOnline = () => (pane.primaryMain ? connected : (typeof backendConnected === "function" ? backendConnected(activePaneBackend()) : connected));
+    const paneOnline = () => (pane.primaryMain ? getConnected() : (typeof backendConnected === "function" ? backendConnected(activePaneBackend()) : getConnected()));
     renderMetrics();
     if (!paneOnline()) {
       clearTimeout(metricsState.timer); metricsState.timer = null;

@@ -961,15 +961,7 @@ async fn upload_inner(
     let authorization = state.controller.authorization(device, None);
     // 远程只读模式下在接收 multipart 流之前直接拒绝，防止只读设备向本机暂存盘写入字节。
     if !is_desktop_device {
-        if state.settings.read_only
-            || state
-                .controller
-                .auth
-                .access_policy
-                .read()
-                .unwrap_or_else(|error| error.into_inner())
-                .read_only
-        {
+        if state.settings.read_only || state.controller.auth.is_read_only() {
             return Err(ApiError::new(403, "当前远程会话为只读模式，不能上传附件"));
         }
         authorization
@@ -2150,7 +2142,7 @@ mod tests {
         let controller = authorization.controller.clone();
         // 添加第二个独立授权的远程设备，用于验证跨设备严格隔离。
         {
-            let mut auth = controller.auth.state.lock().await;
+            let mut auth = controller.auth.lock_state().await;
             let key_id = auth.access_key.as_ref().unwrap().id.clone();
             auth.devices.push(super::super::Device {
                 id: "other-remote-device".into(),
@@ -2259,7 +2251,7 @@ mod tests {
             .and_then(|v| v.to_str().ok())
             .expect("缩略图必须返回强 ETag")
             .to_owned();
-        let (cache_entries, _) = controller.workspace.image_previews.lock().unwrap().stats();
+        let (cache_entries, _) = controller.workspace.image_preview_stats_for_test();
         assert!(cache_entries >= 1, "缩略图必须写入 PreviewCache");
         let thumb_304 = client
             .get(&thumb_url)
@@ -2374,7 +2366,9 @@ mod tests {
         assert_eq!(oversized_resp.status(), 413);
 
         // 7) 远程只读模式下拒绝上传暂存附件（403）
-        controller.auth.access_policy.write().unwrap().read_only = true;
+        controller
+            .auth
+            .update_access_policy_for_test(|policy| policy.read_only = true);
         let ro_resp = client
             .post(format!("{origin}/api/input-files"))
             .header("Origin", &origin)
@@ -2388,7 +2382,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ro_resp.status(), 403);
-        controller.auth.access_policy.write().unwrap().read_only = false;
+        controller
+            .auth
+            .update_access_policy_for_test(|policy| policy.read_only = false);
 
         // 8) 同一份远程暂存图片经 desktop_images::resolve 解析后，同时无缝出站到 Claude 与 Antigravity，且不改磁盘原图
         let mut payload = json!({
@@ -2454,10 +2450,7 @@ mod tests {
             staged_image_file(temporary.path(), &authorization.device.id, huge_batch, 0).unwrap();
         let registered_id = controller
             .workspace
-            .images
-            .write()
-            .unwrap()
-            .register(huge_path.clone());
+            .register_image_for_test(huge_path.clone());
         // 设备 B 访问 /api/input-files/... 仍被严格拒绝，但访问已登记会话历史的 /api/images/{id} 与 /thumbnail 必须 200 + 304！
         let direct_b = client
             .get(format!("{origin}/api/input-files/{huge_batch}/0/image"))

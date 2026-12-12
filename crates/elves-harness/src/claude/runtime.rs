@@ -1,4 +1,6 @@
 use super::*;
+use elves_protocol_types::internal_keys::*;
+use elves_protocol_types::{TurnMut as ProtoTurnMut, TurnRef};
 
 impl Claude {
     pub(super) async fn spawn_stdio(
@@ -987,11 +989,22 @@ impl Claude {
             })
             .collect();
         let started_at_ms = now_ms();
-        let turn = json!({"id":turn_id,"status":"inProgress","itemsView":"full","itemsComplete":true,
-            "_process":process.channel.generation,
-            "startedAt":started_at_ms,"turnStartedAtMs":started_at_ms,
-            "items":[{"type":"userMessage","id":user_id,"clientId":user_id,
-                "content":view_content,"sentAtMs":started_at_ms}]});
+        let mut turn = json!({
+            "id": turn_id,
+            "status": "inProgress",
+            "itemsView": "full",
+            "itemsComplete": true,
+            "startedAt": started_at_ms,
+            "turnStartedAtMs": started_at_ms,
+            "items": [{
+                "type": "userMessage",
+                "id": user_id,
+                "clientId": user_id,
+                "content": view_content,
+                "sentAtMs": started_at_ms
+            }]
+        });
+        turn[KEY_PROCESS] = json!(process.channel.generation);
         self.change(|saved| {
             let c = saved
                 .conversations
@@ -1000,7 +1013,7 @@ impl Claude {
             let mut turn = turn.clone();
             // 原生任务清单跨轮次延续：新轮次从上一轮的最终清单开始。
             if let Some(tasks) = c.turns.last().and_then(tools::carried_tasks) {
-                turn["_claudeTaskSeed"] = tasks;
+                turn[KEY_CLAUDE_TASK_SEED] = tasks;
             }
             c.turns.push(turn);
             c.updated_at = now_ms();
@@ -1022,7 +1035,7 @@ impl Claude {
         if let Some(controller) = self.controller.get().and_then(Weak::upgrade) {
             controller
                 .tunnel
-                .send_timing_tracker
+                .send_timing_tracker()
                 .register_current(id, Some(&turn_id));
         }
         let write_result = {
@@ -1135,7 +1148,7 @@ impl Claude {
             .read_snapshot()
             .get(id)
             .and_then(|c| c.turns.last())
-            .is_some_and(|t| t["status"] == "inProgress" && t["_process"] == generation)
+            .is_some_and(|t| t["status"] == "inProgress" && t[KEY_PROCESS] == generation)
         {
             return Ok(());
         }
@@ -1377,17 +1390,17 @@ impl Claude {
                 // 计时独立于正文：两份同源投影在比较前补同一数字，单独的耗时回执不刷新正文、侧栏和未读。
                 let receipt = &frame["api_timing"];
                 if let Some((index, ms)) = crate::session_metrics::claude_api_timing_update(&c.turns, receipt, native_id) {
-                    c.turns[index]["_metricsLlmDurationMs"] = json!(ms);
+                    c.turns[index][KEY_METRICS_LLM_DURATION_MS] = json!(ms);
                 }
                 crate::session_metrics::retain_claude_api_timings(&mut projected, &c.turns);
                 if let Some((index, ms)) = crate::session_metrics::claude_api_timing_update(&projected, receipt, native_id) {
-                    projected[index]["_metricsLlmDurationMs"] = json!(ms);
+                    projected[index][KEY_METRICS_LLM_DURATION_MS] = json!(ms);
                 }
                 let generation_receipt = &frame["generation_timings"];
-                // 仅当正文已成功加载且非空时才可变更新生成耗时，避免冷会话遇瞬时读锁错误时在无回滚的 change_lazy 中盲目触发 DerefMut 污染 rev。
-                if c.turns.loaded_slice().is_some_and(|slice| !slice.is_empty()) {
+                // 仅当正文已成功加载且非空时才可变更新生成耗时，避免冷会话遇瞬时读锁错误时在无回滚的 change_lazy 中盲目触发写盘污染 rev。
+                if c.turns.loaded_arc().is_some_and(|slice| !slice.is_empty()) {
                     crate::session_metrics::observe_claude_generation_timings(
-                        &mut c.turns,
+                        c.turns.tracked_arcs_mut(),
                         generation_receipt,
                         native_id,
                     );
@@ -1408,7 +1421,7 @@ impl Claude {
                         .filter(|old| !projected.iter().any(|turn| turn["id"] == old["id"]))
                     {
                         for (request, usage) in
-                            old["_metricsRequests"].as_object().into_iter().flatten()
+                            old[KEY_METRICS_REQUESTS].as_object().into_iter().flatten()
                         {
                             merge_spent_request(&mut c.spent_requests, request, usage);
                         }
@@ -1418,11 +1431,12 @@ impl Claude {
                     .as_array()
                     .filter(|rows| !rows.is_empty())
                 {
-                    let mut ledger = json!({"_metricsRequests":c.spent_requests});
+                    let mut ledger = json!({});
+                    ledger[KEY_METRICS_REQUESTS] = json!(c.spent_requests);
                     for usage in retired {
                         crate::session_metrics::observe_claude(&mut ledger, usage);
                     }
-                    c.spent_requests = serde_json::from_value(ledger["_metricsRequests"].clone())?;
+                    c.spent_requests = serde_json::from_value(ledger[KEY_METRICS_REQUESTS].clone())?;
                 }
                 if let Some(head) = frame.get("history_head") {
                     c.native_history_head = head.as_str().unwrap_or("").into();
@@ -1430,7 +1444,7 @@ impl Claude {
                 for turn in &mut projected {
                     // 已确认结束且无回复的输入保留正文与终态；后续新轮次不能让它再次等待启动。
                     if let Some(old) = c.turns.iter().find(|old| {
-                        old["id"] == turn["id"] && old["_nativeEndedWithoutReply"] == true
+                        old["id"] == turn["id"] && TurnRef::new(old).native_ended_without_reply()
                     }) && matches!(
                         turn["status"].as_str(),
                         Some("completed" | "pending" | "unknown")
@@ -1439,19 +1453,20 @@ impl Claude {
                         .is_some_and(|items| items.iter().all(|item| item["type"] == "userMessage"))
                     {
                         turn["status"] = json!("completed");
-                        turn["_nativeDone"] = json!(true);
-                        turn["_nativeEndedWithoutReply"] = json!(true);
-                        turn["turnCompletedAtMs"] = old["turnCompletedAtMs"].clone();
-                        if old["_nativeWithdrawn"] == true {
-                            turn["_nativeWithdrawn"] = json!(true);
+                        let mut turn_mut = ProtoTurnMut::new(turn);
+                        turn_mut.set_native_done(true);
+                        turn_mut.set_field(KEY_NATIVE_ENDED_WITHOUT_REPLY, json!(true));
+                        turn_mut.set_field("turnCompletedAtMs", old["turnCompletedAtMs"].clone());
+                        if old[KEY_NATIVE_WITHDRAWN] == true {
+                            turn_mut.set_field(KEY_NATIVE_WITHDRAWN, json!(true));
                         }
                     }
                     if c.turns.iter().any(|old| {
                         old["id"] == turn["id"]
-                            && old["_stopRequested"] == true
-                            && old["_nativeDone"] != true
+                            && TurnRef::new(old).stop_requested()
+                            && !TurnRef::new(old).native_done()
                     }) {
-                        turn["_stopRequested"] = json!(true);
+                        ProtoTurnMut::new(turn).set_stop_requested(true);
                         if turn["status"] != "inProgress" {
                             turn["status"] = json!("interrupted");
                         }
@@ -1475,12 +1490,12 @@ impl Claude {
                     }
                     // 用户要求已读不因重连、状态变化或预览替换恢复蓝点；首次发现导入不置未读，后续新增正文仍沿用原判断。
                     if track_unread && !initial_import {
-                        let repaired = repaired_history_baseline(&c.turns, frame);
-                        c.unread = c.unread
-                            || shared_history_has_new_content(
-                                repaired.as_deref().unwrap_or(&c.turns),
-                                &projected,
-                            );
+                        let repaired = repaired_history_baseline(c.turns.as_arcs(), frame);
+                        let has_new = match repaired.as_deref() {
+                            Some(baseline) => shared_history_has_new_content(baseline, &projected),
+                            None => shared_history_has_new_content(c.turns.as_arcs(), &projected),
+                        };
+                        c.unread = c.unread || has_new;
                     }
                 }
                 if !generation.starts_with("native-history-") {
@@ -1493,7 +1508,7 @@ impl Claude {
                         if old == *t { return false; }
                         !(matches!(t["status"].as_str(), Some("completed" | "interrupted" | "failed"))
                             && old.as_object().zip(t.as_object()).is_some_and(|(a,b)| a.len() == b.len()
-                                && b.iter().all(|(k,v)| k == "_process" || a.get(k) == Some(v))))
+                                && b.iter().all(|(k,v)| k == KEY_PROCESS || a.get(k) == Some(v))))
                     }).map(|t| t["id"].clone()).collect()
                 } else { vec![] };
                 let (naming_settled, naming_compactions) = if history_changed
@@ -1582,7 +1597,7 @@ impl Claude {
         }
         if let Some(controller) = self.controller.get().and_then(Weak::upgrade) {
             for (payload, owner) in naming_accepted {
-                controller.engines.conversation_naming.accepted("send", &payload, &json!({
+                controller.engines.conversation_naming().accepted("send", &payload, &json!({
                     "ok":true,"threadId":id,"clientUserMessageId":payload["clientUserMessageId"],
                     "deliveryState":"accepted","confirmed":true
                 }), &owner);
@@ -1591,13 +1606,13 @@ impl Claude {
             for settled in naming_settled {
                 controller
                     .engines
-                    .conversation_naming
+                    .conversation_naming()
                     .on_turn_settled(id, settled);
             }
             for compaction_id in naming_compactions {
                 controller
                     .engines
-                    .conversation_naming
+                    .conversation_naming()
                     .on_standalone_compaction(id, &compaction_id);
             }
         }
@@ -1730,7 +1745,7 @@ impl Claude {
         }
         if !self.saved.read_snapshot().get(id).is_some_and(|c| {
             c.active()
-                && generation.is_none_or(|g| c.turns.last().is_some_and(|t| t["_process"] == g))
+                && generation.is_none_or(|g| c.turns.last().is_some_and(|t| t[KEY_PROCESS] == g))
         }) {
             return Ok(());
         }
@@ -1742,11 +1757,11 @@ impl Claude {
                 let raw_turn = {
                     let Some(turn) = c.turns.last_mut().filter(|t| {
                         t["status"] == "inProgress"
-                            && generation.is_none_or(|generation| t["_process"] == generation)
+                            && generation.is_none_or(|generation| t[KEY_PROCESS] == generation)
                     }) else {
                         return Ok(None);
                     };
-                    let interrupted = interrupted || turn["_stopRequested"] == true;
+                    let interrupted = interrupted || TurnRef::new(turn).stop_requested();
                     turn["status"] = json!(if interrupted {
                         "interrupted"
                     } else if failure.is_some() {
@@ -1781,7 +1796,7 @@ impl Claude {
         self.requests_changed(id).await;
         if let Some((raw_turn, displayed_turn)) = settled {
             if let Some(controller) = self.controller.get().and_then(Weak::upgrade) {
-                controller.engines.conversation_naming.on_turn_settled(
+                controller.engines.conversation_naming().on_turn_settled(
                     id,
                     crate::conversation_naming::SettledTurn::from_turn(&raw_turn, None),
                 );
@@ -1832,7 +1847,7 @@ impl Claude {
             .get(id)
             .cloned()
             .context("Claude 进程已退出")?;
-        let original = &request["_claude"];
+        let original = &request[KEY_CLAUDE];
         if original["nativeQuestion"].is_object()
             && original["nativeQuestion"]["state"] != "waiting"
         {

@@ -1,6 +1,7 @@
 //! 本轮 Token 明细与公开价格估算；不访问账号、凭据或官方账单。
 use std::path::Path;
 
+use elves_protocol_types::internal_keys::*;
 use serde_json::{Value, json};
 
 mod book;
@@ -171,17 +172,17 @@ pub(super) fn merge_claude_parts(previous: &Value, mut next: Value) -> Value {
 
 pub(super) fn attach(metrics: &mut Value, parts: Value, complete: bool) {
     if metrics.is_object() {
-        metrics["_billingParts"] = parts;
-        metrics["_billingComplete"] = json!(complete);
+        metrics[KEY_BILLING_PARTS] = parts;
+        metrics[KEY_BILLING_COMPLETE] = json!(complete);
     }
 }
 
 /// 附加整会话累计计费明细；由 `with_prices` 统一核算为 `billing.sessionTotalCostUsd` 并清除临时字段。
 pub(super) fn attach_session(metrics: &mut Value, parts: Value, complete: bool) {
-    if metrics.is_object() {
-        metrics.as_object_mut().unwrap().remove("_sessionFeeBook");
-        metrics["_sessionBillingParts"] = parts;
-        metrics["_sessionBillingComplete"] = json!(complete);
+    if let Some(obj) = metrics.as_object_mut() {
+        obj.remove(KEY_SESSION_FEE_BOOK);
+        obj.insert(KEY_SESSION_BILLING_PARTS.into(), parts);
+        obj.insert(KEY_SESSION_BILLING_COMPLETE.into(), json!(complete));
     }
 }
 
@@ -347,12 +348,14 @@ pub(super) fn with_prices(mut metrics: Value, prices: &Value) -> Value {
     let Some(object) = metrics.as_object_mut() else {
         return metrics;
     };
-    let raw = object.remove("_billingParts").unwrap_or(Value::Null);
-    let complete = object.remove("_billingComplete") != Some(json!(false));
-    let session_raw = object.remove("_sessionBillingParts").unwrap_or(Value::Null);
-    let book = object.remove("_sessionFeeBook");
+    let raw = object.remove(KEY_BILLING_PARTS).unwrap_or(Value::Null);
+    let complete = object.remove(KEY_BILLING_COMPLETE) != Some(json!(false));
+    let session_raw = object
+        .remove(KEY_SESSION_BILLING_PARTS)
+        .unwrap_or(Value::Null);
+    let book = object.remove(KEY_SESSION_FEE_BOOK);
     // 须显式声明 _sessionBillingComplete == true 才允许核算整会话费用，避免未调用 attach_session 的空快照意外放行 0 费用。
-    let session_complete = object.remove("_sessionBillingComplete") == Some(json!(true));
+    let session_complete = object.remove(KEY_SESSION_BILLING_COMPLETE) == Some(json!(true));
     let parts = raw
         .as_array()
         .filter(|parts| !parts.is_empty() && parts.len() <= MAX_PARTS);
@@ -455,7 +458,7 @@ pub(super) fn enrich(metrics: Value, directory: &Path) -> Value {
     let prices = crate::public_prices::snapshot(directory);
     let antigravity = antigravity_metrics(&metrics);
     if prices.is_object() {
-        for group in metrics["_sessionFeeBook"]["groups"]
+        for group in metrics[KEY_SESSION_FEE_BOOK]["groups"]
             .as_array()
             .into_iter()
             .flatten()
@@ -466,7 +469,7 @@ pub(super) fn enrich(metrics: Value, directory: &Path) -> Value {
                 crate::public_prices::notify_missing(directory, model);
             }
         }
-        for key in ["_billingParts", "_sessionBillingParts"] {
+        for key in [KEY_BILLING_PARTS, KEY_SESSION_BILLING_PARTS] {
             if let Some(parts) = metrics[key].as_array() {
                 for part in parts {
                     // 与计价使用同一匹配规则：AGY 服务标签变体已能按基础型号计价时，不再反复触发无效的补刷。

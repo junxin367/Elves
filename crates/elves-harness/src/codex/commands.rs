@@ -71,7 +71,7 @@ mod timing_tests {
             if side {
                 controller
                     .engines
-                    .harness
+                    .codex()
                     .projection
                     .write()
                     .await
@@ -85,7 +85,7 @@ mod timing_tests {
             } else {
                 controller
                     .engines
-                    .harness
+                    .codex()
                     .store
                     .lock()
                     .await
@@ -107,7 +107,7 @@ mod timing_tests {
             );
             crate::send_timing::scope(
                 timing.clone(),
-                controller.engines.harness.command(
+                controller.engines.codex().command(
                     "steerQueued",
                     json!({"threadId":thread,"messageId":message_id}),
                     &authorization,
@@ -131,7 +131,7 @@ mod timing_tests {
             assert_eq!(row["detail"]["messageId"], message_id);
             assert_eq!(row["detail"]["clientUserMessageId"], "selected-client");
             assert!(!raw.contains("引导🙂A"));
-            controller.engines.harness.release().await;
+            controller.engines.codex().release().await;
         }
     }
 
@@ -142,10 +142,15 @@ mod timing_tests {
             let (_directory, authorization) = crate::tests::harness_fixture().await;
             let controller = &authorization.controller;
             // 将共享设置切换为 steer，同时验证定时消息内部无 sendMode 的 send 仍安全入队
-            let initial_shared = controller.engines.shared_settings.snapshot().await.unwrap();
+            let initial_shared = controller
+                .engines
+                .shared_settings()
+                .snapshot()
+                .await
+                .unwrap();
             controller
                 .engines
-                .shared_settings
+                .shared_settings()
                 .update(
                     &json!({
                         "operation": "save",
@@ -217,7 +222,7 @@ mod timing_tests {
             assert_eq!(steered["steered"], true, "side={side}");
             let queue_after = controller
                 .engines
-                .harness
+                .codex()
                 .thread(&json!({"threadId": thread}))
                 .await
                 .unwrap();
@@ -234,7 +239,7 @@ mod timing_tests {
 
             // 3) 命中待处理审批/问答请求时静默降级入队并附 steeringFallback
             {
-                let mut proj = controller.engines.harness.projection.write().await;
+                let mut proj = controller.engines.codex().projection.write().await;
                 proj.requests.insert(
                     "req-opt003".to_owned(),
                     json!({
@@ -267,7 +272,7 @@ mod timing_tests {
             );
             controller
                 .engines
-                .harness
+                .codex()
                 .projection
                 .write()
                 .await
@@ -276,7 +281,7 @@ mod timing_tests {
 
             // 4) 命中压缩态时降级入队并附 steeringFallback；主会话 steerQueued 压缩中返回 409
             {
-                let mut proj = controller.engines.harness.projection.write().await;
+                let mut proj = controller.engines.codex().projection.write().await;
                 proj.compactions
                     .insert(thread.clone(), json!({"id": "cmp-opt003"}));
             }
@@ -306,7 +311,7 @@ mod timing_tests {
                 let first_id = queued_list[0]["id"].as_str().unwrap();
                 let steer_err = controller
                     .engines
-                    .harness
+                    .codex()
                     .command(
                         "steerQueued",
                         json!({"threadId": thread, "messageId": first_id}),
@@ -320,7 +325,7 @@ mod timing_tests {
                 );
             }
 
-            controller.engines.harness.release().await;
+            controller.engines.codex().release().await;
         }
     }
 }
@@ -1431,7 +1436,7 @@ impl CodexHarness {
         if let Some(controller) = self.controller.get().and_then(std::sync::Weak::upgrade) {
             controller
                 .tunnel
-                .send_timing_tracker
+                .send_timing_tracker()
                 .register_current(id, None);
         }
         let response = {
@@ -1603,7 +1608,7 @@ impl CodexHarness {
         authorization
             .controller
             .engines
-            .conversation_naming
+            .conversation_naming()
             .remember_owner(&id, &authorization.device.id);
         let mut first = payload.clone();
         first["threadId"] = json!(&id);
@@ -1750,7 +1755,10 @@ impl CodexHarness {
             .cloned()
             .ok_or_else(|| error(409, "此审批或询问不属于当前服务连接，或已结束"))?;
         let result = approval_response(action, method, payload, &request)?;
-        let generation = required(&request, "_generation")?;
+        let generation = required(
+            &request,
+            elves_protocol_types::internal_keys::KEY_GENERATION,
+        )?;
         self.runtime
             .respond(generation, request["id"].clone(), result, authorization)
             .await?;
@@ -2443,10 +2451,15 @@ fn apply_legacy_or_begin_queued_edit(
         queue[index].payload["prompt"] = payload["prompt"].clone();
         // 用户选择方案 A：旧版无 editId 的 editQueued 同步刷新或清理 `_workspaceMentions`，避免编辑删改 `@path` 后残留旧 mention。
         if let Some(obj) = queue[index].payload.as_object_mut() {
-            if let Some(mentions) = payload.get("_workspaceMentions") {
-                obj.insert("_workspaceMentions".into(), mentions.clone());
+            if let Some(mentions) =
+                payload.get(elves_protocol_types::internal_keys::KEY_WORKSPACE_MENTIONS)
+            {
+                obj.insert(
+                    elves_protocol_types::internal_keys::KEY_WORKSPACE_MENTIONS.into(),
+                    mentions.clone(),
+                );
             } else {
-                obj.remove("_workspaceMentions");
+                obj.remove(elves_protocol_types::internal_keys::KEY_WORKSPACE_MENTIONS);
             }
         }
         queue[index].state = "queued".into();
@@ -2548,7 +2561,7 @@ pub(super) fn inputs(payload: &Value) -> anyhow::Result<Vec<Value>> {
     }
     // OPT-011 + 方案 A：工作区原位整文件引用与行内 `@path` 提及（已在 lib.rs 经工作区严格解析器核验安全范围），
     // 按规范化物理路径去重后映射为 Codex 原生 mention。
-    for mention in payload["_workspaceMentions"]
+    for mention in payload[elves_protocol_types::internal_keys::KEY_WORKSPACE_MENTIONS]
         .as_array()
         .into_iter()
         .flatten()

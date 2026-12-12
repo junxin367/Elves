@@ -12,7 +12,7 @@ import { notice } from "../../ui/notice.js";
 import { closePopup, openPopup, togglePopup } from "../../ui/popup.js";
 import { closeComposerMenus, loadSidebar, mutate, reloadThread, renderSidebar, saveSharedSettings } from "../../core/actions.js";
 import { readMainSessionState } from "../../core/pane-registry.js";
-import { connected, session, sidebar } from "../../core/state.js";
+import { getConnected, session, getSidebar } from "../../core/state.js";
 import {
   buildFileContextMenuOptions, openLocalFileInBrowser, openPopupWithFileCapabilities,
   prefetchFileMenuCapabilities, resolveFileCopyPaths
@@ -67,7 +67,7 @@ export function rowMenu(id, label, options) {
   node.id = id; node.append(icon("more"));
   setLazyRowMenuOptions(node, options);
   node.setAttribute("aria-haspopup", "menu"); node.setAttribute("aria-expanded", "false");
-  node.disabled = sidebarBusy || !connected;
+  node.disabled = sidebarBusy || !getConnected();
   node.onkeydown = event => {
     if (["ArrowDown", "ArrowUp"].includes(event.key)) { event.preventDefault(); openPopup(node, { edge: event.key === "ArrowUp" ? "last" : "first" }); }
   };
@@ -214,7 +214,7 @@ export function hasPendingRecentPrioritySort(scope = privateInputScope(session))
 }
 function saveSidebarPreferences(patch) {
   const scope = privateInputScope(session);
-  if (!scope || !sidebar) return;
+  if (!scope || !getSidebar()) return;
   restoreSidebarPreferences();
   return saveSharedSettings({ sidebar: patch }).catch(error => {
     if (scope === privateInputScope(session)) notice(error.message, true);
@@ -227,7 +227,7 @@ function changeSidebarView(mode) {
 export function setRecentPinnedVisible(value) {
   if (typeof value !== "boolean") return;
   const scope = privateInputScope(session);
-  if (!scope || !sidebar) return;
+  if (!scope || !getSidebar()) return;
   restoreSidebarPreferences();
   syncPendingSidebarTargets(scope);
   const epoch = pendingSidebarTargets.epoch;
@@ -247,7 +247,7 @@ export function setRecentPinnedVisible(value) {
 }
 export function toggleRecentPinnedVisible() {
   const scope = privateInputScope(session);
-  if (!scope || !sidebar) return;
+  if (!scope || !getSidebar()) return;
   restoreSidebarPreferences();
   syncPendingSidebarTargets(scope);
   const effective = pendingSidebarTargets.showPinned ?? (sidebarFilters.showPinned === true);
@@ -256,7 +256,7 @@ export function toggleRecentPinnedVisible() {
 export function setRecentPrioritySort(value) {
   if (!["default", "status"].includes(value)) return;
   const scope = privateInputScope(session);
-  if (!scope || !sidebar) return;
+  if (!scope || !getSidebar()) return;
   // 用户要求优先事项“更多功能”菜单中“加入顺序”与“状态优先”互斥且跨端共享；
   // 结合在途目标去重：连点同项不发重复写入，在途反向切回则保留用户最后一次操作并排入串行写队列。
   restoreSidebarPreferences();
@@ -291,7 +291,7 @@ export async function changeSidebar(payload) {
   const deviceId = session.device.id;
   const focus = $("#sidebar-content").contains(document.activeElement) ? document.activeElement : null;
   const focusedThread = focus?.closest(".thread-row")?.dataset.threadId;
-  if (session.readOnly || !(typeof anyBackendConnected === "function" ? anyBackendConnected() : connected)) return;
+  if (session.readOnly || !(typeof anyBackendConnected === "function" ? anyBackendConnected() : getConnected())) return;
   sidebarBusy = true; renderSidebar();
   try { await mutate(payload.threadId ? "pinThread" : "pinProject", payload); await loadSidebar(null, { fresh: true }); }
   catch (error) {
@@ -324,17 +324,17 @@ function resolveWorkspaceFileMenuMeta(preview, context) {
   const resolveThreadItem = () => {
     if (!target.threadId) return null;
     if (typeof readMainSessionState().thread !== "undefined" && readMainSessionState().thread?.id === target.threadId) return readMainSessionState().thread;
-    const list = typeof sidebar !== "undefined" && sidebar ? [
-      ...(sidebar.recent || []), ...(sidebar.pinnedThreads || []),
-      ...(sidebar.projects || []).flatMap(project => project.threads || [])
+    const list = getSidebar() ? [
+      ...(getSidebar().recent || []), ...(getSidebar().pinnedThreads || []),
+      ...(getSidebar().projects || []).flatMap(project => project.threads || [])
     ] : [];
     const found = list.find(item => item?.id === target.threadId);
     return found || { id: target.threadId, cwd: root || "" };
   };
   const resolveProjectItem = () => {
     if (!target.projectId) return null;
-    const found = typeof sidebar !== "undefined" && sidebar
-      ? (sidebar.projects || []).find(project => project?.id === target.projectId) : null;
+    const found = getSidebar()
+      ? (getSidebar().projects || []).find(project => project?.id === target.projectId) : null;
     return found || (root ? { id: target.projectId, cwd: root } : null);
   };
   const ownerThread = resolveThreadItem();
@@ -529,7 +529,7 @@ export function openIndependentThreadWindow(item) {
   }
 }
 export function renameSidebarThread(item) {
-  if (!session || session.readOnly || !(typeof anyBackendConnected === "function" ? anyBackendConnected() : connected) || sidebarBusy || !item?.id
+  if (!session || session.readOnly || !(typeof anyBackendConnected === "function" ? anyBackendConnected() : getConnected()) || sidebarBusy || !item?.id
       || threadDeletionLocked(item.id) || threadDeleted(item.id) || $("#rename-thread-dialog")) return;
   closePopup(); closeComposerMenus();
   const scope = privateInputScope(session), generation = recoveryGeneration;
@@ -580,7 +580,7 @@ export function renameSidebarThread(item) {
     // 用户确认可主动跳过累计门槛，并可显式解除手动保护；普通“重新生成”不自动解除手动保护。
     const automatic = element("div", "thread-rename-automatic");
     const runNaming = async mode => {
-      if (saving || !currentAuthorization() || !(typeof anyBackendConnected === "function" ? anyBackendConnected() : connected) || session.readOnly
+      if (saving || !currentAuthorization() || !(typeof anyBackendConnected === "function" ? anyBackendConnected() : getConnected()) || session.readOnly
           || threadDeletionLocked(item.id) || threadDeleted(item.id)) return;
       saving = true; error.hidden = true; form.setAttribute("aria-busy", "true");
       for (const control of [input, save, cancel, closeButton, ...automaticButtons]) control.disabled = true;
@@ -613,7 +613,7 @@ export function renameSidebarThread(item) {
     if (!title || title.length > 200) {
       input.setAttribute("aria-invalid", "true"); showError("会话名称需为 1–200 个字符。"); input.focus(); return;
     }
-    if (!currentAuthorization() || session.readOnly || !(typeof anyBackendConnected === "function" ? anyBackendConnected() : connected) || threadDeletionLocked(item.id) || threadDeleted(item.id)) {
+    if (!currentAuthorization() || session.readOnly || !(typeof anyBackendConnected === "function" ? anyBackendConnected() : getConnected()) || threadDeletionLocked(item.id) || threadDeleted(item.id)) {
       showError("当前无法修改此会话名称，请检查连接和授权后重试。"); return;
     }
     if (title === item.title) { modal.close("unchanged"); return; }

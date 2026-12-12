@@ -1,0 +1,193 @@
+{
+  "schemaVersion": 1,
+  "baselineCommit": "66e30e05519f622aa75a89a0e97b3596a83699fd",
+  "measuredOnCleanArchive": true,
+  "measuredAt": "2026-12-12",
+  "notes": "首次基线取自 git archive 66e30e05519f622aa75a89a0e97b3596a83699fd 干净副本实测值；禁止调高任何基线值，仅允许经 --update 严格单调收紧。rustfmt 与 ≥500 行生产函数目标为 0，待 ARCH-R08 / ARCH-R06 清零后收紧锁死。",
+  "metrics": {
+    "rustfmt": {
+      "maxUnformattedFiles": 0,
+      "allowedFiles": [],
+      "target": 0
+    },
+    "rustFunctionsGte500": {
+      "maxCount": 0,
+      "allowedFunctions": [],
+      "target": 0
+    },
+    "rustFunctionsGte300": {
+      "maxCount": 30
+    },
+    "internalUnderscoreKeys": {
+      "maxOccurrences": 113,
+      "allowedKeys": [
+        "_acpDiffFromContent",
+        "_acpKind",
+        "_acpRawInput",
+        "_acpRawOutput",
+        "_acpTitle",
+        "_acpUsage",
+        "_acpUsageObservations",
+        "_after",
+        "_afterOffset",
+        "_agyCheckpoints",
+        "_agyContentTruncated",
+        "_agyExternalMedia",
+        "_agyExternalMediaBlocks",
+        "_agyForkMessageId",
+        "_agyInheritedHistory",
+        "_agyNativeWaits",
+        "_agyNoModelUsage",
+        "_agyPromptUsageResponses",
+        "_agyReplayedWithoutTimestamps",
+        "_agySpawnAccepted",
+        "_agySpawnCompletedAtMs",
+        "_agySubagentNativeId",
+        "_agyTimerAccepted",
+        "_agyUsageIncomplete",
+        "_anchorResolved",
+        "_batch",
+        "_batches",
+        "_billingComplete",
+        "_billingParts",
+        "_call",
+        "_claude",
+        "_claudeAgentId",
+        "_claudeApiRetry",
+        "_claudeAutoTurn",
+        "_claudeMessage",
+        "_claudePlanCalls",
+        "_claudeTaskSeed",
+        "_claudeTasks",
+        "_default",
+        "_elvesTaskStartedAtMs",
+        "_flex",
+        "_generation",
+        "_generationIndex",
+        "_generationObservedAtMs",
+        "_generationTiming",
+        "_latestTurn",
+        "_metricsFirstTokenObservedAtMs",
+        "_metricsGenerationRequests",
+        "_metricsLlmDurationMs",
+        "_metricsRequests",
+        "_metricsRetired",
+        "_metricsUserHash",
+        "_metricsVersion",
+        "_msg",
+        "_namingInput",
+        "_namingPrompt",
+        "_nativeDone",
+        "_nativeEditable",
+        "_nativeEndedWithoutReply",
+        "_nativePath",
+        "_nativePreview",
+        "_nativePreviewBasis",
+        "_nativeRequestTimestamps",
+        "_nativeText",
+        "_nativeUserId",
+        "_nativeUuid",
+        "_nativeWithdrawn",
+        "_offset",
+        "_order",
+        "_outputTruncated",
+        "_pendingPrompts",
+        "_pendingUserItem",
+        "_previousQuoteWorkspacePaths",
+        "_priority",
+        "_process",
+        "_processId",
+        "_promptError",
+        "_promptStop",
+        "_promptUsage",
+        "_queueEditFingerprint",
+        "_queueRecoveryCheck",
+        "_quoteNamingSource",
+        "_quoteTitleSource",
+        "_rejectedInputId",
+        "_sdkTaskResult",
+        "_server",
+        "_sessionBillingComplete",
+        "_sessionBillingParts",
+        "_sessionFeeBook",
+        "_sessionMissing",
+        "_sideBoundaryInjected",
+        "_sideBoundarySteeringId",
+        "_stopRequested",
+        "_targetDevice",
+        "_tokens",
+        "_turnId",
+        "_ultrafast",
+        "_unavailable",
+        "_workspaceMentions"
+      ]
+    },
+    "mutUnwrapOrExpect": {
+      "maxCount": 0,
+      "target": 0
+    },
+    "errorTextSubstringChecks": {
+      "maxCount": 0,
+      "adapterAllowlist": [
+        "crates/elves-protocol-types/src/error_kind.rs"
+      ],
+      "target": 0
+    },
+    "elvesDataDirectSqliteOpen": {
+      "maxCount": 0,
+      "target": 0
+    },
+    "testHarnessJsSourceReads": {
+      "maxTotal": 170,
+      "maxByFile": {
+        "scripts/conversation-pane.test.mjs": 1,
+        "scripts/cross-device-recovery-audit.test.mjs": 4,
+        "scripts/file-mentions.test.mjs": 11,
+        "scripts/goal-completed-event.test.mjs": 1,
+        "scripts/harness-ui-state/01-navigation-settings.case.mjs": 4,
+        "scripts/harness-ui-state/02-attachments-fast-usage.case.mjs": 4,
+        "scripts/harness-ui-state/03-files-subagents-filters.case.mjs": 4,
+        "scripts/harness-ui-state/04-permissions-composer-theme.case.mjs": 9,
+        "scripts/harness-ui-state/05-goal-queue-compaction.case.mjs": 2,
+        "scripts/harness-ui-state/06-sidebar-prompt-queue-receipts.case.mjs": 18,
+        "scripts/harness-ui-state/10-workspace-metrics-prosemirror.case.mjs": 4,
+        "scripts/harness-ui-state/11-compaction-fork-scheduled.case.mjs": 10,
+        "scripts/harness-ui-state/14-skeleton-scheduled-redesign.case.mjs": 23,
+        "scripts/harness-ui-state/15-streaming-scheduler-worker.case.mjs": 18,
+        "scripts/harness-ui-state/16-ws-binary-media-collapsed.case.mjs": 13,
+        "scripts/harness-ui-state/17-history-edit-handoff.case.mjs": 3,
+        "scripts/harness-ui-state/19-scroll-install-focus-catalog.case.mjs": 1,
+        "scripts/harness-ui-state/20-theme-session-isolation-mobile.case.mjs": 11,
+        "scripts/mcp-settings.test.mjs": 3,
+        "scripts/network-probe.test.mjs": 5,
+        "scripts/priority-sort.test.mjs": 2,
+        "scripts/quote-references.test.mjs": 4,
+        "scripts/send-preferences.test.mjs": 1,
+        "scripts/session-active-sync.test.mjs": 2,
+        "scripts/sidebar-search-auto-close.test.mjs": 2,
+        "scripts/skills-settings.test.mjs": 10
+      }
+    },
+    "frontendExportLet": {
+      "maxCount": 113
+    },
+    "modulepreload": {
+      "maxEntries": 194,
+      "maxBytes": 5195222
+    },
+    "cssImportant": {
+      "maxCount": 51
+    },
+    "frontendLargeFileLines": {
+      "maxByFile": {
+        "assets/harness/core/object-capabilities.js": 2274,
+        "assets/harness/features/conversation/conversation-pane.js": 3234,
+        "assets/harness/features/conversation/session-reader.js": 2892,
+        "assets/harness/features/conversation/user-message-nav.js": 2447
+      }
+    },
+    "runtimeContextsPubCrateFields": {
+      "maxCount": 0
+    }
+  }
+}

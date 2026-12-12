@@ -284,7 +284,7 @@ impl Claude {
         {
             controller
                 .engines
-                .shared_settings
+                .shared_settings()
                 .instance_settings_changed(&controller, instance_id, &json!({}));
         }
     }
@@ -472,7 +472,7 @@ impl Claude {
         {
             controller
                 .engines
-                .shared_settings
+                .shared_settings()
                 .instance_settings_changed(&controller, &instance, &json!({}));
         }
         next

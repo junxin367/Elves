@@ -380,7 +380,8 @@ impl NativeSession {
                 .get(&self.compaction_event_id)
                 .is_some_and(|ev| {
                     ev.get("afterUuid").is_none_or(Value::is_null)
-                        && ev.get("_anchorResolved") != Some(&Value::Bool(true))
+                        && ev.get(elves_protocol_types::internal_keys::KEY_ANCHOR_RESOLVED)
+                            != Some(&Value::Bool(true))
                 });
             if needs_anchor {
                 let before = self
@@ -397,7 +398,10 @@ impl NativeSession {
                         "afterUuid".to_owned(),
                         anchor.map(Value::String).unwrap_or(Value::Null),
                     );
-                    ev.insert("_anchorResolved".to_owned(), Value::Bool(true));
+                    ev.insert(
+                        elves_protocol_types::internal_keys::KEY_ANCHOR_RESOLVED.to_owned(),
+                        Value::Bool(true),
+                    );
                 }
             }
         }
@@ -2554,7 +2558,10 @@ impl NativeSession {
                         if !after_delivery_intent(row, index, p) {
                             return false;
                         }
-                        let nt = p.get("_nativeText").and_then(Value::as_str).unwrap_or("");
+                        let nt = p
+                            .get(elves_protocol_types::internal_keys::KEY_NATIVE_TEXT)
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
                         skill_input_key(nt) == cmd_key
                     });
                     if let Some(pos) = matched_pos {
@@ -2594,7 +2601,10 @@ impl NativeSession {
                 if !after_delivery_intent(row, index, p) {
                     return false;
                 }
-                let nt = p.get("_nativeText").and_then(Value::as_str).unwrap_or("");
+                let nt = p
+                    .get(elves_protocol_types::internal_keys::KEY_NATIVE_TEXT)
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
                 text == nt || (skill_accepted && text == skill_input_key(nt))
             });
             if let Some(pos) = matched_pos {

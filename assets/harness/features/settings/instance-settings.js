@@ -14,7 +14,7 @@ import { createStateBlock } from "../../ui/state-block.js";
 import { createSwitch, setSwitchState } from "../../ui/switch.js";
 import { activePopup, closePopup, openPopup, renderPopup, togglePopup } from "../../ui/popup.js";
 import { getAllRegisteredConversationPanes, readMainComposerState } from "../../core/pane-registry.js";
-import { connected, session } from "../../core/state.js";
+import { getConnected, session } from "../../core/state.js";
 import { readCache } from "../../core/stores.js";
 import { loadModels, refreshSkillCatalog, updateComposer } from "../../core/actions.js";
 import { api } from "../api.js";
@@ -330,7 +330,7 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
   // 过期缓存后台核对时可继续编辑；已知跨端变化或服务、CLI 身份变化后，旧记录只供查看。
   // 拆分身份权限校验与缓存阻断校验：显示模型连续勾选保存期间，本次 save() 自身会先将缓存标为 blocked，
   // 仅放行本次保存导致的缓存失效，身份、权限、只读与外部刷新阻断仍严格生效。
-  const identityActionBase = () => alive() && connected && session && !session.readOnly && !record?.readOnly
+  const identityActionBase = () => alive() && getConnected() && session && !session.readOnly && !record?.readOnly
     && !detecting && !!record
     && recordIdentity === instanceSettingsIdentity(selected, name)
     && !!currentInstance() && !currentInstance().error && record.backend === currentInstance().backend;
@@ -351,7 +351,7 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
   const baseWritable = () => identityWritable() && !cachedInstanceSettings(selected, name)?.blocked;
   const writable = () => baseWritable() && !saving && !resettingMemories && !isLoginBusy();
   const currentInstance = () => availableSessionInstances().find(instance => instance.id === selected);
-  const promptReadable = () => alive() && connected && !!record
+  const promptReadable = () => alive() && getConnected() && !!record
     && recordIdentity === instanceSettingsIdentity(selected, name);
   function retireRead() {
     generation++; loading = false; manualReloading = false;
@@ -971,7 +971,7 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
     // 跨标签页看到的远程 updating 状态不得锁定「重新读取」按钮，否则对方无变更结束时本页无法恢复。
     // 「会话实例」主设置页在当前目标失效时也允许点击「重新读取」以触发强制环境重扫，恢复新改名 WSL 实例。
     const reloadDisabled = !alive() || detecting || saving || resettingMemories || loading || localRuntimeBusy || loginBusy
-      || !session || !connected
+      || !session || !getConnected()
       || (name !== "general" && (!currentInstance() || !!currentInstance().error || currentInstance().installed === false));
     // 手动重新读取且已有内容时保留原卡片不清空，按钮原位锁宽转圈并展示顶部 2px 扫描进度线；
     // 无缓存首读骨架期仅禁用按钮，避免与骨架屏双重加载动画叠加。
@@ -990,7 +990,7 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
       checked: !isUninstalled && sessionInstanceEnabled(selected),
       indeterminate: !currentInstance(),
       disabled: !alive() || detecting || saving || resettingMemories || !currentInstance()
-        || isUninstalled || !connected || !sharedSettingsWritable(session),
+        || isUninstalled || !getConnected() || !sharedSettingsWritable(session),
     });
     // 用户要求：已有零跳动骨架、持久化缓存静默更新或锁宽重读按钮时，底栏不再重复显示“正在读取实例设置…”文案；
     // 仅保留明确的业务状态反馈（保存、删除记忆、只读提示与错误说明）。
@@ -2399,7 +2399,7 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
       record = null;
       message = "所选实例尚未安装，请先在「会话实例」页完成安装。"; render(); return;
     }
-    if (!session || !connected) {
+    if (!session || !getConnected()) {
       record = null;
       message = "连接远程服务后可读取实例设置。"; render(); return;
     }
@@ -2666,7 +2666,7 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
   }
   async function reloadCatalogAndSettings() {
     if (!alive() || saving || resettingMemories || detecting || loading || isLoginBusy()) return;
-    if (!session || !connected) { await refresh(true); return; }
+    if (!session || !getConnected()) { await refresh(true); return; }
     const syncSeq = ++catalogSyncSeq;
     const version = retireRead();
     loading = true; manualReloading = Boolean(record); message = "";
@@ -2721,7 +2721,7 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
     detecting = force || !sessionInstances.length; message = "";
     const shouldQuietSync = name === "general" && !detecting;
     if (detecting && !record) render(); else sync();
-    if (!session || !connected) {
+    if (!session || !getConnected()) {
       detecting = false; record = null; message = "连接远程服务后可读取实例设置。"; render(); return;
     }
     try {

@@ -9,6 +9,7 @@ import {
 import { getMainConversationPane, readMainSessionState } from "../../core/pane-registry.js";
 import { session } from "../../core/state.js";
 import { isActiveThread, privateInputScope } from "../session/capabilities.js";
+import { computeContiguousTailOlderCursor } from "./windowed-transcript.js";
 
 export let historyLoadFrame = null;
 export function setHistoryLoadFrame(value) { return historyLoadFrame = value; }
@@ -238,9 +239,9 @@ export function legacySentDisplayTurn(turn) {
 
 // 用户要求长历史与实时消息保持原生顺序；较早 HTTP 回包不能撤回新通知给出的顺序。
 // 统一维护后端返回的权威全量轮次顺序（Claude 与 Antigravity 共用）：
-// 1. 保持已加载轮次严格按权威顺序排列，未进入权威列表的本地新发起实时轮次继续保留在末尾；
-// 2. pruneNonContiguous=true 时按“连续已加载后缀”不变量裁掉空洞之前的孤立历史轮次，自动阻断并自愈未加载旧轮次掉底，不依赖字段启发式猜测。
-export function orderClaudeHistoryTurns(ids, readVersion = readMainSessionState().messageVersion, { pruneNonContiguous = false, state = null } = {}) {
+// 仅按权威顺序排列已加载轮次并保留未进入权威列表的本地实时新轮次；
+// 实时尾部的连续窗口收敛与分页游标校准统一交由 WindowedTranscript 的 LIVE_TAIL 模式执行（ARCH-R11）。
+export function orderClaudeHistoryTurns(ids, readVersion = readMainSessionState().messageVersion, { state = null } = {}) {
   const targetState = state || (typeof getMainConversationPane === "function" ? getMainConversationPane()?.state : null);
   const targetTurns = targetState?.turns;
   if (!targetState || !targetTurns || Object.isFrozen(targetTurns)) return ids;
@@ -250,14 +251,7 @@ export function orderClaudeHistoryTurns(ids, readVersion = readMainSessionState(
   } else if (!Array.isArray(targetState.claudeOrder)) return ids;
   const order = targetState.claudeOrder;
   const known = new Set(order);
-  let keepFrom = 0;
-  if (pruneNonContiguous && order.length) {
-    let first = order.length;
-    while (first > 0 && targetTurns.has(order[first - 1])) --first;
-    // 只有命中最新末轮形成有效连续后缀时才按连续后缀裁剪，避免尚无末尾交集时误删。
-    if (first < order.length) keepFrom = first;
-  }
-  const entries = order.slice(keepFrom).filter(id => targetTurns.has(id)).map(id => [id, targetTurns.get(id)]);
+  const entries = order.filter(id => targetTurns.has(id)).map(id => [id, targetTurns.get(id)]);
   // 原生列表尚未包含的实时输入或本地预览继续保留，不能把补历史等同删除。
   entries.push(...[...targetTurns].filter(([id]) => !known.has(id)));
   targetTurns.clear();
@@ -274,14 +268,8 @@ export function currentClaudeHistoryOrder() {
   return Array.isArray(order) ? [...order] : null;
 }
 export function claudeHistoryCursor(ids, state = null) {
-  if (!Array.isArray(ids)) return undefined;
-  if (!ids.length) return null;
   const targetTurns = state ? (state.turns || state) : readMainSessionState().turns;
-  if (!ids.some(id => targetTurns.has(id))) return undefined;
-  // 从最新轮次向前寻找连续已加载区间；零散旧缓存不能让中间未读取的轮次被跳过。
-  let first = ids.length;
-  while (first > 0 && targetTurns.has(ids[first - 1])) --first;
-  return first === 0 ? null : String(first);
+  return computeContiguousTailOlderCursor(ids, targetTurns);
 }
 export function mergeLiveText(snapshot, live, partial = false, newer = true) {
   snapshot = String(snapshot || ""); live = String(live || "");

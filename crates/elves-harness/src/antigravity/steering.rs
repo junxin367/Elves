@@ -1,4 +1,6 @@
 //! 引导送达与执行完成分开确认；支持原生转录落盘直认与前序 prompt 让位秒级接单（双层状态模型），不把管道写入当成送达。
+use elves_protocol_types::{TurnMut, TurnRef, internal_keys::*};
+
 use super::*;
 
 /// 前序 `session/prompt` 正常让位返回 `end_turn` 后的防误判稳定观察窗（25ms）：
@@ -248,7 +250,7 @@ impl Antigravity {
                         .as_array()
                         .into_iter()
                         .flatten()
-                        .chain(turn.get("_pendingUserItem"))
+                        .chain(turn.get(KEY_PENDING_USER_ITEM))
                         .find(|item| item["type"] == "userMessage")
                 })
                 .and_then(|item| item["content"].as_array())
@@ -315,9 +317,10 @@ impl Antigravity {
             })
             .and_then(|c| c.turns.iter().find(|t| t["id"] == turn_id))
             .is_some_and(|turn| {
-                turn["_stopRequested"] != true
-                    && !turn["_promptError"].is_object()
-                    && turn["_pendingPrompts"].as_u64().unwrap_or(0) > 0
+                let tr = TurnRef::new(turn);
+                !tr.stop_requested()
+                    && !tr.prompt_error().is_some_and(Value::is_object)
+                    && tr.pending_prompts() > 0
             })
     }
 
@@ -649,7 +652,7 @@ impl Antigravity {
         }) else {
             return;
         };
-        let Some(turn) = c.turns.iter_mut().find(|t| t["id"] == turn_id) else {
+        let Some(turn) = c.turns.find_mut(|t| t["id"] == turn_id) else {
             return;
         };
         let Some(items) = turn["items"].as_array_mut() else {
@@ -1046,8 +1049,7 @@ impl Antigravity {
             let turn_is_active = c.active_turn_id.as_deref() == Some(turn_id);
             let turn = c
                 .turns
-                .iter_mut()
-                .find(|turn| turn["id"] == turn_id)
+                .find_mut(|turn| turn["id"] == turn_id)
                 .ok_or_else(|| failure("引导所属轮次已不存在，送达结果待核对"))?;
             let pending_steering = match mode {
                 SteeringConfirmMode::Direct { .. } => false,
@@ -1055,11 +1057,12 @@ impl Antigravity {
                 SteeringConfirmMode::PromptComplete {
                     allow_pending_if_superseded,
                 } => {
+                    let tr = TurnRef::new(turn);
                     allow_pending_if_superseded
                         && turn_is_active
-                        && turn["_stopRequested"] != true
-                        && !turn["_promptError"].is_object()
-                        && turn["_pendingPrompts"].as_u64().unwrap_or(0) > 1
+                        && !tr.stop_requested()
+                        && !tr.prompt_error().is_some_and(Value::is_object)
+                        && tr.pending_prompts() > 1
                 }
             };
             let confirm_by = match mode {
@@ -1116,10 +1119,8 @@ impl Antigravity {
                     items.push(item.clone());
                 }
             }
-            if turn["_sideBoundarySteeringId"].as_str() == Some(message.id.as_str())
-                && let Some(obj) = turn.as_object_mut()
-            {
-                obj.remove("_sideBoundarySteeringId");
+            if turn[KEY_SIDE_BOUNDARY_STEERING_ID].as_str() == Some(message.id.as_str()) {
+                TurnMut::new(turn).remove_field(KEY_SIDE_BOUNDARY_STEERING_ID);
             }
             c.remote_queue.confirm_sent(&message.id);
             if injected_side_boundary && let Some(side) = c.side.as_mut() {
@@ -1156,7 +1157,7 @@ impl Antigravity {
             let clean = super::turn_sync::sanitize_emitted_item(item);
             self.publish(json!({"method":"item/updated","params":{"threadId":id,"turnId":turn_id,"item":clean}}));
             if let Some(controller) = self.controller.get().and_then(Weak::upgrade) {
-                controller.engines.conversation_naming.accepted_existing(id, &message.payload,
+                controller.engines.conversation_naming().accepted_existing(id, &message.payload,
                     &json!({"ok":true,"threadId":id,"clientUserMessageId":message.id,"confirmed":true,"deliveryState":"accepted"}));
             }
         }
@@ -1201,10 +1202,8 @@ impl Antigravity {
                 // 明确送达失败（原生未受理）：释放该引导持有的在途分界占位，允许重试或后续消息补发分界；
                 // outcome_unknown 时可能已被原生落盘，保留占位防止重发双分界。
                 for turn in &mut c.turns {
-                    if turn["_sideBoundarySteeringId"].as_str() == Some(message_id)
-                        && let Some(obj) = turn.as_object_mut()
-                    {
-                        obj.remove("_sideBoundarySteeringId");
+                    if turn[KEY_SIDE_BOUNDARY_STEERING_ID].as_str() == Some(message_id) {
+                        TurnMut::new(turn).remove_field(KEY_SIDE_BOUNDARY_STEERING_ID);
                         released_boundary = true;
                     }
                 }

@@ -5,7 +5,7 @@ import { notice } from "../../ui/notice.js";
 import { setSelectOptions } from "../../ui/select.js";
 import { mutate, updateComposer } from "../../core/actions.js";
 import { getMainPaneRef, readMainSessionState } from "../../core/pane-registry.js";
-import { busy, connected, session, stopping } from "../../core/state.js";
+import { getBusy, getConnected, session, getStopping } from "../../core/state.js";
 import { api, operationErrorState } from "../api.js";
 import { draftKey, snapshotDraft, storeDraft } from "./drafts.js";
 import {
@@ -104,7 +104,7 @@ export function updateComposerPermissions() {
     ? (!readMainSessionState().creating && display?.nativeSettings?.permissionMode) || catalog?.defaultMode || "" : mode;
   control.dataset.permissionBackend = activeBackend();
   configurePermissionPopup(control, activeBackend());
-  if ((isClaude() || antigravity) && !catalog && connected && session?.capabilities?.sessionPermissions === true
+  if ((isClaude() || antigravity) && !catalog && getConnected() && session?.capabilities?.sessionPermissions === true
       && sessionInstanceEnabled(activeInstanceId())) void loadInstancePermissionCatalog(activeInstanceId());
   let supported = codex ? nativeDefaultsEnabled ? codexCreationDefaults()?.permissionModes || null : null
     : antigravity ? (!readMainSessionState().creating && Array.isArray(display?.permissionModes) && display.permissionModes.length ? display.permissionModes : null)
@@ -138,8 +138,8 @@ export function updateComposerPermissions() {
   control.setAttribute("aria-busy", String(saving));
   control.hidden = session?.capabilities?.sessionPermissions !== true;
   const waiting = isActiveThread(), queued = (display?.queuedMessages || []).length > 0;
-  control.disabled = !sessionInstanceEnabled(activeInstanceId()) || threadReadOnly() || !connected || busy
-    || stopping || !!pending || !!editingMessage || !!editingQueuedMessage || threadDeletionLocked()
+  control.disabled = !sessionInstanceEnabled(activeInstanceId()) || threadReadOnly() || !getConnected() || getBusy()
+    || getStopping() || !!pending || !!editingMessage || !!editingQueuedMessage || threadDeletionLocked()
     || saving || !readMainSessionState().creating && !readMainSessionState().selectedId;
   const label = nativeDefaultsEnabled && !mode ? "权限"
     : permissionLabel(activeBackend(), codex ? choice : effectiveMode, readMainSessionState().creating);

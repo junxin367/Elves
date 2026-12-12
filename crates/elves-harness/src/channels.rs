@@ -362,7 +362,7 @@ impl HarnessController {
         let revision = {
             let mut configuration = self
                 .tunnel
-                .channels
+                .channels()
                 .configuration
                 .write()
                 .unwrap_or_else(|e| e.into_inner());
@@ -380,20 +380,18 @@ impl HarnessController {
     }
 
     pub(super) fn publish_event(&self, event: Value) {
-        self.engines.conversation_naming.observe(&event);
-        self.tunnel.send_timing_tracker.observe(&event);
+        self.engines.conversation_naming().observe(&event);
+        self.tunnel.send_timing_tracker().observe(&event);
         let mut journal = self
             .tunnel
-            .channels
+            .channels()
             .journal
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let payload = journal.push(&self.tunnel.channels.epoch, event);
+        let payload = journal.push(&self.tunnel.channels().epoch, event);
         // Send under the same lock so all subscribers see one canonical order.
         // 无活跃订阅者时跳过向 broadcast::Sender 深拷贝事件负载。
-        if self.tunnel.events.receiver_count() > 0 {
-            let _ = self.tunnel.events.send((*payload).clone());
-        }
+        self.tunnel.broadcast_event(&payload);
     }
 }
 
@@ -402,9 +400,9 @@ pub(super) async fn discover(
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
     let device = authorized(&state, &headers).await?;
-    let (token, expires_at) = state.controller.tunnel.channels.issue(&device, false);
-    let (media_token, _) = state.controller.tunnel.channels.issue(&device, true);
-    let (revision, remote_secondary_enabled) = state.controller.tunnel.channels.configuration();
+    let (token, expires_at) = state.controller.tunnel.channels().issue(&device, false);
+    let (media_token, _) = state.controller.tunnel.channels().issue(&device, true);
+    let (revision, remote_secondary_enabled) = state.controller.tunnel.channels().configuration();
     // Elves 的 SharedWorker 同样只能使用本机 Harness，不能被网页/Android 的公网链路配置切走。
     let secondary_enabled = remote_secondary_enabled && !state.desktop;
     let origins = if state.desktop {
@@ -415,7 +413,7 @@ pub(super) async fn discover(
             .public_origin()
             .into_iter()
             .chain(if secondary_enabled {
-                state.controller.tunnel.channels.origins()
+                state.controller.tunnel.channels().origins()
             } else {
                 Vec::new()
             })
@@ -428,8 +426,8 @@ pub(super) async fn discover(
         .await
         .map_err(authorization_error)?;
     Ok(Json(
-        json!({"ok":true,"schemaVersion":1,"deviceId":device.id,"serverId":state.controller.tunnel.channels.epoch,
-        "primaryProvider":state.controller.tunnel.primary.provider(),"primaryOrigin":if state.desktop {None} else {state.controller.public_origin()},
+        json!({"ok":true,"schemaVersion":1,"deviceId":device.id,"serverId":state.controller.tunnel.channels().epoch,
+        "primaryProvider":state.controller.tunnel.primary().provider(),"primaryOrigin":if state.desktop {None} else {state.controller.public_origin()},
         "origins":origins,"token":token,"mediaToken":media_token,"expiresAtMs":expires_at,"sendActions":["send","create","setGoal"],"requestRoutingVersion":2,
         "revision":revision,"secondaryEnabled":secondary_enabled}),
     ))
@@ -444,11 +442,11 @@ pub(super) fn replay(controller: &HarnessController, uri: &Uri) -> Value {
     let (latest, reset, shared_entries) = {
         let journal = controller
             .tunnel
-            .channels
+            .channels()
             .journal
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        journal.replay_snapshot(epoch == controller.tunnel.channels.epoch, after)
+        journal.replay_snapshot(epoch == controller.tunnel.channels().epoch, after)
     };
     // 锁外再解包 `Arc<Value>` 构造返回 JSON，避免回放大事件时长时间持有 journal 互斥锁。
     let entries: Vec<Value> = shared_entries
@@ -456,7 +454,7 @@ pub(super) fn replay(controller: &HarnessController, uri: &Uri) -> Value {
         .map(Arc::unwrap_or_clone)
         .collect();
     // 声明支持客户端轻量应用层 ping/pong 探活（pingSupported），便于手机端切网或半开静默时快速验活且不误杀旧服务端。
-    json!({"method":"remote/streamReady","channelEpoch":controller.tunnel.channels.epoch,
+    json!({"method":"remote/streamReady","channelEpoch":controller.tunnel.channels().epoch,
         "cursor":if reset { latest } else { after.unwrap() },"reset":reset,
         "events":entries,"latest":latest,"pingSupported":true})
 }

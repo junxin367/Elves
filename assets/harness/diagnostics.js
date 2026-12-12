@@ -46,7 +46,7 @@ const knownMimes = new Set(["application/json", "application/javascript", "appli
 const staticPaths = new Set(["/", "/app-resources.json", "/app.js", "/channels.js", "/diagnostics.js",
   "/attachments.js", "/platform.js", "/pwa.js", "/sw.js", "/events-client.js", "/events-worker.js",
   "/session-tools.js", "/session-menu.js", "/markdown.js", "/markdown-renderer.js", "/recovery-store.js",
-  "/message-actions.js", "/style.css", "/manifest.webmanifest", "/vendor/marked.esm.js",
+  "/features/messages/message-actions.js", "/style.css", "/manifest.webmanifest", "/vendor/marked.esm.js",
   "/vendor/dompurify.esm.js", "/vendor/mermaid.esm.js"]);
 let supported = null;
 let sequence = 0;

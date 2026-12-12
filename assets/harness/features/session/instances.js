@@ -2,7 +2,7 @@
 
 import { notice } from "../../ui/notice.js";
 import { readMainSessionState } from "../../core/pane-registry.js";
-import { session, sidebar } from "../../core/state.js";
+import { session, getSidebar } from "../../core/state.js";
 import { appearance } from "../appearance/theme.js";
 import { creationInstanceId } from "../composer/creation-state.js";
 import { conversationBackend } from "./capabilities.js";
@@ -18,9 +18,9 @@ export let sessionTypes = [
 ];
 export function setSessionTypes(value) { return sessionTypes = value; }
 function sidebarSummaryForId(id) {
-  if (!id || !sidebar) return null;
-  return [...(sidebar.recent || []), ...(sidebar.pinnedThreads || []),
-    ...(sidebar.projects || []).flatMap(project => project.threads || [])].find(item => item.id === id) || null;
+  if (!id || !getSidebar()) return null;
+  return [...(getSidebar().recent || []), ...(getSidebar().pinnedThreads || []),
+    ...(getSidebar().projects || []).flatMap(project => project.threads || [])].find(item => item.id === id) || null;
 }
 export function availableSessionInstances() {
   if (sessionInstances.length) return sessionInstances;

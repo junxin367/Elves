@@ -1,5 +1,5 @@
 use fs2::FileExt;
-use rusqlite::{Connection, OpenFlags, Transaction, params_from_iter, types::Value as SqlValue};
+use rusqlite::{Connection, Transaction, params_from_iter, types::Value as SqlValue};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
@@ -2460,7 +2460,7 @@ fn sqlite_provider_ids(path: &Path) -> anyhow::Result<Vec<String>> {
     if !path.exists() {
         return Ok(Vec::new());
     }
-    let db = Connection::open(path)?;
+    let db = crate::storage::open_readonly_sqlite(path)?;
     let columns = table_columns(&db, "threads")?;
     if !columns.contains("model_provider") {
         return Ok(Vec::new());
@@ -2506,7 +2506,7 @@ fn db_candidate(
     if !path.exists() {
         return Ok(None);
     }
-    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let db = crate::storage::open_readonly_sqlite(path)?;
     let columns = table_columns(&db, "threads")?;
     if columns.is_empty() {
         return Ok(None);
@@ -2595,7 +2595,7 @@ fn count_sqlite_updates(
     let Some(active_db) = active_db else {
         return Ok(SqliteUpdateCounts::default());
     };
-    let db = Connection::open_with_flags(&active_db.path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let db = crate::storage::open_readonly_sqlite(&active_db.path)?;
     let mut counts = SqliteUpdateCounts::default();
     for thread_id in changes
         .iter()
@@ -2644,7 +2644,7 @@ fn apply_sqlite_update(
     let Some(active_db) = active_db else {
         return Ok(SqliteUpdateCounts::default());
     };
-    let mut db = Connection::open(&active_db.path)?;
+    let mut db = crate::storage::open_readwrite_sqlite(&active_db.path)?;
     let column_info = table_column_info(&db, "threads")?;
     let tx = db.transaction()?;
     let mut counts = SqliteUpdateCounts::default();
@@ -2723,7 +2723,7 @@ fn validate_insert_schema(
     if !changes.iter().any(|change| change.index_record.is_some()) {
         return Ok(());
     }
-    let db = Connection::open_with_flags(&active_db.path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let db = crate::storage::open_readonly_sqlite(&active_db.path)?;
     let column_info = table_column_info(&db, "threads")?;
     let known = known_index_columns();
     for column in column_info {

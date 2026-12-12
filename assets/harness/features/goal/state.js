@@ -4,7 +4,7 @@ import { $ } from "../../ui/dom.js";
 import { notice } from "../../ui/notice.js";
 import { formatDuration, formatExactTokenCount, formatTokenCount } from "../../format.js";
 import { getMainPaneComposer, isWorkspaceVisible, readMainSessionState } from "../../core/pane-registry.js";
-import { connected, pageLeaving, session } from "../../core/state.js";
+import { getConnected, getPageLeaving, session } from "../../core/state.js";
 import { SLASH_COMMAND_ALIASES, scoreSlashCandidate } from "../composer/composer-rules.js";
 import { backendConnected, isAntigravity } from "../session/capabilities.js";
 
@@ -115,7 +115,7 @@ export function stopGoalLiveTimerFor(root) {
   syncGoalLiveTimer();
 }
 function goalTimerOnline(target = null) {
-  return typeof backendConnected === "function" ? backendConnected(target) : connected;
+  return typeof backendConnected === "function" ? backendConnected(target) : getConnected();
 }
 function clearGoalLiveInterval() {
   clearInterval(goalLiveTimer);
@@ -130,7 +130,7 @@ export function unregisterGoalLiveTimer(root) {
   stopGoalLiveTimerFor(root);
 }
 export function syncGoalLiveTimer() {
-  if (!session || pageLeaving || document.hidden
+  if (!session || getPageLeaving() || document.hidden
       || (typeof isWorkspaceVisible === "function" && !isWorkspaceVisible())) {
     clearGoalLiveInterval();
     return;

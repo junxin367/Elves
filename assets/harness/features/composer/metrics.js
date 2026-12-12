@@ -8,7 +8,7 @@ import {
   formatDuration, formatDurationMs, formatExactTokenCount, formatTokenCount
 } from "../../format.js";
 import { getMainConversationPane, getMainPaneRef, readMainSessionState } from "../../core/pane-registry.js";
-import { connected, nativeConnectionVersion, pageLeaving, session } from "../../core/state.js";
+import { getConnected, getNativeConnectionVersion, getPageLeaving, session } from "../../core/state.js";
 import { compactionLocked } from "../conversation/compaction.js";
 import { activeBackend, isActiveThread, privateInputScope } from "../session/capabilities.js";
 import { activeInstanceId } from "../session/instances.js";
@@ -269,14 +269,14 @@ export function composerMetricNumber(state, key, value, format = String) {
 export function composerMetricsContext() {
   const owner = privateInputScope(session), instanceId = activeInstanceId();
   if (!owner || !instanceId || readMainSessionState().creating || !readMainSessionState().selectedId || readMainSessionState().thread?.id !== readMainSessionState().selectedId
-      || readMainSessionState().thread.viewKind === "subagent" || readMainSessionState().thread.sideThreadClosed || pageLeaving || document.hidden
+      || readMainSessionState().thread.viewKind === "subagent" || readMainSessionState().thread.sideThreadClosed || getPageLeaving() || document.hidden
       || session?.capabilities?.sessionMetrics !== true) return null;
   const backend = activeBackend();
   // 侧边只承认对应实例的独立统计源；Antigravity 侧边沿用 `antigravity-acp`，Codex 侧边使用 `codex-side`。
   const source = backend === "claude" ? "claude-native"
     : backend === "antigravity" ? "antigravity-acp"
     : (readMainSessionState().thread.viewKind === "side" || readMainSessionState().thread.serviceSide === true ? "codex-side" : "codex-rollout");
-  return { key: JSON.stringify([owner, instanceId, readMainSessionState().selectedId, source, readMainSessionState().selectionVersion, nativeConnectionVersion]),
+  return { key: JSON.stringify([owner, instanceId, readMainSessionState().selectedId, source, readMainSessionState().selectionVersion, getNativeConnectionVersion()]),
     source, payload: { threadId: readMainSessionState().selectedId, instanceId, backend } };
 }
 export function resetComposerMetrics() {
@@ -710,19 +710,19 @@ export function renderComposerMetrics() {
   });
   composerTooltips?.update?.(node, description, content);
   fitComposerMetrics();
-  if (connected && !document.hidden && !pageLeaving && node.isConnected
+  if (getConnected() && !document.hidden && !getPageLeaving() && node.isConnected
       && turnDuration?.live && composerTooltips?.isOpen?.(node)) {
     // 仅在弹窗展开且本轮运行中时本地每秒刷新“本轮耗时”，不发起额外统计请求。
     const nextTickMs = Math.max(50, 1000 - (turnDuration.durationMs % 1000) + 1);
     state.durationTimer = setTimeout(() => {
-      if (connected && composerMetricsState === state && composerMetricsContext()?.key === state.key
+      if (getConnected() && composerMetricsState === state && composerMetricsContext()?.key === state.key
           && node.isConnected && composerTooltips?.isOpen?.(node))
         renderComposerMetrics();
     }, nextTickMs);
   }
-  if (connected && cache?.nextUpdateMs) {
+  if (getConnected() && cache?.nextUpdateMs) {
     state.cacheTimer = setTimeout(() => {
-      if (connected && composerMetricsState === state && composerMetricsContext()?.key === state.key && node.isConnected)
+      if (getConnected() && composerMetricsState === state && composerMetricsContext()?.key === state.key && node.isConnected)
         renderComposerMetrics();
     }, cache.nextUpdateMs);
   }

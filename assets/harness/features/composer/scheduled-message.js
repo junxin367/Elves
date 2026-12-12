@@ -15,7 +15,7 @@ import {
   canMainPaneTakeFocus, getConversationPanesForThread, getMainConversationPane, getMainPaneAttachments, getMainPaneRef,
   readMainComposerState, readMainSessionState
 } from "../../core/pane-registry.js";
-import { busy, connected, nativeConnectionVersion, pageLeaving, session, stopping } from "../../core/state.js";
+import { getBusy, getConnected, getNativeConnectionVersion, getPageLeaving, session, getStopping } from "../../core/state.js";
 import { recoveryStore } from "../../core/stores.js";
 import { randomId } from "../../core/util.js";
 import { api, receiptResultState } from "../api.js";
@@ -48,15 +48,15 @@ const renderedByRoot = new WeakMap(), noScheduledMessages = [];
 // 输入区上下文从上到下固定为普通队列、定时消息、目标，视觉上从底部向上即目标、定时消息、队列。
 const statusLabels = { running: "发送中", error: "发送失败", unknown: "结果待确认" };
 function scheduledScope() {
-  return JSON.stringify([privateInputScope(session), nativeConnectionVersion, readMainSessionState().selectedId, readMainSessionState().selectionVersion]);
+  return JSON.stringify([privateInputScope(session), getNativeConnectionVersion(), readMainSessionState().selectedId, readMainSessionState().selectionVersion]);
 }
 function editingSupported() { return session?.capabilities?.scheduledMessageWithdrawal === true; }
 function editBlock(message) {
   if (!editingSupported()) return "当前服务版本不支持编辑定时消息";
-  if (!connected || threadReadOnly()) return "当前会话不可编辑";
+  if (!getConnected() || threadReadOnly()) return "当前会话不可编辑";
   if (!message || message.threadId !== readMainSessionState().selectedId) return "定时消息已被删除或已发送";
   if (message.canEdit !== true) return message.editDisabledReason || "定时消息已进入发送流程，无法编辑";
-  if (busy || stopping || pending || getMainPaneAttachments()?.isLoading?.() === true) return "请等待当前操作完成后再取回";
+  if (getBusy() || getStopping() || pending || getMainPaneAttachments()?.isLoading?.() === true) return "请等待当前操作完成后再取回";
   if (editingMessage || editingQueuedMessage) return "请先完成当前消息编辑";
   return "";
 }
@@ -69,6 +69,7 @@ export function scheduledMessagesSupported() {
 // ARCH-003 / UI-010 单源门禁：主会话定时发送的打开弹窗与确认时间优先直接复用 composer.js::buildMainComposerGuardSnapshot，
 // 并统一经 core/action-guards.js 的 canScheduleMessage 判定（含 deleting、instanceEnabled、activity?.busy/stopping 与完整只读态），
 // 确保在「删除锁定 / 实例停用 / 额度受限 + 存在排队消息 / 队列暂停 / 正在运行」等场景下与 + 菜单、发送控制器保持 100% 一致；
+// 【向后兼容过渡（计划退役：v0.3.0 或 2026-06-30 前随局部 mock 测试收口至真实 core/action-guards.js 后移除，已在架构优化方向索引退役清理台账登记）】
 // 保留 typeof 探测作为局部 mock 或未注入 core/action-guards.js 时的防御性降级兜底。
 function buildMainScheduleGuardSnapshot(overrides = {}) {
   if (typeof buildMainComposerGuardSnapshot === "function") {
@@ -113,7 +114,7 @@ function buildMainScheduleGuardSnapshot(overrides = {}) {
     thread,
     threadId: selectedId || null,
     supportsScheduled: scheduledMessagesSupported(),
-    connected: Boolean(connected),
+    connected: Boolean(getConnected()),
     instanceEnabled,
     deleting,
     readOnly: Boolean(threadReadOnly(selectedId)),
@@ -126,8 +127,8 @@ function buildMainScheduleGuardSnapshot(overrides = {}) {
     editingQueued: Boolean(editingQueued),
     editingQueuedLoading: Boolean(editingQueued?.state === "starting" || editingQueued?.hydrating),
     // 回归防护（P2-5）：兜底分支与 composer.js 对齐，补齐 composerState.sending / composerState.stopping。
-    busySending: Boolean(composerState?.sending || busy || activity?.busy),
-    busyStopping: Boolean(composerState?.stopping || stopping || activity?.stopping),
+    busySending: Boolean(composerState?.sending || getBusy() || activity?.busy),
+    busyStopping: Boolean(composerState?.stopping || getStopping() || activity?.stopping),
     pendingReceipt: Boolean(pending),
     attachmentsLoading: getMainPaneAttachments()?.isLoading?.() === true
   };
@@ -141,7 +142,7 @@ export function evaluateMainScheduleGuard(overrides = {}) {
   if (typeof actionGuards.canScheduleMessage === "function") {
     return actionGuards.canScheduleMessage(snapshot);
   }
-  // 局部 mock 或未注入 core/action-guards.js 时的防御性降级兜底（规则与 core/action-guards.js 保持一致）。
+  // 【向后兼容过渡（计划退役：v0.3.0 或 2026-06-30 前）】局部 mock 或未注入 core/action-guards.js 时的防御性降级兜底（规则与 core/action-guards.js 保持一致）。
   if (!snapshot.supportsScheduled) {
     return { allowed: false, code: "scheduled_unsupported", reason: "当前服务暂不支持定时发送" };
   }
@@ -339,7 +340,7 @@ export async function openScheduledMessageEditor(message) {
   try {
     // 用户要求撤回到统一编辑框：先读取并可靠备份完整数据，再原子撤回；不再打开内容编辑弹窗。
     const original = await api("/api/read/scheduledMessage", payload);
-    if (scope !== scheduledScope() || !connected || threadReadOnly() || editingMessage || editingQueuedMessage) return;
+    if (scope !== scheduledScope() || !getConnected() || threadReadOnly() || editingMessage || editingQueuedMessage) return;
     if (!validScheduledWithdrawal(payload, original)) throw new Error("定时消息原数据不完整，尚未撤回");
     rememberDraft();
     await mutate("withdrawScheduledMessage", payload, { reliable: true, recoveryData: original, recoveryDraft: before });
@@ -476,7 +477,7 @@ export async function submitScheduledMessage(payload) {
 }
 
 export async function cancelScheduledMessage(message) {
-  if (!message?.id || !message.threadId || !connected || threadReadOnly(message.threadId)) return;
+  if (!message?.id || !message.threadId || !getConnected() || threadReadOnly(message.threadId)) return;
   try {
     const receipt = await api("/api/action/cancelScheduledMessage", {
       threadId: message.threadId, messageId: message.id
@@ -502,7 +503,7 @@ export async function reloadScheduledMessages(threadId = readMainSessionState().
     retireScheduledMessageRead();
     scheduledMessages = []; scheduledLoadedThread = null; renderScheduledMessages(); return;
   }
-  if (document.hidden || pageLeaving || !connected || threadId !== readMainSessionState().selectedId || !scheduledMessagesSupported()) return;
+  if (document.hidden || getPageLeaving() || !getConnected() || threadId !== readMainSessionState().selectedId || !scheduledMessagesSupported()) return;
   const scope = scheduledScope();
   // 同一轮前台恢复、选中会话和连接探测只补读一次；真实变更或写回执仍需要比在途快照更新的列表。
   if (scheduledRequest?.scope === scope) {
@@ -514,7 +515,7 @@ export async function reloadScheduledMessages(threadId = readMainSessionState().
   const request = { scope, controller: new AbortController(), again: false, promise: null };
   scheduledReadScope = scope;
   scheduledRequest = request;
-  const current = () => scheduledRequest === request && !document.hidden && !pageLeaving && scope === scheduledScope();
+  const current = () => scheduledRequest === request && !document.hidden && !getPageLeaving() && scope === scheduledScope();
   request.promise = (async () => {
     try {
       do {
@@ -557,11 +558,11 @@ export function renderScheduledMessages(rootOverride = null) {
   if (scheduledDialog?.open && dialogScope !== scheduledScope()) scheduledDialog.close();
   const current = scheduledLoadedThread === readMainSessionState().selectedId && scheduledLoadedScope === scheduledScope()
     ? scheduledMessages : noScheduledMessages;
-  const readOnly = threadReadOnly(), locked = !!(busy || stopping || pending || editingMessage || editingQueuedMessage
+  const readOnly = threadReadOnly(), locked = !!(getBusy() || getStopping() || pending || editingMessage || editingQueuedMessage
     || getMainPaneAttachments()?.isLoading?.() === true), previous = renderedByRoot.get(root);
   const scope = scheduledScope();
   const signature = JSON.stringify([
-    scope, readMainSessionState().selectedId, connected, readOnly, locked,
+    scope, readMainSessionState().selectedId, getConnected(), readOnly, locked,
     current.map(message => [
       message.id || "", message.status || "scheduled", message.sendAtMs ?? null,
       message.prompt || "", message.quoteCount || 0, message.lastError || "", message.canCancel !== false, editBlock(message) || ""
@@ -586,7 +587,7 @@ export function renderScheduledMessages(rootOverride = null) {
     }
     return;
   }
-  renderedByRoot.set(root, { current, selectedId: readMainSessionState().selectedId, connected, readOnly, locked, signature });
+  renderedByRoot.set(root, { current, selectedId: readMainSessionState().selectedId, connected: getConnected(), readOnly, locked, signature });
   root.hidden = !current.length;
   const openMenuId = activePopup?.trigger?.dataset.scheduledMessageMenu || "";
   const activeIds = new Set(current.map(message => message.id || ""));
@@ -662,7 +663,7 @@ export function renderScheduledMessages(rootOverride = null) {
     entry.row.dataset.messageId = key;
     entry.row.dataset.status = message.status || "scheduled";
     entry.menu.dataset.scheduledMessageMenu = key;
-    entry.menu.disabled = !connected || readOnly;
+    entry.menu.disabled = !getConnected() || readOnly;
     entry.menu.menuOptions = buildMenuOptions(entry, message, blocked);
     if (activePopup?.trigger === entry.menu && typeof renderPopup === "function") renderPopup({ skipUnchanged: true });
     desired.push(entry.row);

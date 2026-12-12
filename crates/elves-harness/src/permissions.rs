@@ -501,7 +501,7 @@ pub(super) async fn save_settings_file(
         authorization
             .controller
             .engines
-            .shared_settings
+            .shared_settings()
             .instance_settings_changed(&authorization.controller, &target.instance_id, changes);
         return Ok(());
     };
@@ -577,7 +577,7 @@ pub(super) async fn save_settings_file(
     authorization
         .controller
         .engines
-        .shared_settings
+        .shared_settings()
         .instance_settings_changed(&authorization.controller, &target.instance_id, changes);
     Ok(())
 }
@@ -694,10 +694,11 @@ fn updated_config(backend: &str, text: &str, settings: &Value) -> Result<String,
         }
         // 只替换默认模式，必须保留原生 allow / ask / deny、Hooks、MCP 和其他设置。
         let mut output = serde_json::to_string_pretty(&document).unwrap();
-        if text.contains("\r\n") {
+        let has_crlf = text.as_bytes().windows(2).any(|w| w == b"\r\n");
+        if has_crlf {
             output = output.replace('\n', "\r\n");
         }
-        output.push_str(if text.contains("\r\n") { "\r\n" } else { "\n" });
+        output.push_str(if has_crlf { "\r\n" } else { "\n" });
         Ok(output)
     }
 }
@@ -767,7 +768,7 @@ async fn settings_inner(
             state
                 .controller
                 .engines
-                .shared_settings
+                .shared_settings()
                 .instance_settings_changed(&state.controller, instance, &payload["settings"]);
         }
         let (mode, revision) = super::instance_settings::antigravity_permission_view(
@@ -778,8 +779,11 @@ async fn settings_inner(
             .check()
             .await
             .map_err(super::authorization_error)?;
-        let (settings_epoch, instance_revision) =
-            state.controller.engines.shared_settings.instance_version();
+        let (settings_epoch, instance_revision) = state
+            .controller
+            .engines
+            .shared_settings()
+            .instance_version();
         return Ok(json!({
             "ok": true,
             "instanceId": instance,
@@ -832,8 +836,11 @@ async fn settings_inner(
         .check()
         .await
         .map_err(super::authorization_error)?;
-    let (settings_epoch, instance_revision) =
-        state.controller.engines.shared_settings.instance_version();
+    let (settings_epoch, instance_revision) = state
+        .controller
+        .engines
+        .shared_settings()
+        .instance_version();
     Ok(json!({
         "ok":true, "instanceId":instance, "backend":target.backend,
         "settingsEpoch":settings_epoch,"instanceRevision":instance_revision,
@@ -885,7 +892,11 @@ fn updated_claude_recap(text: &str, enabled: bool) -> Result<String, ApiError> {
     // 用户要求开关控制原生回顾生成；只修改所选实例的 Session recap 配置，保留权限、模型及其他设置。
     document["awaySummaryEnabled"] = json!(enabled);
     let mut output = serde_json::to_string_pretty(&document).unwrap();
-    let ending = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let ending = if text.as_bytes().windows(2).any(|w| w == b"\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
     if ending == "\r\n" {
         output = output.replace('\n', ending);
     }
@@ -1613,12 +1624,10 @@ sandbox_mode = \"workspace-write\" # 沙盒说明\nmodel = \"fixture\"\n\n\
         let guard_a = config_write_lock_for(scope_a).await;
 
         // 不同实例作用域的写锁与读锁必须立即获得，不得被慢 WSL 实例阻塞。
-        let guard_b = tokio::time::timeout(
-            Duration::from_millis(200),
-            config_write_lock_for(scope_b),
-        )
-        .await
-        .expect("不同实例作用域写锁不应互相阻塞");
+        let guard_b =
+            tokio::time::timeout(Duration::from_millis(200), config_write_lock_for(scope_b))
+                .await
+                .expect("不同实例作用域写锁不应互相阻塞");
         drop(guard_b);
 
         // 同一实例作用域在写锁持有期间，后续写锁必须排队等待。

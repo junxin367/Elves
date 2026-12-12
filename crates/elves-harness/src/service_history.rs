@@ -380,11 +380,14 @@ fn trailing_antigravity_error(turn: &Value) -> Option<Value> {
 /// 仅在会话空闲且末轮已退出流式态时返回 `lastTurnOutcome`，用于左侧列表与侧边标签红三角（执行失败/触发流量限制）持久化及优先事项异常保护（标题区已按 UI-001 去除状态图标）；
 /// 新一轮开始、活动态或未知终态返回 `Null`；服务重启或用户取消产生的 `interrupted` 轮保留中断语义，不因提示性 `error` 强挂红三角。
 /// 同时识别 Antigravity 末轮由 ACP 错误帧拆出的尾部 `{"type":"error","source":"antigravity"}` 项，避免会话列表误标为“已完成”。
-pub(crate) fn latest_turn_outcome(turns: &[Value], active: bool) -> Value {
+pub(crate) fn latest_turn_outcome<T: std::borrow::Borrow<Value>>(
+    turns: &[T],
+    active: bool,
+) -> Value {
     if active {
         return Value::Null;
     }
-    let Some(turn) = turns.last() else {
+    let Some(turn) = turns.last().map(std::borrow::Borrow::borrow) else {
         return Value::Null;
     };
     let turn_ref = TurnRef::new(turn);
@@ -500,7 +503,7 @@ pub(crate) fn project_message_timestamps(turn: &mut Value) {
     // 用户要求 Codex、Claude 与 Antigravity 的消息操作栏统一显示真实时间；
     // 只使用原生消息/轮次时间，绝不用页面渲染或回放时刻补造时间。
     // 同时须避免对仍在流式输出（inProgress/pending/active/running）的 agentMessage 提前投影 sentAtMs，
-    // 否则前端 message-actions.js 在未可复制前会提前渲染出仅含时间的残缺操作栏。
+    // 否则前端 features/messages/message-actions.js 在未可复制前会提前渲染出仅含时间的残缺操作栏。
     for item in items {
         let item_ref = ItemRef::new(item);
         let item_type = item_ref.kind();

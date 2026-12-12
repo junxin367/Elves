@@ -11,20 +11,20 @@ use crate::codex_service::{attached_parent_id, normalize_session_response, norma
 // 40 只限制一次引擎读取的条数；执行中的轮次必须读取全部分页，不能因此隐藏“继续”等开头输入。
 const HISTORY_ITEM_PAGE_LIMIT: usize = 40;
 
-struct HistoryItems {
+pub(super) struct HistoryItems {
     items: Vec<Value>,
     next_cursor: Option<String>,
     newest_snapshot_item_id: Option<String>,
 }
 
 impl HistoryItems {
-    fn pagination(&self) -> Value {
+    pub(super) fn pagination(&self) -> Value {
         json!({"nextCursor":self.next_cursor,"hasMore":self.next_cursor.is_some(),
             "complete":self.next_cursor.is_none(),"pageComplete":true,"direction":"older","order":"asc",
             "pageLimit":HISTORY_ITEM_PAGE_LIMIT,"newestSnapshotItemId":self.newest_snapshot_item_id})
     }
 
-    fn apply_to(self, turn: &mut Value) {
+    pub(super) fn apply_to(self, turn: &mut Value) {
         let complete = self.next_cursor.is_none();
         turn["items"] = json!(self.items);
         // 网页直接读取每轮字段；不能只填写 itemsPaginationByTurnId，否则“加载更早”没有可用游标。
@@ -66,7 +66,7 @@ impl HistoryItems {
     }
 }
 
-fn history_cursor<'a>(value: &'a Value, label: &str) -> anyhow::Result<Option<&'a str>> {
+pub(super) fn history_cursor<'a>(value: &'a Value, label: &str) -> anyhow::Result<Option<&'a str>> {
     if value.is_null() {
         return Ok(None);
     }
@@ -1002,7 +1002,7 @@ impl CodexHarness {
         })
     }
 
-    async fn history_turn_items(
+    pub(super) async fn history_turn_items(
         &self,
         id: &str,
         turn_id: &str,
@@ -1177,7 +1177,7 @@ impl CodexHarness {
                     && let Some(controller) =
                         self.controller.get().and_then(std::sync::Weak::upgrade)
                 {
-                    controller.engines.conversation_naming.accepted(
+                    controller.engines.conversation_naming().accepted(
                         "send",
                         &message.payload,
                         &result,
@@ -1296,7 +1296,7 @@ impl CodexHarness {
                                 && !message_owned.compact
                                 && let Some(controller) = harness.controller.get().and_then(std::sync::Weak::upgrade)
                             {
-                                controller.engines.conversation_naming.accepted(
+                                controller.engines.conversation_naming().accepted(
                                     "send",
                                     &message_owned.payload,
                                     &result_owned,

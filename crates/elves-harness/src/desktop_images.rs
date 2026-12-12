@@ -347,11 +347,8 @@ async fn response_for_owner_hash(
             state
                 .controller
                 .workspace
-                .image_preview_slots
-                .clone()
-                .acquire_owned()
-                .await
-                .map_err(|_| ApiError::new(503, "图片预览暂不可用"))?,
+                .acquire_image_preview_slot()
+                .await?,
         )
     } else {
         None
@@ -370,22 +367,13 @@ async fn response_for_owner_hash(
         // 用户要求彻底消除切换实例与重绘时的缩略图重编码与闪缩：接入 PreviewCache 按文件版本缓存派生图。
         let preview = if thumbnail {
             let key = thumb_cache_key(&path, size, &metadata);
-            let cached = controller
-                .workspace
-                .image_previews
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .get(&key);
-            if let Some(hit) = cached {
+            if let Some(hit) = controller.workspace.lookup_image_preview(&key) {
                 hit
             } else {
                 let generated = super::image_preview::file_thumbnail(&file, format, size);
                 controller
                     .workspace
-                    .image_previews
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .insert(key, generated.clone());
+                    .store_image_preview(key, generated.clone());
                 generated
             }
         } else {

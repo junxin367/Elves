@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 
+use elves_protocol_types::{ItemRef, internal_keys::*};
 use serde_json::{Value, json};
 
 const LAUNCH: &str = "Tool is running as a background task with task id: ";
@@ -111,9 +112,11 @@ fn item_task_id(item: &Value) -> Option<&str> {
         .as_str()
         .or_else(|| match item["type"].as_str()? {
             "commandExecution" => launch_id(item["aggregatedOutput"].as_str()?),
-            "dynamicToolCall" if item["tool"] == "schedule" => {
-                launch_id(item["result"]["text"].as_str()?)
-            }
+            "dynamicToolCall" if item["tool"] == "schedule" => launch_id(
+                item["result"]["text"]
+                    .as_str()
+                    .or_else(|| super::projection::single_text_content_item(item))?,
+            ),
             _ => None,
         })
 }
@@ -140,7 +143,7 @@ pub(super) fn has_pending_wait(turn: &Value, session: &str, now: u64) -> bool {
         return false;
     }
     // 计时器/并行命令在 ACP 卡片上可能没有 ID；经同一原生输入轮核对的独立回执也须保护。
-    let evidence = turn["_agyNativeWaits"]
+    let evidence = turn[KEY_AGY_NATIVE_WAITS]
         .as_array()
         .map(Vec::as_slice)
         .unwrap_or_default();
@@ -168,7 +171,8 @@ pub(super) fn has_pending_wait(turn: &Value, session: &str, now: u64) -> bool {
             Some("commandExecution") => owned,
             Some("dynamicToolCall") if item["tool"] == "schedule" => {
                 // ACP 确认登记但可能省略任务 ID；仅保护到原生定时长度加一次收尾宽限，不把到点当成已触发。
-                if !owned && (item_task_id(item).is_some() || item["_agyTimerAccepted"] != true) {
+                if !owned && (item_task_id(item).is_some() || item[KEY_AGY_TIMER_ACCEPTED] != true)
+                {
                     return false;
                 }
                 timer_deadline(item).is_some_and(|end| now <= end)
@@ -177,9 +181,9 @@ pub(super) fn has_pending_wait(turn: &Value, session: &str, now: u64) -> bool {
                 item["source"] == "antigravity"
                     && item["tool"] == "spawn_agent"
                     && item["displayStatus"] == "active"
-                    && item["_agySubagentNativeId"]
-                        .as_str()
-                        .map_or(item["_agySpawnAccepted"] == true, |id| {
+                    && ItemRef::new(item)
+                        .agy_subagent_native_id()
+                        .map_or(ItemRef::new(item).agy_spawn_accepted(), |id| {
                             id != session && super::subagents::valid_segment(id)
                         })
             }
@@ -259,13 +263,17 @@ impl TaskNotices {
                 };
                 wait["untilMs"] = json!(until);
             }
-            turn.as_object_mut()
-                .unwrap()
-                .entry("_agyNativeWaits")
-                .or_insert_with(|| json!([]))
-                .as_array_mut()
-                .unwrap()
-                .push(wait);
+            if let Some(turn_obj) = turn.as_object_mut() {
+                let waits = turn_obj
+                    .entry(KEY_AGY_NATIVE_WAITS)
+                    .or_insert_with(|| json!([]));
+                if !waits.is_array() {
+                    *waits = json!([]);
+                }
+                if let Some(arr) = waits.as_array_mut() {
+                    arr.push(wait);
+                }
+            }
         }
     }
 
@@ -618,10 +626,12 @@ fn same_timer(a: &Value, b: &Value) -> bool {
 
 // ACP 的 schedule 完成帧可能省略 rawOutput。只在同一原生输入轮内、两端参数均唯一时绑定任务；
 // 同文并行、继承轮次或同一转录轮可能匹配多个受管轮时，只保留独立记录，不改写聊天归属。
-fn sync_wait_evidence(saved: &mut [Value], parsed: &[Value]) {
-    if !saved.iter().any(|t| t.get("_agyNativeWaits").is_some())
+fn sync_wait_evidence<T: crate::turn_cache::TurnMut>(saved: &mut [T], parsed: &[Value]) {
+    if !saved
+        .iter()
+        .any(|t| t.as_value().get(KEY_AGY_NATIVE_WAITS).is_some())
         && !parsed.iter().any(|t| {
-            t.get("_agyNativeWaits").is_some()
+            t.get(KEY_AGY_NATIVE_WAITS).is_some()
                 || t["items"]
                     .as_array()
                     .is_some_and(|a| a.iter().any(is_timer))
@@ -630,7 +640,8 @@ fn sync_wait_evidence(saved: &mut [Value], parsed: &[Value]) {
         return;
     }
     let mut bindings: HashMap<usize, Vec<usize>> = HashMap::new();
-    for (t, turn) in saved.iter().enumerate() {
+    for (t, turn_slot) in saved.iter().enumerate() {
+        let turn = turn_slot.as_value();
         if !super::is_inherited_turn(turn)
             && let Some(n) = super::match_saved_turn_by_content(turn, parsed)
         {
@@ -639,9 +650,10 @@ fn sync_wait_evidence(saved: &mut [Value], parsed: &[Value]) {
     }
     for (n, targets) in bindings {
         let [t] = targets.as_slice() else { continue };
-        if let Some(waits) = parsed[n]["_agyNativeWaits"].as_array() {
+        if let Some(waits) = parsed[n][KEY_AGY_NATIVE_WAITS].as_array() {
             // 截断、缺行、滞后快照都不是终态。只合并同轮同任务的正面证据，已结算不能重新变为等待。
-            let mut known: std::collections::BTreeMap<String, Value> = saved[*t]["_agyNativeWaits"]
+            let mut known: std::collections::BTreeMap<String, Value> = saved[*t].as_value()
+                [KEY_AGY_NATIVE_WAITS]
                 .as_array()
                 .into_iter()
                 .flatten()
@@ -654,12 +666,21 @@ fn sync_wait_evidence(saved: &mut [Value], parsed: &[Value]) {
                     known.insert(id.to_owned(), wait.clone());
                 }
             }
-            saved[*t]["_agyNativeWaits"] = Value::Array(known.into_values().collect());
+            let next_waits = Value::Array(known.into_values().collect());
+            if saved[*t].as_value()[KEY_AGY_NATIVE_WAITS] != next_waits {
+                saved[*t].as_value_mut()[KEY_AGY_NATIVE_WAITS] = next_waits;
+            }
         }
-        let (Some(src), Some(dst)) = (
-            parsed[n]["items"].as_array(),
-            saved[*t]["items"].as_array_mut(),
-        ) else {
+        let Some(src) = parsed[n]["items"].as_array() else {
+            continue;
+        };
+        let has_native_timers = src
+            .iter()
+            .any(|i| is_timer(i) && i["backgroundTaskId"].is_string());
+        if !has_native_timers {
+            continue;
+        }
+        let Some(dst) = saved[*t].as_value_mut()["items"].as_array_mut() else {
             continue;
         };
         for native in src
@@ -684,7 +705,7 @@ fn sync_wait_evidence(saved: &mut [Value], parsed: &[Value]) {
 
 fn owner_id(item: &Value) -> Option<&str> {
     if item["type"] == "collabAgentToolCall" && item["source"] == "antigravity" {
-        item["_agySubagentNativeId"].as_str()
+        ItemRef::new(item).agy_subagent_native_id()
     } else {
         item_task_id(item)
     }
@@ -705,11 +726,15 @@ fn same_reply(a: &Value, b: &Value) -> bool {
 
 /// 已由 Elves 接续执行的历史不能被本地转录覆盖。只按同一任务的启动回执补回工具终态，
 /// 同一轮内有唯一匹配的后续回复时，再将已证实的通知插在回复之前；不复制模型正文或错误。
-pub(super) fn merge_managed(saved: &mut [Value], parsed: &[Value]) -> bool {
+pub(super) fn merge_managed<T: crate::turn_cache::TurnMut>(
+    saved: &mut [T],
+    parsed: &[Value],
+) -> bool {
     sync_wait_evidence(saved, parsed);
     let mut visible_changed = false;
     let mut owners = HashMap::new();
-    for (t, turn) in saved.iter().enumerate() {
+    for (t, turn_slot) in saved.iter().enumerate() {
+        let turn = turn_slot.as_value();
         if super::is_inherited_turn(turn) {
             continue;
         }
@@ -739,9 +764,9 @@ pub(super) fn merge_managed(saved: &mut [Value], parsed: &[Value]) -> bool {
                 item["displayStatus"].as_str(),
                 Some("completed" | "failed" | "interrupted")
             )
-            && saved[t]["items"][i]["displayStatus"] == "active"
+            && saved[t].as_value()["items"][i]["displayStatus"] == "active"
         {
-            let card = &mut saved[t]["items"][i];
+            let card = &mut saved[t].as_value_mut()["items"][i];
             card["displayStatus"] = item["displayStatus"].clone();
             card["status"] = item["status"].clone();
             visible_changed = true;
@@ -757,13 +782,14 @@ pub(super) fn merge_managed(saved: &mut [Value], parsed: &[Value]) -> bool {
         else {
             continue;
         };
-        let target = &mut saved[t]["items"][i];
-        if target["type"] != item["type"]
-            || target["command"] != item["command"]
-            || (is_timer(item) && !same_timer(target, item))
+        let target_ro = &saved[t].as_value()["items"][i];
+        if target_ro["type"] != item["type"]
+            || target_ro["command"] != item["command"]
+            || (is_timer(item) && !same_timer(target_ro, item))
         {
             continue;
         }
+        let target = &mut saved[t].as_value_mut()["items"][i];
         if is_timer(item) {
             for field in [
                 "backgroundTaskId",
@@ -840,7 +866,7 @@ pub(super) fn merge_managed(saved: &mut [Value], parsed: &[Value]) -> bool {
             };
             let is_owner = |i: &Value| owner_id(i).is_some_and(|id| event["taskId"] == id);
             if event["kind"] == "command"
-                && !saved[owner]["items"]
+                && !saved[owner].as_value()["items"]
                     .as_array()
                     .into_iter()
                     .flatten()
@@ -865,8 +891,9 @@ pub(super) fn merge_managed(saved: &mut [Value], parsed: &[Value]) -> bool {
                     .enumerate()
                     .skip(owner + 1)
                     .filter(|(_, t)| {
-                        !super::is_inherited_turn(t)
-                            && super::match_saved_turn_by_content(t, parsed) == Some(native_turn)
+                        let tv = t.as_value();
+                        !super::is_inherited_turn(tv)
+                            && super::match_saved_turn_by_content(tv, parsed) == Some(native_turn)
                     })
                     .map(|(t, _)| t);
                 let Some(dest) = targets.next() else { continue };
@@ -875,29 +902,38 @@ pub(super) fn merge_managed(saved: &mut [Value], parsed: &[Value]) -> bool {
                 }
                 dest
             };
-            let Some(target) = saved[destination]["items"].as_array_mut() else {
-                continue;
+            let insert_at = {
+                let Some(target) = saved[destination].as_value()["items"].as_array() else {
+                    continue;
+                };
+                if target.iter().any(|item| item["id"] == event["id"]) {
+                    continue;
+                }
+                let Some(reply) = items[index + 1..]
+                    .iter()
+                    .find(|item| item["type"] != "reasoning")
+                else {
+                    continue;
+                };
+                if items.iter().filter(|i| same_reply(i, reply)).count() != 1 {
+                    continue;
+                }
+                let mut matches = target
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, item)| same_reply(item, reply))
+                    .map(|(i, _)| i);
+                match (matches.next(), matches.next()) {
+                    (Some(at), None)
+                        if destination > owner || target[..at].iter().any(is_owner) =>
+                    {
+                        Some(at)
+                    }
+                    _ => None,
+                }
             };
-            if target.iter().any(|item| item["id"] == event["id"]) {
-                continue;
-            }
-            let Some(reply) = items[index + 1..]
-                .iter()
-                .find(|item| item["type"] != "reasoning")
-            else {
-                continue;
-            };
-            if items.iter().filter(|i| same_reply(i, reply)).count() != 1 {
-                continue;
-            }
-            let mut matches = target
-                .iter()
-                .enumerate()
-                .filter(|(_, item)| same_reply(item, reply))
-                .map(|(i, _)| i);
-            if let Some(at) = matches.next()
-                && matches.next().is_none()
-                && (destination > owner || target[..at].iter().any(is_owner))
+            if let Some(at) = insert_at
+                && let Some(target) = saved[destination].as_value_mut()["items"].as_array_mut()
             {
                 target.insert(at, event.clone());
                 visible_changed = true;

@@ -40,7 +40,7 @@ const deferredResourcePaths = new Set([
 ]);
 const criticalResourceOrder = [
   "/", "/style.css", "/platform.js", "/pwa.js", "/markdown.js", "/app.js",
-  "/events-client.js", "/recovery-store.js", "/attachments.js", "/message-actions.js",
+  "/events-client.js", "/recovery-store.js", "/attachments.js", "/features/messages/message-actions.js",
   "/events-worker.js", "/channels.js", "/diagnostics.js", "/session-tools.js", "/session-files.js", "/workspace-preview.js", "/session-menu.js"
 ];
 const recoveryPaths = new Set(["/cache-recovery.html", "/cache-recovery.js"]);

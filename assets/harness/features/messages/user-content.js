@@ -4,7 +4,7 @@ import { stripGoalSentinelForDisplay } from "../../markdown.js";
 import { COMMAND_SKILL_NAME_RE, canonicalSkillPathKey, resolveMessageSkillPath } from "../../skill-path.js";
 import { loadPaneSkillChoices, loadSidebar, loadSkillChoices, mutate, renderSidebar } from "../../core/actions.js";
 import { getMainConversationPane, readMainSessionState } from "../../core/pane-registry.js";
-import { connected, session, sidebar } from "../../core/state.js";
+import { getConnected, session, getSidebar } from "../../core/state.js";
 import { resolveSessionSkillList } from "../composer/composer-rules.js";
 import { skillVisibleName } from "../composer/prompt-editor.js";
 import {
@@ -304,8 +304,7 @@ export async function markVisibleThreadRead(id = readMainSessionState().selected
   const targetPane = pane || (typeof getMainConversationPane === "function" ? getMainConversationPane() : null);
   // ARCH-004 Phase 4（P1-1）：分离历史窗口期间用户正在查阅旧历史而非实时尾，
   // 无论是否 opened: true，一律拦截 POST /api/action/markRead 防止误消未读红点。
-  if (targetPane?.windowController?.mode === WINDOW_MODES.DETACHED
-      || targetPane?.windowController?.shouldAllowPruneNonContiguous?.() === false) {
+  if (targetPane?.windowController?.mode === WINDOW_MODES.DETACHED) {
     return;
   }
   const st = targetPane?.state || readMainSessionState();
@@ -315,7 +314,7 @@ export async function markVisibleThreadRead(id = readMainSessionState().selected
   const isSidePane = Boolean(targetPane && !targetPane.primaryMain);
   const paneOnline = isSidePane && typeof backendConnected === "function"
     ? backendConnected(activeThread || id)
-    : connected;
+    : getConnected();
   if (!id || id !== activeThreadId || activeThread?.id !== id || threadActionReadOnly("markRead", id) || !paneOnline
       || !explicitOpen && (!st.historyInitialized || st.historyError || st.transcriptChecking)
       || threadDeletionLocked(id) || threadDeleted(id) || document.hidden
@@ -340,7 +339,7 @@ export async function markVisibleThreadRead(id = readMainSessionState().selected
     const hadDeferred = typeof sidebarDeferredReadRefreshIds !== "undefined"
       && sidebarDeferredReadRefreshIds.delete(id);
     if (!hadDeferred || currentReadScope() !== readScope || document.hidden) return;
-    const currentSidebar = typeof sidebar !== "undefined" ? sidebar : null;
+    const currentSidebar = getSidebar() ?? null;
     const inPriority = Array.isArray(currentSidebar?.recentPriorityIds)
       && currentSidebar.recentPriorityIds.includes(id);
     const alreadyClearable = Array.isArray(currentSidebar?.recentPriorityClearableIds)
@@ -371,7 +370,7 @@ export async function markVisibleThreadRead(id = readMainSessionState().selected
     if (!isSideThread && sidebarUnreadChanged === true
         && suppressionTokens.get(id) === suppressionToken
         && typeof sidebarDeferredReadRefreshIds !== "undefined") {
-      const currentSidebar = typeof sidebar !== "undefined" ? sidebar : null;
+      const currentSidebar = getSidebar() ?? null;
       const inPriority = Array.isArray(currentSidebar?.recentPriorityIds)
         && currentSidebar.recentPriorityIds.includes(id);
       const alreadyClearable = Array.isArray(currentSidebar?.recentPriorityClearableIds)

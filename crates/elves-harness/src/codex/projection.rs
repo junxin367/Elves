@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
+use elves_protocol_types::internal_keys::*;
 use serde_json::{Value, json};
 
 use super::super::now_ms;
@@ -1060,14 +1061,14 @@ impl Projection {
     }
 
     pub fn ingest(&mut self, frame: Value) {
-        let observed_at = frame["_generationObservedAtMs"]
+        let observed_at = frame[KEY_GENERATION_OBSERVED_AT_MS]
             .as_u64()
             .unwrap_or_else(now_ms);
         self.ingest_at(frame, observed_at);
     }
 
     fn ingest_at(&mut self, mut frame: Value, observed_at: u64) {
-        let generation = frame["_generation"].as_str().unwrap_or("").to_owned();
+        let generation = frame[KEY_GENERATION].as_str().unwrap_or("").to_owned();
         if frame["method"] == "harness/connected" {
             self.ingest_connected(&frame, &generation);
             return;
@@ -1200,7 +1201,7 @@ impl Projection {
                 if let Some(mut request) =
                     async_question(&id, &frame["params"]["turnId"], &frame["params"]["item"])
                 {
-                    request["_generation"] = json!(&generation);
+                    request[KEY_GENERATION] = json!(&generation);
                     self.ingest(request);
                 }
             }
@@ -1294,7 +1295,7 @@ impl Projection {
     }
 
     fn ingest_connected(&mut self, frame: &Value, generation: &str) {
-        let index = frame["_generationIndex"].as_u64().unwrap_or(0);
+        let index = frame[KEY_GENERATION_INDEX].as_u64().unwrap_or(0);
         if index <= self.generation_index {
             return;
         }
@@ -1602,7 +1603,7 @@ impl Projection {
                     json!({
                         "turnId": turn_id,
                         "status": "failed",
-                        "recoveryCheck": frame["_queueRecoveryCheck"] == true
+                        "recoveryCheck": frame[KEY_QUEUE_RECOVERY_CHECK] == true
                     }),
                 );
                 if matches_active || !self.active.contains_key(id) {
@@ -1671,7 +1672,7 @@ impl Projection {
         if let Some(turn_id) = turn["id"].as_str() {
             self.last_turn_ids.insert(id.to_owned(), turn_id.to_owned());
         }
-        if frame["_queueRecoveryCheck"] != true
+        if frame[KEY_QUEUE_RECOVERY_CHECK] != true
             && let Some(timing) = self
                 .generation_timings
                 .get_mut(id)
@@ -1778,7 +1779,7 @@ impl Projection {
                 } else {
                     frame["params"]["turn"]["status"].clone()
                 },
-                "recoveryCheck":frame["_queueRecoveryCheck"] == true
+                "recoveryCheck": frame[KEY_QUEUE_RECOVERY_CHECK] == true
             }),
         );
         if self
@@ -3409,7 +3410,7 @@ mod tests {
         let side_id = side["threadId"].as_str().unwrap().to_owned();
 
         let (epoch, cursor) = {
-            let mut projection = controller.engines.harness.projection.write().await;
+            let mut projection = controller.engines.codex().projection.write().await;
             let cursor = projection.sequence;
             let epoch = projection.epoch.clone();
             let generation = projection.generation.clone();
@@ -3458,7 +3459,7 @@ mod tests {
 
         let events_payload = controller
             .engines
-            .harness
+            .codex()
             .projection
             .read()
             .await

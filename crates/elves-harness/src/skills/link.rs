@@ -209,7 +209,8 @@ pub(crate) fn is_windows_ntfs_junction(path: &Path) -> bool {
             return false;
         };
         let attrs = meta.file_attributes();
-        if (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) == 0 || (attrs & FILE_ATTRIBUTE_DIRECTORY.0) == 0
+        if (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) == 0
+            || (attrs & FILE_ATTRIBUTE_DIRECTORY.0) == 0
         {
             return false;
         }
@@ -270,8 +271,7 @@ pub(crate) fn resolve_windows_ntfs_junction_parent(
 
         for _hop in 0..MAX_JUNCTION_RESOLVE_HOPS {
             let raw_target = fs::read_link(&current).map_err(|_| "read_link_failed")?;
-            let next =
-                resolve_link_hop_path(&current, &raw_target).ok_or("invalid_link_target")?;
+            let next = resolve_link_hop_path(&current, &raw_target).ok_or("invalid_link_target")?;
             let next_key = windows_normalized_path_key(&next.to_string_lossy());
             if !visited.insert(next_key) {
                 return Err("cycle_detected");

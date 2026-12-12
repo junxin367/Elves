@@ -149,7 +149,7 @@ async fn harness_service_side_boundary_separates_active_parent_history_from_new_
     assert!(history.contains("side-only new question"));
     assert!(!history.contains("parent-only active task"));
     assert!(!history.contains("Side conversation boundary."));
-    controller.engines.harness.release().await;
+    controller.engines.codex().release().await;
 }
 
 #[tokio::test]
@@ -168,7 +168,7 @@ async fn harness_service_side_inherits_selected_model_effort_and_parent_permissi
     let parent = main["threadId"].as_str().unwrap();
     controller
         .engines
-        .harness
+        .codex()
         .seed_test_history(json!({"threadId":parent,"contexts":[{
             "turn_id":main["turnId"],"collaboration_mode":{"mode":"plan",
                 "settings":{"developer_instructions":null}}}]}))
@@ -223,7 +223,7 @@ async fn harness_service_side_inherits_selected_model_effort_and_parent_permissi
         .unwrap();
     controller
         .engines
-        .harness
+        .codex()
         .seed_test_history(json!({"threadId":parent,"contexts":[{
             "turn_id":main["turnId"],"collaboration_mode":{"mode":"default",
                 "settings":{"developer_instructions":null}}}]}))
@@ -301,7 +301,7 @@ async fn harness_service_side_inherits_selected_model_effort_and_parent_permissi
         failure.downcast_ref::<ApiError>().unwrap().status_code(),
         409
     );
-    assert!(controller.engines.permissions.get(id).await.is_none());
+    assert!(controller.engines.permissions().get(id).await.is_none());
     assert_eq!(
         controller
             .call_authorized("thread", json!({"threadId":id}), &authorization)
@@ -310,7 +310,7 @@ async fn harness_service_side_inherits_selected_model_effort_and_parent_permissi
         "guardian-approvals",
         "父会话后续改变权限不能覆盖已有侧边"
     );
-    controller.engines.harness.release().await;
+    controller.engines.codex().release().await;
 }
 
 #[tokio::test]
@@ -329,7 +329,7 @@ async fn harness_service_side_mode_uses_retained_history_and_rejects_missing_con
     let turn_id = main["turnId"].as_str().unwrap();
     controller
         .engines
-        .harness
+        .codex()
         .seed_test_history(json!({"threadId":parent,"contexts":[
             {"turn_id":turn_id,"collaboration_mode":{"mode":"plan",
                 "settings":{"developer_instructions":"mode-fixture"}}},
@@ -379,7 +379,7 @@ async fn harness_service_side_mode_uses_retained_history_and_rejects_missing_con
         };
         controller
             .engines
-            .harness
+            .codex()
             .seed_test_history(json!({"threadId":parent,"contexts":contexts,
                 "turns":[{"id":"missing-context","status":"completed","items":[]}]}))
             .await
@@ -405,7 +405,7 @@ async fn harness_service_side_mode_uses_retained_history_and_rejects_missing_con
         1,
         "无法确认模式时必须在创建临时分支前失败"
     );
-    controller.engines.harness.release().await;
+    controller.engines.codex().release().await;
 }
 
 #[tokio::test]
@@ -451,7 +451,7 @@ async fn harness_service_side_mode_reports_only_the_matching_running_compaction(
     ] {
         controller
             .engines
-            .harness
+            .codex()
             .seed_test_history(json!({"threadId":parent,"events":events,
             "turns":[{"id":turn,"status":"inProgress","items":[]}]}))
             .await
@@ -473,7 +473,7 @@ async fn harness_service_side_mode_reports_only_the_matching_running_compaction(
             "item":{"type":"contextCompaction","id":next}}});
         controller
             .engines
-            .harness
+            .codex()
             .seed_test_history(json!({"threadId":parent,"events":[running],
             "turns":[{"id":next,"status":"inProgress","items":[]}],
             "contexts":[{"turn_id":next,"collaboration_mode":{"mode":mode}}]}))
@@ -496,7 +496,7 @@ async fn harness_service_side_mode_reports_only_the_matching_running_compaction(
             );
         }
     }
-    controller.engines.harness.release().await;
+    controller.engines.codex().release().await;
 }
 
 #[tokio::test]
@@ -565,7 +565,7 @@ async fn harness_service_side_preserves_native_profiles_and_custom_permission_bo
             );
             assert!(turn.get("permissions").is_none());
         }
-        controller.engines.harness.release().await;
+        controller.engines.codex().release().await;
     }
 }
 
@@ -673,7 +673,7 @@ async fn harness_service_side_boundary_failure_never_opens_or_replays_an_unisola
                 .is_ok(),
             "边界失败不能关闭父会话"
         );
-        controller.engines.harness.release().await;
+        controller.engines.codex().release().await;
     }
 }
 
@@ -721,7 +721,7 @@ async fn harness_service_side_idle_presence_expiry_and_persistent_resume() {
     tokio::time::sleep(Duration::from_millis(80)).await;
     controller
         .engines
-        .harness
+        .codex()
         .release_idle_sides_for_test()
         .await;
     assert!(
@@ -750,12 +750,12 @@ async fn harness_service_side_idle_presence_expiry_and_persistent_resume() {
         .unwrap();
     controller
         .engines
-        .harness
+        .codex()
         .age_side_for_test(&id, 10801)
         .await;
     controller
         .engines
-        .harness
+        .codex()
         .release_idle_sides_for_test()
         .await;
     assert!(
@@ -781,12 +781,12 @@ async fn harness_service_side_idle_presence_expiry_and_persistent_resume() {
         .unwrap();
     controller
         .engines
-        .harness
+        .codex()
         .age_side_for_test(&id, 10801)
         .await;
     controller
         .engines
-        .harness
+        .codex()
         .release_idle_sides_for_test()
         .await;
     let detail = controller
@@ -846,17 +846,17 @@ async fn harness_service_side_idle_presence_expiry_and_persistent_resume() {
         .unwrap();
     controller
         .engines
-        .harness
+        .codex()
         .expire_side_views_for_test()
         .await;
     controller
         .engines
-        .harness
+        .codex()
         .age_side_for_test(&id, 10801)
         .await;
     controller
         .engines
-        .harness
+        .codex()
         .release_idle_sides_for_test()
         .await;
     assert_eq!(
@@ -869,10 +869,10 @@ async fn harness_service_side_idle_presence_expiry_and_persistent_resume() {
     );
     controller
         .engines
-        .harness
+        .codex()
         .enabled
         .store(false, Ordering::Release);
-    controller.engines.harness.release().await;
+    controller.engines.codex().release().await;
 }
 
 #[tokio::test]
@@ -912,12 +912,12 @@ async fn harness_service_side_idle_keeps_running_queue_questions_and_unknown_res
         .unwrap();
     controller
         .engines
-        .harness
+        .codex()
         .age_side_for_test(&id, 10801)
         .await;
     controller
         .engines
-        .harness
+        .codex()
         .release_idle_sides_for_test()
         .await;
     controller
@@ -936,12 +936,12 @@ async fn harness_service_side_idle_keeps_running_queue_questions_and_unknown_res
     tokio::time::sleep(Duration::from_millis(50)).await;
     controller
         .engines
-        .harness
+        .codex()
         .age_side_for_test(&id, 10801)
         .await;
     controller
         .engines
-        .harness
+        .codex()
         .release_idle_sides_for_test()
         .await;
     assert!(
@@ -965,7 +965,7 @@ async fn harness_service_side_idle_keeps_running_queue_questions_and_unknown_res
     // 原生未知状态、待处理问答仍需保留，不能仅依赖计时器判断为空闲。
     controller
         .engines
-        .harness
+        .codex()
         .seed_test_history(json!({"threadId":id,"events":[
             {"method":"thread/status/changed","params":{"threadId":id,"status":{"type":"unknown"}}}
         ]}))
@@ -980,12 +980,12 @@ async fn harness_service_side_idle_keeps_running_queue_questions_and_unknown_res
     .unwrap();
     controller
         .engines
-        .harness
+        .codex()
         .age_side_for_test(&id, 10801)
         .await;
     controller
         .engines
-        .harness
+        .codex()
         .release_idle_sides_for_test()
         .await;
     assert!(
@@ -996,7 +996,7 @@ async fn harness_service_side_idle_keeps_running_queue_questions_and_unknown_res
     std::fs::write(directory.path().join("side-policy.json"), "{}").unwrap();
     controller
         .engines
-        .harness
+        .codex()
         .seed_test_history(json!({"threadId":id,"events":[
             {"method":"thread/status/changed","params":{"threadId":id,"status":{"type":"idle"}}},
             {"id":991,"method":"item/tool/requestUserInput","params":{"threadId":id,"questions":[
@@ -1008,12 +1008,12 @@ async fn harness_service_side_idle_keeps_running_queue_questions_and_unknown_res
     tokio::time::sleep(Duration::from_millis(30)).await;
     controller
         .engines
-        .harness
+        .codex()
         .age_side_for_test(&id, 10801)
         .await;
     controller
         .engines
-        .harness
+        .codex()
         .release_idle_sides_for_test()
         .await;
     assert!(
@@ -1023,10 +1023,10 @@ async fn harness_service_side_idle_keeps_running_queue_questions_and_unknown_res
     );
     controller
         .engines
-        .harness
+        .codex()
         .enabled
         .store(false, Ordering::Release);
-    controller.engines.harness.release().await;
+    controller.engines.codex().release().await;
 }
 
 #[tokio::test]
@@ -1073,7 +1073,7 @@ async fn harness_service_side_idle_persistent_overage_and_unknown_unsubscribe() 
     .unwrap();
     tokio::time::timeout(
         Duration::from_secs(10),
-        controller.engines.harness.release_idle_sides_for_test(),
+        controller.engines.codex().release_idle_sides_for_test(),
     )
     .await
     .expect("回收不能持租约锁等待 RPC，阻断其他会话的流式事件");
@@ -1095,17 +1095,17 @@ async fn harness_service_side_idle_persistent_overage_and_unknown_unsubscribe() 
     .unwrap();
     controller
         .engines
-        .harness
+        .codex()
         .age_side_for_test(&ids[1], 10801)
         .await;
     controller
         .engines
-        .harness
+        .codex()
         .release_idle_sides_for_test()
         .await;
     controller
         .engines
-        .harness
+        .codex()
         .release_idle_sides_for_test()
         .await;
     assert_eq!(
@@ -1136,10 +1136,10 @@ async fn harness_service_side_idle_persistent_overage_and_unknown_unsubscribe() 
     );
     controller
         .engines
-        .harness
+        .codex()
         .enabled
         .store(false, Ordering::Release);
-    controller.engines.harness.release().await;
+    controller.engines.codex().release().await;
 }
 
 #[tokio::test]
@@ -1182,10 +1182,10 @@ async fn harness_service_side_idle_new_view_cancels_before_unsubscribe() {
     let previous = harness_engine_requests(directory.path()).len();
     controller
         .engines
-        .harness
+        .codex()
         .age_side_for_test(&id, 10801)
         .await;
-    let harness = controller.engines.harness.clone();
+    let harness = controller.engines.codex().clone();
     let release = tokio::spawn(async move {
         harness.release_idle_sides_for_test().await;
     });
@@ -1218,10 +1218,10 @@ async fn harness_service_side_idle_new_view_cancels_before_unsubscribe() {
     );
     controller
         .engines
-        .harness
+        .codex()
         .enabled
         .store(false, Ordering::Release);
-    controller.engines.harness.release().await;
+    controller.engines.codex().release().await;
 }
 
 #[tokio::test]
@@ -1268,12 +1268,12 @@ async fn harness_service_side_idle_temporary_history_and_capacity_removal() {
     tokio::time::sleep(Duration::from_millis(80)).await;
     controller
         .engines
-        .harness
+        .codex()
         .age_side_for_test(id, 10801)
         .await;
     controller
         .engines
-        .harness
+        .codex()
         .release_idle_sides_for_test()
         .await;
     let detail = controller
@@ -1308,10 +1308,10 @@ async fn harness_service_side_idle_temporary_history_and_capacity_removal() {
     );
     controller
         .engines
-        .harness
+        .codex()
         .enabled
         .store(false, Ordering::Release);
-    controller.engines.harness.release().await;
+    controller.engines.codex().release().await;
 }
 
 #[tokio::test]
@@ -1388,10 +1388,10 @@ async fn harness_service_side_boundary_initialization_holds_child_lock() {
     assert!(saved["persistentSides"].get(&id).is_none());
     controller
         .engines
-        .harness
+        .codex()
         .enabled
         .store(false, Ordering::Release);
-    controller.engines.harness.release().await;
+    controller.engines.codex().release().await;
 }
 
 #[tokio::test]
@@ -1400,7 +1400,7 @@ async fn harness_service_side_boundary_external_unknown_delete_keeps_parent_rela
     let controller = &authorization.controller;
     let parent = json!({"id":"external-parent","cwd":directory.path(),"ephemeral":false,
         "status":{"type":"idle"},"turns":[]});
-    controller.engines.harness.seed_test_subagents(json!({"rows":[parent,{
+    controller.engines.codex().seed_test_subagents(json!({"rows":[parent,{
         "id":"external-child","cwd":directory.path(),"ephemeral":false,"attachedToThreadId":"external-parent",
         "status":{"type":"idle"},"turns":[]
     }]})).await.unwrap();
@@ -1434,7 +1434,7 @@ async fn harness_service_side_boundary_external_unknown_delete_keeps_parent_rela
     );
     controller
         .engines
-        .harness
+        .codex()
         .seed_test_subagents(json!({"rows":[parent]}))
         .await
         .unwrap();
@@ -1455,10 +1455,10 @@ async fn harness_service_side_boundary_external_unknown_delete_keeps_parent_rela
     );
     controller
         .engines
-        .harness
+        .codex()
         .enabled
         .store(false, Ordering::Release);
-    controller.engines.harness.release().await;
+    controller.engines.codex().release().await;
 }
 
 #[tokio::test]
@@ -1480,7 +1480,7 @@ async fn harness_service_side_boundary_invalid_snapshot_stays_read_only() {
             harness_fixture_with_store(Some(json!({"persistentSides":{"snapshot-side":side}})))
                 .await;
         let controller = &authorization.controller;
-        controller.engines.harness.seed_test_subagents(json!({"rows":[{
+        controller.engines.codex().seed_test_subagents(json!({"rows":[{
             "id":"snapshot-side","cwd":directory.path(),"ephemeral":false,"attachedToThreadId":"snapshot-parent",
             "status":{"type":"idle"},"turns":[]
         }]})).await.unwrap();
@@ -1514,10 +1514,10 @@ async fn harness_service_side_boundary_invalid_snapshot_stays_read_only() {
         );
         controller
             .engines
-            .harness
+            .codex()
             .enabled
             .store(false, Ordering::Release);
-        controller.engines.harness.release().await;
+        controller.engines.codex().release().await;
     }
 }
 
@@ -1531,7 +1531,7 @@ async fn harness_service_side_boundary_malformed_attached_pages_never_delete() {
         json!({"data":[],"nextCursor":7}),
         json!({"data":[]}),
     ] {
-        controller.engines.harness.seed_test_subagents(json!({"rows":[{
+        controller.engines.codex().seed_test_subagents(json!({"rows":[{
             "id":"page-parent","cwd":directory.path(),"ephemeral":false,"status":{"type":"idle"},
             "attachedToThreadId":null,"turns":[]
         }]})).await.unwrap();
@@ -1559,10 +1559,10 @@ async fn harness_service_side_boundary_malformed_attached_pages_never_delete() {
     }
     controller
         .engines
-        .harness
+        .codex()
         .enabled
         .store(false, Ordering::Release);
-    controller.engines.harness.release().await;
+    controller.engines.codex().release().await;
 }
 
 #[tokio::test]
@@ -1575,7 +1575,7 @@ async fn harness_service_side_boundary_delete_rechecks_relation_and_unknown_stat
         json!({"attachedToThreadId":"different-parent"}),
         json!({"id":"different-id"}),
     ] {
-        controller.engines.harness.seed_test_subagents(json!({"rows":[
+        controller.engines.codex().seed_test_subagents(json!({"rows":[
             {"id":"relation-parent","cwd":directory.path(),"ephemeral":false,"status":{"type":"idle"},"turns":[]},
             {"id":"relation-child","cwd":directory.path(),"ephemeral":false,"attachedToThreadId":"relation-parent",
                 "status":{"type":"idle"},"turns":[]}
@@ -1604,10 +1604,10 @@ async fn harness_service_side_boundary_delete_rechecks_relation_and_unknown_stat
     }
     controller
         .engines
-        .harness
+        .codex()
         .enabled
         .store(false, Ordering::Release);
-    controller.engines.harness.release().await;
+    controller.engines.codex().release().await;
 }
 
 #[tokio::test]
@@ -1689,17 +1689,17 @@ async fn harness_service_side_boundary_read_failure_preserves_other_sessions() {
     assert!(sidebar["sideThreadsError"].is_string());
     controller
         .engines
-        .harness
+        .codex()
         .enabled
         .store(false, Ordering::Release);
-    controller.engines.harness.release().await;
+    controller.engines.codex().release().await;
 }
 
 #[tokio::test]
 async fn harness_service_side_boundary_overlapping_deletes_do_not_deadlock() {
     let (directory, authorization) = harness_fixture().await;
     let controller = &authorization.controller;
-    controller.engines.harness.seed_test_subagents(json!({"rows":[
+    controller.engines.codex().seed_test_subagents(json!({"rows":[
         {"id":"root","cwd":directory.path(),"ephemeral":false,"status":{"type":"idle"},"turns":[]},
         {"id":"z-child","cwd":directory.path(),"ephemeral":false,"attachedToThreadId":"root",
             "status":{"type":"idle"},"turns":[]},
@@ -1708,7 +1708,7 @@ async fn harness_service_side_boundary_overlapping_deletes_do_not_deadlock() {
     ]})).await.unwrap();
     let blocked = controller
         .engines
-        .harness
+        .codex()
         .thread_lock("a-grandchild")
         .await
         .lock_owned()
@@ -1754,10 +1754,10 @@ async fn harness_service_side_boundary_overlapping_deletes_do_not_deadlock() {
     }
     controller
         .engines
-        .harness
+        .codex()
         .enabled
         .store(false, Ordering::Release);
-    controller.engines.harness.release().await;
+    controller.engines.codex().release().await;
     assert!(result.is_ok(), "祖先与后代删除不能互相持锁等待");
 }
 
@@ -1860,21 +1860,20 @@ async fn harness_service_side_persistent_setting_restart_queue_and_deletion() {
     .unwrap();
     controller
         .engines
-        .harness
+        .codex()
         .enabled
         .store(false, Ordering::Release);
-    controller.engines.harness.release().await;
+    controller.engines.codex().release().await;
 
     let recovered = HarnessController::new(directory.path().to_owned()).unwrap();
     recovered.publish_access_policy(&RemoteAccessSettings {
         enabled: true,
         ..Default::default()
     });
-    recovered.tunnel.running.store(true, Ordering::SeqCst);
+    recovered.tunnel.set_running(true);
     recovered
         .auth
-        .state
-        .lock()
+        .lock_state()
         .await
         .devices
         .push(authorization.device.clone());
@@ -1888,7 +1887,7 @@ async fn harness_service_side_persistent_setting_restart_queue_and_deletion() {
         .kill_on_drop(true);
     recovered
         .engines
-        .harness
+        .codex()
         .install_test_process(
             crate::codex_service::RunningService::for_test(command.spawn().unwrap()).unwrap(),
         )
@@ -1979,7 +1978,7 @@ async fn harness_service_side_persistent_setting_restart_queue_and_deletion() {
     );
     recovered
         .engines
-        .harness
+        .codex()
         .seed_test_history(json!({"threadId":id,"finish":true}))
         .await
         .unwrap();
@@ -2006,7 +2005,7 @@ async fn harness_service_side_persistent_setting_restart_queue_and_deletion() {
     tokio::time::sleep(Duration::from_millis(50)).await;
     recovered
         .engines
-        .harness
+        .codex()
         .seed_test_subagents(json!({"rows":[
             {"id":"archived-side","attachedToThreadId":parent,"ephemeral":false,"archived":true,
                 "cwd":directory.path(),"status":{"type":"idle"},"turns":[]},
@@ -2046,10 +2045,10 @@ async fn harness_service_side_persistent_setting_restart_queue_and_deletion() {
     );
     recovered
         .engines
-        .harness
+        .codex()
         .enabled
         .store(false, Ordering::Release);
-    recovered.engines.harness.release().await;
+    recovered.engines.codex().release().await;
 }
 
 #[tokio::test]
@@ -2061,7 +2060,7 @@ async fn harness_service_side_persistent_missing_native_child_keeps_unknown_dele
     let controller = &authorization.controller;
     controller
         .engines
-        .harness
+        .codex()
         .seed_test_subagents(json!({"rows":[{
             "id":"delete-parent","cwd":directory.path(),"ephemeral":false,"threadSource":"user",
             "attachedToThreadId":null,"status":{"type":"idle"},"turns":[]
@@ -2084,10 +2083,10 @@ async fn harness_service_side_persistent_missing_native_child_keeps_unknown_dele
     );
     controller
         .engines
-        .harness
+        .codex()
         .enabled
         .store(false, Ordering::Release);
-    controller.engines.harness.release().await;
+    controller.engines.codex().release().await;
 }
 
 #[tokio::test]
@@ -2152,10 +2151,10 @@ async fn harness_service_side_persistent_rejects_old_engine_and_uninitialized_hi
         }
         controller
             .engines
-            .harness
+            .codex()
             .enabled
             .store(false, Ordering::Release);
-        controller.engines.harness.release().await;
+        controller.engines.codex().release().await;
     }
 }
 
@@ -2376,5 +2375,5 @@ async fn harness_service_side_create_send_queue_stop_close_stays_in_memory() {
             call["method"].as_str(),
             Some("thread/resume" | "thread/turns/list" | "thread/items/list")
         )));
-    controller.engines.harness.release().await;
+    controller.engines.codex().release().await;
 }

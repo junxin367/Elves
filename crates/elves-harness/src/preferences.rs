@@ -1201,13 +1201,13 @@ pub(super) async fn environments_value(
     state
         .controller
         .engines
-        .claude
+        .claude()
         .add_known_instances(&values, &mut instances)
         .await;
     state
         .controller
         .engines
-        .antigravity
+        .antigravity()
         .add_known_instances(&values, &mut instances)
         .await;
     authorization
@@ -1573,7 +1573,7 @@ async fn instructions_inner(
         state
             .controller
             .engines
-            .shared_settings
+            .shared_settings()
             .instance_settings_changed(
                 &state.controller,
                 payload["instanceId"].as_str().unwrap_or(""),
@@ -1584,8 +1584,11 @@ async fn instructions_inner(
         .check()
         .await
         .map_err(super::authorization_error)?;
-    let (settings_epoch, instance_revision) =
-        state.controller.engines.shared_settings.instance_version();
+    let (settings_epoch, instance_revision) = state
+        .controller
+        .engines
+        .shared_settings()
+        .instance_version();
     Ok(
         json!({"ok":true,"instanceId":payload["instanceId"],"path":display,
         "content":text,"exists":exists,"revision":revision,

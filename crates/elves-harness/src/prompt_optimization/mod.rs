@@ -486,7 +486,7 @@ impl RemotePromptOptimization {
         let snapshot = match authorization
             .controller
             .engines
-            .shared_settings
+            .shared_settings()
             .snapshot()
             .await
         {

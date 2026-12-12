@@ -103,20 +103,26 @@ impl GenerationTiming {
     }
 }
 
+/// 只读判定该轮是否存在尚未结束/失效的 `_generationTiming`，供启动/懒加载归一化按需触发单轮 COW。
+pub(crate) fn needs_disconnect(turn: &Value) -> bool {
+    turn.get(elves_protocol_types::internal_keys::KEY_GENERATION_TIMING)
+        .is_some_and(|v| v["finished"] != true && v["invalid"] != true && turn["id"] == v["turnId"])
+}
+
 pub(crate) fn update_turn(turn: &mut Value, change: impl FnOnce(&mut GenerationTiming)) {
-    if let Ok(mut timing) =
-        serde_json::from_value::<GenerationTiming>(turn["_generationTiming"].clone())
-        && turn["id"] == timing.turn_id
+    if let Ok(mut timing) = serde_json::from_value::<GenerationTiming>(
+        turn[elves_protocol_types::internal_keys::KEY_GENERATION_TIMING].clone(),
+    ) && turn["id"] == timing.turn_id
     {
         change(&mut timing);
-        turn["_generationTiming"] = json!(timing);
+        turn[elves_protocol_types::internal_keys::KEY_GENERATION_TIMING] = json!(timing);
     }
 }
 
 pub(crate) fn apply_turn(turn: &Value, metrics: &mut Value) {
-    if let Ok(timing) =
-        serde_json::from_value::<GenerationTiming>(turn["_generationTiming"].clone())
-        && turn["id"] == timing.turn_id
+    if let Ok(timing) = serde_json::from_value::<GenerationTiming>(
+        turn[elves_protocol_types::internal_keys::KEY_GENERATION_TIMING].clone(),
+    ) && turn["id"] == timing.turn_id
     {
         timing.apply(metrics);
     }

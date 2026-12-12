@@ -20,7 +20,7 @@ final class DiagnosticsPolicy {
         "/session-tools.js", "/session-menu.js", "/attachments.js", "/events-client.js",
         "/events-worker.js", "/channels.js", "/markdown.js", "/markdown-renderer.js",
         "/vendor/marked.esm.js", "/vendor/dompurify.esm.js", "/vendor/mermaid.esm.js",
-        "/message-actions.js", "/platform.js", "/pwa.js", "/recovery-store.js", "/sw.js",
+        "/message-actions.js", "/features/messages/message-actions.js", "/platform.js", "/pwa.js", "/recovery-store.js", "/sw.js",
         "/style.css", "/manifest.webmanifest", "/icons/elves-logo.svg", "/icons/elves-logo-light.svg", "/icons/elves-login-logo.png", "/icons/elves-pwa-192.png", "/icons/elves-pwa-512.png",
         "/icons/elves-apple-touch-icon.png", "/api/connect", "/api/session", "/api/channels",
         "/api/channel-events", "/api/events", "/api/events/ws", "/api/logout", "/api/diagnostics",

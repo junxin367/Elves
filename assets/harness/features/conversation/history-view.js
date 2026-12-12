@@ -3,7 +3,7 @@
 import {
   clearScrollShrinkBuffer, noteScrollShrinkBaseline, settleScrollAfterContentChange, stripGoalSentinelForDisplay
 } from "../../markdown.js";
-import { renderMessageActions } from "../../message-actions.js";
+import { renderMessageActions } from "../messages/message-actions.js";
 import { visibleTaskTurn } from "../../background-tasks.js";
 import { copyText } from "../../ui/clipboard.js";
 import { $, element } from "../../ui/dom.js";
@@ -14,7 +14,7 @@ import { syncExclusiveEmptyStage } from "../../ui/state-block.js";
 import { renderItem, selectThread } from "../../core/actions.js";
 import { describeMessageObject } from "../../core/object-capabilities.js";
 import { getMainConversationPane, readMainSessionState } from "../../core/pane-registry.js";
-import { busy, connected, session, stopping } from "../../core/state.js";
+import { getBusy, getConnected, session, getStopping } from "../../core/state.js";
 import { readCache, transcriptCache } from "../../core/stores.js";
 import { blockingRequestState, replaceBlockingRequests } from "../approval-state.js";
 import { setSelectedEffort, setSelectedModel } from "../composer/options-state.js";
@@ -768,16 +768,16 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
         const turnForkEligible = forkHistoryAllowed || (isLastVisibleTurn && !turnInProgress);
         const forkDisabled = !allowFork
           || paneReadOnly
-          || !connected
-          || Boolean(busy)
-          || Boolean(stopping)
+          || !getConnected()
+          || Boolean(getBusy())
+          || Boolean(getStopping())
           || Boolean(pending)
           || compacting
           || editingMsgActive
           || editingQueuedActive
           || !forkAvailable(threadId);
-        // ARCH-005 生产接入：由 features 层将 core/object-capabilities.js::describeMessageObject 注入 root 层 message-actions.js，
-        // 真实透传后端/会话能力与全部运行态上下文，避免外层旧布尔覆盖架空统一能力描述器裁决。
+        // ARCH-005 / ARCH-R12：features/messages/message-actions.js 已直接静态导入 core/object-capabilities.js::describeMessageObject，
+        // 此处继续显式传入 describeMessageObject 与全部运行态上下文，保持测试观测点与能力裁决一致。
         renderMessageActions(node, item, {
           threadId,
           inActivity,
@@ -789,10 +789,10 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
             : {}),
           isSideThread,
           isSubagent,
-          connected: Boolean(connected),
+          connected: Boolean(getConnected()),
           sessionAvailable,
-          busy: Boolean(busy),
-          stopping: Boolean(stopping),
+          busy: Boolean(getBusy()),
+          stopping: Boolean(getStopping()),
           pending: Boolean(pending),
           compacting,
           hasPendingRequests,

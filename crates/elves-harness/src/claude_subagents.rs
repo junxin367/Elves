@@ -33,8 +33,8 @@ pub(super) fn id(parent: &str, agent: &str) -> String {
 pub(super) fn decorate_turns(parent: &str, turns: &mut [Value]) {
     for turn in turns {
         for item in turn["items"].as_array_mut().into_iter().flatten() {
-            if let Some(agent) = item["_claudeAgentId"]
-                .as_str()
+            if let Some(agent) = elves_protocol_types::ItemRef::new(item)
+                .claude_agent_id()
                 .filter(|id| valid_native_id(id))
             {
                 item["agentThreadId"] = json!(id(parent, agent));
@@ -65,7 +65,7 @@ pub(super) fn observe_result(turn: &mut Value, frame: &Value) {
                     item["type"] = json!("collabAgentToolCall");
                     item["tool"] = json!("send_message");
                 }
-                item["_claudeAgentId"] = json!(agent);
+                item[elves_protocol_types::internal_keys::KEY_CLAUDE_AGENT_ID] = json!(agent);
                 item["model"] = result["resolvedModel"].clone();
                 let finished = result["status"] == "completed";
                 item["status"] = json!(if finished { "completed" } else { "inProgress" });
@@ -91,7 +91,7 @@ pub(super) fn observe_notification(turns: &mut [Value], frame: &Value) -> bool {
     };
     for turn in turns {
         for item in turn["items"].as_array_mut().into_iter().flatten() {
-            if item["_claudeAgentId"] == agent {
+            if elves_protocol_types::ItemRef::new(item).claude_agent_id() == Some(agent) {
                 item["status"] = json!(status);
                 item["displayStatus"] = json!(status);
                 item["completedAtMs"] = notification["completedAtMs"].clone();
@@ -238,7 +238,7 @@ impl Claude {
                     } else {
                         outcome
                     });
-                    turn["_nativeDone"] = json!(true);
+                    elves_protocol_types::TurnMut::new(turn).set_native_done(true);
                     if turn["turnCompletedAtMs"].is_null() {
                         turn["turnCompletedAtMs"] = agent["completedAtMs"].clone();
                     }

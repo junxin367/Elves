@@ -1431,3 +1431,77 @@ rl.on('line', (line) => {
 
     client.close().await;
 }
+
+#[tokio::test]
+async fn auth_stdout_prefix_fails_pending_with_424_and_terminates_child() {
+    let mut command = crate::process::hidden_tokio_command("node");
+    command
+        .args([
+            "-e",
+            r#"
+const rl = require('readline').createInterface({ input: process.stdin });
+rl.on('line', (line) => {
+  let q; try { q = JSON.parse(line); } catch { return; }
+  if (q.method === 'authenticate') {
+    console.log('Open the following link to authenticate the ACP server: https://example.invalid/oauth');
+    setInterval(() => {}, 60_000);
+  }
+});
+"#,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let (client, _channels) = AcpClient::spawn_command(command).await.unwrap();
+    let err = client
+        .request_with_timeout("authenticate", json!({}), Some(Duration::from_secs(5)))
+        .await
+        .expect_err("打印 OAuth 链接后应立即失败返回 424");
+    let api_err = err
+        .downcast_ref::<crate::ApiError>()
+        .expect("错误应保留 ApiError 类型");
+    assert_eq!(api_err.status_code(), crate::BACKEND_AUTH_REQUIRED_STATUS);
+    assert_eq!(api_err.error_payload(false)["backendAuthRequired"], true);
+
+    let mut exited = client.exited_watch();
+    if !*exited.borrow() {
+        tokio::time::timeout(Duration::from_secs(5), exited.changed())
+            .await
+            .expect("未登录主动中断后子进程应自动退出")
+            .unwrap();
+    }
+    assert!(!client.is_live());
+}
+
+#[tokio::test]
+async fn non_json_exit_includes_stderr_detail_and_extracts_authenticated_email() {
+    let mut command = crate::process::hidden_tokio_command("node");
+    command
+        .args([
+            "-e",
+            r#"
+console.error('I1211 10:00:00.123456 12345 server_oauth.go:42] OAuth: authenticated successfully as alice@example.com');
+console.error('fatal transport error');
+const rl = require('readline').createInterface({ input: process.stdin });
+rl.on('line', () => {
+  setTimeout(() => process.exit(2), 30);
+});
+"#,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let (client, _channels) = AcpClient::spawn_command(command).await.unwrap();
+    let err = client
+        .request_with_timeout("initialize", json!({}), Some(Duration::from_secs(5)))
+        .await
+        .expect_err("子进程异常退出时在途请求应收到 503 错误");
+    assert!(
+        err.to_string().contains("fatal transport error"),
+        "退出报错应附带 stderr 摘要，实际：{err:#}"
+    );
+    let email = client.login_email().await;
+    assert_eq!(email.as_deref(), Some("alice@example.com"));
+}

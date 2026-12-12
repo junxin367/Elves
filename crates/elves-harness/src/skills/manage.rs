@@ -418,13 +418,14 @@ pub(super) async fn handle_upsert(
         .iter()
         .chain(plan.disable_targets.iter())
         .any(|s| s.target.id == "antigravity:local");
-    let agy_local_reconcile_target = (!agy_local_touched).then(|| {
-        live.snapshots
-            .iter()
-            .find(|s| s.available && s.target.id == "antigravity:local")
-            .map(|s| s.target.clone())
-    })
-    .flatten();
+    let agy_local_reconcile_target = (!agy_local_touched)
+        .then(|| {
+            live.snapshots
+                .iter()
+                .find(|s| s.available && s.target.id == "antigravity:local")
+                .map(|s| s.target.clone())
+        })
+        .flatten();
 
     let (synced_instances, skipped_offline, failed_instances) = sync_upsert_instances(
         req.mode,

@@ -8,6 +8,7 @@
 //! 5. 仅当前工作区内相对路径允许带路径引用与原位整文件引用；项目外路径一概拒绝，防止远程设备路径泄漏。
 
 use anyhow::{Context, ensure};
+use elves_protocol_types::internal_keys::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -894,13 +895,13 @@ pub(crate) fn strip_internal_fields(payload: &mut Value) {
         return;
     };
     for key in [
-        "_workspaceMentions",
-        "_previousQuoteWorkspacePaths",
-        "_quoteTitleSource",
-        "_quoteNamingSource",
-        "_namingInput",
-        "_queueEditFingerprint",
-        "_agyExternalMediaBlocks",
+        KEY_WORKSPACE_MENTIONS,
+        KEY_PREVIOUS_QUOTE_WORKSPACE_PATHS,
+        KEY_QUOTE_TITLE_SOURCE,
+        KEY_QUOTE_NAMING_SOURCE,
+        KEY_NAMING_INPUT,
+        KEY_QUEUE_EDIT_FINGERPRINT,
+        KEY_AGY_EXTERNAL_MEDIA_BLOCKS,
     ] {
         obj.remove(key);
     }
@@ -1244,26 +1245,26 @@ pub(crate) fn validate_draft_inline_quotes(value: &Value) -> Result<(), ApiError
                 "text",
                 "preview",
                 "placement",
-                "_offset",
-                "_order",
+                KEY_OFFSET,
+                KEY_ORDER,
             ]
             .contains(&k.as_str())
         }) {
             return Err(ApiError::new(400, "输入草稿格式无效"));
         }
         let offset_ok = obj
-            .get("_offset")
+            .get(KEY_OFFSET)
             .and_then(Value::as_u64)
             .is_some_and(|n| n <= MAX_ASSEMBLED_PROMPT_BYTES as u64);
         let order_ok = obj
-            .get("_order")
+            .get(KEY_ORDER)
             .is_none_or(|v| v.as_u64().is_some_and(|n| n <= 100_000));
         if !(offset_ok && order_ok) {
             return Err(ApiError::new(400, "输入草稿格式无效"));
         }
         let mut stripped = obj.clone();
-        stripped.remove("_offset");
-        stripped.remove("_order");
+        stripped.remove(KEY_OFFSET);
+        stripped.remove(KEY_ORDER);
         stripped.remove("preview");
         stripped.insert("placement".into(), json!("inline"));
         // 复用单条校验逻辑（用临时占位 promptRange 检查内容/类型/长度/字段合法性）。
@@ -2267,10 +2268,10 @@ pub(crate) fn set_codex_workspace_mentions(payload: &mut Value, mentions: Vec<Va
         return;
     };
     if mentions.is_empty() {
-        obj.remove("_workspaceMentions");
+        obj.remove(KEY_WORKSPACE_MENTIONS);
         return;
     }
-    obj.insert("_workspaceMentions".into(), Value::Array(mentions));
+    obj.insert(KEY_WORKSPACE_MENTIONS.into(), Value::Array(mentions));
 }
 
 /// 统一规范化工作区物理路径用于 Codex mention 去重与历史编辑剥离比对：

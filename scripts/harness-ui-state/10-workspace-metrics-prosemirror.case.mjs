@@ -543,7 +543,7 @@ test("项目选择只保留已保存项目，真实同名项目显示路径，�
   await withHarnessMocks(
     {
       "core/pane-registry.js": { getMainPaneRef: () => null },
-      "core/state.js": { session: null, sidebar: null },
+      "core/state.js": { session: null, getSidebar: () => null },
     },
     async loader => {
       const { newChatProjectOptions } = await loader.importModule("features/composer/creation-state.js");
@@ -1235,7 +1235,7 @@ async function createSettingsDialogHarness({ appearanceOverrides = {}, remoteBac
       "ui/tooltip.js": { dismissPinnedRichTooltip: noop },
       "core/actions.js": { closeComposerMenus: noop, loadSidebar: asyncNoop, renderSidebar: noop, saveSharedSettings: asyncNoop, updateComposer: noop },
       "core/pane-registry.js": { readMainSessionState: () => ({ selectedId: null }) },
-      "core/state.js": { connected: true, session: { device: { id: "dev-1" } } },
+      "core/state.js": { getConnected: () => true, session: { device: { id: "dev-1" } } },
       "features/api.js": { api: async () => ({}) },
       "features/appearance/apply.js": {
         applyAppearance: save => { if (save) applySaves++; },
@@ -3751,7 +3751,7 @@ test("会话切换在最终草稿恢复后请求末尾定位，同一会话刷�
             thread: { id: "main", queuedEdits: [{ editId: "unfinished-edit", messageId: "queued-original", state: "editing", originalText: "取回时原文" }] },
           }),
         },
-        "core/state.js": { busy: false, connected: true, session: { device: { id: "device-a" } }, stopping: false },
+        "core/state.js": { getBusy: () => false, getConnected: () => true, session: { device: { id: "device-a" } }, getStopping: () => false },
         "features/conversation/receipt-context.js": {
           beginReceiptActivity: noop,
           captureReceiptOwner: () => ({}),
@@ -3893,8 +3893,8 @@ async function composerFocusHarness({ initialSelection = { start: 4, end: 9 } } 
         readMainSessionState: () => ({ selectedId: state.selectedId, selectionToken: state.selectionToken }),
       },
       "core/state.js": {
-        connected: true,
-        pageLeaving: false,
+        getConnected: () => true,
+        getPageLeaving: () => false,
         get session() { return state.session; },
         setPageLeaving: noop,
       },
@@ -4126,7 +4126,7 @@ test("编辑器被动刷新保留手动滚动位置，仅实际末尾输入时�
         readMainComposerState: () => ({}),
         readMainSessionState: () => ({}),
       },
-      "core/state.js": { pageLeaving: false, session: null },
+      "core/state.js": { getPageLeaving: () => false, session: null },
       "ui/dom.js": { $: () => null, element: createFakeElement },
       "ui/icons.js": { icon: () => createFakeElement("span") },
       "features/main-navigation.js": { isElvesClient: () => false },
@@ -4257,10 +4257,10 @@ async function mountLightweightSessionComposer() {
       "features/api.js": { api: asyncNoop, promoteReadPriority: noop },
       "core/pane-registry.js": createPaneRegistryMock(pane, () => pane.state),
       "core/state.js": {
-        connected: true,
-        pageLeaving: false,
+        getConnected: () => true,
+        getPageLeaving: () => false,
         session: { device: { id: "dev-1" }, capabilities: {} },
-        sidebar: { threads: [], projects: [] },
+        getSidebar: () => ({ threads: [], projects: [] }),
       },
       "core/util.js": { randomId: () => "rid-1" },
       "ui/button.js": {
@@ -5548,7 +5548,7 @@ test("Claude 压缩已受理后不按等待时长提示，真实未知仍可重�
         readMainComposerState: () => ({}),
         readMainSessionState: () => ({ selectedId: "claude-fixture", thread }),
       },
-      "core/state.js": { connected: true, session: { device: { id: "device" } } },
+      "core/state.js": { getConnected: () => true, session: { device: { id: "device" } } },
       "core/util.js": { randomId: () => "rid-1" },
       "features/api.js": { api: async () => ({}), operationErrorState: () => null, receiptResultState: () => null },
       "features/composer/model-identity.js": { modelIdentityMatches: () => true },

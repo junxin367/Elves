@@ -943,8 +943,10 @@ pub(crate) struct Antigravity {
     /// 按 `(instance_id, native_id, source)` 对 `harness.antigravity_external_occupancy` 诊断日志做 30s 节流。
     occupancy_log_throttle: std::sync::Mutex<HashMap<(String, String, &'static str), Instant>>,
     controller: OnceLock<Weak<HarnessController>>,
-    /// 独立规范化会话存储桥接（Phase 3 双写镜像；通过 `attach_session_store` 挂载以保持 `Antigravity::new` 签名兼容）。
-    session_store: OnceLock<Arc<crate::session_store_bridge::SessionStoreBridge>>,
+    /// 独立规范化会话存储桥接（ARCH-R02 阶段 C 起为唯一主读写存储；通过 `new_with_session_store` 提前挂载）。
+    session_store: Arc<OnceLock<Arc<crate::session_store_bridge::SessionStoreBridge>>>,
+    /// ARCH-R02 阶段 B/C / MEM-001 M1：Antigravity 会话正文按字节上限 LRU 有界缓存（替换不可释放的永久 `OnceLock`）。
+    turn_cache: Arc<crate::turn_cache::BoundedTurnCache>,
     accepting: AtomicBool,
     lifecycle_gate: RwLock<()>,
     epoch: String,
@@ -1007,16 +1009,30 @@ impl Antigravity {
     }
 }
 
-/// Antigravity 轮次启动/懒加载幂等归一化：清理临时运行态标记、断开计时器并收尾残留 `inProgress` 或被动续跑项。
+/// Antigravity 轮次启动/懒加载幂等归一化：清理临时运行态标记、断开计时器、收尾残留 `inProgress` 或被动续跑项，
+/// 并对已终结轮次执行 MEM-001 M6 `dynamicToolCall` 三份重复文本去重（仅在单轮确有变动时触发 COW 写入）。
 /// 返回 `Some((pause_key, is_main_turn_interrupted))` 供有排队消息的活跃会话暂停队列。
-pub(super) fn normalize_loaded_turns(
-    turns: &mut Vec<Value>,
+pub(super) fn normalize_loaded_turns<T: crate::turn_cache::TurnMut>(
+    turns: &mut [T],
     native_id: &str,
 ) -> Option<(String, bool)> {
-    for turn in turns.iter_mut() {
-        if let Some(obj) = turn.as_object_mut() {
-            obj.remove("_sessionMissing");
+    for turn_slot in turns.iter_mut() {
+        let needs_cleanup = {
+            let tv = turn_slot.as_value();
+            tv.get(elves_protocol_types::internal_keys::KEY_SESSION_MISSING)
+                .is_some()
+                || tv["items"]
+                    .as_array()
+                    .is_some_and(|items| items.iter().any(|item| item["pendingSteering"] == true))
+                || crate::generation_metrics::needs_disconnect(tv)
+                || projection::turn_has_redundant_settled_dynamic_tool_text(tv)
+        };
+        if !needs_cleanup {
+            continue;
         }
+        let turn = turn_slot.as_value_mut();
+        elves_protocol_types::TurnMut::new(turn)
+            .remove_field(elves_protocol_types::internal_keys::KEY_SESSION_MISSING);
         if let Some(items) = turn["items"].as_array_mut() {
             for item in items.iter_mut() {
                 if item["pendingSteering"] == true
@@ -1027,10 +1043,12 @@ pub(super) fn normalize_loaded_turns(
             }
         }
         crate::generation_metrics::update_turn(turn, |timing| timing.disconnect());
+        let _ = projection::dedup_settled_dynamic_tool_calls_in_turn(turn);
     }
     let turns_len = turns.len();
-    let last = turns.last_mut()?;
-    if last["status"] == "inProgress" {
+    let last_slot = turns.last_mut()?;
+    if last_slot.as_value()["status"] == "inProgress" {
+        let last = last_slot.as_value_mut();
         last["status"] = json!("interrupted");
         last["error"] = json!({
             "source": "antigravity",
@@ -1038,6 +1056,7 @@ pub(super) fn normalize_loaded_turns(
             "message": "服务曾重启，请核对上下文后继续；未自动重发消息"
         });
         projection::finalize_turn_items(last, false, true, now_ms());
+        let _ = projection::dedup_settled_dynamic_tool_calls_in_turn(last);
         let interrupted_id = last["id"]
             .as_str()
             .filter(|s| !s.is_empty())
@@ -1047,7 +1066,21 @@ pub(super) fn normalize_loaded_turns(
     } else {
         // 被动唤醒期间若有写操作触发落盘且服务随后重启，末轮虽保持原终态但可能残留进行中非子代理条目；
         // 启动/懒加载恢复时统一收尾，若确有工具被强制中断且存在排队消息则暂停队列等待人工核对。
+        let has_lingering = last_slot
+            .as_value()
+            .get("items")
+            .and_then(Value::as_array)
+            .is_some_and(|items| {
+                items
+                    .iter()
+                    .any(|it| it["status"] == "inProgress" && it["type"] != "collabAgentToolCall")
+            });
+        if !has_lingering {
+            return None;
+        }
+        let last = last_slot.as_value_mut();
         let finalized = finalize_lingering_passive_items(last, now_ms(), native_id);
+        let _ = projection::dedup_settled_dynamic_tool_calls_in_turn(last);
         finalized
             .iter()
             .find(|it| it["status"] == "interrupted")
@@ -1067,54 +1100,103 @@ pub(super) fn normalize_loaded_turns(
 
 impl Antigravity {
     pub(crate) fn new(directory: &Path) -> anyhow::Result<Arc<Self>> {
+        Self::new_with_session_store(directory, None)
+    }
+
+    /// 构造 Antigravity 引擎并提前挂载 `session_store`（ARCH-R02 阶段 C / D1 选项 B）：
+    /// 停写旧 `{id}.json` 后，重启期对活跃/排队 `eager` 会话优先从 SQLite WAL 还原最新轮次完成中断收尾，
+    /// 仅当 SQLite 尚未入库时才惰性回退只读旧 `{id}.json`（绝不删除或截断既有用户旧文件）。
+    pub(crate) fn new_with_session_store(
+        directory: &Path,
+        initial_session_store: Option<Arc<crate::session_store_bridge::SessionStoreBridge>>,
+    ) -> anyhow::Result<Arc<Self>> {
         let storage = crate::storage::Database::open(directory)?;
         let mut saved: SavedStore = storage.load(crate::storage::Domain::Antigravity)?;
         let turns_dir = directory.join(TURNS_DIR);
         let deletions = crate::session_deletion::Store::new(directory, "antigravity")?;
-        // 启动优化：仅对重启前活跃或含排队消息的极少数会话立即读盘完成中断收尾；
-        // 其余已完结历史会话仅挂载懒加载侧文件单元，避免 45223 监听前同步反序列化数百 MiB 历史 JSON。
+        let turn_cache = crate::turn_cache::BoundedTurnCache::with_configured_limit();
+        let session_store = Arc::new(OnceLock::new());
+        if let Some(bridge) = initial_session_store {
+            let _ = session_store.set(bridge);
+        }
+        // ARCH-R02 阶段 C / MEM-001 M1：启动期仅对重启前活跃或含排队消息的极少数会话立即加载完成中断收尾；
+        // 其余已完结历史会话一律挂载轻量 `TurnSlot`（0 字节读盘、0 字节 JSON 解析），并可随 LRU 预算自由驱逐。
         for conversation in saved.conversations.values_mut() {
             conversation.remote_queue.recover();
             let eager = conversation.active_turn_id.is_some()
                 || !conversation.remote_queue.messages.is_empty();
+            let turn_file = turns_dir.join(format!("{}.json", conversation.id));
             if conversation.turns.is_empty() {
-                let turn_file = turns_dir.join(format!("{}.json", conversation.id));
                 if eager {
-                    if let Ok(bytes) = std::fs::read(&turn_file)
+                    let from_sqlite = session_store.get().and_then(|bridge| {
+                        bridge
+                            .load_session_turns_hydrated_blocking(&conversation.id)
+                            .ok()
+                            .flatten()
+                    });
+                    if let Some(turns) = from_sqlite {
+                        conversation.turns = turns.into();
+                    } else if turn_file.is_file()
+                        && let Ok(bytes) = std::fs::read(&turn_file)
                         && let Ok(turns) = serde_json::from_slice::<Vec<Value>>(&bytes)
                     {
                         conversation.turns = turns.into();
+                    } else {
+                        conversation.turns = SharedTurns::unloaded_with_cache(
+                            conversation.id.clone(),
+                            turn_file.clone(),
+                            conversation.native_id.clone(),
+                            &turn_cache,
+                            &session_store,
+                        );
                     }
-                } else if turn_file.is_file() {
-                    conversation.turns =
-                        SharedTurns::unloaded(turn_file, conversation.native_id.clone());
+                } else {
+                    conversation.turns = SharedTurns::unloaded_with_cache(
+                        conversation.id.clone(),
+                        turn_file.clone(),
+                        conversation.native_id.clone(),
+                        &turn_cache,
+                        &session_store,
+                    );
                 }
             }
             if conversation.turns.is_loaded() {
                 let native_id = conversation.native_id.clone();
-                if let Some((pause_key, main_interrupted)) =
-                    normalize_loaded_turns(&mut conversation.turns, &native_id)
+                let interrupted_outcome =
+                    normalize_loaded_turns(conversation.turns.untracked_arcs_mut(), &native_id);
+                if let Some((pause_key, main_interrupted)) = interrupted_outcome.as_ref()
                     && !conversation.remote_queue.messages.is_empty()
                 {
-                    let reason = if main_interrupted {
+                    let reason = if *main_interrupted {
                         "服务曾重启，上一轮已中断，队列已暂停；请核对后手动重试"
                     } else {
                         "服务曾重启，被动续跑中的工具未确认完成，队列已暂停；请核对后手动重试"
                     };
-                    conversation
-                        .remote_queue
-                        .pause_for_error(&pause_key, reason);
+                    conversation.remote_queue.pause_for_error(pause_key, reason);
                 }
                 if conversation.edit_history_head.is_empty() {
                     conversation.edit_history_head =
                         format!("agy-head-{}", conversation.turns.len());
                 }
                 // 对已加载会话同步补齐持久化末轮摘要索引，确保失败会话红三角与异常保护立即可用。
-                if let Some(loaded) = conversation.turns.loaded_slice() {
+                if let Some(loaded) = conversation.turns.loaded_arc() {
                     conversation.last_turn_outcome = encode_cached_outcome(
-                        crate::service_history::latest_turn_outcome(loaded, false),
+                        crate::service_history::latest_turn_outcome(&loaded, false),
                     );
                 }
+                // 未发生重启中断改写的会话清掉未同步标记，允许立即按 LRU 预算驱逐；
+                // 发生了重启收尾改写的会话保留未同步脏标记（下一次落盘同步 SQLite，期间读路径直接命中最新内存态）。
+                if interrupted_outcome.is_none() {
+                    let _ = conversation.turns.take_mirror_dirty();
+                }
+                conversation.turns.seed_into_slot(
+                    &conversation.id,
+                    turn_file,
+                    conversation.native_id.clone(),
+                    &turn_cache,
+                    &session_store,
+                    interrupted_outcome.is_some(),
+                );
             }
             conversation.active_turn_id = None;
             conversation.passive_wakeup.clear_active();
@@ -1152,7 +1234,7 @@ impl Antigravity {
             "antigravity",
             CATALOG_TTL,
         );
-        Ok(Arc::new_cyclic(|weak| Self {
+        let service = Arc::new_cyclic(|weak| Self {
             weak: weak.clone(),
             directory: directory.to_owned(),
             storage,
@@ -1201,7 +1283,8 @@ impl Antigravity {
             read_occupancy_inflight: std::sync::Mutex::new(HashMap::new()),
             occupancy_log_throttle: std::sync::Mutex::new(HashMap::new()),
             controller: OnceLock::new(),
-            session_store: OnceLock::new(),
+            session_store,
+            turn_cache,
             accepting: AtomicBool::new(true),
             lifecycle_gate: RwLock::new(()),
             epoch: format!("antigravity-{}", uuid::Uuid::new_v4()),
@@ -1220,15 +1303,45 @@ impl Antigravity {
             test_passive_watchdog_override: std::sync::Mutex::new(None),
             #[cfg(test)]
             test_rewind_override: std::sync::Mutex::new(None),
-        }))
+        });
+        let weak_for_evict = Arc::downgrade(&service);
+        service.turn_cache.set_eviction_hook(Arc::new(move || {
+            if let Some(svc) = weak_for_evict.upgrade() {
+                svc.saved.refresh_published_after_evict();
+            }
+        }));
+        Ok(service)
     }
 
-    /// 挂载独立规范化会话存储桥接（Phase 3 双写镜像；不改动 `Antigravity::new` 签名以保持既有单测兼容）。
+    /// 挂载独立规范化会话存储桥接（ARCH-R02 阶段 C 起为唯一主读写存储；保留给先调 `Antigravity::new` 的独立单测）。
+    #[allow(dead_code)]
     pub(crate) fn attach_session_store(
         &self,
         bridge: Arc<crate::session_store_bridge::SessionStoreBridge>,
     ) {
         let _ = self.session_store.set(bridge);
+    }
+
+    /// 暴露有界正文缓存供诊断统计与测试验证。
+    #[allow(dead_code)]
+    pub(crate) fn turn_cache(&self) -> &Arc<crate::turn_cache::BoundedTurnCache> {
+        &self.turn_cache
+    }
+
+    /// 内存观测统计（MEM-001 M5）：零锁竞争汇报 Antigravity 正文有界缓存字节、上限、已载会话数与驱逐次数。
+    pub(crate) fn memory_stats(&self) -> Value {
+        let cache = self.turn_cache.stats();
+        let snap = self.saved.read_snapshot();
+        let conversations = snap.conversations.len();
+        let active_conversations = snap.conversations.values().filter(|c| !c.deleted).count();
+        json!({
+            "conversations": conversations,
+            "activeConversations": active_conversations,
+            "turnCacheLoadedSessions": cache.loaded_sessions,
+            "turnCacheBytes": cache.total_bytes,
+            "turnCacheMaxBytes": cache.max_bytes,
+            "turnCacheEvictions": cache.evictions,
+        })
     }
 
     pub(crate) fn attach(self: &Arc<Self>, controller: Weak<HarnessController>) {
@@ -1343,7 +1456,7 @@ impl Antigravity {
         // 只更新用户在「设置 → 会话实例」里显式启用的实例，默认关闭的不替用户更新。
         let enabled = controller
             .engines
-            .shared_settings
+            .shared_settings()
             .enabled_antigravity_instance_ids()
             .await;
         if enabled.is_empty() {
@@ -1436,24 +1549,38 @@ impl Antigravity {
             if !service.is_accepting() {
                 return;
             }
+            let bridge_opt = service.session_store.get().cloned();
             let computed = tokio::task::spawn_blocking(move || {
                 let mut outcomes = Vec::with_capacity(missing.len());
                 for (id, native_id, path) in missing {
-                    let encoded = match std::fs::read(&path) {
-                        Ok(bytes) => match serde_json::from_slice::<Vec<Value>>(&bytes) {
-                            Ok(mut turns) => {
-                                let _ = normalize_loaded_turns(&mut turns, &native_id);
-                                Some(encode_cached_outcome(
-                                    crate::service_history::latest_turn_outcome(&turns, false),
-                                ))
+                    let sqlite_turns = bridge_opt.as_ref().and_then(|bridge| {
+                        bridge
+                            .load_session_turns_hydrated_blocking(&id)
+                            .ok()
+                            .flatten()
+                    });
+                    let encoded = if let Some(mut turns) = sqlite_turns {
+                        let _ = normalize_loaded_turns(&mut turns, &native_id);
+                        Some(encode_cached_outcome(
+                            crate::service_history::latest_turn_outcome(&turns, false),
+                        ))
+                    } else {
+                        match std::fs::read(&path) {
+                            Ok(bytes) => match serde_json::from_slice::<Vec<Value>>(&bytes) {
+                                Ok(mut turns) => {
+                                    let _ = normalize_loaded_turns(&mut turns, &native_id);
+                                    Some(encode_cached_outcome(
+                                        crate::service_history::latest_turn_outcome(&turns, false),
+                                    ))
+                                }
+                                Err(_) => Some(encode_cached_outcome(Value::Null)),
+                            },
+                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                                Some(encode_cached_outcome(Value::Null))
                             }
-                            Err(_) => Some(encode_cached_outcome(Value::Null)),
-                        },
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                            Some(encode_cached_outcome(Value::Null))
+                            // 瞬时 IO 占锁错误跳过本次回填，留待下次重启或按需访问处理。
+                            Err(_) => None,
                         }
-                        // 瞬时 IO 占锁错误跳过本次回填，留待下次重启或按需访问处理。
-                        Err(_) => None,
                     };
                     if let Some(value) = encoded {
                         outcomes.push((id, value));
@@ -1510,7 +1637,7 @@ impl Antigravity {
             };
             let enabled = controller
                 .engines
-                .shared_settings
+                .shared_settings()
                 .enabled_antigravity_instance_ids()
                 .await;
             if enabled.is_empty() {
@@ -1771,7 +1898,7 @@ impl Antigravity {
                 .controller
                 .get()
                 .and_then(Weak::upgrade)
-                .is_some_and(|c| c.tunnel.closing.load(Ordering::Acquire))
+                .is_some_and(|c| c.tunnel.is_closing())
     }
 
     pub(crate) async fn release(self: &Arc<Self>) {
@@ -1992,41 +2119,54 @@ impl Antigravity {
                 "Antigravity 业务存储曾写入失败，已暂停新的派发；请检查磁盘后退出并重新启动 Elves"
             );
         }
-        // 写盘前对目标会话执行可失败物化并序列化：彻底消除 Check-Before-Load 漏洞；
-        // 若遇单会话瞬时读锁错误（尚未触碰磁盘/SQLite 写入），仅回滚本次未提交改动到已发布基线并返回错误，
+        // 写盘前对目标会话执行可失败物化并（按需）做 MEM-001 M6 终态工具去重：
+        // 若遇单会话瞬时读错（尚未触碰磁盘/SQLite 写入），仅回滚本次未提交改动到已发布基线并返回错误，
         // 绝不置位全局 `storage_failed` 熔断其他健康会话。
-        let body = if let Some(id) = touched_turn_id
+        let touched_materialized = if let Some(id) = touched_turn_id
             && let Some(c) = saved.conversations.get_mut(id)
         {
-            let Ok(slice) = c.turns.try_materialize() else {
+            if c.turns.try_materialize_arc().is_err() {
                 *saved = (*self.saved.read_snapshot()).clone();
                 self.saved.publish(saved);
                 anyhow::bail!(
-                    "Antigravity 会话 {} 正文侧文件读取失败，已阻止覆盖写入以保护历史记录",
+                    "Antigravity 会话 {} 正文读取失败，已阻止覆盖写入以保护历史记录",
                     id
                 );
-            };
-            Some((
-                self.directory.join(TURNS_DIR).join(format!("{id}.json")),
-                serde_json::to_vec(slice)?,
-            ))
+            }
+            Self::dedup_settled_dynamic_tools_in_conversation(c);
+            c.turns.loaded_arc().map(|arc| (id.to_owned(), arc))
         } else {
             None
         };
+        let bridge_opt = self.session_store.get().cloned();
         let result = async {
             // 更新本次触碰会话的末轮结果摘要，同时顺带补齐任意已加载但尚未建索引的旧存档会话。
             for (id, c) in saved.conversations.iter_mut() {
                 let is_touched = touched_turn_id == Some(id.as_str());
                 if (is_touched || decode_cached_outcome(&c.last_turn_outcome).is_none())
-                    && let Some(loaded) = c.turns.loaded_slice()
+                    && let Some(loaded) = c.turns.loaded_arc()
                 {
                     c.last_turn_outcome = encode_cached_outcome(
-                        crate::service_history::latest_turn_outcome(loaded, false),
+                        crate::service_history::latest_turn_outcome(&loaded, false),
                     );
                 }
             }
             let metadata = serde_json::to_value(&*saved)?;
-            if let Some((path, bytes)) = body {
+            if let Some(bridge) = bridge_opt.as_ref() {
+                // ARCH-R02 阶段 B：已挂载 `session_store` 时先经单一写入者按脏轮次同步原子提交 SQLite WAL，
+                // 再写轻量 `harness.db` 元数据；旧 `{id}.json` 延后至提交确认后异步合流备份。
+                let prev_snapshot = self.saved.read_snapshot();
+                let commits = self.claim_session_store_commits(
+                    bridge,
+                    &prev_snapshot,
+                    saved,
+                    touched_turn_id,
+                );
+                Self::commit_session_store_sync(bridge, commits).await?;
+            } else if let Some((ref id, ref turns_arc)) = touched_materialized {
+                let path = self.directory.join(TURNS_DIR).join(format!("{id}.json"));
+                let bytes =
+                    serde_json::to_vec(&crate::turn_cache::SerializeTurns(turns_arc.as_slice()))?;
                 tokio::task::spawn_blocking(move || crate::settings::atomic_write(&path, &bytes))
                     .await
                     .context("Antigravity 正文写入任务异常")??;
@@ -2064,13 +2204,56 @@ impl Antigravity {
                 json!({"error":format!("{failure:#}"),"dispatchPaused":true}),
             );
         } else {
-            let prev_snapshot = self.session_store.get().map(|_| self.saved.read_snapshot());
-            self.saved.publish(saved);
-            if let Some(prev_snapshot) = prev_snapshot {
-                self.schedule_session_store_mirrors(&prev_snapshot, saved, touched_turn_id);
+            // 落盘成功后将已加载正文交回有界缓存槽并释放 `SavedStore` 上的 `staged` 强引用，
+            // 同时同步所有会话的活跃状态，保证任务结束后立即允许 LRU 预算驱逐。
+            let turns_dir = self.directory.join(TURNS_DIR);
+            for (id, c) in saved.conversations.iter_mut() {
+                if c.deleted {
+                    continue;
+                }
+                let active = c.effective_active_turn_id().is_some();
+                if c.turns.is_loaded() {
+                    let turn_file = turns_dir.join(format!("{id}.json"));
+                    c.turns.ensure_slot(
+                        id,
+                        turn_file,
+                        c.native_id.clone(),
+                        &self.turn_cache,
+                        &self.session_store,
+                    );
+                    c.turns.commit_to_slot(active);
+                }
             }
+            // ARCH-R02 阶段 C（用户拍板 D1 选项 B）：已停止写入旧 `{id}.json`，
+            // 仅保留首次访问旧会话时的只读惰性导入（计划保留至 `v0.3.0` 或正式发版满 90 天）。
+            self.saved.publish(saved);
         }
         result
+    }
+
+    /// MEM-001 M6：落盘前兜底扫描已加载轮次中的终态 `dynamicToolCall`，
+    /// 仅对确含冗余三份文本的轮次按需单轮 COW 清理并精确标脏，无冗余时 0 拷贝。
+    fn dedup_settled_dynamic_tools_in_conversation(c: &mut Conversation) {
+        let Some(loaded) = c.turns.loaded_arc() else {
+            return;
+        };
+        let active_id = c.effective_active_turn_id().map(str::to_owned);
+        let dirty_indices: Vec<usize> = loaded
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, turn)| {
+                let is_active = active_id
+                    .as_deref()
+                    .is_some_and(|aid| turn["id"].as_str() == Some(aid));
+                (!is_active && projection::turn_has_redundant_settled_dynamic_tool_text(turn))
+                    .then_some(idx)
+            })
+            .collect();
+        for idx in dirty_indices {
+            if let Some(turn) = c.turns.get_mut(idx) {
+                projection::dedup_settled_dynamic_tool_calls_in_turn(turn);
+            }
+        }
     }
 
     fn build_session_store_meta(c: &Conversation) -> crate::session_store_bridge::SessionMetaInput {
@@ -2090,13 +2273,11 @@ impl Antigravity {
         )
     }
 
-    /// 构建镜像与惰性导入载荷：完整保留每轮 `_acpUsage` 与 `_agyUsageIncomplete` 供规范化账本提取；
-    /// 绝不把单步上下文占用 `c.token_usage` 写入顶层 `tokenUsage`（该字段仅表征上下文窗口占用，
-    /// 非历史累计总消耗，误入顶层兜底会导致单步值冒充历史总消费并在后续覆写丢账）。
-    fn build_session_store_payload(model: &str, turns: &[Value]) -> Value {
+    /// 构建镜像与惰性导入载荷：ARCH-R03（D2 选项 A）移除 `session_token_ledger` 后，
+    /// 会话库仅存储 4 张核心会话表，因此只传递轮次数组（Antigravity Token 统计继续走 `antigravity-metrics` 生产真源）。
+    fn build_session_store_payload<T: Serialize>(turns: T) -> Value {
         json!({
             "turns": turns,
-            "model": model,
         })
     }
 
@@ -2112,24 +2293,16 @@ impl Antigravity {
             || old.config.user != new.config.user
     }
 
-    /// 【向后兼容双写镜像（计划保留至 `v0.3.0` 或正式发版满 90 天后评估切换为主存储并移除旧 `{id}.json` 兼容读；
-    /// 已登记于 `docs/待跟进/架构优化方向索引.md`）】
-    ///
-    /// 在 `persist_locked` 落盘成功并 `publish` 后调用：
-    /// - 对本次新标删（或移除）的会话调度级联删除；
-    /// - 对 `touched_turn_id` 对应存活且正文已加载的会话以 COW `Arc` 非阻塞调度全量快照镜像；
-    /// - 对 `touched_turn_id == None`（重命名、换绑 `native_id`、改模型等）及其他元数据变更会话，
-    ///   同步触发轻量 `session_meta` 更新（新增且已加载会话走快照镜像），
-    ///   绝不在持有 `saved` 锁期间等待 SQLite I/O，也绝不唤醒未加载的冷会话侧文件。
-    fn schedule_session_store_mirrors(
+    /// ARCH-R02 阶段 B：领走本批待提交至 `session-store.db` 的增量轮次、纯元数据变更与删除指令，
+    /// 供 `commit_session_store_sync` 经单一写入者同步原子落盘（零冷会话唤醒、零整会话重导）。
+    fn claim_session_store_commits(
         &self,
+        bridge: &Arc<crate::session_store_bridge::SessionStoreBridge>,
         prev: &SavedStore,
-        current: &SavedStore,
+        current: &mut SavedStore,
         touched_turn_id: Option<&str>,
-    ) {
-        let Some(bridge) = self.session_store.get() else {
-            return;
-        };
+    ) -> Vec<AntigravitySessionCommit> {
+        let mut commits = Vec::new();
         let mut delete_ids = BTreeSet::new();
         for (id, old) in &prev.conversations {
             if !old.deleted
@@ -2146,68 +2319,157 @@ impl Antigravity {
             delete_ids.insert(tid.to_owned());
         }
         for id in &delete_ids {
-            let generation = bridge.next_mirror_generation(id);
-            bridge.schedule_mirror_delete(generation, id.clone());
+            let generation = bridge.next_mirror_delete_generation(id);
+            commits.push(AntigravitySessionCommit::Delete(generation, id.clone()));
         }
-        let mut mirrored_snapshot_id: Option<&str> = None;
+        let mut mirrored_incremental_ids: BTreeSet<String> = BTreeSet::new();
         if let Some(tid) = touched_turn_id
             && !Self::is_subagent_id(tid)
             && !delete_ids.contains(tid)
-            && let Some(c) = current.conversations.get(tid)
+            && let Some(c) = current.conversations.get_mut(tid)
             && !c.deleted
-            && c.turns.loaded_slice().is_some()
+            && let Some(turns_arc) = c.turns.loaded_arc()
         {
+            let mut dirty = c.turns.take_mirror_dirty();
+            let (prev_active_len, prev_updated_at_ms) = prepare_antigravity_dirty_delta(
+                prev.conversations.get(tid),
+                &turns_arc,
+                &mut dirty,
+            );
             let generation = bridge.next_mirror_generation(tid);
-            let meta = Self::build_session_store_meta(c);
-            let model = c.model.clone();
-            let turns = c.turns.clone();
-            bridge.schedule_mirror_snapshot_lazy(generation, meta, move || {
-                let loaded = turns.loaded_slice()?;
-                Some(Self::build_session_store_payload(&model, loaded))
-            });
-            mirrored_snapshot_id = Some(tid);
+            commits.push(AntigravitySessionCommit::Incremental(
+                crate::session_store_bridge::IncrementalMirrorInput {
+                    content_generation: generation,
+                    meta: Self::build_session_store_meta(c),
+                    turns: turns_arc,
+                    dirty,
+                    prev_active_len,
+                    prev_updated_at_ms,
+                },
+            ));
+            mirrored_incremental_ids.insert(tid.to_owned());
         }
-        for (id, c) in &current.conversations {
+        for (id, c) in &mut current.conversations {
             if c.deleted
                 || Self::is_subagent_id(id)
                 || delete_ids.contains(id)
-                || mirrored_snapshot_id == Some(id.as_str())
+                || mirrored_incremental_ids.contains(id)
             {
                 continue;
             }
             match prev.conversations.get(id) {
                 None => {
-                    if c.turns.loaded_slice().is_some() {
+                    if let Some(turns_arc) = c.turns.loaded_arc() {
+                        let mut dirty = c.turns.take_mirror_dirty();
+                        dirty.mark_full();
                         let generation = bridge.next_mirror_generation(id);
-                        let meta = Self::build_session_store_meta(c);
-                        let model = c.model.clone();
-                        let turns = c.turns.clone();
-                        bridge.schedule_mirror_snapshot_lazy(generation, meta, move || {
-                            let loaded = turns.loaded_slice()?;
-                            Some(Self::build_session_store_payload(&model, loaded))
-                        });
+                        commits.push(AntigravitySessionCommit::Incremental(
+                            crate::session_store_bridge::IncrementalMirrorInput {
+                                content_generation: generation,
+                                meta: Self::build_session_store_meta(c),
+                                turns: turns_arc,
+                                dirty,
+                                prev_active_len: None,
+                                prev_updated_at_ms: None,
+                            },
+                        ));
                     }
                 }
                 Some(old) if old.deleted => {
-                    if c.turns.loaded_slice().is_some() {
+                    if let Some(turns_arc) = c.turns.loaded_arc() {
+                        let mut dirty = c.turns.take_mirror_dirty();
+                        dirty.mark_full();
                         let generation = bridge.next_mirror_generation(id);
-                        let meta = Self::build_session_store_meta(c);
-                        let model = c.model.clone();
-                        let turns = c.turns.clone();
-                        bridge.schedule_mirror_snapshot_lazy(generation, meta, move || {
-                            let loaded = turns.loaded_slice()?;
-                            Some(Self::build_session_store_payload(&model, loaded))
-                        });
+                        commits.push(AntigravitySessionCommit::Incremental(
+                            crate::session_store_bridge::IncrementalMirrorInput {
+                                content_generation: generation,
+                                meta: Self::build_session_store_meta(c),
+                                turns: turns_arc,
+                                dirty,
+                                prev_active_len: None,
+                                prev_updated_at_ms: None,
+                            },
+                        ));
+                    }
+                }
+                Some(old) if c.turns.has_unmirrored_dirty() => {
+                    if let Some(turns_arc) = c.turns.loaded_arc() {
+                        let mut dirty = c.turns.take_mirror_dirty();
+                        let (prev_active_len, prev_updated_at_ms) =
+                            prepare_antigravity_dirty_delta(Some(old), &turns_arc, &mut dirty);
+                        let generation = bridge.next_mirror_generation(id);
+                        commits.push(AntigravitySessionCommit::Incremental(
+                            crate::session_store_bridge::IncrementalMirrorInput {
+                                content_generation: generation,
+                                meta: Self::build_session_store_meta(c),
+                                turns: turns_arc,
+                                dirty,
+                                prev_active_len,
+                                prev_updated_at_ms,
+                            },
+                        ));
                     }
                 }
                 Some(old) if Self::conversation_meta_mirror_changed(old, c) => {
                     let generation = bridge.next_mirror_meta_generation(id);
                     let meta = Self::build_session_store_meta(c);
-                    bridge.schedule_mirror_meta_update(generation, meta);
+                    commits.push(AntigravitySessionCommit::UpdateMeta(generation, meta));
                 }
                 Some(_) => {}
             }
         }
+        commits
+    }
+
+    /// ARCH-R02 阶段 B 主写提交：经单一写入者同步原子落盘本批变更至 SQLite WAL。
+    async fn commit_session_store_sync(
+        bridge: &Arc<crate::session_store_bridge::SessionStoreBridge>,
+        commits: Vec<AntigravitySessionCommit>,
+    ) -> anyhow::Result<()> {
+        for commit in commits {
+            match commit {
+                AntigravitySessionCommit::Delete(generation, session_id) => {
+                    bridge
+                        .commit_delete_session_sync(generation, &session_id)
+                        .await?;
+                }
+                AntigravitySessionCommit::UpdateMeta(generation, meta) => {
+                    bridge.commit_update_meta_sync(generation, meta).await?;
+                }
+                AntigravitySessionCommit::Incremental(input) => {
+                    bridge.commit_incremental_sync(input).await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// ARCH-R01：无锁读取内存中已加载 Antigravity 会话的主数据快照（绝不唤醒冷会话读盘），
+    /// 供 `turnIndex` / `turnsAround` / `hydrateOutput` 在镜像落后时直接返回最新内存窗口。
+    pub(crate) fn loaded_session_store_memory_snapshot(
+        &self,
+        thread_id: &str,
+    ) -> Option<crate::session_store_bridge::LoadedSessionMemorySnapshot> {
+        if !Self::owns_id(thread_id)
+            || Self::is_subagent_id(thread_id)
+            || thread_id.contains(['/', '\\'])
+            || self.deletions.confirmed_thread(thread_id)
+        {
+            return None;
+        }
+        let snapshot = self.saved.read_snapshot();
+        let c = snapshot.conversations.get(thread_id)?;
+        if c.deleted {
+            return None;
+        }
+        let turns = c.turns.loaded_arc()?;
+        Some(crate::session_store_bridge::LoadedSessionMemorySnapshot {
+            backend: "antigravity",
+            native_id: c.native_id.clone(),
+            updated_at_ms: i64::try_from(c.updated_at).unwrap_or(i64::MAX),
+            turns,
+            has_unmirrored_turns: c.turns.has_unmirrored_dirty(),
+        })
     }
 
     /// 对 `/api/read/turnsAround` 从 `session-store.db` 读出的 Antigravity 轮次执行与 `displayed_turn` 同款展示投影与清洗：
@@ -2259,15 +2521,52 @@ impl Antigravity {
     }
 
     #[cfg(test)]
+    pub(crate) async fn test_push_turn_and_save(
+        &self,
+        id: &str,
+        turn: Value,
+    ) -> anyhow::Result<()> {
+        let mut saved = self.saved.lock().await;
+        let c = saved
+            .conversations
+            .get_mut(id)
+            .context("测试 Antigravity 会话不存在")?;
+        c.turns.push(turn);
+        c.updated_at = c.updated_at.saturating_add(1_000);
+        self.persist_locked(&mut saved, Some(id)).await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn test_mutate_turn_and_save(
+        &self,
+        id: &str,
+        turn_index: usize,
+        mutate: impl FnOnce(&mut Value),
+    ) -> anyhow::Result<()> {
+        let mut saved = self.saved.lock().await;
+        let c = saved
+            .conversations
+            .get_mut(id)
+            .context("测试 Antigravity 会话不存在")?;
+        let turn = c
+            .turns
+            .get_mut(turn_index)
+            .context("测试目标轮次下标越界")?;
+        mutate(turn);
+        c.updated_at = c.updated_at.saturating_add(1_000);
+        self.persist_locked(&mut saved, Some(id)).await
+    }
+
+    #[cfg(test)]
     pub(crate) fn test_is_turns_loaded(&self, id: &str) -> Option<bool> {
         self.saved
             .read_snapshot()
             .conversations
             .get(id)
-            .map(|c| c.turns.loaded_slice().is_some())
+            .map(|c| c.turns.loaded_arc().is_some())
     }
 
-    /// 【向后兼容惰性导入（计划保留至 `v0.3.0` 或正式发版满 90 天后评估切换为主存储并移除旧 `{id}.json` 兼容读；
+    /// 【向后兼容惰性导入（计划保留至 `v0.3.0` 或正式发版满 90 天后评估移除旧 `{id}.json` 兼容读；
     /// 已登记于 `docs/待跟进/架构优化方向索引.md`）】
     ///
     /// 只读导出单个存活 Antigravity 会话的规范化快照供首次访问只读端点时按需导入 `session-store.db`：
@@ -2292,15 +2591,15 @@ impl Antigravity {
             }
             c.clone()
         };
-        let turns = if let Some(loaded) = conversation.turns.loaded_slice() {
-            loaded.to_vec()
+        let payload = if let Some(loaded) = conversation.turns.loaded_arc() {
+            Self::build_session_store_payload(crate::turn_cache::SerializeTurns(loaded.as_slice()))
         } else {
             let path = self
                 .directory
                 .join(TURNS_DIR)
                 .join(format!("{}.json", conversation.id));
             let native_id = conversation.native_id.clone();
-            tokio::task::spawn_blocking(move || match std::fs::read(&path) {
+            let turns = tokio::task::spawn_blocking(move || match std::fs::read(&path) {
                 Ok(bytes) => serde_json::from_slice::<Vec<Value>>(&bytes)
                     .ok()
                     .map(|mut turns| {
@@ -2312,10 +2611,10 @@ impl Antigravity {
             })
             .await
             .ok()
-            .flatten()?
+            .flatten()?;
+            Self::build_session_store_payload(&turns)
         };
         let meta = Self::build_session_store_meta(&conversation);
-        let payload = Self::build_session_store_payload(&conversation.model, &turns);
         Some((meta, payload))
     }
 
@@ -2870,12 +3169,25 @@ impl Antigravity {
         }
         self.sync_local_transcript_if_available(id).await;
         let mut c = self.conversation(id).await?;
+        let use_session_store = self.session_store.get().is_some();
         // 活跃轮次跳过整段本地转录同步，或旧缓存卡片尚未回填 ID 时，按需只读本地转录静默补齐子代理身份，
         // 避免在 reconcile_turn_subagent_cards 核对真实终态前经 SSE 抢发 active 事件；紧接着随本次 HTTP 响应返回真实终态。
-        if subagents::turns_have_completed_unbound_subagent_cards(
-            &c.turns,
-            c.effective_active_turn_id(),
-        ) {
+        // ARCH-R02 阶段 A：走 SQLite 读路径且会话为冷会话时绝不在此处解引用 `c.turns` 唤醒 OnceLock，
+        // 改由 SQLite 读出本页后按需检测本页是否存在未绑定子代理卡片再回填。
+        let should_prefill_subagents = if use_session_store {
+            c.turns.loaded_arc().is_some_and(|loaded| {
+                subagents::turns_have_completed_unbound_subagent_cards(
+                    &loaded,
+                    c.effective_active_turn_id(),
+                )
+            })
+        } else {
+            subagents::turns_have_completed_unbound_subagent_cards(
+                c.turns.as_arcs(),
+                c.effective_active_turn_id(),
+            )
+        };
+        if should_prefill_subagents {
             let _ = self
                 .backfill_unbound_subagents_from_transcript(id, None, false, false)
                 .await;
@@ -2894,6 +3206,253 @@ impl Antigravity {
             .get(id)
             .is_some_and(|m| !m.is_empty());
         let allow_edit = !has_waiting && !occupied && !c.is_side();
+
+        if let Some(bridge) = self.session_store.get() {
+            return self
+                .history_via_session_store(bridge, &mut c, id, payload, allow_edit)
+                .await;
+        }
+        self.history_from_turns_slice(&c, id, c.turns.as_arcs(), payload, allow_edit, false)
+            .await
+    }
+
+    /// ARCH-R02 阶段 A：Antigravity `/api/read/history` 与 Read-Over-WS `history` 的 SQLite 主读路径。
+    /// 冷会话仅首次按需惰性导入 SQLite（绝不唤醒内存 `OnceLock`），超阈值大输出返回 `deferOutput` 存根。
+    async fn history_via_session_store(
+        self: &Arc<Self>,
+        bridge: &Arc<crate::session_store_bridge::SessionStoreBridge>,
+        c: &mut Conversation,
+        id: &str,
+        payload: &Value,
+        allow_edit: bool,
+    ) -> anyhow::Result<Value> {
+        let source = bridge
+            .resolve_fresh_read_source(id, self.loaded_session_store_memory_snapshot(id), || {
+                self.export_session_store_snapshot(id)
+            })
+            .await?;
+        match source {
+            crate::session_store_bridge::FreshReadSource::Deleted => {
+                return Err(error(404, "Antigravity 会话已永久删除"));
+            }
+            crate::session_store_bridge::FreshReadSource::Syncing => {
+                return Err(ApiError::new(503, "会话记录正在同步中，请稍后重试")
+                    .with_error_code(crate::session_store_bridge::SESSION_STORE_SYNCING_ERROR_CODE)
+                    .into());
+            }
+            crate::session_store_bridge::FreshReadSource::Memory(mem) => {
+                return self
+                    .history_from_turns_slice(c, id, &mem.turns, payload, allow_edit, true)
+                    .await;
+            }
+            crate::session_store_bridge::FreshReadSource::Sqlite => {}
+        }
+
+        if !payload["turnId"].is_null() {
+            let turn_id = payload["turnId"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| error(400, "Antigravity 轮次标识无效"))?;
+            if !payload["itemCursor"].is_null() {
+                return Err(error(400, "Antigravity 消息分页游标无效"));
+            }
+            let window = bridge
+                .query_turns_around_id(id.to_owned(), turn_id.to_owned(), 0, 0)
+                .await?
+                .ok_or_else(|| error(404, "Antigravity 会话轮次不存在"))?;
+            let stored = window
+                .turns
+                .into_iter()
+                .next()
+                .ok_or_else(|| error(404, "Antigravity 会话轮次不存在"))?;
+            let stored_turn_seq = stored.turn_seq;
+            let mut turn = stored.into_internal_turn();
+            if subagents::turns_have_completed_unbound_subagent_cards(
+                std::slice::from_ref(&turn),
+                c.effective_active_turn_id(),
+            ) && self
+                .backfill_unbound_subagents_from_transcript(id, None, false, false)
+                .await
+                > 0
+            {
+                if let Ok(refreshed) = self.conversation(id).await {
+                    *c = refreshed;
+                }
+                if let Some(mem) = self.loaded_session_store_memory_snapshot(id) {
+                    return self
+                        .history_from_turns_slice(c, id, &mem.turns, payload, allow_edit, true)
+                        .await;
+                }
+            }
+            let editable_target = if allow_edit
+                && window.total_turns > 0
+                && stored_turn_seq + 1 == window.total_turns
+            {
+                usize::try_from(stored_turn_seq)
+                    .ok()
+                    .and_then(|idx| c.editable_last_message_from_turn(idx, &turn))
+            } else {
+                None
+            };
+            project_antigravity_displayed_turn_with_edit(
+                &c.id,
+                &c.native_id,
+                &mut turn,
+                editable_target.as_ref(),
+            );
+            let mut single = vec![turn];
+            if subagents::turns_have_subagent_cards(&single) {
+                let discovery = if c.turns.loaded_arc().is_some() {
+                    self.discover_resolved_subagents(c, None).await
+                } else {
+                    self.discover_resolved_subagents_for_turns(c, &single).await
+                };
+                if let Ok(discovery) = discovery {
+                    subagents::reconcile_turn_subagent_cards(&mut single, &discovery.resolved);
+                }
+            }
+            let items = single
+                .pop()
+                .and_then(|mut t| t.get_mut("items").map(Value::take))
+                .and_then(|v| v.as_array().cloned())
+                .unwrap_or_default();
+            return Ok(json!({
+                "ok": true,
+                "scope": "items",
+                "threadId": id,
+                "turnId": turn_id,
+                "data": items,
+                "itemsPageComplete": true,
+                "itemsComplete": true,
+                "itemsNextCursor": Value::Null,
+                "transcriptEvents": [],
+                "backend": "antigravity",
+            }));
+        }
+
+        let cursor = match &payload["cursor"] {
+            Value::Null => None,
+            Value::String(value) => Some(
+                value
+                    .parse::<usize>()
+                    .map_err(|_| error(400, "Antigravity 历史游标无效"))?,
+            ),
+            _ => return Err(error(400, "Antigravity 历史游标无效")),
+        };
+        let page_limit = crate::service_history::parse_history_page_limit(&payload["limit"], 10)
+            .map_err(|msg| error(400, msg))?;
+        let page = bridge
+            .query_history_page(id.to_owned(), cursor, page_limit, false)
+            .await?;
+        if page.cursor_out_of_range {
+            return Err(error(400, "Antigravity 历史游标无效"));
+        }
+        let raw_turns: Vec<Value> = page
+            .turns_desc
+            .iter()
+            .map(elves_session_store::StoredTurn::as_internal_turn)
+            .collect();
+        if subagents::turns_have_completed_unbound_subagent_cards(
+            &raw_turns,
+            c.effective_active_turn_id(),
+        ) && self
+            .backfill_unbound_subagents_from_transcript(id, None, false, false)
+            .await
+            > 0
+        {
+            if let Ok(refreshed) = self.conversation(id).await {
+                *c = refreshed;
+            }
+            if let Some(mem) = self.loaded_session_store_memory_snapshot(id) {
+                return self
+                    .history_from_turns_slice(c, id, &mem.turns, payload, allow_edit, true)
+                    .await;
+            }
+        }
+        let total = page.turn_ids.len();
+        let editable_target = if allow_edit && page.end_index == total && total > 0 {
+            raw_turns
+                .first()
+                .and_then(|latest| c.editable_last_message_from_turn(total - 1, latest))
+        } else {
+            None
+        };
+        let mut turns: Vec<Value> = raw_turns
+            .into_iter()
+            .map(|mut turn| {
+                project_antigravity_displayed_turn_with_edit(
+                    &c.id,
+                    &c.native_id,
+                    &mut turn,
+                    editable_target.as_ref(),
+                );
+                turn
+            })
+            .collect();
+        if subagents::turns_have_subagent_cards(&turns) {
+            let discovery = if c.turns.loaded_arc().is_some() {
+                self.discover_resolved_subagents(c, None).await
+            } else {
+                self.discover_resolved_subagents_for_turns(c, &turns).await
+            };
+            if let Ok(discovery) = discovery {
+                subagents::reconcile_turn_subagent_cards(&mut turns, &discovery.resolved);
+            }
+        }
+        let mut response = json!({
+            "ok": true,
+            "threadId": id,
+            "data": turns,
+            "turnIds": page.turn_ids,
+            "nextCursor": if page.start_index == 0 { Value::Null } else { json!(page.start_index.to_string()) },
+            "transcriptEvents": [],
+            "backend": "antigravity",
+            "nativeCheckpointTimeline": c.local_projection_version > 0,
+        });
+        if let Some(side) = &c.side {
+            response["ephemeral"] = json!(side.ephemeral);
+            response["sideHistoryVersion"] = json!(1);
+            response["inheritedTurnIds"] = json!([]);
+        }
+        Ok(response)
+    }
+
+    async fn history_from_turns_slice<T: std::borrow::Borrow<Value>>(
+        self: &Arc<Self>,
+        c: &Conversation,
+        id: &str,
+        turns_slice: &[T],
+        payload: &Value,
+        allow_edit: bool,
+        defer_outputs: bool,
+    ) -> anyhow::Result<Value> {
+        let editable_target = if allow_edit {
+            turns_slice
+                .len()
+                .checked_sub(1)
+                .and_then(|idx| c.editable_last_message_from_turn(idx, turns_slice[idx].borrow()))
+        } else {
+            None
+        };
+        let project_one = |turn_seq: usize, raw: &Value| -> anyhow::Result<Value> {
+            let mut turn = if defer_outputs {
+                crate::session_store_bridge::defer_turn_outputs_for_view(
+                    raw,
+                    i64::try_from(turn_seq).unwrap_or(i64::MAX),
+                    crate::session_store_bridge::DEFAULT_DEFER_OUTPUT_BYTES,
+                )?
+                .0
+            } else {
+                raw.clone()
+            };
+            project_antigravity_displayed_turn_with_edit(
+                &c.id,
+                &c.native_id,
+                &mut turn,
+                editable_target.as_ref(),
+            );
+            Ok(turn)
+        };
         // 用户要求服务重启后可单轮重试恢复历史图片：与 Codex 对齐支持按 turnId 返回 scope="items"，
         // 由外层 attach_history_images 按原消息重新向内存 ImageRegistry 注册图片。
         if !payload["turnId"].is_null() {
@@ -2904,14 +3463,15 @@ impl Antigravity {
             if !payload["itemCursor"].is_null() {
                 return Err(error(400, "Antigravity 消息分页游标无效"));
             }
-            let turn = c
-                .turns
+            let (seq, turn) = turns_slice
                 .iter()
-                .find(|turn| turn["id"] == turn_id)
+                .enumerate()
+                .find(|(_, turn)| turn.borrow()["id"] == turn_id)
+                .map(|(seq, turn)| (seq, turn.borrow()))
                 .ok_or_else(|| error(404, "Antigravity 会话轮次不存在"))?;
-            let mut single = vec![c.displayed_turn_with_edit(turn, allow_edit)];
+            let mut single = vec![project_one(seq, turn)?];
             if subagents::turns_have_subagent_cards(&single)
-                && let Ok(discovery) = self.discover_resolved_subagents(&c, None).await
+                && let Ok(discovery) = self.discover_resolved_subagents(c, None).await
             {
                 subagents::reconcile_turn_subagent_cards(&mut single, &discovery.resolved);
             }
@@ -2934,11 +3494,11 @@ impl Antigravity {
             }));
         }
         let end = match &payload["cursor"] {
-            Value::Null => c.turns.len(),
+            Value::Null => turns_slice.len(),
             Value::String(value) => value
                 .parse::<usize>()
                 .ok()
-                .filter(|n| *n <= c.turns.len())
+                .filter(|n| *n <= turns_slice.len())
                 .ok_or_else(|| error(400, "Antigravity 历史游标无效"))?,
             _ => return Err(error(400, "Antigravity 历史游标无效")),
         };
@@ -2946,16 +3506,20 @@ impl Antigravity {
         let page_limit = crate::service_history::parse_history_page_limit(&payload["limit"], 10)
             .map_err(|msg| error(400, msg))?;
         let start = end.saturating_sub(page_limit);
-        let mut turns: Vec<Value> = c.turns[start..end]
-            .iter()
-            .rev()
-            .map(|turn| c.displayed_turn_with_edit(turn, allow_edit))
-            .collect();
+        let mut turns = Vec::with_capacity(end.saturating_sub(start));
+        for seq in (start..end).rev() {
+            turns.push(project_one(seq, turns_slice[seq].borrow())?);
+        }
         // 仅当本页包含子智能体卡片时，按子转录实时核对终态，避免未发回信的子智能体卡片长期停留“开始工作”。
-        if subagents::turns_have_subagent_cards(&turns)
-            && let Ok(discovery) = self.discover_resolved_subagents(&c, None).await
-        {
-            subagents::reconcile_turn_subagent_cards(&mut turns, &discovery.resolved);
+        if subagents::turns_have_subagent_cards(&turns) {
+            let discovery = if c.turns.loaded_arc().is_some() {
+                self.discover_resolved_subagents(c, None).await
+            } else {
+                self.discover_resolved_subagents_for_turns(c, &turns).await
+            };
+            if let Ok(discovery) = discovery {
+                subagents::reconcile_turn_subagent_cards(&mut turns, &discovery.resolved);
+            }
         }
         // 用户要求 Antigravity 遵循 agy CLI 原生单轮 update_steps 语义，按轮次展示各轮自己的 turn["plan"]，
         // 不下发 Claude 式的会话级 sessionPlan，避免旧轮次清单顺延到后续未更新计划的轮次底部。
@@ -2963,7 +3527,7 @@ impl Antigravity {
             "ok": true,
             "threadId": id,
             "data": turns,
-            "turnIds": c.turns.iter().map(|turn| &turn["id"]).collect::<Vec<_>>(),
+            "turnIds": turns_slice.iter().map(|turn| &turn.borrow()["id"]).collect::<Vec<_>>(),
             "nextCursor": if start == 0 { Value::Null } else { json!(start.to_string()) },
             "transcriptEvents": [],
             "backend": "antigravity",
@@ -3122,7 +3686,19 @@ fn write_unique_maintenance_backup(
 /// 对 `/api/read/turnsAround` 读出的 Antigravity 轮次执行与 `Conversation::displayed_turn_with_edit(..., false)`
 /// 一致的纯展示投影与 `Strict` 公开边界清洗（不触碰冷会话读盘与外部进程占用探测）。
 fn project_antigravity_displayed_turn(thread_id: &str, native_id: &str, turn: &mut Value) {
-    let skip_timestamps = turn["_agyReplayedWithoutTimestamps"] == true;
+    project_antigravity_displayed_turn_with_edit(thread_id, native_id, turn, None);
+}
+
+/// 统一的 Antigravity 轮次展示投影与公开边界清洗（`Conversation::displayed_turn_with_edit`、
+/// `/api/read/history` SQLite 主读路径与 `/api/read/turnsAround` 共用，杜绝双口径漂移）。
+pub(super) fn project_antigravity_displayed_turn_with_edit(
+    thread_id: &str,
+    native_id: &str,
+    turn: &mut Value,
+    editable_target: Option<&(String, String)>,
+) {
+    let skip_timestamps =
+        elves_protocol_types::TurnRef::new(turn).agy_replayed_without_timestamps();
     let turn_in_progress = turn["status"] == "inProgress";
     let is_local = turn_sync::is_local_turn(turn);
     let turn_id = turn["id"].clone();
@@ -3131,6 +3707,7 @@ fn project_antigravity_displayed_turn(thread_id: &str, native_id: &str, turn: &m
     // 末尾再统一经 `public_sanitize::sanitize_public_turn(..., Strict)` 剥离全部内部 `_` 键。
     subagents::decorate_turn_with_native(thread_id, native_id, turn);
     if let Some(items) = turn["items"].as_array_mut() {
+        // 明确给前端下一个原生条目的位置；晚到的完成快照也不能把自动压缩推到所有回复之后。
         let mut next_id = Value::Null;
         for item in items.iter_mut().rev() {
             if item["nativeCheckpointStep"].is_u64() {
@@ -3141,28 +3718,68 @@ fn project_antigravity_displayed_turn(thread_id: &str, native_id: &str, turn: &m
         }
         for item in items.iter_mut() {
             if !turn_in_progress && let Some(obj) = item.as_object_mut() {
+                // 非活跃历史轮次防御性剥离待生效引导标记，确保仅运行中轮次的待生效引导固定在底部承接区。
                 obj.remove("pendingSteering");
             }
             if item["type"] == "userMessage" {
+                // 用户要求（2026-12-02 / 2026-12-09）：Antigravity 仅开放最后一条原始用户消息经官方 `/rewind` 编辑，
+                // 队列门控对齐 Claude（放行普通/已暂停排队消息与取回草稿），较早历史轮次、运行中、等待审批、外部占用、含引导或未确认消息时保持 editable: false。
+                let is_editable = editable_target.is_some_and(|(t_id, m_id)| {
+                    turn_id.as_str() == Some(t_id.as_str())
+                        && item["id"].as_str() == Some(m_id.as_str())
+                });
                 item["messageMetadata"] = json!({
                     "turnId": turn_id,
                     "messageId": item["id"],
-                    "editable": false,
+                    "editable": is_editable,
                 });
             }
         }
     }
+    // 用户要求 Antigravity 与 Codex/Claude 统一在消息操作栏展示真实时间：
+    // 在检查点插槽与内部字段清理之后复用统一时间投影，自动兼容已落盘的旧托管轮次与本地转录轮次；
+    // 对不含原生时间戳的 ACP session/load 回放轮次（_agyReplayedWithoutTimestamps）明确跳过，禁止伪造时间。
     if !skip_timestamps {
         crate::service_history::project_message_timestamps(turn);
     }
+    // 兼容已落盘的存量旧 AGY 轮次：非运行态轮次在展示投影出口剥离遗留哨兵并补齐 `goalCompleted` 事件项。
     if !turn_in_progress {
         let duration_source = if is_local { "calculated" } else { "observed" };
         turn_sync::project_turn_goal_completion(turn, None, None, duration_source);
     }
+    // 统一在展示投影出口剥离 turn / items[*] / content[*] 中除 `_meta` 外的全部内部 `_` 字段，
+    // 避免 `_namingPrompt`、`_agyExternalMedia`、`_sessionMissing` 等控制字段外泄。
     crate::public_sanitize::sanitize_public_turn(
         turn,
         crate::public_sanitize::SanitizeProfile::Strict,
     );
+}
+
+/// Antigravity 阶段 B 待经单一写入者同步原子落盘至 `session-store.db` 的单条提交指令。
+enum AntigravitySessionCommit {
+    Delete(u64, String),
+    UpdateMeta(u64, crate::session_store_bridge::SessionMetaInput),
+    Incremental(crate::session_store_bridge::IncrementalMirrorInput),
+}
+
+/// 根据修改前快照补齐 Antigravity 增量写入所需的对齐基线与兜底 diff（不触碰未加载冷会话）。
+fn prepare_antigravity_dirty_delta(
+    prev: Option<&Conversation>,
+    turns_arc: &crate::turn_cache::SharedTurnVec,
+    dirty: &mut crate::session_store_bridge::TurnDirtyLog,
+) -> (Option<usize>, Option<i64>) {
+    let Some(old) = prev.filter(|c| !c.deleted) else {
+        dirty.mark_full();
+        return (None, None);
+    };
+    let prev_updated_at_ms = Some(i64::try_from(old.updated_at).unwrap_or(i64::MAX));
+    let prev_active_len = old.turns.loaded_arc().map(|old_arc| {
+        if dirty.is_empty() && !Arc::ptr_eq(&old_arc, turns_arc) {
+            dirty.capture_diff_baseline(&old_arc);
+        }
+        crate::session_store_bridge::count_active_turns(&old_arc)
+    });
+    (prev_active_len, prev_updated_at_ms)
 }
 
 /// 安装升级检查辅助：判断存档中是否存在正在执行的 Antigravity 会话。
@@ -3178,6 +3795,48 @@ pub(crate) fn saved_execution_active(directory: &Path) -> bool {
         .flat_map(|map| map.values())
         .filter(|conv| conv["deleted"] != true)
         .any(|conv| conv["activeTurnId"].as_str().is_some_and(|s| !s.is_empty()))
+}
+
+#[cfg(test)]
+pub(crate) fn test_project_displayed_turn(thread_id: &str, native_id: &str, turn: &mut Value) {
+    project_antigravity_displayed_turn(thread_id, native_id, turn);
+}
+
+#[cfg(test)]
+pub(crate) fn test_m6_dedup_turn(turn: &mut Value) -> usize {
+    projection::dedup_settled_dynamic_tool_calls_in_turn(turn)
+}
+
+#[cfg(test)]
+pub(crate) fn test_m6_probe_paths(
+    turn: &Value,
+    late_update: &Value,
+    parent_native_id: &str,
+) -> (Value, bool, u64, Vec<Value>) {
+    let mut late_turn = turn.clone();
+    let _ = projection::apply_session_update(&mut late_turn, late_update, 1_700_000_099_000);
+    let schedule_handoff = turn["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|it| it["tool"] == "schedule")
+        .is_some_and(|it| task_notices::background_handoff(it, parent_native_id));
+    let slice = std::slice::from_ref(turn);
+    let sig = subagents::turns_subagent_signature(slice);
+    let refs = subagents::collect_from_turns(parent_native_id, slice)
+        .into_iter()
+        .map(|s| {
+            json!({
+                "nativeId": s.native_id,
+                "parentNativeId": s.parent_native_id,
+                "name": s.name,
+                "typeName": s.type_name,
+                "requestedModel": s.requested_model,
+                "activationCount": s.activation_count,
+            })
+        })
+        .collect();
+    (late_turn, schedule_handoff, sig, refs)
 }
 
 #[cfg(test)]

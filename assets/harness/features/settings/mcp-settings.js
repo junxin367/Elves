@@ -23,7 +23,7 @@ import { activePopup, closePopup, togglePopup } from "../../ui/popup.js";
 import { createSegmented } from "../../ui/segmented.js";
 import { createStateBlock } from "../../ui/state-block.js";
 import { installRichHoverTooltip } from "../../ui/tooltip.js";
-import { connected, session } from "../../core/state.js";
+import { getConnected, session } from "../../core/state.js";
 import { api } from "../api.js";
 import { privateInputScope } from "../session/capabilities.js";
 import {
@@ -412,7 +412,7 @@ export function mountMcpSettings(host) {
   }
 
   function isReadOnlyMode() {
-    if (!connected || !session || session.readOnly) return true;
+    if (!getConnected() || !session || session.readOnly) return true;
     return Boolean(localState.snapshot?.readOnly);
   }
 
@@ -1539,7 +1539,7 @@ export function mountMcpSettings(host) {
   async function loadSnapshot({ force = false, silent = false } = {}) {
     if (localState.disposed) return;
     const scopeKey = currentScopeKey();
-    if (!scopeKey || !connected) {
+    if (!scopeKey || !getConnected()) {
       localState.loading = false;
       localState.revalidating = false;
       if (!localState.snapshot) localState.error = "当前未连接到 Harness 服务。";
@@ -1654,7 +1654,7 @@ export function mountMcpSettings(host) {
     },
     preload() {
       if (localState.disposed || localState.conflictPending || pendingMutations > 0 || readHotCache()?.fresh || localState.loading || localState.revalidating) return;
-      if (!connected || session?.capabilities?.unifiedMcp !== true) return;
+      if (!getConnected() || session?.capabilities?.unifiedMcp !== true) return;
       const scopeKey = currentScopeKey();
       const startEpoch = hotCacheEpoch;
       if (inflightRead && inflightRead.scopeKey === scopeKey && inflightRead.epoch === startEpoch) return;

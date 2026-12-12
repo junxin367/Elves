@@ -134,7 +134,7 @@ async fn enabled_sidebar_ids(state: &WebState) -> Option<HashSet<String>> {
     let snapshot = state
         .controller
         .engines
-        .shared_settings
+        .shared_settings()
         .snapshot()
         .await
         .ok()?;
@@ -336,25 +336,25 @@ async fn notify_skills_mutated(state: &WebState, invalidate_cache: bool) {
     state
         .controller
         .engines
-        .harness
+        .codex()
         .invalidate_skills_cache()
         .await;
     state
         .controller
         .engines
-        .claude
+        .claude()
         .invalidate_skills_cache()
         .await;
     state
         .controller
         .engines
-        .antigravity
+        .antigravity()
         .notify_skills_changed()
         .await;
     state
         .controller
         .engines
-        .shared_settings
+        .shared_settings()
         .skills_settings_changed(&state.controller);
 }
 
@@ -410,12 +410,7 @@ async fn endpoint_inner(
     payload: Value,
 ) -> Result<Response, SkillError> {
     let device = authorized(&state, &headers).await?;
-    let policy = *state
-        .controller
-        .auth
-        .access_policy
-        .read()
-        .unwrap_or_else(|e| e.into_inner());
+    let policy = state.controller.auth.access_policy();
     let is_desktop = state.desktop && device.key_id == super::desktop::DEVICE_KEY_ID;
     let read_only = !state.desktop && policy.read_only;
     let action = payload["action"].as_str().unwrap_or("read");

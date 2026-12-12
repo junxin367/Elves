@@ -783,11 +783,7 @@ impl WslCommandDropGuard {
 
 /// Tokio 运行时关闭或无运行时环境下的同步快速 Linux 侧 token 清理兜底（严格无窗口、有界等待不阻塞退出）。
 fn run_wsl_token_cleanup_sync(distribution: &str, user: &str, token: &str) {
-    if !cfg!(windows)
-        || distribution.is_empty()
-        || user.is_empty()
-        || !valid_env_value(token)
-    {
+    if !cfg!(windows) || distribution.is_empty() || user.is_empty() || !valid_env_value(token) {
         return;
     }
     let mut cmd = crate::process::hidden_command("wsl.exe");

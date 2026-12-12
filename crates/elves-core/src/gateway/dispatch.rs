@@ -1435,32 +1435,26 @@ impl Gateway {
             .to_ascii_lowercase()
             .contains("application/json");
         if ct_is_json && !looks_like_sse(&first_bytes) {
-            let full = match collect_stream_body_with_timeout(
-                first_bytes,
-                raw_stream,
-                ctx.idle_timeout,
-            )
-            .await
-            {
-                Ok(bytes) => bytes,
-                Err(StreamCollectError::Read(err)) => {
-                    return AttemptDisposition::Respond(json_error_response(
-                        502,
-                        "upstream_read_error",
-                        &format!("读取上游响应体失败：{err}"),
-                    ));
-                }
-                Err(StreamCollectError::Timeout(timeout)) => {
-                    return AttemptDisposition::Respond(json_error_response(
-                        504,
-                        "upstream_timeout",
-                        &format!(
-                            "读取上游响应体超过空闲超时（{}s）",
-                            timeout.as_secs()
-                        ),
-                    ));
-                }
-            };
+            let full =
+                match collect_stream_body_with_timeout(first_bytes, raw_stream, ctx.idle_timeout)
+                    .await
+                {
+                    Ok(bytes) => bytes,
+                    Err(StreamCollectError::Read(err)) => {
+                        return AttemptDisposition::Respond(json_error_response(
+                            502,
+                            "upstream_read_error",
+                            &format!("读取上游响应体失败：{err}"),
+                        ));
+                    }
+                    Err(StreamCollectError::Timeout(timeout)) => {
+                        return AttemptDisposition::Respond(json_error_response(
+                            504,
+                            "upstream_timeout",
+                            &format!("读取上游响应体超过空闲超时（{}s）", timeout.as_secs()),
+                        ));
+                    }
+                };
             let final_bytes = if target.is_passthrough {
                 full.clone()
             } else {
@@ -1859,7 +1853,10 @@ mod collect_stream_tests {
         )
         .await
         .expect_err("mid-stream error must not return truncated 200 body");
-        assert_eq!(err, StreamCollectError::Read("connection reset".to_string()));
+        assert_eq!(
+            err,
+            StreamCollectError::Read("connection reset".to_string())
+        );
     }
 
     #[tokio::test]

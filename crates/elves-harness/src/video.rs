@@ -123,24 +123,21 @@ pub(super) fn attach_item(controller: &HarnessController, item: &mut Value) {
     };
     let mut seen = std::collections::HashSet::new();
     sources.retain(|source| seen.insert(source.clone()));
-    let mut registry = controller
-        .workspace
-        .videos
-        .write()
-        .unwrap_or_else(|error| error.into_inner());
-    let videos: Vec<_> = sources
-        .into_iter()
-        .filter_map(|source| {
-            let video = eligible_video(&source)?;
-            let name = video.path.file_name()?.to_string_lossy().into_owned();
-            let mime = video.mime;
-            let id = registry.register(video);
-            Some(json!({
-                "source": source, "url": format!("/api/videos/{id}"),
-                "poster": format!("/api/videos/{id}/poster"), "mime": mime, "name": name,
-            }))
-        })
-        .collect();
+    let videos: Vec<_> = controller.workspace.with_videos_write(|registry| {
+        sources
+            .into_iter()
+            .filter_map(|source| {
+                let video = eligible_video(&source)?;
+                let name = video.path.file_name()?.to_string_lossy().into_owned();
+                let mime = video.mime;
+                let id = registry.register(video);
+                Some(json!({
+                    "source": source, "url": format!("/api/videos/{id}"),
+                    "poster": format!("/api/videos/{id}/poster"), "mime": mime, "name": name,
+                }))
+            })
+            .collect()
+    });
     if !videos.is_empty() {
         item["remoteVideos"] = Value::Array(videos);
     }
@@ -153,12 +150,7 @@ fn registered(state: &WebState, id: &str) -> Result<Video, ApiError> {
     state
         .controller
         .workspace
-        .videos
-        .read()
-        .unwrap_or_else(|error| error.into_inner())
-        .entries
-        .get(id)
-        .cloned()
+        .with_videos_read(|registry| registry.entries.get(id).cloned())
         .ok_or_else(|| ApiError::new(404, "视频不存在或已过期"))
 }
 
@@ -366,21 +358,13 @@ pub(super) async fn poster_response_for_path(
     let permit = state
         .controller
         .workspace
-        .image_preview_slots
-        .clone()
-        .acquire_owned()
+        .acquire_image_preview_slot()
         .await
         .map_err(|_| ApiError::new(503, "视频预览暂不可用"))?;
     let controller = state.controller.clone();
     let image = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        if let Some(Some(cached)) = controller
-            .workspace
-            .image_previews
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .get(&key)
-        {
+        if let Some(Some(cached)) = controller.workspace.lookup_image_preview(&key) {
             return cached;
         }
         let preview = local_thumbnail(&path).unwrap_or_else(|| LoadedImage {
@@ -389,10 +373,7 @@ pub(super) async fn poster_response_for_path(
         });
         controller
             .workspace
-            .image_previews
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .insert(key, Some(preview.clone()));
+            .store_image_preview(key, Some(preview.clone()));
         preview
     })
     .await

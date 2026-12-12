@@ -10,7 +10,7 @@ import {
   getConversationPanesForThread, getMainConversationPane, getMainPaneAttachments, getMainPaneRef,
   readMainComposerState, readMainSessionState
 } from "../../core/pane-registry.js";
-import { busy, connected, session, stopping } from "../../core/state.js";
+import { getBusy, getConnected, session, getStopping } from "../../core/state.js";
 import { beginReceiptActivity, captureReceiptOwner, receiptActivityForThread } from "../conversation/receipt-context.js";
 import { receiptForPayload } from "../conversation/receipt-registry.js";
 import { restoreDraft } from "../composer/draft-restore.js";
@@ -554,10 +554,10 @@ export async function beginQueuedMessageEdit(threadId, message, pane = null) {
     : pending);
   const isPaneBusy = () => (isSide
     ? Boolean(pane.composer?.state?.sending || (threadId && typeof receiptActivityForThread === "function" && receiptActivityForThread(threadId)?.busy))
-    : busy);
+    : getBusy());
   const isPaneStopping = () => (isSide
     ? Boolean(pane.composer?.state?.stopping || (threadId && typeof receiptActivityForThread === "function" && receiptActivityForThread(threadId)?.stopping))
-    : stopping);
+    : getStopping());
   const activeEditingMsg = () => (isSide ? null : editingMessage);
   const promptEl = () => (isSide ? pane.composer?.refs?.prompt : getMainPaneRef("prompt"));
   const att = () => (isSide ? pane.composer?.attachments : getMainPaneAttachments());
@@ -568,7 +568,7 @@ export async function beginQueuedMessageEdit(threadId, message, pane = null) {
   const threadQueuedBusy = () => (typeof hasQueuedActionBusyForThread === "function"
     ? hasQueuedActionBusyForThread(threadId)
     : queuedActionBusy.size > 0);
-  const paneOnline = () => (isSide && typeof backendConnected === "function" ? backendConnected(activeThread() || threadId) : connected);
+  const paneOnline = () => (isSide && typeof backendConnected === "function" ? backendConnected(activeThread() || threadId) : getConnected());
   const instanceId = isSide
     ? (conversationInstanceId(activeThread()) || activeInstanceId())
     : (typeof activeInstanceId === "function" ? activeInstanceId() : "");
@@ -782,15 +782,15 @@ export function maybeEditLastQueuedMessageFromKeydown(pane = null) {
     ? (threadId && typeof receiptForPayload === "function" ? receiptForPayload({ threadId }) : null)
     : pending;
   const activity = isSide && threadId && typeof receiptActivityForThread === "function" ? receiptActivityForThread(threadId) : null;
-  const isBusy = isSide ? Boolean(pane.composer?.state?.sending || activity?.busy) : busy;
-  const isStopping = isSide ? Boolean(pane.composer?.state?.stopping || activity?.stopping) : stopping;
+  const isBusy = isSide ? Boolean(pane.composer?.state?.sending || activity?.busy) : getBusy();
+  const isStopping = isSide ? Boolean(pane.composer?.state?.stopping || activity?.stopping) : getStopping();
   const activeEditingMsg = isSide ? null : editingMessage;
   const promptNode = isSide ? pane.composer?.refs?.prompt : getMainPaneRef("prompt");
   const att = isSide ? pane.composer?.attachments : getMainPaneAttachments();
   const instanceId = isSide
     ? (conversationInstanceId(thread) || activeInstanceId())
     : (typeof activeInstanceId === "function" ? activeInstanceId() : "");
-  const paneOnline = isSide && typeof backendConnected === "function" ? backendConnected(thread || threadId) : connected;
+  const paneOnline = isSide && typeof backendConnected === "function" ? backendConnected(thread || threadId) : getConnected();
   if (creating || !threadId || thread?.id !== threadId || !paneOnline || threadReadOnly(threadId)
       || isBusy || isStopping || activeReceipt || activeEditingMsg || activeEdit
       || (typeof hasQueuedActionBusyForThread === "function" ? hasQueuedActionBusyForThread(threadId) : queuedActionBusy.size > 0)

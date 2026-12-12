@@ -10,6 +10,7 @@
 use axum::Json;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
+use elves_protocol_types::ElvesErrorKind;
 use serde_json::{Value, json};
 
 use crate::RejectReason;
@@ -32,6 +33,7 @@ pub(crate) enum ApiErrorKind {
 pub(crate) struct ApiError {
     code: u16,
     kind: ApiErrorKind,
+    error_kind: ElvesErrorKind,
     pub(crate) message: String,
     pub(crate) outcome_unknown: bool,
     error_code: Option<&'static str>,
@@ -56,6 +58,7 @@ impl ApiError {
         Self {
             code,
             kind: ApiErrorKind::General,
+            error_kind: ElvesErrorKind::Unknown,
             message: message.into(),
             outcome_unknown: false,
             error_code: None,
@@ -68,6 +71,7 @@ impl ApiError {
         Self {
             code: 401,
             kind: ApiErrorKind::DeviceAuth,
+            error_kind: ElvesErrorKind::DeviceAuthRequired,
             message: message.into(),
             outcome_unknown: false,
             error_code: None,
@@ -80,11 +84,23 @@ impl ApiError {
         Self {
             code: BACKEND_AUTH_REQUIRED_STATUS,
             kind: ApiErrorKind::BackendAuth,
+            error_kind: ElvesErrorKind::BackendAuthRequired,
             message: message.into(),
             outcome_unknown: false,
             error_code: None,
             extra: None,
         }
+    }
+
+    /// 在错误产生处绑定结构化 [`ElvesErrorKind`]，供调用方按强类型枚举分发而非扫描错误文本。
+    pub(crate) fn with_error_kind(mut self, error_kind: ElvesErrorKind) -> Self {
+        self.error_kind = error_kind;
+        self
+    }
+
+    /// 返回当前错误携带的结构化种类（未显式设置时为 [`ElvesErrorKind::Unknown`]）。
+    pub(crate) fn error_kind(&self) -> ElvesErrorKind {
+        self.error_kind
     }
 
     pub(crate) fn with_outcome_unknown(mut self, unknown: bool) -> Self {
@@ -112,6 +128,7 @@ impl ApiError {
         Self {
             code: self.code,
             kind: self.kind,
+            error_kind: self.error_kind,
             message: message.into(),
             outcome_unknown: self.outcome_unknown,
             error_code: self.error_code,

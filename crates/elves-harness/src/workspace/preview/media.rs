@@ -563,7 +563,7 @@ pub(super) fn register(
     let mut reg = state
         .controller
         .workspace
-        .workspace_previews
+        .previews()
         .0
         .lock()
         .unwrap_or_else(|e| e.into_inner());
@@ -594,7 +594,7 @@ fn lookup(state: &WebState, auth: &HarnessAuthorization, id: &str) -> Result<Lea
     state
         .controller
         .workspace
-        .workspace_previews
+        .previews()
         .0
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -611,7 +611,7 @@ fn slot(state: &WebState, lease: &Lease) -> Result<Option<OwnedSemaphorePermit>,
     let mut reg = state
         .controller
         .workspace
-        .workspace_previews
+        .previews()
         .0
         .lock()
         .unwrap_or_else(|e| e.into_inner());
@@ -628,38 +628,18 @@ fn slot(state: &WebState, lease: &Lease) -> Result<Option<OwnedSemaphorePermit>,
 }
 
 async fn stream_authorized(a: &HarnessAuthorization, last: &mut Instant) -> bool {
-    use std::sync::atomic::Ordering;
     let c = &a.controller;
-    if c.tunnel.closing.load(Ordering::Acquire) {
+    if c.tunnel.is_closing() {
         return false;
     }
     if a.device.key_id == crate::desktop::DEVICE_KEY_ID {
         return a.check().await.is_ok();
     }
-    if !c.tunnel.running.load(Ordering::Acquire)
-        || !c
-            .auth
-            .access_policy
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .enabled
-    {
+    if !c.tunnel.is_running() || !c.auth.access_policy().enabled {
         return false;
     }
-    {
-        let auth = c.auth.state.lock().await;
-        if !auth.devices.iter().any(|d| {
-            d.id == a.device.id
-                && d.key_id == a.device.key_id
-                && d.token_hash == a.device.token_hash
-                && d.expires_at_ms > crate::now_ms()
-        }) || auth
-            .access_key
-            .as_ref()
-            .is_none_or(|key| key.id != a.device.key_id)
-        {
-            return false;
-        }
+    if !c.auth.is_remote_device_token_valid(&a.device).await {
+        return false;
     }
     // 热路径每块查内存中的设备/服务状态，外部密钥存储最多每秒复核一次，避免整部视频反复占用配置磁盘和授权锁。
     if last.elapsed() >= Duration::from_secs(1) {
@@ -861,8 +841,7 @@ pub(crate) async fn poster(
         state
             .controller
             .workspace
-            .image_preview_slots
-            .clone()
+            .image_preview_slots_arc()
             .acquire_owned(),
     )
     .await
@@ -880,13 +859,7 @@ pub(crate) async fn poster(
         POSTER_EXTRACT_TIMEOUT,
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            if let Some(Some(cached)) = controller
-                .workspace
-                .image_previews
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&key)
-            {
+            if let Some(Some(cached)) = controller.workspace.lookup_image_preview(&key) {
                 return Ok::<_, ApiError>(Some(cached));
             }
             let generated = crate::video::local_thumbnail_sized(&canonical, 720);
@@ -899,10 +872,7 @@ pub(crate) async fn poster(
             if let Some(ref preview) = generated {
                 controller
                     .workspace
-                    .image_previews
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(key, Some(preview.clone()));
+                    .store_image_preview(key, Some(preview.clone()));
             }
             Ok::<_, ApiError>(generated)
         }),

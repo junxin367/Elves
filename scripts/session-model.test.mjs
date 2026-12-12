@@ -299,6 +299,9 @@ const {
   claudeHistoryCursor,
   orderClaudeHistoryTurns,
 } = await import("../assets/harness/features/conversation/history-state.js");
+const {
+  createWindowedTranscriptController,
+} = await import("../assets/harness/features/conversation/windowed-transcript.js");
 
 function makePanelHistoryState(threadId, initialTurns = []) {
   return {
@@ -446,12 +449,17 @@ test("[A1] 参数化 pruneCachedHistory 与 orderClaudeHistoryTurns：支持 pro
   pruneCachedHistory([{ id: "t1", status: "completed", items: [] }], 1, null, { state });
   assert.deepEqual([...state.turns.keys()], ["t1"]);
 
-  // orderClaudeHistoryTurns 参数化调用支持连续后缀裁剪
+  // ARCH-R11：连续尾窗口收敛与游标对齐统一由 WindowedTranscript LIVE_TAIL 负责
   state.turns.set("t-hole", { id: "t-hole", status: "completed", items: [] });
   state.turns.set("t-last", { id: "t-last", status: "completed", items: [] });
-  orderClaudeHistoryTurns(["t-hole", "t-missing", "t-last"], 2, { pruneNonContiguous: true, state });
-  assert.equal(state.turns.has("t-hole"), false, "空洞前的孤立历史轮次必须被连续后缀不变量裁剪");
+  const winCtrl = createWindowedTranscriptController();
+  const order = orderClaudeHistoryTurns(["t-hole", "t-missing", "t-last"], 2, { state });
+  const reconciled = winCtrl.reconcileLiveTail(order, state.turns, { enforceContiguousTail: true });
+  assert.equal(state.turns.has("t-hole"), false, "空洞前的孤立历史轮次必须由 LIVE_TAIL 连续尾窗口收敛移除");
   assert.equal(state.turns.has("t-last"), true);
+  assert.equal(reconciled.olderCursor, "2");
+  assert.equal(winCtrl.olderCursor, "2");
+  assert.equal(winCtrl.hasOlder, true);
 });
 
 const { createSessionDataController } = await import("../assets/harness/features/conversation/session-reader.js");
@@ -492,8 +500,8 @@ function createSingleSourceControllerHarness({
 } = {}) {
   const prevFetch = globalThis.fetch;
   const prevSession = stateMod.session;
-  const prevConnected = stateMod.connected;
-  const prevPageLeaving = stateMod.pageLeaving;
+  const prevConnected = stateMod.getConnected();
+  const prevPageLeaving = stateMod.getPageLeaving();
   const prevGen = connStateMod.foregroundReadGeneration;
   const prevHidden = globalThis.document.hidden;
 
@@ -1152,7 +1160,7 @@ test("[M1] 单源侧边过期与缺失错误归属矩阵：中文404/503 119 进
         assert.equal(isSessionExpired(hErr.state.lifecycle), false, `${status}/${message}: 不得误判过期`);
         assert.equal(resolveSessionComposerMode(hErr.state.lifecycle, hErr.state.thread), "form");
         assert.equal(hErr.state.turns.has("keep-err"), true);
-        assert.equal(stateMod.connected, true, `${status}/${message}: 单个读取错误不得引发全局断连`);
+        assert.equal(stateMod.getConnected(), true, `${status}/${message}: 单个读取错误不得引发全局断连`);
         assert.equal(hErr.calls.some(c => c.path.startsWith("/api/action/")), false, "不得发起任何写请求");
       } finally {
         hErr.cleanup();
@@ -1634,7 +1642,7 @@ test("[AGY-003] 非首次重载（initialSelection=false）历史与详情双序
   const { createMainSessionPanelCallbacks } = await import("../assets/harness/features/conversation/history.js");
   const { registerMainConversationPane, unregisterMainConversationPane } = await import("../assets/harness/core/pane-registry.js");
   const { registerActions } = await import("../assets/harness/core/actions.js");
-  const { messageActionState } = await import("../assets/harness/message-actions.js");
+  const { messageActionState } = await import("../assets/harness/features/messages/message-actions.js");
   const { threadSentMessageEditAllowed } = await import("../assets/harness/features/session/action-capabilities.js");
 
   let onScheduleMessagesHook = null;
@@ -1660,8 +1668,8 @@ test("[AGY-003] 非首次重载（initialSelection=false）历史与详情双序
     const prevFetch = globalThis.fetch;
     const prevHistory = globalThis.history;
     const prevSession = stateMod.session;
-    const prevConnected = stateMod.connected;
-    const prevPageLeaving = stateMod.pageLeaving;
+    const prevConnected = stateMod.getConnected();
+    const prevPageLeaving = stateMod.getPageLeaving();
     const prevGen = connStateMod.foregroundReadGeneration;
     const prevHidden = globalThis.document.hidden;
 
@@ -1961,16 +1969,16 @@ test("[AGY-003 审查回归] busy/stopping、pending 与 editingQueuedMessage �
   try {
     // 1) busy / stopping 解除时必须触发重绘
     const finishBusy = beginReceiptActivity({ threadId }, "write");
-    assert.equal(stateMod.busy, true);
+    assert.equal(stateMod.getBusy(), true);
     assert.equal(scheduled, 0);
     finishBusy();
-    assert.equal(stateMod.busy, false);
+    assert.equal(stateMod.getBusy(), false);
     assert.equal(scheduled, 1, "busy 从 true 降为 false 时必须调度主面板重绘");
 
     const finishStop = beginReceiptActivity({ threadId }, "stop");
-    assert.equal(stateMod.stopping, true);
+    assert.equal(stateMod.getStopping(), true);
     finishStop();
-    assert.equal(stateMod.stopping, false);
+    assert.equal(stateMod.getStopping(), false);
     assert.equal(scheduled, 2, "stopping 从 true 降为 false 时必须调度主面板重绘");
 
     // 2) pending 回执清除时必须触发重绘
@@ -2075,7 +2083,7 @@ test("[AGY 分支 R1/R2 审查回归] syncAntigravityForkCapability 经 patchThr
   const { registerActions } = await import("../assets/harness/core/actions.js");
 
   const prevSession = stateMod.session;
-  const prevConnected = stateMod.connected;
+  const prevConnected = stateMod.getConnected();
   const prevSessionInstancesPref = appearance.sessionInstances;
   const prevInstancesList = sessionInstances;
   const prevModels = optionsState.models;
@@ -2257,7 +2265,7 @@ test("[AGY 侧边 R1 审查回归] 404 缺失识别、闲置退订收敛、持�
   const { skillCatalogs, skillScopeKey, skillCwdKey } = await import("../assets/harness/features/composer/skill-catalog.js");
 
   const prevSession = stateMod.session;
-  const prevConnected = stateMod.connected;
+  const prevConnected = stateMod.getConnected();
   const scope = "http://127.0.0.1:45223::dev-agy-side-r1";
   const parentId = "antigravity-11111111-1111-4000-8000-000000000001";
   const tempSideId = "antigravity-22222222-2222-4000-8000-000000000002";
@@ -2431,7 +2439,7 @@ test("队列原地切入 sending/outcome-unknown、退回 paused 或隐藏 direc
   const { createSessionDataController } = await import("../assets/harness/features/conversation/session-reader.js");
 
   const prevSession = stateMod.session;
-  const prevConnected = stateMod.connected;
+  const prevConnected = stateMod.getConnected();
   stateMod.setSession({ device: { id: "dev-queue-edit" }, host: { id: "local" } });
   stateMod.setConnected(true);
   const scope = "http://127.0.0.1:45223|dev-queue-edit";

@@ -275,7 +275,7 @@ pub(super) async fn connection_view(
                     state
                         .controller
                         .engines
-                        .claude
+                        .claude()
                         .deactivate_for_api_mode(instance, target.claude_config.as_ref())
                         .await;
                     let (_, _, auth_mode, mappings) = read_claude_api_state(document, pref_entry);
@@ -311,7 +311,7 @@ pub(super) async fn connection_view(
                     state
                         .controller
                         .engines
-                        .claude
+                        .claude()
                         .deactivate_for_api_mode(instance, target.claude_config.as_ref())
                         .await;
                     let (_, _, auth_mode, mappings) = read_claude_api_state(document, pref_entry);
@@ -346,7 +346,7 @@ pub(super) async fn connection_view(
                     state
                         .controller
                         .engines
-                        .claude
+                        .claude()
                         .account_profile_for_settings_with_options(
                             config,
                             allow_probe,
@@ -376,7 +376,7 @@ pub(super) async fn connection_view(
                     state
                         .controller
                         .engines
-                        .antigravity
+                        .antigravity()
                         .account_profile_for_settings_with_options(
                             config,
                             allow_probe,
@@ -392,7 +392,7 @@ pub(super) async fn connection_view(
                 && state
                     .controller
                     .engines
-                    .antigravity
+                    .antigravity()
                     .is_email_probing(instance)
                     .await;
             json!({
@@ -1506,7 +1506,7 @@ async fn api_settings_inner(
             state
                 .controller
                 .engines
-                .harness
+                .codex()
                 .invalidate_api_config_caches()
                 .await;
             let updated_doc = native_document("codex", &updated_config).unwrap_or(Value::Null);
@@ -1561,13 +1561,13 @@ async fn api_settings_inner(
             state
                 .controller
                 .engines
-                .claude
+                .claude()
                 .invalidate_models_cache(instance)
                 .await;
             state
                 .controller
                 .engines
-                .claude
+                .claude()
                 .deactivate_for_api_mode(instance, target.claude_config.as_ref())
                 .await;
             let updated_claude_doc =
@@ -1611,7 +1611,7 @@ async fn api_settings_inner(
         state
             .controller
             .engines
-            .shared_settings
+            .shared_settings()
             .instance_settings_changed(
                 &state.controller,
                 instance,
@@ -2766,7 +2766,7 @@ pub(super) async fn launch_instance_login(
         let supports_top_level = match state
             .controller
             .engines
-            .antigravity
+            .antigravity()
             .cached_cli_supports_1_5_28(instance)
             .await
         {
@@ -2905,7 +2905,7 @@ pub(super) async fn launch_instance_login(
                 state
                     .controller
                     .engines
-                    .claude
+                    .claude()
                     .clear_account_profile_probe_cooldown(instance)
                     .await;
             }
@@ -2914,7 +2914,7 @@ pub(super) async fn launch_instance_login(
                     state
                         .controller
                         .engines
-                        .antigravity
+                        .antigravity()
                         .begin_login_watch(instance)
                         .await,
                 );
@@ -2942,7 +2942,7 @@ pub(super) async fn launch_instance_login(
                     state
                         .controller
                         .engines
-                        .antigravity
+                        .antigravity()
                         .clear_login_watch_if_token(instance, watch_token);
                 }
                 if let Some(ref script_path) = login_script {
@@ -2955,7 +2955,7 @@ pub(super) async fn launch_instance_login(
             }
         };
         if let (Some(agy_cfg), Some(watch_token)) = (agy_cfg, agy_watch_token) {
-            let antigravity = state.controller.engines.antigravity.clone();
+            let antigravity = state.controller.engines.antigravity().clone();
             let instance_id = instance.to_owned();
             let wait_for_terminal_exit = spec.interactive_agy_onboarding;
             tokio::spawn(async move {
@@ -3062,7 +3062,7 @@ pub(super) async fn logout_instance_account(
     state
         .controller
         .engines
-        .antigravity
+        .antigravity()
         .logout_cli_account(agy_cfg)
         .await?;
     Ok(json!({

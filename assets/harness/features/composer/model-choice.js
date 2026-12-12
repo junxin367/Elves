@@ -1,7 +1,7 @@
 // 当前模型选择：推导当前模型与思考深度，提供会话 Fast 键与上下文；按钮渲染与切换已统一由 session-send-controller.js 承担，目录查询在 model-catalog.js。
 
 import { readMainComposerState, readMainSessionState } from "../../core/pane-registry.js";
-import { nativeConnectionVersion, session } from "../../core/state.js";
+import { getNativeConnectionVersion, session } from "../../core/state.js";
 import { draftKey } from "./drafts.js";
 import { claudePendingSetting, modelForId, modelIdentityMatches } from "./model-catalog.js";
 import { codexCreationDefaults, rememberedNewChatModel, rememberedNewChatSettings } from "./new-chat-settings.js";
@@ -56,5 +56,5 @@ export function remoteFastKey() {
       || session.capabilities.serviceFastMode !== true
       || isClaude() || isAntigravity() || !currentModelId() || !readMainSessionState().creating && !readMainSessionState().selectedId) return "";
   return JSON.stringify([privateInputScope(session), activeInstanceId(), draftKey(), currentModelId(),
-    readMainSessionState().selectionVersion, nativeConnectionVersion]);
+    readMainSessionState().selectionVersion, getNativeConnectionVersion()]);
 }

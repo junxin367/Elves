@@ -467,7 +467,7 @@ pub(super) async fn changes_value(
             return state
                 .controller
                 .workspace
-                .workspace_changes
+                .changes()
                 .read(
                     root.clone(),
                     format!("list:{all_repositories}"),
@@ -478,7 +478,7 @@ pub(super) async fn changes_value(
                             state
                                 .controller
                                 .workspace
-                                .workspace_changes
+                                .changes()
                                 .repositories(root)
                                 .await?
                                 .listing(&authorization)
@@ -548,7 +548,9 @@ fn live_revision_payload(mut result: Value, revision: Option<&str>) -> Result<Va
         }
     }
     let mut result = revision_payload(result, revision)?;
-    result.as_object_mut().unwrap().extend(metadata);
+    if let Some(obj) = result.as_object_mut() {
+        obj.extend(metadata);
+    }
     Ok(result)
 }
 
@@ -620,7 +622,7 @@ pub(super) async fn change_value(
             state
                 .controller
                 .workspace
-                .workspace_changes
+                .changes()
                 .read(
                     root,
                     key,
@@ -1326,9 +1328,7 @@ pub(super) async fn paths_exist_value(
         let permit = state
             .controller
             .workspace
-            .workspace_paths_exist_slots
-            .clone()
-            .acquire_owned()
+            .acquire_paths_exist_slot()
             .await
             .map_err(|_| ApiError::new(503, "路径存在性校验繁忙，请稍后重试"))?;
         let (cwd, context) =

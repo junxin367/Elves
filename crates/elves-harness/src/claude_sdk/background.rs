@@ -150,7 +150,7 @@ impl BackgroundTasks {
                     let mut task = self.task(id);
                     task.describe(value);
                     task.started_at_ms = task.started_at_ms.or_else(|| {
-                        value["_elvesTaskStartedAtMs"]
+                        value[elves_protocol_types::internal_keys::KEY_ELVES_TASK_STARTED_AT_MS]
                             .as_u64()
                             .filter(|value| *value > 0)
                     });
@@ -195,7 +195,7 @@ impl BackgroundTasks {
                         .and_then(|value| u64::try_from(value.timestamp_millis()).ok())
                         .filter(|value| *value > 0)
                         .or_else(|| {
-                            frame["_elvesTaskStartedAtMs"]
+                            frame[elves_protocol_types::internal_keys::KEY_ELVES_TASK_STARTED_AT_MS]
                                 .as_u64()
                                 .filter(|value| *value > 0)
                         })

@@ -1021,7 +1021,7 @@ function createPageHelpers(cdp, mock) {
     // 确认 WebSocket 已连上（connected===true）且侧栏列表加载就绪，避免推送首条 WS 事件时尚未建连
     await waitFor(`(async () => {
       const st = await import("/core/state.js");
-      return st.connected === true && document.querySelectorAll("#sidebar-content .thread-row").length >= 1;
+      return st.getConnected() === true && document.querySelectorAll("#sidebar-content .thread-row").length >= 1;
     })()`);
   }
 
@@ -1793,8 +1793,8 @@ test("主/侧对等矩阵（真实 index.html + PC/手机双宽度）：全量�
                   mainThreadId: reg.readMainSessionState().thread?.id,
                   mainThreadStatus: reg.readMainSessionState().thread?.status,
                   pending: !!ps.pending,
-                  busy: st.busy,
-                  connected: st.connected,
+                  busy: st.getBusy(),
+                  connected: st.getConnected(),
                   notices: [...document.querySelectorAll("#notice, .notice, [role='alert']")].map(n => n.textContent.trim()).filter(Boolean),
                 };
               })()`).catch(e => String(e));

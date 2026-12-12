@@ -23,7 +23,7 @@ async fn harness_restart_compaction_snapshot_recovers_display_and_new_send() {
         // 模拟重装后已接回原生任务，但新连接没有收到此前的 item/started。
         controller
             .engines
-            .harness
+            .codex()
             .seed_test_history(json!({"threadId":id,"turns":[compact]}))
             .await
             .unwrap();
@@ -42,7 +42,7 @@ async fn harness_restart_compaction_snapshot_recovers_display_and_new_send() {
         // 只读快照已结束，但没有 turn/completed 或 item/completed 推送；不能继续沿用旧压缩锁。
         controller
             .engines
-            .harness
+            .codex()
             .seed_test_history(json!({"threadId":id,"turns":[compact]}))
             .await
             .unwrap();
@@ -76,7 +76,7 @@ async fn harness_restart_compaction_snapshot_recovers_display_and_new_send() {
                 .any(|r| r["method"] == "thread/compact/start"),
             "恢复显示不能重新发起压缩"
         );
-        controller.engines.harness.release().await;
+        controller.engines.codex().release().await;
     }
 }
 
@@ -150,10 +150,10 @@ async fn harness_compaction_history_reopens_without_sending_another_message() {
     );
     controller
         .engines
-        .harness
+        .codex()
         .enabled
         .store(false, Ordering::Release);
-    controller.engines.harness.release().await;
+    controller.engines.codex().release().await;
 }
 
 #[tokio::test]
@@ -310,7 +310,7 @@ async fn harness_desktop_queue_dispatches_with_remote_access_disabled() {
     assert_eq!(queued["deliveryState"], "queued");
     controller
         .engines
-        .harness
+        .codex()
         .seed_test_history(json!({"threadId":id,"finish":true}))
         .await
         .unwrap();
@@ -321,8 +321,8 @@ async fn harness_desktop_queue_dispatches_with_remote_access_disabled() {
             .any(|frame| frame["method"] == "turn/start"
                 && frame["params"]["clientUserMessageId"] == "desktop-queued")
     );
-    assert!(controller.auth.state.lock().await.devices.is_empty());
-    controller.engines.harness.release().await;
+    assert!(controller.auth.lock_state().await.devices.is_empty());
+    controller.engines.codex().release().await;
 }
 
 #[tokio::test]
@@ -481,7 +481,7 @@ async fn harness_queue_edit_is_unsent_and_resend_preserves_remaining_order() {
             vec!["wait approval active", "wait approval C", "wait approval D"]
         };
         assert_eq!(starts, expected);
-        controller.engines.harness.release().await;
+        controller.engines.codex().release().await;
     }
 }
 
@@ -520,8 +520,8 @@ async fn harness_queue_recovery_requires_normal_completion_and_keeps_manual_retr
         )
         .unwrap();
         let device = original_auth.device.clone();
-        let key = original.auth.state.lock().await.access_key.clone();
-        original.engines.harness.release().await;
+        let key = original.auth.lock_state().await.access_key.clone();
+        original.engines.codex().release().await;
         let rollout = original_dir.path().join(format!("{id}.jsonl"));
         if completed {
             use std::io::Write;
@@ -549,12 +549,12 @@ async fn harness_queue_recovery_requires_normal_completion_and_keeps_manual_retr
             .unwrap();
         }
         {
-            let mut auth = controller.auth.state.lock().await;
+            let mut auth = controller.auth.lock_state().await;
             auth.access_key = key;
             auth.devices = vec![device.clone()];
         }
         let authorization = controller.authorization(device, Some("send"));
-        controller.engines.harness.seed_test_subagents(json!({"rows":[{
+        controller.engines.codex().seed_test_subagents(json!({"rows":[{
             "id":id,"cwd":recovered_dir.path(),"path":rollout,"ephemeral":false,
             "threadSource":"user","source":"appServer","status":{"type":"idle"},
             "turns":[{"id":old_turn,"status":"completed","items":[{
@@ -689,7 +689,7 @@ async fn harness_queue_recovery_requires_normal_completion_and_keeps_manual_retr
                 mode == "missing"
             );
         }
-        controller.engines.harness.release().await;
+        controller.engines.codex().release().await;
     }
 }
 
@@ -730,7 +730,7 @@ async fn harness_queue_waits_for_upstream_retry_then_respects_the_real_terminal_
             .unwrap();
         controller
             .engines
-            .harness
+            .codex()
             .seed_test_history(json!({"threadId":id,"events":[{
                 "method":"error","params":{"threadId":id,"turnId":turn,"willRetry":true,
                     "error":{"message":"temporary upstream failure"}}
@@ -757,7 +757,7 @@ async fn harness_queue_waits_for_upstream_retry_then_respects_the_real_terminal_
         );
         controller
             .engines
-            .harness
+            .codex()
             .seed_test_history(json!({"threadId":id,"turns":[{
                 "id":turn,"status":status,"items":[],"error":terminal_error
             }],"events":[{"method":"turn/completed","params":{
@@ -787,7 +787,7 @@ async fn harness_queue_waits_for_upstream_retry_then_respects_the_real_terminal_
             .filter(|frame| frame["method"] == "turn/start")
             .collect::<Vec<_>>();
         assert_eq!(starts.len(), if outcome == "completed" { 2 } else { 1 });
-        controller.engines.harness.release().await;
+        controller.engines.codex().release().await;
     }
 }
 
@@ -816,7 +816,7 @@ async fn harness_compaction_boundary_rejected_head_keeps_followers_paused() {
         let controller = &authorization.controller;
         controller
             .engines
-            .harness
+            .codex()
             .enabled
             .store(false, Ordering::Release);
         let compact = controller
@@ -839,7 +839,7 @@ async fn harness_compaction_boundary_rejected_head_keeps_followers_paused() {
         .unwrap();
         controller
             .engines
-            .harness
+            .codex()
             .seed_test_history(json!({"threadId":id,"finish":true}))
             .await
             .unwrap();
@@ -864,7 +864,7 @@ async fn harness_compaction_boundary_rejected_head_keeps_followers_paused() {
             .unwrap();
         controller
             .engines
-            .harness
+            .codex()
             .enabled
             .store(true, Ordering::Release);
         tokio::time::sleep(Duration::from_millis(850)).await;
@@ -878,7 +878,7 @@ async fn harness_compaction_boundary_rejected_head_keeps_followers_paused() {
             "side={side}: 删除失败压缩不能自动续发后续消息"
         );
         assert!(queue["queuedMessages"][0]["pausedReason"].is_string());
-        controller.engines.harness.release().await;
+        controller.engines.codex().release().await;
     }
 }
 
@@ -924,7 +924,7 @@ async fn harness_compaction_boundary_completion_during_admission_does_not_strand
             .count(),
         1
     );
-    controller.engines.harness.release().await;
+    controller.engines.codex().release().await;
 }
 
 #[tokio::test]
@@ -971,7 +971,7 @@ async fn harness_compaction_boundary_native_turn_lifecycle_preserves_two_compact
                 .unwrap();
             controller
                 .engines
-                .harness
+                .codex()
                 .seed_test_history(json!({"threadId":id,"finish":true}))
                 .await
                 .unwrap();
@@ -1012,7 +1012,7 @@ async fn harness_compaction_boundary_native_turn_lifecycle_preserves_two_compact
                     .unwrap()
                     > compacts[1].0
             );
-            controller.engines.harness.release().await;
+            controller.engines.codex().release().await;
         }
     }
 }
@@ -1066,7 +1066,7 @@ async fn harness_compaction_boundary_native_failure_and_stop_keep_followers_paus
                 .unwrap();
             controller
                 .engines
-                .harness
+                .codex()
                 .seed_test_history(json!({"threadId":id,"finish":true}))
                 .await
                 .unwrap();
@@ -1123,7 +1123,7 @@ async fn harness_compaction_boundary_native_failure_and_stop_keep_followers_paus
                 .await
                 .unwrap();
             assert_eq!(view["thread"]["compaction"]["state"], "idle");
-            controller.engines.harness.release().await;
+            controller.engines.codex().release().await;
         }
     }
 }
@@ -1210,7 +1210,7 @@ async fn harness_manual_compaction_queues_in_order_for_main_and_side_sessions() 
         );
         controller
             .engines
-            .harness
+            .codex()
             .seed_test_history(json!({"threadId":id,"finish":true}))
             .await
             .unwrap();
@@ -1238,7 +1238,7 @@ async fn harness_manual_compaction_queues_in_order_for_main_and_side_sessions() 
         );
         controller
             .engines
-            .harness
+            .codex()
             .seed_test_history(json!({"threadId":id,"finish":true}))
             .await
             .unwrap();
@@ -1288,7 +1288,7 @@ async fn harness_manual_compaction_queues_in_order_for_main_and_side_sessions() 
                 .any(|event| event["item"]["type"] == "contextCompaction"),
             "压缩执行后的真实事件在重读主会话和侧边历史时均保留"
         );
-        controller.engines.harness.release().await;
+        controller.engines.codex().release().await;
     }
 }
 
@@ -1358,7 +1358,7 @@ async fn harness_manual_compaction_keeps_stop_pause_and_allows_idle_retry_of_the
                 .unwrap()
                 .is_empty()
         );
-        controller.engines.harness.release().await;
+        controller.engines.codex().release().await;
     }
 }
 
@@ -1440,7 +1440,7 @@ async fn harness_queue_normal_compaction_completion_still_dispatches_in_order() 
             .count(),
         2
     );
-    controller.engines.harness.release().await;
+    controller.engines.codex().release().await;
 }
 
 #[tokio::test]
@@ -1625,7 +1625,7 @@ async fn service_dispatch_rechecks_revocation_and_expiry_after_preflight() {
         let (_directory, authorization) = service_dispatch_fixture().await;
         authorization.check().await.unwrap();
         {
-            let mut auth = authorization.controller.auth.state.lock().await;
+            let mut auth = authorization.controller.auth.lock_state().await;
             if expired {
                 auth.devices[0].expires_at_ms = 0;
             } else {
@@ -1656,16 +1656,8 @@ async fn service_dispatch_rechecks_policy_at_the_queue_commit_boundary() {
                         ..RemoteAccessSettings::default()
                     });
             }
-            "stop" => authorization
-                .controller
-                .tunnel
-                .running
-                .store(false, Ordering::SeqCst),
-            "closing" => authorization
-                .controller
-                .tunnel
-                .closing
-                .store(true, Ordering::Release),
+            "stop" => authorization.controller.tunnel.set_running(false),
+            "closing" => authorization.controller.tunnel.begin_closing(),
             "expired" => permit.expires_at_ms = 0,
             _ => unreachable!(),
         }
@@ -1687,7 +1679,13 @@ async fn service_dispatch_rechecks_policy_at_the_queue_commit_boundary() {
             }
         );
         assert!(receiver.try_recv().is_err(), "{change} 之后不得入队");
-        assert!(authorization.controller.auth.state.try_lock().is_ok());
+        assert!(
+            authorization
+                .controller
+                .auth
+                .try_lock_state_for_test()
+                .is_ok()
+        );
     }
 }
 
@@ -1702,8 +1700,8 @@ async fn service_dispatch_holds_authorization_only_through_synchronous_enqueue()
     permit
         .commit(Box::new(move || {
             // 撤权及只读切换不能插入最终检查与请求入队之间。
-            assert!(controller.auth.state.try_lock().is_err());
-            assert!(controller.auth.access_policy.try_write().is_err());
+            assert!(controller.auth.try_lock_state_for_test().is_err());
+            assert!(controller.auth.try_write_access_policy_for_test().is_err());
             sender.try_send("original-request")?;
             Ok(())
         }))
@@ -1711,13 +1709,18 @@ async fn service_dispatch_holds_authorization_only_through_synchronous_enqueue()
     assert_eq!(receiver.try_recv().unwrap(), "original-request");
     assert!(receiver.try_recv().is_err());
     // 实际网络写入/回执等待发生时，授权锁已释放。
-    assert!(authorization.controller.auth.state.try_lock().is_ok());
     assert!(
         authorization
             .controller
             .auth
-            .access_policy
-            .try_write()
+            .try_lock_state_for_test()
+            .is_ok()
+    );
+    assert!(
+        authorization
+            .controller
+            .auth
+            .try_write_access_policy_for_test()
             .is_ok()
     );
 }

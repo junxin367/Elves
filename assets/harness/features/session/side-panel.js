@@ -1,6 +1,6 @@
 // 独立会话窗口模式、手机关联侧边输入框聚焦以及多面板侧边在线租约管理。
 
-import { connected, pageLeaving, session } from "../../core/state.js";
+import { getConnected, getPageLeaving, session } from "../../core/state.js";
 import {
   canMainPaneTakeFocus, getMainPaneRef, syncAllSidePanePresences, readMainSessionState
 } from "../../core/pane-registry.js";
@@ -53,7 +53,7 @@ function sideComposerEditor(id) {
   const current = readMainSessionState().thread;
   const idleReleased = current?.ephemeral !== false && current?.sideIdleReleased === true;
   if (!session || !id || id !== readMainSessionState().selectedId || current?.id !== id || current.viewKind !== "side"
-      || readMainSessionState().creating || pageLeaving || document.hidden || threadReadOnly(id)
+      || readMainSessionState().creating || getPageLeaving() || document.hidden || threadReadOnly(id)
       || current.sideThreadExpired || current.sideThreadClosed || idleReleased) return null;
   const prompt = getMainPaneRef("prompt");
   return prompt?.isConnected && !prompt.disabled && prompt.isContentEditable
@@ -71,7 +71,7 @@ export function syncRequestedSideInput() {
   if (!request) return;
   const currentPrompt = getMainPaneRef("prompt");
   if (request.id !== readMainSessionState().selectedId || request.version !== readMainSessionState().selectionVersion || request.scope !== privateInputScope(session)
-      || pageLeaving || document.hidden || document.hasFocus?.() === false
+      || getPageLeaving() || document.hidden || document.hasFocus?.() === false
       || currentPrompt?.closest?.(".composer.is-compact-for-approval")
       || readMainSessionState().thread?.id === readMainSessionState().selectedId && (readMainSessionState().thread.viewKind !== "side" || threadReadOnly() || readMainSessionState().thread.sideThreadExpired || readMainSessionState().thread.sideThreadClosed || (readMainSessionState().thread.ephemeral !== false && readMainSessionState().thread.sideIdleReleased === true))) {
     requestedSideInput = null;
@@ -114,7 +114,7 @@ export function syncSideThreadPresence(leaving = false) {
     && !!readMainSessionState().selectedId && currentThread?.id === readMainSessionState().selectedId
     && currentThread.serviceSide === true && !currentThread.sideThreadClosed && !currentThread.sideThreadExpired
     && !(currentThread.ephemeral !== false && currentThread.sideIdleReleased === true);
-  const visible = eligible && connected && !leaving && !pageLeaving && !document.hidden;
+  const visible = eligible && getConnected() && !leaving && !getPageLeaving() && !document.hidden;
   const id = eligible ? readMainSessionState().selectedId : null;
   const previous = sidePresenceRecord, now = Date.now();
   const send = (threadId, isVisible) => {
@@ -167,8 +167,8 @@ export function syncPaneSidePresence(ownerId, {
     && !(currentThread.ephemeral !== false && currentThread.sideIdleReleased === true);
   const paneOnline = typeof backendConnected === "function"
     ? backendConnected(currentThread || threadId)
-    : connected;
-  const visible = eligible && paneOnline && !leaving && !pageLeaving && !document.hidden && currentVisible;
+    : getConnected();
+  const visible = eligible && paneOnline && !leaving && !getPageLeaving() && !document.hidden && currentVisible;
   const id = eligible ? threadId : null;
   const previous = lease.record, now = Date.now();
   const send = (targetId, isVisibleNow) => {

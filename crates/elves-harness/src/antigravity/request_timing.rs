@@ -331,14 +331,17 @@ fn db_path(root: &Path, id: &str) -> Option<DbState> {
 }
 
 #[cfg(test)]
-pub(super) fn session_witnesses(turns: &[Value], snapshot: &Snapshot) -> SessionWitnesses {
+pub(super) fn session_witnesses<T: std::borrow::Borrow<Value>>(
+    turns: &[T],
+    snapshot: &Snapshot,
+) -> SessionWitnesses {
     session_witnesses_with_guard(turns, snapshot, None)
 }
 
 /// 收集当前会话有效分支中各轮（跳过侧边继承父轮、手动 `/compact` 轮，以及侧边早于分叉水位的父历史原生轮）
 /// 的模型请求 witness，供本轮输出速度与多轮算术平均速度（用户要求 2026-12-10）共用同一原生轨迹快照核对。
-pub(super) fn session_witnesses_with_guard(
-    turns: &[Value],
+pub(super) fn session_witnesses_with_guard<T: std::borrow::Borrow<Value>>(
+    turns: &[T],
     snapshot: &Snapshot,
     side_fork_guard: Option<(Option<u64>, u64)>,
 ) -> SessionWitnesses {
@@ -354,6 +357,7 @@ pub(super) fn session_witnesses_with_guard(
     // 先登记全部本地轮占用的原生 owner，防止混合会话中托管轮重复认领同一原生轮导致双算。
     let mut claimed_owners: HashSet<u64> = turns
         .iter()
+        .map(std::borrow::Borrow::borrow)
         .filter(|t| !skip_turn(t))
         .filter_map(user_step)
         .collect();
@@ -374,6 +378,7 @@ pub(super) fn session_witnesses_with_guard(
     };
     let needs_match = turns
         .iter()
+        .map(std::borrow::Borrow::borrow)
         .any(|t| !skip_turn(t) && user_step(t).is_none());
     let mut matched = if needs_match {
         turn_sync::match_usage_turns(turns, &eligible_snapshot_turns, false)
@@ -384,6 +389,7 @@ pub(super) fn session_witnesses_with_guard(
     let mut result_turns = Vec::new();
     let mut current_turn_index = None;
     for (idx, turn) in turns.iter().enumerate() {
+        let turn = turn.borrow();
         if skip_turn(turn) {
             continue;
         }

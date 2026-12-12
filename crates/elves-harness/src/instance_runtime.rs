@@ -792,7 +792,7 @@ async fn codex_active_blocker_count(state: &WebState) -> usize {
     state
         .controller
         .engines
-        .harness
+        .codex()
         .inspect_maintenance_blockers(Duration::ZERO, "harness.upgrade_server_check_failed")
         .await
         .blockers
@@ -811,7 +811,7 @@ async fn prepare_codex_upgrade(
     let snapshot = state
         .controller
         .engines
-        .harness
+        .codex()
         .inspect_maintenance_blockers(
             Duration::from_secs(1),
             "harness.upgrade_server_check_failed",
@@ -848,7 +848,7 @@ async fn prepare_codex_upgrade(
             )
         })?;
     }
-    state.controller.engines.harness.release().await;
+    state.controller.engines.codex().release().await;
     if snapshot.transport == crate::codex::HandoffStatus::PrivateServer
         && let Some(server) = snapshot.runtime_server.as_ref()
         && crate::codex_server::alive(server)
@@ -1113,7 +1113,7 @@ pub(super) async fn execute_manual_upgrade(
                 }
                 _ => unreachable!(),
             };
-            state.controller.engines.harness.clear_retry_after().await;
+            state.controller.engines.codex().clear_retry_after().await;
             invalidate_codex_runtime_cache().await;
             let after = probe_local_codex_runtime(fallback, true).await;
             // 仅在升级成功或本地版本已实际变化时清除已检目标缓存，避免失败后点击「重试升级」丢失通道与目标版本。
@@ -1253,7 +1253,7 @@ pub(super) async fn execute_manual_upgrade(
             if let Err(active) = state
                 .controller
                 .engines
-                .antigravity
+                .antigravity()
                 .prepare_manual_upgrade(instance_id)
                 .await
             {
@@ -1278,7 +1278,7 @@ pub(super) async fn execute_manual_upgrade(
             state
                 .controller
                 .engines
-                .antigravity
+                .antigravity()
                 .finish_manual_upgrade(instance_id, upgraded_flag)
                 .await;
             invalidate_antigravity_version_cache(instance_id).await;
@@ -1510,7 +1510,7 @@ pub(super) async fn execute_local_install(
 
     if backend == "codex" && !final_path.is_empty() {
         // 清除安装前可能产生的 30s Codex 引擎启动退避，使安装后立即可拉取能力与模型目录。
-        state.controller.engines.harness.clear_retry_after().await;
+        state.controller.engines.codex().clear_retry_after().await;
     }
 
     if !ok {

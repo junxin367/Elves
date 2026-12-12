@@ -303,7 +303,8 @@ impl CodexHarness {
         };
         let cwd_raw = identity["thread"]["cwd"].as_str().filter(|s| !s.is_empty());
         let cwd_norm = cwd_raw.map(normalize_cmp_path);
-        let mut prev_quote_targets: HashSet<String> = payload["_previousQuoteWorkspacePaths"]
+        let mut prev_quote_targets: HashSet<String> = payload
+            [elves_protocol_types::internal_keys::KEY_PREVIOUS_QUOTE_WORKSPACE_PATHS]
             .as_array()
             .into_iter()
             .flatten()
@@ -423,7 +424,7 @@ impl CodexHarness {
             .filter_map(|item| item["path"].as_str())
             .map(normalize_cmp_path)
             .collect();
-        for mention in payload["_workspaceMentions"]
+        for mention in payload[elves_protocol_types::internal_keys::KEY_WORKSPACE_MENTIONS]
             .as_array()
             .into_iter()
             .flatten()

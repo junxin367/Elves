@@ -221,6 +221,7 @@ async fn execute_codex_claude_settings(
         authorization,
     )
     .await?;
+    // 【向后兼容入口（计划退役：v0.3.0 或 2026-06-30 前随旧 models section 请求下线后移除，已在架构优化方向索引退役清理台账登记）】
     // 模型默认值并入会话实例，读取和保存共用当前实例及同一原生配置版本；models 仅保留兼容入口。
     let model_settings =
         target.installed && matches!(section, "general" | "models") && !adapter_read_only;
@@ -235,7 +236,7 @@ async fn execute_codex_claude_settings(
         state
             .controller
             .engines
-            .harness
+            .codex()
             .reset_memories(authorization)
             .await
             .map_err(crate::authorization_error)?;
@@ -397,7 +398,7 @@ async fn handle_install_operation(
         state
             .controller
             .engines
-            .shared_settings
+            .shared_settings()
             .instance_changed(&state.controller, instance);
     }
     Ok(json!({
@@ -438,8 +439,11 @@ async fn build_uninstalled_settings_response(
         .check()
         .await
         .map_err(crate::authorization_error)?;
-    let (settings_epoch, instance_revision) =
-        state.controller.engines.shared_settings.instance_version();
+    let (settings_epoch, instance_revision) = state
+        .controller
+        .engines
+        .shared_settings()
+        .instance_version();
     let runtime_view = runtime::build_runtime_view(
         state,
         target,
@@ -576,7 +580,7 @@ async fn handle_antigravity_operation(
                 state
                     .controller
                     .engines
-                    .shared_settings
+                    .shared_settings()
                     .instance_changed(&state.controller, instance);
             }
             Some(json!({
@@ -662,7 +666,7 @@ async fn handle_codex_claude_update_operation(
             state
                 .controller
                 .engines
-                .shared_settings
+                .shared_settings()
                 .instance_changed(&state.controller, instance);
         }
         upgrade_result_json = Some(json!({
@@ -863,7 +867,7 @@ async fn apply_codex_claude_save(
         state
             .controller
             .engines
-            .shared_settings
+            .shared_settings()
             .instance_settings_changed(&state.controller, instance, &payload["settings"]);
     }
     Ok(())
@@ -971,7 +975,7 @@ async fn save_codex_claude_special_change(
             state
                 .controller
                 .engines
-                .harness
+                .codex()
                 .require_persistent_sides()
                 .await
                 .map_err(crate::authorization_error)?;
@@ -1184,7 +1188,7 @@ async fn save_instance_skill_change(
         state
             .controller
             .engines
-            .shared_settings
+            .shared_settings()
             .instance_settings_changed(&state.controller, instance, &payload["settings"]);
         return Ok(());
     }
@@ -1201,14 +1205,14 @@ async fn save_instance_skill_change(
     state
         .controller
         .engines
-        .harness
+        .codex()
         .settings_skills(&target.home, Some(&changes["skill"]), authorization)
         .await
         .map_err(crate::authorization_error)?;
     state
         .controller
         .engines
-        .shared_settings
+        .shared_settings()
         .instance_settings_changed(&state.controller, instance, &payload["settings"]);
     Ok(())
 }
@@ -1351,8 +1355,11 @@ fn build_codex_claude_response_locked(
     } else {
         None
     };
-    let (settings_epoch, instance_revision) =
-        state.controller.engines.shared_settings.instance_version();
+    let (settings_epoch, instance_revision) = state
+        .controller
+        .engines
+        .shared_settings()
+        .instance_version();
     let mut response = json!({
         "ok":true,"instanceId":instance,"backend":target.backend,
         "settingsEpoch":settings_epoch,"instanceRevision":instance_revision,
@@ -1406,14 +1413,14 @@ async fn load_codex_claude_extension_inventory(
             state
                 .controller
                 .engines
-                .harness
+                .codex()
                 .settings_skills(&target.home, None, authorization)
                 .await
         } else {
             state
                 .controller
                 .engines
-                .harness
+                .codex()
                 .settings_hooks(&target.home)
                 .await
         }

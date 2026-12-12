@@ -6,7 +6,7 @@
 import { createComposerAttachmentsController } from "../../attachments.js";
 import { prepareRemoteTunnelAccess } from "../../channels.js";
 import { canPaneTakeFocus } from "../../core/pane-registry.js";
-import { connected, pageLeaving, session } from "../../core/state.js";
+import { getConnected, getPageLeaving, session } from "../../core/state.js";
 import { notice } from "../../ui/notice.js";
 import { composerTooltips, installComposerTooltips, setComposerTooltips } from "../../ui/tooltip.js";
 import { isSessionMissing } from "../conversation/session-model.js";
@@ -74,7 +74,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
   const isDisposed = () => disposed;
   const isScopeValid = () => {
     const scope = getOwnerScope();
-    return !disposed && !pageLeaving && !!scope && privateInputScope(session) === scope;
+    return !disposed && !getPageLeaving() && !!scope && privateInputScope(session) === scope;
   };
   const activeThread = () => {
     const id = getThreadId();
@@ -121,8 +121,8 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
       || isThreadOwnedElsewhere(t) || threadReadOnly(id);
   };
   const isPaneConnected = () => (pane.primaryMain
-    ? connected
-    : (typeof backendConnected === "function" ? backendConnected(activePaneBackend()) : connected));
+    ? getConnected()
+    : (typeof backendConnected === "function" ? backendConnected(activePaneBackend()) : getConnected()));
   const isReadOnly = () => !isPaneConnected() || isPromptReadOnly();
 
   const { refs, dom, elements, attachAttachments } = createComposerDom({
@@ -138,7 +138,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
   } = refs;
 
   const isComposerReady = () => {
-    if (disposed || !pane.visible || document.hidden || pageLeaving || isMissing() || isPromptReadOnly()) return false;
+    if (disposed || !pane.visible || document.hidden || getPageLeaving() || isMissing() || isPromptReadOnly()) return false;
     if (!isCreating() && !getThreadId()) return false;
     return prompt.isConnected && !prompt.disabled
       && !prompt.closest("[hidden],[inert]") && !document.querySelector("dialog[open]");

@@ -1885,7 +1885,7 @@ impl Antigravity {
             if c.turns.is_empty() && !c.is_side() && c.forked_from.is_none() {
                 c.turns = snapshot.turns.clone().into();
             } else if !c.turns.is_empty() {
-                sync_turn_usage_from_transcript(&mut c.turns, &snapshot.turns);
+                sync_turn_usage_from_transcript(c.turns.untracked_arcs_mut(), &snapshot.turns);
             }
         }
         // 历史编辑/新轮次在读取期间改变身份时丢弃旧快照；前端会按当前轮次立即再读。
@@ -1960,7 +1960,7 @@ impl Antigravity {
             .turn_id()
             .zip(c.passive_wakeup.started_at_ms);
         let mut metrics = projection::compute_session_metrics_with_passive(
-            &c.turns,
+            c.turns.as_arcs(),
             &effective_usage,
             &c.model,
             now_ms(),
@@ -1975,7 +1975,7 @@ impl Antigravity {
                     .as_ref()
                     .map(|side| (side.fork_parent_latest_turn_ms, side.forked_at_ms));
                 let session = super::request_timing::session_witnesses_with_guard(
-                    &c.turns,
+                    c.turns.as_arcs(),
                     s,
                     side_fork_guard,
                 );
@@ -2015,7 +2015,9 @@ impl Antigravity {
                 // UI-002：累计以完整有效分支为底，仅在同一输入范围有证据时覆盖实时回执；
                 // 不再对整会话取 max，回退及日志补正都允许累计下降。
                 metrics["totalTokens"] = json!(total);
-                metrics.as_object_mut().unwrap().remove("totalIncomplete");
+                if let Some(obj) = metrics.as_object_mut() {
+                    obj.remove("totalIncomplete");
+                }
                 metrics["sessionTokens"] = json!({
                     "inputTokens":usage["inputTokens"],"outputTokens":usage["outputTokens"],
                     "cachedInputTokens":usage["cachedReadTokens"],"reasoningTokens":usage["thoughtTokens"],
@@ -2024,7 +2026,9 @@ impl Antigravity {
             } else {
                 metrics["totalTokens"] = Value::Null;
                 metrics["totalIncomplete"] = json!(true);
-                metrics.as_object_mut().unwrap().remove("sessionTokens");
+                if let Some(obj) = metrics.as_object_mut() {
+                    obj.remove("sessionTokens");
+                }
                 crate::session_metrics_cost::attach_session(&mut metrics, Value::Null, false);
             }
         }
@@ -2312,7 +2316,8 @@ impl Antigravity {
                     );
                     break;
                 }
-                if turn["_rejectedInputId"] == client_id && turn["error"]["source"] == "antigravity"
+                if elves_protocol_types::TurnRef::new(turn).rejected_input_id() == Some(client_id)
+                    && turn["error"]["source"] == "antigravity"
                 {
                     rejection.get_or_insert(turn["error"].clone());
                 }

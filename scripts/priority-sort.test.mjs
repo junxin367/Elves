@@ -554,7 +554,7 @@ async function createPrioritySidebarHarness({
 
   const hooks = {
     saveSharedSettings: async patch => {
-      if (stateMod.session.readOnly || !stateMod.connected) {
+      if (stateMod.session.readOnly || !stateMod.getConnected()) {
         throw new Error("只读或离线不可修改共享设置");
       }
       savedPatches.push(structuredClone(patch));
@@ -633,7 +633,7 @@ async function createPrioritySidebarHarness({
       "features/quotes/selection.js": { resolveTargetWritablePane: () => null },
       "features/session/capabilities.js": {
         antigravityThreadId: id => String(id || "").startsWith("agy-"),
-        anyBackendConnected: () => stateMod.connected,
+        anyBackendConnected: () => stateMod.getConnected(),
         claudeThreadId: id => String(id || "").startsWith("claude-"),
         isActiveThread: () => false,
         normalizeRelatedView: v => v,
@@ -741,11 +741,11 @@ async function createPrioritySidebarHarness({
   });
 
   const context = {
-    get sidebar() { return stateMod.sidebar; },
+    get sidebar() { return stateMod.getSidebar(); },
     set sidebar(v) { stateMod.setSidebar(v); },
     get session() { return stateMod.session; },
     set session(v) { stateMod.setSession(v); },
-    get connected() { return stateMod.connected; },
+    get connected() { return stateMod.getConnected(); },
     set connected(v) { stateMod.setConnected(v); },
     get selectedId() { return mainSessionState.selectedId; },
     set selectedId(v) { mainSessionState.selectedId = v; },
@@ -794,7 +794,7 @@ async function createPrioritySidebarHarness({
       : undefined;
     return { ...opt, ...(disabledReason ? { disabledReason } : {}) };
   };
-  const threadById = id => stateMod.sidebar.recent.find(t => t.id === id);
+  const threadById = id => stateMod.getSidebar().recent.find(t => t.id === id);
   const emitWindowEvent = (type, event) => runInTabEnv(env, () => {
     for (const fn of windowListeners.get(type) || []) fn(event);
   });
@@ -2232,9 +2232,9 @@ test("loadSidebar 在并发 recentPriorityClearableComplete=false 时保留同�
 
       await listMod.loadSidebar(null, { fresh: true });
       assert.equal(apiCalls, 2, "首次撞车后应立即执行 1 次重试");
-      assert.deepEqual(Array.from(stateMod.sidebar.recentPriorityClearableIds), ["t1"],
+      assert.deepEqual(Array.from(stateMod.getSidebar().recentPriorityClearableIds), ["t1"],
         "不完整响应期间应保留同代次仍空闲的 t1 旧资格，并剔除已重入执行中的 t2");
-      assert.equal(stateMod.sidebar.recentPriorityClearableComplete, false);
+      assert.equal(stateMod.getSidebar().recentPriorityClearableComplete, false);
       assert.equal(sidebarClearableRetryState.attempts, 1, "立即重试仍不完整后应排程第 1 档 600ms 延迟重试");
 
       const flushMicrotasks = async () => {
@@ -2245,8 +2245,8 @@ test("loadSidebar 在并发 recentPriorityClearableComplete=false 时保留同�
       clock.advance(1);
       await flushMicrotasks();
       assert.equal(apiCalls, 3, "满 600ms 后延迟退避重试应触发并拉回完整可清除名单");
-      assert.equal(stateMod.sidebar.recentPriorityClearableComplete, true);
-      assert.deepEqual(Array.from(stateMod.sidebar.recentPriorityClearableIds), ["t1", "t2"]);
+      assert.equal(stateMod.getSidebar().recentPriorityClearableComplete, true);
+      assert.deepEqual(Array.from(stateMod.getSidebar().recentPriorityClearableIds), ["t1", "t2"]);
       assert.equal(sidebarClearableRetryState.attempts, 0, "拿到完整名单后应归零重试计数");
       assert.equal(sidebarDeferredReadRefreshIds.size, 0, "拿到完整清除资格后应同步清理待补拉集合");
 
@@ -2286,7 +2286,7 @@ test("loadSidebar 在并发 recentPriorityClearableComplete=false 时保留同�
       const baseCalls = apiCalls;
       await listMod.loadSidebar(null, { fresh: true });
       assert.equal(apiCalls, baseCalls + 2, "首次 + 立即单次重试共 2 次");
-      assert.deepEqual(Array.from(stateMod.sidebar.recentPriorityClearableIds), ["claude-ok"],
+      assert.deepEqual(Array.from(stateMod.getSidebar().recentPriorityClearableIds), ["claude-ok"],
         "sideThreadsComplete=false 时仅保留不受 Codex 侧边影响的 claude-ok，排除 codex-ok、statusUnverified 与 requestsKnown=false");
       assert.equal(sidebarClearableRetryState.attempts, 1);
 
@@ -2318,7 +2318,7 @@ test("loadSidebar 在并发 recentPriorityClearableComplete=false 时保留同�
       await listMod.loadSidebar(null, { fresh: true });
       assert.equal(sidebarClearableRetryState.attempts, 1, "外部新发起 loadSidebar 须重置已耗尽的退避计数并重新排程 600ms 自愈");
       clock.advance(600); await flushMicrotasks();
-      assert.equal(stateMod.sidebar.recentPriorityClearableComplete, true);
+      assert.equal(stateMod.getSidebar().recentPriorityClearableComplete, true);
       assert.equal(sidebarClearableRetryState.attempts, 0);
     },
     {

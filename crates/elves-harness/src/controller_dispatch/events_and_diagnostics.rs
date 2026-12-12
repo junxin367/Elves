@@ -6,7 +6,7 @@ impl HarnessController {
         thread_id: String,
         value: Value,
     ) -> Value {
-        let live_home = self.engines.harness.live_codex_home_dir().await;
+        let live_home = self.engines.codex().live_codex_home_dir().await;
         let settings_path = self.state_dir.join("settings.json");
         let fallback = value.clone();
         tokio::task::spawn_blocking(move || {
@@ -21,12 +21,12 @@ impl HarnessController {
     }
 
     pub(crate) async fn codex_session_metrics_fallback(&self, id: String) -> Value {
-        let live_home = self.engines.harness.live_codex_home_dir().await;
+        let live_home = self.engines.codex().live_codex_home_dir().await;
         let settings_path = self.state_dir.join("settings.json");
         let timing_directory = self.state_dir.clone();
-        let first_token = self.engines.harness.session_first_token(&id).await;
-        let live_turn = self.engines.harness.session_live_turn(&id).await;
-        let attached = self.engines.harness.any_side(&id).await;
+        let first_token = self.engines.codex().session_first_token(&id).await;
+        let live_turn = self.engines.codex().session_live_turn(&id).await;
+        let attached = self.engines.codex().any_side(&id).await;
         tokio::task::spawn_blocking(move || {
             let home = live_home.unwrap_or_else(|| {
                 let settings = SettingsStore::new(settings_path).load().unwrap_or_default();
@@ -59,13 +59,13 @@ impl HarnessController {
         if let Some(id) = thread_id
             .as_deref()
             .filter(|id| claude::Claude::owns_id(id))
-            && let Ok(instance_id) = self.engines.claude.instance_id(id).await
+            && let Ok(instance_id) = self.engines.claude().instance_id(id).await
         {
             enabled_instance_ids.push(instance_id);
         } else if let Some(id) = thread_id
             .as_deref()
             .filter(|id| antigravity::Antigravity::owns_id(id))
-            && let Ok(instance_id) = self.engines.antigravity.instance_id(id).await
+            && let Ok(instance_id) = self.engines.antigravity().instance_id(id).await
         {
             enabled_instance_ids.push(instance_id);
         }
@@ -137,11 +137,11 @@ impl HarnessController {
             "version":crate::version::VERSION,
             "runtime":{
                 "desktop":true,
-                "desktopRunning":self.auth.desktop_running.load(Ordering::Acquire),
-                "serviceConnected":self.engines.harness_connected.load(Ordering::Acquire),
-                "codexHarnessEnabled":self.engines.harness.enabled.load(Ordering::Acquire),
-                "closing":self.tunnel.closing.load(Ordering::Acquire),
-                "desktopPort":self.auth.desktop_port.load(Ordering::Acquire)
+                "desktopRunning":self.auth.is_desktop_running(),
+                "serviceConnected":self.engines.is_harness_connected(),
+                "codexHarnessEnabled":self.engines.codex().enabled.load(Ordering::Acquire),
+                "closing":self.tunnel.is_closing(),
+                "desktopPort":self.auth.desktop_port()
             },
             "priority":{
                 "ids":sidebar["recentPriorityIds"],
@@ -170,7 +170,7 @@ impl HarnessController {
     /// 返回已登记的全部本地受信任项目根目录（纯本地存储 + .codex-global-state.json + 已缓存内存投影，零 RPC、绝不触发 Codex 冷启动），
     /// 供只读单文件访问与 Codex `editMessage` 保留跨项目绝对路径 mention 时做严格工作区边界校验。
     pub(crate) async fn registered_local_project_roots(&self) -> Vec<PathBuf> {
-        self.engines.harness.registered_local_project_roots().await
+        self.engines.codex().registered_local_project_roots().await
     }
 
     pub(crate) async fn hydrate_priority_unread_state(
@@ -306,10 +306,10 @@ impl HarnessController {
             && let Some(id) = event["params"]["threadId"].as_str()
         {
             // 仅永久删除会话时清理旁路引用索引；临时侧边闲置释放（sideIdleReleased）仍可恢复历史查看，不得误删索引。
-            self.engines.quote_refs.remove_thread(id);
+            self.engines.quote_refs().remove_thread(id);
         }
         if should_remove_scheduled && let Some(id) = event["params"]["threadId"].as_str() {
-            let scheduled_messages = self.engines.scheduled_messages.clone();
+            let scheduled_messages = self.engines.scheduled_messages().clone();
             let id = id.to_owned();
             tokio::spawn(async move {
                 scheduled_messages.remove_thread(&id).await;
@@ -321,7 +321,7 @@ impl HarnessController {
             && claude::Claude::owns_id(id)
             && !claude::Claude::is_subagent_id(id)
         {
-            let priority = &self.engines.harness.recent_priority;
+            let priority = &self.engines.codex().recent_priority;
             match event["method"].as_str() {
                 Some("thread/deleted") => priority.forget(id),
                 Some("thread/started" | "turn/started") => priority.promote(id),
@@ -343,9 +343,9 @@ impl HarnessController {
             && antigravity::Antigravity::owns_id(id)
             && !antigravity::Antigravity::is_subagent_id(id)
         {
-            let priority = &self.engines.harness.recent_priority;
+            let priority = &self.engines.codex().recent_priority;
             // 侧边会话本身不进入 RecentPriority 主名单；其执行与待处理审批事件按父子归属提升所属主会话。
-            let side_parent = self.engines.antigravity.side_parent_id(id);
+            let side_parent = self.engines.antigravity().side_parent_id(id);
             let target_id = side_parent.as_deref().unwrap_or(id);
             match event["method"].as_str() {
                 Some("thread/deleted") => {
@@ -393,11 +393,11 @@ impl HarnessController {
             })
             .or_else(|| event.pointer("/params/thread/id").and_then(Value::as_str))
             .filter(|id| !id.is_empty())
-            && !self.engines.quote_refs.is_thread_loaded(tid)
+            && !self.engines.quote_refs().is_thread_loaded(tid)
             && let Ok(handle) = tokio::runtime::Handle::try_current()
         {
             // 遇到冷态会话事件时在后台异步预热该会话旁路缓存（绝不阻塞实时事件热路径）。
-            let quote_refs_warm = self.engines.quote_refs.clone();
+            let quote_refs_warm = self.engines.quote_refs().clone();
             let tid_owned = tid.to_owned();
             handle.spawn_blocking(move || {
                 quote_refs_warm.ensure_thread_loaded(&tid_owned);
@@ -409,7 +409,7 @@ impl HarnessController {
     }
 
     pub(crate) async fn event_for_device(&self, device_id: &str, mut event: Value) -> Value {
-        let suppressed = event["_targetDevice"]
+        let suppressed = event[elves_protocol_types::internal_keys::KEY_TARGET_DEVICE]
             .as_str()
             .is_some_and(|id| id != device_id);
         if suppressed {

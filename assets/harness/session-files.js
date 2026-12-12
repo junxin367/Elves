@@ -18,6 +18,8 @@ import {
   stripRelatedReturnToParent,
   trapMobileScreenTabFocus,
 } from "./ui/mobile-screen.js";
+import { createWorkspaceBranch, setWorkspaceBranch, workspaceBranchLabel } from "./ui/workspace-branch.js";
+export { createWorkspaceBranch, setWorkspaceBranch, workspaceBranchLabel };
 import { validFileWindow, renderTextWindow, virtualSource, validResource, mountFileMedia,
   validFormat, formatNav, mountPicture, renderArchive, renderUnavailableFile } from "./file-preview.js";
 
@@ -43,31 +45,6 @@ export function displayWorkspaceName(value) {
   // 只处理显示文本，不转换其他私用字符；目录分层、请求、缓存和选中身份始终使用原始路径。
   return String(value || "").replace(/[\uf022\uf02a\uf03a\uf03c\uf03e\uf03f\uf05c\uf07c]/gu,
     character => String.fromCharCode(character.charCodeAt(0) - 0xf000));
-}
-export function workspaceBranchLabel(git) {
-  if (!git || typeof git !== "object") return "";
-  if (git.unavailable === true) return "分支不可用";
-  if (typeof git.branch === "string" && git.branch.length > 0 && git.branch.length <= 16384
-      && !/[\u0000-\u001f\u007f]/u.test(git.branch)) return git.branch;
-  if (typeof git.detachedHead === "string" && /^(?:[a-f\d]{40}|[a-f\d]{64})$/iu.test(git.detachedHead))
-    return `分离 HEAD · ${git.detachedHead.slice(0, 8)}`;
-  return git.branch === null && git.detachedHead === null ? "无 Git 分支" : "分支不可用";
-}
-export function setWorkspaceBranch(badge, git, placeholder = "") {
-  const label = workspaceBranchLabel(git) || placeholder;
-  badge.hidden = !label;
-  badge.querySelector(".workspace-branch-label").textContent = label;
-  badge.title = git?.branch === label ? `当前分支：${label}` : label;
-  badge.setAttribute("aria-label", badge.title);
-}
-export function createWorkspaceBranch(git, placeholder = "") {
-  const badge = node("span", "workspace-branch");
-  const glyph = node("span", "workspace-branch-icon");
-  glyph.setAttribute("aria-hidden", "true");
-  glyph.innerHTML = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"><circle cx="4" cy="3" r="1.5"/><circle cx="12" cy="4" r="1.5"/><circle cx="4" cy="13" r="1.5"/><path d="M4 4.5v7M12 5.5v1A3.5 3.5 0 0 1 8.5 10H4"/></svg>';
-  badge.append(glyph, node("span", "workspace-branch-label"));
-  setWorkspaceBranch(badge, git, placeholder);
-  return badge;
 }
 export function createWorkspaceRepository(repository) {
   if (!repository || typeof repository.name !== "string" || !repository.name

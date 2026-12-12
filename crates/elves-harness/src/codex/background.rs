@@ -229,10 +229,20 @@ impl CodexHarness {
         match reply {
             Ok(page) => page["data"].as_array().map(|rows| !rows.is_empty()),
             Err(err) => {
-                let text = format!("{err:#}");
-                let unsupported = text.contains("-32601")
-                    || text.to_ascii_lowercase().contains("method not found")
-                    || text.contains("不支持此方法");
+                let unsupported = err
+                    .downcast_ref::<super::runtime::UnsupportedMethod>()
+                    .is_some()
+                    || err
+                        .downcast_ref::<super::super::ApiError>()
+                        .is_some_and(|api| {
+                            api.error_kind()
+                                == elves_protocol_types::ElvesErrorKind::MethodNotSupported
+                        })
+                    || elves_protocol_types::classify_codex_rpc_error(
+                        None,
+                        None,
+                        &format!("{err:#}"),
+                    ) == elves_protocol_types::ElvesErrorKind::MethodNotSupported;
                 unsupported.then_some(false)
             }
         }

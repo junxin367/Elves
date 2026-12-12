@@ -12,7 +12,7 @@ import { icon } from "../../ui/icons.js";
 import { bindImageContextMenu } from "../../ui/media-menu.js";
 import { activePopup, closePopup } from "../../ui/popup.js";
 import { enableImagePreviewZoom } from "../../ui/image-zoom.js";
-import { pageLeaving, session } from "../../core/state.js";
+import { getPageLeaving, session } from "../../core/state.js";
 import {
   conversationPaneFromNode, getMainConversationPane, getSideConversationPanes, readMainSessionState
 } from "../../core/pane-registry.js";
@@ -231,10 +231,10 @@ export function currentMessageImageOwner(owner) {
   if (owner?.pane) {
     return !owner.pane.disposed && owner.pane.visible && owner.threadId === owner.pane.threadId
       && (owner.selection == null || owner.selection === owner.pane.bindingEpoch)
-      && owner.scope === privateInputScope(session) && !pageLeaving;
+      && owner.scope === privateInputScope(session) && !getPageLeaving();
   }
   return owner && owner.threadId === readMainSessionState().selectedId && owner.selection === readMainSessionState().selectionVersion
-    && owner.scope === privateInputScope(session) && !pageLeaving;
+    && owner.scope === privateInputScope(session) && !getPageLeaving();
 }
 function latestMediaReadVersion(reads) {
   if (!(reads instanceof Map)) return 0;

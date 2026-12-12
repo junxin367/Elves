@@ -6,7 +6,7 @@ import { icon } from "../ui/icons.js";
 import { notice } from "../ui/notice.js";
 import { reloadThread } from "../core/actions.js";
 import { getMainPaneRef } from "../core/pane-registry.js";
-import { connected, session } from "../core/state.js";
+import { getConnected, session } from "../core/state.js";
 import { pendingFeedbackReady } from "./composer/send-state.js";
 import { backendConnected } from "./session/capabilities.js";
 
@@ -261,7 +261,7 @@ export function updateBlockingApprovalControls(card, key, { onReload, threadId, 
   if (replyState !== "submitting") {
     const targetOnline = typeof backendConnected === "function"
       ? backendConnected(thread || threadId || reply?.threadId || null)
-      : connected;
+      : getConnected();
     const check = createButton({
       label: "核对状态", accessibleLabel: "重新读取原生待处理状态", variant: "text", size: "sm",
       disabled: !targetOnline,

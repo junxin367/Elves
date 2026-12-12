@@ -629,7 +629,7 @@ pub(crate) fn clear_codex_disabled_override_toml(
         return Ok(None);
     }
     let mut output = doc.to_string();
-    if config_text.contains("\r\n") {
+    if config_text.as_bytes().windows(2).any(|w| w == b"\r\n") {
         output = output.replace("\r\n", "\n").replace('\n', "\r\n");
     }
     if config_text.starts_with('\u{feff}') && !output.starts_with('\u{feff}') {
@@ -756,7 +756,7 @@ pub(crate) fn set_codex_disabled_overrides_toml(
     }
 
     let mut output = doc.to_string();
-    if config_text.contains("\r\n") {
+    if config_text.as_bytes().windows(2).any(|w| w == b"\r\n") {
         output = output.replace("\r\n", "\n").replace('\n', "\r\n");
     }
     if config_text.starts_with('\u{feff}') && !output.starts_with('\u{feff}') {
@@ -989,7 +989,7 @@ pub(crate) fn clear_claude_disabled_override_json(
     let mut rendered = serde_json::to_string_pretty(&doc)
         .map_err(|_| SkillError::new(500, "序列化 Claude settings.json 失败"))?;
     rendered.push('\n');
-    if settings_text.contains("\r\n") {
+    if settings_text.as_bytes().windows(2).any(|w| w == b"\r\n") {
         rendered = rendered.replace("\r\n", "\n").replace('\n', "\r\n");
     }
     if settings_text.starts_with('\u{feff}') && !rendered.starts_with('\u{feff}') {

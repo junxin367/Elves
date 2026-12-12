@@ -10,14 +10,15 @@ use serde_json::{Value, json};
 use super::super::{ApiError, now_ms};
 use super::{Antigravity, Conversation, error, local_store};
 use crate::item_ref::{ItemRef, TurnRef};
+use elves_protocol_types::internal_keys::*;
 
 mod discovery;
 
-#[allow(unused_imports)]
-pub(super) use discovery::{MAX_DESCENDANT_COUNT, MAX_DESCENDANT_DEPTH};
 use discovery::ScanLimits;
 #[cfg(test)]
 use discovery::scan_parent_subagents_with_limits;
+#[allow(unused_imports)]
+pub(super) use discovery::{MAX_DESCENDANT_COUNT, MAX_DESCENDANT_DEPTH};
 
 // ID 最长 18（前缀）+48（父原生 ID）+2（双下划线分隔符）+48（子原生 ID）=116 字符；
 // 实际 AGY 原生 UUID 为 36 字符（总长 92 字符，去前缀后 80 字符），严格满足前端
@@ -811,7 +812,7 @@ fn upgrade_turn_item(
                 _ => "completed",
             });
             if let Some(child) = child_native_id {
-                item["_agySubagentNativeId"] = json!(child);
+                item[KEY_AGY_SUBAGENT_NATIVE_ID] = json!(child);
             }
             return;
         }
@@ -850,11 +851,11 @@ pub(crate) fn decorate_turn_with_native(
     };
     for item in items.iter_mut() {
         let child_native = item
-            .get("_agySubagentNativeId")
+            .get(KEY_AGY_SUBAGENT_NATIVE_ID)
             .and_then(Value::as_str)
             .map(str::to_owned);
         if let Some(obj) = item.as_object_mut() {
-            obj.remove("_agySubagentNativeId");
+            obj.remove(KEY_AGY_SUBAGENT_NATIVE_ID);
         }
         if let Some(child) = child_native
             && child != root_parent_native_id
@@ -874,9 +875,9 @@ pub(crate) fn decorate_turn(root_parent_thread_id: &str, turn: &mut Value) {
 }
 
 /// 判断轮次列表中是否包含需要同步状态的 `collabAgentToolCall` 卡片（普通无子代理会话可零成本跳过）。
-pub(crate) fn turns_have_subagent_cards(turns: &[Value]) -> bool {
+pub(crate) fn turns_have_subagent_cards<T: std::borrow::Borrow<Value>>(turns: &[T]) -> bool {
     turns.iter().any(|turn| {
-        TurnRef::new(turn)
+        TurnRef::new(turn.borrow())
             .items()
             .any(|item| item.is_type("collabAgentToolCall"))
     })
@@ -1072,8 +1073,8 @@ fn turn_started_ms(turn: &Value) -> u64 {
 
 fn is_accepted_spawn_card(item: &Value) -> bool {
     let item_ref = ItemRef::new(item);
-    item["_agySpawnAccepted"] == true
-        || item["_agySpawnCompletedAtMs"].is_u64()
+    ItemRef::new(item).agy_spawn_accepted()
+        || ItemRef::new(item).agy_spawn_completed_at_ms().is_some()
         || item_ref.completed_at_ms().is_some()
 }
 
@@ -1083,16 +1084,19 @@ fn is_unbound_managed_subagent_card(item: &Value) -> bool {
         && item_ref.source() == Some("antigravity")
         && !item_ref.is_failed_or_interrupted()
         && !matches!(item_ref.display_status(), Some("failed" | "interrupted"))
-        && item["_agySubagentNativeId"]
+        && item[KEY_AGY_SUBAGENT_NATIVE_ID]
             .as_str()
             .is_none_or(|s| !valid_segment(s))
         && item_ref.agent_thread_id().and_then(parse_id).is_none()
 }
 
 /// 判断非继承轮次中是否存在尚未绑定子代理原生 ID 的 `collabAgentToolCall` 卡片。
-pub(crate) fn turns_have_unbound_subagent_cards(turns: &[Value]) -> bool {
-    turns.iter().any(|turn| {
-        turn["_agyInheritedHistory"] != true
+pub(crate) fn turns_have_unbound_subagent_cards<T: std::borrow::Borrow<Value>>(
+    turns: &[T],
+) -> bool {
+    turns.iter().any(|turn_item| {
+        let turn = turn_item.borrow();
+        !TurnRef::new(turn).agy_inherited_history()
             && TurnRef::new(turn)
                 .items()
                 .any(|item| is_unbound_managed_subagent_card(item.as_value()))
@@ -1101,12 +1105,13 @@ pub(crate) fn turns_have_unbound_subagent_cards(turns: &[Value]) -> bool {
 
 /// 判断非继承轮次中是否存在已受理完成（`_agySpawnAccepted`/历史 `completedAtMs` 或所属轮次已非执行中）
 /// 但仍缺子代理原生 ID 的卡片，避免在同批兄弟子代理尚未创建完毕时抢绑或无效等待。
-pub(crate) fn turns_have_completed_unbound_subagent_cards(
-    turns: &[Value],
+pub(crate) fn turns_have_completed_unbound_subagent_cards<T: std::borrow::Borrow<Value>>(
+    turns: &[T],
     active_turn_id: Option<&str>,
 ) -> bool {
-    turns.iter().any(|turn| {
-        if turn["_agyInheritedHistory"] == true {
+    turns.iter().any(|turn_item| {
+        let turn = turn_item.borrow();
+        if TurnRef::new(turn).agy_inherited_history() {
             return false;
         }
         let turn_ref = TurnRef::new(turn);
@@ -1121,15 +1126,16 @@ pub(crate) fn turns_have_completed_unbound_subagent_cards(
 
 /// 计算当前可绑定未绑定子代理卡片集合的轻量签名，配合 `(mtime_ms, file_len)` 做负结果扫描缓存，
 /// 防止无法匹配的残缺卡片在高频读取时反复触发 32 MiB 全量 JSONL 解析。
-pub(crate) fn unbound_subagent_cards_signature(
-    turns: &[Value],
+pub(crate) fn unbound_subagent_cards_signature<T: std::borrow::Borrow<Value>>(
+    turns: &[T],
     active_turn_id: Option<&str>,
 ) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     active_turn_id.unwrap_or("").hash(&mut hasher);
-    for turn in turns {
-        if turn["_agyInheritedHistory"] == true {
+    for turn_item in turns {
+        let turn = turn_item.borrow();
+        if TurnRef::new(turn).agy_inherited_history() {
             continue;
         }
         let turn_ref = TurnRef::new(turn);
@@ -1195,7 +1201,7 @@ pub(crate) fn candidates_from_parsed_turns(
             if item["type"] != "collabAgentToolCall" || item["source"] != "antigravity" {
                 continue;
             }
-            let Some(child_native) = item["_agySubagentNativeId"]
+            let Some(child_native) = item[KEY_AGY_SUBAGENT_NATIVE_ID]
                 .as_str()
                 .filter(|s| valid_segment(s) && *s != parent_native_id)
                 .map(str::to_owned)
@@ -1250,9 +1256,9 @@ pub(crate) fn candidates_from_parsed_turns(
 /// 这里按角色、类型、模型、提示词（兼容紧凑转录截断前缀）、轮次用户输入与时间窗口严格匹配，
 /// 将本地 `transcript.jsonl` 已落盘的 `conversationId` 精准回填到托管轮次（`agy-turn-*`）的卡片，
 /// 跳过继承历史轮次与失败调用，绝不把同一子代理 ID 重复绑给多张卡片。
-pub(crate) fn bind_managed_turn_subagents(
+pub(crate) fn bind_managed_turn_subagents<T: crate::turn_cache::TurnMut>(
     parent_native_id: &str,
-    saved_turns: &mut [Value],
+    saved_turns: &mut [T],
     candidates: &[SubagentSpawnCandidate],
     active_turn_id: Option<&str>,
 ) -> Vec<(usize, usize)> {
@@ -1263,12 +1269,13 @@ pub(crate) fn bind_managed_turn_subagents(
         return Vec::new();
     }
     let mut used_native_ids: HashSet<String> = HashSet::new();
-    for turn in saved_turns.iter() {
-        if turn["_agyInheritedHistory"] == true {
+    for turn_slot in saved_turns.iter() {
+        let turn = turn_slot.as_value();
+        if TurnRef::new(turn).agy_inherited_history() {
             continue;
         }
         for item in turn["items"].as_array().into_iter().flatten() {
-            if let Some(child) = item["_agySubagentNativeId"]
+            if let Some(child) = item[KEY_AGY_SUBAGENT_NATIVE_ID]
                 .as_str()
                 .filter(|s| valid_segment(s))
             {
@@ -1303,8 +1310,9 @@ pub(crate) fn bind_managed_turn_subagents(
     }
 
     let mut unbound: Vec<CardMeta> = Vec::new();
-    for (turn_idx, turn) in saved_turns.iter().enumerate() {
-        if turn["_agyInheritedHistory"] == true {
+    for (turn_idx, turn_slot) in saved_turns.iter().enumerate() {
+        let turn = turn_slot.as_value();
+        if TurnRef::new(turn).agy_inherited_history() {
             continue;
         }
         let is_active_turn = active_turn_id.is_some_and(|aid| turn["id"].as_str() == Some(aid));
@@ -1342,7 +1350,7 @@ pub(crate) fn bind_managed_turn_subagents(
                 .or_else(|| unwrap_arg_string(&args["prompt"]))
                 .unwrap_or_default();
             // 仅取工具受理完成时间（不把 startedAtMs 冒充为 completedAtMs）。
-            let item_spawn_completed_at_ms = item["_agySpawnCompletedAtMs"]
+            let item_spawn_completed_at_ms = item[KEY_AGY_SPAWN_COMPLETED_AT_MS]
                 .as_u64()
                 .or_else(|| item["completedAtMs"].as_u64())
                 .unwrap_or(0);
@@ -1526,12 +1534,12 @@ pub(crate) fn bind_managed_turn_subagents(
         let cand = &candidates[ci];
         let Some(item) = saved_turns
             .get_mut(card.turn_idx)
-            .and_then(|t| t["items"].as_array_mut())
+            .and_then(|t| t.as_value_mut()["items"].as_array_mut())
             .and_then(|items| items.get_mut(card.item_idx))
         else {
             continue;
         };
-        item["_agySubagentNativeId"] = json!(cand.native_id);
+        item[KEY_AGY_SUBAGENT_NATIVE_ID] = json!(cand.native_id);
         if matches!(
             cand.display_status.as_str(),
             "completed" | "failed" | "interrupted"
@@ -1548,9 +1556,9 @@ pub(crate) fn bind_managed_turn_subagents(
             item["status"] = json!("inProgress");
             if let Some(obj) = item.as_object_mut() {
                 if let Some(old_done) = obj.remove("completedAtMs")
-                    && !obj.contains_key("_agySpawnCompletedAtMs")
+                    && !obj.contains_key(KEY_AGY_SPAWN_COMPLETED_AT_MS)
                 {
-                    obj.insert("_agySpawnCompletedAtMs".to_owned(), old_done);
+                    obj.insert(KEY_AGY_SPAWN_COMPLETED_AT_MS.to_owned(), old_done);
                 }
             }
         }
@@ -1561,9 +1569,11 @@ pub(crate) fn bind_managed_turn_subagents(
 
 /// 在 `Conversation::sync_local_turns` 受保护前缀同步期间，从已解析的本地转录回填托管子代理卡片身份；
 /// 优先使用 `LocalTranscript.subagent_spawns`（保留精确 `GENERIC Completed At` 时间戳），缺省回退至 `parsed_turns`。
-pub(crate) fn sync_managed_turns_from_transcript(
+pub(crate) fn sync_managed_turns_from_transcript<
+    T: std::borrow::Borrow<Value> + crate::turn_cache::TurnMut,
+>(
     parent_native_id: &str,
-    saved_turns: &mut [Value],
+    saved_turns: &mut [T],
     parsed_turns: &[Value],
     transcript_spawns: &[SubagentSpawnCandidate],
     active_turn_id: Option<&str>,
@@ -1584,7 +1594,10 @@ pub(crate) fn sync_managed_turns_from_transcript(
 
 /// 将核对后的子智能体真实状态（已完成/失败/已停止/执行中）回填到父会话正文的 `collabAgentToolCall` 卡片，
 /// 避免未向父会话发回信或刚收尾的子智能体在父正文中长期停留“开始工作”。
-pub(crate) fn reconcile_turn_subagent_cards(turns: &mut [Value], resolved: &[ResolvedSubagent]) {
+pub(crate) fn reconcile_turn_subagent_cards<T: crate::turn_cache::TurnMut>(
+    turns: &mut [T],
+    resolved: &[ResolvedSubagent],
+) {
     let _ = reconcile_turn_subagent_cards_with_changes(turns, resolved);
 }
 
@@ -1598,8 +1611,8 @@ pub(crate) struct ReconcileSubagentCardsOutcome {
 
 /// 同 `reconcile_turn_subagent_cards`，区分持久化变更与前端可见状态变更，
 /// 供实时同步按需写盘并仅对真实可见状态跃迁向前端推送 `item/updated`。
-pub(crate) fn reconcile_turn_subagent_cards_with_changes(
-    turns: &mut [Value],
+pub(crate) fn reconcile_turn_subagent_cards_with_changes<T: crate::turn_cache::TurnMut>(
+    turns: &mut [T],
     resolved: &[ResolvedSubagent],
 ) -> ReconcileSubagentCardsOutcome {
     if resolved.is_empty() {
@@ -1610,15 +1623,24 @@ pub(crate) fn reconcile_turn_subagent_cards_with_changes(
         .map(|item| (item.native_id.as_str(), item))
         .collect();
     let mut outcome = ReconcileSubagentCardsOutcome::default();
-    for (turn_idx, turn) in turns.iter_mut().enumerate() {
-        let Some(items) = turn["items"].as_array_mut() else {
+    for (turn_idx, turn_slot) in turns.iter_mut().enumerate() {
+        // 先以只读方式跳过无子代理卡片的轮次，避免触发无关轮次的 `Arc::make_mut` 写时复制。
+        let has_card = turn_slot
+            .as_value()
+            .get("items")
+            .and_then(Value::as_array)
+            .is_some_and(|items| items.iter().any(|i| i["type"] == "collabAgentToolCall"));
+        if !has_card {
+            continue;
+        }
+        let Some(items) = turn_slot.as_value_mut()["items"].as_array_mut() else {
             continue;
         };
         for (item_idx, item) in items.iter_mut().enumerate() {
             if item["type"] != "collabAgentToolCall" {
                 continue;
             }
-            let child_native = item["_agySubagentNativeId"]
+            let child_native = item[KEY_AGY_SUBAGENT_NATIVE_ID]
                 .as_str()
                 .map(str::to_owned)
                 .or_else(|| {
@@ -1690,13 +1712,14 @@ pub(crate) fn reconcile_turn_subagent_cards_with_changes(
 }
 
 /// 扫描父会话内存 `turns` 中的实时 ACP 工具条目，提取尚未落盘或正在运行的子智能体。
-pub(crate) fn collect_from_turns(
+pub(crate) fn collect_from_turns<T: std::borrow::Borrow<Value>>(
     parent_native_id: &str,
-    turns: &[Value],
+    turns: &[T],
 ) -> Vec<DiscoveredSubagent> {
     let mut order: Vec<String> = Vec::new();
     let mut map: BTreeMap<String, DiscoveredSubagent> = BTreeMap::new();
-    for turn in turns {
+    for turn_item in turns {
+        let turn = turn_item.borrow();
         let turn_ts = turn["turnStartedAtMs"]
             .as_u64()
             .or_else(|| turn["createdAt"].as_u64())
@@ -1711,7 +1734,7 @@ pub(crate) fn collect_from_turns(
             if item_type == "collabAgentToolCall"
                 || (item_type == "dynamicToolCall" && tool == "invoke_subagent")
             {
-                let child_native = item["_agySubagentNativeId"]
+                let child_native = item[KEY_AGY_SUBAGENT_NATIVE_ID]
                     .as_str()
                     .filter(|s| valid_segment(s))
                     .map(str::to_owned)
@@ -1727,8 +1750,12 @@ pub(crate) fn collect_from_turns(
                             .and_then(extract_created_subagent_id)
                     })
                     .or_else(|| {
-                        item["_acpRawOutput"]
+                        item[super::projection::KEY_ACP_RAW_OUTPUT]
                             .as_str()
+                            .and_then(extract_created_subagent_id)
+                    })
+                    .or_else(|| {
+                        super::projection::single_text_content_item(item)
                             .and_then(extract_created_subagent_id)
                     });
                 let Some(child_native) = child_native.filter(|c| c != parent_native_id) else {
@@ -2060,11 +2087,12 @@ impl ResolvedDiscovery {
 
 /// 计算父会话内存轮次中所有子智能体相关条目的轻量签名，
 /// 覆盖 `collect_from_turns` 实际读取的全部 AGY 字段，防止活跃同轮内 ACP 更新内存态但父转录未刷盘时误命中旧缓存。
-pub(super) fn turns_subagent_signature(turns: &[Value]) -> u64 {
+pub(super) fn turns_subagent_signature<T: std::borrow::Borrow<Value>>(turns: &[T]) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     turns.len().hash(&mut hasher);
-    for turn in turns {
+    for turn_item in turns {
+        let turn = turn_item.borrow();
         let turn_ref = TurnRef::new(turn);
         let turn_ts = turn["turnStartedAtMs"]
             .as_u64()
@@ -2089,7 +2117,7 @@ pub(super) fn turns_subagent_signature(turns: &[Value]) -> u64 {
             item_ref.status_str().unwrap_or("").hash(&mut hasher);
             item_ref.display_status().unwrap_or("").hash(&mut hasher);
             item["displayName"].as_str().unwrap_or("").hash(&mut hasher);
-            item["_agySubagentNativeId"]
+            item[KEY_AGY_SUBAGENT_NATIVE_ID]
                 .as_str()
                 .unwrap_or("")
                 .hash(&mut hasher);
@@ -2098,10 +2126,12 @@ pub(super) fn turns_subagent_signature(turns: &[Value]) -> u64 {
             item_ref.completed_at_ms().unwrap_or(0).hash(&mut hasher);
             item["result"]["text"]
                 .as_str()
+                .or_else(|| super::projection::single_text_content_item(item))
                 .unwrap_or("")
                 .hash(&mut hasher);
-            item["_acpRawOutput"]
+            item[super::projection::KEY_ACP_RAW_OUTPUT]
                 .as_str()
+                .or_else(|| super::projection::single_text_content_item(item))
                 .unwrap_or("")
                 .hash(&mut hasher);
             if let Some(args) = item.get("arguments").filter(|v| v.is_object()) {
@@ -2521,7 +2551,23 @@ impl Antigravity {
         c: &Conversation,
         gemini_root_override: Option<PathBuf>,
     ) -> anyhow::Result<ResolvedDiscovery> {
-        self.discover_resolved_subagents_with_limits(c, gemini_root_override, ScanLimits::DEFAULT)
+        self.discover_resolved_subagents_with_limits(
+            c,
+            gemini_root_override,
+            ScanLimits::DEFAULT,
+            None,
+        )
+        .await
+    }
+
+    /// ARCH-R02 阶段 A：供 SQLite 历史主读路径仅基于当前页轮次核对子智能体卡片终态，
+    /// 绝不解引用 `c.turns` 唤醒冷会话 `OnceLock`，且跳过全量发现缓存避免单页切片污染缓存。
+    pub(super) async fn discover_resolved_subagents_for_turns(
+        &self,
+        c: &Conversation,
+        page_turns: &[Value],
+    ) -> anyhow::Result<ResolvedDiscovery> {
+        self.discover_resolved_subagents_with_limits(c, None, ScanLimits::DEFAULT, Some(page_turns))
             .await
     }
 
@@ -2530,6 +2576,7 @@ impl Antigravity {
         c: &Conversation,
         gemini_root_override: Option<PathBuf>,
         limits: ScanLimits,
+        turns_override: Option<&[Value]>,
     ) -> anyhow::Result<ResolvedDiscovery> {
         struct SubagentInflightGuard<'a> {
             map: &'a std::sync::Mutex<
@@ -2550,7 +2597,7 @@ impl Antigravity {
             }
         }
 
-        let use_cache = gemini_root_override.is_none();
+        let use_cache = gemini_root_override.is_none() && turns_override.is_none();
         let is_local = c.config.is_local() || gemini_root_override.is_some();
         let gemini_root = match gemini_root_override {
             Some(root) => Some(root),
@@ -2558,9 +2605,12 @@ impl Antigravity {
         };
         let parent_id = c.id.clone();
         let parent_native_id = c.native_id.clone();
-        let parent_turn_count = c.turns.len();
+        let parent_turn_count = turns_override.map_or_else(|| c.turns.len(), |s| s.len());
         let parent_active = c.active();
-        let memory_subagents_sig = turns_subagent_signature(&c.turns);
+        let memory_subagents_sig = turns_override.map_or_else(
+            || turns_subagent_signature(&c.turns),
+            turns_subagent_signature,
+        );
         let (transcript_sig, summary_db_sig) = if use_cache {
             if let Some(root) = gemini_root.clone() {
                 let native = parent_native_id.clone();
@@ -2653,22 +2703,18 @@ impl Antigravity {
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
             + 1;
         let scan_started = std::time::Instant::now();
-        let parent_turns = c.turns.clone();
-        let scan_root = gemini_root.clone();
-        let scan_parent_id = parent_id.clone();
-        let scan_parent_native = parent_native_id.clone();
-        let mut scanned = tokio::task::spawn_blocking(move || {
-            discovery::scan_parent_subagents_with_limits(
-                &scan_parent_id,
-                &scan_parent_native,
-                &parent_turns,
-                scan_root.as_deref(),
-                parent_active,
-                is_local,
-                None,
-                limits,
-            )
-        })
+        let parent_turns_shared = turns_override.map(|s| std::sync::Arc::new(s.to_vec()));
+        let mut scanned = scan_parent_subagents_blocking(
+            parent_id.clone(),
+            parent_native_id.clone(),
+            parent_turns_shared.clone(),
+            parent_turns_shared.is_none().then(|| c.turns.clone()),
+            gemini_root.clone(),
+            parent_active,
+            is_local,
+            None,
+            limits,
+        )
         .await?;
 
         // WSL 实例不经 Windows 9P 直接打开 WAL SQLite；仅当父会话确实调用了 `run_workflow` 时，
@@ -2685,23 +2731,17 @@ impl Antigravity {
             {
                 Some(wsl_res) => {
                     if !wsl_res.tree.is_empty() {
-                        let parent_turns = c.turns.clone();
-                        let scan_root = gemini_root.clone();
-                        let scan_parent_id = parent_id.clone();
-                        let scan_parent_native = parent_native_id.clone();
-                        let wsl_children = wsl_res.tree;
-                        scanned = tokio::task::spawn_blocking(move || {
-                            discovery::scan_parent_subagents_with_limits(
-                                &scan_parent_id,
-                                &scan_parent_native,
-                                &parent_turns,
-                                scan_root.as_deref(),
-                                parent_active,
-                                false,
-                                Some(&wsl_children),
-                                limits,
-                            )
-                        })
+                        scanned = scan_parent_subagents_blocking(
+                            parent_id.clone(),
+                            parent_native_id.clone(),
+                            parent_turns_shared.clone(),
+                            parent_turns_shared.is_none().then(|| c.turns.clone()),
+                            gemini_root.clone(),
+                            parent_active,
+                            false,
+                            Some(wsl_res.tree),
+                            limits,
+                        )
                         .await?;
                     }
                     if wsl_res.incomplete {
@@ -2961,7 +3001,7 @@ impl Antigravity {
         let expected_sig = turns_subagent_signature(&c.turns);
         let expected_active = c.active();
         let discovery = self
-            .discover_resolved_subagents_with_limits(&c, gemini_root_override, limits)
+            .discover_resolved_subagents_with_limits(&c, gemini_root_override, limits, None)
             .await?;
         // 仅在完整核对成功（discovery.complete == true）且会话状态未并发变更时同步回写正文卡片，
         // 防止 WSL 占用查询超时或读盘失败把运行中子代理误写死为 interrupted 并落盘。
@@ -3305,6 +3345,54 @@ impl Antigravity {
             "defaultReasoningEffort": thread["reasoningEffort"],
         }))
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn scan_parent_subagents_blocking(
+    parent_id: String,
+    parent_native_id: String,
+    turns_override: Option<std::sync::Arc<Vec<Value>>>,
+    turns_fallback: Option<super::conversation::SharedTurns>,
+    gemini_root: Option<PathBuf>,
+    parent_active: bool,
+    is_local: bool,
+    wsl_children: Option<BTreeMap<String, Vec<(String, String, u64)>>>,
+    limits: ScanLimits,
+) -> anyhow::Result<ScannedDiscovery> {
+    tokio::task::spawn_blocking(move || match (&turns_override, &turns_fallback) {
+        (Some(ov), _) => discovery::scan_parent_subagents_with_limits(
+            &parent_id,
+            &parent_native_id,
+            ov.as_slice(),
+            gemini_root.as_deref(),
+            parent_active,
+            is_local,
+            wsl_children.as_ref(),
+            limits,
+        ),
+        (None, Some(fb)) => discovery::scan_parent_subagents_with_limits(
+            &parent_id,
+            &parent_native_id,
+            fb.as_arcs(),
+            gemini_root.as_deref(),
+            parent_active,
+            is_local,
+            wsl_children.as_ref(),
+            limits,
+        ),
+        (None, None) => discovery::scan_parent_subagents_with_limits::<Value>(
+            &parent_id,
+            &parent_native_id,
+            &[],
+            gemini_root.as_deref(),
+            parent_active,
+            is_local,
+            wsl_children.as_ref(),
+            limits,
+        ),
+    })
+    .await
+    .map_err(anyhow::Error::from)
 }
 
 #[cfg(test)]

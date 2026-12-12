@@ -17,8 +17,8 @@ import {
   notifySidePanesConnectionChanged, notifySidePanesVisibilityChanged, readMainSessionState
 } from "../../core/pane-registry.js";
 import {
-  connected, nativeConnectionVersion, pageLeaving, session,
-  setConnected, setPageLeaving, setSession, setSidebar, setTransportConnected, sidebar
+  getConnected, getNativeConnectionVersion, getPageLeaving, session,
+  setConnected, setPageLeaving, setSession, setSidebar, setTransportConnected, getSidebar
 } from "../../core/state.js";
 import { recoveryStore } from "../../core/stores.js";
 import { cancelAllQuestionAutoAdvance } from "../approval-deck.js";
@@ -143,10 +143,10 @@ export async function reconnectChangedAuthorization() {
   await connect();
 }
 function openStream({ suppressErrors = false } = {}) {
-  if (pageLeaving || !session || (document.hidden && !sharedEventsAvailable())) return;
+  if (getPageLeaving() || !session || (document.hidden && !sharedEventsAvailable())) return;
   stream?.close();
   const current = createRemoteEventStream();
-  if (pageLeaving || (document.hidden && current.transport === "fallback")) {
+  if (getPageLeaving() || (document.hidden && current.transport === "fallback")) {
     current.close();
     return;
   }
@@ -160,12 +160,12 @@ function openStream({ suppressErrors = false } = {}) {
     clearTimeout(streamRetry); setStreamRetry(null);
     recordRuntimeDiagnostic("stream.open", { phase: "open" });
     setStreamBackoff(1000);
-    const wasSoftReconnecting = connected && typeof connectionReconnecting === "boolean" && connectionReconnecting;
+    const wasSoftReconnecting = getConnected() && typeof connectionReconnecting === "boolean" && connectionReconnecting;
     const currentScope = privateInputScope(session);
     // 冷启动首连的首次 WS OPEN：仅当后端本来已可用、未经历流错误、且 connectPage 首轮 refreshAll() 仍在并发执行中
     // （WS 早于 HTTP refreshAll 完成，确保后续实时事件无缝衔接不漏空窗），才复用刚取得的 /api/session 跳过重复双发。
     const canReuseInitialBootstrap = !wasSoftReconnecting
-      && !connected
+      && !getConnected()
       && !(typeof foregroundReadsRetired === "boolean" && foregroundReadsRetired)
       && backendAvailable(session)
       && initialBootstrapSession
@@ -248,7 +248,7 @@ function openStream({ suppressErrors = false } = {}) {
     const graceMs = reason === "offline"
       ? (typeof CONNECTION_OFFLINE_GRACE_MS === "number" ? CONNECTION_OFFLINE_GRACE_MS : 4500)
       : (typeof CONNECTION_FLUCTUATION_GRACE_MS === "number" ? CONNECTION_FLUCTUATION_GRACE_MS : 6000);
-    const enteredGrace = connected && current.readyState !== EventSource.CLOSED
+    const enteredGrace = getConnected() && current.readyState !== EventSource.CLOSED
       && typeof beginConnectionGrace === "function"
       && beginConnectionGrace({ reason, graceMs });
     if (!enteredGrace) {
@@ -271,22 +271,22 @@ function openStream({ suppressErrors = false } = {}) {
   };
 }
 function reconnectStream(delay = streamBackoff, options = {}) {
-  if (pageLeaving || (document.hidden && !sharedEventsAvailable())) return;
+  if (getPageLeaving() || (document.hidden && !sharedEventsAvailable())) return;
   clearTimeout(streamRetry);
   recordRuntimeDiagnostic("stream.retry", { phase: "retry", delayMs: delay });
   setStreamRetry(setTimeout(() => {
     setStreamRetry(null);
-    if (!session || pageLeaving || (document.hidden && !sharedEventsAvailable())) return;
+    if (!session || getPageLeaving() || (document.hidden && !sharedEventsAvailable())) return;
     recordRuntimeDiagnostic("stream.retry", { phase: "start" });
     try { openStream(options); }
     catch {
-      if (session && !pageLeaving)
+      if (session && !getPageLeaving())
         reconnectStream(setStreamBackoff(Math.min(streamBackoff * 2, 30000)), options);
     }
   }, delay));
 }
 export function ensureStream(options = {}) {
-  if (pageLeaving || (document.hidden && !sharedEventsAvailable())) return;
+  if (getPageLeaving() || (document.hidden && !sharedEventsAvailable())) return;
   if (session && !streamRetry && (!stream || stream.readyState === EventSource.CLOSED))
     reconnectStream(0, options);
 }
@@ -301,11 +301,11 @@ const ACTIVE_WS_ACTIVITY_FRESH_MS = 30000;
 
 export function startConnectionPoll(deviceId) {
   stopConnectionPoll();
-  if (pageLeaving) return;
+  if (getPageLeaving()) return;
   const version = connectionPollVersion;
   let lastHealthyPollAt = Date.now();
   connect.poll = setInterval(async () => {
-    if (pageLeaving || document.hidden
+    if (getPageLeaving() || document.hidden
         || session?.device.id !== deviceId || connectionPollPending) return;
     const now = Date.now();
     // WS 处于 OPEN 且 30s 内刚收到服务端真实下行帧/心跳、且无重连宽限或未完成补读时，
@@ -315,16 +315,16 @@ export function startConnectionPoll(deviceId) {
       && wsActivityAt > 0
       && now >= wsActivityAt
       && (now - wsActivityAt) < ACTIVE_WS_ACTIVITY_FRESH_MS;
-    if (connected
+    if (getConnected()
         && !(typeof connectionReconnecting === "boolean" && connectionReconnecting)
         && wsRecentlyActive
         && !(typeof selectedThreadReadIncomplete === "function" && selectedThreadReadIncomplete())
         && (now - lastHealthyPollAt) < ACTIVE_WS_SESSION_POLL_INTERVAL_MS) {
       return;
     }
-    const source = stream, nativeVersion = nativeConnectionVersion, connectionVersion = connectionCycleVersion;
-    const isCurrent = () => !pageLeaving && version === connectionPollVersion && stream === source
-      && session?.device.id === deviceId && nativeVersion === nativeConnectionVersion
+    const source = stream, nativeVersion = getNativeConnectionVersion(), connectionVersion = connectionCycleVersion;
+    const isCurrent = () => !getPageLeaving() && version === connectionPollVersion && stream === source
+      && session?.device.id === deviceId && nativeVersion === getNativeConnectionVersion()
       && connectionVersion === connectionCycleVersion;
     const request = { version };
     setConnectionPollPending(request);
@@ -347,7 +347,7 @@ export function startConnectionPoll(deviceId) {
             || !(typeof isNetworkOnline === "function" ? isNetworkOnline() : globalThis.navigator?.onLine !== false));
         if (isCurrent() && !abortedOrOfflineAfterGenChange) {
           // 后台 15s 轮询单次失败时不立刻将在线界面打成硬离线：先入波动宽限态并主动校验 WS 与快速复探。
-          const graced = connected && typeof beginConnectionGrace === "function"
+          const graced = getConnected() && typeof beginConnectionGrace === "function"
             && beginConnectionGrace({ reason: "poll", graceMs: typeof CONNECTION_FLUCTUATION_GRACE_MS === "number" ? CONNECTION_FLUCTUATION_GRACE_MS : 6000 });
           if (graced) {
             if (stream?.readyState === EventSource.OPEN) stream.noteNetworkChange?.({ reason: "poll", online: true });
@@ -368,7 +368,7 @@ export function startConnectionPoll(deviceId) {
         return;
       }
       if (privateInputScope(current) !== privateInputScope(session)) { await reconnectChangedAuthorization(); return; }
-      const wasConnected = connected;
+      const wasConnected = getConnected();
       setSession(current);
       syncSharedSettings(current);
       const serviceOk = backendAvailable(current);
@@ -378,7 +378,7 @@ export function startConnectionPoll(deviceId) {
       if (serviceOk && !streamOpen) {
         stream?.noteNetworkChange?.({ reason: "resume-open", online: true });
       }
-      if (serviceOk && !streamOpen && connected && typeof connectionReconnecting === "boolean" && connectionReconnecting) {
+      if (serviceOk && !streamOpen && getConnected() && typeof connectionReconnecting === "boolean" && connectionReconnecting) {
         renderConnectionIndicator();
       } else {
         setConnection(serviceOk && streamOpen, { transport: streamOpen });
@@ -386,7 +386,7 @@ export function startConnectionPoll(deviceId) {
       // 轮询回写新 session 后非主面板后端的可用态可能变化，需与 syncConnectionState 对称通知侧边面板刷新连接态。
       if (typeof notifySidePanesConnectionChanged === "function") notifySidePanesConnectionChanged(streamOpen);
       // 连接在线不等于当前会话已读完；只补失败或未完成的读取，成功后停止补读。
-      if (connected && (!wasConnected || selectedThreadReadIncomplete()
+      if (getConnected() && (!wasConnected || selectedThreadReadIncomplete()
           && !selectionController
           && !(typeof getMainConversationPane === "function" && getMainConversationPane()?.hasInFlightRead?.())))
         void withRecoveryErrorSilence(() => refreshAll({ fresh: true })).catch(() => {});
@@ -421,7 +421,7 @@ export function retireForegroundReads(reason = "页面进入后台") {
   syncHistoryButtons();
 }
 export function suspendPage() {
-  if (pageLeaving) return;
+  if (getPageLeaving()) return;
   cancelPendingFileContextMenu();
   stopActivityTimer();
   stopGoalLiveTimer();
@@ -550,7 +550,7 @@ async function connectPage(signal) {
       void loadSidebar(null, { fresh: true }).catch(() => {});
     }
   }).catch(() => {});
-  if (sidebar) renderSidebar();
+  if (getSidebar()) renderSidebar();
   if (storageError) notice(recoveryStorageMessage(storageError), true);
   setConnection(false);
   openStream();
@@ -582,7 +582,7 @@ export function scheduleFastRecoveryProbe({ reason = "route-change", reset = fal
   const networkOnline = typeof isNetworkOnline === "function"
     ? isNetworkOnline()
     : globalThis.navigator?.onLine !== false;
-  if (pageLeaving || document.hidden || !session || initialAuthenticationRequired || !networkOnline) return;
+  if (getPageLeaving() || document.hidden || !session || initialAuthenticationRequired || !networkOnline) return;
   if (!(typeof connectionReconnecting === "boolean" && connectionReconnecting)) return;
   if (reset) {
     clearTimeout(connectionFastProbeTimer);
@@ -599,7 +599,7 @@ export function scheduleFastRecoveryProbe({ reason = "route-change", reset = fal
     const stillOnline = typeof isNetworkOnline === "function"
       ? isNetworkOnline()
       : globalThis.navigator?.onLine !== false;
-    if (pageLeaving || document.hidden || !session || initialAuthenticationRequired
+    if (getPageLeaving() || document.hidden || !session || initialAuthenticationRequired
         || !stillOnline
         || expectedScope !== privateInputScope(session)
         || !(typeof connectionReconnecting === "boolean" && connectionReconnecting)) return;
@@ -611,7 +611,7 @@ export function scheduleFastRecoveryProbe({ reason = "route-change", reset = fal
   }, delay));
 }
 export function probeConnectionRecovery({ quiet = false, preserveGrace = false, reason = "online", replacePending = false } = {}) {
-  if (!session || pageLeaving || document.hidden || initialAuthenticationRequired)
+  if (!session || getPageLeaving() || document.hidden || initialAuthenticationRequired)
     return Promise.resolve(false);
   const scope = privateInputScope(session);
   const now = Date.now();
@@ -643,8 +643,8 @@ export function probeConnectionRecovery({ quiet = false, preserveGrace = false, 
   // 用户要求点击“连接中断”和网络恢复都主动探测；复用同一请求，保留草稿和未知写回执。
   // 更换轮询代次后仅取消旧连接探测，防止旧网络的迟到结果覆盖新连接状态。
   request.promise = withRecoveryErrorSilence(async () => {
-    if (pageLeaving || document.hidden || scope !== privateInputScope(session)) return false;
-    const wasHardDisconnected = !connected;
+    if (getPageLeaving() || document.hidden || scope !== privateInputScope(session)) return false;
+    const wasHardDisconnected = !getConnected();
     const currentNetworkGen = typeof networkAuthority === "object" && networkAuthority
       ? networkAuthority.generation : 0;
     // 同网络代次下刚发出（<1000ms）的新鲜在途 /api/session 直接复用，避免 page.visible / ws.onopen / 手点重连
@@ -652,7 +652,7 @@ export function probeConnectionRecovery({ quiet = false, preserveGrace = false, 
     const reusableSessionRequest = typeof sessionRequest !== "undefined"
       && sessionRequest
       && sessionRequest.deviceId === session.device.id
-      && sessionRequest.nativeVersion === nativeConnectionVersion
+      && sessionRequest.nativeVersion === getNativeConnectionVersion()
       && sessionRequest.connectionVersion === connectionCycleVersion
       && sessionRequest.source === stream
       && sessionRequest.networkGeneration === currentNetworkGen
@@ -667,7 +667,7 @@ export function probeConnectionRecovery({ quiet = false, preserveGrace = false, 
     } else {
       // 用户要求静默探测不切换当前状态展示：已在线且非宽限态时保留现有延迟显示（如 11ms），仅取消旧在途探测。
       cancelConnectionProbe({
-        preserveDisplay: Boolean(connected && !(typeof connectionReconnecting === "boolean" && connectionReconnecting))
+        preserveDisplay: Boolean(getConnected() && !(typeof connectionReconnecting === "boolean" && connectionReconnecting))
       });
     }
     ensureStream({ suppressErrors: true });
@@ -690,13 +690,13 @@ export function probeConnectionRecovery({ quiet = false, preserveGrace = false, 
       const stillOnline = typeof isNetworkOnline === "function"
         ? isNetworkOnline()
         : globalThis.navigator?.onLine !== false;
-      if (reason !== "manual" && stillOnline && !pageLeaving && !document.hidden && scope === privateInputScope(session)
+      if (reason !== "manual" && stillOnline && !getPageLeaving() && !document.hidden && scope === privateInputScope(session)
           && stream?.readyState !== EventSource.OPEN) {
         stream?.noteNetworkChange?.({ reason: "resume-open", online: true });
       }
       throw error;
     }
-    if (applied && !pageLeaving && !document.hidden && scope === privateInputScope(session)) {
+    if (applied && !getPageLeaving() && !document.hidden && scope === privateInputScope(session)) {
       if (stream?.readyState !== EventSource.OPEN) {
         // HTTP 探测已证实新网络可达：若上游走非 connectionProbe 路径尚未触发 WS 重建，则幂等补拉连接（不拆刚建的新握手）。
         stream?.noteNetworkChange?.({ reason: "resume-open", online: true });
@@ -745,10 +745,10 @@ export async function refreshConnectionFromIndicator() {
   const scope = privateInputScope(session);
   try {
     const applied = await probeConnectionRecovery({ reason: "manual", replacePending: true });
-    if (applied && !pageLeaving && !document.hidden && scope === privateInputScope(session))
+    if (applied && !getPageLeaving() && !document.hidden && scope === privateInputScope(session))
       await Promise.all([loadModels(true), refreshSkillCatalog()]);
   } catch (error) {
-    if (!pageLeaving && !document.hidden && scope === privateInputScope(session))
+    if (!getPageLeaving() && !document.hidden && scope === privateInputScope(session))
       notice(connectionErrorMessage(error), true);
   }
 }

@@ -1022,7 +1022,7 @@ async function createEditHandoffHarness({
     set selectionVersion(v) { selectionVersion = v; },
     get selectionToken() { return selectionToken; },
     set selectionToken(v) { selectionToken = v; },
-    get connected() { return coreStateMod.connected; },
+    get connected() { return coreStateMod.getConnected(); },
     set connected(v) { coreStateMod.setConnected(Boolean(v)); },
     get readScope() { return threadCacheMod.readScope; },
     set readScope(v) { threadCacheMod.setReadScope(v); },
@@ -2659,7 +2659,7 @@ test("消息队列同时展示图片与文件芯片及多附件计数，编辑�
       readMainComposerState: () => ({}),
       readMainSessionState: () => ({}),
     },
-    "core/state.js": { busy: false, connected: true, session: null, stopping: false },
+    "core/state.js": { getBusy: () => false, getConnected: () => true, session: null, getStopping: () => false },
     "features/conversation/receipt-context.js": {
       beginReceiptActivity: () => () => {},
       captureReceiptOwner: payload => ({ payload }),
@@ -3151,7 +3151,7 @@ test("UI-006 二轮审查排漏回归：芯片后边界抑制、同名多命令�
       notifySidePanesSkillsUpdated: scope => notifiedScopes.push(`side:${scope}`),
       readMainSessionState: () => ({ selectionVersion: 1, creating: false, selectedId: "t1", thread: { id: "t1" } }),
     },
-    "core/state.js": { connected: true, pageLeaving: false, session: { id: "s1", device: { id: "owner-1" } }, sidebar: null },
+    "core/state.js": { getConnected: () => true, getPageLeaving: () => false, session: { id: "s1", device: { id: "owner-1" } }, getSidebar: () => null },
     "core/stores.js": {
       readCache: {
         get: async (_owner, kind, key) => {

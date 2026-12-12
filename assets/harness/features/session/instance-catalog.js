@@ -5,7 +5,7 @@ import { notice } from "../../ui/notice.js";
 import { createSwitch } from "../../ui/switch.js";
 import { loadSidebar, renderSidebar, saveSharedSettings, updateComposer } from "../../core/actions.js";
 import { getMainPaneRef, readMainSessionState } from "../../core/pane-registry.js";
-import { nativeConnectionVersion, session } from "../../core/state.js";
+import { getNativeConnectionVersion, session } from "../../core/state.js";
 import { api } from "../api.js";
 import { appearance } from "../appearance/theme.js";
 import { assignCreationBackend, creationInstanceId, setCreationInstanceId } from "../composer/creation-state.js";
@@ -58,19 +58,19 @@ export function applySessionPreferences() {
 }
 export async function loadSessionInstances(force = false) {
   const scope = privateInputScope(session);
-  const owner = JSON.stringify([scope, sharedSettingsState.epoch, nativeConnectionVersion]);
+  const owner = JSON.stringify([scope, sharedSettingsState.epoch, getNativeConnectionVersion()]);
   // 设置各页可共用扫描，但服务或原生连接重建后不能接收旧目录；强制检测不能被普通在途读取吞掉。
   if (sessionInstanceRequest?.catalogOwner === owner) {
     if (!force || sessionInstanceRequest.force) return sessionInstanceRequest;
     await sessionInstanceRequest.catch(() => {});
-    if (JSON.stringify([privateInputScope(session), sharedSettingsState.epoch, nativeConnectionVersion]) !== owner)
+    if (JSON.stringify([privateInputScope(session), sharedSettingsState.epoch, getNativeConnectionVersion()]) !== owner)
       throw new DOMException("实例检测已失效", "AbortError");
     return loadSessionInstances(true);
   }
   const deviceId = session?.device.id;
   const request = api("/api/settings/environments", { force }).then(result => {
     if (session?.device.id === deviceId
-        && JSON.stringify([privateInputScope(session), sharedSettingsState.epoch, nativeConnectionVersion]) === owner) {
+        && JSON.stringify([privateInputScope(session), sharedSettingsState.epoch, getNativeConnectionVersion()]) === owner) {
       applySessionCatalog(result);
       reportClaudeRecapDefaults(result, scope);
     }

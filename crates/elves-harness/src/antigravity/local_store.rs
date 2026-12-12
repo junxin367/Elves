@@ -1884,7 +1884,7 @@ pub(super) fn read_local_transcript_tail_snapshot(
     let mut canonical_file_len = canonical.as_ref().map_or(0, |(_, _, l)| *l);
     // 优先核对最新修改的转录；时间相同时优先紧凑版。
     candidates.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)));
-    for (idx, (path, _, is_compact)) in candidates.iter().enumerate() {
+    if let Some(((path, _, is_compact), peers)) = candidates.split_first() {
         match read_single_transcript_tail_file(path) {
             SingleTailRead::EmptyOrUnreadable | SingleTailRead::Oversized { .. } => {
                 // 最新（或同毫秒优先）的候选非空转录文件不可读、仅空白或末行超 1 MiB 无法确认状态，
@@ -1914,7 +1914,7 @@ pub(super) fn read_local_transcript_tail_snapshot(
                 // 同毫秒下若另一个转录文件已推进到 `ActiveOrPending`（新轮刚开始落盘）、超 1 MiB 无法确认、
                 // 或更高 `step_index` / 更晚 `mtime_ms`，不得被仍停留旧轮的同毫秒 `transcript.jsonl` 遮蔽。
                 if best.state == TranscriptTailState::IdleYielded {
-                    for (peer_path, peer_stat_mtime, peer_is_compact) in &candidates[idx + 1..] {
+                    for (peer_path, peer_stat_mtime, peer_is_compact) in peers {
                         if *peer_stat_mtime < best.mtime_ms {
                             continue;
                         }

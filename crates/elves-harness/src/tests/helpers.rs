@@ -7,7 +7,7 @@ pub(crate) async fn service_dispatch_fixture() -> (tempfile::TempDir, HarnessAut
     let (directory, state) = login_lock_test_state();
     let controller = state.controller;
     let device = {
-        let mut auth = controller.auth.state.lock().await;
+        let mut auth = controller.auth.lock_state().await;
         let device = Device {
             id: "service-dispatch-device".into(),
             name: "隔离派发测试".into(),
@@ -36,19 +36,19 @@ pub(crate) async fn desktop_authorization(
     authorization.device.key_id = desktop::DEVICE_KEY_ID.into();
     authorization.device.expires_at_ms = u64::MAX;
     let controller = &authorization.controller;
-    *controller.auth.desktop_device.lock().await = Some(authorization.device.clone());
     controller
         .auth
-        .desktop_running
-        .store(true, Ordering::Release);
-    controller.tunnel.running.store(false, Ordering::SeqCst);
+        .set_desktop_device_for_test(Some(authorization.device.clone()))
+        .await;
+    controller.auth.set_desktop_running_for_test(true);
+    controller.tunnel.set_running(false);
     controller.publish_access_policy(&RemoteAccessSettings {
         enabled: false,
         read_only: true,
         allow_approvals: false,
         ..Default::default()
     });
-    controller.auth.state.lock().await.devices.clear();
+    controller.auth.lock_state().await.devices.clear();
     authorization.check().await.unwrap();
     authorization
 }
@@ -73,11 +73,10 @@ pub(super) async fn harness_authorization_fixture(
         enabled: true,
         ..Default::default()
     });
-    controller.tunnel.running.store(true, Ordering::SeqCst);
+    controller.tunnel.set_running(true);
     controller
         .auth
-        .state
-        .lock()
+        .lock_state()
         .await
         .devices
         .push(authorization.device.clone());
@@ -400,7 +399,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
     authorization
         .controller
         .engines
-        .harness
+        .codex()
         .install_test_process(process)
         .await;
     (directory, authorization)
@@ -501,7 +500,7 @@ pub(super) fn reopened_login_lock_state(directory: &std::path::Path) -> WebState
         enabled: true,
         ..RemoteAccessSettings::default()
     });
-    controller.tunnel.running.store(true, Ordering::SeqCst);
+    controller.tunnel.set_running(true);
     WebState {
         desktop: false,
         controller,

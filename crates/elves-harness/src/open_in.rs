@@ -457,21 +457,21 @@ async fn cli_session(
         "claude" => state
             .controller
             .engines
-            .claude
+            .claude()
             .open_in_session(thread_id)
             .await
             .map_err(|error| ApiError::new(409, &format!("无法确认 Claude 会话：{error}")))?,
         "antigravity" => state
             .controller
             .engines
-            .antigravity
+            .antigravity()
             .open_in_session(thread_id)
             .await
             .map_err(|error| ApiError::new(409, &format!("无法确认 Antigravity 会话：{error}")))?,
         "codex" => state
             .controller
             .engines
-            .harness
+            .codex()
             .open_in_session(thread_id)
             .await
             .map_err(|error| ApiError::new(409, &format!("无法确认 Codex 会话：{error}")))?,
@@ -699,7 +699,7 @@ pub(super) async fn open_agy_onboarding(
     let config = state
         .controller
         .engines
-        .antigravity
+        .antigravity()
         .onboarding_config(thread_id)
         .await
         .map_err(|err| match err.downcast::<ApiError>() {
@@ -711,7 +711,7 @@ pub(super) async fn open_agy_onboarding(
         let (foreground, instance_label) = windows::launch_agy_onboarding(
             &config,
             &state.controller.state_dir,
-            state.controller.engines.antigravity.clone(),
+            state.controller.engines.antigravity().clone(),
         )
         .await?;
         Ok(response(json!({
@@ -848,7 +848,7 @@ pub(super) async fn dispatch(
                     state
                         .controller
                         .engines
-                        .claude
+                        .claude()
                         .release_for_terminal(thread_id)
                         .await
                 }
@@ -856,7 +856,7 @@ pub(super) async fn dispatch(
                     state
                         .controller
                         .engines
-                        .antigravity
+                        .antigravity()
                         .release_for_terminal(thread_id)
                         .await
                 }
@@ -864,7 +864,7 @@ pub(super) async fn dispatch(
                     state
                         .controller
                         .engines
-                        .harness
+                        .codex()
                         .release_for_terminal(thread_id)
                         .await
                 }

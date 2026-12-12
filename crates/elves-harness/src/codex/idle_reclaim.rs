@@ -145,12 +145,18 @@ impl IdleReclaimState {
         match method {
             "harness/connected" => {
                 self.connected(
-                    frame["_generation"].as_str().unwrap_or(""),
-                    frame["_generationIndex"].as_u64().unwrap_or(0),
+                    frame[elves_protocol_types::internal_keys::KEY_GENERATION]
+                        .as_str()
+                        .unwrap_or(""),
+                    frame[elves_protocol_types::internal_keys::KEY_GENERATION_INDEX]
+                        .as_u64()
+                        .unwrap_or(0),
                 );
             }
             "harness/disconnected" => {
-                let generation = frame["_generation"].as_str().unwrap_or("");
+                let generation = frame[elves_protocol_types::internal_keys::KEY_GENERATION]
+                    .as_str()
+                    .unwrap_or("");
                 self.main_threads
                     .retain(|_, entry| entry.generation != generation);
                 self.server_idle_since = None;
@@ -224,10 +230,15 @@ impl ServiceDispatchPermit for MainIdlePermit {
 }
 
 fn is_method_not_found(err: &anyhow::Error) -> bool {
-    let text = format!("{err:#}");
-    text.contains("-32601")
-        || text.to_ascii_lowercase().contains("method not found")
-        || text.contains("不支持此方法")
+    err.downcast_ref::<super::runtime::UnsupportedMethod>()
+        .is_some()
+        || err
+            .downcast_ref::<super::super::ApiError>()
+            .is_some_and(|api| {
+                api.error_kind() == elves_protocol_types::ElvesErrorKind::MethodNotSupported
+            })
+        || elves_protocol_types::classify_codex_rpc_error(None, None, &format!("{err:#}"))
+            == elves_protocol_types::ElvesErrorKind::MethodNotSupported
 }
 
 impl CodexHarness {

@@ -1,5 +1,5 @@
 // 回执的界面归属：已有会话用原线程，新建首条还没有线程时用原项目和实例。授权变化不能借用旧记录。
-import { busy, session, setBusy, setStopping, stopping } from "../../core/state.js";
+import { getBusy, session, setBusy, setStopping, getStopping } from "../../core/state.js";
 import {
   getConversationPanesForThread, getMainConversationPane, notifySidePanesReceiptChanged, readMainSessionState
 } from "../../core/pane-registry.js";
@@ -102,8 +102,8 @@ export function receiptActivityForThread(threadId) {
   return receiptActivityForPayload({ threadId });
 }
 export function syncReceiptActivity({ notifySide = true } = {}) {
-  const prevBusy = busy;
-  const prevStopping = stopping;
+  const prevBusy = getBusy();
+  const prevStopping = getStopping();
   const prevSending = sending;
   const current = [...activities].filter(receiptInView);
   const nextBusy = current.some(a => a.kind !== "stop");

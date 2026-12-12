@@ -1005,7 +1005,7 @@ test("架构重构验收（A1-A4）：统一目录资源内核、单一真相源
       },
       "features/session/capabilities.js": {
         activeBackend: () => "codex",
-        backendConnected: () => loopCoreState.connected,
+        backendConnected: () => loopCoreState.getConnected(),
         isClaude: () => false,
         isAntigravity: () => false,
         backendCapability: () => true,
@@ -2835,7 +2835,7 @@ test("A 会话发送中时切换到其他已有会话或新建会话不串显示
     attachments: fakeAttachments,
     isDisposed: () => false,
     isScopeValid: () => true,
-    isReadOnly: () => !coreStateMod.connected,
+    isReadOnly: () => !coreStateMod.getConnected(),
     activeThread: () => (pane.threadId && pane.state.thread?.id === pane.threadId ? pane.state.thread : null),
     activePaneBackend: () => (pane.creating ? creationStateMod.creationBackend : (pane.state.thread?.backend || "codex")),
     activePaneInstanceId: () => (pane.creating ? creationStateMod.creationInstanceId : (pane.state.thread?.instanceId || "codex:local")),
@@ -3029,7 +3029,7 @@ test("A 会话发送中时切换到其他已有会话或新建会话不串显示
   });
   assert.ok(mainReceiptNotifyCount > prevNotify, "共享线程新增活动时应通知主面板刷新输入区");
   let busySeenInBeforeHook = null;
-  pane.callbacks.onBeforeComposerUpdate = () => { busySeenInBeforeHook = coreStateMod.busy; };
+  pane.callbacks.onBeforeComposerUpdate = () => { busySeenInBeforeHook = coreStateMod.getBusy(); };
   paneState.turns.set("t-sync", { id: "t-sync", status: "inProgress", items: [{ id: "r1", type: "reasoning", summary: ["思考"] }] });
   updateComposer();
   assert.equal(busySeenInBeforeHook, false, "sendSyncSatisfied 应在 onBeforeComposerUpdate 前先释放活动锁，保证当帧全部控件解锁一致");

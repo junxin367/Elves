@@ -660,9 +660,9 @@ impl Antigravity {
             let mut item_snapshot = Value::Null;
             let mut turn_snapshot = Value::Null;
             let mut stop_requested = false;
-            if let Some(turn) = c.turns.iter_mut().find(|t| t["id"] == turn_id) {
-                stop_requested = turn["_stopRequested"] == true;
-                turn.as_object_mut().unwrap().remove("_stopRequested");
+            if let Some(turn) = c.turns.find_mut(|t| t["id"] == turn_id) {
+                stop_requested = elves_protocol_types::TurnRef::new(turn).stop_requested();
+                elves_protocol_types::TurnMut::new(turn).set_stop_requested(false);
                 turn["status"] = json!(status);
                 turn["turnCompletedAtMs"] = json!(now);
                 turn["completedAt"] = json!(now);
@@ -763,7 +763,7 @@ impl Antigravity {
         {
             controller
                 .engines
-                .conversation_naming
+                .conversation_naming()
                 .on_standalone_compaction(thread_id, &compaction_id);
         }
 

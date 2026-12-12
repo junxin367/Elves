@@ -848,7 +848,10 @@ async fn write_wsl_instance(
         WSL_MCP_FILE_SCRIPT.encode_payload(&serde_json::to_vec(&req).unwrap_or_default());
     let unknown = |detail: Option<String>| {
         let msg = match detail.filter(|d| !d.is_empty()) {
-            Some(d) => format!("无法确认 {} 的 MCP 保存结果，请重新读取核对（{d}）", target.label),
+            Some(d) => format!(
+                "无法确认 {} 的 MCP 保存结果，请重新读取核对（{d}）",
+                target.label
+            ),
             None => format!("无法确认 {} 的 MCP 保存结果，请重新读取核对", target.label),
         };
         McpError::outcome_unknown(msg)

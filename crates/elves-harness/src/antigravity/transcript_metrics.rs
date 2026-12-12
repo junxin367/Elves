@@ -402,15 +402,20 @@ impl Ledger {
         self.calls.insert(step, (owner, usage));
         // UI-002：2048 只限制费用明细，不能销毁调用的 step、归属和计数。
         // 否则超过上限后回退会丢合法前缀，且复用 step 的新调用及旧调用补正会被拒绝。
-        if let Some((&boundary, _)) = self.calls.iter().rev().nth(billing::MAX_PARTS) {
-            let (_, usage) = self.calls.get_mut(&boundary).unwrap();
-            usage.as_object_mut().unwrap().remove("billingParts");
+        if let Some((&boundary, _)) = self.calls.iter().rev().nth(billing::MAX_PARTS)
+            && let Some((_, usage)) = self.calls.get_mut(&boundary)
+        {
+            if let Some(obj) = usage.as_object_mut() {
+                obj.remove("billingParts");
+            }
             usage["billingComplete"] = json!(false);
             // 补正很早的调用不会移动明细边界，也不能重新突破预算。
             if step < boundary
                 && let Some((_, usage)) = self.calls.get_mut(&step)
             {
-                usage.as_object_mut().unwrap().remove("billingParts");
+                if let Some(obj) = usage.as_object_mut() {
+                    obj.remove("billingParts");
+                }
                 usage["billingComplete"] = json!(false);
             }
         }
@@ -445,11 +450,14 @@ impl Ledger {
             .iter()
             .map(|(step, (at, fingerprint))| {
                 let usage = combine(groups.get(step).map(Vec::as_slice).unwrap_or_default());
-                json!({
-                    "id":format!("agy-local-turn-{step}"), "turnStartedAtMs":at,
-                    "_metricsUserHash":fingerprint,
-                    "_acpUsage":usage,
-                })
+                let mut turn = json!({
+                    "id": format!("agy-local-turn-{step}"),
+                    "turnStartedAtMs": at,
+                });
+                turn[elves_protocol_types::internal_keys::KEY_METRICS_USER_HASH] =
+                    json!(fingerprint);
+                elves_protocol_types::TurnMut::new(&mut turn).set_acp_usage(usage);
+                turn
             })
             .collect();
         let usage = combine(&all);

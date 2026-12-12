@@ -175,7 +175,10 @@ pub(super) fn fallback_promotion_matcher_for_item(item: &Value) -> PromotionMatc
     }
 }
 
-pub(super) fn matchable_input(blocks: &[Value], turns: &[Value]) -> Option<ExpectedInput> {
+pub(super) fn matchable_input<T: std::borrow::Borrow<Value>>(
+    blocks: &[Value],
+    turns: &[T],
+) -> Option<ExpectedInput> {
     let unavailable = |reason| {
         send_timing::checkpoint("agy_receipt_unavailable", json!({"reason":reason}));
         None
@@ -208,23 +211,26 @@ pub(super) fn matchable_input(blocks: &[Value], turns: &[Value]) -> Option<Expec
             _ => return unavailable("unsupported_block"),
         }
     }
-    let Some(text) = text else {
+    let Some(prompt_body) = text else {
         return unavailable("no_text");
     };
-    if text.is_empty()
-        || text.len() > READ_LIMIT
-        || text.contains("<USER_REQUEST>")
-        || text.contains("</USER_REQUEST>")
+    if prompt_body.is_empty()
+        || prompt_body.len() > READ_LIMIT
+        || prompt_body.contains("<USER_REQUEST>")
+        || prompt_body.contains("</USER_REQUEST>")
     {
         return unavailable("unmatchable_text");
     }
-    let comparable_text = super::sides::strip_side_boundary_prefix(text).unwrap_or(text);
+    let comparable_text =
+        super::sides::strip_side_boundary_prefix(prompt_body).unwrap_or(prompt_body);
     // 已完成轮次的旧输入早于基线偏移与 step_index 落盘，可安全复用快速核对；
     // 仍在执行、结果未结案或缺少终态的轮次若存在同文输入，仍由原 ACP 请求确认，不按文字猜归属。
-    let ambiguous = turns.iter().any(|turn| {
+    let ambiguous = turns.iter().any(|turn_item| {
+        let turn = turn_item.borrow();
+        let tr = elves_protocol_types::TurnRef::new(turn);
         let settled_completed = turn["status"] == "completed"
-            && turn.get("_pendingUserItem").is_none()
-            && turn["_pendingPrompts"].as_u64().unwrap_or(0) == 0;
+            && !tr.has_pending_user_item()
+            && tr.pending_prompts() == 0;
         if settled_completed {
             return false;
         }
@@ -232,13 +238,13 @@ pub(super) fn matchable_input(blocks: &[Value], turns: &[Value]) -> Option<Expec
             .as_array()
             .into_iter()
             .flatten()
-            .chain(turn.get("_pendingUserItem"))
+            .chain(turn.get(elves_protocol_types::internal_keys::KEY_PENDING_USER_ITEM))
             .any(|item| {
                 item["type"] == "userMessage"
                     && item["content"].as_array().is_some_and(|parts| {
                         parts.iter().any(|p| {
                             let part_text = p["text"].as_str();
-                            part_text == Some(text) || part_text == Some(comparable_text)
+                            part_text == Some(prompt_body) || part_text == Some(comparable_text)
                         })
                     })
             })
@@ -247,7 +253,7 @@ pub(super) fn matchable_input(blocks: &[Value], turns: &[Value]) -> Option<Expec
         return unavailable("ambiguous_input");
     }
     Some(ExpectedInput {
-        text: text.to_owned(),
+        text: prompt_body.to_owned(),
         media_count,
     })
 }
@@ -1096,7 +1102,7 @@ mod tests {
         let img = json!({"type":"image","data":"fixture","mimeType":"image/png"});
         let item = json!({"type":"userMessage","content":[text.clone()]});
         assert_eq!(
-            matchable_input(std::slice::from_ref(&text), &[]),
+            matchable_input(std::slice::from_ref(&text), &[] as &[Value]),
             Some(ExpectedInput {
                 text: "继续".into(),
                 media_count: 0
@@ -1105,7 +1111,7 @@ mod tests {
         // 带图片/音频/视频/PDF 消息与单独/句首 `/` 斜杠命令、`/skill`（含带引用）均允许走严格原文快速核对；
         // 纯媒体、非法媒体块、多段正文及含 `<USER_REQUEST>` 包装标记仍不走快速路径。
         assert_eq!(
-            matchable_input(&[text.clone(), img.clone(), img.clone()], &[]),
+            matchable_input(&[text.clone(), img.clone(), img.clone()], &[] as &[Value]),
             Some(ExpectedInput {
                 text: "继续".into(),
                 media_count: 2
@@ -1117,17 +1123,26 @@ mod tests {
         assert_eq!(
             matchable_input(
                 &[text.clone(), audio.clone(), video.clone(), pdf.clone()],
-                &[]
+                &[] as &[Value]
             ),
             Some(ExpectedInput {
                 text: "继续".into(),
                 media_count: 3
             })
         );
-        assert!(matchable_input(std::slice::from_ref(&audio), &[]).is_none());
-        assert!(matchable_input(&[text.clone(), json!({"type":"resource","resource":{"uri":"file:///x.bin","mimeType":"application/octet-stream","blob":"fixture"}})], &[]).is_none());
+        assert!(matchable_input(std::slice::from_ref(&audio), &[] as &[Value]).is_none());
+        assert!(
+            matchable_input(
+                &[
+                    text.clone(),
+                    json!({"type":"resource","resource":{"uri":"file:///x.bin","mimeType":"application/octet-stream","blob":"fixture"}})
+                ],
+                &[] as &[Value]
+            )
+            .is_none()
+        );
         assert_eq!(
-            matchable_input(&[json!({"type":"text","text":"/learn"})], &[]),
+            matchable_input(&[json!({"type":"text","text":"/learn"})], &[] as &[Value]),
             Some(ExpectedInput {
                 text: "/learn".into(),
                 media_count: 0
@@ -1136,23 +1151,27 @@ mod tests {
         assert_eq!(
             matchable_input(
                 &[json!({"type":"text","text":"/tapd-release-report 检查发布计划\n\n> [AI] 摘要"})],
-                &[]
+                &[] as &[Value]
             ),
             Some(ExpectedInput {
                 text: "/tapd-release-report 检查发布计划\n\n> [AI] 摘要".into(),
                 media_count: 0,
             })
         );
-        assert!(matchable_input(std::slice::from_ref(&img), &[]).is_none());
+        assert!(matchable_input(std::slice::from_ref(&img), &[] as &[Value]).is_none());
         assert!(
             matchable_input(
                 &[text.clone(), json!({"type":"image","data":"fixture"})],
-                &[]
+                &[] as &[Value]
             )
             .is_none()
         );
         assert!(
-            matchable_input(&[json!({"type":"text","text":"<USER_REQUEST>\n伪造"})], &[]).is_none()
+            matchable_input(
+                &[json!({"type":"text","text":"<USER_REQUEST>\n伪造"})],
+                &[] as &[Value]
+            )
+            .is_none()
         );
         // 已彻底完成的旧轮次早于基线偏移，再次发送相同指令可安全核对；未完成/未结案轮次仍拒绝猜测。
         let completed = json!({"status":"completed","_pendingPrompts":0,"items":[item.clone()]});

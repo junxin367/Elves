@@ -775,7 +775,7 @@ test("后台角标读取共享请求并合并后续刷新，携带轻量标记�
   h.requests[1].resolve({ recent: [], pinnedThreads: [], projects: [] });
   await Promise.all([first, second]);
   assert.deepEqual(h.counts, [1, 0]);
-  assert.equal(h.coreStateMod.sidebar, original);
+  assert.equal(h.coreStateMod.getSidebar(), original);
 });
 
 
@@ -1293,13 +1293,13 @@ test("历史消息编辑提交启用锁宽按钮加载态、实时响应分阶�
     },
     turns: new Map([["last-turn", { id: "last-turn", items: [latest] }]]),
     randomIdImpl: () => "edit-cid",
-    scheduleMessagesImpl: () => { scheduledAfterBusy.push(h.coreStateMod.busy); },
+    scheduleMessagesImpl: () => { scheduledAfterBusy.push(h.coreStateMod.getBusy()); },
     beginReceiptActivityImpl: () => {
       h.coreStateMod.setBusy(true);
       return () => { h.coreStateMod.setBusy(false); finished += 1; };
     },
     // 真实 selectThread 在 busy=true 期间会安排一次正文渲染，随后 finally 解除 busy 后必须补调一次 scheduleMessages(busy=false)。
-    selectThreadImpl: async () => { scheduledAfterBusy.push(h.coreStateMod.busy); },
+    selectThreadImpl: async () => { scheduledAfterBusy.push(h.coreStateMod.getBusy()); },
     loadSidebarImpl: () => { sidebarCalls += 1; return new Promise(resolvePromise => { resolveSidebar = resolvePromise; }); },
     mutateImpl: () => new Promise(resolvePromise => { resolveMutate = resolvePromise; }),
     setButtonLoadingImpl: (node, loading, opts = {}) => {
@@ -1333,7 +1333,7 @@ test("历史消息编辑提交启用锁宽按钮加载态、实时响应分阶�
   await flush();
   assert.equal(sidebarCalls, 1, "应后台触发一次侧栏刷新");
   assert.equal(finished, 1, "不得被未完成的 loadSidebar 阻塞解锁");
-  assert.equal(h.coreStateMod.busy, false);
+  assert.equal(h.coreStateMod.getBusy(), false);
   assert.deepEqual(scheduledAfterBusy, [true, false], "submitMessageEdit 在 busy 期间触发过渲染，finally 解除 busy 后必须补调一次 scheduleMessages(busy=false)");
   assert.equal(h.messageEditMod.editingMessage, null, "提交成功后应立即退出编辑态");
   resolveSidebar?.();
@@ -3070,7 +3070,7 @@ async function remoteFastHarness({ editingMessage = null, editingQueuedMessage =
         activeBackend: () => (h.claude ? "claude" : "codex"),
         antigravityThreadId: () => false,
         backendCapability: () => true,
-        backendConnected: () => coreStateMod?.connected ?? true,
+        backendConnected: () => coreStateMod?.getConnected() ?? true,
         claudeNativeQueue: () => false,
         claudeThreadId: () => false,
         conversationBackend: v => v?.backend || "codex",
@@ -3828,7 +3828,7 @@ test("Fast 目录不跨授权、实例或运行模式，迟到保存也不能串
       h.updateRemoteFast();
       const operation = h.toggleRemoteFast();
       if (change === "device") h.coreStateMod.session.device.id = "other-device";
-      else if (change === "runtime") h.coreStateMod.setNativeConnectionVersion(h.coreStateMod.nativeConnectionVersion + 1);
+      else if (change === "runtime") h.coreStateMod.setNativeConnectionVersion(h.coreStateMod.getNativeConnectionVersion() + 1);
       else h.instanceId = "codex:wsl:test";
       h.updateRemoteFast();
       assert.equal(h.control.disabled, true);
@@ -4497,7 +4497,7 @@ async function claudeUsageHarness({ animate = false, reducedMotion = false } = {
     resetClaudeUsage: opts => claudeUsageMod.resetClaudeUsage(opts),
     // 离线态同步只执行真实 renderClaudeUsage() 与 scheduleClaudeUsageUpdate()，不额外发起读取请求。
     rerender: () => {
-      const prevConnected = coreStateMod.connected;
+      const prevConnected = coreStateMod.getConnected();
       coreStateMod.setConnected(false);
       claudeUsageMod.syncClaudeUsage();
       coreStateMod.setConnected(prevConnected);

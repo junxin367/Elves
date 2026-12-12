@@ -4,7 +4,7 @@ import { readFile } from "node:fs/promises";
 import { loadHarnessCss } from "../harness-css-helper.mjs";
 import { withHarnessMocks } from "../harness-esm-loader.mjs";
 import { defaultSharedSettings } from "../../assets/harness/features/settings/shared-state.js";
-import { renderMessageActions } from "../../assets/harness/message-actions.js";
+import { renderMessageActions } from "../../assets/harness/features/messages/message-actions.js";
 import { renderTurnErrorNotice } from "../../assets/harness/features/conversation/turn-error.js";
 
 const noop = () => {};
@@ -1075,7 +1075,7 @@ test("自动命名后台失败与待核对静默处理不弹 Toast，完成静�
         requireAuthentication: noop, resolvePending: asyncNoop, saveSharedSettings: async () => ({}),
       },
       "core/state.js": {
-        busy: false, connected: true, nativeConnectionVersion: 1, setNativeConnectionVersion: noop,
+        getBusy: () => false, getConnected: () => true, getNativeConnectionVersion: () => 1, setNativeConnectionVersion: noop,
         session: { device: { id: "dev-naming" }, readOnly: false, capabilities: { conversationNamingMessages: true } },
       },
       "core/stores.js": { readCache: { remove: asyncNoop }, transcriptCache: { remove: noop } },
@@ -1293,7 +1293,7 @@ test("会话正文清理非必要浏览器默认 hover（title），保留 aria-
         getMainConversationPane: () => null,
         readMainSessionState: () => ({ selectedId: "t-hover", thread: { id: "t-hover", cwd: "/repo", requests: [] }, turns: new Map() }),
       },
-      "core/state.js": { pageLeaving: false, session: { id: "s1" } },
+      "core/state.js": { getPageLeaving: () => false, session: { id: "s1" } },
       "features/composer/file-mentions.js": { isMentionOwnedByInlineFileMentions: () => false },
       "features/conversation/compaction.js": { compactionLocked: () => false },
       "features/conversation/history.js": { scheduleHistoryLoad: noop },
@@ -1413,7 +1413,7 @@ test("会话正文清理非必要浏览器默认 hover（title），保留 aria-
           historyAutoFailed: false,
         }),
       },
-      "core/state.js": { busy: false, connected: true, pageLeaving: false, session: { device: { id: "d1" } }, sidebar: null, stopping: false },
+      "core/state.js": { getBusy: () => false, getConnected: () => true, getPageLeaving: () => false, session: { device: { id: "d1" } }, getSidebar: () => null, getStopping: () => false },
       "core/stores.js": { readCache: { remove: asyncNoop }, transcriptCache: { remove: noop } },
       "core/util.js": { randomId: () => "id1" },
       "features/api.js": { api: async () => ({}) },
@@ -1999,7 +1999,7 @@ test("折叠过程行方案 A：420ms 停留尾帧合并、320ms 空窗防抖、
       "core/pane-registry.js": {
         readMainSessionState: () => ({ thread: { id: "t-pace", cwd: "/repo", requests: [], status: { activeFlags: [] } } }),
       },
-      "core/state.js": { pageLeaving: false, session: { id: "s-pace" } },
+      "core/state.js": { getPageLeaving: () => false, session: { id: "s-pace" } },
       "features/conversation/compaction.js": { compactionLocked: () => false },
       "features/conversation/history.js": { scheduleHistoryLoad: noop },
       "features/conversation/stream-pacer.js": { dropStreamPacerKey: noop },
@@ -2268,7 +2268,7 @@ test("折叠过程行方案 A 首轮深审回归：空窗防饿死、同态回�
         clearScrollShrinkBuffer: noop, noteScrollShrinkBaseline: () => null,
         settleScrollAfterContentChange: () => false, stripGoalSentinelForDisplay: v => v,
       },
-      "message-actions.js": { renderMessageActions: noop },
+      "features/messages/message-actions.js": { renderMessageActions: noop },
       "background-tasks.js": { visibleTaskTurn: t => t },
       "ui/clipboard.js": { copyText: asyncNoop },
       "ui/dom.js": { $: () => null, element: (tag, className = "", text = null) => makeNode(tag, className, text) },
@@ -2291,7 +2291,7 @@ test("折叠过程行方案 A 首轮深审回归：空窗防饿死、同态回�
         getMainConversationPane: () => null,
         readMainSessionState: () => ({ selectedId: "t-reg", thread: threadObj }),
       },
-      "core/state.js": { busy: false, connected: true, pageLeaving: false, session: { id: "s-reg", device: { id: "d-reg" } }, stopping: false },
+      "core/state.js": { getBusy: () => false, getConnected: () => true, getPageLeaving: () => false, session: { id: "s-reg", device: { id: "d-reg" } }, getStopping: () => false },
       "core/stores.js": { readCache: { get: async () => null }, transcriptCache: { get: () => null } },
       "features/approval-state.js": { blockingRequestState: () => ({ generation: 0 }), replaceBlockingRequests: noop },
       "features/composer/options-state.js": { setSelectedEffort: noop, setSelectedModel: noop },
@@ -2660,7 +2660,7 @@ test("三实例问答卡片与已回答气泡方案 A：推荐徽标跟随原文
         notifySidePanesApprovalChanged: noop,
         readMainSessionState: () => ({ selectedId: "t-qr", thread: null }),
       },
-      "core/state.js": { connected: true, session: { device: { id: "dev-1" } } },
+      "core/state.js": { getConnected: () => true, session: { device: { id: "dev-1" } } },
       "features/approval-deck.js": {
         applyCompactApprovalDeck: (root, cards) => { root.replaceChildren(...cards); },
         collectExistingApprovalCards: () => new Map(),

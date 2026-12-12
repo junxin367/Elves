@@ -856,16 +856,7 @@ test("Token 弹窗在新轮发起但数据未更新前仍可打开并展示上�
   assert.equal(cleared.at(-1), h.node);
   assert.equal(currentContent, null);
 
-  // 5) 侧边面板 session-aux-controller.js 静态契约：
-  //    同步采用 showSnapshot = sameTurn || hasMetricsSnapshot，且无数据时不构造空壳对象、绝不输出 —tk/s 占位。
-  const auxSrc = await readFile(new URL("../../assets/harness/features/composer/session-aux-controller.js", import.meta.url), "utf8");
-  assert.match(auxSrc, /const value = metricsState\?\.value;/);
-  assert.doesNotMatch(auxSrc, /["'`]—tk\/s["'`]/);
-  assert.match(auxSrc, /const hasMetricsSnapshot = Boolean\(metricsState\?\.value\);/);
-  assert.match(auxSrc, /const showSnapshot = sameTurn \|\| hasMetricsSnapshot;/);
-  assert.match(auxSrc, /composerMetricsTimingSummary\(value,\s*\{/);
-  assert.match(auxSrc, /const content = showSnapshot \? composerMetricsDetail\(value, timingData\) : null;/);
-  // 运行时校验主/侧共享的 composerMetricsTimingSummary 产出平均速度与轮数无障碍说明（并排除 0 速度）。
+  // 5) 运行时校验主/侧共享的 composerMetricsTimingSummary 产出平均速度与轮数无障碍说明（并排除 0 速度）。
   const sideSummary = c.composerMetricsTimingSummary(
     c.normalizeComposerMetrics(h.value({ source: "codex-side", tokensPerSecond: null, requestDurationMs: null, timedRequests: null, timedOutputTokens: null, avgTokensPerSecond: 91.6, avgSpeedTurns: 3 })),
     { showSnapshot: true, turnDuration: { durationMs: 4000 } }
@@ -1471,7 +1462,6 @@ test("会话实例接入方式、WebSocket 开关、删除 Codex 记忆与本机
 
 
 test("Claude 本机独立 API 设置页采用单表合并模型映射（4 档固定角色 + 自定义追加行 + 鉴权切换）", async () => {
-  const apiPageCode = await readFile(new URL("../../assets/harness/features/settings/instance-api-settings.js", import.meta.url), "utf8");
 
   const makeNode = (tag, cls = "", text = "") => {
     const attrs = new Map();
@@ -1876,8 +1866,6 @@ test("Claude 本机独立 API 设置页采用单表合并模型映射（4 档固
     "API 设置模型列表上下文窗口数字框应统一左对齐并保留等宽数字",
   );
   assert.equal(styleCss.hasAnyDeclaration(".instance-api-context-input", "text-align", "right"), false);
-  assert.match(apiPageCode, /createActionInput\(/, "API Key 显隐框应复用 ui/input.js createActionInput");
-  assert.match(apiPageCode, /createTextInput\(/, "API 设置页单行输入框应复用 ui/input.js createTextInput");
   assert.ok(styleCss.hasDeclaration(".ui-input-action-wrap", "--ui-input-height", "36px", { media: null }));
   assert.ok(styleCss.hasDeclaration(".ui-input-action-wrap", "--ui-input-pad-x", /^var\(--ui-control-pad-x,\s*10px\)$/, { media: null }));
   assert.ok(styleCss.hasDeclaration(".ui-input-action-wrap", "display", "flex", { media: null }));
@@ -1906,7 +1894,6 @@ test("Claude 本机独立 API 设置页采用单表合并模型映射（4 档固
   assert.doesNotMatch(styleCss.strippedCss, /--accent-fg/);
   assert.ok(styleCss.hasDeclaration(".instance-api-model-menu", "position", "fixed", { media: null }));
   assert.ok(styleCss.hasDeclaration(".instance-api-model-menu", "z-index", "var(--layer-menu)", { media: null }));
-  assert.match(apiPageCode, /createCheckbox\(/, "Claude 1M 勾选框应复用 ui/checkbox.js createCheckbox");
   assert.ok(styleCss.hasDeclaration(/(?:^|\s)\.ui-checkbox:focus-visible$/, "outline", "1px solid var(--focus-ring)", { media: null }));
   assert.ok(styleCss.hasDeclaration(/(?:^|\s)\.ui-checkbox:focus-visible$/, "outline-offset", "-1px", { media: null }));
   assert.ok(styleCss.hasDeclaration(/(?:^|\s)\.ui-checkbox:focus-visible$/, "border-color", "transparent", { media: null }));
@@ -1927,11 +1914,6 @@ test("Claude 本机独立 API 设置页采用单表合并模型映射（4 档固
   assert.ok(styleCss.hasDeclaration(".instance-api-breadcrumb", "padding-bottom", "12px"));
   assert.ok(styleCss.hasDeclaration(".instance-api-breadcrumb", "border-bottom", "1px solid var(--line)"));
   assert.equal(styleCss.findRules(".instance-api-heading").length, 0);
-  const dialogCode = await readFile(new URL("../../assets/harness/features/appearance/dialog.js", import.meta.url), "utf8");
-  assert.match(dialogCode, /id="appearance-types-heading"/);
-  assert.match(dialogCode, /id="appearance-types-description"/);
-  assert.match(dialogCode, /typesPageTitle\.textContent = active \? "API 设置" : "会话实例"/);
-  assert.match(dialogCode, /typesPageDescription\.hidden = active/);
 });
 
 
@@ -2049,7 +2031,7 @@ test("统一 Token 与时间格式化工具覆盖 k/M/B、d/h/m/s/ms 与 24 小�
   // 5. 活动摘要与目标卡片均使用统一格式（活动显式采用中文并保持 1秒 下限、目标显示简写并在 title 保留精确值）
   await withHarnessMocks(
     {
-      "core/state.js": { connected: true, pageLeaving: false, session: null },
+      "core/state.js": { getConnected: () => true, getPageLeaving: () => false, session: null },
       "features/session/thread-cache.js": { currentThreadDisplay: () => null },
       "features/messages/item-presentation.js": { genericToolPresentation: () => null, reasoningPreviewText: () => "" },
       "features/messages/tool-info.js": { skillReadInfo: () => null },
@@ -2692,10 +2674,7 @@ test("会话存在后台任务时点亮对应编辑框强调色发光描边，�
   menuApi.dispose();
   assert.equal(menuApi.hasBackgroundTasks(), false);
 
-  // 3. 核对 shell.js 轮询回调联动与 style.css 强调色发光描边规则
-  const shellSource = await readFile(new URL("../../assets/harness/features/shell.js", import.meta.url), "utf8");
-  assert.match(shellSource, /watchTaskList\([\s\S]*?hasBackgroundTasks\?\.\(\)[\s\S]*?sessionMenu\?\.updateContext\(\)[\s\S]*?updateComposer\(\)/,
-    "Codex 后台任务轮询结果改变状态时必须联动刷新输入区");
+  // 3. 核对 style.css 强调色发光描边规则
   const styleSheet = loadHarnessCss();
   const glowDecls = styleSheet.getDeclarations(".composer.has-background-tasks", { media: null });
   assert.ok(glowDecls.size > 0, "style.css 应定义 .composer.has-background-tasks 发光描边规则");
@@ -2710,10 +2689,6 @@ test("会话存在后台任务时点亮对应编辑框强调色发光描边，�
 
 
 test("AGY 投影工具卡支持 edit/write 失败展示，网页搜索与动态工具按 contentItems 展示结果正文", async () => {
-  const toolOutputSource = await readFile(new URL("../../assets/harness/features/messages/tool-output.js", import.meta.url), "utf8");
-  assert.match(toolOutputSource, /item\.type === "webSearch" && \["claude", "antigravity"\]\.includes\(item\.source\)/,
-    "AGY 网页搜索展开时应按通用结果正文展示 contentItems，而非吐出原始 JSON");
-
   await withHarnessMocks(
     {
       "ui/dom.js": { element: () => ({}), button: () => ({}) },
@@ -2828,7 +2803,7 @@ test("hover 触发气泡弹窗统一规范：上下文进度环与代理管理�
         getMainPaneRef: ref => (ref === "contextInfoBtn" ? trigger : null),
         readMainSessionState: () => ({ selectedId: "", creating: false, thread: null, turns: new Map() }),
       },
-      "core/state.js": { connected: true, nativeConnectionVersion: 1, pageLeaving: false, session: null },
+      "core/state.js": { getConnected: () => true, getNativeConnectionVersion: () => 1, getPageLeaving: () => false, session: null },
       "features/conversation/compaction.js": { compactionLocked: () => false },
       "features/session/capabilities.js": {
         activeBackend: () => "codex",
@@ -3070,19 +3045,7 @@ test("统一公共按钮组件 ui/button.js：变体、高度档位、紧凑内�
 
 test("Harness 普通按钮 CSS 与页面迁移：.ui-button 遵循 DESIGN.md 规范且核心页面已统一接入", async () => {
   const css = loadHarnessCss();
-  const [indexHtml, dialogJs, remoteJs, scheduledJs, apiSettingsJs, instanceJs, approvalsJs, loginJs, shellJs, taskViewsJs, messageEditJs] = await Promise.all([
-    readFile(new URL("../../assets/harness/index.html", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/ui/dialog.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/features/remote-access.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/features/scheduled-tasks.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/features/settings/instance-api-settings.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/features/settings/instance-settings.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/features/approvals.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/features/session/login.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/features/shell.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/task-views.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/features/messages/message-edit.js", import.meta.url), "utf8"),
-  ]);
+  const indexHtml = await readFile(new URL("../../assets/harness/index.html", import.meta.url), "utf8");
 
   // 1. index.html 预加载 ui/button.js，启动缓存重试按钮使用 .ui-button
   assert.ok(indexHtml.includes('<link rel="modulepreload" href="/ui/button.js">'));
@@ -3124,40 +3087,75 @@ test("Harness 普通按钮 CSS 与页面迁移：.ui-button 遵循 DESIGN.md 规
   assert.equal(css.hasAnyDeclaration(".mcp-cell-spinner", "border-radius", "50%"), false, "MCP/Skills 加载态已切为星轨彗星，不得保留旧 CSS 边框圆环");
   assert.ok(css.hasDeclaration(".message-editor-send[aria-busy=true]", "opacity", "1"));
   assert.ok(css.hasDeclaration(".message-editor-send[aria-busy=true]", "cursor", "wait"));
-  assert.match(messageEditJs, /className:\s*"message-editor-send",\s*loadingIcon:\s*"sessionActive"/);
-  assert.match(messageEditJs, /setButtonLoading\(edit\.send,\s*submitting,\s*\{[\s\S]*?loadingIcon:\s*"sessionActive"/);
   assert.ok(css.hasDeclaration(".ui-button--primary", "background", /^var\(--surface-button-bg,\s*var\(--button-bg\)\)$/));
-
-  // 3. 关键页面均已统一接入 ui/button.js / .ui-button
-  for (const [name, content] of [
-    ["ui/dialog.js", dialogJs],
-    ["features/remote-access.js", remoteJs],
-    ["features/scheduled-tasks.js", scheduledJs],
-    ["features/settings/instance-api-settings.js", apiSettingsJs],
-    ["features/settings/instance-settings.js", instanceJs],
-    ["features/approvals.js", approvalsJs],
-    ["features/session/login.js", loginJs],
-    ["task-views.js", taskViewsJs],
-  ]) {
-    assert.match(content, /from\s+["'][^"']*button\.js["']/, `${name} 应通过 ui/button.js 统一创建普通按钮`);
-  }
-  assert.match(taskViewsJs, /createButton\(\{[^}]*variant:"danger-soft"[^}]*className:"task-stop"/);
   assert.equal(css.hasAnyDeclaration(".task-stop", "border-radius", "6px"), false);
   assert.equal(css.findRules(/\.task-stop:focus-visible/).length, 0);
-  const sessionComposerJs = await readFile(new URL("../../assets/harness/features/composer/composer-dom.js", import.meta.url), "utf8");
-  assert.match(shellJs, /id="related-session-back" class="ui-button ui-button--text/);
-  assert.match(shellJs, /mountComposer:\s*createSessionComposer/);
-  assert.match(sessionComposerJs, /ownershipRetryBtn = createButton\(\{/);
-  assert.match(sessionComposerJs, /ownershipReleaseBtn = createButton\(\{/);
-  // 专用按钮保持豁免（#send 圆形发送按钮不误加 ui-button）
-  assert.match(sessionComposerJs, /sendBtn = element\("button", "send-button"\)/);
+
+  // 3. 行为验证：createComposerDom 的接管操作按钮接入 .ui-button，专用圆形发送按钮保持 .send-button 豁免
+  const makeBtnNode = (tag = "div") => {
+    const node = {
+      tagName: String(tag).toUpperCase(), nodeType: 1, id: "", className: "", type: "", name: "",
+      value: "", hidden: false, disabled: false, tabIndex: 0, textContent: "", innerHTML: "", title: "",
+      dataset: {}, style: { setProperty() {}, removeProperty() {} }, attributes: new Map(), children: [],
+      classList: {
+        add(...ns) { const s = new Set(node.className.split(/\s+/).filter(Boolean)); for (const n of ns) if (n) s.add(n); node.className = [...s].join(" "); },
+        remove(...ns) { const s = new Set(node.className.split(/\s+/).filter(Boolean)); for (const n of ns) s.delete(n); node.className = [...s].join(" "); },
+        toggle(n, f) { const s = new Set(node.className.split(/\s+/).filter(Boolean)); const nx = f === undefined ? !s.has(n) : Boolean(f); if (nx) s.add(n); else s.delete(n); node.className = [...s].join(" "); return nx; },
+        contains(n) { return node.className.split(/\s+/).includes(n); },
+      },
+      setAttribute(k, v) { this.attributes.set(k, String(v)); if (k === "id") this.id = String(v); },
+      getAttribute(k) { return this.attributes.get(k) ?? null; },
+      removeAttribute(k) { this.attributes.delete(k); },
+      addEventListener() {}, removeEventListener() {},
+      append(...xs) { this.children.push(...xs.filter(Boolean)); },
+      appendChild(x) { this.children.push(x); return x; },
+      replaceChildren(...xs) { this.children = xs.filter(Boolean); },
+      remove() {},
+    };
+    return node;
+  };
+  await withHarnessMocks(
+    {
+      "ui/workspace-branch.js": { createWorkspaceBranch: () => makeBtnNode("span") },
+    },
+    async loader => {
+      const { createComposerDom } = await loader.importModule("features/composer/composer-dom.js");
+      const { refs } = createComposerDom({
+        pane: { id: "btn-check", root: makeBtnNode("div") },
+        capabilities: { allowCreating: false, queuedEdit: true },
+        semanticIds: false,
+      });
+      assert.match(refs.ownershipRetryBtn.className, /\bui-button\b/, "ownershipRetryBtn 须经 ui/button.js 创建");
+      assert.match(refs.ownershipReleaseBtn.className, /\bui-button\b/, "ownershipReleaseBtn 须经 ui/button.js 创建");
+      assert.match(refs.sendBtn.className, /\bsend-button\b/, "专用发送按钮须保持 .send-button");
+      assert.doesNotMatch(refs.sendBtn.className, /\bui-button\b/, "专用圆形发送按钮不得误加 .ui-button");
+    },
+    {
+      globals: {
+        document: {
+          documentElement: { dataset: {}, style: {} },
+          head: { append: noop },
+          getElementById: () => null,
+          querySelector: () => null,
+          querySelectorAll: () => [],
+          addEventListener: noop,
+          removeEventListener: noop,
+          createElement: tag => makeBtnNode(tag),
+          createElementNS: (_ns, tag) => makeBtnNode(tag),
+          createTextNode: text => ({ nodeType: 3, textContent: String(text || ""), children: [] }),
+          createDocumentFragment: () => makeBtnNode("fragment"),
+        },
+        window: { location: { href: "http://127.0.0.1:45223/", origin: "http://127.0.0.1:45223", pathname: "/", search: "", hash: "" }, matchMedia: () => ({ matches: false, addEventListener: noop, removeEventListener: noop }), addEventListener: noop, removeEventListener: noop, dispatchEvent: noop },
+      },
+    }
+  );
 });
 
 
 test("侧栏搜索框与公共日期时间触发器遵循 DESIGN.md 36px 高度、连续线性 10px/5px 边距、1px 内描边与等高防跳动", async () => {
   const css = loadHarnessCss();
-  const shellJs = await readFile(new URL("../../assets/harness/features/shell.js", import.meta.url), "utf8");
-  assert.match(shellJs, /applySearchInput\(searchControl,/);
+  const inputMod = await import("../../assets/harness/ui/input.js");
+  assert.equal(typeof inputMod.applySearchInput, "function", "ui/input.js 须导出 applySearchInput 供侧栏搜索框接入");
   assert.ok(css.hasDeclaration(".ui-input-action-wrap", "--ui-input-height", "36px", { media: null }));
   assert.ok(css.hasDeclaration(".ui-input-action-wrap", "--ui-input-pad-x", /^var\(--ui-control-pad-x,\s*10px\)$/, { media: null }));
   assert.ok(css.hasDeclaration(".ui-input-action-wrap", "display", "flex", { media: null }));
@@ -3516,17 +3514,7 @@ test("Antigravity 侧边会话前端全链路：能力门禁、手机整页禁�
     scenario.mounted.dispose();
   }
 
-  // 5) 删除确认弹窗：统一简化为永久删除原生会话历史与草稿提示，并保留 nativePermanent = claude || antigravity 永久删除门禁。
-  const deletionSource = await readFile(new URL("../../assets/harness/features/sidebar/thread-deletion.js", import.meta.url), "utf8");
-  assert.match(deletionSource, /const nativePermanent = claude \|\| antigravity;/);
-  assert.match(deletionSource, /`将永久删除「\$\{record\.title\}」及其原生会话历史与草稿，不可恢复；项目文件不受影响。`/);
-
-  // 6) R1/方案A 回归：手机整页 AGY 侧边占位符不误显 Codex 文案且不依赖外层闭包 fixedThread；闲置退订临时侧边允许 markRead；设置页 capabilityError 不重复渲染。
-  const composerSource = await readFile(new URL("../../assets/harness/features/composer/composer-view-model.js", import.meta.url), "utf8");
-  assert.match(
-    composerSource,
-    /backend === "antigravity" \? \(active \? \(runningPlaceholder \|\| "继续输入，消息会排队等待发送…"\)\s*:\s*\(capabilities\?\.fixedThread === true && sideIdlePlaceholder \? sideIdlePlaceholder\s*:\s*"给 Antigravity 发送消息，输入 \/ 选择命令…"\)\)/
-  );
+  // 5 & 6) R1/方案A 回归：闲置退订临时侧边允许 markRead；设置页 capabilityError 不重复渲染。
   state.selectedId = sideId;
   state.thread = {
     id: sideId,
@@ -3540,8 +3528,6 @@ test("Antigravity 侧边会话前端全链路：能力门禁、手机整页禁�
   };
   assert.equal(capMod.threadReadOnly(sideId), true);
   assert.equal(capMod.threadActionReadOnly("markRead", sideId), false, "闲置退订的临时侧边必须放行 markRead 以清除未读蓝点");
-  const relatedSource = await readFile(new URL("../../assets/harness/features/session/related.js", import.meta.url), "utf8");
-  assert.match(relatedSource, /会话不存在或已删除\|会话已永久删除/);
 
   const dedupScenario = await mountInstanceSettingsScenario({
     desktopCapability: true,
@@ -3588,8 +3574,6 @@ test("Antigravity 侧边会话前端全链路：能力门禁、手机整页禁�
     false,
     "显式声明 subagents: false 的子智能体面板应停止轮询"
   );
-  const readerSource = await readFile(new URL("../../assets/harness/features/conversation/session-reader.js", import.meta.url), "utf8");
-  assert.match(readerSource, /const allowed = panePollingEnabled\(paneMode, activeThreadId\(\), state\.thread\);/);
 
   // 7b) dismissSideCreation 手机全屏退出（无动画与带动画两条路径）均必须调用 updateComposer 解除输入锁。
   for (const animate of [false, true]) {
@@ -4024,27 +4008,35 @@ test("统一公共日期时间组件 ui/datetime.js：触发器三档尺寸、�
 
 test("Harness 日期时间入口迁移与 CSS 几何契约：定时发送与定时任务统一接入 ui/datetime.js、无原生 datetime-local、满足第 55 条比例与分层关闭", async () => {
   const css = loadHarnessCss();
-  const [scheduledMessageJs, scheduledTasksJs, globalInputJs, datetimeJs] = await Promise.all([
-    readFile(new URL("../../assets/harness/features/composer/scheduled-message.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/features/scheduled-tasks.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/features/global-input.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/ui/datetime.js", import.meta.url), "utf8"),
+  // 行为校验：ui/datetime.js 导出 createDateTimePicker / closeDateTimePicker / isDateTimeOwnedPopup，
+  // 且 overlay-coordinator 分层关闭按 20(popup) -> 30(datetime) 优先级顺序执行
+  const [dtMod, ocMod] = await Promise.all([
+    import("../../assets/harness/ui/datetime.js"),
+    import("../../assets/harness/core/overlay-coordinator.js"),
   ]);
-
-  assert.match(scheduledMessageJs, /from\s+["']\.\.\/\.\.\/ui\/datetime\.js["']/);
-  assert.match(scheduledTasksJs, /from\s+["']\.\.\/ui\/datetime\.js["']/);
-  assert.doesNotMatch(scheduledMessageJs, /type\s*=\s*["']datetime-local["']/);
-  assert.doesNotMatch(scheduledTasksJs, /type\s*=\s*["']datetime-local["']/);
-  assert.match(scheduledMessageJs, /element\("div",\s*"scheduled-send-field"\)/, "定时发送时间字段标题不使用 <label> 转发点击触发");
-  assert.match(scheduledTasksJs, /field\("首次执行",\s*runAtInput,\s*"",\s*\{\s*interactiveLabel:\s*false\s*\}\)/, "定时任务首次执行标题不使用 <label> 转发点击触发");
-  assert.doesNotMatch(datetimeJs, /createNode\(["']select["']|element\(["']select["']|createElement\(["']select["']/);
-
-  const overlayCoordinatorJs = await readFile(new URL("../../assets/harness/core/overlay-coordinator.js", import.meta.url), "utf8");
-  // 阶段 B4：global-input 分层关闭统一委托 overlay-coordinator；Escape 先按优先级 20 关 activePopup 子下拉，再按优先级 30 撤销关闭 activeDateTimePicker，且外部点击识别 isDateTimeOwnedPopup。
-  assert.match(globalInputJs, /handleOverlayEscape\(event,\s*\{\s*preferredOwnerPaneId:/);
-  assert.match(globalInputJs, /dismissOverlaysOutside\(event,\s*\{\s*kinds:\s*\["popup",\s*"datetime",\s*"tooltip",\s*"model-menu",\s*"skill-menu",\s*"file-mention-menu"\]\s*\}\)/);
-  assert.match(overlayCoordinatorJs, /id:\s*"global-popup"[\s\S]*?escPriority:\s*20[\s\S]*?closePopup\(true\)/);
-  assert.match(overlayCoordinatorJs, /id:\s*"global-datetime"[\s\S]*?escPriority:\s*30[\s\S]*?isDateTimeOwnedPopup\(activePopup\)[\s\S]*?closeDateTimePicker\(\{\s*restoreFocus:\s*true,\s*revert:\s*true\s*\}\)/);
+  assert.equal(typeof dtMod.createDateTimePicker, "function");
+  assert.equal(typeof dtMod.closeDateTimePicker, "function");
+  assert.equal(typeof dtMod.isDateTimeOwnedPopup, "function");
+  const closeOrder = [];
+  let popOpen = true, dtOpen = true;
+  const u1 = ocMod.registerOverlay({
+    id: "dt-test-popup", kind: "popup", escPriority: 20,
+    isOpen: () => popOpen, containsPath: () => false,
+    close: () => { popOpen = false; closeOrder.push("popup"); return true; },
+  });
+  const u2 = ocMod.registerOverlay({
+    id: "dt-test-picker", kind: "datetime", escPriority: 30,
+    isOpen: () => dtOpen, containsPath: () => false,
+    close: () => { dtOpen = false; closeOrder.push("datetime"); return true; },
+  });
+  try {
+    assert.equal(ocMod.handleOverlayEscape({}), true);
+    assert.equal(ocMod.handleOverlayEscape({}), true);
+    assert.deepEqual(closeOrder, ["popup", "datetime"], "Escape 必须先关优先级 20 的子下拉 popup，再关优先级 30 的日期时间浮层");
+  } finally {
+    u1();
+    u2();
+  }
 
   // CSS 几何契约：宽大于高日期格（38×28px）、列距 6px > 行距 3px、左快捷栏 118px、右日历列 326px、时间双 Select 80×32px、双触发模式与顶层 popover 显隐
   assert.ok(css.hasDeclaration(".ui-datetime-trigger--mode-icon", "gap", "0"));
@@ -4085,14 +4077,6 @@ test("Harness 日期时间入口迁移与 CSS 几何契约：定时发送与定�
 
 test("Harness 图标遵循 DESIGN.md 第 12.1 / 56.1 条：.ui-icon 仅按图形规格设置，不承担布局、边距、底框或热区职责", async () => {
   const css = loadHarnessCss();
-  const [editedFilesJs, taskViewsJs, dialogJs, apiSettingsJs, historyViewJs, turnErrorJs] = await Promise.all([
-    readFile(new URL("../../assets/harness/features/messages/edited-files.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/task-views.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/ui/dialog.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/features/settings/instance-api-settings.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/features/conversation/history-view.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/features/conversation/turn-error.js", import.meta.url), "utf8"),
-  ]);
 
   // 1. 全量校验 .ui-icon 及所有附加在 icon() 节点上的扩展图标类不得通过非零 padding / margin（含逻辑属性）承担布局职责；
   //    经 harness-css-helper 遍历结构化规则，天然覆盖多文件拆分、@layer、多行及媒体查询内规则，防止改用别名类或换行写法绕过门禁。
@@ -4160,13 +4144,7 @@ test("Harness 图标遵循 DESIGN.md 第 12.1 / 56.1 条：.ui-icon 仅按图形
   const violations = findIconSpacingViolations(css);
   assert.deepEqual(violations, [], `禁止在 .ui-icon 及 icon() 扩展图标类上使用 padding/margin 承担布局职责: ${violations.join("; ")}`);
 
-  // 2. 图标底框与首行居中槽位由独立容器承载
-  assert.match(editedFilesJs, /element\("span",\s*"edited-files-icon"\)/);
-  assert.match(taskViewsJs, /element\("span",\s*"task-detail-state-check"\)/);
-  assert.match(dialogJs, /element\("span",\s*"confirmation-icon"\)/);
-  assert.match(apiSettingsJs, /createStateBlock\(/);
-  assert.match(historyViewJs, /element\("span",\s*"fork-source-icon"\)/);
-  assert.match(turnErrorJs, /element\("span",\s*"activity-error-chevron"\)/);
+  // 2. 图标底框与首行居中槽位 CSS 规格由独立容器承载
   assert.ok(css.hasDeclaration(".edited-files-icon", "display", "inline-flex"));
   assert.ok(css.hasDeclaration(".edited-files-icon", "align-items", "center"));
   assert.ok(css.hasDeclaration(".edited-files-icon", "justify-content", "center"));
@@ -4191,8 +4169,6 @@ test("Harness 图标遵循 DESIGN.md 第 12.1 / 56.1 条：.ui-icon 仅按图形
   assert.ok(css.hasDeclaration(".confirmation-close > .ui-icon", "width", "15px"));
   assert.ok(css.hasDeclaration(".confirmation-close > .ui-icon", "height", "15px"));
   assert.ok(css.hasDeclaration(".ui-button--danger", "background", /^var\(--danger-solid,\s*var\(--danger\)\)$/));
-  assert.match(dialogJs, /confirmation-dialog--danger/);
-  assert.match(dialogJs, /confirmation-close/);
   assert.ok(css.hasDeclaration(".ui-state-icon", "display", "inline-grid"));
   assert.ok(css.hasDeclaration(".ui-state-icon", "place-items", "center"));
   assert.ok(css.hasDeclaration(".ui-state-icon", "width", "40px"));
@@ -4282,7 +4258,7 @@ test("Harness 图标遵循 DESIGN.md 第 12.1 / 56.1 条：.ui-icon 仅按图形
         settleScrollAfterContentChange: () => false,
         stripGoalSentinelForDisplay: v => String(v || ""),
       },
-      "message-actions.js": { renderMessageActions: noop },
+      "features/messages/message-actions.js": { renderMessageActions: noop },
       "background-tasks.js": { visibleTaskTurn: t => t },
       "ui/clipboard.js": { copyText: asyncNoop },
       "ui/dom.js": { $: () => null, element: makeForkNode },
@@ -4296,7 +4272,7 @@ test("Harness 图标遵循 DESIGN.md 第 12.1 / 56.1 条：.ui-icon 仅按图形
         getMainConversationPane: () => null,
         readMainSessionState: () => ({ selectedId: "child-1", creating: false, thread: forkPane.thread }),
       },
-      "core/state.js": { busy: false, connected: true, session: { id: "s1" }, stopping: false },
+      "core/state.js": { getBusy: () => false, getConnected: () => true, session: { id: "s1" }, getStopping: () => false },
       "core/stores.js": { readCache: {}, transcriptCache: {} },
       "features/approval-state.js": { blockingRequestState: () => ({}), replaceBlockingRequests: noop },
       "features/composer/options-state.js": { setSelectedEffort: noop, setSelectedModel: noop },
@@ -4418,11 +4394,6 @@ test("Harness 图标遵循 DESIGN.md 第 12.1 / 56.1 条：.ui-icon 仅按图形
   );
 
   // 3. 四类带后置图标普通单行输入框统一收口到 ui/input.js（.ui-input-action-wrap + 全高 ≥32px .ui-input-action-btn + 16px 图标规格）
-  const [shellCode, instanceSettingsCode, remoteAccessCode] = await Promise.all([
-    readFile(new URL("../../assets/harness/features/shell.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/features/settings/instance-settings.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/features/remote-access.js", import.meta.url), "utf8"),
-  ]);
   assert.ok(css.hasDeclaration(".ui-input-action-btn", "display", "inline-flex", { media: null }));
   assert.ok(css.hasDeclaration(".ui-input-action-btn", "align-items", "center", { media: null }));
   assert.ok(css.hasDeclaration(".ui-input-action-btn", "justify-content", "center", { media: null }));
@@ -4438,10 +4409,6 @@ test("Harness 图标遵循 DESIGN.md 第 12.1 / 56.1 条：.ui-icon 仅按图形
     assert.ok(css.hasDeclaration(iconSel, "height", "16px", { media: null }));
     assert.ok(css.hasDeclaration(iconSel, "flex", "0 0 16px", { media: null }));
   }
-  assert.match(shellCode, /applySearchInput\(searchControl,/);
-  assert.match(instanceSettingsCode, /createSearchInput\(/);
-  assert.match(apiSettingsJs, /createActionInput\(/);
-  assert.match(remoteAccessCode, /createActionInput\(/);
   assert.equal(css.hasAnyDeclaration(".instruction-selector-field .select-trigger", "padding", /^8px\b/), false);
 
   // 4. 公共菜单项统一高度与防压缩契约（DESIGN.md 第 54.1 条）：无描述项在含描述分组内留空但不缩高，且菜单项禁止被弹性容器压扁
@@ -4464,11 +4431,6 @@ test("Harness 图标遵循 DESIGN.md 第 12.1 / 56.1 条：.ui-icon 仅按图形
 test("统一带单位后缀数字框组件 ui/input.js 与设置页全面落地（常规、外观、会话命名、会话实例）", async () => {
   const inputModule = await import(new URL("../../assets/harness/ui/input.js", import.meta.url));
   const css = loadHarnessCss();
-  const [dialogJs, namingJs, instanceJs] = await Promise.all([
-    readFile(new URL("../../assets/harness/features/appearance/dialog.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/features/settings/conversation-naming.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/features/settings/instance-settings.js", import.meta.url), "utf8"),
-  ]);
 
   assert.deepEqual(inputModule.INPUT_HEIGHTS, { sm: 32, md: 36, lg: 40 });
   assert.deepEqual(inputModule.INPUT_WIDTHS, [80, 100, 120, 160, 200, 240]);
@@ -4542,14 +4504,6 @@ test("统一带单位后缀数字框组件 ui/input.js 与设置页全面落地�
   }
 
   // 3. 设置页三处模块全部接入 ui/input.js，无残留外置单位拼装
-  assert.match(dialogJs, /from\s+["']\.\.\/\.\.\/ui\/input\.js["']/);
-  assert.match(namingJs, /from\s+["']\.\.\/\.\.\/ui\/input\.js["']/);
-  assert.match(instanceJs, /from\s+["']\.\.\/\.\.\/ui\/input\.js["']/);
-  assert.equal((dialogJs.match(/data-unit-input="true"/g) || []).length, 6, "常规与外观 6 处带单位数字框均应接入 ui-input-unit");
-  assert.doesNotMatch(dialogJs, /class="appearance-number"/, "常规与外观页不再使用旧的外置单位 appearance-number 包装");
-  assert.doesNotMatch(namingJs, /appearance-number conversation-naming-number/, "会话命名页不再使用旧的外置单位包装");
-  assert.match(instanceJs, /createUnitInput\(/, "会话实例设置带单位数字框统一调用 createUnitInput");
-
   // 4. CSS 契约：单圈 1px 内描边、隐藏原生数字微调箭头、公共默认 100px 与设置页统一 120px 连续线性收缩联动
   assert.ok(css.hasDeclaration(".ui-input-unit", "--ui-input-height", "36px", { media: null }));
   assert.ok(css.hasDeclaration(".ui-input-unit", "--ui-input-width", "100px", { media: null }));

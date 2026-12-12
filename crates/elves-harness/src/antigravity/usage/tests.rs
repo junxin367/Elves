@@ -926,10 +926,25 @@ fn isolated_cli_commands_preserve_program_and_wsl_login_environment() {
             user: "fixture-user".into(),
             executable: "/fixture/bin/agy".into(),
         };
-        let command = build_isolated_cli_command(&config).unwrap();
+        assert!(
+            build_isolated_cli_command(&config).is_err(),
+            "build_isolated_cli_command 已移除 WSL 旧分支，应拒绝 WSL 配置"
+        );
+        // 生产路径统一经 wsl_lifecycle::build_wsl_graceful_command 启动，验证登录环境与参数透传。
+        let command = super::super::wsl_lifecycle::build_wsl_graceful_command(
+            &config,
+            "fixture-token",
+            &["usage", "--json"],
+        )
+        .unwrap();
         assert_eq!(command.as_std().get_program(), "wsl.exe");
+        let args: Vec<_> = command
+            .as_std()
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
         assert_eq!(
-            command.as_std().get_args().collect::<Vec<_>>(),
+            &args[..9],
             [
                 "--distribution",
                 "fixture-distro",
@@ -940,12 +955,21 @@ fn isolated_cli_commands_preserve_program_and_wsl_login_environment() {
                 "--exec",
                 "/bin/bash",
                 "-lc",
-                "export AGY_CLI_DISABLE_AUTO_UPDATE=true; exec \"$@\"",
-                "--",
-                "/fixture/bin/agy"
             ]
-            .map(std::ffi::OsStr::new)
         );
+        assert!(
+            args[9].contains("AGY_CLI_DISABLE_AUTO_UPDATE=true"),
+            "WSL 包装脚本必须禁用 AGY 自动更新，实际：{}",
+            args[9]
+        );
+        assert_eq!(
+            &args[10..],
+            ["--", "fixture-token", "/fixture/bin/agy", "usage", "--json"]
+        );
+        let (graceful_cmd, token) =
+            build_graceful_isolated_cli_command(&config, &["models"]).unwrap();
+        assert_eq!(graceful_cmd.as_std().get_program(), "wsl.exe");
+        assert!(token.as_deref().is_some_and(|t| !t.is_empty()));
     }
 }
 

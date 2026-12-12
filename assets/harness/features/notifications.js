@@ -5,7 +5,7 @@ import { $ } from "../ui/dom.js";
 import { notice } from "../ui/notice.js";
 import { selectThread } from "../core/actions.js";
 import { getMainPaneRef } from "../core/pane-registry.js";
-import { pageLeaving, session } from "../core/state.js";
+import { getPageLeaving, session } from "../core/state.js";
 import { showConversationPage } from "./main-navigation.js";
 import { initialAuthenticationRequired } from "./session/connection-state.js";
 
@@ -19,7 +19,7 @@ function closeDialogsForNotification() {
 }
 function openNotificationThread(threadId) {
   closeDialogsForNotification();
-  if (!session || initialAuthenticationRequired || pageLeaving || !getMainPaneRef("prompt") || !$("#messages")) {
+  if (!session || initialAuthenticationRequired || getPageLeaving() || !getMainPaneRef("prompt") || !$("#messages")) {
     pendingNotificationOpen = threadId;
     return;
   }
@@ -35,7 +35,7 @@ function openNotificationThread(threadId) {
   void selectThread(threadId).catch(error => notice(`无法打开通知关联的会话：${error.message}`, true));
 }
 export function drainPendingNotificationOpen() {
-  if (!pendingNotificationOpen || !session || initialAuthenticationRequired || pageLeaving
+  if (!pendingNotificationOpen || !session || initialAuthenticationRequired || getPageLeaving()
       || !getMainPaneRef("prompt") || !$("#messages")) return;
   const threadId = pendingNotificationOpen;
   pendingNotificationOpen = null;

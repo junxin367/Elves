@@ -831,7 +831,7 @@ test("独立客户端忽略历史远程登录标记，网页和 Android 保留�
       "ui/dom.js": { $: () => null },
       "core/actions.js": { loadSidebar() {}, reloadThread() {}, selectThread() {} },
       "core/pane-registry.js": { readMainSessionState: () => ({}) },
-      "core/state.js": { connected: false, nativeConnectionVersion: 0, pageLeaving: false, session: null },
+      "core/state.js": { getConnected: () => false, getNativeConnectionVersion: () => 0, getPageLeaving: () => false, session: null },
       "features/session/capabilities.js": { privateInputScope: () => null },
       "features/main-navigation.js": { isElvesClient: () => native },
     }, async loader => {

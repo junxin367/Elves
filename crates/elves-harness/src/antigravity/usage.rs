@@ -632,7 +632,7 @@ impl Antigravity {
             {
                 controller
                     .engines
-                    .shared_settings
+                    .shared_settings()
                     .instance_settings_changed(&controller, &instance, &serde_json::json!({}));
             }
         }
@@ -843,7 +843,7 @@ impl Antigravity {
         if let Some(controller) = self.controller.get().and_then(std::sync::Weak::upgrade) {
             controller
                 .engines
-                .shared_settings
+                .shared_settings()
                 .instance_settings_changed(&controller, &instance, &json!({}));
         }
         Ok(())
@@ -1097,112 +1097,48 @@ impl Antigravity {
             crate::cache::hit(crate::cache::Kind::AntigravityQuota);
             return previous;
         }
-        let mut expected = scope.clone();
-        let mut retain_on_error = true;
-        let mut failure = Value::Null;
-        let mut tui_email_verified = false;
-        let (
-            mut tier_probe,
-            mut cli_usage_unsupported,
-            mut cli_login_status_unsupported,
-            version_epoch,
-        ) = {
-            let cache = self.quota_usage_cache.lock().await;
-            let epoch = self
-                .quota_version_epoch
-                .load(std::sync::atomic::Ordering::Acquire);
-            let state = cache
-                .get(&instance)
-                .filter(|entry| entry.config == *config)
-                .map(|entry| {
-                    (
-                        entry.tier_probe.clone(),
-                        entry.cli_usage_unsupported,
-                        entry.cli_login_status_unsupported,
-                    )
-                })
-                .unwrap_or((None, false, false));
-            (state.0, state.1, state.2, epoch)
+        let (tier_probe, cli_usage_unsupported, cli_login_status_unsupported, version_epoch) =
+            self.load_quota_probe_cache_state(&instance, config).await;
+        let mut session = QuotaProbeSession {
+            config,
+            instance,
+            expected: scope.clone(),
+            tier_probe,
+            cli_usage_unsupported,
+            cli_login_status_unsupported,
+            tui_email_verified: false,
+            failure: Value::Null,
+            retain_on_error: true,
         };
         crate::cache::load(crate::cache::Kind::AntigravityQuota);
-        // 1.5.28+ 优化（用户要求 2026-12-10）：当需要核验邮箱/登录态（首次、超 24h、强刷或已登出重探）
-        // 且 CLI 支持 `agy usage` 与 `agy login --status` 时，优先走无窗口秒级 `agy login --status`（~1.2s），
-        // 直接拿到精确邮箱或未登录态，彻底避开脆弱的后台 ConPTY/WSL PTY `quota_tui` 启动与未引导超时；
-        // `< 1.5.28` 旧版收到 `unexpected argument "login"` 后记入缓存并无缝回落原有 `QuotaChannel` 策略。
         let needs_email_check =
             force_tui_email || owner.needs_email_revalidate() || owner.signed_out;
-        let mut cli_verified_email_now = false;
-        let mut cli_confirmed_signed_out = false;
-        if needs_email_check
-            && !cli_usage_unsupported
-            && !cli_login_status_unsupported
-            && self.cached_cli_supports_1_5_28(&instance).await != Some(false)
-        {
-            match native_cli_login_status(config).await {
-                CliLoginStatus::Authenticated { email: Some(email) } => {
-                    let (updated, matched) = self
-                        .observe_quota_identity(config, Some((&expected, Some(email), None, false)))
-                        .await;
-                    if !matched {
-                        return Value::Null;
-                    }
-                    expected = updated.scope;
-                    cli_verified_email_now = true;
-                    tui_email_verified = true;
-                }
-                CliLoginStatus::Unauthenticated(err_msg) => {
-                    crate::cache::failed(crate::cache::Kind::AntigravityQuota);
-                    let _ = crate::diagnostic_log::append_diagnostic_log(
-                        "antigravity.quota_query_failed",
-                        json!({
-                            "instanceId": instance,
-                            "unauthenticated": true,
-                            "source": "cli_login_status",
-                            "error": err_msg,
-                        }),
-                    );
-                    let Some(out_scope) = self
-                        .mark_quota_unauthenticated(
-                            config,
-                            &expected,
-                            err_msg,
-                            &mut failure,
-                            &mut retain_on_error,
-                        )
-                        .await
-                    else {
-                        return Value::Null;
-                    };
-                    expected = out_scope;
-                    cli_confirmed_signed_out = true;
-                }
-                CliLoginStatus::Unsupported => {
-                    cli_login_status_unsupported = true;
-                }
-                CliLoginStatus::Authenticated { email: None } | CliLoginStatus::Failed(_) => {}
-            }
-        }
+        let Some(precheck) = self
+            .precheck_cli_login_status(&mut session, needs_email_check)
+            .await
+        else {
+            return Value::Null;
+        };
+        let cli_verified_email_now = matches!(precheck, CliLoginPrecheck::VerifiedEmail);
+        let cli_confirmed_signed_out = matches!(precheck, CliLoginPrecheck::ConfirmedSignedOut);
         // 通道选择策略：
         // - 若 `agy login --status` 已确认邮箱，直接走纯无 TUI 的 `QuotaChannel::Cli`（`agy usage --json` + ACP 等级）；
         // - 已登出态且 CLI 支持 `agy usage --json` 时，优先走秒级 CLI 探测是否仍未登录（1~2 秒识别 401，避免 30 秒 TUI 卡死）；
         // - 已登录且邮箱在 24 小时有效期内、无需强制核对邮箱且支持 `agy usage` 时，稳态走轻量 CLI；
         // - 其余情况（旧版 CLI 不支持 `agy login --status` 且需核验邮箱，或旧版不支持 `agy usage`）走官方 TUI `statusLine`。
         let signed_out_cli_probe =
-            !cli_verified_email_now && owner.signed_out && !cli_usage_unsupported;
-        let primary = if cli_verified_email_now {
-            QuotaChannel::Cli
-        } else if signed_out_cli_probe {
+            !cli_verified_email_now && owner.signed_out && !session.cli_usage_unsupported;
+        let primary = if cli_verified_email_now || signed_out_cli_probe {
             QuotaChannel::Cli
         } else if !force_tui_email
             && !owner.needs_email_revalidate()
             && !owner.signed_out
-            && !cli_usage_unsupported
+            && !session.cli_usage_unsupported
         {
             QuotaChannel::Cli
         } else {
             QuotaChannel::Tui
         };
-        let secondary = primary.fallback();
         let effective_signed_out = owner.signed_out && !cli_verified_email_now;
         let effective_force_tier =
             force_tier_refresh || (cli_verified_email_now && owner.signed_out);
@@ -1212,11 +1148,11 @@ impl Antigravity {
             match self
                 .probe_quota_channel(
                     primary,
-                    config,
-                    &instance,
-                    &expected,
+                    session.config,
+                    &session.instance,
+                    &session.expected,
                     effective_signed_out,
-                    &mut tier_probe,
+                    &mut session.tier_probe,
                     effective_force_tier,
                     signed_out_cli_probe,
                     cli_verified_email_now,
@@ -1226,396 +1162,536 @@ impl Antigravity {
                 QuotaChannelOutcome::StaleIdentity => return Value::Null,
                 QuotaChannelOutcome::Complete {
                     expected: next_expected,
-                    mut usage,
+                    usage,
                 } => {
-                    expected = next_expected;
-                    if primary == QuotaChannel::Tui {
-                        tui_email_verified = true;
-                    }
-                    // 已登出态经秒级 `agy usage --json` 证实已重新登录但尚缺邮箱时，
-                    // 延迟到此处统一走一次官方 TUI 补邮箱与单次 ACP 等级，并完整处理 401/失活/失败全部 5 分支。
-                    let mut final_usage = usage.clone();
-                    if signed_out_cli_probe
-                        && self
-                            .quota_identities
-                            .lock()
-                            .await
-                            .get(&instance)
-                            .is_some_and(|id| !id.signed_out && id.email.is_none())
-                    {
-                        match self
-                            .probe_quota_channel(
-                                QuotaChannel::Tui,
-                                config,
-                                &instance,
-                                &expected,
-                                false,
-                                &mut tier_probe,
+                    session.expected = next_expected;
+                    let Some(final_usage) = self
+                        .finalize_primary_complete(
+                            &mut session,
+                            primary,
+                            usage,
+                            PrimaryCompleteOpts {
+                                signed_out_cli_probe,
+                                force_tui_email,
                                 force_tier_refresh,
-                                false,
-                                false,
-                            )
-                            .await
-                        {
-                            QuotaChannelOutcome::StaleIdentity => return Value::Null,
-                            QuotaChannelOutcome::Complete {
-                                expected: tui_expected,
-                                usage: tui_usage,
-                            } => {
-                                expected = tui_expected;
-                                final_usage = tui_usage;
-                                tui_email_verified = true;
-                            }
-                            QuotaChannelOutcome::Unauthenticated {
-                                expected: tui_expected,
-                                error: tui_err,
-                            } => {
-                                crate::cache::failed(crate::cache::Kind::AntigravityQuota);
-                                let _ = crate::diagnostic_log::append_diagnostic_log(
-                                    "antigravity.quota_query_failed",
-                                    json!({
-                                        "instanceId": instance,
-                                        "unauthenticated": true,
-                                        "error": format!("{tui_err:#}"),
-                                    }),
-                                );
-                                let Some(out_scope) = self
-                                    .mark_quota_unauthenticated(
-                                        config,
-                                        &tui_expected,
-                                        format!("{tui_err:#}"),
-                                        &mut failure,
-                                        &mut retain_on_error,
-                                    )
-                                    .await
-                                else {
-                                    return Value::Null;
-                                };
-                                expected = out_scope;
-                                final_usage = Value::Null;
-                            }
-                            QuotaChannelOutcome::Incomplete {
-                                expected: tui_expected,
-                                ..
-                            }
-                            | QuotaChannelOutcome::Failed {
-                                expected: tui_expected,
-                                ..
-                            } => {
-                                // TUI 补邮箱瞬时失败/不完整：仅在此退化路径为 Cli 快照补齐单次 ACP 等级与 WSL 时区。
-                                expected = tui_expected;
-                                let current = self.quota_identity(config).await;
-                                if current.scope == expected && !current.signed_out {
-                                    expected = self
-                                        .ensure_quota_tier_synced(
-                                            config,
-                                            &instance,
-                                            &current,
-                                            &mut tier_probe,
-                                            false,
-                                        )
-                                        .await;
-                                    if !config.is_local()
-                                        && let Some(tz) = native_wsl_time_zone(config).await
-                                    {
-                                        usage["timeZone"] = json!(tz);
-                                    }
-                                    final_usage = usage;
-                                } else {
-                                    return Value::Null;
-                                }
-                            }
-                        }
-                    } else if signed_out_cli_probe {
-                        // Cli 阶段已从 stderr 拿到邮箱（无需再跑 TUI），补齐一次 ACP 等级与 WSL 时区。
-                        let current = self.quota_identity(config).await;
-                        if current.scope == expected && !current.signed_out {
-                            expected = self
-                                .ensure_quota_tier_synced(
-                                    config,
-                                    &instance,
-                                    &current,
-                                    &mut tier_probe,
-                                    force_tier_refresh,
-                                )
-                                .await;
-                            if !config.is_local()
-                                && let Some(tz) = native_wsl_time_zone(config).await
-                            {
-                                usage["timeZone"] = json!(tz);
-                            }
-                            final_usage = usage;
-                        }
-                    }
-                    if !cli_usage_unsupported && (primary == QuotaChannel::Cli || force_tui_email) {
-                        // 稳态 CLI 成功，或显式邮箱核对（force_tui_email）且 CLI 支持 `agy usage --json` 时，
-                        // 受跟踪地异步释放后台 TUI 进程（首次冷启动普通 TUI 读暂留待下周期 CLI 确认版本后再回收，避免旧版 CLI 重复冷启）。
-                        self.quota_tui.close_instance_detached(&instance).await;
-                    }
+                            },
+                        )
+                        .await
+                    else {
+                        return Value::Null;
+                    };
                     final_usage
                 }
                 QuotaChannelOutcome::Unauthenticated {
                     expected: next_expected,
                     error,
                 } => {
-                    crate::cache::failed(crate::cache::Kind::AntigravityQuota);
-                    let _ = crate::diagnostic_log::append_diagnostic_log(
-                        "antigravity.quota_query_failed",
-                        json!({
-                            "instanceId": instance,
-                            "unauthenticated": true,
-                            "error": format!("{error:#}"),
-                        }),
-                    );
-                    let Some(out_scope) = self
-                        .mark_quota_unauthenticated(
-                            config,
-                            &next_expected,
-                            format!("{error:#}"),
-                            &mut failure,
-                            &mut retain_on_error,
+                    if !self
+                        .handle_primary_unauthenticated(&mut session, &next_expected, &error)
+                        .await
+                    {
+                        return Value::Null;
+                    }
+                    Value::Null
+                }
+                primary_fallback @ (QuotaChannelOutcome::Incomplete { .. }
+                | QuotaChannelOutcome::Failed { .. }) => {
+                    let Some(fb_usage) = self
+                        .fallback_to_secondary_channel(
+                            &mut session,
+                            primary,
+                            primary_fallback,
+                            effective_force_tier,
                         )
                         .await
                     else {
                         return Value::Null;
                     };
-                    expected = out_scope;
-                    Value::Null
-                }
-                primary_fallback @ (QuotaChannelOutcome::Incomplete { .. }
-                | QuotaChannelOutcome::Failed { .. }) => {
-                    let (next_expected, next_signed_out, primary_error, reason) =
-                        match primary_fallback {
-                            QuotaChannelOutcome::Incomplete {
-                                expected: next_expected,
-                                expected_signed_out,
-                            } => {
-                                let reason = match primary {
-                                    QuotaChannel::Cli => "cli_incomplete",
-                                    QuotaChannel::Tui => "tui_incomplete",
-                                };
-                                (next_expected, expected_signed_out, None, reason)
-                            }
-                            QuotaChannelOutcome::Failed {
-                                expected: next_expected,
-                                expected_signed_out,
-                                error,
-                                cli_unsupported,
-                            } => {
-                                if cli_unsupported {
-                                    cli_usage_unsupported = true;
-                                }
-                                let reason = match (primary, cli_unsupported) {
-                                    (QuotaChannel::Cli, true) => "cli_unsupported",
-                                    (QuotaChannel::Cli, false) => "cli_failed",
-                                    (QuotaChannel::Tui, _) => "tui_failed",
-                                };
-                                (next_expected, expected_signed_out, Some(error), reason)
-                            }
-                            _ => unreachable!(),
-                        };
-                    expected = next_expected;
-                    let (trigger_event, success_event, fail_event, primary_err_key) =
-                        match secondary {
-                            QuotaChannel::Tui => (
-                                "antigravity.quota_tui_fallback_triggered",
-                                "antigravity.quota_tui_fallback_succeeded",
-                                "antigravity.quota_tui_fallback_failed",
-                                "cliError",
-                            ),
-                            QuotaChannel::Cli => (
-                                "antigravity.quota_p_fallback_triggered",
-                                "antigravity.quota_p_fallback_succeeded",
-                                "antigravity.quota_p_fallback_failed",
-                                "tuiError",
-                            ),
-                        };
-                    let mut trigger_payload = json!({
-                        "instanceId": instance,
-                        "reason": reason,
-                    });
-                    if let Some(err) = &primary_error {
-                        trigger_payload[primary_err_key] = json!(format!("{err:#}"));
-                    }
-                    let _ = crate::diagnostic_log::append_diagnostic_log(
-                        trigger_event,
-                        trigger_payload,
-                    );
-
-                    // 用户要求（2026-12-04/12-05）：主通道非 401 失败或不完整时，统一对称降级到备选官方通道；
-                    // 任一通道明确返回 401 未登录时均立即标记登出并清空快照，不跨通道重试。
-                    // TUI 失败回退到 Cli 时严禁透传 `force_tier_refresh`（避免未核对邮箱就用无邮箱 ACP 新等级覆写旧账号档案）。
-                    let secondary_force_tier = if secondary == QuotaChannel::Tui {
-                        effective_force_tier
-                    } else {
-                        false
-                    };
-                    match self
-                        .probe_quota_channel(
-                            secondary,
-                            config,
-                            &instance,
-                            &expected,
-                            next_signed_out,
-                            &mut tier_probe,
-                            secondary_force_tier,
-                            false,
-                            false,
-                        )
-                        .await
-                    {
-                        QuotaChannelOutcome::StaleIdentity => return Value::Null,
-                        QuotaChannelOutcome::Complete {
-                            expected: fb_expected,
-                            usage,
-                        } => {
-                            expected = fb_expected;
-                            if secondary == QuotaChannel::Tui {
-                                tui_email_verified = true;
-                            }
-                            if secondary == QuotaChannel::Cli {
-                                // 外部手动升级 CLI 后由 TUI 回退到 `agy usage --json` 成功时，自愈清零旧版不支持标记并异步回收空闲 TUI。
-                                cli_usage_unsupported = false;
-                                self.quota_tui.close_instance_detached(&instance).await;
-                            }
-                            let mut ok_payload = json!({
-                                "instanceId": instance,
-                                "reason": reason,
-                            });
-                            if let Some(err) = &primary_error {
-                                ok_payload[primary_err_key] = json!(format!("{err:#}"));
-                            }
-                            let _ = crate::diagnostic_log::append_diagnostic_log(
-                                success_event,
-                                ok_payload,
-                            );
-                            usage
-                        }
-                        QuotaChannelOutcome::Unauthenticated {
-                            expected: fb_expected,
-                            error: fb_err,
-                        } => {
-                            crate::cache::failed(crate::cache::Kind::AntigravityQuota);
-                            let primary_desc = primary_error
-                                .as_ref()
-                                .map(|err| format!("{err:#}"))
-                                .unwrap_or_else(|| {
-                                    format!("{} 主通道未返回完整的分组额度", primary.label())
-                                });
-                            let _ = crate::diagnostic_log::append_diagnostic_log(
-                                "antigravity.quota_query_failed",
-                                json!({
-                                    "instanceId": instance,
-                                    "unauthenticated": true,
-                                    "error": primary_desc,
-                                    "fallbackError": format!("{fb_err:#}"),
-                                }),
-                            );
-                            let Some(out_scope) = self
-                                .mark_quota_unauthenticated(
-                                    config,
-                                    &fb_expected,
-                                    format!("{fb_err:#}"),
-                                    &mut failure,
-                                    &mut retain_on_error,
-                                )
-                                .await
-                            else {
-                                return Value::Null;
-                            };
-                            expected = out_scope;
-                            Value::Null
-                        }
-                        QuotaChannelOutcome::Incomplete {
-                            expected: fb_expected,
-                            ..
-                        } => {
-                            expected = fb_expected;
-                            crate::cache::failed(crate::cache::Kind::AntigravityQuota);
-                            if let Some(err) = &primary_error {
-                                let _ = crate::diagnostic_log::append_diagnostic_log(
-                                    "antigravity.quota_query_failed",
-                                    json!({
-                                        "instanceId": instance,
-                                        "unauthenticated": false,
-                                        "error": format!("{err:#}"),
-                                        "fallbackError": "incomplete",
-                                    }),
-                                );
-                                failure = crate::cache::failure(
-                                    "query_failed",
-                                    format!(
-                                        "{err:#}；{} 兜底未返回完整的分组额度",
-                                        secondary.label()
-                                    ),
-                                );
-                            } else {
-                                let _ = crate::diagnostic_log::append_diagnostic_log(
-                                    fail_event,
-                                    json!({
-                                        "instanceId": instance,
-                                        "reason": reason,
-                                        "error": "incomplete",
-                                    }),
-                                );
-                            }
-                            Value::Null
-                        }
-                        QuotaChannelOutcome::Failed {
-                            expected: fb_expected,
-                            error: fb_err,
-                            cli_unsupported,
-                            ..
-                        } => {
-                            expected = fb_expected;
-                            if cli_unsupported {
-                                cli_usage_unsupported = true;
-                            }
-                            crate::cache::failed(crate::cache::Kind::AntigravityQuota);
-                            let primary_desc = primary_error
-                                .as_ref()
-                                .map(|err| format!("{err:#}"))
-                                .unwrap_or_else(|| {
-                                    format!("{} 未返回完整的分组额度", primary.label())
-                                });
-                            let _ = crate::diagnostic_log::append_diagnostic_log(
-                                "antigravity.quota_query_failed",
-                                json!({
-                                    "instanceId": instance,
-                                    "unauthenticated": false,
-                                    "error": primary_desc,
-                                    "fallbackError": format!("{fb_err:#}"),
-                                }),
-                            );
-                            failure = crate::cache::failure(
-                                "query_failed",
-                                format!(
-                                    "{primary_desc}（{} 兜底亦失败：{fb_err:#}）",
-                                    secondary.label()
-                                ),
-                            );
-                            Value::Null
-                        }
-                    }
+                    fb_usage
                 }
             }
         };
-        if intent.tier_conflict_origin {
-            // 仅在真正执行完等级冲突核对后落位防抖：TUI 核实成功记 5 分钟防抖，瞬时失败仅 30 秒短退避。
-            self.record_tier_change_reprobe_result(&instance, tui_email_verified);
+        self.publish_and_cache_quota_usage(
+            session,
+            usage,
+            previous,
+            QuotaCacheCommitOpts {
+                original_scope: scope,
+                version_epoch,
+                tier_conflict_origin: intent.tier_conflict_origin,
+            },
+        )
+        .await
+    }
+
+    async fn load_quota_probe_cache_state(
+        &self,
+        instance: &str,
+        config: &EnvConfig,
+    ) -> (Option<(String, Instant)>, bool, bool, u64) {
+        let cache = self.quota_usage_cache.lock().await;
+        let epoch = self
+            .quota_version_epoch
+            .load(std::sync::atomic::Ordering::Acquire);
+        let state = cache
+            .get(instance)
+            .filter(|entry| entry.config == *config)
+            .map(|entry| {
+                (
+                    entry.tier_probe.clone(),
+                    entry.cli_usage_unsupported,
+                    entry.cli_login_status_unsupported,
+                )
+            })
+            .unwrap_or((None, false, false));
+        (state.0, state.1, state.2, epoch)
+    }
+
+    /// 1.5.28+ 优化（用户要求 2026-12-10）：当需要核验邮箱/登录态（首次、超 24h、强刷或已登出重探）
+    /// 且 CLI 支持 `agy usage` 与 `agy login --status` 时，优先走无窗口秒级 `agy login --status`（~1.2s），
+    /// 直接拿到精确邮箱或未登录态，彻底避开脆弱的后台 ConPTY/WSL PTY `quota_tui` 启动与未引导超时；
+    /// `< 1.5.28` 旧版收到 `unexpected argument "login"` 后记入缓存并无缝回落原有 `QuotaChannel` 策略。
+    async fn precheck_cli_login_status(
+        self: &Arc<Self>,
+        session: &mut QuotaProbeSession<'_>,
+        needs_email_check: bool,
+    ) -> Option<CliLoginPrecheck> {
+        if !needs_email_check
+            || session.cli_usage_unsupported
+            || session.cli_login_status_unsupported
+            || self.cached_cli_supports_1_5_28(&session.instance).await == Some(false)
+        {
+            return Some(CliLoginPrecheck::Proceed);
         }
-        if self.quota_identity(config).await.scope != expected {
+        match native_cli_login_status(session.config).await {
+            CliLoginStatus::Authenticated { email: Some(email) } => {
+                let (updated, matched) = self
+                    .observe_quota_identity(
+                        session.config,
+                        Some((&session.expected, Some(email), None, false)),
+                    )
+                    .await;
+                if !matched {
+                    return None;
+                }
+                session.expected = updated.scope;
+                session.tui_email_verified = true;
+                Some(CliLoginPrecheck::VerifiedEmail)
+            }
+            CliLoginStatus::Unauthenticated(err_msg) => {
+                crate::cache::failed(crate::cache::Kind::AntigravityQuota);
+                let _ = crate::diagnostic_log::append_diagnostic_log(
+                    "antigravity.quota_query_failed",
+                    json!({
+                        "instanceId": session.instance,
+                        "unauthenticated": true,
+                        "source": "cli_login_status",
+                        "error": err_msg,
+                    }),
+                );
+                let out_scope = self
+                    .mark_quota_unauthenticated(
+                        session.config,
+                        &session.expected,
+                        err_msg,
+                        &mut session.failure,
+                        &mut session.retain_on_error,
+                    )
+                    .await?;
+                session.expected = out_scope;
+                Some(CliLoginPrecheck::ConfirmedSignedOut)
+            }
+            CliLoginStatus::Unsupported => {
+                session.cli_login_status_unsupported = true;
+                Some(CliLoginPrecheck::Proceed)
+            }
+            CliLoginStatus::Authenticated { email: None } | CliLoginStatus::Failed(_) => {
+                Some(CliLoginPrecheck::Proceed)
+            }
+        }
+    }
+
+    async fn handle_primary_unauthenticated(
+        self: &Arc<Self>,
+        session: &mut QuotaProbeSession<'_>,
+        next_expected: &str,
+        error: &anyhow::Error,
+    ) -> bool {
+        crate::cache::failed(crate::cache::Kind::AntigravityQuota);
+        let _ = crate::diagnostic_log::append_diagnostic_log(
+            "antigravity.quota_query_failed",
+            json!({
+                "instanceId": session.instance,
+                "unauthenticated": true,
+                "error": format!("{error:#}"),
+            }),
+        );
+        let Some(out_scope) = self
+            .mark_quota_unauthenticated(
+                session.config,
+                next_expected,
+                format!("{error:#}"),
+                &mut session.failure,
+                &mut session.retain_on_error,
+            )
+            .await
+        else {
+            return false;
+        };
+        session.expected = out_scope;
+        true
+    }
+
+    async fn finalize_primary_complete(
+        self: &Arc<Self>,
+        session: &mut QuotaProbeSession<'_>,
+        primary: QuotaChannel,
+        mut usage: Value,
+        opts: PrimaryCompleteOpts,
+    ) -> Option<Value> {
+        if primary == QuotaChannel::Tui {
+            session.tui_email_verified = true;
+        }
+        // 已登出态经秒级 `agy usage --json` 证实已重新登录但尚缺邮箱时，
+        // 延迟到此处统一走一次官方 TUI 补邮箱与单次 ACP 等级，并完整处理 401/失活/失败全部 5 分支。
+        let mut final_usage = usage.clone();
+        if opts.signed_out_cli_probe
+            && self
+                .quota_identities
+                .lock()
+                .await
+                .get(&session.instance)
+                .is_some_and(|id| !id.signed_out && id.email.is_none())
+        {
+            match self
+                .probe_quota_channel(
+                    QuotaChannel::Tui,
+                    session.config,
+                    &session.instance,
+                    &session.expected,
+                    false,
+                    &mut session.tier_probe,
+                    opts.force_tier_refresh,
+                    false,
+                    false,
+                )
+                .await
+            {
+                QuotaChannelOutcome::StaleIdentity => return None,
+                QuotaChannelOutcome::Complete {
+                    expected: tui_expected,
+                    usage: tui_usage,
+                } => {
+                    session.expected = tui_expected;
+                    final_usage = tui_usage;
+                    session.tui_email_verified = true;
+                }
+                QuotaChannelOutcome::Unauthenticated {
+                    expected: tui_expected,
+                    error: tui_err,
+                } => {
+                    if !self
+                        .handle_primary_unauthenticated(session, &tui_expected, &tui_err)
+                        .await
+                    {
+                        return None;
+                    }
+                    final_usage = Value::Null;
+                }
+                QuotaChannelOutcome::Incomplete {
+                    expected: tui_expected,
+                    ..
+                }
+                | QuotaChannelOutcome::Failed {
+                    expected: tui_expected,
+                    ..
+                } => {
+                    // TUI 补邮箱瞬时失败/不完整：仅在此退化路径为 Cli 快照补齐单次 ACP 等级与 WSL 时区。
+                    session.expected = tui_expected;
+                    let current = self.quota_identity(session.config).await;
+                    if current.scope == session.expected && !current.signed_out {
+                        session.expected = self
+                            .ensure_quota_tier_synced(
+                                session.config,
+                                &session.instance,
+                                &current,
+                                &mut session.tier_probe,
+                                false,
+                            )
+                            .await;
+                        if !session.config.is_local()
+                            && let Some(tz) = native_wsl_time_zone(session.config).await
+                        {
+                            usage["timeZone"] = json!(tz);
+                        }
+                        final_usage = usage;
+                    } else {
+                        return None;
+                    }
+                }
+            }
+        } else if opts.signed_out_cli_probe {
+            // Cli 阶段已从 stderr 拿到邮箱（无需再跑 TUI），补齐一次 ACP 等级与 WSL 时区。
+            let current = self.quota_identity(session.config).await;
+            if current.scope == session.expected && !current.signed_out {
+                session.expected = self
+                    .ensure_quota_tier_synced(
+                        session.config,
+                        &session.instance,
+                        &current,
+                        &mut session.tier_probe,
+                        opts.force_tier_refresh,
+                    )
+                    .await;
+                if !session.config.is_local()
+                    && let Some(tz) = native_wsl_time_zone(session.config).await
+                {
+                    usage["timeZone"] = json!(tz);
+                }
+                final_usage = usage;
+            }
+        }
+        if !session.cli_usage_unsupported && (primary == QuotaChannel::Cli || opts.force_tui_email)
+        {
+            // 稳态 CLI 成功，或显式邮箱核对（force_tui_email）且 CLI 支持 `agy usage --json` 时，
+            // 受跟踪地异步释放后台 TUI 进程（首次冷启动普通 TUI 读暂留待下周期 CLI 确认版本后再回收，避免旧版 CLI 重复冷启）。
+            self.quota_tui
+                .close_instance_detached(&session.instance)
+                .await;
+        }
+        Some(final_usage)
+    }
+
+    async fn fallback_to_secondary_channel(
+        self: &Arc<Self>,
+        session: &mut QuotaProbeSession<'_>,
+        primary: QuotaChannel,
+        primary_fallback: QuotaChannelOutcome,
+        effective_force_tier: bool,
+    ) -> Option<Value> {
+        let secondary = primary.fallback();
+        let (next_expected, next_signed_out, primary_error, reason) = match primary_fallback {
+            QuotaChannelOutcome::Incomplete {
+                expected: next_expected,
+                expected_signed_out,
+            } => {
+                let reason = match primary {
+                    QuotaChannel::Cli => "cli_incomplete",
+                    QuotaChannel::Tui => "tui_incomplete",
+                };
+                (next_expected, expected_signed_out, None, reason)
+            }
+            QuotaChannelOutcome::Failed {
+                expected: next_expected,
+                expected_signed_out,
+                error,
+                cli_unsupported,
+            } => {
+                if cli_unsupported {
+                    session.cli_usage_unsupported = true;
+                }
+                let reason = match (primary, cli_unsupported) {
+                    (QuotaChannel::Cli, true) => "cli_unsupported",
+                    (QuotaChannel::Cli, false) => "cli_failed",
+                    (QuotaChannel::Tui, _) => "tui_failed",
+                };
+                (next_expected, expected_signed_out, Some(error), reason)
+            }
+            _ => unreachable!(),
+        };
+        session.expected = next_expected;
+        let (trigger_event, success_event, fail_event, primary_err_key) = match secondary {
+            QuotaChannel::Tui => (
+                "antigravity.quota_tui_fallback_triggered",
+                "antigravity.quota_tui_fallback_succeeded",
+                "antigravity.quota_tui_fallback_failed",
+                "cliError",
+            ),
+            QuotaChannel::Cli => (
+                "antigravity.quota_p_fallback_triggered",
+                "antigravity.quota_p_fallback_succeeded",
+                "antigravity.quota_p_fallback_failed",
+                "tuiError",
+            ),
+        };
+        let mut trigger_payload = json!({
+            "instanceId": session.instance,
+            "reason": reason,
+        });
+        if let Some(err) = &primary_error {
+            trigger_payload[primary_err_key] = json!(format!("{err:#}"));
+        }
+        let _ = crate::diagnostic_log::append_diagnostic_log(trigger_event, trigger_payload);
+
+        // 用户要求（2026-12-04/12-05）：主通道非 401 失败或不完整时，统一对称降级到备选官方通道；
+        // 任一通道明确返回 401 未登录时均立即标记登出并清空快照，不跨通道重试。
+        // TUI 失败回退到 Cli 时严禁透传 `force_tier_refresh`（避免未核对邮箱就用无邮箱 ACP 新等级覆写旧账号档案）。
+        let secondary_force_tier = if secondary == QuotaChannel::Tui {
+            effective_force_tier
+        } else {
+            false
+        };
+        match self
+            .probe_quota_channel(
+                secondary,
+                session.config,
+                &session.instance,
+                &session.expected,
+                next_signed_out,
+                &mut session.tier_probe,
+                secondary_force_tier,
+                false,
+                false,
+            )
+            .await
+        {
+            QuotaChannelOutcome::StaleIdentity => None,
+            QuotaChannelOutcome::Complete {
+                expected: fb_expected,
+                usage,
+            } => {
+                session.expected = fb_expected;
+                if secondary == QuotaChannel::Tui {
+                    session.tui_email_verified = true;
+                }
+                if secondary == QuotaChannel::Cli {
+                    // 外部手动升级 CLI 后由 TUI 回退到 `agy usage --json` 成功时，自愈清零旧版不支持标记并异步回收空闲 TUI。
+                    session.cli_usage_unsupported = false;
+                    self.quota_tui
+                        .close_instance_detached(&session.instance)
+                        .await;
+                }
+                let mut ok_payload = json!({
+                    "instanceId": session.instance,
+                    "reason": reason,
+                });
+                if let Some(err) = &primary_error {
+                    ok_payload[primary_err_key] = json!(format!("{err:#}"));
+                }
+                let _ = crate::diagnostic_log::append_diagnostic_log(success_event, ok_payload);
+                Some(usage)
+            }
+            QuotaChannelOutcome::Unauthenticated {
+                expected: fb_expected,
+                error: fb_err,
+            } => {
+                crate::cache::failed(crate::cache::Kind::AntigravityQuota);
+                let primary_desc = primary_error
+                    .as_ref()
+                    .map(|err| format!("{err:#}"))
+                    .unwrap_or_else(|| format!("{} 主通道未返回完整的分组额度", primary.label()));
+                let _ = crate::diagnostic_log::append_diagnostic_log(
+                    "antigravity.quota_query_failed",
+                    json!({
+                        "instanceId": session.instance,
+                        "unauthenticated": true,
+                        "error": primary_desc,
+                        "fallbackError": format!("{fb_err:#}"),
+                    }),
+                );
+                let out_scope = self
+                    .mark_quota_unauthenticated(
+                        session.config,
+                        &fb_expected,
+                        format!("{fb_err:#}"),
+                        &mut session.failure,
+                        &mut session.retain_on_error,
+                    )
+                    .await?;
+                session.expected = out_scope;
+                Some(Value::Null)
+            }
+            QuotaChannelOutcome::Incomplete {
+                expected: fb_expected,
+                ..
+            } => {
+                session.expected = fb_expected;
+                crate::cache::failed(crate::cache::Kind::AntigravityQuota);
+                if let Some(err) = &primary_error {
+                    let _ = crate::diagnostic_log::append_diagnostic_log(
+                        "antigravity.quota_query_failed",
+                        json!({
+                            "instanceId": session.instance,
+                            "unauthenticated": false,
+                            "error": format!("{err:#}"),
+                            "fallbackError": "incomplete",
+                        }),
+                    );
+                    session.failure = crate::cache::failure(
+                        "query_failed",
+                        format!("{err:#}；{} 兜底未返回完整的分组额度", secondary.label()),
+                    );
+                } else {
+                    let _ = crate::diagnostic_log::append_diagnostic_log(
+                        fail_event,
+                        json!({
+                            "instanceId": session.instance,
+                            "reason": reason,
+                            "error": "incomplete",
+                        }),
+                    );
+                }
+                Some(Value::Null)
+            }
+            QuotaChannelOutcome::Failed {
+                expected: fb_expected,
+                error: fb_err,
+                cli_unsupported,
+                ..
+            } => {
+                session.expected = fb_expected;
+                if cli_unsupported {
+                    session.cli_usage_unsupported = true;
+                }
+                crate::cache::failed(crate::cache::Kind::AntigravityQuota);
+                let primary_desc = primary_error
+                    .as_ref()
+                    .map(|err| format!("{err:#}"))
+                    .unwrap_or_else(|| format!("{} 未返回完整的分组额度", primary.label()));
+                let _ = crate::diagnostic_log::append_diagnostic_log(
+                    "antigravity.quota_query_failed",
+                    json!({
+                        "instanceId": session.instance,
+                        "unauthenticated": false,
+                        "error": primary_desc,
+                        "fallbackError": format!("{fb_err:#}"),
+                    }),
+                );
+                session.failure = crate::cache::failure(
+                    "query_failed",
+                    format!(
+                        "{primary_desc}（{} 兜底亦失败：{fb_err:#}）",
+                        secondary.label()
+                    ),
+                );
+                Some(Value::Null)
+            }
+        }
+    }
+
+    async fn publish_and_cache_quota_usage(
+        self: &Arc<Self>,
+        mut session: QuotaProbeSession<'_>,
+        usage: Value,
+        previous: Value,
+        opts: QuotaCacheCommitOpts<'_>,
+    ) -> Value {
+        if opts.tier_conflict_origin {
+            // 仅在真正执行完等级冲突核对后落位防抖：TUI 核实成功记 5 分钟防抖，瞬时失败仅 30 秒短退避。
+            self.record_tier_change_reprobe_result(&session.instance, session.tui_email_verified);
+        }
+        if self.quota_identity(session.config).await.scope != session.expected {
             return Value::Null;
         }
-        if failure.is_null() && !crate::quota_snapshot::complete(&usage) {
-            failure = crate::cache::failure(
+        if session.failure.is_null() && !crate::quota_snapshot::complete(&usage) {
+            session.failure = crate::cache::failure(
                 "incomplete",
                 "所属 Antigravity CLI 没有返回完整的分组额度，已保留上次记录",
             );
         }
         self.quota_snapshots.publish(
-            &crate::quota_snapshot::binding("antigravity", config),
-            &expected,
+            &crate::quota_snapshot::binding("antigravity", session.config),
+            &session.expected,
             &usage,
             false,
         );
@@ -1623,51 +1699,53 @@ impl Antigravity {
         // 确保随后的展开或 5 秒复查立即用最新官方百分比重算，不被旧的 60 秒本地缓存锁死。
         if usage.is_object()
             && crate::quota_snapshot::complete(&usage)
-            && let Some(local_entry) = self.local_quota_cache.lock().await.get_mut(&instance)
+            && let Some(local_entry) = self
+                .local_quota_cache
+                .lock()
+                .await
+                .get_mut(&session.instance)
         {
             local_entry.usage_observed_at = 0;
         }
         // 失败或不完整时退避 60 秒；仅完整快照允许覆盖同账号上次保留的数据，不以半残对象覆盖 previous。
         let retained = if (usage.is_object() && crate::quota_snapshot::complete(&usage))
-            || !retain_on_error
-            || expected != *scope
+            || !session.retain_on_error
+            || session.expected != opts.original_scope
         {
             usage
         } else {
             previous
         };
-        {
-            let mut cache = self.quota_usage_cache.lock().await;
-            // 刷新在途期间若发生 `agy update -> invalidate_version_caches`，单调 epoch 会推进，
-            // 此时丢弃本次基于旧 CLI 进程产生的 `cli_usage_unsupported`，避免升级后被永久锁回 TUI 路径。
-            let epoch_changed = self
-                .quota_version_epoch
-                .load(std::sync::atomic::Ordering::Acquire)
-                != version_epoch;
-            let effective_cli_unsupported = if epoch_changed {
-                false
-            } else {
-                cli_usage_unsupported
-            };
-            let effective_login_status_unsupported = if epoch_changed {
-                false
-            } else {
-                cli_login_status_unsupported
-            };
-            cache.insert(
-                instance,
-                CachedQuotaUsage {
-                    config: config.clone(),
-                    checked: Some(Instant::now()),
-                    scope: expected,
-                    retained: retained.is_object().then(|| retained.clone()),
-                    failure,
-                    tier_probe,
-                    cli_usage_unsupported: effective_cli_unsupported,
-                    cli_login_status_unsupported: effective_login_status_unsupported,
-                },
-            );
-        }
+        let mut cache = self.quota_usage_cache.lock().await;
+        // 刷新在途期间若发生 `agy update -> invalidate_version_caches`，单调 epoch 会推进，
+        // 此时丢弃本次基于旧 CLI 进程产生的 `cli_usage_unsupported`，避免升级后被永久锁回 TUI 路径。
+        let epoch_changed = self
+            .quota_version_epoch
+            .load(std::sync::atomic::Ordering::Acquire)
+            != opts.version_epoch;
+        let effective_cli_unsupported = if epoch_changed {
+            false
+        } else {
+            session.cli_usage_unsupported
+        };
+        let effective_login_status_unsupported = if epoch_changed {
+            false
+        } else {
+            session.cli_login_status_unsupported
+        };
+        cache.insert(
+            session.instance,
+            CachedQuotaUsage {
+                config: session.config.clone(),
+                checked: Some(Instant::now()),
+                scope: session.expected,
+                retained: retained.is_object().then(|| retained.clone()),
+                failure: session.failure,
+                tier_probe: session.tier_probe,
+                cli_usage_unsupported: effective_cli_unsupported,
+                cli_login_status_unsupported: effective_login_status_unsupported,
+            },
+        );
         retained
     }
 
@@ -2321,45 +2399,28 @@ pub(crate) fn parse_agy_models_stdout(stdout: &str) -> Option<Value> {
     })
 }
 
-// 向后兼容保留：本机路径直接复用本构造器；WSL 短命令生产路径已切换至 `wsl_lifecycle::build_wsl_graceful_command`
-// （含独立进程组优雅收敛与 `ELVES_AGY_CMD_TOKEN`），保留本函数 WSL 分支以维持现有 `usage::tests` 契约兼容，
-// 计划待 `usage/tests.rs` 契约测试同步迁移至 `wsl_lifecycle` 后于 v0.2.x 移除 WSL 兼容分支。
+/// 构造本机隔离的官方短命令（无窗口启动、显式禁用自动更新、固定工作目录为当前用户 Home）。
+/// WSL 实例必须经 `wsl_lifecycle::build_wsl_graceful_command`（含独立进程组优雅收敛）启动，禁止复用本函数。
 fn build_isolated_cli_command(config: &EnvConfig) -> anyhow::Result<Command> {
     config.validate()?;
+    anyhow::ensure!(
+        config.is_local(),
+        "WSL Antigravity 实例必须经 wsl_lifecycle::build_wsl_graceful_command 启动"
+    );
     // 用户要求模型与 usage 额度兜底等非交互查询全程无闪窗，同时显式禁用 CLI 自动更新防止衍生弹窗；
     // 额度 TUI 的无窗口入口独立维护于 quota_tui.rs。
-    if config.is_local() {
-        let mut cmd = crate::process::hidden_tokio_command(&config.executable);
-        cmd.env(
-            super::quota_tui::AGY_DISABLE_AUTO_UPDATE_ENV,
-            super::quota_tui::AGY_DISABLE_AUTO_UPDATE_VALUE,
-        );
-        if let Some(base) = directories::BaseDirs::new() {
-            let home = base.home_dir();
-            if home.is_dir() {
-                cmd.current_dir(home);
-            }
+    let mut cmd = crate::process::hidden_tokio_command(&config.executable);
+    cmd.env(
+        super::quota_tui::AGY_DISABLE_AUTO_UPDATE_ENV,
+        super::quota_tui::AGY_DISABLE_AUTO_UPDATE_VALUE,
+    );
+    if let Some(base) = directories::BaseDirs::new() {
+        let home = base.home_dir();
+        if home.is_dir() {
+            cmd.current_dir(home);
         }
-        Ok(cmd)
-    } else {
-        anyhow::ensure!(cfg!(windows), "WSL Antigravity 实例需要 Windows WSL2");
-        let mut cmd = crate::process::hidden_tokio_command("wsl.exe");
-        cmd.args([
-            "--distribution",
-            &config.distribution,
-            "--user",
-            &config.user,
-            "--cd",
-            "~",
-            "--exec",
-            "/bin/bash",
-            "-lc",
-            "export AGY_CLI_DISABLE_AUTO_UPDATE=true; exec \"$@\"",
-            "--",
-            &config.executable,
-        ]);
-        Ok(cmd)
     }
+    Ok(cmd)
 }
 
 /// 构造隔离的官方短命令：本机直起 `agy`，WSL 经 `wsl_lifecycle` 单行进程组优雅退出包装，
@@ -2435,6 +2496,37 @@ enum QuotaChannelOutcome {
         error: anyhow::Error,
         cli_unsupported: bool,
     },
+}
+
+/// 单次官方额度刷新流程的运行态上下文：避免各阶段辅助方法之间透传超过 7 个离散参数。
+struct QuotaProbeSession<'a> {
+    config: &'a EnvConfig,
+    instance: String,
+    expected: String,
+    tier_probe: Option<(String, Instant)>,
+    cli_usage_unsupported: bool,
+    cli_login_status_unsupported: bool,
+    tui_email_verified: bool,
+    failure: Value,
+    retain_on_error: bool,
+}
+
+enum CliLoginPrecheck {
+    VerifiedEmail,
+    ConfirmedSignedOut,
+    Proceed,
+}
+
+struct PrimaryCompleteOpts {
+    signed_out_cli_probe: bool,
+    force_tui_email: bool,
+    force_tier_refresh: bool,
+}
+
+struct QuotaCacheCommitOpts<'a> {
+    original_scope: &'a str,
+    version_epoch: u64,
+    tier_conflict_origin: bool,
 }
 
 /// 单一权威的 `agy usage --json` 结构化错误提取器，由 `is_cli_usage_unauthenticated` 与

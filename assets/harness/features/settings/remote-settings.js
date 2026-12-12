@@ -5,7 +5,7 @@ import { confirmAction } from "../../ui/dialog.js";
 import { $ } from "../../ui/dom.js";
 import { setSelectOptions } from "../../ui/select.js";
 import { applySwitch, setSwitchState } from "../../ui/switch.js";
-import { connected, session } from "../../core/state.js";
+import { getConnected, session } from "../../core/state.js";
 import { api } from "../api.js";
 import { privateInputScope } from "../session/capabilities.js";
 import { loadSessionInstances } from "../session/instance-catalog.js";
@@ -49,7 +49,7 @@ export function mountRemoteSettings(dialog, {
     const initialReading = Boolean((reading || detection || entering) && !current);
     const saveDisabled = saving || !!detection || !current || !instanceAvailable(current.instanceId)
       || current.key !== keyFor(identity()) || current.owner !== ownerKey(instance.value)
-      || needsRead || cache?.peek(instance.value)?.blocked || !dirty() || session?.readOnly || !connected;
+      || needsRead || cache?.peek(instance.value)?.blocked || !dirty() || session?.readOnly || !getConnected();
     const reloadDisabled = saving || !!detection || !!reading || !instanceAvailable(instance.value);
     // 遵循 DESIGN.md 第 30/49 条与用户要求：保存与已有内容重读使用按钮锁宽 Loading；首读编辑区叠加代码骨架，避免双重转圈。
     setButtonLoading(save, saving, { busyLabel: "正在保存指令", disabled: saveDisabled });
@@ -186,7 +186,7 @@ export function mountRemoteSettings(dialog, {
     await read({ discard: true, force: true });
   };
   save.onclick = async () => {
-    if (!alive() || !connected || session?.readOnly || saving || needsRead || save.disabled || !current
+    if (!alive() || !getConnected() || session?.readOnly || saving || needsRead || save.disabled || !current
         || current.key !== keyFor(identity()) || current.owner !== ownerKey(instance.value)
         || cache?.peek(instance.value)?.blocked || !instanceAvailable(current.instanceId)) return;
     const value = current, content = input.value, owner = ownerKey(instance.value);

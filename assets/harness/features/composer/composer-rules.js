@@ -1414,6 +1414,7 @@ export function fitFloatingModelMenu(menu, anchor) {
 // 审批区与主/侧输入区共享的避让与顶部约束计算：
 // 新版审批/问答已迁移至底部文档流 .composer-dock-stage（零正文遮挡），问答（展开与收起）叠在排队上方、普通审核避让排队；
 // 在文档流模式下动态依据视口与输入区高度计算可用最大高度（确保软键盘弹起仍保留足够正文阅读空间），
+// 【向后兼容过渡（计划退役：v0.3.0 或 2026-06-30 前随审批区单测迁移至 .composer-dock-stage 后移除，已在架构优化方向索引退役清理台账登记）】
 // 同时保留旧悬浮宿主（非 .composer-dock-stage）的既有计算契约以兼容单元测试。
 export function fitFloatingApprovalArea(root, { containerTop = 0, clearWhenEmpty = false } = {}) {
   if (!root || root.isConnected === false || !root.childElementCount) {
@@ -1463,7 +1464,7 @@ export function fitFloatingApprovalArea(root, { containerTop = 0, clearWhenEmpty
 
 /**
  * 基于 core/action-guards.js 统一评估输入区操作门禁，供发送区、+ 菜单与定时弹窗共享同一份门禁真相源。
- * 保留 typeof 探测作为局部 mock 或未注入 core/action-guards.js 时的防御性降级兜底。
+ * 保留 typeof 探测作为局部 mock 或未注入 core/action-guards.js 时的防御性降级兜底（计划退役：v0.3.0 或 2026-06-30 前随局部 mock 测试收口后移除）。
  *
  * @param {import("../../core/action-guards.js").ActionGuardInput | null | undefined} snapshot
  * @returns {import("../../core/action-guards.js").ComposerGuardEvaluation | null}
@@ -1844,7 +1845,7 @@ export function resolveEffectiveSessionSendMode({
       restrictedReason: steerGuard.reason
     };
   }
-  // 局部 mock 或未注入 core/action-guards.js 时的防御性降级兜底：保留等价受限降级规则。
+  // 【向后兼容过渡（计划退役：v0.3.0 或 2026-06-30 前随局部 mock 测试收口后移除）】局部 mock 或未注入 core/action-guards.js 时的防御性降级兜底：保留等价受限降级规则。
   if (compacting) {
     return {
       preferred,

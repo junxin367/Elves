@@ -94,7 +94,7 @@ impl HarnessController {
             && let Some(id) = payload["threadId"].as_str().filter(|s| !s.is_empty())
         {
             self.engines
-                .conversation_naming
+                .conversation_naming()
                 .remember_owner(id, &authorization.device.id);
         }
         if naming_input.is_some()
@@ -107,10 +107,10 @@ impl HarnessController {
                     .is_some_and(antigravity::Antigravity::owns_id))
         {
             // 只标记用户的普通输入；ACP 后续确认不能把自主目标续跑或历史编辑重放计入命名。
-            payload["_namingInput"] = json!(true);
+            payload[elves_protocol_types::internal_keys::KEY_NAMING_INPUT] = json!(true);
         }
         let observed_priority =
-            (action == "sidebar").then(|| self.engines.harness.recent_priority.revision());
+            (action == "sidebar").then(|| self.engines.codex().recent_priority.revision());
         // 临时侧边关闭即释放内容，和删除会话一样要清掉它的定时消息。
         let closing_side = (action == "closeSideThread")
             .then(|| payload["threadId"].as_str().map(str::to_owned))
@@ -149,7 +149,7 @@ impl HarnessController {
             .map(|id| notification_thread_id(id).ok_or_else(invalid))
             .collect::<Result<std::collections::HashSet<_>, _>>()?;
         let enabled_instances = parse_enabled_instance_ids(payload)?;
-        let priority = &self.engines.harness.recent_priority;
+        let priority = &self.engines.codex().recent_priority;
         let observed = priority.revision();
         // 各端传的是点击时看到的候选会话；服务仍以自身状态为准，不信任页面报告的已读、空闲或归属。
         // 仅核对 recent_priority::clearable 所需的空闲/已读/异常/等待与侧边状态，跳过无关的外部占用探测
@@ -194,10 +194,10 @@ impl HarnessController {
         };
         let (claude_rows, antigravity_rows) = tokio::join!(
             self.engines
-                .claude
+                .claude()
                 .priority_clear_rows(enabled_instances.as_deref(), &ids),
             self.engines
-                .antigravity
+                .antigravity()
                 .priority_clear_rows(enabled_instances.as_deref(), &ids),
         );
         if let Some(recent) = sidebar["recent"].as_array_mut() {
@@ -299,7 +299,7 @@ impl HarnessController {
         let _codex_serial = if !is_claude && !is_antigravity {
             Some(
                 self.engines
-                    .harness
+                    .codex()
                     .thread_lock(id)
                     .await
                     .lock_owned()
@@ -309,10 +309,10 @@ impl HarnessController {
             None
         };
         if !is_claude && !is_antigravity {
-            self.engines.harness.check_deletion_barrier(id).await?;
+            self.engines.codex().check_deletion_barrier(id).await?;
         }
         // 用户要求侧边继承主会话权限且没有独立切换入口；接口同样禁止保存侧边权限覆盖。
-        if self.engines.harness.any_side(id).await || self.engines.antigravity.is_side(id) {
+        if self.engines.codex().any_side(id).await || self.engines.antigravity().is_side(id) {
             return Err(ApiError::new(409, "侧边会话沿用创建时继承的主会话权限").into());
         }
         // 只确认原会话身份，不恢复执行；实例来自服务端会话，不能由客户端改投环境。
@@ -331,7 +331,7 @@ impl HarnessController {
         if backend == "claude" {
             return self
                 .engines
-                .claude
+                .claude()
                 .set_permissions(id, mode, authorization)
                 .await
                 .map_err(claude::api_error);
@@ -339,7 +339,7 @@ impl HarnessController {
         if backend == "antigravity" {
             return self
                 .engines
-                .antigravity
+                .antigravity()
                 .command_action(
                     action::CommandAction::SetPermissions,
                     &json!({"threadId":id,"permissionMode":mode}),
@@ -350,7 +350,7 @@ impl HarnessController {
         }
         let revision = self
             .engines
-            .permissions
+            .permissions()
             .save(id, instance, mode, authorization)
             .await?;
         let result = json!({"ok":true,"threadId":id,"instanceId":instance,
@@ -378,10 +378,10 @@ impl HarnessController {
             let _perm_stage = send_timing::stage("permissionLookupMs");
             if let Some(selection) = match payload["threadId"].as_str() {
                 Some(id) if claude::Claude::owns_id(id) => {
-                    self.engines.claude.permission_selection(id).await?
+                    self.engines.claude().permission_selection(id).await?
                 }
                 Some(id) if antigravity::Antigravity::owns_id(id) => None,
-                Some(id) => self.engines.permissions.get(id).await,
+                Some(id) => self.engines.permissions().get(id).await,
                 None => None,
             } {
                 if payload.get("instanceId").is_some_and(|instance| {
@@ -429,7 +429,7 @@ impl HarnessController {
                 && !matches!(action, "create" | "createSideThread")
                 && payload["permissionMode"] == "configured"
             {
-                payload["permissionConfig"] = self.engines.harness.configured_permissions().await?;
+                payload["permissionConfig"] = self.engines.codex().configured_permissions().await?;
             }
         }
         Ok(())
@@ -452,7 +452,8 @@ impl HarnessController {
             && let Some(prev_targets) =
                 Box::pin(self.prepare_edit_previous_quote_paths(tid, authorization)).await
         {
-            payload["_previousQuoteWorkspacePaths"] = prev_targets;
+            payload[elves_protocol_types::internal_keys::KEY_PREVIOUS_QUOTE_WORKSPACE_PATHS] =
+                prev_targets;
         }
         let pending_quote_commit =
             Box::pin(self.prepare_quote_submission(action, payload, codex_request, authorization))
@@ -507,13 +508,13 @@ impl HarnessController {
             .downcast_ref::<ApiError>()
             .is_some_and(|api_err| !api_err.outcome_unknown);
         if !definite_reject && let Some(tid) = target_tid {
-            let quote_refs_commit = self.engines.quote_refs.clone();
+            let quote_refs_commit = self.engines.quote_refs().clone();
             let _ = tokio::task::spawn_blocking(move || {
                 quote_refs_commit.commit_pending(&pending_key, &tid, entry);
             })
             .await;
         } else {
-            self.engines.quote_refs.discard_pending(&pending_key);
+            self.engines.quote_refs().discard_pending(&pending_key);
         }
     }
 
@@ -533,13 +534,13 @@ impl HarnessController {
         if (value["ok"] == true || value["outcomeUnknown"] == true)
             && let Some(tid) = committed_tid
         {
-            let quote_refs_commit = self.engines.quote_refs.clone();
+            let quote_refs_commit = self.engines.quote_refs().clone();
             let _ = tokio::task::spawn_blocking(move || {
                 quote_refs_commit.commit_pending(&pending_key, &tid, entry);
             })
             .await;
         } else {
-            self.engines.quote_refs.discard_pending(&pending_key);
+            self.engines.quote_refs().discard_pending(&pending_key);
         }
     }
 
@@ -577,15 +578,15 @@ impl HarnessController {
                 .filter(|_| value["ok"] == true && value["historyRetained"] != true)
         };
         if let Some(id) = removed_thread {
-            self.engines.scheduled_messages.remove_thread(&id).await;
-            let quote_refs_rm = self.engines.quote_refs.clone();
+            self.engines.scheduled_messages().remove_thread(&id).await;
+            let quote_refs_rm = self.engines.quote_refs().clone();
             let id_rm = id.clone();
             let _ = tokio::task::spawn_blocking(move || {
                 quote_refs_rm.remove_thread(&id_rm);
             })
             .await;
         }
-        let priority = &self.engines.harness.recent_priority;
+        let priority = &self.engines.codex().recent_priority;
         if let Some(observed) = ctx.observed_priority
             && value["ok"] == true
             && priority.annotate(&mut value, observed)
@@ -597,13 +598,13 @@ impl HarnessController {
         // 定时消息属于 Harness 自有存储；在三类实例目录合并后统一补摘要，不改变原优先事项名单。
         if action == "sidebar" && value["ok"] == true {
             self.engines
-                .scheduled_messages
+                .scheduled_messages()
                 .annotate_sidebar(&mut value)
                 .await;
         }
         if matches!(action, "thread" | "history" | "relatedThreads") && value["ok"] == true {
             self.engines
-                .scheduled_messages
+                .scheduled_messages()
                 .annotate_response(action, &mut value)
                 .await;
         }
@@ -620,7 +621,7 @@ impl HarnessController {
             );
         }
         if let Some(input) = ctx.naming_input {
-            self.engines.conversation_naming.accepted(
+            self.engines.conversation_naming().accepted(
                 action,
                 &input,
                 &value,
@@ -649,7 +650,7 @@ impl HarnessController {
             {
                 if let Err(error) = self
                     .engines
-                    .permissions
+                    .permissions()
                     .save(id, &ctx.creation_instance, &mode, authorization)
                     .await
                 {
@@ -664,7 +665,7 @@ impl HarnessController {
             }
         }
         if let Some(id) = ctx.detail_id
-            && let Some(selection) = self.engines.permissions.get(&id).await
+            && let Some(selection) = self.engines.permissions().get(&id).await
             && value["thread"].is_object()
             && value["thread"]["serviceSide"] != true
         {
@@ -695,7 +696,7 @@ impl HarnessController {
     ) -> Result<(), ApiError> {
         if self
             .engines
-            .session_store
+            .session_store()
             .get_session_meta(thread_id.to_owned())
             .await
             .map_err(|error| session_store_read_error(action, thread_id, error))?
@@ -712,14 +713,14 @@ impl HarnessController {
 
         let _lease = self
             .engines
-            .session_store
+            .session_store()
             .acquire_lazy_import_lease(thread_id)
             .await;
 
         // 单飞锁内二次检查：同会话并发首读的后续等待者在此直接命中并返回，避免重复反序列化旧侧文件。
         if self
             .engines
-            .session_store
+            .session_store()
             .get_session_meta(thread_id.to_owned())
             .await
             .map_err(|error| session_store_read_error(action, thread_id, error))?
@@ -733,17 +734,17 @@ impl HarnessController {
         for attempt in 0..2 {
             let seen_generation = self
                 .engines
-                .session_store
+                .session_store()
                 .current_mirror_generation(thread_id);
 
             let exported = if is_claude {
                 self.engines
-                    .claude
+                    .claude()
                     .export_session_store_snapshot(thread_id)
                     .await
             } else {
                 self.engines
-                    .antigravity
+                    .antigravity()
                     .export_session_store_snapshot(thread_id)
                     .await
             };
@@ -754,7 +755,7 @@ impl HarnessController {
 
             let imported = self
                 .engines
-                .session_store
+                .session_store()
                 .lazy_import_if_missing(seen_generation, meta, legacy_payload)
                 .await
                 .map_err(|error| session_store_read_error(action, thread_id, error))?;
@@ -763,7 +764,7 @@ impl HarnessController {
             }
             if self
                 .engines
-                .session_store
+                .session_store()
                 .get_session_meta(thread_id.to_owned())
                 .await
                 .map_err(|error| session_store_read_error(action, thread_id, error))?
@@ -775,8 +776,125 @@ impl HarnessController {
         Ok(())
     }
 
+    /// ARCH-R01：读取前比对所属后端当前内容代次与 `session_meta.content_generation`，
+    /// 镜像落后时严格按「内存主数据 → 等待在途镜像（最多 2 秒）→ 返回带错误码的同步中失败」顺序处理，
+    /// 绝不向只读端点返回过期旧内容。
+    async fn resolve_session_store_read_source(
+        &self,
+        action: &str,
+        thread_id: &str,
+    ) -> Result<SessionStoreReadSource, ApiError> {
+        let expected_gen = self
+            .engines
+            .session_store()
+            .expected_content_generation(thread_id);
+        let expected_deleted = self.engines.session_store().is_expected_deleted(thread_id);
+        let memory_snapshot = self.loaded_backend_memory_snapshot(thread_id);
+        let has_unmirrored_turns = memory_snapshot
+            .as_ref()
+            .is_some_and(|mem| mem.has_unmirrored_turns);
+
+        if expected_gen == 0 && !expected_deleted && !has_unmirrored_turns {
+            self.ensure_session_store_imported(action, thread_id)
+                .await?;
+            return Ok(SessionStoreReadSource::Sqlite);
+        }
+
+        let db_meta = self
+            .engines
+            .session_store()
+            .get_session_meta(thread_id.to_owned())
+            .await
+            .map_err(|error| session_store_read_error(action, thread_id, error))?;
+
+        if expected_deleted {
+            if db_meta.is_none() {
+                return Ok(SessionStoreReadSource::Deleted);
+            }
+            let caught_up = self
+                .engines
+                .session_store()
+                .wait_for_content_generation(
+                    thread_id,
+                    expected_gen,
+                    SESSION_STORE_SYNC_WAIT_TIMEOUT,
+                )
+                .await;
+            if caught_up {
+                let recheck = self
+                    .engines
+                    .session_store()
+                    .get_session_meta(thread_id.to_owned())
+                    .await
+                    .map_err(|error| session_store_read_error(action, thread_id, error))?;
+                if recheck.is_none() {
+                    return Ok(SessionStoreReadSource::Deleted);
+                }
+            }
+            return Err(session_store_syncing_error());
+        }
+
+        let db_fresh = !has_unmirrored_turns
+            && db_meta
+                .as_ref()
+                .is_some_and(|meta| meta.content_generation >= expected_gen);
+        if db_fresh {
+            return Ok(SessionStoreReadSource::Sqlite);
+        }
+
+        // 镜像落后处理顺序 1：会话已加载在内存中时，直接从内存主数据取同一窗口/目录/延迟输出。
+        if let Some(mem) = memory_snapshot {
+            return Ok(SessionStoreReadSource::Memory(mem));
+        }
+
+        // 镜像落后处理顺序 2：会话未加载在内存中时，等待在途镜像最多 2 秒。
+        let caught_up = self
+            .engines
+            .session_store()
+            .wait_for_content_generation(thread_id, expected_gen, SESSION_STORE_SYNC_WAIT_TIMEOUT)
+            .await;
+        if caught_up {
+            let recheck = self
+                .engines
+                .session_store()
+                .get_session_meta(thread_id.to_owned())
+                .await
+                .map_err(|error| session_store_read_error(action, thread_id, error))?;
+            if self.engines.session_store().is_expected_deleted(thread_id) && recheck.is_none() {
+                return Ok(SessionStoreReadSource::Deleted);
+            }
+            if recheck
+                .as_ref()
+                .is_some_and(|meta| meta.content_generation >= expected_gen)
+            {
+                return Ok(SessionStoreReadSource::Sqlite);
+            }
+        }
+
+        // 镜像落后处理顺序 3：等待后仍然落后，返回带错误码的失败，由前端按现有重试提示处理。
+        Err(session_store_syncing_error())
+    }
+
+    fn loaded_backend_memory_snapshot(
+        &self,
+        thread_id: &str,
+    ) -> Option<session_store_bridge::LoadedSessionMemorySnapshot> {
+        if claude::Claude::owns_id(thread_id) {
+            self.engines
+                .claude()
+                .loaded_session_store_memory_snapshot(thread_id)
+        } else if antigravity::Antigravity::owns_id(thread_id) {
+            self.engines
+                .antigravity()
+                .loaded_session_store_memory_snapshot(thread_id)
+        } else {
+            None
+        }
+    }
+
     /// 受鉴权只读分发：`POST /api/read/turnIndex`（及 Read-Over-WS `turnIndex`）。
-    /// 仅查 `session_turn_index` 轻目录，无记录返回空数组，绝不触碰正文与大输出 Blob 表。
+    /// - Claude / Antigravity：查 `session_turn_index` 轻目录（镜像落后时按内存→等待 2 秒→同步中错误降级）；
+    /// - Codex（ARCH-R04 / OPT-012）：经原生 `app-server` 公开 `thread/turns/list(itemsView: "summary")` 读取轻目录。
     pub(crate) async fn read_turn_index(
         &self,
         payload: &Value,
@@ -784,14 +902,52 @@ impl HarnessController {
     ) -> Result<Value, ApiError> {
         let thread_id = parse_session_store_thread_id(payload)?.to_owned();
         authorization.check().await.map_err(authorization_error)?;
-        self.ensure_session_store_imported("turnIndex", &thread_id)
-            .await?;
-        let entries = self
-            .engines
-            .session_store
-            .list_user_index(thread_id.clone())
-            .await
-            .map_err(|error| session_store_read_error("turnIndex", &thread_id, error))?;
+        let entries = if !claude::Claude::owns_id(&thread_id)
+            && !antigravity::Antigravity::owns_id(&thread_id)
+            && self
+                .engines
+                .session_store()
+                .get_session_meta(thread_id.clone())
+                .await
+                .map_err(|error| session_store_read_error("turnIndex", &thread_id, error))?
+                .is_none()
+        {
+            if self
+                .engines
+                .codex()
+                .should_query_navigation(&thread_id)
+                .await
+            {
+                self.engines
+                    .codex()
+                    .read_turn_index(&thread_id)
+                    .await
+                    .map_err(|error| codex_navigation_read_error("turnIndex", &thread_id, error))?
+            } else {
+                Vec::new()
+            }
+        } else {
+            match self
+                .resolve_session_store_read_source("turnIndex", &thread_id)
+                .await?
+            {
+                SessionStoreReadSource::Deleted => Vec::new(),
+                SessionStoreReadSource::Memory(mem) => {
+                    session_store_bridge::build_user_index_from_turns(
+                        &thread_id,
+                        &mem.turns,
+                        mem.updated_at_ms,
+                        session_store_bridge::DEFAULT_DEFER_OUTPUT_BYTES,
+                    )
+                }
+                SessionStoreReadSource::Sqlite => self
+                    .engines
+                    .session_store()
+                    .list_user_index(thread_id.clone())
+                    .await
+                    .map_err(|error| session_store_read_error("turnIndex", &thread_id, error))?,
+            }
+        };
         Ok(json!({
             "ok": true,
             "threadId": thread_id,
@@ -800,8 +956,9 @@ impl HarnessController {
     }
 
     /// 受鉴权只读分发：`POST /api/read/turnsAround`（及 Read-Over-WS `turnsAround`）。
-    /// 按 `turnSeq` 或 `turnId` 双向窗口定位轻量轮次，并强制经 `elves_protocol_types::public_sanitize`
-    /// 执行公开边界清洗后再返回前端（对 `before`/`after` 施加上限钳位）。
+    /// - Claude / Antigravity：按 `turnSeq` 或 `turnId` 双向窗口定位轻量轮次并经 `public_sanitize` 清洗；
+    /// - Codex（ARCH-R04 / OPT-012）：经原生 `app-server` 公开 `thread/turns/list(itemsView: "notLoaded")` +
+    ///   `thread/items/list(limit: 40)` 仅加载目标附近最多 3 个轮次。
     pub(crate) async fn read_turns_around(
         &self,
         payload: &Value,
@@ -812,90 +969,143 @@ impl HarnessController {
         let before = parse_turns_around_half_window(payload, "before")?;
         let after = parse_turns_around_half_window(payload, "after")?;
         authorization.check().await.map_err(authorization_error)?;
-        self.ensure_session_store_imported("turnsAround", &thread_id)
-            .await?;
 
-        let mut window = if let Some(tid) = turn_id {
-            match self
+        if !claude::Claude::owns_id(&thread_id)
+            && !antigravity::Antigravity::owns_id(&thread_id)
+            && self
                 .engines
-                .session_store
-                .query_turns_around_id(thread_id.clone(), tid, before, after)
+                .session_store()
+                .get_session_meta(thread_id.clone())
                 .await
                 .map_err(|error| session_store_read_error("turnsAround", &thread_id, error))?
+                .is_none()
+        {
+            let window = if self
+                .engines
+                .codex()
+                .should_query_navigation(&thread_id)
+                .await
             {
-                Some(window) => window,
-                None => {
-                    if let Some(seq) = turn_seq {
-                        self.engines
-                            .session_store
-                            .query_turns_around(thread_id.clone(), seq, before, after)
-                            .await
-                            .map_err(|error| {
-                                session_store_read_error("turnsAround", &thread_id, error)
-                            })?
-                    } else {
-                        let total_turns = self
-                            .engines
-                            .session_store
-                            .count_turns(thread_id.clone())
-                            .await
-                            .map_err(|error| {
-                                session_store_read_error("turnsAround", &thread_id, error)
-                            })?;
-                        session_store_bridge::TurnWindow {
-                            session_id: thread_id.clone(),
-                            anchor_turn_seq: None,
-                            turns: Vec::new(),
-                            has_older: false,
-                            has_newer: false,
-                            total_turns,
-                        }
-                    }
+                self.engines
+                    .codex()
+                    .read_turns_around(&thread_id, turn_seq, turn_id.as_deref(), before, after)
+                    .await
+                    .map_err(|error| {
+                        codex_navigation_read_error("turnsAround", &thread_id, error)
+                    })?
+            } else {
+                session_store_bridge::TurnWindow {
+                    session_id: thread_id.clone(),
+                    anchor_turn_seq: None,
+                    turns: Vec::new(),
+                    has_older: false,
+                    has_newer: false,
+                    total_turns: 0,
                 }
+            };
+            return Ok(json!({
+                "ok": true,
+                "threadId": thread_id,
+                "anchorTurnSeq": window.anchor_turn_seq,
+                "turns": window.turns,
+                "hasOlder": window.has_older,
+                "hasNewer": window.has_newer,
+                "totalTurns": window.total_turns,
+            }));
+        }
+
+        let (mut window, memory_meta) = match self
+            .resolve_session_store_read_source("turnsAround", &thread_id)
+            .await?
+        {
+            SessionStoreReadSource::Deleted => (
+                session_store_bridge::TurnWindow {
+                    session_id: thread_id.clone(),
+                    anchor_turn_seq: None,
+                    turns: Vec::new(),
+                    has_older: false,
+                    has_newer: false,
+                    total_turns: 0,
+                },
+                None,
+            ),
+            SessionStoreReadSource::Memory(mem) => {
+                let window = session_store_bridge::query_turns_around_from_turns(
+                    &thread_id,
+                    &mem.turns,
+                    turn_seq,
+                    turn_id.as_deref(),
+                    before,
+                    after,
+                    mem.updated_at_ms,
+                    session_store_bridge::DEFAULT_DEFER_OUTPUT_BYTES,
+                )
+                .map_err(|error| session_store_read_error("turnsAround", &thread_id, error))?;
+                (window, Some((mem.backend, mem.native_id)))
             }
-        } else if let Some(seq) = turn_seq {
-            self.engines
-                .session_store
-                .query_turns_around(thread_id.clone(), seq, before, after)
-                .await
-                .map_err(|error| session_store_read_error("turnsAround", &thread_id, error))?
-        } else {
-            return Err(ApiError::new(400, "turnsAround 必须提供 turnSeq 或 turnId"));
+            SessionStoreReadSource::Sqlite => {
+                let window = self
+                    .query_turns_around_from_sqlite(
+                        &thread_id,
+                        turn_seq,
+                        turn_id.as_deref(),
+                        before,
+                        after,
+                    )
+                    .await?;
+                (window, None)
+            }
         };
 
         if !window.turns.is_empty() {
             let is_claude_id = claude::Claude::owns_id(&thread_id);
             let is_antigravity_id = !is_claude_id && antigravity::Antigravity::owns_id(&thread_id);
-            let meta = if is_claude_id {
-                None
+            let (backend_hint, fallback_native_id) = if let Some((backend, native_id)) = memory_meta
+            {
+                (Some(backend.to_owned()), native_id)
+            } else if is_claude_id {
+                (Some("claude".to_owned()), String::new())
             } else {
-                self.engines
-                    .session_store
+                let meta = self
+                    .engines
+                    .session_store()
                     .get_session_meta(thread_id.clone())
                     .await
-                    .map_err(|error| session_store_read_error("turnsAround", &thread_id, error))?
+                    .map_err(|error| session_store_read_error("turnsAround", &thread_id, error))?;
+                let backend = meta.as_ref().map(|item| item.backend.clone());
+                let native = meta.map(|item| item.native_id).unwrap_or_default();
+                (backend, native)
             };
+
             if is_claude_id
-                || meta
-                    .as_ref()
-                    .is_some_and(|item| item.backend.eq_ignore_ascii_case("claude"))
+                || backend_hint
+                    .as_deref()
+                    .is_some_and(|b| b.eq_ignore_ascii_case("claude"))
             {
-                self.engines.claude.project_session_store_turns(
+                for turn in &mut window.turns {
+                    elves_protocol_types::merge_turn_internal_meta(
+                        &mut turn.payload,
+                        &turn.internal_meta,
+                    );
+                }
+                self.engines.claude().project_session_store_turns(
                     &thread_id,
                     window.turns.iter_mut().map(|turn| &mut turn.payload),
                 );
             } else if is_antigravity_id
-                || meta
-                    .as_ref()
-                    .is_some_and(|item| item.backend.eq_ignore_ascii_case("antigravity"))
+                || backend_hint
+                    .as_deref()
+                    .is_some_and(|b| b.eq_ignore_ascii_case("antigravity"))
             {
-                let fallback_native_id = meta
-                    .as_ref()
-                    .map(|item| item.native_id.as_str())
-                    .unwrap_or("");
-                self.engines.antigravity.project_session_store_turns(
+                for turn in &mut window.turns {
+                    elves_protocol_types::merge_turn_internal_meta(
+                        &mut turn.payload,
+                        &turn.internal_meta,
+                    );
+                }
+                self.engines.antigravity().project_session_store_turns(
                     &thread_id,
-                    fallback_native_id,
+                    &fallback_native_id,
                     window.turns.iter_mut().map(|turn| &mut turn.payload),
                 );
             } else {
@@ -919,8 +1129,65 @@ impl HarnessController {
         }))
     }
 
+    async fn query_turns_around_from_sqlite(
+        &self,
+        thread_id: &str,
+        turn_seq: Option<i64>,
+        turn_id: Option<&str>,
+        before: usize,
+        after: usize,
+    ) -> Result<session_store_bridge::TurnWindow, ApiError> {
+        if let Some(tid) = turn_id {
+            match self
+                .engines
+                .session_store()
+                .query_turns_around_id(thread_id.to_owned(), tid.to_owned(), before, after)
+                .await
+                .map_err(|error| session_store_read_error("turnsAround", thread_id, error))?
+            {
+                Some(window) => Ok(window),
+                None => {
+                    if let Some(seq) = turn_seq {
+                        self.engines
+                            .session_store()
+                            .query_turns_around(thread_id.to_owned(), seq, before, after)
+                            .await
+                            .map_err(|error| {
+                                session_store_read_error("turnsAround", thread_id, error)
+                            })
+                    } else {
+                        let total_turns = self
+                            .engines
+                            .session_store()
+                            .count_turns(thread_id.to_owned())
+                            .await
+                            .map_err(|error| {
+                                session_store_read_error("turnsAround", thread_id, error)
+                            })?;
+                        Ok(session_store_bridge::TurnWindow {
+                            session_id: thread_id.to_owned(),
+                            anchor_turn_seq: None,
+                            turns: Vec::new(),
+                            has_older: false,
+                            has_newer: false,
+                            total_turns,
+                        })
+                    }
+                }
+            }
+        } else if let Some(seq) = turn_seq {
+            self.engines
+                .session_store()
+                .query_turns_around(thread_id.to_owned(), seq, before, after)
+                .await
+                .map_err(|error| session_store_read_error("turnsAround", thread_id, error))
+        } else {
+            Err(ApiError::new(400, "turnsAround 必须提供 turnSeq 或 turnId"))
+        }
+    }
+
     /// 受鉴权只读分发：`POST /api/read/hydrateOutput`（及 Read-Over-WS `hydrateOutput`）。
-    /// 按 `(threadId, blobId)` 按需解压返回被拆离的大输出原文；空参数返回 400，未命中返回 404。
+    /// 按 `(threadId, blobId)` 按需解压返回被拆离的大输出原文；镜像落后时按内存→等待 2 秒→同步中错误降级。
     pub(crate) async fn read_hydrate_output(
         &self,
         payload: &Value,
@@ -929,15 +1196,26 @@ impl HarnessController {
         let thread_id = parse_session_store_thread_id(payload)?.to_owned();
         let blob_id = parse_session_store_non_empty_id(&payload["blobId"], "blobId")?.to_owned();
         authorization.check().await.map_err(authorization_error)?;
-        self.ensure_session_store_imported("hydrateOutput", &thread_id)
-            .await?;
-        let content = self
-            .engines
-            .session_store
-            .hydrate_output(thread_id.clone(), blob_id.clone())
-            .await
-            .map_err(|error| session_store_read_error("hydrateOutput", &thread_id, error))?
-            .ok_or_else(|| ApiError::new(404, "未找到对应的延迟输出内容"))?;
+        let content = match self
+            .resolve_session_store_read_source("hydrateOutput", &thread_id)
+            .await?
+        {
+            SessionStoreReadSource::Deleted => None,
+            SessionStoreReadSource::Memory(mem) => {
+                session_store_bridge::find_deferred_output_in_turns(
+                    &mem.turns,
+                    &blob_id,
+                    session_store_bridge::DEFAULT_DEFER_OUTPUT_BYTES,
+                )
+            }
+            SessionStoreReadSource::Sqlite => self
+                .engines
+                .session_store()
+                .hydrate_output(thread_id.clone(), blob_id.clone())
+                .await
+                .map_err(|error| session_store_read_error("hydrateOutput", &thread_id, error))?,
+        }
+        .ok_or_else(|| ApiError::new(404, "未找到对应的延迟输出内容"))?;
         Ok(json!({
             "ok": true,
             "threadId": thread_id,
@@ -945,6 +1223,20 @@ impl HarnessController {
             "content": content,
         }))
     }
+}
+
+enum SessionStoreReadSource {
+    Sqlite,
+    Memory(session_store_bridge::LoadedSessionMemorySnapshot),
+    Deleted,
+}
+
+/// 会话未加载在内存中时，只读端点等待在途镜像追平的最长时限（2 秒）。
+const SESSION_STORE_SYNC_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
+
+fn session_store_syncing_error() -> ApiError {
+    ApiError::new(503, "会话记录正在同步中，请稍后重试")
+        .with_error_code(session_store_bridge::SESSION_STORE_SYNCING_ERROR_CODE)
 }
 
 /// `turnsAround` 单侧窗口缺省大小（未传 `before`/`after` 时生效）。
@@ -1008,6 +1300,13 @@ fn parse_turns_around_anchor(payload: &Value) -> Result<(Option<i64>, Option<Str
         return Err(ApiError::new(400, "turnsAround 必须提供 turnSeq 或 turnId"));
     }
     Ok((turn_seq, turn_id))
+}
+
+fn codex_navigation_read_error(action: &str, thread_id: &str, error: anyhow::Error) -> ApiError {
+    match error.downcast::<ApiError>() {
+        Ok(api_error) => api_error,
+        Err(other) => session_store_read_error(action, thread_id, other),
+    }
 }
 
 fn session_store_read_error(action: &str, thread_id: &str, error: anyhow::Error) -> ApiError {

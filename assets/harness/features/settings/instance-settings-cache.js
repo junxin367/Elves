@@ -1,7 +1,7 @@
 // 用户要求实例设置优先展示缓存数据并后台静默更新：
 // 内存保留 60 秒热缓存；非敏感只读展示快照（general / skills / mcp / hooks）按授权与真实实例身份指纹存入 readCache 持久缓存，
 // 命中持久快照时立即展示并后台静默核对（核对确认前保持 blocked 只读锁写，绝不拿旧版本误写或持久保存 API Key 等凭据）。
-import { nativeConnectionVersion, session } from "../../core/state.js";
+import { getNativeConnectionVersion, session } from "../../core/state.js";
 import { readCache } from "../../core/stores.js";
 import { api } from "../api.js";
 import { privateInputScope } from "../session/capabilities.js";
@@ -18,7 +18,7 @@ let settingsOwner = "";
 let settingsEnvironmentSnapshot = null, settingsEnvironmentRequest = null;
 function settingsCacheOwner() {
   const scope = privateInputScope(session);
-  return scope ? JSON.stringify([scope, sharedSettingsState.epoch, nativeConnectionVersion, !!session.readOnly]) : "";
+  return scope ? JSON.stringify([scope, sharedSettingsState.epoch, getNativeConnectionVersion(), !!session.readOnly]) : "";
 }
 function persistedSettingsKey(id, section) {
   if (!persistedSettingsSections.has(section)) return "";

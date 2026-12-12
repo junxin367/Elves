@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { loadHarnessCss } from "../harness-css-helper.mjs";
 import { createHarnessModuleLoader, withHarnessMocks } from "../harness-esm-loader.mjs";
-import { messageActionState, renderMessageActions } from "../../assets/harness/message-actions.js";
+import { messageActionState, renderMessageActions } from "../../assets/harness/features/messages/message-actions.js";
 import {
   formatDateTime, formatExactTokenCount, formatQuotaResetCompact, formatQuotaResetDetailed, formatTokenCount
 } from "../../assets/harness/format.js";
@@ -2517,12 +2517,12 @@ async function createQueuedReceiptHarness({ disk = createMemoryStorage(), refres
           return "codex";
         },
         antigravityThreadId: id => antigravityThreadIdFn(id),
-        anyBackendConnected: () => stateMod?.connected ?? true,
+        anyBackendConnected: () => stateMod?.getConnected() ?? true,
         approvalsAllowed: () => true,
         backendAvailable: () => true,
         backendAvailableFor: () => true,
         backendCapability: () => true,
-        backendConnected: () => stateMod?.connected ?? true,
+        backendConnected: () => stateMod?.getConnected() ?? true,
         claudeNativeQueue: () => true,
         claudeThreadId: id => claudeThreadIdFn(id),
         conversationBackend: item => {
@@ -2536,7 +2536,7 @@ async function createQueuedReceiptHarness({ disk = createMemoryStorage(), refres
         isAntigravity: () => antigravityThreadIdFn(mainState.selectedId),
         isClaude: () => claudeThreadIdFn(mainState.selectedId),
         isComputerUseActive: () => false,
-        isTransportConnected: () => stateMod?.connected ?? true,
+        isTransportConnected: () => stateMod?.getConnected() ?? true,
         normalizeRelatedView: v => v,
         panePollingEnabled: () => false,
         privateInputScope: s => (s?.device ? JSON.stringify([s.device.id, s.device.createdAtMs]) : null),
@@ -2647,9 +2647,9 @@ async function createQueuedReceiptHarness({ disk = createMemoryStorage(), refres
     selectedSkills: [],
     selectedGoal: null,
     selectedScheduledAt: null,
-    get sending() { return stateMod.busy === true; },
+    get sending() { return stateMod.getBusy() === true; },
     set sending(v) { stateMod.setBusy(Boolean(v)); },
-    get stopping() { return stateMod.stopping === true; },
+    get stopping() { return stateMod.getStopping() === true; },
     set stopping(v) { stateMod.setStopping(Boolean(v)); },
     sendingPayload: null,
     compactingSubmit: false,
@@ -2730,11 +2730,11 @@ async function createQueuedReceiptHarness({ disk = createMemoryStorage(), refres
   const context = {
     get session() { return stateMod.session; },
     set session(v) { stateMod.setSession(v); },
-    get connected() { return stateMod.connected; },
+    get connected() { return stateMod.getConnected(); },
     set connected(v) { stateMod.setConnected(v); },
-    get busy() { return stateMod.busy; },
+    get busy() { return stateMod.getBusy(); },
     set busy(v) { stateMod.setBusy(v); },
-    get stopping() { return stateMod.stopping; },
+    get stopping() { return stateMod.getStopping(); },
     set stopping(v) { stateMod.setStopping(v); },
     get sending() { return sendStateMod.sending; },
     get pending() { return pendingStateMod.pending; },
@@ -3125,7 +3125,7 @@ test("AGY 正文渲染（forkHistory=false）仅在最后一条已结束回复�
         settleScrollAfterContentChange: () => false,
         stripGoalSentinelForDisplay: text => text,
       },
-      "message-actions.js": {
+      "features/messages/message-actions.js": {
         renderMessageActions(_node, item, options, callbacks) {
           actionsByItem.set(item.id, { options, callbacks });
         },
@@ -4213,13 +4213,13 @@ async function scheduledMessageHarness(overrides = {}) {
     recoveryStore: recoveryStoreObj,
     get session() { return stateMod.session; },
     set session(v) { stateMod.setSession(v); },
-    get connected() { return stateMod.connected; },
+    get connected() { return stateMod.getConnected(); },
     set connected(v) { stateMod.setConnected(v); },
-    get pageLeaving() { return stateMod.pageLeaving; },
+    get pageLeaving() { return stateMod.getPageLeaving(); },
     set pageLeaving(v) { stateMod.setPageLeaving(v); },
-    get busy() { return stateMod.busy; },
+    get busy() { return stateMod.getBusy(); },
     set busy(v) { stateMod.setBusy(v); },
-    get stopping() { return stateMod.stopping; },
+    get stopping() { return stateMod.getStopping(); },
     set stopping(v) { stateMod.setStopping(v); },
     get pending() { return pendingStateMod.pending; },
     set pending(v) { pendingStateMod.setPending(v); },

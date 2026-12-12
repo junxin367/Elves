@@ -10,7 +10,7 @@ import { closePopup } from "../../ui/popup.js";
 import { createSegmented } from "../../ui/segmented.js";
 import { closeComposerMenus } from "../../core/actions.js";
 import { getMainPaneRef, readMainComposerState, readMainSessionState } from "../../core/pane-registry.js";
-import { connected, pageLeaving, session, sidebar } from "../../core/state.js";
+import { getConnected, getPageLeaving, session, getSidebar } from "../../core/state.js";
 import {
   formatDateTime, formatExactTokenCount, formatQuotaResetCompact, formatQuotaResetDetailed, formatTokenCount
 } from "../../format.js";
@@ -24,12 +24,12 @@ import { currentThreadDisplay } from "../session/thread-cache.js";
 export let claudeUsageState = null;
 function claudeUsageContext() {
   const owner = privateInputScope(session);
-  if (!owner || pageLeaving || document.hidden || !readMainSessionState().creating && !readMainSessionState().selectedId) return null;
+  if (!owner || getPageLeaving() || document.hidden || !readMainSessionState().creating && !readMainSessionState().selectedId) return null;
   const current = !readMainSessionState().creating && readMainSessionState().thread?.id === readMainSessionState().selectedId ? readMainSessionState().thread : null;
   const cached = !readMainSessionState().creating && !current ? currentThreadDisplay() : null;
   const display = current || (cached?.id === readMainSessionState().selectedId ? cached : null) || (!readMainSessionState().creating
-    ? [...(sidebar?.recent || []), ...(sidebar?.pinnedThreads || []),
-      ...(sidebar?.projects || []).flatMap(project => project.threads || [])].find(item => item.id === readMainSessionState().selectedId) : null);
+    ? [...(getSidebar()?.recent || []), ...(getSidebar()?.pinnedThreads || []),
+      ...(getSidebar()?.projects || []).flatMap(project => project.threads || [])].find(item => item.id === readMainSessionState().selectedId) : null);
   // 用户要求切换时先显示目标实例的缓存；详情未到时只认目标会话缓存/侧栏明确提供的实例，不借用旧会话或默认实例。
   const instanceId = readMainSessionState().creating || current ? activeInstanceId() : display?.instanceId;
   const antigravityActive = typeof isAntigravity === "function" && isAntigravity();
@@ -43,7 +43,7 @@ function claudeUsageContext() {
     owner,
     backend,
     instanceId,
-    canRead: connected && (readMainSessionState().creating || !!current),
+    canRead: getConnected() && (readMainSessionState().creating || !!current),
     payload: { backend, instanceId, ...(!readMainSessionState().creating ? { threadId: readMainSessionState().selectedId } : {}) }
   };
 }

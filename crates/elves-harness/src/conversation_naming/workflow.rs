@@ -661,8 +661,8 @@ impl ConversationNaming {
             };
             let outcome = async {
                 let settings = service.settings(&controller).await?;
-                let side = controller.engines.harness.any_side(&id).await
-                    || controller.engines.antigravity.is_side(&id);
+                let side = controller.engines.codex().any_side(&id).await
+                    || controller.engines.antigravity().is_side(&id);
                 let spawn_worker = {
                     let mut state = service.runtime.lock().unwrap_or_else(|e| e.into_inner());
                     let is_codex = !crate::claude::Claude::owns_id(&id)
@@ -822,7 +822,7 @@ impl ConversationNaming {
     }
 
     async fn settings(&self, controller: &HarnessController) -> anyhow::Result<Settings> {
-        let snapshot = controller.engines.shared_settings.snapshot().await?;
+        let snapshot = controller.engines.shared_settings().snapshot().await?;
         let settings = super::validate(&snapshot["settings"]["conversationNaming"], false)?;
         self.runtime
             .lock()
@@ -933,19 +933,19 @@ impl ConversationNaming {
         let mut ctx = if crate::claude::Claude::owns_id(id) {
             controller
                 .engines
-                .claude
+                .claude()
                 .naming_context(id, initial, sync)
                 .await?
         } else if crate::antigravity::Antigravity::owns_id(id) {
             controller
                 .engines
-                .antigravity
+                .antigravity()
                 .naming_context(id, initial)
                 .await?
         } else {
             controller
                 .engines
-                .harness
+                .codex()
                 .naming_context(id, initial)
                 .await?
         };
@@ -957,7 +957,7 @@ impl ConversationNaming {
             .and_then(|obj| obj.remove("firstUserMessageRaw"))
             .and_then(|v| v.as_str().map(str::to_owned));
         if let Some(raw) = raw_first {
-            let quote_refs = controller.engines.quote_refs.clone();
+            let quote_refs = controller.engines.quote_refs().clone();
             let tid = id.to_owned();
             let raw_for_check = raw.clone();
             if let Ok(Some(sanitized)) = tokio::task::spawn_blocking(move || {
@@ -1651,8 +1651,8 @@ impl ConversationNaming {
         authorization.check().await?;
         // 仅校验会话存在与可访问，不在此同步等外部 WSL 历史；真正后台执行 run() 时再按需同步。
         self.context(controller, id, false, false).await?;
-        let side = controller.engines.harness.any_side(id).await
-            || controller.engines.antigravity.is_side(id);
+        let side = controller.engines.codex().any_side(id).await
+            || controller.engines.antigravity().is_side(id);
         let lock = self.rename_lock(id).await;
         let _rename = lock.lock().await;
         let permit = authorization.prepare_dispatch().await?;

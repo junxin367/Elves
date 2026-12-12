@@ -11,7 +11,7 @@ import {
   selectThread, updateComposer
 } from "../../core/actions.js";
 import { getMainConversationPane, readMainSessionState } from "../../core/pane-registry.js";
-import { pageLeaving, session, sidebar } from "../../core/state.js";
+import { getPageLeaving, session, getSidebar } from "../../core/state.js";
 import { transcriptCache } from "../../core/stores.js";
 import { randomId } from "../../core/util.js";
 import { recoverFailedInput } from "../composer/draft-restore.js";
@@ -24,9 +24,10 @@ import {
   setPendingOpenReadVersion, setPendingPassiveReadThreadId
 } from "./event-sync.js";
 import {
-  claudeHistoryCursor, completedItem, mergeLiveText, normalizeDisplayedTurnItems,
+  completedItem, mergeLiveText, normalizeDisplayedTurnItems,
   orderClaudeHistoryTurns, setRecentHistoryPage
 } from "./history-state.js";
+import { WINDOW_MODES, reconcileLiveTailTurns } from "./windowed-transcript.js";
 import { syncThreadHash } from "./selection-state.js";
 import { preserveUnchangedHistoryItems, removeLiveThreadStore } from "./live-store.js";
 import {
@@ -121,8 +122,9 @@ function prepareMainHistoryEditHandoff({ result, threadId, latestPage, initializ
 }
 
 // 主会话与多实例会话读取器共享的单页历史合并实现（按 state 参数化）：
-// 统一执行 Claude / AGY 原生轮次退役、已删轮版本过滤、继承轮清理、缓存裁剪、isLiveTailTurn 尾轮保护与权威 turnIds 排序/游标校准；
-// 当 windowController 处于 detached-window（shouldAllowPruneNonContiguous() === false）时，后台最新页刷新不得清空或裁剪当前分离历史窗口。
+// 统一由 WindowedTranscript 双模式（LIVE_TAIL / DETACHED）管理历史窗口边界与连续尾收敛（ARCH-R11）：
+// - DETACHED 模式下后台最新页刷新只更新权威顺序元数据，不覆盖或裁剪当前分离历史窗口；
+// - LIVE_TAIL 模式下执行轮次退役、已删轮版本过滤、缓存裁剪、尾轮保护与连续尾窗口游标校准。
 export function applyHistoryPageToState(result, {
   threadId,
   older = false,
@@ -142,30 +144,31 @@ export function applyHistoryPageToState(result, {
   const mainState = state ? null : readMainSessionState();
   const mainPane = state ? null : (typeof getMainConversationPane === "function" ? getMainConversationPane() : null);
   const effectiveWindowController = windowController || (state ? null : mainPane?.windowController) || null;
-  const allowPruneNonContiguous = effectiveWindowController?.shouldAllowPruneNonContiguous?.() !== false;
-  const detachedLatestRefresh = !older && !itemsTurnId && !allowPruneNonContiguous;
+  const inDetachedWindow = effectiveWindowController?.mode === WINDOW_MODES.DETACHED;
   const getTurns = () => (state ? state.turns : mainState.turns);
   const writeTurns = next => {
     if (state) state.turns = next;
     else mainPane?.setTurns?.(next);
   };
   const writeCursor = next => {
-    if (state) state.historyCursor = next ?? null;
-    else mainPane?.setHistoryState?.({ cursor: next ?? null });
+    const normalized = next ?? null;
+    if (effectiveWindowController?.setOlderCursor) effectiveWindowController.setOlderCursor(normalized);
+    if (state) state.historyCursor = normalized;
+    else mainPane?.setHistoryState?.({ cursor: normalized });
   };
   const stateTurnVersions = state ? state.turnVersions : mainState.turnVersions;
   const stateTranscriptEvents = state ? state.transcriptEvents : mainState.transcriptEvents;
   const stateInitialized = state ? state.historyInitialized : mainState.historyInitialized;
   const nextMessageVersion = (state ? (state.messageVersion || 0) : mainState.messageVersion) + 1;
 
-  if (detachedLatestRefresh) {
-    // ARCH-004 Phase 4：分离历史窗口（detached-window）期间禁止后台最新页刷新触发 pruneNonContiguous、
-    // 缓存裁剪或覆盖当前浏览的历史轮次，仅更新权威全量顺序元数据（不裁剪）与已知更新标志。
+  if (!older && !itemsTurnId && inDetachedWindow) {
+    // 分离历史窗口（DETACHED）期间后台最新页刷新仅同步权威顺序元数据与总轮数，不改写分离窗口正文。
     if (result.ephemeral === true) onEphemeral?.();
     if (latestPage && typeof onLatestPageSnapshot === "function") onLatestPageSnapshot(result.data);
     let order = null;
     if (Array.isArray(result.turnIds)) {
-      order = orderClaudeHistoryTurns(result.turnIds, readVersion, { pruneNonContiguous: false, ...(state ? { state } : {}) });
+      order = orderClaudeHistoryTurns(result.turnIds, readVersion, state ? { state } : undefined);
+      effectiveWindowController?.updateWindowMeta?.({ totalTurns: result.turnIds.length });
     }
     return { order, skippedDetached: true };
   }
@@ -194,7 +197,7 @@ export function applyHistoryPageToState(result, {
     for (const [key, event] of stateTranscriptEvents) if (inherited.has(event.turnId)) stateTranscriptEvents.delete(key);
   }
   if (latestPage && typeof onLatestPageSnapshot === "function") onLatestPageSnapshot(result.data);
-  if (checkingCached && allowPruneNonContiguous) {
+  if (checkingCached && !inDetachedWindow) {
     const keptEarlier = state
       ? pruneCachedHistory(result.data, readVersion, protectedIds, { state })
       : (protectedIds ? pruneCachedHistory(result.data, readVersion, protectedIds) : pruneCachedHistory(result.data, readVersion));
@@ -232,7 +235,7 @@ export function applyHistoryPageToState(result, {
       const later = known.filter(turn => !pageIds.has(turn.id) && !earlierIds.has(turn.id));
       writeTurns(new Map([...earlier, ...chronological, ...later].map(turn => [turn.id, turn])));
       // 编辑原位裁剪首轮后，静默 reloadThread 拉回的最新页会向前补回更早轮次；
-      // 当视图为空、最新页与当前视图存在交集且无更早保留轮次、或仅余未落盘尾部新轮时同步更新 historyCursor。
+      // 当视图为空、最新页与当前视图存在交集且无更早保留轮次、或仅余未落盘尾部新轮时同步更新分页游标。
       refreshedTopCursor = !earlier.length && (
         !known.length
         || firstShared >= 0
@@ -243,26 +246,25 @@ export function applyHistoryPageToState(result, {
       writeCursor(result.nextCursor);
     }
   }
-  // 统一对所有返回权威全量 turnIds 的后端（Claude 与 Antigravity）按权威顺序校准已加载轮次；
-  // 仅在 live-tail（allowPruneNonContiguous=true）拉取最新页时启用连续后缀裁剪，按结构不变量清理孤立旧轮次。
+  // ARCH-R11：对返回权威全量 turnIds 的后端（Claude / Antigravity），交由 WindowedTranscript LIVE_TAIL 统一维护连续尾窗口与游标。
   let order = null;
   if (!itemsTurnId && Array.isArray(result.turnIds)) {
     const currentTurns = getTurns();
-    const beforeIds = !older && allowPruneNonContiguous ? new Set(currentTurns.keys()) : null;
-    order = orderClaudeHistoryTurns(result.turnIds, readVersion, {
-      pruneNonContiguous: !older && allowPruneNonContiguous,
-      ...(state ? { state } : {})
-    });
-    if (beforeIds) {
-      for (const prunedId of beforeIds) {
-        if (currentTurns.has(prunedId)) continue;
-        for (const [key, event] of stateTranscriptEvents) if (event.turnId === prunedId) stateTranscriptEvents.delete(key);
-      }
-    }
-    const cursor = claudeHistoryCursor(order, state || undefined);
-    if (allowPruneNonContiguous && cursor !== undefined
-        && (!older || (Array.isArray(order) && order.length > 0 && currentTurns.has(order.at(-1))))) {
-      writeCursor(cursor);
+    order = orderClaudeHistoryTurns(result.turnIds, readVersion, state ? { state } : undefined);
+    const syncOlderCursor = !inDetachedWindow
+      && (!older || (Array.isArray(order) && order.length > 0 && currentTurns.has(order.at(-1))));
+    const reconciled = effectiveWindowController?.reconcileLiveTail
+      ? effectiveWindowController.reconcileLiveTail(order, currentTurns, {
+        transcriptEvents: stateTranscriptEvents,
+        enforceContiguousTail: !older,
+        syncOlderCursor
+      })
+      : (inDetachedWindow ? null : reconcileLiveTailTurns(order, currentTurns, {
+        transcriptEvents: stateTranscriptEvents,
+        enforceContiguousTail: !older
+      }));
+    if (syncOlderCursor && reconciled?.olderCursor !== undefined) {
+      writeCursor(reconciled.olderCursor);
     }
   }
   return { order };
@@ -729,7 +731,7 @@ export function mergeHistoryTurn(snapshot, readVersion, { older = false, beforeI
 
 export async function reloadThread() {
   const mainPane = typeof getMainConversationPane === "function" ? getMainConversationPane() : null;
-  if (!mainPane || pageLeaving || document.hidden || !mainPane.threadId || threadDeleted(mainPane.threadId)) return;
+  if (!mainPane || getPageLeaving() || document.hidden || !mainPane.threadId || threadDeleted(mainPane.threadId)) return;
   clearTimeout(refreshTimer); setRefreshTimer(null);
   return mainPane.reloadThread();
 }
@@ -846,7 +848,7 @@ export function createMainSessionPanelCallbacks({ ensureAntigravityCommandCatalo
         if (typeof setPendingPassiveReadThreadId === "function") setPendingPassiveReadThreadId(null);
         void markVisibleThreadRead(threadId).catch(error => notice(error.message, true));
       } else if (latestPage && sideThreadExpired(threadId) && (currentThread?.hasUnreadTurn === true
-          || sidebar?.unreadSideThreads?.some(item => item.id === threadId))) {
+          || getSidebar()?.unreadSideThreads?.some(item => item.id === threadId))) {
         void markVisibleThreadRead(threadId).catch(error => notice(error.message, true));
       }
     },

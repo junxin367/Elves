@@ -39,11 +39,14 @@ fn copy(row: &mut Value, key: &str, value: &Value) {
 }
 
 /// 列表不携带输出，仅打开对应任务详情时返回该任务的原文。
-pub(crate) fn historical(turns: &[Value], detail: Option<&str>) -> BTreeMap<String, Value> {
+pub(crate) fn historical<T: std::borrow::Borrow<Value>>(
+    turns: &[T],
+    detail: Option<&str>,
+) -> BTreeMap<String, Value> {
     let mut rows = BTreeMap::new();
     for item in turns
         .iter()
-        .flat_map(|t| t["items"].as_array().into_iter().flatten())
+        .flat_map(|t| t.borrow()["items"].as_array().into_iter().flatten())
     {
         let notice = item["type"] == "claudeTaskNotification";
         let id = if notice {

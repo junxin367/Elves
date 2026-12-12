@@ -8,7 +8,7 @@ import { activePopup, closePopup, fitPopup, openPopup, renderPopup, togglePopup 
 import { setSelectOptions } from "../../ui/select.js";
 import { mutate, reloadThread, selectThread } from "../../core/actions.js";
 import { getMainConversationPane, getMainPaneRef, readMainSessionState } from "../../core/pane-registry.js";
-import { connected, pageLeaving, session, setSidebar, sidebar } from "../../core/state.js";
+import { getConnected, getPageLeaving, session, setSidebar, getSidebar } from "../../core/state.js";
 import { randomId } from "../../core/util.js";
 import { api, promoteReadPriority } from "../api.js";
 import { appearance } from "../appearance/theme.js";
@@ -139,14 +139,14 @@ export function projectMenuOptions(project, { openInExplorer = null, startChat, 
   ];
 }
 
-export function syncClientUnreadBadge(value = sidebar) {
+export function syncClientUnreadBadge(value = getSidebar()) {
   if (!clientUnreadBadgeAvailable()) return;
   // 数字来自完整的当前侧栏快照，搜索、分组折叠及会话实例快捷筛选不改变未读总数。
   window.__ELVES_UNREAD_BADGE__.setCount(session && !initialAuthenticationRequired
     ? clientUnreadThreadCount(value) : 0);
 }
 async function refreshClientUnreadBadge() {
-  if (!clientUnreadBadgeAvailable() || !session || pageLeaving || !document.hidden
+  if (!clientUnreadBadgeAvailable() || !session || getPageLeaving() || !document.hidden
       || initialAuthenticationRequired || navigator.onLine === false) return;
   if (clientUnreadBadgeRequest) {
     clientUnreadBadgeRequest.again = true;
@@ -155,7 +155,7 @@ async function refreshClientUnreadBadge() {
   const scope = privateInputScope(session), instances = enabledInstanceIds();
   const request = { controller: new AbortController(), again: false, promise: null };
   const current = () => clientUnreadBadgeRequest === request && !request.controller.signal.aborted
-    && document.hidden && !pageLeaving && session && privateInputScope(session) === scope
+    && document.hidden && !getPageLeaving() && session && privateInputScope(session) === scope
     && JSON.stringify(enabledInstanceIds()) === JSON.stringify(instances);
   setClientUnreadBadgeRequest(request);
   request.promise = (async () => {
@@ -169,7 +169,7 @@ async function refreshClientUnreadBadge() {
         if (!current()) return;
         filterDeletedSidebar(value);
         filterSideThreadSidebar(value);
-        syncClientUnreadBadge(mergeIncompleteSidebar(sidebar, value));
+        syncClientUnreadBadge(mergeIncompleteSidebar(getSidebar(), value));
       } while (request.again && current());
     } catch { /* 后台读取失败保留最后确认的数字，不伪造零值或阻塞聊天。 */ }
     finally { if (clientUnreadBadgeRequest === request) setClientUnreadBadgeRequest(null); }
@@ -184,7 +184,7 @@ export function stopClientUnreadBadgePolling(clear = false) {
 }
 export function startClientUnreadBadgePolling() {
   stopClientUnreadBadgePolling();
-  if (!clientUnreadBadgeAvailable() || !session || !document.hidden || pageLeaving) return;
+  if (!clientUnreadBadgeAvailable() || !session || !document.hidden || getPageLeaving()) return;
   // 仅独立客户端主窗口在后台保留轻量未读刷新；实时事件沿用原 1.2 秒合并，
   // 无事件或断线后以 60 秒纯内存轻量只读查询（lightweight: true）补齐，不触发目录发现、占用扫描或前台轮询。
   void refreshClientUnreadBadge();
@@ -210,7 +210,7 @@ function sameSidebarValue(a, b) {
 }
 
 export async function loadSidebar(cursor = null, { fresh = false, resourcePriority = "foreground", _clearableBackoff = false } = {}) {
-  if (pageLeaving) return;
+  if (getPageLeaving()) return;
   if (document.hidden) {
     if (typeof cancelSidebarClearableRetry === "function") cancelSidebarClearableRetry();
     return refreshClientUnreadBadge();
@@ -286,18 +286,18 @@ export async function loadSidebar(cursor = null, { fresh = false, resourcePriori
       const freshReturnedIds = result.complete === false
         ? new Set([...(result.recent || []), ...(result.pinnedThreads || [])].map(item => item?.id).filter(Boolean))
         : null;
-      result = mergeIncompleteSidebar(sidebar, result);
+      result = mergeIncompleteSidebar(getSidebar(), result);
       filterDeletedSidebar(result, deviceId);
-      if (result.projectPreferencesWarning && result.projectPreferencesWarning !== sidebar?.projectPreferencesWarning)
+      if (result.projectPreferencesWarning && result.projectPreferencesWarning !== getSidebar()?.projectPreferencesWarning)
         notice(result.projectPreferencesWarning, true);
-      if (result.scheduledMessagesError && result.scheduledMessagesError !== sidebar?.scheduledMessagesError)
+      if (result.scheduledMessagesError && result.scheduledMessagesError !== getSidebar()?.scheduledMessagesError)
         notice(result.scheduledMessagesError, true);
       // 用户要求（2026-12-10）：并发执行会话推进 priorityRevision 导致 recentPriorityClearableComplete=false 时，
       // 同 priorityEpoch 下保留旧快照中仍留在优先事项且已核验非待处理的清除资格，避免已下沉会话“移出分组”瞬时闪灰；
       // 同步对齐服务端 recent_priority::clearable 边界，排除未核验条目、requestsKnown=false 及 Codex 侧边不完整场景。
-      if (result.recentPriorityClearableComplete === false && sidebar && Array.isArray(sidebar.recentPriorityClearableIds)
-          && sidebar.recentPriorityClearableIds.length && Array.isArray(result.recentPriorityIds)) {
-        const prevEpoch = typeof sidebar.priorityEpoch === "string" && sidebar.priorityEpoch ? sidebar.priorityEpoch : null;
+      if (result.recentPriorityClearableComplete === false && getSidebar() && Array.isArray(getSidebar().recentPriorityClearableIds)
+          && getSidebar().recentPriorityClearableIds.length && Array.isArray(result.recentPriorityIds)) {
+        const prevEpoch = typeof getSidebar().priorityEpoch === "string" && getSidebar().priorityEpoch ? getSidebar().priorityEpoch : null;
         const nextEpoch = typeof result.priorityEpoch === "string" && result.priorityEpoch ? result.priorityEpoch : null;
         if (prevEpoch === nextEpoch) {
           const nextPrioritySet = new Set(result.recentPriorityIds);
@@ -305,7 +305,7 @@ export async function loadSidebar(cursor = null, { fresh = false, resourcePriori
           for (const item of [...(result.recent || []), ...(result.pinnedThreads || [])]) {
             if (item && typeof item.id === "string" && !nextThreadsById.has(item.id)) nextThreadsById.set(item.id, item);
           }
-          const preserved = sidebar.recentPriorityClearableIds.filter(id => {
+          const preserved = getSidebar().recentPriorityClearableIds.filter(id => {
             if (!nextPrioritySet.has(id)) return false;
             if (freshReturnedIds && !freshReturnedIds.has(id)) return false;
             const item = nextThreadsById.get(id);
@@ -336,16 +336,16 @@ export async function loadSidebar(cursor = null, { fresh = false, resourcePriori
           }
         }
       }
-      if (!sameSidebarValue(sidebar, result)) {
+      if (!sameSidebarValue(getSidebar(), result)) {
         setSidebar(result);
         cacheDisplayData("sidebar", "main", sidebarSnapshot(result));
         renderSidebar();
       }
       // 侧栏没有变化时，会话也可能刚完成加载或恢复连接；同时覆盖项目分组内未出现在 recent/pinned 的会话。
       const selected = [
-        ...sidebar.recent,
-        ...sidebar.pinnedThreads,
-        ...(sidebar.projects || []).flatMap(project => project.threads || [])
+        ...getSidebar().recent,
+        ...getSidebar().pinnedThreads,
+        ...(getSidebar().projects || []).flatMap(project => project.threads || [])
       ].find(item => item.id === readMainSessionState().selectedId);
       reconcileSelectedThread(selected);
       if (selected?.hasUnreadTurn && !isActiveThread())
@@ -360,11 +360,11 @@ export async function loadSidebar(cursor = null, { fresh = false, resourcePriori
           request.nextCursor = null;
         } else {
           const backoffDelays = [600, 1_500, 3_000];
-          if (clearableRetry.attempts < backoffDelays.length && clearableRetry.timer == null && !document.hidden && !pageLeaving) {
+          if (clearableRetry.attempts < backoffDelays.length && clearableRetry.timer == null && !document.hidden && !getPageLeaving()) {
             const delay = backoffDelays[clearableRetry.attempts++];
             clearableRetry.timer = setTimeout(() => {
               clearableRetry.timer = null;
-              if (pageLeaving || document.hidden || !session || session.device.id !== deviceId) return;
+              if (getPageLeaving() || document.hidden || !session || session.device.id !== deviceId) return;
               void loadSidebar(null, { fresh: true, resourcePriority: "background", _clearableBackoff: true }).catch(() => {});
             }, delay);
           }
@@ -410,7 +410,7 @@ function restoreSidebarPopup(state) {
 }
 
 async function clearRecentPriority(ids, scope, { single = false } = {}) {
-  const globalOnline = typeof anyBackendConnected === "function" ? anyBackendConnected() : connected;
+  const globalOnline = typeof anyBackendConnected === "function" ? anyBackendConnected() : getConnected();
   if (!scope || scope !== privateInputScope(session) || session.readOnly || !globalOnline
       || priorityClearRequest?.scope === scope || !ids.length) return;
   const request = { scope };
@@ -449,13 +449,13 @@ async function clearRecentPriority(ids, scope, { single = false } = {}) {
         sidebarPriorityRefreshSuppressions.delete(suppressionKey);
       }
       notice(single ? "该会话当前非空闲或存在未读，未移出分组。" : "没有仍可清除的已读会话。");
-    } else if (Array.isArray(result.recentPriorityIds) && sidebar) {
+    } else if (Array.isArray(result.recentPriorityIds) && getSidebar()) {
       // 用户要求移出分组与清除已读会话响应快捷：服务端已核对并返回最新权威名单时直接应用到本地侧栏，
       // 跳过关键路径上的二次串行全量 loadSidebar；若仅部分移出、跨服务重启代次或打断了旧在途侧栏则在后台非阻塞补齐最新行状态。
       const serverRev = Number.isInteger(result.priorityRevision) ? result.priorityRevision : null;
-      const localRev = Number.isInteger(sidebar.priorityRevision) ? sidebar.priorityRevision : null;
+      const localRev = Number.isInteger(getSidebar().priorityRevision) ? getSidebar().priorityRevision : null;
       const serverEpoch = typeof result.priorityEpoch === "string" && result.priorityEpoch ? result.priorityEpoch : null;
-      const localEpoch = typeof sidebar.priorityEpoch === "string" && sidebar.priorityEpoch ? sidebar.priorityEpoch : null;
+      const localEpoch = typeof getSidebar().priorityEpoch === "string" && getSidebar().priorityEpoch ? getSidebar().priorityEpoch : null;
       const epochChanged = serverEpoch !== null && localEpoch !== null && serverEpoch !== localEpoch;
       const sameEpoch = !epochChanged && ((serverEpoch !== null && localEpoch !== null) || (serverEpoch === null && localEpoch === null));
       const staleByRev = sameEpoch && serverRev !== null && localRev !== null && serverRev <= localRev;
@@ -468,11 +468,11 @@ async function clearRecentPriority(ids, scope, { single = false } = {}) {
         } else {
           const remainingIds = new Set(result.recentPriorityIds);
           const removedIds = new Set(Array.isArray(result.removedIds) ? result.removedIds : []);
-          sidebar.recentPriorityIds = result.recentPriorityIds;
-          if (serverRev !== null) sidebar.priorityRevision = serverRev;
-          if (serverEpoch !== null) sidebar.priorityEpoch = serverEpoch;
-          if (Array.isArray(sidebar.recentPriorityClearableIds)) {
-            sidebar.recentPriorityClearableIds = sidebar.recentPriorityClearableIds
+          getSidebar().recentPriorityIds = result.recentPriorityIds;
+          if (serverRev !== null) getSidebar().priorityRevision = serverRev;
+          if (serverEpoch !== null) getSidebar().priorityEpoch = serverEpoch;
+          if (Array.isArray(getSidebar().recentPriorityClearableIds)) {
+            getSidebar().recentPriorityClearableIds = getSidebar().recentPriorityClearableIds
               .filter(id => remainingIds.has(id) && !removedIds.has(id));
           }
           if (typeof setSidebarVersion === "function" && typeof sidebarVersion === "number") {
@@ -486,11 +486,11 @@ async function clearRecentPriority(ids, scope, { single = false } = {}) {
             needsBackgroundRefresh = true;
           }
           if (typeof cacheDisplayData === "function" && typeof sidebarSnapshot === "function") {
-            cacheDisplayData("sidebar", "main", sidebarSnapshot(sidebar));
+            cacheDisplayData("sidebar", "main", sidebarSnapshot(getSidebar()));
           }
           if (epochChanged) needsBackgroundRefresh = true;
         }
-      } else if (sidebar.recentPriorityClearableComplete === false) {
+      } else if (getSidebar().recentPriorityClearableComplete === false) {
         // 并发在途侧栏可能早于回执落入相同 priorityRevision 但 recentPriorityClearableIds 为保守空表，须后台补拉完整可清除名单。
         needsBackgroundRefresh = true;
       }
@@ -592,7 +592,7 @@ function schedulePriorityDemotionPopupRecheck() {
 }
 
 function triggerPriorityDemotionCheck() {
-  if (sidebarFilters.prioritySort !== "status" || !sidebar) return;
+  if (sidebarFilters.prioritySort !== "status" || !getSidebar()) return;
   const root = typeof $ === "function" ? $("#sidebar-content") : null;
   if (!root || !root.isConnected) return;
   if (!hasExpiredPriorityDemotion()) return;
@@ -1001,9 +1001,9 @@ export function renderSidebar() {
   // 页面隐藏（最小化/收进托盘/窗口遮挡/切后台）期间收到实时状态事件时，仅同步内存过滤与桌面托盘未读角标，
   // 跳过侧栏 DOM 重排与隐藏态星轨图标挂载；切回前台时由 features/session/page-lifecycle.js 经 flushDeferredSidebarRender() 立即补绘。
   if (typeof document !== "undefined" && document.hidden === true) {
-    if (sidebar) {
-      filterDeletedSidebar(sidebar);
-      filterSideThreadSidebar(sidebar);
+    if (getSidebar()) {
+      filterDeletedSidebar(getSidebar());
+      filterSideThreadSidebar(getSidebar());
       syncClientUnreadBadge();
     }
     const hiddenRoot = $("#sidebar-content");
@@ -1019,7 +1019,7 @@ export function renderSidebar() {
   renderSessionFilter();
   syncSideThreadUnread();
   const root = $("#sidebar-content");
-  if (!root || !sidebar) return;
+  if (!root || !getSidebar()) return;
   root._sidebarHiddenDeferred = false;
   root._sidebarHiddenDeferredProjectionOnly = false;
   // 点击会话行或分组头期间（pointerdown 至 pointerup/click）若后台 SSE、轮询或切回窗口触发 renderSidebar()
@@ -1202,8 +1202,8 @@ export function renderSidebar() {
     ? { ...item, requests: readMainSessionState().thread.requests } : item;
   const attentionFor = item => sidebarAttentionState(attentionItemFor(item));
   restoreSidebarPreferences();
-  filterDeletedSidebar(sidebar);
-  filterSideThreadSidebar(sidebar);
+  filterDeletedSidebar(getSidebar());
+  filterSideThreadSidebar(getSidebar());
   syncClientUnreadBadge();
   const scrollTop = root.scrollTop;
   const popupState = captureSidebarPopup(root);
@@ -1241,7 +1241,7 @@ export function renderSidebar() {
   const rootChildren = [];
   // 与 shell.js 中 .row-menu-button 的禁用条件保持完全一致：仅受设备级只读、侧栏忙态及全局连接态控制，
   // 绝不因主面板停留在只读子智能体、缺失会话、外部占用或已过期临时侧边而连坐禁用侧栏所有健康会话的行菜单。
-  const globalOnline = typeof anyBackendConnected === "function" ? anyBackendConnected() : connected;
+  const globalOnline = typeof anyBackendConnected === "function" ? anyBackendConnected() : getConnected();
   const menuDisabled = !!session?.readOnly
     || (typeof sidebarBusy === "boolean" && sidebarBusy) || !globalOnline;
   const reuseLoadMore = (key, label, className, action) => {
@@ -1275,10 +1275,10 @@ export function renderSidebar() {
   // 用户要求按会话实例筛选所有分组，并与实例开关取交集；保留原快照和未读状态。
   const typeMatches = item => sessionTypeVisible(item);
   const preferences = {
-    mode: sidebarFilters.mode ?? sidebar.preferences.mode,
-    chats: sidebarFilters.chats ?? sidebar.preferences.chats,
-    projects: sidebarFilters.projects ?? sidebar.preferences.projects,
-    pinned: sidebarFilters.pinned ?? sidebar.preferences.pinned,
+    mode: sidebarFilters.mode ?? getSidebar().preferences.mode,
+    chats: sidebarFilters.chats ?? getSidebar().preferences.chats,
+    projects: sidebarFilters.projects ?? getSidebar().preferences.projects,
+    pinned: sidebarFilters.pinned ?? getSidebar().preferences.pinned,
     showPinned: sidebarFilters.showPinned === true,
     prioritySort: sidebarFilters.prioritySort === "status" ? "status" : "default"
   };
@@ -1300,8 +1300,8 @@ export function renderSidebar() {
     viewToggle.dataset.mode = preferences.mode;
     viewToggle.replaceChildren(icon(preferences.mode === "project" ? "recent" : "folderClosed"));
   }
-  const pinnedIds = new Set(sidebar.pinnedThreads.map(item => item.id));
-  const projectNames = new Map(sidebar.projects.map(project => [project.id, project.name]));
+  const pinnedIds = new Set(getSidebar().pinnedThreads.map(item => item.id));
+  const projectNames = new Map(getSidebar().projects.map(project => [project.id, project.name]));
   const domId = (type, id) => `${type}-${encodeURIComponent(id)}`;
   const normalizedSearch = search.replace(/[\\/]+/g, " ");
   const searchMatches = item => !search || `${item.title || ""} ${item.name || ""} ${projectNames.get(item.projectId) || ""}
@@ -1596,25 +1596,25 @@ export function renderSidebar() {
     return entry.group;
   }
   if (preferences.mode === "project") {
-    const pinnedChildren = sortThreads(sidebar.pinnedThreads.filter(matches), preferences.pinned)
+    const pinnedChildren = sortThreads(getSidebar().pinnedThreads.filter(matches), preferences.pinned)
       .map(item => row(item, "pinned"));
-    pinnedChildren.push(...sidebar.projects.filter(project => project.pinned).map(projectGroup).filter(Boolean));
+    pinnedChildren.push(...getSidebar().projects.filter(project => project.pinned).map(projectGroup).filter(Boolean));
     appendSection("project:pinned", "置顶", pinnedChildren);
     appendSection("project:projects", "项目",
-      sidebar.projects.filter(project => !project.pinned).map(projectGroup).filter(Boolean));
-    const unassigned = sortThreads(sidebar.recent.filter(item => !item.projectId && !pinnedIds.has(item.id) && matches(item)), preferences.chats);
+      getSidebar().projects.filter(project => !project.pinned).map(projectGroup).filter(Boolean));
+    const unassigned = sortThreads(getSidebar().recent.filter(item => !item.projectId && !pinnedIds.has(item.id) && matches(item)), preferences.chats);
     appendSection("project:recent", "最近", unassigned.map(item => row(item)));
   } else {
     const mergedRecent = [];
     const mergedIds = new Set();
-    for (const item of [...sidebar.recent, ...sidebar.pinnedThreads]) {
+    for (const item of [...getSidebar().recent, ...getSidebar().pinnedThreads]) {
       if (mergedIds.has(item.id)) continue;
       mergedIds.add(item.id); mergedRecent.push(item);
     }
     // 用户要求独立客户端、网页和 Android 共用优先事项。冷启动/恢复只投影服务名单；
     // 旧服务没有名单时只显示当前待处理会话，不伪造可写的共享状态。
-    const basePriorityIds = Array.isArray(sidebar.recentPriorityIds)
-      ? [...new Set(sidebar.recentPriorityIds)]
+    const basePriorityIds = Array.isArray(getSidebar().recentPriorityIds)
+      ? [...new Set(getSidebar().recentPriorityIds)]
       : mergedRecent.filter(item => item.priority?.eligible !== false
         && isRecentPriorityPendingState(attentionItemFor(item))).map(item => item.id);
     const priorityIds = new Set(basePriorityIds);
@@ -1625,13 +1625,13 @@ export function renderSidebar() {
       const item = mergedById.get(id);
       // 冷启动缓存、mergeIncompleteSidebar 保留的未核验条目，以及 complete:false 目录尚未补齐的缺项，
       // 均保持只读投影，防止把未加载或剥离状态的待处理会话误落盘为已消除。
-      if (item?.statusUnverified === true || (!item && sidebar.complete === false)) {
+      if (item?.statusUnverified === true || (!item && getSidebar().complete === false)) {
         hasUnverifiedPriority = true;
       } else if (item) {
         pendingById.set(id, isRecentPriorityPendingState(attentionItemFor(item)));
       }
     }
-    const useReadOnlyStatusProjection = sidebar.statusAuthoritative === false
+    const useReadOnlyStatusProjection = getSidebar().statusAuthoritative === false
       || priorityStatusStorageProjectionOnly
       || hasUnverifiedPriority;
     let orderedPriorityIds = basePriorityIds;
@@ -1659,10 +1659,10 @@ export function renderSidebar() {
       && (statusEffectivePending
         ? statusEffectivePending.get(item.id) === true
         : (priorityDemotionState.scope === scope && priorityDemotionState.entries.has(item.id)));
-    const knownClearable = new Set(sidebar.recentPriorityClearableIds || []);
-    const priorityOnline = typeof anyBackendConnected === "function" ? anyBackendConnected() : connected;
+    const knownClearable = new Set(getSidebar().recentPriorityClearableIds || []);
+    const priorityOnline = typeof anyBackendConnected === "function" ? anyBackendConnected() : getConnected();
     if (demotedPriorityIds?.size && scope && priorityOnline
-        && (typeof pageLeaving === "undefined" || !pageLeaving) && !document.hidden) {
+        && !getPageLeaving() && !document.hidden) {
       let needsClearableRefresh = false;
       for (const id of demotedPriorityIds) {
         if (typeof sidebarDeferredReadRefreshIds !== "undefined") sidebarDeferredReadRefreshIds.delete(id);
@@ -1720,14 +1720,14 @@ export function renderSidebar() {
     options.menuOptions = recentPriorityMenuOptions(
       preferences.showPinned,
       () => {
-        const liveOnline = typeof anyBackendConnected === "function" ? anyBackendConnected() : connected;
+        const liveOnline = typeof anyBackendConnected === "function" ? anyBackendConnected() : getConnected();
         if (!scope || scope !== privateInputScope(session) || !liveOnline || session.readOnly
             || (sharedSettingsKnown && !sharedPreferencesReady)) return;
         toggleRecentPinnedVisible();
       },
       preferences.prioritySort,
       nextSort => {
-        const liveOnline = typeof anyBackendConnected === "function" ? anyBackendConnected() : connected;
+        const liveOnline = typeof anyBackendConnected === "function" ? anyBackendConnected() : getConnected();
         if (!scope || scope !== privateInputScope(session) || !liveOnline || session.readOnly
             || (sharedSettingsKnown && !sharedPreferencesReady)) return;
         setRecentPrioritySort(nextSort);
@@ -1758,7 +1758,7 @@ export function renderSidebar() {
       actions, { keepEmpty: true });
     if (preferences.showPinned) {
       appendSection("list:pinned", "置顶",
-        sortThreads(sidebar.pinnedThreads.filter(matches), preferences.pinned).map(item => row(item, "pinned", true)),
+        sortThreads(getSidebar().pinnedThreads.filter(matches), preferences.pinned).map(item => row(item, "pinned", true)),
         null, { keepEmpty: true });
     }
     // 置顶分组开启时不在日期分组重复显示；有未读/执行状态的置顶会话仍保留原有优先事项提升。
@@ -1770,16 +1770,16 @@ export function renderSidebar() {
       if (group.key === "history") {
         if (visible.length < dated.length)
           children.push(reuseLoadMore("recent:show-more", "显示更多会话", "load-more", () => { setRecentLimit(recentLimit + (40)); renderSidebar(); }));
-        else if (sidebar.nextCursor)
+        else if (getSidebar().nextCursor)
           children.push(reuseLoadMore("recent:load-more", "加载更多会话", "load-more", () => {
-            void loadSidebar(sidebar.nextCursor).catch(error => notice(error.message, true));
+            void loadSidebar(getSidebar().nextCursor).catch(error => notice(error.message, true));
           }));
       }
       appendSection(`list:${group.key}`, group.label, children);
     }
   }
-  if (preferences.mode === "project" && sidebar.nextCursor) rootChildren.push(reuseLoadMore("project:load-more", "加载更多会话", "load-more", () => {
-    void loadSidebar(sidebar.nextCursor).catch(error => notice(error.message, true));
+  if (preferences.mode === "project" && getSidebar().nextCursor) rootChildren.push(reuseLoadMore("project:load-more", "加载更多会话", "load-more", () => {
+    void loadSidebar(getSidebar().nextCursor).catch(error => notice(error.message, true));
   }));
   reconcileDomChildren(root, rootChildren);
   if (!root.querySelector(".thread-row, .project-group")) {
@@ -1791,7 +1791,7 @@ export function renderSidebar() {
   for (const key of domCache.rows.keys()) if (!usedRows.has(key)) domCache.rows.delete(key);
   for (const key of domCache.loadMores.keys()) if (!usedLoadMores.has(key)) domCache.loadMores.delete(key);
   for (const key of domCache.empties.keys()) if (!usedEmpties.has(key)) domCache.empties.delete(key);
-  setSelectOptions(getMainPaneRef("projectSelect"), newChatProjectOptions(sidebar.projects));
+  setSelectOptions(getMainPaneRef("projectSelect"), newChatProjectOptions(getSidebar().projects));
   changeCreationProject();
   if (root.scrollTop !== scrollTop) root.scrollTop = scrollTop;
   if (popupState) restoreSidebarPopup(popupState);

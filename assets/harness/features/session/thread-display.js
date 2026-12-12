@@ -3,7 +3,7 @@
 import { $, element } from "../../ui/dom.js";
 import { formatReasoningEffortLabel } from "../../display-labels.js";
 import { readMainSessionState } from "../../core/pane-registry.js";
-import { session, setSidebar, sidebar } from "../../core/state.js";
+import { session, setSidebar, getSidebar } from "../../core/state.js";
 import { readCache } from "../../core/stores.js";
 import { contextUsage, normalizeComposerMetrics } from "../composer/metrics.js";
 import { modelsLoadedAt, modelsScope } from "../composer/options-state.js";
@@ -180,7 +180,7 @@ export async function prefetchReadViews(value) {
 }
 export async function restoreReadViews(value, { prefetched = null } = {}) {
   const scope = privateInputScope(value);
-  if (readScope === scope && sidebar) return;
+  if (readScope === scope && getSidebar()) return;
   setReadScope(scope);
   const revision = setReadGeneration(readGeneration + 1);
   const fetched = prefetched && prefetched.scope === scope

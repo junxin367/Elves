@@ -7,7 +7,7 @@ import {
   loadSidebar, mutate, renderApprovals, renderSidebar, showWelcome, updateComposer
 } from "../../core/actions.js";
 import { cancelPaneOptimizationsForThread, getMainPaneRef, readMainSessionState } from "../../core/pane-registry.js";
-import { busy, connected, session, sidebar, stopping } from "../../core/state.js";
+import { getBusy, getConnected, session, getSidebar, getStopping } from "../../core/state.js";
 import { readCache, recoveryStore, transcriptCache } from "../../core/stores.js";
 import { randomId } from "../../core/util.js";
 import { api } from "../api.js";
@@ -141,8 +141,8 @@ export function applyThreadDeletion(id, deviceId = session?.device.id) {
   }
   for (const record of allReceipts()) if (record.deviceId === deviceId && (record.payload?.threadId === id
       || goalComposerAction(record.action, record.payload) && goalRecordThreadId(record) === id)) savePending(null, record);
-  filterDeletedSidebar(sidebar);
-  if (sidebar) cacheDisplayData("sidebar", "main", sidebarSnapshot(sidebar));
+  filterDeletedSidebar(getSidebar());
+  if (getSidebar()) cacheDisplayData("sidebar", "main", sidebarSnapshot(getSidebar()));
   const hash = new URLSearchParams(location.hash.slice(1));
   if (hash.get("thread") === id) {
     hash.delete("thread");
@@ -152,7 +152,7 @@ export function applyThreadDeletion(id, deviceId = session?.device.id) {
 }
 export function threadDeletionConflict(id) {
   // busy/stopping 只属于当前选中的会话；删除其它空闲会话不能被另一会话的执行状态误禁用。
-  return readMainSessionState().selectedId === id && (busy || stopping) || sidebarBusy || !!receiptForPayload({ threadId: id })
+  return readMainSessionState().selectedId === id && (getBusy() || getStopping()) || sidebarBusy || !!receiptForPayload({ threadId: id })
     // 用户要求取回后的普通草稿不锁住删除；取回请求尚未完成及未知回执仍保留保护。
     || compactionLocked(id) || queuedEdits.get(id)?.state === "starting"
     || (typeof goalEditPendingFor === "function"
@@ -171,7 +171,7 @@ function deletionMessage(message) {
     ? "删除结果尚未确认，请在原生客户端核对，勿重复删除。" : message;
 }
 export async function deleteSidebarThread(item, { confirmed: alreadyConfirmed = false, propagate = false } = {}) {
-  const globalOnline = typeof anyBackendConnected === "function" ? anyBackendConnected() : connected;
+  const globalOnline = typeof anyBackendConnected === "function" ? anyBackendConnected() : getConnected();
   if (!session || session.readOnly || !globalOnline || threadDeletionConflict(item.id)) return;
   const deviceId = session.device.id, key = threadDeletionKey(item.id, deviceId);
   if (threadDeletions.has(key)) return;
@@ -189,7 +189,7 @@ export async function deleteSidebarThread(item, { confirmed: alreadyConfirmed = 
       "删除会话",
       `将永久删除「${record.title}」及其原生会话历史与草稿，不可恢复；项目文件不受影响。`,
       "删除会话", true);
-    const onlineAfterConfirm = typeof anyBackendConnected === "function" ? anyBackendConnected() : connected;
+    const onlineAfterConfirm = typeof anyBackendConnected === "function" ? anyBackendConnected() : getConnected();
     if (!confirmed || session?.device.id !== deviceId || session.readOnly || !onlineAfterConfirm) return;
     if (threadDeletions.get(key) !== record || threadDeletionConflict(item.id)) return;
     record = { ...record, state: "submitting" };
@@ -232,7 +232,7 @@ export async function deleteSidebarThread(item, { confirmed: alreadyConfirmed = 
 }
 export async function checkThreadDeletion(record, { background = false, followPending = false, attempt = 0, fromConnection = false } = {}) {
   const key = threadDeletionKey(record.threadId, record.deviceId);
-  const receiptOnline = typeof isTransportConnected === "function" ? isTransportConnected() : connected;
+  const receiptOnline = typeof isTransportConnected === "function" ? isTransportConnected() : getConnected();
   if (!session || session.readOnly || session.device.id !== record.deviceId || !receiptOnline || threadDeletionChecks.has(key)
       || threadDeletions.get(key)?.id !== record.id || threadDeleted(record.threadId, record.deviceId)) return;
   if (fromConnection && typeof threadDeletionPollTimers !== "undefined" && threadDeletionPollTimers.has(key)) return;
@@ -293,7 +293,7 @@ export async function checkThreadDeletion(record, { background = false, followPe
         || session?.device.id !== record.deviceId
         || background && !followPending && readMainSessionState().selectedId !== record.threadId) return;
     if (followPending) {
-      const followOnline = typeof isTransportConnected === "function" ? isTransportConnected() : connected;
+      const followOnline = typeof isTransportConnected === "function" ? isTransportConnected() : getConnected();
       if (!followOnline || session.readOnly) return;
       if (error.code !== 404 && attempt + 1 < PENDING_DELETION_POLL_DELAYS.length) {
         schedulePendingThreadDeletionCheck(record, attempt + 1);
@@ -322,7 +322,7 @@ function schedulePendingThreadDeletionCheck(record, attempt = 0) {
     if (typeof threadDeletionPollTimers !== "undefined" && threadDeletionPollTimers.get(key) === timer)
       threadDeletionPollTimers.delete(key);
     const current = threadDeletions.get(key);
-    const pollOnline = typeof isTransportConnected === "function" ? isTransportConnected() : connected;
+    const pollOnline = typeof isTransportConnected === "function" ? isTransportConnected() : getConnected();
     if (!session || session.readOnly || session.device.id !== record.deviceId || !pollOnline
         || threadDeleted(record.threadId, record.deviceId)
         || current?.id !== record.id || current.state !== "pending") return;

@@ -167,14 +167,17 @@ impl SessionBill {
         let Some(obj) = metrics.as_object_mut() else {
             return;
         };
-        obj.remove("_sessionBillingParts");
-        obj.remove("_sessionFeeBook");
+        obj.remove(elves_protocol_types::internal_keys::KEY_SESSION_BILLING_PARTS);
+        obj.remove(elves_protocol_types::internal_keys::KEY_SESSION_FEE_BOOK);
         obj.insert(
-            "_sessionBillingComplete".into(),
+            elves_protocol_types::internal_keys::KEY_SESSION_BILLING_COMPLETE.into(),
             json!(complete && !self.invalid),
         );
         if complete && !self.invalid {
-            obj.insert("_sessionFeeBook".into(), json!(self));
+            obj.insert(
+                elves_protocol_types::internal_keys::KEY_SESSION_FEE_BOOK.into(),
+                json!(self),
+            );
         }
     }
 }

@@ -3,7 +3,7 @@
 import { notice } from "../../ui/notice.js";
 import { updateComposer } from "../../core/actions.js";
 import { readMainSessionState } from "../../core/pane-registry.js";
-import { busy, connected, session, stopping } from "../../core/state.js";
+import { getBusy, getConnected, session, getStopping } from "../../core/state.js";
 import { recoveryStore } from "../../core/stores.js";
 import {
   drafts, goalDrafts, newDraftKey, recoveryScope, storeDraft, submittedDrafts
@@ -76,8 +76,8 @@ export function goalComposerReason({ submitting = false } = {}) {
   if (!readMainSessionState().creating && unfinishedGoal()) return isAntigravity()
     ? "当前轮次正在执行原生目标，请等待结束或先点击停止"
     : "此会话已有未完成目标，请通过上方目标栏编辑";
-  if (!connected) return "连接恢复后可创建目标";
-  if (busy || stopping) return "请等待当前提交完成";
+  if (!getConnected()) return "连接恢复后可创建目标";
+  if (getBusy() || getStopping()) return "请等待当前提交完成";
   if (pending) return "请先核对上次提交回执，勿重复创建目标";
   if (goalComposerRecoveries.get(readMainSessionState().selectedId)?.recoveryState === "unknown")
     return "目标设置结果未知，请先查回执或在本机核对";

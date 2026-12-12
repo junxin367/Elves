@@ -8,7 +8,7 @@ import { applyQueuedSendResult, reloadThread, scheduleMessages, updateComposer }
 import {
   getConversationPanesForThread, notifySidePanesCompactionChanged, readMainComposerState, readMainSessionState
 } from "../../core/pane-registry.js";
-import { connected, session } from "../../core/state.js";
+import { getConnected, session } from "../../core/state.js";
 import { randomId } from "../../core/util.js";
 import { api, operationErrorState, receiptResultState } from "../api.js";
 import { modelIdentityMatches } from "../composer/model-identity.js";
@@ -186,7 +186,7 @@ export function renderCompactionBanner(root, id, compaction, options = null) {
       : "";
   if (!message) return;
   const compactButtons = options?.compactButtons === true;
-  const targetOnline = typeof backendConnected === "function" ? backendConnected(id) : connected;
+  const targetOnline = typeof backendConnected === "function" ? backendConnected(id) : getConnected();
   const box = element("div", "pending-banner", message);
   if (!unavailable && compaction.receiptId && ["pending", "unknown"].includes(compaction.state)) {
     const check = createButton({
@@ -286,7 +286,7 @@ async function applyCompactionReceipt(id, receiptId, receipt) {
     if (current.state !== "running" && !current.nativeConfirmed)
       setCompactionState(id, { state: "idle", turnId: current.baselineTurnId, itemId: current.baselineItemId });
     syncUi();
-    if (session?.capabilities?.compactionItemEvents && connected && readMainSessionState().selectedId === id) {
+    if (session?.capabilities?.compactionItemEvents && getConnected() && readMainSessionState().selectedId === id) {
       // 入队只同步队列，不为一个队列标记重新下载历史；旧服务仍按原方式核对。
       applyQueuedSendResult(id, { ...receipt.result, queueSyncPending: true }, null);
       return;
@@ -304,7 +304,7 @@ async function applyCompactionReceipt(id, receiptId, receipt) {
   const seen = value => value?.state === "running" && value.liveItemId && value.liveItemId === value.itemId
     && (!expected || expected === "pending-manual-context-compaction" || expected === value.liveItemId);
   if (seen(latest)) return;
-  if (session?.capabilities?.compactionItemEvents && connected && readMainSessionState().selectedId === id
+  if (session?.capabilities?.compactionItemEvents && getConnected() && readMainSessionState().selectedId === id
       && ["pending", "running"].includes(latest.state)) {
     if (latest.startReadScheduled) return;
     latest.startReadScheduled = true;
@@ -314,7 +314,7 @@ async function applyCompactionReceipt(id, receiptId, receipt) {
       const value = compactions.get(id);
       if (value?.receiptId !== receiptId) return;
       delete value.startReadScheduled;
-      if (connected && selection === readMainSessionState().selectionVersion && !seen(value)) void refresh();
+      if (getConnected() && selection === readMainSessionState().selectionVersion && !seen(value)) void refresh();
     }, 3000);
     return;
   }
@@ -329,7 +329,7 @@ export function checkPendingCompactionReceipt(id) {
 }
 export async function resolveCompactionReceipt(id, { background = false } = {}) {
   const current = compactions.get(id);
-  const targetOnline = typeof backendConnected === "function" ? backendConnected(id) : connected;
+  const targetOnline = typeof backendConnected === "function" ? backendConnected(id) : getConnected();
   if (!current?.receiptId || !session || !targetOnline) return;
   if (current.deviceId && current.deviceId !== session.device.id) {
     notice("压缩回执属于旧设备授权。请在本机核对后人工解除锁定。", true);
@@ -359,7 +359,7 @@ export async function resolveCompactionReceipt(id, { background = false } = {}) 
   } finally { compactionReceiptChecks.delete(current.receiptId); }
 }
 async function recoverCompaction(id) {
-  if (!connected || readMainSessionState().selectedId !== id) return;
+  if (!getConnected() || readMainSessionState().selectedId !== id) return;
   const scope = privateInputScope(session);
   const owner = typeof captureReceiptOwner === "function" ? captureReceiptOwner({ threadId: id }) : null;
   try {
@@ -405,7 +405,7 @@ export function compactionModelChoice({
 // 统一会话面板压缩入口：完全接入 compaction.js 独立压缩状态机与 elves-compact-pending 持久化，
 // 支持主会话与侧边会话共用，回传 onAccepted 供面板按模型选择版本清理本地覆盖并同步 AGY 原生模型/深度。
 export async function compactContextForThread(id, targetThread, { choice = null, onAccepted = null } = {}) {
-  const targetOnline = typeof backendConnected === "function" ? backendConnected(targetThread || id) : connected;
+  const targetOnline = typeof backendConnected === "function" ? backendConnected(targetThread || id) : getConnected();
   if (!id || !targetThread || targetThread.id !== id || threadReadOnly(id) || !targetOnline || compactionLocked(id)) return;
   const scope = privateInputScope(session);
   if (!scope) return;

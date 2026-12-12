@@ -1,6 +1,5 @@
 import test, { afterEach } from "node:test";
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
 import { desktopImagePattern } from "../assets/harness/local-inputs.js";
 import { applyWorkspaceFileIcon } from "../assets/harness/ui/file-icons.js";
 import {
@@ -47,8 +46,508 @@ function keyframeStepMap(sheet, name, key) {
   return new Map(step.declarations.map(d => [d.prop, d.value]));
 }
 
-// 保留供后续静态源码正则契约断言读取，不用于 vm 执行。
-const source = await readFile(new URL("../assets/harness/session-tools.js", import.meta.url), "utf8");
+// 轻量运行时 DOM 节点工厂，供行为化模块测试共用（不依赖源码正则）。
+function makeBehaviorNode(tag = "div", className = "") {
+  const classes = new Set(String(className || "").split(/\s+/).filter(Boolean));
+  const attrs = new Map();
+  const styleProps = new Map();
+  const listeners = new Map();
+  const el = {
+    nodeType: 1,
+    tagName: String(tag || "div").toUpperCase(),
+    id: "",
+    type: "",
+    value: "",
+    href: "",
+    src: "",
+    alt: "",
+    title: "",
+    textContent: "",
+    innerHTML: "",
+    hidden: false,
+    inert: false,
+    disabled: false,
+    open: false,
+    checked: false,
+    readOnly: false,
+    isConnected: true,
+    tabIndex: 0,
+    scrollTop: 0,
+    scrollLeft: 0,
+    scrollHeight: 600,
+    clientWidth: 480,
+    clientHeight: 600,
+    offsetWidth: 480,
+    offsetHeight: 600,
+    dataset: {},
+    children: [],
+    parentElement: null,
+    get firstElementChild() { return el.children[0] || null; },
+    get childElementCount() { return el.children.length; },
+    get className() { return [...classes].join(" "); },
+    set className(v) {
+      classes.clear();
+      for (const c of String(v || "").split(/\s+/).filter(Boolean)) classes.add(c);
+    },
+    classList: {
+      add(...names) { names.forEach(n => { if (n) classes.add(n); }); },
+      remove(...names) { names.forEach(n => classes.delete(n)); },
+      contains: n => classes.has(n),
+      toggle(n, force) {
+        const next = force === undefined ? !classes.has(n) : !!force;
+        if (next) classes.add(n); else classes.delete(n);
+        return next;
+      },
+    },
+    style: new Proxy({}, {
+      get(target, prop) {
+        if (prop === "setProperty") return (k, v) => styleProps.set(k, String(v));
+        if (prop === "getPropertyValue") return k => styleProps.get(k) || "";
+        if (prop === "removeProperty") return k => styleProps.delete(k);
+        return target[prop] ?? "";
+      },
+      set(target, prop, v) { target[prop] = v; return true; },
+    }),
+    setAttribute(k, v) {
+      attrs.set(k, String(v));
+      if (k === "id") el.id = String(v);
+      if (k === "href") el.href = String(v);
+    },
+    getAttribute(k) {
+      if (attrs.has(k)) return attrs.get(k);
+      if (k === "href" && el.href) return el.href;
+      if (k === "src" && el.src) return el.src;
+      return null;
+    },
+    removeAttribute(k) {
+      attrs.delete(k);
+      if (k === "src") el.src = "";
+    },
+    hasAttribute(k) { return attrs.has(k); },
+    append(...items) {
+      for (const item of items) {
+        if (item && typeof item === "object") {
+          if (item.parentElement && item.parentElement !== el) {
+            item.parentElement.children = item.parentElement.children.filter(c => c !== item);
+          }
+          item.parentElement = el;
+          el.children.push(item);
+        }
+      }
+    },
+    prepend(...items) {
+      const objs = items.filter(x => x && typeof x === "object");
+      for (const item of objs) item.parentElement = el;
+      el.children.unshift(...objs);
+    },
+    insertBefore(item, ref) {
+      if (item && typeof item === "object") {
+        item.parentElement = el;
+        const idx = ref ? el.children.indexOf(ref) : -1;
+        if (idx >= 0) el.children.splice(idx, 0, item); else el.children.push(item);
+      }
+      return item;
+    },
+    removeChild(item) {
+      el.children = el.children.filter(c => c !== item);
+      if (item && typeof item === "object") item.parentElement = null;
+      return item;
+    },
+    replaceChildren(...items) {
+      for (const c of el.children) if (c && typeof c === "object") c.parentElement = null;
+      el.children = [];
+      el.append(...items);
+    },
+    replaceWith(...items) {
+      if (!el.parentElement) return;
+      const siblings = el.parentElement.children;
+      const idx = siblings.indexOf(el);
+      if (idx >= 0) {
+        const objs = items.filter(x => x && typeof x === "object");
+        objs.forEach(o => { o.parentElement = el.parentElement; });
+        siblings.splice(idx, 1, ...objs);
+      }
+      el.parentElement = null;
+    },
+    before(...items) {
+      if (!el.parentElement) return;
+      const siblings = el.parentElement.children;
+      const idx = siblings.indexOf(el);
+      if (idx >= 0) {
+        const objs = items.filter(x => x && typeof x === "object");
+        objs.forEach(o => { o.parentElement = el.parentElement; });
+        siblings.splice(idx, 0, ...objs);
+      }
+    },
+    after(...items) {
+      if (!el.parentElement) return;
+      const siblings = el.parentElement.children;
+      const idx = siblings.indexOf(el);
+      if (idx >= 0) {
+        const objs = items.filter(x => x && typeof x === "object");
+        objs.forEach(o => { o.parentElement = el.parentElement; });
+        siblings.splice(idx + 1, 0, ...objs);
+      }
+    },
+    remove() {
+      if (el.parentElement) {
+        el.parentElement.children = el.parentElement.children.filter(c => c !== el);
+        el.parentElement = null;
+      }
+      el.isConnected = false;
+    },
+    contains(target) {
+      if (!target) return false;
+      let cur = target;
+      while (cur) {
+        if (cur === el) return true;
+        cur = cur.parentElement;
+      }
+      return false;
+    },
+    matches(sel) {
+      return String(sel || "").split(",").map(s => s.trim()).filter(Boolean).some(part => {
+        const negations = [];
+        const base = part.replace(/:not\(([^)]+)\)/g, (_m, inner) => {
+          negations.push(inner.trim());
+          return "";
+        }).trim();
+        if (negations.some(neg => el.matches(neg))) return false;
+        if (!base) return true;
+        let rest = base;
+        const attrMatches = [...rest.matchAll(/\[([a-zA-Z0-9_-]+)\]/g)].map(m => m[1]);
+        rest = rest.replace(/\[[^\]]+\]/g, "");
+        for (const attr of attrMatches) {
+          if (attr === "hidden" && !el.hidden) return false;
+          else if (attr === "inert" && !el.inert) return false;
+          else if (attr === "open" && !el.open) return false;
+          else if (!["hidden", "inert", "open"].includes(attr) && !attrs.has(attr)) return false;
+        }
+        const classParts = [...rest.matchAll(/\.([a-zA-Z0-9_-]+)/g)].map(m => m[1]);
+        rest = rest.replace(/\.[a-zA-Z0-9_-]+/g, "");
+        for (const c of classParts) if (!classes.has(c)) return false;
+        const idMatch = rest.match(/#([a-zA-Z0-9_-]+)/);
+        if (idMatch) {
+          if (el.id !== idMatch[1]) return false;
+          rest = rest.replace(/#[a-zA-Z0-9_-]+/g, "");
+        }
+        if (rest && el.tagName !== rest.toUpperCase()) return false;
+        return true;
+      });
+    },
+    closest(sel) {
+      let cur = el;
+      while (cur) {
+        if (typeof cur.matches === "function" && cur.matches(sel)) return cur;
+        cur = cur.parentElement;
+      }
+      return null;
+    },
+    querySelector(sel) { return el.querySelectorAll(sel)[0] || null; },
+    querySelectorAll(sel) {
+      const out = [];
+      const walk = node => {
+        for (const child of node.children || []) {
+          if (child && typeof child === "object") {
+            if (typeof child.matches === "function" && child.matches(sel)) out.push(child);
+            walk(child);
+          }
+        }
+      };
+      walk(el);
+      return out;
+    },
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, new Set());
+      listeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) { listeners.get(type)?.delete(fn); },
+    dispatch(type, event = { preventDefault() {}, stopPropagation() {} }) {
+      for (const fn of [...(listeners.get(type) || [])]) fn(event);
+    },
+    click() {
+      const ev = { preventDefault() {}, stopPropagation() {} };
+      el.onclick?.(ev);
+      el.dispatch("click", ev);
+    },
+    focus() {},
+    blur() {},
+    showModal() { el.open = true; },
+    close() { if (!el.open) return; el.open = false; el.onclose?.(); el.dispatch("close"); },
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: el.clientWidth, height: el.clientHeight, right: el.clientWidth, bottom: el.clientHeight }),
+    getClientRects: () => [{ width: el.clientWidth, height: el.clientHeight }],
+    getAnimations: () => [],
+    listeners,
+  };
+  return el;
+}
+
+// 隔离加载真实 ui/icons.js，验证指定名称图标的实际渲染路径。
+async function renderRealIconMarkup(name) {
+  const loader = createHarnessModuleLoader({
+    globals: {
+      document: {
+        createElement: tag => makeBehaviorNode(tag),
+        createElementNS: (_ns, tag) => makeBehaviorNode(tag),
+      },
+    },
+  });
+  trackLoader(loader);
+  const { icon } = await loader.importModule("ui/icons.js");
+  const svg = icon(name);
+  return String(svg?.innerHTML || "");
+}
+
+// 隔离执行真实 features/shell.js::shell()，捕获主壳对 sessionTools、sessionMenu 与 syncSidebarLayout 的真实运行时接线。
+async function mountShellWiringProbe() {
+  const domBySelector = new Map();
+  const getSelNode = sel => {
+    if (!domBySelector.has(sel)) {
+      const node = makeBehaviorNode(sel.includes("button") ? "button" : "div");
+      if (sel.startsWith("#")) node.id = sel.slice(1);
+      else if (sel.startsWith(".")) node.classList.add(sel.slice(1));
+      domBySelector.set(sel, node);
+    }
+    return domBySelector.get(sel);
+  };
+  const videoPreviewCalls = [];
+  const prepareTunnelSentinel = function prepareRemoteTunnelAccessStub() {};
+  let sessionToolsOpts = null;
+  let sessionMenuOpts = null;
+  let capturedSyncSidebarLayout = null;
+  let mobileOverlayActive = false;
+  const mainPaneState = {
+    selectedId: "main-thread",
+    creating: false,
+    thread: { id: "main-thread", backend: "codex" },
+    threadReadFailed: false,
+  };
+  const docBody = makeBehaviorNode("body");
+  const doc = {
+    hidden: false,
+    body: docBody,
+    head: makeBehaviorNode("head"),
+    documentElement: makeBehaviorNode("html"),
+    activeElement: null,
+    createElement: tag => makeBehaviorNode(tag),
+    createElementNS: (_ns, tag) => makeBehaviorNode(tag),
+    createTextNode: text => ({ textContent: String(text ?? "") }),
+    getElementById: id => getSelNode(`#${id}`),
+    querySelector: sel => getSelNode(sel),
+    querySelectorAll: () => [],
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  const win = {
+    innerWidth: 1280,
+    innerHeight: 800,
+    matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+    getComputedStyle: () => ({ getPropertyValue: () => "" }),
+    requestAnimationFrame: () => 1,
+    cancelAnimationFrame() {},
+    addEventListener() {},
+    removeEventListener() {},
+    dispatchEvent() { return true; },
+  };
+  const loader = createHarnessModuleLoader({
+    mocks: {
+      "ui/dom.js": {
+        $: sel => getSelNode(sel),
+        element: (tag, cls, text = "") => Object.assign(makeBehaviorNode(tag, cls), { textContent: text }),
+        button: (text, label, onClick, cls) => {
+          const b = Object.assign(makeBehaviorNode("button", cls), { textContent: text });
+          if (label) b.setAttribute("aria-label", label);
+          if (onClick) b.onclick = onClick;
+          return b;
+        },
+      },
+      "attachments.js": {
+        LONG_PASTE_TEXT_THRESHOLD: 16 * 1024,
+        videoPreviewMarkup: () => "",
+        openVideoPreview: (...args) => { videoPreviewCalls.push(args); return { close() {} }; },
+        bindMediaPreviewDismiss: () => () => {},
+        bindMessageVideos() {},
+        closeActiveMediaPreviews() {},
+        fitMediaPreview: () => ({ resize() {}, update() {}, dispose() {} }),
+        mediaPreviewContainsPoint: () => false,
+        retryOriginalImage() {},
+        loadAttachmentThumbnail() {},
+        safeInlineImageSource: () => "",
+        setVideoPreviewObserver() {},
+        composerLocalInputsSupported: () => false,
+        attachmentsFromRemoteImages: () => [],
+        attachmentsFromQueuedMessage: async () => [],
+        renderQueuedMessageAttachments: () => makeBehaviorNode("div"),
+        renderMessageFileAttachment: () => makeBehaviorNode("div"),
+        createComposerAttachmentsController: () => ({}),
+      },
+      "channels.js": {
+        WORKSPACE_READ_ENDPOINTS: [],
+        WORKSPACE_READ_ENDPOINT_BY_PATH: new Map(),
+        measurementsExcludingOrigin: (_o, list) => list || [],
+        prepareRemoteTunnelAccess: prepareTunnelSentinel,
+        clearRemoteChannels() {},
+        remoteChannelRoutes: () => [],
+        setRemoteChannelMeasurements() {},
+        remoteMediaCandidates: p => [p],
+        remoteMediaUrl: s => s,
+        validateRemoteReceipt: () => true,
+        requestRemote: async () => ({}),
+        sendRemoteMessage: async () => ({}),
+        raceRemoteRead: async () => ({}),
+        activateRemoteChannels() {},
+        observeChannelConfiguration: () => () => {},
+        applyChannelConfiguration() {},
+        handleRemoteChannelEvent() {},
+        ChannelEventMerger: class {},
+        decodeWsBinaryJsonFrame: async () => null,
+        setReadOverWsBridge() {},
+        requestReadOverWs: async () => null,
+        createChannelEventStream: () => ({}),
+      },
+      "background-tasks.js": {
+        normalizeBackgroundTasks: () => [],
+        backgroundTaskCount: () => 0,
+        taskNoticeText: () => "",
+        visibleTaskTurn: () => false,
+        preserveBackgroundTaskSnapshot: t => t,
+        updateSessionMenuAria() {},
+        watchTaskList: () => ({ value: () => ({ supported: true, items: [], reason: "" }), dispose() {}, observe() {} }),
+      },
+      "features/main-navigation.js": {
+        mainNavigationItems: [],
+        isElvesClient: () => true,
+        showConversationPage: () => true,
+        disposeMainNavigation() {},
+        mountMainNavigation() {},
+      },
+      "features/session/open-in.js": {
+        clientOpenInContext: () => ({}),
+        applicationIcon: () => makeBehaviorNode("span"),
+        mountWorkspaceOpenIn: () => ({ dispose() {} }),
+        threadOpenInMenu: () => [],
+        fileOpenInMenu: () => [],
+        projectOpenInExplorer: async () => {},
+      },
+      "features/conversation/conversation-pane.js": {
+        createSessionPanel: () => {
+          const refMap = new Map([["messages", getSelNode("#messages")]]);
+          const refs = new Proxy({}, {
+            get(_t, prop) {
+              if (!refMap.has(prop)) refMap.set(prop, makeBehaviorNode("div"));
+              return refMap.get(prop);
+            },
+          });
+          return new Proxy({
+            id: "main",
+            mode: "main",
+            state: mainPaneState,
+            get threadId() { return mainPaneState.selectedId; },
+            get creating() { return mainPaneState.creating; },
+            composerScroll: null,
+            widthAnchor: { invalidate() {}, dispose() {} },
+            taskPlanScroll: { dispose() {} },
+            refs,
+            elements: { messages: getSelNode("#messages") },
+            dispose() {},
+            setThread(v) { mainPaneState.thread = v; },
+          }, {
+            get(target, prop) { return prop in target ? target[prop] : () => {}; },
+          });
+        },
+      },
+      "features/session/lazy-session-tools.js": {
+        mountLazySessionTools: opts => {
+          sessionToolsOpts = opts;
+          return {
+            hasMobileOverlay: () => mobileOverlayActive,
+            syncReaderBounds() {},
+            dispose() {},
+            updateContext() {},
+            open() {},
+            openSubagents() {},
+            openTask() {},
+            openTaskRecords() {},
+            updateThreadTitle() {},
+            updateThreadStatus() {},
+            updateSubagents() {},
+            closeThread() {},
+          };
+        },
+      },
+      "session-menu.js": {
+        mountSessionMenu: opts => {
+          sessionMenuOpts = opts;
+          return {
+            dispose() {},
+            close() {},
+            updateContext() {},
+            updateSideThreadState() {},
+            getSubagentsSnapshot: () => null,
+            canCreateSideThread: () => true,
+            isOpen: () => false,
+            isSuspended: () => false,
+          };
+        },
+      },
+    },
+    globals: {
+      document: doc,
+      window: win,
+      matchMedia: win.matchMedia,
+      getComputedStyle: win.getComputedStyle,
+      requestAnimationFrame: win.requestAnimationFrame,
+      cancelAnimationFrame: win.cancelAnimationFrame,
+      ResizeObserver: class { observe() {} disconnect() {} },
+      MutationObserver: class { observe() {} disconnect() {} },
+      localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+      sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+      location: { href: "http://127.0.0.1/", pathname: "/", hash: "" },
+      history: { state: {}, pushState() {}, replaceState() {}, back() {} },
+      CustomEvent: class { constructor(type, init) { this.type = type; this.detail = init?.detail; } },
+    },
+  });
+  trackLoader(loader);
+  const actionsMod = await loader.importModule("core/actions.js");
+  actionsMod.registerActions(Object.fromEntries(actionsMod.ACTION_NAMES.map(name => [name, async () => {}])));
+  const stateMod = await loader.importModule("core/state.js");
+  stateMod.setSession({
+    transport: "desktop",
+    readOnly: false,
+    device: { id: "dev-1", createdAtMs: 100 },
+    capabilities: { serviceSubagents: true, serviceSideThreads: true },
+  });
+  stateMod.setConnected(true);
+  const paneRegistryMod = await loader.importModule("core/pane-registry.js");
+  const shellStateMod = await loader.importModule("features/shell-state.js");
+  const origSetSync = shellStateMod.setSyncRelatedSidebarLayout;
+  const relatedStateMod = await loader.importModule("features/session/related-state.js");
+  const shellMod = await loader.importModule("features/shell.js");
+  shellMod.shell();
+  paneRegistryMod.registerMainConversationPane({
+    id: "main",
+    mode: "main",
+    state: mainPaneState,
+    refs: { composerInput: makeBehaviorNode("div") },
+    elements: { messages: getSelNode("#messages") },
+    dispose() {},
+    setThread(v) { mainPaneState.thread = v; },
+  });
+  capturedSyncSidebarLayout = shellStateMod.syncRelatedSidebarLayout;
+  assert.equal(typeof origSetSync, "function");
+  return {
+    sessionToolsOpts,
+    sessionMenuOpts,
+    syncSidebarLayout: capturedSyncSidebarLayout,
+    videoPreviewCalls,
+    prepareTunnelSentinel,
+    sidebarPanel: getSelNode("#session-sidebar"),
+    conversationEl: getSelNode(".conversation"),
+    mainPaneState,
+    relatedStateMod,
+    setMobileOverlay(active) { mobileOverlayActive = Boolean(active); },
+  };
+}
 
 async function harness({ desktop = true, android = false, createSideThread, openImagePreview, openVideoPreview,
   onSideThreadRead, onSideThreadState, onMobileOverlayChange, requestRemote: customRequestRemote, mobileScreenMocks = null } = {}) {
@@ -1125,7 +1624,7 @@ async function imagePreviewHarness({ onPaneNote } = {}) {
       "ui/media-menu.js": { bindImageContextMenu() {} },
       "ui/popup.js": { activePopup: null, closePopup() {} },
       "ui/image-zoom.js": { enableImagePreviewZoom: () => () => {} },
-      "core/state.js": { pageLeaving: false, session: {} },
+      "core/state.js": { getPageLeaving: () => false, session: {} },
       "core/pane-registry.js": {
         conversationPaneFromNode: onPaneNote ? () => ({ noteOpenedMediaPreview: onPaneNote }) : () => null,
         getMainConversationPane: () => null,
@@ -2201,7 +2700,7 @@ test("新标签页功能入口包在居中内容区中，样式限制卡片最�
 });
 
 test("标签页去除 hover 底色高亮，并支持右键菜单关闭其他、左侧、右侧和全部标签页", async () => {
-  const iconsSource = await readFile(new URL("../assets/harness/ui/icons.js", import.meta.url), "utf8");
+  const closeOthersSvg = await renderRealIconMarkup("closeOthers");
   const css = loadHarnessCss();
   assert.equal(
     css.hasAnyDeclaration(".workspace-reader-tab:hover", "background"),
@@ -2224,7 +2723,7 @@ test("标签页去除 hover 底色高亮，并支持右键菜单关闭其他、�
     "通用按钮 hover 底色规则须排除 .workspace-reader-tab-select 与 .workspace-reader-tab-close"
   );
   assert.equal(css.getDeclarationValue(".workspace-reader-tab:hover > .workspace-reader-tab-close", "visibility"), "visible");
-  assert.match(iconsSource, /closeOthers:\s*'<path /, "icons.js 应提供关闭其他标签页线性图标");
+  assert.match(closeOthersSvg, /<path /, "icons.js 应提供关闭其他标签页线性图标");
 
   const h = await harness();
   // 在另一个会话中也放一个标签，确认批量关闭只影响当前会话
@@ -2443,26 +2942,11 @@ test("任务记录列表项保持固定高度，超长或多行标题单行省�
 });
 
 test("文件页图片仅静态完整展示且禁止滚动，点击复用现有弹窗并在 PC 整屏展示，来源标签切换或关闭同步收起弹窗", async () => {
-  const [
-    filePreviewSrc,
-    sessionFilesSrc,
-    changesViewsSrc,
-    changesPagesSrc,
-    mediaStateSrc,
-    workspacePreviewSrc,
-  ] = await Promise.all([
-    readFile(new URL("../assets/harness/file-preview.js", import.meta.url), "utf8"),
-    readFile(new URL("../assets/harness/session-files.js", import.meta.url), "utf8"),
-    readFile(new URL("../assets/harness/session-tools/changes-views.js", import.meta.url), "utf8"),
-    readFile(new URL("../assets/harness/session-tools/changes-pages.js", import.meta.url), "utf8"),
-    readFile(new URL("../assets/harness/features/messages/media-state.js", import.meta.url), "utf8"),
-    readFile(new URL("../assets/harness/workspace-preview.js", import.meta.url), "utf8"),
-  ]);
-
-  // 1) mountPicture 行为验证：静态容器无滚轮缩放，支持 picture（/api/workspace/media/）与 image（安全 SVG），
+  // 1) mountPicture 行为验证：静态容器无滚轮缩放、不调用 enableImagePreviewZoom，支持 picture（/api/workspace/media/）与 image（安全 SVG），
   //    加载前禁止点击弹窗，加载后写入尺寸变量并可点击触发既有弹窗、右键保留复制，closePreview 仅关弹窗不卸载图片。
   const contextMenus = [], opened = [];
   let closedCount = 0;
+  let imageZoomCalls = 0;
   const makeNode = tagName => {
     const attrs = new Map(), props = new Map(), listeners = new Map();
     return {
@@ -2499,6 +2983,9 @@ test("文件页图片仅静态完整展示且禁止滚动，点击复用现有�
       "ui/icons.js": { icon: () => makeNode("span") },
       "ui/media-menu.js": {
         bindImageContextMenu: (trigger, image) => contextMenus.push({ trigger, image }),
+      },
+      "ui/image-zoom.js": {
+        enableImagePreviewZoom: () => { imageZoomCalls += 1; return () => {}; },
       },
     },
     globals: {
@@ -2574,16 +3061,310 @@ test("文件页图片仅静态完整展示且禁止滚动，点击复用现有�
     disposeZoom();
   }
 
-  // 3) 跨模块接线、滚动归零与 PC 弹窗整屏样式契约
-  assert.doesNotMatch(filePreviewSrc, /enableImagePreviewZoom/);
-  assert.match(sessionFilesSrc, /const isMediaContent = \["picture", "image", "media"\]\.includes\(value\?\.kind\);[\s\S]*if \(isMediaContent\) \{ body\.scrollTop = 0; body\.scrollLeft = 0; \}/);
-  assert.match(sessionFilesSrc, /!\["picture", "image", "media"\]\.includes\(contentResponse\?\.kind\)/);
-  assert.match(sessionFilesSrc, /setVisible\(value\)\s*\{\s*if\s*\(!value\)\s*\{[\s\S]*?releasePreview\?\.closePreview\?\.\(\);[\s\S]*?\}\s*\}/);
-  assert.match(changesViewsSrc, /const closeImagePreview = \(\) => \{ activeImagePreview\?\.close\?\.\(\); activeImagePreview = null; \};/);
-  assert.match(changesViewsSrc, /activeImagePreview = openImagePreview\?\.\(link, image\) \|\| null;/);
-  assert.match(changesPagesSrc, /setVisible\(value\)\s*\{[\s\S]*closeImagePreview\(\);[\s\S]*\}/);
-  assert.match(mediaStateSrc, /workspaceSource\s*=\s*\/\^\\\/api\\\/workspace\\\/media\\\/\[a-f0-9\]\{64\}\$\/u\.test\(source\)/);
-  assert.match(workspacePreviewSrc, /workspaceSource\s*=\s*\/\^\\\/api\\\/workspace\\\/media\\\/\[a-f0-9\]\{64\}\$\/u\.test\(raw\)/);
+  // 3) 跨模块行为接线、媒体滚动归零、切标签同步关弹窗与 /api/workspace/media/<64hex> 白名单行为验证
+  assert.equal(imageZoomCalls, 0, "文件页内图片渲染 mountPicture 不得调用 enableImagePreviewZoom");
+
+  // 3a) session-files.js：图片打开后强制归零滚动、setVisible(false) 同步收起弹窗但不卸载图片、切回可见不恢复媒体滚动
+  const validWorkspaceMedia = `/api/workspace/media/${"c".repeat(64)}`;
+  const filesWorkspace = makeBehaviorNode("div", "workspace");
+  let sfOpened = 0, sfClosed = 0;
+  const sfLoader = createHarnessModuleLoader({
+    mocks: {
+      "ui/button.js": {
+        createButton: ({ label, onClick }) => Object.assign(makeBehaviorNode("button"), { textContent: label, onclick: onClick }),
+        setButtonLabel() {},
+        setButtonLoading() {},
+      },
+      "ui/icons.js": { icon: () => makeBehaviorNode("span", "ui-icon") },
+      "ui/media-menu.js": { bindImageContextMenu() {} },
+      "ui/file-icons.js": { applyWorkspaceFileIcon() {} },
+    },
+    globals: {
+      document: {
+        createElement: tag => makeBehaviorNode(tag),
+        createElementNS: (_ns, tag) => makeBehaviorNode(tag),
+        createTextNode: text => ({ textContent: String(text ?? "") }),
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        addEventListener() {},
+        removeEventListener() {},
+      },
+      window: {
+        matchMedia: () => ({ matches: false }),
+        requestAnimationFrame: fn => { fn(); return 1; },
+        cancelAnimationFrame() {},
+        addEventListener() {},
+        removeEventListener() {},
+      },
+      matchMedia: () => ({ matches: false }),
+      requestAnimationFrame: fn => { fn(); return 1; },
+      cancelAnimationFrame() {},
+      fetch: async () => ({ status: 200 }),
+      history: { state: {}, pushState() {}, replaceState() {}, back() {} },
+      location: { href: "http://127.0.0.1/", hash: "" },
+    },
+  });
+  trackLoader(sfLoader);
+  const { mountSessionFiles } = await sfLoader.importModule("session-files.js");
+  const sfApi = mountSessionFiles({
+    workspace: filesWorkspace,
+    trigger: makeBehaviorNode("button"),
+    getContext: () => ({ deviceId: "dev-1", cacheScope: "s-1", threadId: "t-1", workspaceFilePreview: true, connected: true }),
+    beforeOpen() {},
+    onUnauthorized() {},
+    openImagePreview: () => { sfOpened += 1; return { close() { sfClosed += 1; } }; },
+    openVideoPreview: () => ({ close() {} }),
+    copyText: async () => {},
+    embedded: { id: "tab-img" },
+    request: async (_path, _opts, consume) => consume({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        ok: true,
+        kind: "picture",
+        mime: "image/png",
+        width: 1200,
+        height: 800,
+        localOriginal: true,
+        path: "docs/wide.png",
+        root: "/repo",
+        revision: "a".repeat(64),
+        truncated: false,
+        resource: validWorkspaceMedia,
+        size: 1024,
+        fileVersion: "b".repeat(64),
+      }),
+    }),
+  });
+  const sfBody = filesWorkspace.querySelector(".session-files-content");
+  assert.ok(sfBody, "嵌入式 session-files 应渲染 .session-files-content 容器");
+  sfBody.scrollTop = 128;
+  sfBody.scrollLeft = 44;
+  await sfApi.openFile("docs/wide.png", null, { recordHistory: false });
+  assert.equal(sfBody.scrollTop, 0, "打开媒体/图片文件后须强制将内容区 scrollTop 归零");
+  assert.equal(sfBody.scrollLeft, 0, "打开媒体/图片文件后须强制将内容区 scrollLeft 归零");
+  const sfImgTrigger = sfBody.querySelector(".file-image-trigger");
+  const sfImg = sfBody.querySelector(".file-image-preview");
+  assert.ok(sfImgTrigger && sfImg, "session-files 应经 mountPicture 渲染图片触发按钮与图片");
+  sfImg.naturalWidth = 1200;
+  sfImg.naturalHeight = 800;
+  sfImg.onload();
+  sfImgTrigger.dispatch("click");
+  assert.equal(sfOpened, 1, "加载完成后点击文件页图片应打开预览弹窗");
+  sfApi.setVisible(false);
+  assert.equal(sfClosed, 1, "来源文件标签隐藏 setVisible(false) 须同步关闭图片弹窗");
+  assert.equal(sfImg.src, validWorkspaceMedia, "隐藏文件标签仅关闭弹窗，不得卸载已加载图片");
+  sfBody.scrollTop = 0;
+  sfApi.setVisible(true);
+  assert.equal(sfBody.scrollTop, 0, "媒体文件切回可见时不得恢复历史滚动偏移");
+  sfApi.dispose();
+
+  // 3b) changes-views.js + changes-pages.js：变更页点击图片打开弹窗，setVisible(false) 时同步关闭弹窗
+  const cpWorkspace = makeBehaviorNode("div", "workspace");
+  let cpOpened = 0, cpClosed = 0;
+  const cpLoader = createHarnessModuleLoader({
+    mocks: {
+      "ui/button.js": {
+        createButton: ({ label, onClick }) => Object.assign(makeBehaviorNode("button"), { textContent: label, onclick: onClick }),
+        setButtonLabel() {},
+        setButtonLoading() {},
+      },
+      "ui/icons.js": { icon: () => makeBehaviorNode("span", "ui-icon") },
+      "ui/file-icons.js": { applyWorkspaceFileIcon() {} },
+    },
+    globals: {
+      document: {
+        hidden: false,
+        createElement: tag => makeBehaviorNode(tag),
+        createElementNS: (_ns, tag) => makeBehaviorNode(tag),
+        createTextNode: text => ({ textContent: String(text ?? "") }),
+        createDocumentFragment: () => makeBehaviorNode("fragment"),
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        addEventListener() {},
+        removeEventListener() {},
+      },
+      window: {
+        matchMedia: () => ({ matches: false }),
+        requestAnimationFrame: fn => { fn(); return 1; },
+        cancelAnimationFrame() {},
+        addEventListener() {},
+        removeEventListener() {},
+      },
+      matchMedia: () => ({ matches: false }),
+      requestAnimationFrame: fn => { fn(); return 1; },
+      cancelAnimationFrame() {},
+      MutationObserver: class { observe() {} disconnect() {} },
+      history: { state: {}, pushState() {}, replaceState() {}, back() {} },
+      location: { href: "http://127.0.0.1/", hash: "" },
+    },
+  });
+  trackLoader(cpLoader);
+  const { mountSessionToolPages } = await cpLoader.importModule("session-tools/changes-pages.js");
+  const imgFileEntry = { path: "assets/shot.png", section: "unstaged", status: "modified" };
+  const cpApi = mountSessionToolPages({
+    workspace: cpWorkspace,
+    trigger: makeBehaviorNode("button"),
+    getContext: () => ({ deviceId: "dev-1", cacheScope: "s-1", threadId: "t-1", connected: true, workspaceChangesLive: false }),
+    beforeOpen() {},
+    onUnauthorized() {},
+    openImagePreview: () => { cpOpened += 1; return { close() { cpClosed += 1; } }; },
+    openVideoPreview: () => ({ close() {} }),
+    copyText: async () => {},
+    embedded: { id: "tab-chg" },
+    request: async (path, _opts, consume) => consume({
+      ok: true,
+      status: 200,
+      json: async () => path === "/api/workspace/change"
+        ? {
+            ok: true,
+            kind: "image",
+            path: "assets/shot.png",
+            section: "unstaged",
+            root: "/repo",
+            revision: "a".repeat(64),
+            truncated: false,
+            before: { exists: false, size: 0 },
+            after: {
+              exists: true,
+              dataUrl: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+              mime: "image/png",
+              size: 128,
+            },
+          }
+        : {
+            ok: true,
+            root: "/repo",
+            revision: "a".repeat(64),
+            truncated: false,
+            files: [imgFileEntry],
+            counts: { staged: 0, unstaged: 1, untracked: 0 },
+          },
+    }),
+  });
+  cpApi.setVisible(true);
+  try {
+    const openedChange = await cpApi.openChange(imgFileEntry, { ok: true, root: "/repo", revision: "a".repeat(64), truncated: false, files: [imgFileEntry] });
+    const noticeText = cpWorkspace.querySelector(".session-tools-cache-note")?.textContent || "";
+    const diffImgLink = cpWorkspace.querySelector(".session-tools-image-link");
+    assert.ok(diffImgLink, `changes-views 应为图片变更渲染可点击预览链接 (opened=${openedChange}, notice=${noticeText})`);
+    diffImgLink.dispatch("click");
+    assert.equal(cpOpened, 1, "点击变更页图片应调用 openImagePreview 并保存句柄");
+    cpApi.setVisible(false);
+    assert.equal(cpClosed, 1, "变更页标签隐藏 setVisible(false) 须同步关闭图片弹窗");
+  } finally {
+    cpApi.dispose();
+  }
+
+  // 3c) media-state.js 与 workspace-preview.js：严格放行 /api/workspace/media/<64hex>，拒绝非法路径
+  const mediaBody = makeBehaviorNode("body");
+  const msLoader = createHarnessModuleLoader({
+    mocks: {
+      "ui/media-menu.js": { bindImageContextMenu() {} },
+      "ui/image-zoom.js": { enableImagePreviewZoom: () => () => {} },
+    },
+    globals: {
+      document: {
+        body: mediaBody,
+        head: makeBehaviorNode("head"),
+        documentElement: makeBehaviorNode("html"),
+        activeElement: null,
+        createElement: tag => makeBehaviorNode(tag),
+        createElementNS: (_ns, tag) => makeBehaviorNode(tag),
+        getElementById: () => null,
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        addEventListener() {},
+        removeEventListener() {},
+      },
+      window: {
+        innerWidth: 1280,
+        innerHeight: 800,
+        matchMedia: () => ({ matches: false }),
+        addEventListener() {},
+        removeEventListener() {},
+        dispatchEvent() { return true; },
+      },
+      CustomEvent: class { constructor(type, init) { this.type = type; this.detail = init?.detail; } },
+      ResizeObserver: class { observe() {} disconnect() {} },
+      history: { state: {}, pushState() {}, replaceState() {}, back() {} },
+      location: { href: "http://127.0.0.1/", hash: "" },
+      getComputedStyle: () => ({ paddingLeft: "0", paddingRight: "0", paddingTop: "0", paddingBottom: "0", gap: "0", getPropertyValue: () => "" }),
+    },
+  });
+  trackLoader(msLoader);
+  const { openImagePreview: realOpenImagePreview } = await msLoader.importModule("features/messages/media-state.js");
+  assert.equal(realOpenImagePreview(null, { originalImageSource: `/api/workspace/media/${"a".repeat(63)}`, alt: "bad" }), undefined, "非 64 位 hex 的 workspace 媒体路径应被拒绝");
+  assert.equal(realOpenImagePreview(null, { originalImageSource: `/api/workspace/media/${"z".repeat(64)}`, alt: "bad" }), undefined, "含非 hex 字符的 workspace 媒体路径应被拒绝");
+  const validDialogHandle = realOpenImagePreview(null, { originalImageSource: validWorkspaceMedia, alt: "ok.png" });
+  assert.ok(validDialogHandle && mediaBody.querySelector("#image-preview-dialog"), "media-state.js 应放行合法 64 位 hex 的 /api/workspace/media/ 图片");
+  validDialogHandle.close?.();
+
+  let wpMountedOpts = null;
+  const wpVideoCalls = [];
+  const wpBody = makeBehaviorNode("body");
+  const wpHost = makeBehaviorNode("div");
+  wpHost.id = "file-preview";
+  const wpLoader = createHarnessModuleLoader({
+    mocks: {
+      "channels.js": {
+        activateRemoteChannels() {},
+        clearRemoteChannels() {},
+        requestRemote: async (_path, _opts, consume) => consume({
+          ok: true,
+          status: 200,
+          json: async () => ({ transport: "desktop", device: { id: "dev-1", createdAtMs: 1 }, capabilities: { workspaceFilePreview: true } }),
+        }),
+      },
+      "attachments.js": {
+        safeInlineImageSource: () => "",
+        closeActiveMediaPreviews() {},
+        fitMediaPreview: () => ({ resize() {}, update() {}, dispose() {} }),
+        bindMediaPreviewDismiss: () => () => {},
+        mediaPreviewContainsPoint: () => false,
+        openVideoPreview: (...args) => { wpVideoCalls.push(args); return { close() {} }; },
+      },
+      "platform.js": { desktopWindowBridge: () => ({ openPreview() {} }) },
+      "ui/button.js": { createButton: () => makeBehaviorNode("button") },
+      "ui/icons.js": { icon: () => makeBehaviorNode("span") },
+      "ui/image-zoom.js": { enableImagePreviewZoom: () => () => {} },
+      "ui/media-menu.js": { bindImageContextMenu() {} },
+      "ui/text-context-menu.js": { installTextContextMenu() {} },
+      "session-tools.js": {
+        mountWorkspacePreview: opts => { wpMountedOpts = opts; return { dispose() {} }; },
+      },
+    },
+    globals: {
+      document: {
+        hidden: false,
+        title: "",
+        body: wpBody,
+        documentElement: makeBehaviorNode("html"),
+        createElement: tag => makeBehaviorNode(tag),
+        querySelector: sel => (sel === "#file-preview" ? wpHost : null),
+        querySelectorAll: () => [],
+        addEventListener() {},
+        removeEventListener() {},
+      },
+      window: { addEventListener() {}, removeEventListener() {} },
+      location: { pathname: "/file-preview.html", hash: "#kind=file&path=docs%2Fwide.png&threadId=t-1" },
+      localStorage: { getItem: () => null, setItem() {} },
+      getComputedStyle: () => ({ getPropertyValue: () => "" }),
+    },
+  });
+  trackLoader(wpLoader);
+  await wpLoader.importModule("workspace-preview.js");
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(wpMountedOpts, "独立预览页应动态装配 mountWorkspacePreview");
+  assert.equal(wpMountedOpts.openImagePreview(null, { originalImageSource: `/api/workspace/media/${"b".repeat(63)}`, alt: "bad" }), undefined);
+  const wpImgHandle = wpMountedOpts.openImagePreview(null, { originalImageSource: validWorkspaceMedia, alt: "ok.png" });
+  assert.ok(wpImgHandle && wpBody.querySelector("#image-preview-dialog"), "workspace-preview.js 应放行合法 64 位 hex 的 /api/workspace/media/ 图片");
+  wpImgHandle.close?.();
+  wpMountedOpts.openVideoPreview("trig", validWorkspaceMedia, `${validWorkspaceMedia}/poster`, "v.mp4", { position: 9 });
+  assert.equal(wpVideoCalls.length, 1, "workspace-preview.js 应将 openVideoPreview 透传至 attachments.js");
+  assert.deepEqual(wpVideoCalls[0][5], { position: 9 }, "workspace-preview.js 应透传第 5 参数 fileAccess");
+
   const css = loadHarnessCss();
   const mediaContentDecls = css.getDeclarations(".session-files-content.session-files-media-content", { media: null });
   assert.equal(mediaContentDecls.get("display"), "flex");
@@ -2609,24 +3390,6 @@ test("文件页图片仅静态完整展示且禁止滚动，点击复用现有�
 });
 
 test("文件页视频保留页内直接播放，禁用原生全屏并在点击全屏时复用视频弹窗组件同步进度", async () => {
-  const [
-    filePreviewSrc,
-    attachmentsSrc,
-    sessionFilesSrc,
-    changesPagesSrc,
-    shellSrc,
-    workspacePreviewSrc,
-    iconsSrc,
-  ] = await Promise.all([
-    readFile(new URL("../assets/harness/file-preview.js", import.meta.url), "utf8"),
-    readFile(new URL("../assets/harness/attachments.js", import.meta.url), "utf8"),
-    readFile(new URL("../assets/harness/session-files.js", import.meta.url), "utf8"),
-    readFile(new URL("../assets/harness/session-tools/changes-pages.js", import.meta.url), "utf8"),
-    readFile(new URL("../assets/harness/features/shell.js", import.meta.url), "utf8"),
-    readFile(new URL("../assets/harness/workspace-preview.js", import.meta.url), "utf8"),
-    readFile(new URL("../assets/harness/ui/icons.js", import.meta.url), "utf8"),
-  ]);
-
   const docListeners = new Map();
   let exitFullscreenCalls = 0, fullscreenElement = null;
   const makeNode = tagName => {
@@ -2858,17 +3621,237 @@ test("文件页视频保留页内直接播放，禁用原生全屏并在点击�
   assert.equal(audio.getAttribute("controlsList"), "nodownload noremoteplayback");
   disposeAudio();
 
-  // 4) 跨模块透传、图标与样式契约核对
-  assert.match(iconsSrc, /fullscreen:\s*'<path /);
-  assert.match(iconsSrc, /volume:\s*'<path /);
-  assert.match(iconsSrc, /volumeOff:\s*'<path /);
-  assert.match(attachmentsSrc, /fileAccess\?\.dimensions\?\.width > 0 && fileAccess\?\.dimensions\?\.height > 0/);
-  assert.match(attachmentsSrc, /fileAccess\.autoplay === false/);
-  assert.match(attachmentsSrc, /pendingSeek \?\? video\.currentTime/);
-  assert.match(shellSrc, /openVideoPreview:\s*\(trigger,\s*source,\s*poster,\s*name,\s*fileAccess\s*=\s*null\)\s*=>\s*openVideoPreview\(trigger,\s*source,\s*poster,\s*name,\s*prepareRemoteTunnelAccess,\s*fileAccess\)/);
-  assert.match(sessionFilesSrc, /mountFileMedia\(value,\s*body,\s*richView,\s*invalidatePreview,\s*openVideoPreview\)/);
-  assert.match(changesPagesSrc, /openImagePreview,\s*openVideoPreview,\s*copyText/);
-  assert.match(workspacePreviewSrc, /openVideoPreview:\s*\(trigger,\s*source,\s*poster,\s*name,\s*fileAccess\s*=\s*null\)/);
+  // 4) 跨模块行为透传、图标渲染与样式契约核对
+  for (const iconName of ["fullscreen", "volume", "volumeOff"]) {
+    assert.match(await renderRealIconMarkup(iconName), /<path /, `icons.js 应提供 ${iconName} 线性图标`);
+  }
+
+  // 4a) attachments.js::openVideoPreview：fileAccess.dimensions 布局尺寸、autoplay:false 不自动播放、未 loadedmetadata 即关闭时按 pendingSeek 回传进度
+  const attBody = makeBehaviorNode("body");
+  let attPlayCalls = 0;
+  let attStoppedAt = null;
+  let attClosedCount = 0;
+  let attVideoNode = null;
+  const attDoc = {
+    hidden: false,
+    body: attBody,
+    documentElement: makeBehaviorNode("html"),
+    activeElement: null,
+    createElement: tag => {
+      const n = makeBehaviorNode(tag);
+      if (tag === "video") {
+        n.paused = true;
+        n.readyState = 0;
+        n.currentTime = 0;
+        n.duration = 28;
+        n.pause = () => { n.paused = true; };
+        n.load = () => {};
+        n.play = async () => { attPlayCalls += 1; n.paused = false; };
+        attVideoNode = n;
+      }
+      return n;
+    },
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  const attLoader = createHarnessModuleLoader({
+    mocks: {
+      "ui/button.js": {
+        createButton: ({ label, onClick }) => Object.assign(makeBehaviorNode("button"), { textContent: label, onclick: onClick }),
+      },
+      "ui/icons.js": { icon: () => makeBehaviorNode("span", "ui-icon") },
+    },
+    globals: {
+      document: attDoc,
+      window: {
+        innerWidth: 1280,
+        innerHeight: 800,
+        visualViewport: { width: 1280, height: 800 },
+        matchMedia: () => ({ matches: false }),
+        getComputedStyle: () => ({ paddingLeft: "0", paddingRight: "0", paddingTop: "0", paddingBottom: "0", gap: "0", getPropertyValue: () => "" }),
+        addEventListener() {},
+        removeEventListener() {},
+      },
+      getComputedStyle: () => ({ paddingLeft: "0", paddingRight: "0", paddingTop: "0", paddingBottom: "0", gap: "0", getPropertyValue: () => "" }),
+      ResizeObserver: class { observe() {} disconnect() {} },
+      Image: class { constructor() { this._src = ""; } set src(v) { this._src = v; } get src() { return this._src; } removeAttribute() {} },
+      fetch: async () => ({ status: 200 }),
+    },
+  });
+  trackLoader(attLoader);
+  const { openVideoPreview: realOpenVideoPreview } = await attLoader.importModule("attachments.js");
+  const attDialogHandle = realOpenVideoPreview(
+    makeBehaviorNode("button"),
+    resource,
+    posterResource,
+    "demos/vertical.mp4",
+    () => {},
+    {
+      position: 21,
+      dimensions: { width: 1080, height: 1920 },
+      autoplay: false,
+      onStop: pos => { attStoppedAt = pos; },
+      onClose: () => { attClosedCount += 1; },
+    }
+  );
+  const attStage = attBody.querySelector(".video-preview-stage");
+  assert.ok(attVideoNode && attStage, "openVideoPreview 应创建视频元素与画面容器");
+  assert.equal(attPlayCalls, 0, "fileAccess.autoplay === false 时弹窗不得自动播放出声");
+  assert.ok(
+    Number.parseFloat(attStage.style.width) > 0
+      && Number.parseFloat(attStage.style.height) > Number.parseFloat(attStage.style.width),
+    "fileAccess.dimensions 传入 1080×1920 竖屏宽高时应按竖屏比例计算画面容器尺寸而非回落 16:9 横屏"
+  );
+  // 未触发 loadedmetadata（video.currentTime 仍为 0）即关闭：须回传 pendingSeek(21) 而非 0
+  attDialogHandle.close();
+  assert.equal(attStoppedAt, 21, "未完成 seek 前关闭弹窗须按 pendingSeek ?? video.currentTime 回传 21s");
+  assert.equal(attClosedCount, 1);
+
+  // 4b) session-files.js 透传 openVideoPreview 给 mountFileMedia
+  const videoFileOpenSpy = () => ({ close() {} });
+  let capturedFileMediaVideoOpener = null;
+  const sfVideoLoader = createHarnessModuleLoader({
+    mocks: {
+      "file-preview.js": {
+        validFileWindow: () => false,
+        renderTextWindow: () => () => {},
+        virtualSource: () => "",
+        validResource: () => true,
+        validFormat: () => false,
+        formatNav() {},
+        mountFileMedia: (_val, _body, _view, _inv, opener) => { capturedFileMediaVideoOpener = opener; return () => {}; },
+        mountPicture: () => () => {},
+        renderArchive() {},
+        renderUnavailableFile() {},
+        isSpreadsheetPreview: () => false,
+      },
+      "ui/button.js": {
+        createButton: ({ label, onClick }) => Object.assign(makeBehaviorNode("button"), { textContent: label, onclick: onClick }),
+        setButtonLabel() {},
+        setButtonLoading() {},
+      },
+      "ui/icons.js": { icon: () => makeBehaviorNode("span", "ui-icon") },
+      "ui/file-icons.js": { applyWorkspaceFileIcon() {} },
+    },
+    globals: {
+      document: {
+        createElement: tag => makeBehaviorNode(tag),
+        createElementNS: (_ns, tag) => makeBehaviorNode(tag),
+        createTextNode: text => ({ textContent: String(text ?? "") }),
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        addEventListener() {},
+        removeEventListener() {},
+      },
+      window: {
+        matchMedia: () => ({ matches: false }),
+        requestAnimationFrame: fn => { fn(); return 1; },
+        cancelAnimationFrame() {},
+        addEventListener() {},
+        removeEventListener() {},
+      },
+      matchMedia: () => ({ matches: false }),
+      requestAnimationFrame: fn => { fn(); return 1; },
+      cancelAnimationFrame() {},
+      history: { state: {}, pushState() {}, replaceState() {}, back() {} },
+      location: { href: "http://127.0.0.1/", hash: "" },
+    },
+  });
+  trackLoader(sfVideoLoader);
+  const { mountSessionFiles: mountVideoSessionFiles } = await sfVideoLoader.importModule("session-files.js");
+  const sfVideoApi = mountVideoSessionFiles({
+    workspace: makeBehaviorNode("div", "workspace"),
+    trigger: makeBehaviorNode("button"),
+    getContext: () => ({ deviceId: "dev-1", cacheScope: "s-1", threadId: "t-1", workspaceFilePreview: true, connected: true }),
+    beforeOpen() {},
+    onUnauthorized() {},
+    openImagePreview: () => null,
+    openVideoPreview: videoFileOpenSpy,
+    copyText: async () => {},
+    embedded: { id: "tab-vid" },
+    request: async (_path, _opts, consume) => consume({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        ok: true, kind: "media", mime: "video/mp4", path: "demos/v.mp4", root: "/repo",
+        revision: "a".repeat(64), truncated: false,
+        resource, poster: posterResource, fileVersion: "b".repeat(64),
+      }),
+    }),
+  });
+  await sfVideoApi.openFile("demos/v.mp4", null, { recordHistory: false });
+  assert.equal(capturedFileMediaVideoOpener, videoFileOpenSpy, "session-files.js 须将 openVideoPreview 原样透传给 mountFileMedia");
+  sfVideoApi.dispose();
+
+  // 4c) changes-pages.js 非嵌入态将 openImagePreview / openVideoPreview / copyText 透传给 mountSessionFiles
+  const imgSpy = () => null, vidSpy = () => null, copySpy = async () => {};
+  let capturedProjectFilesOpts = null;
+  const cpPassLoader = createHarnessModuleLoader({
+    mocks: {
+      "session-files.js": {
+        createWorkspaceBranch: () => makeBehaviorNode("span"),
+        setWorkspaceBranch() {},
+        displayWorkspacePath: p => p,
+        displayWorkspaceName: p => p,
+        createWorkspaceLocation: () => ({ node: makeBehaviorNode("div"), set() {} }),
+        mountPreviewControlsScroll: () => ({ dispose() {}, sync() {} }),
+        mountSessionFiles: opts => {
+          capturedProjectFilesOpts = opts;
+          return { updateContext() {}, close() {}, dispose() {}, open() {}, openFile() {} };
+        },
+      },
+      "ui/button.js": {
+        createButton: ({ label, onClick }) => Object.assign(makeBehaviorNode("button"), { textContent: label, onclick: onClick }),
+        setButtonLabel() {},
+        setButtonLoading() {},
+      },
+      "ui/icons.js": { icon: () => makeBehaviorNode("span", "ui-icon") },
+      "ui/file-icons.js": { applyWorkspaceFileIcon() {} },
+    },
+    globals: {
+      document: {
+        hidden: false,
+        createElement: tag => makeBehaviorNode(tag),
+        createElementNS: (_ns, tag) => makeBehaviorNode(tag),
+        createTextNode: text => ({ textContent: String(text ?? "") }),
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        addEventListener() {},
+        removeEventListener() {},
+      },
+      window: { matchMedia: () => ({ matches: false }), addEventListener() {}, removeEventListener() {} },
+      MutationObserver: class { observe() {} disconnect() {} },
+      history: { state: {}, pushState() {}, replaceState() {}, back() {} },
+      location: { href: "http://127.0.0.1/", hash: "" },
+    },
+  });
+  trackLoader(cpPassLoader);
+  const { mountSessionToolPages: mountPassPages } = await cpPassLoader.importModule("session-tools/changes-pages.js");
+  const passPagesApi = mountPassPages({
+    workspace: makeBehaviorNode("div", "workspace"),
+    trigger: makeBehaviorNode("button"),
+    getContext: () => ({ deviceId: "dev-1", cacheScope: "s-1", threadId: "t-1", connected: true }),
+    beforeOpen() {},
+    onUnauthorized() {},
+    openImagePreview: imgSpy,
+    openVideoPreview: vidSpy,
+    copyText: copySpy,
+  });
+  assert.equal(capturedProjectFilesOpts?.openImagePreview, imgSpy);
+  assert.equal(capturedProjectFilesOpts?.openVideoPreview, vidSpy);
+  assert.equal(capturedProjectFilesOpts?.copyText, copySpy);
+  passPagesApi.dispose();
+
+  // 4d) features/shell.js 主壳将 openVideoPreview 透传 prepareRemoteTunnelAccess 与 fileAccess 给 attachments.js
+  const shellProbe = await mountShellWiringProbe();
+  const sampleAccess = { position: 15, autoplay: true };
+  shellProbe.sessionToolsOpts.openVideoPreview("btn", resource, posterResource, "demos/vertical.mp4", sampleAccess);
+  assert.equal(shellProbe.videoPreviewCalls.length, 1);
+  assert.equal(shellProbe.videoPreviewCalls[0][4], shellProbe.prepareTunnelSentinel, "shell.js 须透传 prepareRemoteTunnelAccess");
+  assert.equal(shellProbe.videoPreviewCalls[0][5], sampleAccess, "shell.js 须透传 fileAccess");
+
   const css = loadHarnessCss();
   assert.equal(css.getDeclarationValue(".file-video-box", "position", { media: null }), "relative");
   const posterDecls = css.getDeclarations(".file-video-poster", { media: null });
@@ -2906,7 +3889,6 @@ test("文件页视频保留页内直接播放，禁用原生全屏并在点击�
 });
 
 test("文件音视频播放加载与失败提示采用脱离文档流浮层（方案 A），防本地秒开闪烁、暂停清理残留且不挤压画面", async () => {
-  const filePreviewSrc = await readFile(new URL("../assets/harness/file-preview.js", import.meta.url), "utf8");
   let nextTimerId = 1;
   const timers = new Map();
   let now = 0;
@@ -3157,7 +4139,6 @@ test("文件音视频播放加载与失败提示采用脱离文档流浮层（�
 });
 
 test("视频预览弹窗（#video-preview-dialog）复用方案 A 画面内浮层提示，防闪烁、切线文案保留、旧失败不覆写且不误关", async () => {
-  const attachmentsSrc = await readFile(new URL("../assets/harness/attachments.js", import.meta.url), "utf8");
   let nextTimerId = 1, now = 0;
   const timers = new Map();
   const fakeSetTimeout = (fn, delay = 0) => {
@@ -4428,38 +5409,295 @@ test("subagent-views.js：首读骨架、缓存秒开、执行中与已完成同
   assert.equal(workspace.children.length, 2);
 
   // 删除父会话时（含挂起停留在只读详情态），removeThreadContext 须立即销毁 mobileSubagents 并复位覆盖标记
-  assert.match(
-    source,
-    /if\s*\(mobileSubagents\s*&&\s*\(mobileSubagents\.parentThreadId\s*===\s*threadId\s*\|\|\s*affectedCurrent\)\)\s*\{\s*mobileSubagents\.dispose\(\);/s,
-    "removeThreadContext 须清理所属被删父会话的 mobileSubagents 整页"
-  );
-  const selectionSource = await readFile(new URL("../assets/harness/features/conversation/selection.js", import.meta.url), "utf8");
-  assert.match(
-    selectionSource,
-    /const relatedParentDeleted = !!\(currentRelatedView[\s\S]*?showWelcome\(\{\s*clearHash:\s*true\s*\}\)/,
-    "从子智能体/侧边整页返回已删父会话时须退出关联视图回到欢迎页，避免早退死锁"
-  );
-  // shell.js 的 syncSidebarLayout 在移动端列表整页覆盖期间须保持底层侧栏与主会话 inert；
-  // session-tools/changes-pages.js 的 mobile.hide() 在退出动画倒计时期间也须同步冲刷 finishPageExit。
-  const [shellSource, changesPagesSource] = await Promise.all([
-    readFile(new URL("../assets/harness/features/shell.js", import.meta.url), "utf8"),
-    readFile(new URL("../assets/harness/session-tools/changes-pages.js", import.meta.url), "utf8"),
-  ]);
-  assert.match(
-    shellSource,
-    /const mobileOverlay = typeof sessionTools !== "undefined" && sessionTools\?\.hasMobileOverlay\?\.\(\) === true;[\s\S]*?sidebarPanel\.inert = mobileOverlay \|\| !open;[\s\S]*?(?:\$\("\.conversation"\)\.inert = mobileOverlay \|\| \(compact && open\);|const conversationInert = mobileOverlay \|\| \(compact && open\);\s*\$\("\.conversation"\)\.inert = conversationInert;)/,
-    "syncSidebarLayout 在 mobileOverlay 期间须保持底层侧栏与主会话 inert"
-  );
-  assert.match(
-    changesPagesSource,
-    /hide\(\)\s*\{\s*projectFiles\?\.close\(\);[\s\S]*?hideChangesImmediate\(\{\s*restoreFocus:\s*false\s*\}\);/,
-    "mobile.hide() 须同步冲刷进行中的变更页退出动画"
-  );
-  assert.match(
-    changesPagesSource,
-    /function hideChangesImmediate\([\s\S]*?detailExitHandle\?\.flush\?\.\(\);\s*pageExitHandle\?\.flush\?\.\(\);\s*finishPageExit\(\);/,
-    "hideChangesImmediate() 须同步冲刷进行中的变更页与详情页退出句柄"
-  );
+  {
+    let toolsCtx = {
+      deviceId: "dev-1", cacheScope: "s-1", threadId: "parent-del",
+      connected: true, subagentsEnabled: true, relatedViewKind: "", relatedParentThreadId: "",
+    };
+    const toolsWs = makeBehaviorNode("div", "workspace");
+    const toolsConv = makeBehaviorNode("main", "conversation");
+    toolsWs.append(toolsConv);
+    let openSubResolve = null;
+    const toolsLoader = createHarnessModuleLoader({
+      mocks: {
+        "ui/button.js": {
+          createButton: ({ label, onClick, className }) => Object.assign(makeBehaviorNode("button", className), { textContent: label, onclick: onClick }),
+          setButtonLabel() {},
+          setButtonLoading() {},
+        },
+        "ui/icons.js": { icon: () => makeBehaviorNode("span", "ui-icon") },
+        "ui/file-icons.js": { applyWorkspaceFileIcon() {} },
+        "session-tools/changes-pages.js": {
+          mountSessionToolPages: () => ({
+            updateContext() {}, setVisible() {}, setConnection() {}, workspaceChanged() {},
+            open() {}, openFile() {}, openChange: async () => false, hide() {}, close() {}, dispose() {},
+            getCachedChanges: () => null,
+          }),
+        },
+      },
+      globals: {
+        document: {
+          hidden: false, activeElement: null,
+          createElement: tag => makeBehaviorNode(tag),
+          createElementNS: (_ns, tag) => makeBehaviorNode(tag),
+          createTextNode: text => ({ textContent: String(text ?? "") }),
+          querySelector: () => null, querySelectorAll: () => [],
+          addEventListener() {}, removeEventListener() {},
+        },
+        window: {
+          innerWidth: 390, innerHeight: 844,
+          matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+          addEventListener() {}, removeEventListener() {},
+        },
+        matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+        history: { state: {}, pushState(s) { this.state = s; }, replaceState(s) { this.state = s; }, back() {} },
+        location: { href: "http://127.0.0.1/#thread=parent-del", hash: "#thread=parent-del" },
+      },
+    });
+    trackLoader(toolsLoader);
+    const { mountSessionTools } = await toolsLoader.importModule("session-tools.js");
+    const toolsApi = mountSessionTools({
+      workspace: toolsWs,
+      trigger: makeBehaviorNode("button"),
+      getContext: () => ({ ...toolsCtx }),
+      readSubagents: async () => ({
+        ok: true, threadId: "parent-del",
+        subagents: [],
+        completedSubagents: [{ id: "sa-del-1", name: "子代理", status: "completed" }],
+        completedSubagentCount: 1, subagentsComplete: true,
+      }),
+      getCachedSubagents: () => ({
+        data: {
+          ok: true, threadId: "parent-del",
+          subagents: [],
+          completedSubagents: [{ id: "sa-del-1", name: "子代理", status: "completed" }],
+          completedSubagentCount: 1, subagentsComplete: true,
+        },
+        loadedAtMs: Date.now(),
+      }),
+      openSubagent: () => new Promise(r => { openSubResolve = r; }),
+      renderSubagentIcon: () => makeBehaviorNode("span", "subagent-icon"),
+    });
+    toolsApi.openSubagents();
+    const rowBtn = toolsWs.querySelectorAll("button").find(b => b.dataset?.subagentId === "sa-del-1");
+    assert.ok(rowBtn, "移动端子智能体列表应渲染子代理条目");
+    rowBtn.dispatch("click");
+    toolsCtx = { ...toolsCtx, threadId: "sa-del-1", relatedViewKind: "subagent", relatedParentThreadId: "parent-del" };
+    openSubResolve();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(toolsApi.hasSuspendedMobileSubagents("parent-del"), true, "进入详情后列表页应处于挂起态");
+    toolsApi.removeThreadContext("parent-del");
+    assert.equal(toolsApi.hasSuspendedMobileSubagents("parent-del"), false, "removeThreadContext 须立即销毁挂起的 mobileSubagents 整页");
+    assert.equal(toolsApi.hasMobileOverlay(), false, "removeThreadContext 须同步复位 mobileSubagentsOverlayActive 覆盖标记");
+    assert.equal(toolsWs.querySelector(".subagents-mobile-screen"), null, "销毁后列表中不得遗留移动端子智能体 DOM");
+    toolsApi.dispose();
+  }
+
+  // 从子智能体/侧边整页返回已删父会话时，selectThread 须退出关联视图并回欢迎页（clearHash: true），避免早退死锁
+  {
+    const rebindCalls = [];
+    const replacedUrls = [];
+    const delLoader = createHarnessModuleLoader({
+      mocks: {
+        "ui/dom.js": {
+          $: () => makeBehaviorNode("div"),
+          element: (tag, cls, text = "") => Object.assign(makeBehaviorNode(tag, cls), { textContent: text }),
+          button: (text, label, onClick, cls) => Object.assign(makeBehaviorNode("button", cls), { textContent: text, onclick: onClick }),
+        },
+        "features/sidebar/deletion.js": {
+          applyThreadDeletion() {},
+          applySidebarDeletionSnapshot() {},
+          deleteThread() {},
+          restorePendingThreadDeletions() {},
+        },
+      },
+      globals: {
+        document: {
+          hidden: false, body: makeBehaviorNode("body"), head: makeBehaviorNode("head"),
+          documentElement: makeBehaviorNode("html"), activeElement: null,
+          createElement: tag => makeBehaviorNode(tag),
+          createElementNS: (_ns, tag) => makeBehaviorNode(tag),
+          createTextNode: text => ({ textContent: String(text ?? "") }),
+          getElementById: () => null, querySelector: () => null, querySelectorAll: () => [],
+          addEventListener() {}, removeEventListener() {},
+        },
+        window: {
+          innerWidth: 390, innerHeight: 844,
+          matchMedia: () => ({ matches: true }),
+          addEventListener() {}, removeEventListener() {}, dispatchEvent() { return true; },
+        },
+        matchMedia: () => ({ matches: true }),
+        requestAnimationFrame: () => 1,
+        cancelAnimationFrame() {},
+        CustomEvent: class { constructor(type, init) { this.type = type; this.detail = init?.detail; } },
+        history: {
+          state: {},
+          pushState() {},
+          replaceState(_s, _t, url) { replacedUrls.push(String(url || "")); },
+          back() {},
+        },
+        location: { href: "http://127.0.0.1/#thread=sa-1", hash: "#thread=sa-1", origin: "http://127.0.0.1", pathname: "/", search: "" },
+        localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+        sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+      },
+    });
+    trackLoader(delLoader);
+    const delActions = await delLoader.importModule("core/actions.js");
+    delActions.registerActions(Object.fromEntries(delActions.ACTION_NAMES.map(name => [name, async () => {}])));
+    const delState = await delLoader.importModule("core/state.js");
+    const delSession = { readOnly: true, device: { id: "dev-1", createdAtMs: 1 }, capabilities: { serviceSubagents: true } };
+    delState.setSession(delSession);
+    delState.setConnected(true);
+    const delCap = await delLoader.importModule("features/session/capabilities.js");
+    const delPaneReg = await delLoader.importModule("core/pane-registry.js");
+    delPaneReg.registerMainConversationPane(new Proxy({
+      id: "main", mode: "main", disposed: false,
+      state: { threadId: "sa-1", creating: false, thread: { id: "sa-1" } },
+      refs: { goalArea: makeBehaviorNode("div"), messages: makeBehaviorNode("div"), prompt: makeBehaviorNode("div") },
+      rebind(arg) { rebindCalls.push(arg); },
+      dispose() {},
+    }, {
+      get(t, p) { return p in t ? t[p] : () => {}; },
+    }));
+    const delRelatedState = await delLoader.importModule("features/session/related-state.js");
+    delRelatedState.setRelatedSessionView({
+      scope: delCap.privateInputScope(delSession),
+      kind: "subagent", threadId: "sa-1", parentThreadId: "parent-deleted", openedFromThreadId: "parent-deleted",
+    });
+    const deletionState = await delLoader.importModule("features/sidebar/deletion-state.js");
+    deletionState.setThreadDeletion(deletionState.threadDeletionKey("parent-deleted", "dev-1"), {
+      id: "parent-deleted", deviceId: "dev-1", state: "deleted",
+    });
+    const selectionMod = await delLoader.importModule("features/conversation/selection.js");
+    await selectionMod.selectThread("parent-deleted");
+    assert.equal(delRelatedState.relatedSessionView, null, "从子智能体整页返回已删父会话时须退出关联视图");
+    assert.ok(rebindCalls.some(c => c?.threadId === null), "须调用 showWelcome 将主面板解绑回欢迎页");
+    assert.ok(replacedUrls.some(u => !u.includes("#thread=")), "showWelcome({ clearHash: true }) 须清理地址栏 #thread 路由");
+  }
+
+  // shell.js 的 syncSidebarLayout 在移动端列表整页覆盖期间须保持底层侧栏与主会话 inert
+  {
+    const probe = await mountShellWiringProbe();
+    probe.setMobileOverlay(true);
+    probe.syncSidebarLayout();
+    assert.equal(probe.sidebarPanel.inert, true, "mobileOverlay 期间底层侧栏必须 inert");
+    assert.equal(probe.conversationEl.inert, true, "mobileOverlay 期间底层主会话必须 inert");
+    probe.setMobileOverlay(false);
+    probe.syncSidebarLayout();
+    assert.equal(probe.conversationEl.inert, false, "mobileOverlay 解除后桌面态主会话应恢复可交互");
+  }
+
+  // session-tools/changes-pages.js 的 mobile.hide() 在退出动画倒计时期间须关闭 projectFiles 并同步冲刷进行中的变更页与详情页退出句柄
+  {
+    let projectFilesClosed = 0;
+    let exitFlushCalls = 0;
+    const activeHandles = [];
+    const hideWs = makeBehaviorNode("div", "workspace");
+    const hideLoader = createHarnessModuleLoader({
+      mocks: {
+        "ui/mobile-screen.js": {
+          clearMobileScreenRoutes: s => ({ ...(s || {}) }),
+          stripRelatedReturnToParent: s => ({ ...(s || {}) }),
+          acquireWorkspaceInertLock() {},
+          releaseWorkspaceInertLock() {},
+          cancelMobileScreenExit() {},
+          enterMobileScreen(screen) { screen.hidden = false; screen.inert = false; },
+          exitMobileScreen(screen, { animate = true, onFinish = null } = {}) {
+            if (!animate) {
+              screen.hidden = true; screen.inert = true;
+              const done = { active: false, flush() {}, cancel() {} };
+              onFinish?.(done);
+              return done;
+            }
+            const handle = {
+              active: true,
+              flush() {
+                if (!handle.active) return;
+                handle.active = false;
+                exitFlushCalls += 1;
+                screen.hidden = true; screen.inert = true;
+                onFinish?.(handle);
+              },
+              cancel() { handle.active = false; },
+            };
+            activeHandles.push(handle);
+            return handle;
+          },
+          hasTopModalOrPopup: () => false,
+          restoreMobileScreenFocus() {},
+          trapMobileScreenTabFocus() {},
+        },
+        "session-files.js": {
+          createWorkspaceBranch: () => makeBehaviorNode("span"),
+          setWorkspaceBranch() {},
+          displayWorkspacePath: p => p,
+          displayWorkspaceName: p => p,
+          createWorkspaceLocation: () => ({ element: makeBehaviorNode("div"), set() {} }),
+          mountPreviewControlsScroll: () => ({ dispose() {}, sync() {}, reset() {} }),
+          mountSessionFiles: () => ({
+            updateContext() {},
+            close() { projectFilesClosed += 1; },
+            dispose() {},
+            open() {},
+            openFile() {},
+          }),
+        },
+        "ui/button.js": {
+          createButton: ({ label, onClick, className }) => Object.assign(makeBehaviorNode("button", className), { textContent: label, onclick: onClick }),
+          setButtonLabel() {},
+          setButtonLoading() {},
+        },
+        "ui/icons.js": { icon: () => makeBehaviorNode("span", "ui-icon") },
+        "ui/file-icons.js": { applyWorkspaceFileIcon() {} },
+      },
+      globals: {
+        document: {
+          hidden: false, activeElement: null,
+          createElement: tag => makeBehaviorNode(tag),
+          createElementNS: (_ns, tag) => makeBehaviorNode(tag),
+          createTextNode: text => ({ textContent: String(text ?? "") }),
+          querySelector: () => null, querySelectorAll: () => [],
+          addEventListener() {}, removeEventListener() {},
+        },
+        window: {
+          matchMedia: () => ({ matches: true }),
+          addEventListener() {}, removeEventListener() {},
+        },
+        MutationObserver: class { observe() {} disconnect() {} },
+        history: { state: {}, pushState(s) { this.state = s; }, replaceState(s) { this.state = s; }, back() {} },
+        location: { href: "http://127.0.0.1/", hash: "" },
+      },
+    });
+    trackLoader(hideLoader);
+    const { mountSessionToolPages } = await hideLoader.importModule("session-tools/changes-pages.js");
+    const hideApi = mountSessionToolPages({
+      workspace: hideWs,
+      trigger: makeBehaviorNode("button"),
+      getContext: () => ({ deviceId: "dev-1", cacheScope: "s-1", threadId: "t-1", connected: true, workspaceChangesLive: false }),
+      beforeOpen() {},
+      onUnauthorized() {},
+      openImagePreview: () => null,
+      openVideoPreview: () => null,
+      copyText: async () => {},
+      request: async (_path, _opts, consume) => consume({
+        ok: true, status: 200,
+        json: async () => ({ ok: true, root: "/repo", revision: "a".repeat(64), truncated: false, files: [] }),
+      }),
+    });
+    try {
+      hideApi.open("changes");
+      // 触发异步退出动画（不推进定时器，保持退出句柄 active）
+      hideApi.close();
+      assert.ok(activeHandles.some(h => h.active), "返回变更页应产生进行中的异步退出句柄");
+      const closedBeforeHide = projectFilesClosed;
+      hideApi.hide();
+      assert.equal(projectFilesClosed, closedBeforeHide + 1, "mobile.hide() 须先关闭 projectFiles");
+      assert.ok(exitFlushCalls >= 1, "mobile.hide() -> hideChangesImmediate() 须同步冲刷进行中的退出句柄");
+      assert.equal(hideWs.querySelector("#session-tools-screen").hidden, true, "冲刷后变更页须立即隐藏归位");
+    } finally {
+      hideApi.dispose();
+    }
+  }
 });
 
 test("方案 B 样式契约：主会话未开标签保留整窗 50vw 居中，开右侧标签改为主会话列内对称居中且支持拖宽收窄", async () => {
@@ -4669,17 +5907,6 @@ test("UI-007/UI-008 模块级行为回归：后台任务/子智能体覆盖隔�
   releaseTaskLoader();
 
   // 2) capabilities.js subagentsEnabled(id)：显式传跨后端 id 时严格按目标后端与同授权能力缓存判定
-  const [sessionMenuSrc, selectionSrc, pageLifecycleSrc, relatedSrc, shellSrc, historySrc, threadDisplaySrc, globalInputSrc, quotesToolbarSrc] = await Promise.all([
-    readFile(new URL("../assets/harness/session-menu.js", import.meta.url), "utf8"),
-    readFile(new URL("../assets/harness/features/conversation/selection.js", import.meta.url), "utf8"),
-    readFile(new URL("../assets/harness/features/session/page-lifecycle.js", import.meta.url), "utf8"),
-    readFile(new URL("../assets/harness/features/session/related.js", import.meta.url), "utf8"),
-    readFile(new URL("../assets/harness/features/shell.js", import.meta.url), "utf8"),
-    readFile(new URL("../assets/harness/features/conversation/history.js", import.meta.url), "utf8"),
-    readFile(new URL("../assets/harness/features/session/thread-display.js", import.meta.url), "utf8"),
-    readFile(new URL("../assets/harness/features/global-input.js", import.meta.url), "utf8"),
-    readFile(new URL("../assets/harness/features/quotes/toolbar.js", import.meta.url), "utf8").catch(() => null),
-  ]);
   const capState = { selectedId: "codex-main", creating: false, thread: { id: "codex-main", backend: "codex" } };
   const capCache = new Map();
   const capSession = { device: { id: "dev-1", createdAtMs: 100 }, capabilities: { serviceSubagents: true, serviceSideThreads: true } };
@@ -4691,9 +5918,9 @@ test("UI-007/UI-008 模块级行为回归：后台任务/子智能体覆盖隔�
         readMainSessionState: () => capState,
       },
       "core/state.js": {
-        connected: true,
+        getConnected: () => true,
         session: capSession,
-        transportConnected: true,
+        getTransportConnected: () => true,
       },
       "features/composer/creation-state.js": { creationBackend: "codex" },
       "features/session/related-state.js": {
@@ -4904,38 +6131,593 @@ test("UI-007/UI-008 模块级行为回归：后台任务/子智能体覆盖隔�
   assert.equal(subConv.inert, false, "桌面态 canResume=false 返回时不得瞬时锁定底层对话区");
   assert.equal(subWorkspace.children.length, 1, "桌面态 canResume=false 返回时应直接销毁移动端列表页");
 
-  // 5) 关键全链路协同顺序与防回流契约（仅保留架构顺序不变量）
-  const idxSetView = selectionSrc.indexOf("setRelatedSessionView(nextRelatedView);");
-  const idxSyncLayout = selectionSrc.indexOf("syncRelatedSessionLayout();", idxSetView);
-  const idxUpdateTools = selectionSrc.indexOf("sessionTools?.updateContext();", idxSyncLayout);
-  const idxEarlyHash = selectionSrc.indexOf("if (!exitTransition) syncThreadHash(id, { replace: replaceHistory });", idxUpdateTools);
-  const idxSetConn = selectionSrc.indexOf("setConnection(backendAvailable()", idxSetView);
-  assert.ok(idxSetView > 0 && idxSyncLayout > idxSetView && idxUpdateTools > idxSyncLayout && idxEarlyHash > idxUpdateTools && idxSetConn > idxEarlyHash,
-    "UI-007/UI-008：selectThread 必须先落位 relatedSessionView、同步覆盖布局、更新 sessionTools 并同步写入历史路由，再调用 setConnection");
-  assert.match(pageLifecycleSrc, /sessionTools\?\.preparePopState\?\.\(event\);[\s\S]*?selectThread\(/,
-    "UI-008：page-lifecycle.js 的 popstate 必须在 selectThread 前先驱动 sessionTools.preparePopState(event)");
-  assert.match(globalInputSrc, /\.session-tools-screen\.session-tools-visible:not\(\[inert\]\):not\(\.subagents-mobile-suspended\)/,
-    "挂起垫底中的移动端子智能体列表不得拦截详情页原生返回键");
-  if (quotesToolbarSrc != null) {
-    assert.match(quotesToolbarSrc, /\.session-tools-screen:not\(\[hidden\]\):not\(\[inert\]\):not\(\.subagents-mobile-suspended\)/,
-      "挂起垫底中的移动端子智能体列表不得误触发移动端全屏引用返回条");
+  // 5) 关键全链路协同顺序与防回流行为回归（全部走真实 ESM 模块执行，零源码正则）
+
+  // 5a) selection.js：selectThread 必须先落位 relatedSessionView、同步覆盖布局、更新 sessionTools、写入历史路由，再调 setConnection
+  {
+    const order = [];
+    const selNodes = new Map();
+    const getNode = sel => {
+      if (!selNodes.has(sel)) selNodes.set(sel, makeBehaviorNode("div"));
+      return selNodes.get(sel);
+    };
+    const selHistory = {
+      state: {},
+      pushState(s, _t, url) {
+        this.state = s;
+        if (String(url || "").includes("#thread=sub-order")) order.push("syncThreadHash");
+      },
+      replaceState(s, _t, url) {
+        this.state = s;
+        if (String(url || "").includes("#thread=sub-order")) order.push("syncThreadHash");
+      },
+      back() {},
+    };
+    const selLoader = createHarnessModuleLoader({
+      mocks: {
+        "ui/dom.js": {
+          $: sel => getNode(sel),
+          element: (tag, cls, text = "") => Object.assign(makeBehaviorNode(tag, cls), { textContent: text }),
+          button: (text, label, onClick, cls) => Object.assign(makeBehaviorNode("button", cls), { textContent: text, onclick: onClick }),
+        },
+      },
+      globals: {
+        document: {
+          hidden: false, body: makeBehaviorNode("body"), head: makeBehaviorNode("head"),
+          documentElement: makeBehaviorNode("html"), activeElement: null,
+          createElement: tag => makeBehaviorNode(tag),
+          createElementNS: (_ns, tag) => makeBehaviorNode(tag),
+          createTextNode: text => ({ textContent: String(text ?? "") }),
+          getElementById: () => null, querySelector: sel => getNode(sel), querySelectorAll: () => [],
+          addEventListener() {}, removeEventListener() {},
+        },
+        window: {
+          innerWidth: 390, innerHeight: 844,
+          matchMedia: () => ({ matches: true }),
+          addEventListener() {}, removeEventListener() {}, dispatchEvent() { return true; },
+        },
+        matchMedia: () => ({ matches: true }),
+        requestAnimationFrame: () => 1,
+        cancelAnimationFrame() {},
+        EventSource: { OPEN: 1 },
+        CustomEvent: class { constructor(type, init) { this.type = type; this.detail = init?.detail; } },
+        history: selHistory,
+        location: { href: "http://127.0.0.1/#thread=parent-order", hash: "#thread=parent-order", origin: "http://127.0.0.1", pathname: "/", search: "" },
+        localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+        sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+      },
+    });
+    trackLoader(selLoader);
+    const selActions = await selLoader.importModule("core/actions.js");
+    selActions.registerActions(Object.fromEntries(selActions.ACTION_NAMES.map(name => [name, async () => {}])));
+    selActions.registerActions({
+      updateComposer: () => { order.push("setConnection"); },
+    });
+    const selState = await selLoader.importModule("core/state.js");
+    const selSession = { device: { id: "dev-1", createdAtMs: 1 }, capabilities: { serviceSubagents: true } };
+    selState.setSession(selSession);
+    selState.setConnected(true);
+    const selCap = await selLoader.importModule("features/session/capabilities.js");
+    const selPaneReg = await selLoader.importModule("core/pane-registry.js");
+    const paneState = {
+      threadId: "parent-order", creating: false, thread: { id: "parent-order", backend: "codex" },
+      bindingToken: "tok-1", bindingEpoch: 1, historyInitialized: true, historyLoading: false,
+      turns: new Map(),
+    };
+    const mainPaneMock = new Proxy({
+      id: "main", mode: "main", disposed: false, state: paneState,
+      get threadId() { return paneState.threadId; },
+      refs: {
+        messages: makeBehaviorNode("div"),
+        composerArea: makeBehaviorNode("div"),
+        prompt: makeBehaviorNode("div"),
+        goalArea: makeBehaviorNode("div"),
+      },
+      rebind({ threadId }) {
+        paneState.threadId = threadId;
+        paneState.bindingEpoch += 1;
+        return { bindingEpoch: paneState.bindingEpoch, bindingToken: "tok-2", threadId };
+      },
+      reloadThread: async () => ({}),
+      loadThreadAndHistory: async () => {},
+      dispose() {},
+    }, {
+      get(t, p) { return p in t ? t[p] : () => {}; },
+    });
+    selPaneReg.registerMainConversationPane(mainPaneMock);
+    const selRelatedState = await selLoader.importModule("features/session/related-state.js");
+    const selShellState = await selLoader.importModule("features/shell-state.js");
+    selShellState.setSyncRelatedSidebarLayout(() => {
+      assert.equal(selRelatedState.relatedSessionView?.threadId, "sub-order", "同步覆盖布局时 relatedSessionView 必须已先落位");
+      order.push("syncRelatedSessionLayout");
+    });
+    selShellState.setSessionTools({
+      updateContext() { order.push("sessionTools.updateContext"); },
+      hideMobileOverlays() {},
+    });
+    const selMod = await selLoader.importModule("features/conversation/selection.js");
+    await selMod.selectThread("sub-order", {
+      relatedView: {
+        scope: selCap.privateInputScope(selSession),
+        kind: "subagent", threadId: "sub-order", parentThreadId: "parent-order", openedFromThreadId: "parent-order",
+      },
+    });
+    const iLayout = order.indexOf("syncRelatedSessionLayout");
+    const iTools = order.indexOf("sessionTools.updateContext");
+    const iHash = order.indexOf("syncThreadHash");
+    const iConn = order.indexOf("setConnection");
+    assert.ok(iLayout >= 0 && iTools > iLayout && iHash > iTools && iConn > iHash,
+      `UI-007/UI-008：selectThread 调用序须满足 setRelatedSessionView->syncRelatedSessionLayout->sessionTools.updateContext->syncThreadHash->setConnection，实际序：${order.join(" -> ")}`);
   }
-  assert.match(sessionMenuSrc, /\.session-tools-screen:not\(\[hidden\]\):not\(\[inert\]\):not\(\.subagents-mobile-suspended\)/,
-    "会话菜单外部点击守卫应与挂起垫底态保持一致");
-  assert.match(shellSrc, /const parentThreadId = relatedSessionView\s*\?\s*relatedSessionView\.openedFromThreadId \|\| relatedSessionView\.parentThreadId : null;/,
-    "UI-007：sessionMenu.getContext 须同时为 subagent 与 side 关联视图保留父会话 threadId");
-  assert.match(historySrc, /onThreadReadError[\s\S]*?sessionTools\?\.updateContext\?\.\(\);\s*sessionMenu\?\.updateContext\?\.\(\);/,
-    "onThreadReadError 须同步通知 sessionMenu 退出 subagentsPending 状态");
-  assert.match(threadDisplaySrc, /else if \(value\.capabilities && typeof value\.capabilities === "object"\) \{[\s\S]*?threadSubagentCapabilities\.delete\(key\);/,
-    "capabilities 对象不再包含布尔 subagents 时须清除旧能力缓存");
-  assert.match(relatedSrc, /resetRelatedSessions\(\{\s*disposeMenu:\s*false,\s*threadId:\s*id\s*\}\);[\s\S]*?sessionTools\?\.removeThreadContext\?\.\(id\);[\s\S]*?showWelcome\(\{\s*startNew:\s*false,\s*clearHash:\s*true\s*\}\);[\s\S]*?sessionMenu\?\.removeThread\?\.\(id\);/,
-    "缺失主会话退回欢迎页须定点清理、释放 sessionTools 上下文，且在 showWelcome 之后再 removeThread 避免复活");
-  assert.match(relatedSrc, /const hasNestedToolRoute = Boolean\([\s\S]*?elvesFiles[\s\S]*?elvesTools[\s\S]*?elvesTaskView[\s\S]*?\);[\s\S]*?if \(!hasNestedToolRoute && historyView\?\.owner === relatedNavigationOwner/,
-    "returnToParentSession 检测到 H3 工具覆盖路由时必须直返父会话，防止 relatedBackPending 永久死锁");
+
+  // 5b) page-lifecycle.js：popstate 必须在 selectThread 前先驱动 sessionTools.preparePopState(event)
+  {
+    const order = [];
+    const plWinListeners = new Map();
+    const plLocation = { href: "http://127.0.0.1/#thread=t-pop-next", hash: "#thread=t-pop-next" };
+    const plLoader = createHarnessModuleLoader({
+      mocks: {
+        "ui/dom.js": {
+          $: () => makeBehaviorNode("div"),
+          element: (tag, cls, text = "") => Object.assign(makeBehaviorNode(tag, cls), { textContent: text }),
+          button: (text, label, onClick, cls) => Object.assign(makeBehaviorNode("button", cls), { textContent: text, onclick: onClick }),
+        },
+      },
+      globals: {
+        document: {
+          hidden: false, body: makeBehaviorNode("body"), head: makeBehaviorNode("head"),
+          documentElement: makeBehaviorNode("html"), activeElement: null,
+          createElement: tag => makeBehaviorNode(tag),
+          createElementNS: (_ns, tag) => makeBehaviorNode(tag),
+          createTextNode: text => ({ textContent: String(text ?? "") }),
+          getElementById: () => null, querySelector: () => null, querySelectorAll: () => [],
+          addEventListener() {}, removeEventListener() {},
+        },
+        window: {
+          innerWidth: 390, innerHeight: 844,
+          matchMedia: () => ({ matches: true }),
+          addEventListener(type, fn) {
+            if (!plWinListeners.has(type)) plWinListeners.set(type, []);
+            plWinListeners.get(type).push(fn);
+          },
+          removeEventListener() {},
+          dispatchEvent() { return true; },
+        },
+        CustomEvent: class { constructor(type, init) { this.type = type; this.detail = init?.detail; } },
+        history: { state: {}, pushState() {}, replaceState() {}, back() {} },
+        location: plLocation,
+        localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+        sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+      },
+    });
+    trackLoader(plLoader);
+    const plActions = await plLoader.importModule("core/actions.js");
+    plActions.registerActions(Object.fromEntries(plActions.ACTION_NAMES.map(name => [name, async () => {}])));
+    plActions.registerActions({ selectThread: async id => { order.push(`selectThread:${id}`); } });
+    const plState = await plLoader.importModule("core/state.js");
+    plState.setSession({ device: { id: "dev-1", createdAtMs: 1 }, capabilities: {} });
+    const plPaneReg = await plLoader.importModule("core/pane-registry.js");
+    plPaneReg.registerMainConversationPane({ id: "main", mode: "main", state: { threadId: "t-old", creating: false }, refs: {}, dispose() {} });
+    const plShellState = await plLoader.importModule("features/shell-state.js");
+    plShellState.setSessionTools({ preparePopState: ev => { order.push(`preparePopState:${ev.tag}`); } });
+    const plMod = await plLoader.importModule("features/session/page-lifecycle.js");
+    plMod.installPageLifecycle();
+    for (const fn of plWinListeners.get("popstate") || []) fn({ tag: "ev-1", state: {} });
+    assert.deepEqual(order.slice(0, 2), ["preparePopState:ev-1", "selectThread:t-pop-next"],
+      "UI-008：page-lifecycle.js 的 popstate 必须在 selectThread 前先驱动 sessionTools.preparePopState(event)");
+  }
+
+  // 5c) global-input.js：挂起垫底中的移动端子智能体列表不得拦截详情页原生返回键，非挂起可见工具屏须拦截
+  {
+    let returnCalls = 0;
+    const giWinListeners = new Map();
+    const giRoot = makeBehaviorNode("body");
+    const screenNode = makeBehaviorNode("section", "session-tools-screen session-tools-visible subagents-mobile-suspended");
+    giRoot.append(screenNode);
+    const giLoader = createHarnessModuleLoader({
+      mocks: {
+        "ui/dom.js": {
+          $: () => makeBehaviorNode("div"),
+          element: (tag, cls, text = "") => Object.assign(makeBehaviorNode(tag, cls), { textContent: text }),
+          button: (text, label, onClick, cls) => Object.assign(makeBehaviorNode("button", cls), { textContent: text, onclick: onClick }),
+        },
+      },
+      globals: {
+        document: {
+          hidden: false, body: giRoot, head: makeBehaviorNode("head"),
+          documentElement: makeBehaviorNode("html"), activeElement: null,
+          createElement: tag => makeBehaviorNode(tag),
+          createElementNS: (_ns, tag) => makeBehaviorNode(tag),
+          createTextNode: text => ({ textContent: String(text ?? "") }),
+          getElementById: () => null,
+          querySelector: sel => giRoot.querySelector(sel),
+          querySelectorAll: sel => giRoot.querySelectorAll(sel),
+          addEventListener() {}, removeEventListener() {},
+        },
+        window: {
+          innerWidth: 390, innerHeight: 844,
+          matchMedia: () => ({ matches: true }),
+          addEventListener(type, fn) {
+            if (!giWinListeners.has(type)) giWinListeners.set(type, []);
+            giWinListeners.get(type).push(fn);
+          },
+          removeEventListener() {},
+          dispatchEvent() { return true; },
+        },
+        matchMedia: () => ({ matches: true }),
+        requestAnimationFrame: () => 1,
+        cancelAnimationFrame() {},
+        CustomEvent: class { constructor(type, init) { this.type = type; this.detail = init?.detail; } },
+        history: { state: {}, pushState() {}, replaceState() {}, back() {} },
+        location: { href: "http://127.0.0.1/#thread=sub-1", hash: "#thread=sub-1", origin: "http://127.0.0.1", pathname: "/", search: "" },
+        localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+        sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+      },
+    });
+    trackLoader(giLoader);
+    const giActions = await giLoader.importModule("core/actions.js");
+    giActions.registerActions(Object.fromEntries(giActions.ACTION_NAMES.map(name => [name, async () => {}])));
+    giActions.registerActions({ selectThread: async id => { if (id === "parent-1") returnCalls += 1; } });
+    const giState = await giLoader.importModule("core/state.js");
+    const giSession = { device: { id: "dev-1", createdAtMs: 1 }, capabilities: {} };
+    giState.setSession(giSession);
+    const giCap = await giLoader.importModule("features/session/capabilities.js");
+    const giPaneReg = await giLoader.importModule("core/pane-registry.js");
+    giPaneReg.registerMainConversationPane({ id: "main", mode: "main", disposed: false, state: { threadId: "sub-1", creating: false }, refs: {}, dispose() {} });
+    const giRelatedState = await giLoader.importModule("features/session/related-state.js");
+    giRelatedState.setRelatedSessionView({
+      scope: giCap.privateInputScope(giSession),
+      kind: "subagent", threadId: "sub-1", parentThreadId: "parent-1", openedFromThreadId: "parent-1",
+    });
+    const giMod = await giLoader.importModule("features/global-input.js");
+    giMod.installBackNavigationHandlers();
+    const fireNativeBack = async () => {
+      const ev = { defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } };
+      for (const fn of giWinListeners.get("elves-native-back") || []) fn(ev);
+      await new Promise(resolve => setImmediate(resolve));
+      return ev;
+    };
+    const evSuspended = await fireNativeBack();
+    assert.equal(evSuspended.defaultPrevented, true);
+    assert.equal(returnCalls, 1, "挂起垫底态 .subagents-mobile-suspended 不得拦截子代理详情原生返回键");
+    screenNode.classList.remove("subagents-mobile-suspended");
+    const evVisible = await fireNativeBack();
+    assert.equal(evVisible.defaultPrevented, false);
+    assert.equal(returnCalls, 1, "真实覆盖中的非挂起可见工具屏应拦截返回键，不得穿透退出子代理详情");
+  }
+
+  // 5d) quotes/toolbar.js：挂起垫底中的移动端子智能体列表不得误触发移动端全屏引用返回条
+  {
+    const qtBody = makeBehaviorNode("body");
+    const qtScreen = makeBehaviorNode("section", "session-tools-screen subagents-mobile-suspended");
+    qtBody.append(qtScreen);
+    const qtLoader = createHarnessModuleLoader({
+      mocks: {
+        "ui/dom.js": {
+          $: () => makeBehaviorNode("div"),
+          element: (tag, cls, text = "") => Object.assign(makeBehaviorNode(tag, cls), { textContent: text }),
+          button: (text, label, onClick, cls) => Object.assign(makeBehaviorNode("button", cls), { textContent: text, onclick: onClick }),
+        },
+      },
+      globals: {
+        document: {
+          hidden: false, body: qtBody, head: makeBehaviorNode("head"),
+          documentElement: makeBehaviorNode("html"), activeElement: null,
+          createElement: tag => makeBehaviorNode(tag),
+          createElementNS: (_ns, tag) => makeBehaviorNode(tag),
+          getElementById: () => null,
+          querySelector: sel => qtBody.querySelector(sel),
+          querySelectorAll: sel => qtBody.querySelectorAll(sel),
+          addEventListener() {}, removeEventListener() {},
+        },
+        window: {
+          innerWidth: 390, innerHeight: 844,
+          matchMedia: () => ({ matches: true }),
+          addEventListener() {}, removeEventListener() {}, dispatchEvent() { return true; },
+        },
+        matchMedia: () => ({ matches: true }),
+        CustomEvent: class { constructor(type, init) { this.type = type; this.detail = init?.detail; } },
+        history: { state: {}, pushState() {}, replaceState() {}, back() {} },
+        location: { href: "http://127.0.0.1/", hash: "" },
+      },
+    });
+    trackLoader(qtLoader);
+    const qtMod = await qtLoader.importModule("features/quotes/toolbar.js");
+    const targetPane = { disposed: false, composer: { state: { quotedReferences: [{ id: "q1" }], selectedInlineQuotes: [] } } };
+    qtMod.syncMobileQuoteDock(targetPane);
+    const dockWhileSuspended = qtBody.querySelector(".quote-mobile-dock");
+    assert.ok(!dockWhileSuspended || dockWhileSuspended.hidden === true,
+      "挂起垫底态 .subagents-mobile-suspended 不得误触发移动端全屏引用返回条");
+    qtScreen.classList.remove("subagents-mobile-suspended");
+    qtMod.syncMobileQuoteDock(targetPane);
+    const dockWhileActive = qtBody.querySelector(".quote-mobile-dock");
+    assert.ok(dockWhileActive && dockWhileActive.hidden === false,
+      "真实覆盖中的非挂起全屏工具页应正常展示移动端全屏引用返回条");
+  }
+
+  // 5e) session-menu.js：外部点击守卫忽略挂起垫底的 .subagents-mobile-suspended，仅在非挂起可见工具屏覆盖时阻断关闭
+  {
+    const smWinListeners = new Map();
+    const smBody = makeBehaviorNode("body");
+    const smConv = makeBehaviorNode("main", "conversation");
+    const smHeader = makeBehaviorNode("header", "conversation-header");
+    const smTrigger = makeBehaviorNode("button", "session-tools-trigger");
+    const smMessages = makeBehaviorNode("div", "messages");
+    smHeader.append(smTrigger);
+    smConv.append(smHeader, smMessages);
+    const smSuspendedScreen = makeBehaviorNode("section", "session-tools-screen subagents-mobile-suspended");
+    smBody.append(smConv, smSuspendedScreen);
+    const smLoader = createHarnessModuleLoader({
+      mocks: {
+        "platform.js": { isAndroidContainer: () => false },
+        "ui/position.js": { menuHorizontalLeft: () => 12 },
+        "ui/icons.js": { icon: () => makeBehaviorNode("span", "ui-icon") },
+        "format.js": { formatDurationMs: () => "1s" },
+        "session-status.js": {
+          normalizeSessionStatus: () => null,
+          sessionStatusPresentation: () => ({ state: "idle", label: "" }),
+        },
+        "background-tasks.js": {
+          backgroundTaskCount: () => 0,
+          normalizeBackgroundTasks: () => [],
+          updateSessionMenuAria() {},
+        },
+      },
+      globals: {
+        document: {
+          hidden: false, activeElement: null, body: smBody,
+          createElement: tag => makeBehaviorNode(tag),
+          querySelector: sel => smBody.querySelector(sel),
+          querySelectorAll: sel => smBody.querySelectorAll(sel),
+          addEventListener() {}, removeEventListener() {},
+        },
+        window: {
+          innerWidth: 390, innerHeight: 844,
+          matchMedia: () => ({ matches: true }),
+          requestAnimationFrame: () => 1,
+          cancelAnimationFrame() {},
+          addEventListener(type, fn) {
+            if (!smWinListeners.has(type)) smWinListeners.set(type, new Set());
+            smWinListeners.get(type).add(fn);
+          },
+          removeEventListener(type, fn) { smWinListeners.get(type)?.delete(fn); },
+        },
+        matchMedia: () => ({ matches: true }),
+        requestAnimationFrame: () => 1,
+        cancelAnimationFrame() {},
+        setInterval: () => 1,
+        clearInterval() {},
+        performance: { now: () => 1000 },
+      },
+    });
+    trackLoader(smLoader);
+    const smMod = await smLoader.importModule("session-menu.js");
+    const smApi = smMod.mountSessionMenu({
+      trigger: smTrigger,
+      getContext: () => ({
+        deviceId: "dev-1", cacheScope: "s-1", threadId: "t-1", readOnly: false,
+        connected: true, subagentsEnabled: false, sideThreadsEnabled: false,
+        relatedScope: "dev-1:1", sideThreadView: false, taskRecordsAvailable: true, createPending: false,
+      }),
+      getBackgroundTasks: () => ({ scope: "", connected: true, items: [], summary: "" }),
+      load: async tid => ({ ok: true, threadId: tid, subagents: [], completedSubagents: [], completedSubagentCount: 0, subagentsComplete: true, sideThreads: [], sideThreadsComplete: true, canCreateSideThread: false }),
+      renderSubagentIcon: () => makeBehaviorNode("span"),
+      openChanges() {}, openFiles() {}, openBrowser() {}, openSubagent() {}, openSubagents() {},
+      createSideThread() {}, openSideThread() {}, closeSideThread() {}, renameSideThread() {},
+      onData() {}, onError() {},
+    });
+    const tapOutside = () => {
+      for (const fn of smWinListeners.get("pointerdown") || []) fn({ type: "pointerdown", isPrimary: true, button: 0, pointerId: 1, clientX: 20, clientY: 200, target: smMessages });
+      for (const fn of smWinListeners.get("pointerup") || []) fn({ type: "pointerup", isPrimary: true, button: 0, pointerId: 1, clientX: 20, clientY: 200, target: smMessages });
+    };
+    await smApi.open({ focus: false });
+    assert.equal(smApi.isOpen(), true);
+    tapOutside();
+    assert.equal(smApi.isOpen(), false, "仅有挂起垫底态 .subagents-mobile-suspended 时外部轻点应正常关闭会话菜单");
+    smSuspendedScreen.classList.remove("subagents-mobile-suspended");
+    await smApi.open({ focus: false });
+    assert.equal(smApi.isOpen(), true);
+    tapOutside();
+    assert.equal(smApi.isOpen(), true, "存在非挂起全屏工具页覆盖时外部点击不得关闭下层会话菜单");
+    smApi.dispose();
+  }
+
+  // 5f) features/shell.js：sessionMenu.getContext 须同时为 subagent 与 side 关联视图保留父会话 threadId
+  {
+    const shellProbe = await mountShellWiringProbe();
+    shellProbe.mainPaneState.selectedId = "sub-view-1";
+    shellProbe.relatedStateMod.setRelatedSessionView({
+      kind: "subagent", threadId: "sub-view-1", openedFromThreadId: "parent-from", parentThreadId: "parent-raw",
+    });
+    assert.equal(shellProbe.sessionMenuOpts.getContext().threadId, "parent-from",
+      "UI-007：subagent 关联视图下 sessionMenu.getContext 须优先保留 openedFromThreadId");
+    shellProbe.relatedStateMod.setRelatedSessionView({
+      kind: "side", threadId: "side-view-1", parentThreadId: "parent-side",
+    });
+    assert.equal(shellProbe.sessionMenuOpts.getContext().threadId, "parent-side",
+      "UI-007：side 关联视图下 sessionMenu.getContext 须保留 parentThreadId");
+  }
+
+  // 5g) features/conversation/history.js：onThreadReadError 须同步通知 sessionTools 与 sessionMenu 退出 subagentsPending
+  {
+    let toolsCtxUpdated = 0, menuCtxUpdated = 0;
+    const histLoader = createHarnessModuleLoader({
+      mocks: {
+        "ui/dom.js": {
+          $: () => makeBehaviorNode("div"),
+          element: (tag, cls, text = "") => Object.assign(makeBehaviorNode(tag, cls), { textContent: text }),
+          button: (text, label, onClick, cls) => Object.assign(makeBehaviorNode("button", cls), { textContent: text, onclick: onClick }),
+        },
+      },
+      globals: {
+        document: {
+          hidden: false, body: makeBehaviorNode("body"), head: makeBehaviorNode("head"),
+          documentElement: makeBehaviorNode("html"), activeElement: null,
+          createElement: tag => makeBehaviorNode(tag),
+          createElementNS: (_ns, tag) => makeBehaviorNode(tag),
+          createTextNode: text => ({ textContent: String(text ?? "") }),
+          getElementById: () => null, querySelector: () => null, querySelectorAll: () => [],
+          addEventListener() {}, removeEventListener() {},
+        },
+        window: { matchMedia: () => ({ matches: false }), addEventListener() {}, removeEventListener() {}, dispatchEvent() { return true; } },
+        CustomEvent: class { constructor(type, init) { this.type = type; this.detail = init?.detail; } },
+        history: { state: {}, pushState() {}, replaceState() {}, back() {} },
+        location: { href: "http://127.0.0.1/", hash: "" },
+        localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+        sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+      },
+    });
+    trackLoader(histLoader);
+    const histShellState = await histLoader.importModule("features/shell-state.js");
+    histShellState.setSessionTools({ updateContext() { toolsCtxUpdated += 1; } });
+    histShellState.setSessionMenu({ updateContext() { menuCtxUpdated += 1; } });
+    const histMod = await histLoader.importModule("features/conversation/history.js");
+    const callbacks = histMod.createMainSessionPanelCallbacks();
+    callbacks.onThreadReadError("t-err", new Error("network error"), { initialSelection: false });
+    assert.equal(toolsCtxUpdated, 1, "onThreadReadError 须通知 sessionTools.updateContext()");
+    assert.equal(menuCtxUpdated, 1, "onThreadReadError 须通知 sessionMenu.updateContext() 退出 subagentsPending");
+  }
+
+  // 5h) features/session/thread-display.js：capabilities 对象不再包含布尔 subagents 时须清除旧能力缓存
+  {
+    const tdLoader = createHarnessModuleLoader({
+      mocks: {
+        "ui/dom.js": {
+          $: () => makeBehaviorNode("div"),
+          element: (tag, cls, text = "") => Object.assign(makeBehaviorNode(tag, cls), { textContent: text }),
+          button: (text, label, onClick, cls) => Object.assign(makeBehaviorNode("button", cls), { textContent: text, onclick: onClick }),
+        },
+      },
+      globals: {
+        document: {
+          hidden: false, body: makeBehaviorNode("body"), head: makeBehaviorNode("head"),
+          documentElement: makeBehaviorNode("html"), activeElement: null,
+          createElement: tag => makeBehaviorNode(tag),
+          createElementNS: (_ns, tag) => makeBehaviorNode(tag),
+          createTextNode: text => ({ textContent: String(text ?? "") }),
+          getElementById: () => null, querySelector: () => null, querySelectorAll: () => [],
+          addEventListener() {}, removeEventListener() {},
+        },
+        window: { matchMedia: () => ({ matches: false }), addEventListener() {}, removeEventListener() {}, dispatchEvent() { return true; } },
+        CustomEvent: class { constructor(type, init) { this.type = type; this.detail = init?.detail; } },
+        history: { state: {}, pushState() {}, replaceState() {}, back() {} },
+        location: { href: "http://127.0.0.1/", hash: "" },
+        localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+        sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+      },
+    });
+    trackLoader(tdLoader);
+    const tdState = await tdLoader.importModule("core/state.js");
+    tdState.setSession({ device: { id: "dev-1", createdAtMs: 1 }, capabilities: {} });
+    const tdRelatedState = await tdLoader.importModule("features/session/related-state.js");
+    const tdMod = await tdLoader.importModule("features/session/thread-display.js");
+    tdMod.rememberThreadDisplay({ id: "agy-cap-1", capabilities: { subagents: true } }, { persist: false });
+    assert.equal(tdRelatedState.threadSubagentCapabilities.size, 1);
+    tdMod.rememberThreadDisplay({ id: "agy-cap-1", capabilities: {} }, { persist: false });
+    assert.equal(tdRelatedState.threadSubagentCapabilities.size, 0,
+      "capabilities 对象不再包含布尔 subagents 时须清除旧能力缓存");
+  }
+
+  // 5i) features/session/related.js：clearMissingThreadSelection 清理顺序 + returnToParentSession H3 嵌套路由直返父会话
+  {
+    const order = [];
+    let backCalls = 0;
+    let hideOverlaysCalls = 0;
+    const selectCalls = [];
+    const relHistory = { state: {}, pushState(s) { this.state = s; }, replaceState(s) { this.state = s; }, back() { backCalls += 1; } };
+    const relLoader = createHarnessModuleLoader({
+      mocks: {
+        "ui/notice.js": { notice() {}, syncNoticeOwner() {}, hideNotice() {} },
+        "ui/dom.js": {
+          $: () => makeBehaviorNode("div"),
+          element: (tag, cls, text = "") => Object.assign(makeBehaviorNode(tag, cls), { textContent: text }),
+          button: (text, label, onClick, cls) => Object.assign(makeBehaviorNode("button", cls), { textContent: text, onclick: onClick }),
+        },
+      },
+      globals: {
+        document: {
+          hidden: false, body: makeBehaviorNode("body"), head: makeBehaviorNode("head"),
+          documentElement: makeBehaviorNode("html"), activeElement: null,
+          createElement: tag => makeBehaviorNode(tag),
+          createElementNS: (_ns, tag) => makeBehaviorNode(tag),
+          createTextNode: text => ({ textContent: String(text ?? "") }),
+          getElementById: () => null, querySelector: () => null, querySelectorAll: () => [],
+          addEventListener() {}, removeEventListener() {},
+        },
+        window: { matchMedia: () => ({ matches: true }), addEventListener() {}, removeEventListener() {}, dispatchEvent() { return true; } },
+        CustomEvent: class { constructor(type, init) { this.type = type; this.detail = init?.detail; } },
+        history: relHistory,
+        location: { href: "http://127.0.0.1/#thread=miss-1", hash: "#thread=miss-1", origin: "http://127.0.0.1", pathname: "/", search: "" },
+        localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+        sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+      },
+    });
+    trackLoader(relLoader);
+    const relActions = await relLoader.importModule("core/actions.js");
+    relActions.registerActions(Object.fromEntries(relActions.ACTION_NAMES.map(name => [name, async () => {}])));
+    relActions.registerActions({
+      showWelcome: opts => { order.push(["showWelcome", opts]); },
+      selectThread: async (id, opts) => { selectCalls.push({ id, opts }); },
+    });
+    const relState = await relLoader.importModule("core/state.js");
+    const relSession = { device: { id: "dev-1", createdAtMs: 1 }, capabilities: {} };
+    relState.setSession(relSession);
+    const relCap = await relLoader.importModule("features/session/capabilities.js");
+    const relPaneState = { threadId: "miss-1", creating: false, thread: { id: "miss-1" } };
+    const relPaneReg = await relLoader.importModule("core/pane-registry.js");
+    relPaneReg.registerMainConversationPane({ id: "main", mode: "main", state: relPaneState, refs: {}, dispose() {} });
+    const relShellState = await relLoader.importModule("features/shell-state.js");
+    relShellState.setSessionTools({
+      removeThreadContext: id => { order.push(["removeThreadContext", id]); },
+      hideMobileOverlays: () => { hideOverlaysCalls += 1; },
+    });
+    relShellState.setSessionMenu({
+      close: () => { order.push(["menu.close"]); },
+      removeThread: id => { order.push(["menu.removeThread", id]); },
+      updateContext() {},
+      setCovered() {},
+      dispose() {},
+    });
+    const relRelatedState = await relLoader.importModule("features/session/related-state.js");
+    const relMod = await relLoader.importModule("features/session/related.js");
+
+    // 5i-1: 缺失主会话退回欢迎页的精确清理时序
+    await relMod.clearMissingThreadSelection("miss-1");
+    const keys = order.map(entry => entry[0]);
+    const idxClose = keys.indexOf("menu.close");
+    const idxRemoveCtx = keys.indexOf("removeThreadContext");
+    const idxWelcome = keys.indexOf("showWelcome");
+    const idxRemoveThread = keys.indexOf("menu.removeThread");
+    assert.ok(idxClose >= 0 && idxRemoveCtx > idxClose && idxWelcome > idxRemoveCtx && idxRemoveThread > idxWelcome,
+      `缺失主会话退回欢迎页须按 resetRelatedSessions(disposeMenu:false)->removeThreadContext->showWelcome->menu.removeThread 执行，实际序：${keys.join(" -> ")}`);
+    assert.deepEqual(order[idxWelcome][1], { startNew: false, clearHash: true });
+
+    // 5i-2: returnToParentSession 检测到 H3 工具覆盖路由时直返父会话，纯 H2 路由走 history.back()
+    const h2View = {
+      scope: relCap.privateInputScope(relSession),
+      kind: "subagent", threadId: "sub-h3", parentThreadId: "parent-h3", openedFromThreadId: "parent-h3",
+      owner: relRelatedState.relatedNavigationOwner, returnToParent: true,
+    };
+    relPaneState.threadId = "sub-h3";
+    relRelatedState.setRelatedSessionView(h2View);
+    relRelatedState.setRelatedBackPending(false);
+    relHistory.state = { [relRelatedState.relatedHistoryKey]: h2View, elvesFiles: { kind: "file", path: "a.md" } };
+    await relMod.returnToParentSession();
+    assert.equal(backCalls, 0, "检测到 H3 嵌套工具路由时不得调 history.back()，防止 relatedBackPending 永久死锁");
+    assert.equal(hideOverlaysCalls, 1, "直返父会话前须隐藏移动端工具覆盖层");
+    assert.equal(selectCalls.length, 1);
+    assert.equal(selectCalls[0].id, "parent-h3");
+    assert.deepEqual(selectCalls[0].opts, { closeSidebar: false, relatedView: null, replaceHistory: true });
+
+    // 纯 H2 路由（无嵌套工具键）：正常走 history.back() 并置位 relatedBackPending
+    relHistory.state = { [relRelatedState.relatedHistoryKey]: h2View };
+    await relMod.returnToParentSession();
+    assert.equal(backCalls, 1, "纯 H2 本页路由返回父会话应走 history.back()");
+    assert.equal(relRelatedState.relatedBackPending, true);
+  }
 });
 
 test("手机端统一整页底座 ui/mobile-screen.js：后台任务双层进出动画、子代理列表退出动画、弹入 220ms / 弹出 165ms（75%+150ms 下限）与工作区 inert 持有者锁防互踩", async () => {
-  const subagentViewsSrc = await readFile(new URL("../assets/harness/subagent-views.js", import.meta.url), "utf8");
   const css = loadHarnessCss();
 
   // 0) 统一弹出时长公式：round(弹入 * 75%) 且不低于 150ms 兜底最小值
@@ -6512,7 +8294,7 @@ test("PC 端左侧会话列表方案 A（OPT-013 零逐帧重排纯 GPU 推栏�
       "core/lazy-page.js": { SETTINGS_PAGE_PRELOAD_DEPS: [], mountLazyPage() {} },
       "core/overlay-coordinator.js": { handleOverlayEscape() {} },
       "core/pane-registry.js": { disposeAllConversationPanes() {}, getMainConversationPane: () => null, notifyAllPanesWorkspaceVisibility() {} },
-      "core/state.js": { app: makeNode(), connected: true, nativeConnectionVersion: 1, session: { device: { id: "dev-1" }, capabilities: {} }, setSession() {}, sidebar: { preferences: { mode: "project" } } },
+      "core/state.js": { app: makeNode(), getConnected: () => true, getNativeConnectionVersion: () => 1, session: { device: { id: "dev-1" }, capabilities: {} }, setSession() {}, getSidebar: () => ({ preferences: { mode: "project" } }) },
       "features/api.js": { api: async () => ({}) },
       "features/main-navigation.js": { disposeMainNavigation() {}, mountMainNavigation() {} },
       "features/appearance/theme.js": { appearance: { theme: "dark" } },
@@ -8858,7 +10640,7 @@ test("[F2-A / OPT-013 回归] @layer overrides 胜过 @layer features、#model-s
       "core/lazy-page.js": { SETTINGS_PAGE_PRELOAD_DEPS: [], mountLazyPage() {} },
       "core/overlay-coordinator.js": { handleOverlayEscape() {} },
       "core/pane-registry.js": { disposeAllConversationPanes() {}, getMainConversationPane: () => null, notifyAllPanesWorkspaceVisibility() {} },
-      "core/state.js": { app: makeJointEl(), connected: true, nativeConnectionVersion: 1, session: { device: { id: "dev-f2a" }, capabilities: {} }, setSession() {}, sidebar: { preferences: { mode: "project" } } },
+      "core/state.js": { app: makeJointEl(), getConnected: () => true, getNativeConnectionVersion: () => 1, session: { device: { id: "dev-f2a" }, capabilities: {} }, setSession() {}, getSidebar: () => ({ preferences: { mode: "project" } }) },
       "features/api.js": { api: async () => ({}) },
       "features/main-navigation.js": { disposeMainNavigation() {}, mountMainNavigation() {} },
       "features/appearance/theme.js": { appearance: { theme: "dark" } },
@@ -8980,6 +10762,7 @@ test("[F2-A / OPT-013 回归] @layer overrides 胜过 @layer features、#model-s
   mountJointShell();
   const jointTools = jointShellState.sessionTools;
   assert.equal(typeof jointTools.syncReaderBounds, "function", "session-tools 须对外暴露 syncReaderBounds");
+  await jointTools.ensureMounted?.();
   const jointDock = jointWorkspace.children.at(-1);
   const [jointSep] = jointDock.children;
   const jointToggle = jointHeader.children.find(c => c.classList?.contains?.("workspace-reader-toggle"));
@@ -9326,7 +11109,7 @@ test("回归 [ARCH-004 R1 / 项 3 & 7c]：左右并发推栏 A1/A2 交叉强制�
       "core/lazy-page.js": { SETTINGS_PAGE_PRELOAD_DEPS: [], mountLazyPage() {} },
       "core/overlay-coordinator.js": { handleOverlayEscape() {} },
       "core/pane-registry.js": { disposeAllConversationPanes() {}, getMainConversationPane: () => null, notifyAllPanesWorkspaceVisibility() {} },
-      "core/state.js": { app: makeCrossEl(), connected: true, nativeConnectionVersion: 1, session: { device: { id: "d-cross" }, capabilities: {} }, setSession() {}, sidebar: { preferences: { mode: "project" } } },
+      "core/state.js": { app: makeCrossEl(), getConnected: () => true, getNativeConnectionVersion: () => 1, session: { device: { id: "d-cross" }, capabilities: {} }, setSession() {}, getSidebar: () => ({ preferences: { mode: "project" } }) },
       "features/api.js": { api: async () => ({}) },
       "features/main-navigation.js": { disposeMainNavigation() {}, mountMainNavigation() {} },
       "features/appearance/theme.js": { appearance: { theme: "dark" } },
@@ -9443,6 +11226,7 @@ test("回归 [ARCH-004 R1 / 项 3 & 7c]：左右并发推栏 A1/A2 交叉强制�
   crossShellState.setDesktopSidebarOpen(false);
   mountCrossShell();
   const crossTools = crossShellState.sessionTools;
+  await crossTools.ensureMounted?.();
   const crossDock = crossWorkspace.children.at(-1);
   const crossToggle = crossHeader.children.find(c => c.classList?.contains?.("workspace-reader-toggle"));
 

@@ -24,7 +24,7 @@ import {
 import {
   conversationPaneFromNode, getMainConversationPane, getMainPaneRef, readMainSessionState
 } from "../../core/pane-registry.js";
-import { connected, pageLeaving, session, sidebar } from "../../core/state.js";
+import { getConnected, getPageLeaving, session, getSidebar } from "../../core/state.js";
 import { readCache, transcriptCache } from "../../core/stores.js";
 import { randomId } from "../../core/util.js";
 import { api, operationErrorState, receiptResultState } from "../api.js";
@@ -359,13 +359,13 @@ export function scheduleRelatedSessionCheck() {
   const view = normalizeRelatedView(relatedSessionView, readMainSessionState().selectedId);
   if (view
       && (view.kind === "subagent" ? subagentsEnabled() : sideThreadsEnabled())
-      && connected && !document.hidden) {
+      && getConnected() && !document.hidden) {
     const id = readMainSessionState().selectedId, scope = privateInputScope(session), version = readMainSessionState().selectionVersion;
     // 用户要求 Codex 仅保留服务模式；关联会话统一每 2 秒只读补齐，隐藏或离页时停止，不恢复执行。
     setRelatedSessionCheckTimer(setTimeout(async () => {
       setRelatedSessionCheckTimer(null);
       if (scope !== privateInputScope(session) || readMainSessionState().selectedId !== id || version !== readMainSessionState().selectionVersion
-          || document.hidden || !connected || relatedSessionView?.kind !== view.kind) return;
+          || document.hidden || !getConnected() || relatedSessionView?.kind !== view.kind) return;
       try { await reloadThread(); } catch {}
       if (scope === privateInputScope(session) && readMainSessionState().selectedId === id && version === readMainSessionState().selectionVersion)
         scheduleRelatedSessionCheck();
@@ -416,9 +416,9 @@ async function retireExpiredSideThread(id) {
   relatedThreadViews.set(id, expired);
   sessionMenu?.markSideThreadRead(id);
   sessionMenu?.removeThread(id);
-  if (sidebar) {
+  if (getSidebar()) {
     markSidebarThreadReadLocally(id);
-    sidebar.unreadSideThreads = (sidebar.unreadSideThreads || []).filter(item => item.id !== id);
+    getSidebar().unreadSideThreads = (getSidebar().unreadSideThreads || []).filter(item => item.id !== id);
   }
   const activeMainPane = typeof getMainConversationPane === "function" ? getMainConversationPane() : null;
   if (readMainSessionState().thread?.id === id) {
@@ -571,7 +571,7 @@ export function adoptRelatedMenu(result, loadedAtMs = Date.now(), { syncSubagent
   // 将最新关联快照及真实采样时间戳同步给已打开的“子智能体”标签页或手机列表整页，免去多余轮询等待。
   if (syncSubagents) sessionTools?.updateSubagents?.(result, loadedAtMs);
   // 仅当侧栏快照中实际过滤掉侧边会话行时才重绘侧栏，避免会话菜单常驻展开时切会话额外重建侧栏。
-  if (filterSideThreadSidebar(sidebar) !== false) renderSidebar();
+  if (filterSideThreadSidebar(getSidebar()) !== false) renderSidebar();
   // 同步更新右侧 Launcher 的 canCreateSide 卡片状态（如父会话压缩中/缺 nativeId 变更）。
   sessionTools?.updateContext?.();
 }
@@ -589,8 +589,8 @@ export async function retireNativeSideThreads(ids, { notify = true, reason = "cl
     discardPersistentThreadDisplay(id);
     if (readScope) void readCache.remove(readScope, "transcript", id).catch(() => {});
   }
-  if (sidebar?.unreadSideThreads)
-    sidebar.unreadSideThreads = sidebar.unreadSideThreads.filter(item => !closed.has(item.id));
+  if (getSidebar()?.unreadSideThreads)
+    getSidebar().unreadSideThreads = getSidebar().unreadSideThreads.filter(item => !closed.has(item.id));
   syncSideThreadUnread();
   if (current?.kind === "side" && closed.has(current.threadId)) {
     const activeMainPane = typeof getMainConversationPane === "function" ? getMainConversationPane() : null;
@@ -658,7 +658,7 @@ export async function returnToParentSession() {
 }
 export function createDesktopSideThread() {
   if (isAndroidContainer() || !matchMedia("(min-width:761px)").matches
-      || !session || readMainSessionState().creating || relatedSessionView || !connected || !sideThreadsEnabled()
+      || !session || readMainSessionState().creating || relatedSessionView || !getConnected() || !sideThreadsEnabled()
       || readMainSessionState().thread?.id !== readMainSessionState().selectedId || threadReadOnly() || document.hidden
       || document.querySelector("dialog[open]") || sessionMenu?.canCreateSideThread?.() === false) return false;
   void runRelatedOperation("createSideThread").catch(error => notice(error.message, true));
@@ -850,7 +850,7 @@ export function restoreRelatedOperations() {
 }
 export function scheduleRelatedOperationCheck() {
   clearTimeout(relatedOperationTimer); setRelatedOperationTimer(null);
-  if (!session || !connected || pageLeaving || document.hidden) return;
+  if (!session || !getConnected() || getPageLeaving() || document.hidden) return;
   const records = [...relatedThreadOperations.values()].filter(record =>
     ownsRelatedOperation(record) && record.state === "pending" && !record.request);
   if (!records.length) return;
@@ -875,7 +875,7 @@ async function finishRelatedOperation(record, result, { allowSelection = false }
       title: result.thread?.title || "新建侧边会话", ephemeral: result.thread?.ephemeral, hasUnreadTurn: false });
     rememberRelatedView(result.threadId, "side", record.parentThreadId, "",
       { ephemeral: result.thread?.ephemeral });
-    filterSideThreadSidebar(sidebar);
+    filterSideThreadSidebar(getSidebar());
     renderSidebar();
     if (allowSelection && record.autoOpen !== false && !relatedSessionView && readMainSessionState().selectedId === record.parentThreadId
         && record.selectionToken === readMainSessionState().selectionToken) {
@@ -908,7 +908,7 @@ async function finishRelatedOperation(record, result, { allowSelection = false }
   if (sessionMenuIsOpen()) void Promise.resolve(sessionMenu.refresh()).catch(() => {});
 }
 async function resolveRelatedOperation(record, { allowSelection = false } = {}) {
-  if (!ownsRelatedOperation(record) || !connected) return;
+  if (!ownsRelatedOperation(record) || !getConnected()) return;
   if (record.request) return record.request;
   record.request = (async () => {
     try {
@@ -959,7 +959,7 @@ export async function runRelatedOperation(action, item = null) {
   if (!sideThreadsEnabled()) return;
   const parentThreadId = readMainSessionState().selectedId, scope = privateInputScope(session);
   if (!session || relatedSessionView || !validRelatedThreadId(parentThreadId) || readMainSessionState().thread?.id !== parentThreadId
-      || threadReadOnly(parentThreadId) || !connected) return;
+      || threadReadOnly(parentThreadId) || !getConnected()) return;
   if (action === "closeSideThread") {
     const view = normalizeRelatedView(relatedThreadViews.get(item?.id), item?.id);
     if ((view?.openedFromThreadId || view?.parentThreadId) !== parentThreadId || view.kind !== "side") return;
@@ -989,7 +989,7 @@ export async function runRelatedOperation(action, item = null) {
     if (writing?.scope === scope && !await writing.completion) return;
     if (readMainSessionState().selectedId !== parentThreadId || readMainSessionState().thread?.id !== parentThreadId || relatedSessionView
         || record.selectionToken !== readMainSessionState().selectionToken || scope !== privateInputScope(session)
-        || !connected || threadReadOnly(parentThreadId) || relatedThreadOperations.has(key)) return;
+        || !getConnected() || threadReadOnly(parentThreadId) || relatedThreadOperations.has(key)) return;
     // 创建时冻结当前模型和深度，包括下拉菜单已选但尚未发送的值；不写回主会话或新建会话默认值。
     const model = currentModelId();
     if (model) creationSettings = { model, reasoningEffort: currentEffort() || null };
@@ -1042,7 +1042,7 @@ export function renderRelatedOperationStatus(root) {
       variant: "text",
       size: "sm",
       compact: true,
-      disabled: !connected || !!record.request || record.state === "submitting",
+      disabled: !getConnected() || !!record.request || record.state === "submitting",
       onClick: () => void resolveRelatedOperation(record, { allowSelection: true })
     });
     box.append(check);

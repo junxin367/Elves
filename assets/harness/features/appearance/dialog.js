@@ -22,7 +22,7 @@ import { createSwitch, setSwitchState } from "../../ui/switch.js";
 import { dismissPinnedRichTooltip } from "../../ui/tooltip.js";
 import { closeComposerMenus, loadSidebar, renderSidebar, saveSharedSettings, updateComposer } from "../../core/actions.js";
 import { readMainSessionState } from "../../core/pane-registry.js";
-import { connected, session } from "../../core/state.js";
+import { getConnected, session } from "../../core/state.js";
 import { api } from "../api.js";
 import {
   applyAppearance, mountAutomaticThemeLightSetting, setAppearanceThemeMode, syncRemoteBackground
@@ -532,7 +532,7 @@ export function mountSettingsPage(screen, { onBack, onBeforeBack, fromLogin = fa
     let diagnosticsSupported = false, diagnosticsBusy = false;
     const update = () => {
       exportButton.disabled = !diagnosticsSupported || diagnosticsBusy;
-      sendButton.disabled = !diagnosticsSupported || diagnosticsBusy || !session || !connected;
+      sendButton.disabled = !diagnosticsSupported || diagnosticsBusy || !session || !getConnected();
     };
     void getAndroidAppInfo().then(info => {
       if (!isOpen()) return;
@@ -742,7 +742,7 @@ export function mountSettingsPage(screen, { onBack, onBeforeBack, fromLogin = fa
     let state = null;
     const setBusy = busy => {
       for (const [key, control] of controls)
-        control.disabled = busy || !state || !sharedSettingsState.notificationsReady || !sharedSettingsWritable(session) || !connected
+        control.disabled = busy || !state || !sharedSettingsState.notificationsReady || !sharedSettingsWritable(session) || !getConnected()
           || key !== "enabled" && !state.settings.enabled;
       categories.setAttribute("aria-disabled", String(!state?.settings.enabled));
       systemSettingsButton.disabled = busy || !state;
@@ -987,7 +987,7 @@ export function mountSettingsPage(screen, { onBack, onBeforeBack, fromLogin = fa
   let pendingSendShortcut = null;
   let pendingSessionSendMode = null;
   const syncSendPreferences = () => {
-    const writable = Boolean(connected && sharedSettingsWritable(session));
+    const writable = Boolean(getConnected() && sharedSettingsWritable(session));
     const shortcutUnsupported = Boolean(session && session.capabilities?.sendShortcut !== true);
     const modeUnsupported = Boolean(session && session.capabilities?.sessionSendMode !== true);
     const shortcut = pendingSendShortcut ?? currentSendShortcut();
@@ -1177,8 +1177,8 @@ export function mountSettingsPage(screen, { onBack, onBeforeBack, fromLogin = fa
     setSelectValue(find("#appearance-project-thread-limit"), String(appearance.projectThreadLimit));
     syncLiveThreadLimit();
     syncSendPreferences();
-    find("#appearance-project-thread-limit").disabled = !connected || !sharedSettingsWritable(session);
-    find("#appearance-conversation-width").disabled = !connected || !sharedSettingsWritable(session);
+    find("#appearance-project-thread-limit").disabled = !getConnected() || !sharedSettingsWritable(session);
+    find("#appearance-conversation-width").disabled = !getConnected() || !sharedSettingsWritable(session);
     const hasBackground = !!remoteBackground.dataUrl;
     backgroundAction.disabled = remoteBackgroundBusy;
     backgroundAction.replaceChildren(icon(hasBackground ? "trash" : "image"),
@@ -1241,7 +1241,7 @@ export function mountSettingsPage(screen, { onBack, onBeforeBack, fromLogin = fa
     preferredInstance: preferredInstalledSettingsInstance });
   const instancePermissions = mountInstancePermissions({
     page: find("#instance-permissions"), element, selectControl, setSelectOptions, setSelectValue, api,
-    getInstances: availableSessionInstances, readOnly: () => !session || session.readOnly || !connected,
+    getInstances: availableSessionInstances, readOnly: () => !session || session.readOnly || !getConnected(),
     authorizationScope: () => privateInputScope(session),
     cache: permissionCache,
     confirmReload: () => confirmAction("重新读取实例权限", "当前未保存的权限修改将被原生配置替换。", "重新读取"),
@@ -1315,7 +1315,7 @@ export function mountSettingsPage(screen, { onBack, onBeforeBack, fromLogin = fa
   ]) {
     const entry = find(`#appearance-${id}-entry`);
     entry.onpointerenter = entry.onfocus = () => {
-      if (isOpen() && connected && session && privateInputScope(session) === sharedSettingsState.scope)
+      if (isOpen() && getConnected() && session && privateInputScope(session) === sharedSettingsState.scope)
         void Promise.resolve(prepare()).catch(() => {});
     };
   }
@@ -1475,7 +1475,7 @@ export function mountSettingsPage(screen, { onBack, onBeforeBack, fromLogin = fa
   });
   stopSelectSizing = installSettingsSelectWidths(screen);
   // 用户要求可行时提前准备实例设置；只预读本次当前实例，点击实例页时复用缓存或同一请求，不扫描其他 CLI。
-  if (session && connected) void instancePages.get("types").show();
+  if (session && getConnected()) void instancePages.get("types").show();
   find("#appearance-title").focus({ preventScroll: true });
   return () => {
     if (disposed) return;

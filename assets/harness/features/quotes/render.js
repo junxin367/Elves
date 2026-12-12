@@ -13,7 +13,7 @@ import { pathContainsNode, registerOverlay } from "../../core/overlay-coordinato
 import {
   getConversationPanesForThread, getMainConversationPane
 } from "../../core/pane-registry.js";
-import { sidebar } from "../../core/state.js";
+import { getSidebar } from "../../core/state.js";
 import { sessionTools } from "../shell-state.js";
 import { revealActivityItem } from "../messages/activity-state.js";
 import { quoteIconName, quotePreviewText, quoteShortLabel } from "./model.js";
@@ -319,7 +319,7 @@ export function openQuotePreviewPopover(quote, trigger, {
   titleWrap.append(typeIcon, title);
   if (quote.path && (quote.path !== titleText || quote.sourceProjectId)) {
     const sourceProjName = quote.sourceProjectId
-      ? (sidebar?.projects || []).find(p => p?.id === quote.sourceProjectId)?.name || ""
+      ? (getSidebar()?.projects || []).find(p => p?.id === quote.sourceProjectId)?.name || ""
       : "";
     const subPathText = sourceProjName ? `${sourceProjName} · ${quote.path}` : quote.path;
     const subPath = element("span", "quote-preview-path", subPathText);

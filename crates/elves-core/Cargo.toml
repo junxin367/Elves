@@ -22,6 +22,7 @@ calamine = { version = "0.38", default-features = false }
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 csv = "1"
 directories.workspace = true
+elves-protocol-types = { path = "../elves-protocol-types" }
 flate2.workspace = true
 futures-util = "0.3"
 fs2.workspace = true

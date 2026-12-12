@@ -1,11 +1,11 @@
 // 新建会话的记忆设置与默认项：按授权记住后端、实例与模型，Codex 默认项的读取与同步，新会话权限模式，分支读取与选中新建的会话。
 
 import { permissionModeKnown, permissionOptions } from "../../permissions.js";
-import { setWorkspaceBranch } from "../../session-files.js";
+import { setWorkspaceBranch } from "../../ui/workspace-branch.js";
 import { notice } from "../../ui/notice.js";
 import { saveSharedSettings, selectThread, updateComposer } from "../../core/actions.js";
 import { getMainPaneRef, readMainSessionState } from "../../core/pane-registry.js";
-import { connected, nativeConnectionVersion, session } from "../../core/state.js";
+import { getConnected, getNativeConnectionVersion, session } from "../../core/state.js";
 import { api } from "../api.js";
 import {
   codexCreationDefaultsState, creationBranchRead, creationBranchSnapshot, creationProject,
@@ -29,7 +29,7 @@ export function refreshNewChatBranch() {
     return;
   }
   // 用户要求新建页展示所选项目的当前分支；按授权、运行方式和本次选择隔离，晚到响应不能串到另一项目。
-  const key = JSON.stringify([privateInputScope(session), nativeConnectionVersion ?? null, creationProject, readMainSessionState().selectionToken]);
+  const key = JSON.stringify([privateInputScope(session), getNativeConnectionVersion() ?? null, creationProject, readMainSessionState().selectionToken]);
   if (creationBranchRead?.key === key && creationBranchRead.badge === badge) return creationBranchRead.promise;
   // 与现有 15 秒连接/侧栏轮询同步刷新，不因输入、展开菜单或重复渲染而频繁启动 Git。
   if (creationBranchSnapshot?.key === key && Date.now() - creationBranchSnapshot.loadedAt < 15000) {
@@ -42,7 +42,7 @@ export function refreshNewChatBranch() {
   setWorkspaceBranch(badge, creationBranchSnapshot?.key === key ? creationBranchSnapshot.git : null, "读取分支…");
   const current = () => creationBranchRead === record && !record.controller.signal.aborted
     && readMainSessionState().creating && session && getMainPaneRef("branchBadge") === badge
-    && JSON.stringify([privateInputScope(session), nativeConnectionVersion ?? null, creationProject, readMainSessionState().selectionToken]) === key;
+    && JSON.stringify([privateInputScope(session), getNativeConnectionVersion() ?? null, creationProject, readMainSessionState().selectionToken]) === key;
   record.promise = api("/api/workspace/context", { projectId: creationProject }, undefined, record.controller.signal)
     .then(result => {
       if (!current()) return;
@@ -94,7 +94,7 @@ export function codexCreationDefaultsKey() {
   // 实例模型设置变更（含单实例硬失效）后，新建默认值和在途旧读取同时失效，不能继续显示旧模型或已关闭的 Ultra。
   const instanceVersion = typeof getModelSettingsVersion === "function" ? getModelSettingsVersion(activeInstanceId()) : 0;
   return readMainSessionState().creating && session?.capabilities?.codexSessionDefaults === true && !isClaude() && !isAntigravity()
-    ? JSON.stringify([privateInputScope(session), nativeConnectionVersion, creationProject, readMainSessionState().selectionVersion, modelSettingsVersion, instanceVersion]) : "";
+    ? JSON.stringify([privateInputScope(session), getNativeConnectionVersion(), creationProject, readMainSessionState().selectionVersion, modelSettingsVersion, instanceVersion]) : "";
 }
 export function codexCreationDefaults() {
   const key = codexCreationDefaultsKey();
@@ -102,7 +102,7 @@ export function codexCreationDefaults() {
 }
 export function syncCodexCreationDefaults() {
   const key = codexCreationDefaultsKey();
-  if (key && codexCreationDefaultsState?.key !== key && connected)
+  if (key && codexCreationDefaultsState?.key !== key && getConnected())
     void loadCodexCreationDefaults().catch(() => {});
 }
 export async function loadCodexCreationDefaults(force = false) {

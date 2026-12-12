@@ -1400,7 +1400,7 @@ async function createSidebarPrefClient(disk, extra = {}) {
       if (!currentSession || currentSession.readOnly) {
         return Promise.reject(new Error("当前授权为只读，不能修改共享设置"));
       }
-      if (!stateMod.connected) {
+      if (!stateMod.getConnected()) {
         return Promise.reject(new Error("当前处于离线状态，无法保存共享设置"));
       }
       if (extra.sharedSaveError) {
@@ -1429,9 +1429,9 @@ async function createSidebarPrefClient(disk, extra = {}) {
     get bridgeCalls() { return bridgeCalls; },
     get session() { return stateMod.session; },
     set session(v) { stateMod.setSession(v); },
-    get connected() { return stateMod.connected; },
+    get connected() { return stateMod.getConnected(); },
     set connected(v) { stateMod.setConnected(v); },
-    get sidebar() { return stateMod.sidebar; },
+    get sidebar() { return stateMod.getSidebar(); },
     set sidebar(v) { stateMod.setSidebar(v); },
     get sidebarFilters() { return sidebarActions.sidebarFilters; },
     changeSidebarView(mode) {
@@ -1613,7 +1613,7 @@ async function createRecentSidebarHarness({ disk = createMemoryStorage(), showPi
           if (typeof loadSidebarImpl === "function") {
             await loadSidebarImpl(payload?.cursor ?? null, { fresh: true });
           }
-          return structuredClone(stateMod.sidebar);
+          return structuredClone(stateMod.getSidebar());
         }
         return { ok: true };
       }),
@@ -1708,7 +1708,7 @@ async function createRecentSidebarHarness({ disk = createMemoryStorage(), showPi
     reloadThread: async () => {},
     renderSidebar: () => renderSidebarWithSync(),
     saveSharedSettings: patch => {
-      if (stateMod.session?.readOnly || !stateMod.connected) {
+      if (stateMod.session?.readOnly || !stateMod.getConnected()) {
         return Promise.reject(new Error("当前不可修改共享设置"));
       }
       if (patch?.sidebar) {
@@ -1734,9 +1734,9 @@ async function createRecentSidebarHarness({ disk = createMemoryStorage(), showPi
   const ctx = {
     get session() { return stateMod.session; },
     set session(v) { stateMod.setSession(v); },
-    get connected() { return stateMod.connected; },
+    get connected() { return stateMod.getConnected(); },
     set connected(v) { stateMod.setConnected(v); },
-    get sidebar() { return stateMod.sidebar; },
+    get sidebar() { return stateMod.getSidebar(); },
     set sidebar(v) { stateMod.setSidebar(v); },
     get selectedId() { return mainState.selectedId; },
     set selectedId(v) { mainState.selectedId = v; },
@@ -3428,9 +3428,9 @@ async function createIndependentPromptOptimizationHarness(initialBackend = "clau
     set selectedGoal(v) { selectedGoal = v; },
     get selectedScheduledAt() { return selectedScheduledAt; },
     set selectedScheduledAt(v) { selectedScheduledAt = v; },
-    get sending() { return stateMod.busy === true; },
+    get sending() { return stateMod.getBusy() === true; },
     set sending(v) { stateMod.setBusy(Boolean(v)); },
-    get stopping() { return stateMod.stopping === true; },
+    get stopping() { return stateMod.getStopping() === true; },
     set stopping(v) { stateMod.setStopping(Boolean(v)); },
     compactingSubmit: false,
   };
@@ -3548,11 +3548,11 @@ async function createIndependentPromptOptimizationHarness(initialBackend = "clau
   h.context = {
     get session() { return stateMod.session; },
     set session(v) { stateMod.setSession(v); },
-    get connected() { return stateMod.connected; },
+    get connected() { return stateMod.getConnected(); },
     set connected(v) { stateMod.setConnected(v); },
-    get busy() { return stateMod.busy; },
+    get busy() { return stateMod.getBusy(); },
     set busy(v) { stateMod.setBusy(v); },
-    get stopping() { return stateMod.stopping; },
+    get stopping() { return stateMod.getStopping(); },
     set stopping(v) { stateMod.setStopping(v); },
     get readOnly() { return readOnlyFlag; },
     set readOnly(v) { readOnlyFlag = v; },
@@ -5106,7 +5106,7 @@ async function createQueuedReceiptHarness({ disk = createMemoryStorage(), refres
       "features/queue/queued-edit.js": createQueuedEditMock(),
       "features/queue/queued-edit-recovery.js": { checkQueuedMessageEdit: async () => null },
       "features/session/capabilities.js": createCapabilitiesMock({
-        backendConnected: () => stateMod?.connected ?? true,
+        backendConnected: () => stateMod?.getConnected() ?? true,
         isActiveThread: () => isActiveThreadFn(),
       }),
       "features/session/fast-mode.js": {
@@ -5188,9 +5188,9 @@ async function createQueuedReceiptHarness({ disk = createMemoryStorage(), refres
     selectedSkills: [],
     selectedGoal: null,
     selectedScheduledAt: null,
-    get sending() { return stateMod.busy === true; },
+    get sending() { return stateMod.getBusy() === true; },
     set sending(v) { stateMod.setBusy(Boolean(v)); },
-    get stopping() { return stateMod.stopping === true; },
+    get stopping() { return stateMod.getStopping() === true; },
     set stopping(v) { stateMod.setStopping(Boolean(v)); },
     sendingPayload: null,
     compactingSubmit: false,
@@ -5349,11 +5349,11 @@ async function createQueuedReceiptHarness({ disk = createMemoryStorage(), refres
   const ctx = {
     get session() { return stateMod.session; },
     set session(v) { stateMod.setSession(v); },
-    get connected() { return stateMod.connected; },
+    get connected() { return stateMod.getConnected(); },
     set connected(v) { stateMod.setConnected(v); },
-    get busy() { return stateMod.busy; },
+    get busy() { return stateMod.getBusy(); },
     set busy(v) { stateMod.setBusy(v); },
-    get stopping() { return stateMod.stopping; },
+    get stopping() { return stateMod.getStopping(); },
     set stopping(v) { stateMod.setStopping(v); },
     get selectedId() { return mainState.selectedId; },
     set selectedId(v) { mainState.selectedId = v; },
@@ -6178,7 +6178,7 @@ async function createSidebarReadHarness() {
   });
 
   const context = {
-    get sidebar() { return stateMod.sidebar; },
+    get sidebar() { return stateMod.getSidebar(); },
     get sidebarBusy() { return sidebarActions.sidebarBusy; },
     loadSidebar: (...args) => listMod.loadSidebar(...args),
     changeSidebar: (...args) => sidebarActions.changeSidebar(...args),

@@ -459,12 +459,18 @@ test("windowed-transcript: 选区/编辑/流式/锚点 Pin 保护绝不卸载且
   assert.deepEqual([...rangeSet], ["turn-1", "turn-2", "turn-3"]);
 });
 
-test("windowed-transcript: live-tail ↔ detached-window 双模式切换与 shouldAllowPruneNonContiguous 门禁", () => {
+test("windowed-transcript: live-tail ↔ detached-window 双模式切换与统一窗口边界元数据", () => {
   const ctrl = createWindowedTranscriptController();
   assert.equal(ctrl.mode, WINDOW_MODES.LIVE_TAIL);
-  assert.equal(ctrl.shouldAllowPruneNonContiguous(), true);
+  assert.equal(ctrl.isLiveTail(), true);
+  assert.equal(ctrl.isDetached(), false);
+  assert.equal(ctrl.olderCursor, null);
   assert.equal(ctrl.anchorTurnId, null);
   assert.equal(ctrl.hasNewer, false);
+
+  ctrl.setOlderCursor("180");
+  assert.equal(ctrl.olderCursor, "180");
+  assert.equal(ctrl.hasOlder, true, "LIVE_TAIL 下设置 olderCursor 须同步 hasOlder");
 
   ctrl.enterDetachedWindow({
     anchorTurnId: "t-420",
@@ -474,7 +480,9 @@ test("windowed-transcript: live-tail ↔ detached-window 双模式切换与 shou
     totalTurns: 1200
   });
   assert.equal(ctrl.mode, WINDOW_MODES.DETACHED);
-  assert.equal(ctrl.shouldAllowPruneNonContiguous(), false, "分离窗口下严禁后台刷新裁剪非连续轮次");
+  assert.equal(ctrl.isDetached(), true);
+  assert.equal(ctrl.isLiveTail(), false);
+  assert.equal(ctrl.olderCursor, null, "进入分离窗口须清空旧实时尾游标");
   assert.equal(ctrl.anchorTurnId, "t-420");
   assert.equal(ctrl.anchorTurnSeq, 420);
   assert.equal(ctrl.hasOlder, true);
@@ -487,9 +495,11 @@ test("windowed-transcript: live-tail ↔ detached-window 双模式切换与 shou
   assert.equal(ctrl.hasNewer, true);
   assert.equal(ctrl.totalTurns, 1205);
 
-  ctrl.returnToLiveTail({ hasOlder: true, totalTurns: 1210 });
+  ctrl.returnToLiveTail({ olderCursor: "1200", hasOlder: true, totalTurns: 1210 });
   assert.equal(ctrl.mode, WINDOW_MODES.LIVE_TAIL);
-  assert.equal(ctrl.shouldAllowPruneNonContiguous(), true);
+  assert.equal(ctrl.isLiveTail(), true);
+  assert.equal(ctrl.isDetached(), false);
+  assert.equal(ctrl.olderCursor, "1200");
   assert.equal(ctrl.anchorTurnId, null);
   assert.equal(ctrl.anchorTurnSeq, null);
   assert.equal(ctrl.hasNewer, false);
@@ -791,7 +801,7 @@ async function withHydratePipelineHarness(hydrateImpl, runTest) {
         stripGoalSentinelForDisplay: v => String(v || ""),
         withStableMessageLayout: (_root, fn) => fn?.()
       },
-      "message-actions.js": { renderMessageActions: noop },
+      "features/messages/message-actions.js": { renderMessageActions: noop },
       "session-status.js": { sessionStatusPresentation: () => ({ label: "", tone: "" }) },
       "ui/button.js": { createButton: createUiButton },
       "ui/clipboard.js": { copyText: asyncNoop },
@@ -1540,7 +1550,7 @@ async function withWindowedPipelineHarness({
         waitForMarkdownRenderer: asyncNoop,
         withStableMessageLayout: (_root, fn) => fn?.()
       },
-      "message-actions.js": { renderMessageActions: noop },
+      "features/messages/message-actions.js": { renderMessageActions: noop },
       "session-status.js": { sessionStatusPresentation: () => ({ label: "", tone: "" }) },
       "ui/button.js": { createButton: createUiButton },
       "ui/clipboard.js": { copyText: asyncNoop },
@@ -2075,7 +2085,7 @@ test("生产集成：活跃跨多轮划词选区经 selectionchange 自动 Pin �
   });
 });
 
-test("生产集成：jumpToTurn（本地/远程 detached-window/空窗/竞态取消/切会话）+ pruneNonContiguous 保护 + returnToLiveTail", async () => {
+test("生产集成：jumpToTurn（本地/远程 detached-window/空窗/竞态取消/切会话）+ LIVE_TAIL 统一窗口保护 + returnToLiveTail", async () => {
   let turnsAroundBehavior = async () => ({ ok: true, turns: [], anchorTurnSeq: null, hasOlder: false, hasNewer: false, totalTurns: 0 });
   let apiBehavior = async path => {
     if (path === "/api/read/thread") {
@@ -2183,7 +2193,7 @@ test("生产集成：jumpToTurn（本地/远程 detached-window/空窗/竞态取
     assert.equal(detachedRes.turnId, "t-50");
     assert.equal(detachedRes.turnSeq, 50);
     assert.equal(h.pane.windowController.mode, WINDOW_MODES.DETACHED);
-    assert.equal(h.pane.windowController.shouldAllowPruneNonContiguous(), false);
+    assert.equal(h.pane.windowController.isDetached(), true);
     assert.equal(h.pane.state.followMessages, false);
     assert.equal(h.markReadCalls.length, 0, "进入 detached-window 绝不得触发 markThreadRead");
     assert.ok(h.pane.getRenderedTurnNode("t-50"), "锚点轮次 t-50 必须挂载到 DOM");
@@ -2191,7 +2201,7 @@ test("生产集成：jumpToTurn（本地/远程 detached-window/空窗/竞态取
     const newerBtn = h.messagesEl.querySelector(".history-load-newer");
     assert.ok(newerBtn, "detached-window 且 hasNewer 时底部须渲染 .history-load-newer 回到最新消息按钮");
 
-    // ---- 4. detached-window 保护 pruneNonContiguous 与后台刷新 ----
+    // ---- 4. detached-window 隔离后台最新页刷新 ----
     const allTurnIds = Array.from({ length: 200 }, (_, i) => `t-${i}`);
     h.historyMod.applyHistoryPageToState(
       {
@@ -2249,7 +2259,7 @@ test("生产集成：jumpToTurn（本地/远程 detached-window/空窗/竞态取
     newerBtn.click();
     await new Promise(r => setTimeout(r, 15));
     assert.equal(h.pane.windowController.mode, WINDOW_MODES.LIVE_TAIL, "returnToLiveTail 后必须回到 live-tail 模式");
-    assert.equal(h.pane.windowController.shouldAllowPruneNonContiguous(), true);
+    assert.equal(h.pane.windowController.isLiveTail(), true);
     assert.equal(h.pane.state.followMessages, true, "回到实时尾后必须恢复贴底跟随");
     assert.equal(h.pane.state.turns.has("t-199"), true, "回到实时尾后必须拉回最新页轮次 t-199");
     assert.equal(h.pane.state.turns.has("t-50"), false, "回到实时尾后旧分离窗口轮次应被清理");
@@ -2366,7 +2376,7 @@ test("回归 [P0-1]：真实 rememberTranscript 在 DETACHED 禁写 liveStore/tr
         waitForMarkdownRenderer: asyncNoop,
         withStableMessageLayout: (_root, fn) => fn?.()
       },
-      "message-actions.js": { renderMessageActions: noop },
+      "features/messages/message-actions.js": { renderMessageActions: noop },
       "session-status.js": { sessionStatusPresentation: () => ({ label: "", tone: "" }) },
       "ui/button.js": { createButton: ({ label = "", onClick = null } = {}) => uiButton(label, label, onClick) },
       "ui/clipboard.js": { copyText: asyncNoop },
@@ -2757,7 +2767,7 @@ test("回归 [P1-1]：真实 markVisibleThreadRead 在 DETACHED 拦截所有提�
         waitForMarkdownRenderer: asyncNoop,
         withStableMessageLayout: (_root, fn) => fn?.()
       },
-      "message-actions.js": { renderMessageActions: noop },
+      "features/messages/message-actions.js": { renderMessageActions: noop },
       "session-status.js": { sessionStatusPresentation: () => ({ label: "", tone: "" }) },
       "skill-path.js": { COMMAND_SKILL_NAME_RE: /^$/, canonicalSkillPathKey: v => v, resolveMessageSkillPath: () => null },
       "ui/button.js": { createButton: ({ label = "", onClick = null } = {}) => uiButton(label, label, onClick) },
@@ -5803,13 +5813,13 @@ test("回归 [ARCH-004 R1 / 项 4（ARCH-005 交叉承接）]：history-view 真
       "ui/popup.js": { activePopup: null, closePopup: noop, togglePopup: noop }
     },
     async maLoader => {
-      const realMessageActions = await maLoader.importModule("message-actions.js");
+      const realMessageActions = await maLoader.importModule("features/messages/message-actions.js");
       await withWindowedPipelineHarness({
         threadId: "codex-r1-arch005",
         turnOffsetHeight: 120,
         clientHeight: 500,
         extraMocks: {
-          "message-actions.js": {
+          "features/messages/message-actions.js": {
             renderMessageActions: (rootNode, item, options, callbacks) => {
               const state = realMessageActions.messageActionState({ item, ...options });
               observed.push({ itemId: item.id, options, state });
