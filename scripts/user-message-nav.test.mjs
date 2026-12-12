@@ -461,7 +461,8 @@ async function runWithNavModule(fn, { extraMocks = {}, reducedMotion = false } =
     },
     async loader => {
       const mod = await loader.importModule("features/conversation/user-message-nav.js");
-      return fn(mod, { doc, win });
+      const statusMod = await loader.importModule("features/conversation/user-message-nav-status.js");
+      return fn(mod, { doc, win, statusMod });
     },
     {
       globals: {
@@ -2321,7 +2322,7 @@ test("ARCH-R02: /api/read/turnIndex 返回 503 sessionStoreSyncing 时展示服�
 });
 
 test("ARCH-R02: /api/read/turnsAround 503 同步中支持预览卡重试恢复，且导航失败绝不显示 not_found_or_unavailable 等内部原因码", async () => {
-  await runWithNavModule(async (mod, { doc }) => {
+  await runWithNavModule(async (mod, { doc, statusMod }) => {
     const hostEl = createMiniElement("section", doc, "conversation");
     const messagesEl = createMiniElement("div", doc, "messages");
     messagesEl.clientHeight = 500;
@@ -2399,9 +2400,10 @@ test("ARCH-R02: /api/read/turnsAround 503 同步中支持预览卡重试恢复�
     assert.ok(notices.every(n => !String(n.msg).includes("not_found_or_unavailable")), "Toast 提示绝不得包含内部原因码 not_found_or_unavailable");
     assert.equal(stNotFound.previewRetryBtn.hidden, false, "跳转失败后预览卡应显示重试按钮");
 
-    // 2) 校验 formatNavJumpFailureMessage 对其余内部原因码一律转译为中文
+    // 2) 校验 formatNavJumpFailureMessage（由 user-message-nav-status.js 独占导出，原模块不再重新导出）对其余内部原因码一律转译为中文
+    assert.equal("formatNavJumpFailureMessage" in mod, false, "user-message-nav.js 不得再重新导出 formatNavJumpFailureMessage");
     for (const rawCode of ["not_found_or_unavailable", "aborted_or_stale", "disposed_or_unbound", "read_failed"]) {
-      const text = mod.formatNavJumpFailureMessage({ ok: false, reason: rawCode });
+      const text = statusMod.formatNavJumpFailureMessage({ ok: false, reason: rawCode });
       assert.ok(!text.includes(rawCode), `formatNavJumpFailureMessage 不得原样输出 ${rawCode}，实得：${text}`);
       assert.ok(/[\u4e00-\u9fff]/.test(text), `formatNavJumpFailureMessage 应输出中文，实得：${text}`);
     }

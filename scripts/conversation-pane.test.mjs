@@ -9,7 +9,7 @@ import {
   validateSingleSourceMainSessionBoundary,
 } from "./check-harness-assets.mjs";
 import { loadHarnessCss } from "./harness-css-helper.mjs";
-import { withHarnessMocks } from "./harness-esm-loader.mjs";
+import { createHarnessModuleLoader, withHarnessMocks } from "./harness-esm-loader.mjs";
 
 if (typeof globalThis.document === "undefined") {
   globalThis.document = {
@@ -2937,5 +2937,151 @@ test("ARCH-R02: /api/read/history、/api/read/turnsAround、/api/read/hydrateOut
     globalThis.localStorage = prevLocalStorage;
   }
 });
+
+test("ARCH-R17: conversation-pane 消息导航复用 loadDeferredModule（5 秒冷却 + 重试上限单次提示不再加载）", async () => {
+  const notices = [];
+  const observedRetries = [];
+  let nowMs = 100_000;
+  const origDateNow = Date.now;
+  Date.now = () => nowMs;
+
+  const realLazyLoader = createHarnessModuleLoader({
+    mocks: {
+      "ui/button.js": { createButton: () => ({}) },
+      "ui/dom.js": { element: () => ({ setAttribute() {}, append() {}, replaceChildren() {} }) },
+      "ui/notice.js": { notice: () => {} }
+    }
+  });
+  let loader = null;
+  try {
+    const { loadDeferredModule: realLoadDeferred } = await realLazyLoader.importModule("core/lazy-page.js");
+    const makeNavEl = tag => {
+      const el = {
+        tagName: String(tag || "div").toUpperCase(),
+        className: "",
+        hidden: false,
+        dataset: {},
+        style: {},
+        children: [],
+        isConnected: true,
+        scrollTop: 0,
+        scrollHeight: 600,
+        clientHeight: 600,
+        attrs: new Map(),
+        classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
+        setAttribute(k, v) { this.attrs.set(k, String(v)); },
+        getAttribute(k) { return this.attrs.get(k) ?? null; },
+        removeAttribute(k) { this.attrs.delete(k); },
+        append(...nodes) { this.children.push(...nodes); },
+        replaceChildren(...nodes) { this.children = [...nodes]; },
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        addEventListener() {},
+        removeEventListener() {},
+        remove() {},
+        getBoundingClientRect: () => ({ top: 0, left: 0, width: 1200, height: 600, bottom: 600, right: 1200 })
+      };
+      return el;
+    };
+
+    loader = createHarnessModuleLoader({
+      mocks: {
+        "ui/notice.js": { notice: (msg, err) => notices.push({ msg, err }), syncNoticeOwner() {}, clearNotice() {} },
+        "core/lazy-page.js": {
+          loadDeferredModule: (key, _loadFn) => realLoadDeferred(key, async retry => {
+            observedRetries.push(retry);
+            throw new Error(`nav fail ${retry}`);
+          })
+        }
+      },
+      globals: {
+        requestAnimationFrame: () => 1,
+        cancelAnimationFrame() {},
+        matchMedia: () => ({ matches: true, addEventListener() {}, removeEventListener() {} }),
+        document: {
+          hidden: false,
+          documentElement: { dataset: {}, style: {} },
+          head: makeNavEl("head"),
+          body: makeNavEl("body"),
+          createElement: tag => makeNavEl(tag),
+          getElementById: () => null,
+          querySelector: () => null,
+          querySelectorAll: () => [],
+          addEventListener() {},
+          removeEventListener() {},
+          getSelection: () => null
+        },
+        window: {
+          innerWidth: 1440,
+          matchMedia: () => ({ matches: true, addEventListener() {}, removeEventListener() {} }),
+          addEventListener() {},
+          removeEventListener() {},
+          dispatchEvent() { return true; }
+        }
+      }
+    });
+    const { createSessionPanel } = await loader.importModule("features/conversation/conversation-pane.js");
+    const root = makeNavEl("section");
+    const messages = makeNavEl("div");
+    const pane = createSessionPanel({
+      mode: "main",
+      threadId: "t-r17-nav",
+      attachElements: { root, messages },
+      registerAsMain: false
+    });
+    pane.setTurns(new Map([["turn-1", { id: "turn-1", items: [] }]]));
+
+    // 第 1 次失败（retry=0）：首次可见触发加载（并发渲染回调与 setVisible 共用同一次 loadDeferredModule 请求，只提示一次）
+    pane.setVisible(true);
+    await new Promise(resolve => setTimeout(resolve, 15));
+    assert.deepEqual(observedRetries, [0]);
+    assert.deepEqual(notices.map(n => n.msg), ["消息导航加载失败，请稍后重试。"]);
+
+    // 失败后 5 秒内再次渲染（force=false）：不得再次加载或重复提示
+    nowMs += 2000;
+    pane.renderMessages(true);
+    await new Promise(resolve => setTimeout(resolve, 15));
+    assert.deepEqual(observedRetries, [0], "失败后 5 秒内再次渲染不得触发加载");
+    assert.equal(notices.length, 1, "失败后 5 秒内再次渲染不得重复提示");
+
+    // 超过 5 秒后第 2、3 次失败（retry=1, 2）
+    nowMs += 4000;
+    pane.renderMessages(true);
+    await new Promise(resolve => setTimeout(resolve, 15));
+    assert.deepEqual(observedRetries, [0, 1]);
+    assert.equal(notices.length, 2);
+
+    nowMs += 6000;
+    pane.renderMessages(true);
+    await new Promise(resolve => setTimeout(resolve, 15));
+    assert.deepEqual(observedRetries, [0, 1, 2]);
+    assert.equal(notices.length, 3);
+    assert.equal(notices[2].msg, "消息导航加载失败，请稍后重试。");
+
+    // 第 4 次触发：命中 loadDeferredModule 上限（3 次），提示刷新文案一次
+    nowMs += 6000;
+    pane.renderMessages(true);
+    await new Promise(resolve => setTimeout(resolve, 15));
+    assert.equal(notices.length, 4);
+    assert.equal(notices[3].msg, "页面模块多次加载失败，请刷新页面后重试。");
+
+    // 第 5 次（包括强制触发布局变更与切换会话后）：每个面板只提示一次，之后不再自动加载
+    nowMs += 6000;
+    pane.handleLayoutChanged();
+    pane.rebind({ threadId: "t-r17-nav-2" });
+    pane.setTurns(new Map([["turn-2", { id: "turn-2", items: [] }]]));
+    pane.handleLayoutChanged();
+    await new Promise(resolve => setTimeout(resolve, 15));
+    assert.equal(notices.length, 4, "达重试上限后不得重复提示");
+    assert.deepEqual(observedRetries, [0, 1, 2], "达重试上限后不得再触发加载");
+
+    pane.dispose();
+  } finally {
+    Date.now = origDateNow;
+    loader?.dispose?.();
+    realLazyLoader.dispose();
+  }
+});
+
 
 

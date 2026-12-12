@@ -88,7 +88,9 @@ export function loadDeferredModule(cacheKey, loadModule, { preloadDeps = [] } = 
   const retryCount = moduleRetryCounts.get(cacheKey) || 0;
   // 严格强制有限重试上限，防止反复关闭重开或右键点击持续向 Module Map 灌注 ?retry=4,5,6... 条目。
   if (retryCount >= MAX_DEFERRED_MODULE_RETRIES) {
-    return Promise.reject(new Error("页面模块多次加载失败，请刷新页面后重试。"));
+    const error = new Error("页面模块多次加载失败，请刷新页面后重试。");
+    error.code = "DEFERRED_MODULE_RETRY_EXHAUSTED";
+    return Promise.reject(error);
   }
   const request = (async () => {
     await ensureDepsReachable(preloadDeps);

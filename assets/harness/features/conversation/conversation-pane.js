@@ -18,6 +18,7 @@ import {
   isElementLayoutVisible, markTrackedScrollersHiddenIn, restoreTrackedScrollersIn
 } from "../../ui/scroll-follow.js";
 import { createStateBlock } from "../../ui/state-block.js";
+import { loadDeferredModule } from "../../core/lazy-page.js";
 import { isDeferredToolOutputStub } from "../../core/object-capabilities.js";
 import { getOpenOverlaySnapshot } from "../../core/overlay-coordinator.js";
 import {
@@ -595,7 +596,9 @@ export function createSessionPanel({
   let delegatedSubScrollers = null;
   let widthAnchor = null;
   let composerController = null;
-  let userMessageNav = null, navLoading = false, navRetry = 0, navRetryAt = 0;
+  let userMessageNav = null;
+  let navRetryAt = 0;
+  let navRetryExhausted = false;
   let lastTabStateSignature = "";
   let ownedMediaPreviewDialog = null;
   // 显式记录本面板实际获取的 (scope, threadId) 租约，确保登出/换授权时即使全局 session 已先置空也能准确归还旧 scope 租约。
@@ -1099,9 +1102,7 @@ export function createSessionPanel({
     const title = typeof state.thread.title === "string" ? state.thread.title : undefined;
     const closed = state.thread.sideThreadClosed === true;
     // 用户要求侧边标签显示真实执行状态：沿用原生状态及等待判断，不把发送中、排队或待确认占位当成执行中。
-    const paneOnline = registerMain
-      ? getConnected()
-      : (backendConnected(state.thread || { id }));
+    const paneOnline = isPaneConnectionAvailable();
     const running = paneOnline && !getPageLeaving() && !closed && !missing
       && ["active", "inProgress", "running"].includes(type)
       && attention !== "waiting";
@@ -1921,7 +1922,8 @@ export function createSessionPanel({
       updateScrollControl();
       scheduleWindowSyncOnScroll();
       schedulePaneHistoryLoad();
-      ensureUserMessageNav(); userMessageNav?.refresh?.();
+      ensureUserMessageNav();
+      userMessageNav?.refresh?.();
     });
     resizeObserver.observe(messagesEl);
     for (const extraNode of callbacks.observeExtraNodes?.() || []) {
@@ -1956,6 +1958,17 @@ export function createSessionPanel({
     }
   }
 
+  function cancelRenderAndHistoryFrames() {
+    if (messageFrame != null && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(messageFrame);
+      messageFrame = null;
+    }
+    if (historyLoadFrame != null && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(historyLoadFrame);
+      historyLoadFrame = null;
+    }
+  }
+
   function resetPaneTransientFields({ clearVersions = true } = {}) {
     clearPendingStreamItems();
     inFlightHydrateTasks.clear();
@@ -1968,14 +1981,7 @@ export function createSessionPanel({
     const currentlyVisible = isElementLayoutVisible(messagesEl);
     lastObservedClientHeight = currentlyVisible ? messagesEl.clientHeight : 0;
     layoutWasHidden = !currentlyVisible;
-    if (messageFrame != null && typeof cancelAnimationFrame === "function") {
-      cancelAnimationFrame(messageFrame);
-      messageFrame = null;
-    }
-    if (historyLoadFrame != null && typeof cancelAnimationFrame === "function") {
-      cancelAnimationFrame(historyLoadFrame);
-      historyLoadFrame = null;
-    }
+    cancelRenderAndHistoryFrames();
     historyLoadVisibleItems = false;
     state.pendingScrollKeep = true;
     state.pendingRenderDirty = false;
@@ -2000,20 +2006,8 @@ export function createSessionPanel({
       windowController.setOlderCursor(null);
       state.knownTurnCount = null;
       state.sideHistoryVersion = null;
-      state.notifiedStatus = null;
-      state.notifiedPassiveTurnId = undefined;
-      state.notifiedPassiveStartedAtMs = null;
-      state.notifiedTokenUsage = undefined;
-      state.notifiedGoal = undefined;
-      state.notifiedQueue = null;
-      state.notifiedQueueEdits = null;
-      state.notifiedQueueRevision = null;
-      state.queueSnapshotVersion = null;
-      if (state.retiredQueueEpochs instanceof Set) state.retiredQueueEpochs.clear();
-      else state.retiredQueueEpochs = new Set();
-      state.notifiedQuestions = null;
+      resetNotifiedSnapshots({ clearQueueTracking: true });
       state.notifiedFastMode = undefined;
-      state.passiveReadPending = false;
     }
   }
 
@@ -2058,7 +2052,8 @@ export function createSessionPanel({
       pruneLiveThreadStores(released.lease.scope, nextThreadId || null);
     }
     composerController?.onRebind?.({ expectDraftRestore: true });
-    navRetryAt = 0; userMessageNav?.onSessionChanged?.();
+    navRetryAt = 0;
+    userMessageNav?.onSessionChanged?.();
     return {
       bindingEpoch: state.bindingEpoch,
       bindingToken: state.bindingToken,
@@ -2098,7 +2093,8 @@ export function createSessionPanel({
     root.dataset.bindingEpoch = String(state.bindingEpoch);
     if (released.lease && released.remaining === 0) pruneLiveThreadStores(released.lease.scope);
     composerController?.onRebind?.({ expectDraftRestore: true });
-    navRetryAt = 0; userMessageNav?.onSessionChanged?.();
+    navRetryAt = 0;
+    userMessageNav?.onSessionChanged?.();
     return { bindingEpoch: state.bindingEpoch, bindingToken: state.bindingToken, threadId: "" };
   }
 
@@ -2768,27 +2764,17 @@ export function createSessionPanel({
           }
           break;
         case "send_settled": {
-          if (receiptEvent.action === "editMessage" && receiptEvent.completed) {
+          if (receiptEvent.action === "editMessage"
+              && (receiptEvent.completed || receiptEvent.editFailedAfterRevert)) {
+            const needsFullSelect = !receiptEvent.completed
+              || !receiptEvent.editHandoff
+              || receiptEvent.editHandoff.needsFullSelect;
             try {
-              if (!receiptEvent.editHandoff || receiptEvent.editHandoff.needsFullSelect) {
-                if (typeof callbacks.onForceSelectThread === "function") await callbacks.onForceSelectThread(id);
-                else await dataController.reloadThread();
+              if (needsFullSelect && typeof callbacks.onForceSelectThread === "function") {
+                await callbacks.onForceSelectThread(id);
               } else {
                 await dataController.reloadThread();
               }
-            } catch {}
-            finally {
-              if (!disposed) {
-                composerController?.updateComposer?.();
-                if (currentThreadId() === id) schedulePaneMessages();
-              }
-            }
-            break;
-          }
-          if (receiptEvent.action === "editMessage" && !receiptEvent.completed && receiptEvent.editFailedAfterRevert) {
-            try {
-              if (typeof callbacks.onForceSelectThread === "function") await callbacks.onForceSelectThread(id);
-              else await dataController.reloadThread();
             } catch {}
             finally {
               if (!disposed) {
@@ -2911,10 +2897,7 @@ export function createSessionPanel({
       if (!visible) return;
       composerController?.onPageVisible?.();
       syncPresence();
-      const id = currentThreadId();
-      const paneOnline = registerMain
-        ? getConnected()
-        : (backendConnected(state.thread || (id ? { id } : null)));
+      const paneOnline = isPaneConnectionAvailable();
       if (opened && paneOnline && !dataController.isEnded() && capabilities.poll) {
         dataController.scheduleReload(120);
         dataController.schedulePoll();
@@ -3006,14 +2989,7 @@ export function createSessionPanel({
         cancelWindowSyncFrame();
         // 隐藏面板时清空该面板的 StreamTextPacer 陈旧游标，避免切回标签后大段重播打字机或终态闪回退字。
         clearStreamPacer(streamKeyPrefix);
-        if (messageFrame != null && typeof cancelAnimationFrame === "function") {
-          cancelAnimationFrame(messageFrame);
-          messageFrame = null;
-        }
-        if (historyLoadFrame != null && typeof cancelAnimationFrame === "function") {
-          cancelAnimationFrame(historyLoadFrame);
-          historyLoadFrame = null;
-        }
+        cancelRenderAndHistoryFrames();
         composerController?.onHidden?.();
         userMessageNav?.onSessionChanged?.();
         paneCloseOwnedMediaPreview();
@@ -3036,7 +3012,8 @@ export function createSessionPanel({
       seedStreamPacerFromTurns(state.turns, streamKeyPrefix, state.renderedItems);
       composerController?.onVisible?.();
       doRenderMessages(state.pendingScrollKeep);
-      ensureUserMessageNav(); userMessageNav?.refresh?.();
+      ensureUserMessageNav();
+      userMessageNav?.refresh?.();
       restoreViewportScroll({ anchor: restoreAnchor, scrollTop: savedScrollTop, force: true });
       syncPresence();
       syncTabState(true);
@@ -3078,14 +3055,7 @@ export function createSessionPanel({
       dataController.dispose();
       clearPendingStreamItems();
       clearScrollShrinkBuffer(messagesEl);
-      if (messageFrame != null && typeof cancelAnimationFrame === "function") {
-        cancelAnimationFrame(messageFrame);
-        messageFrame = null;
-      }
-      if (historyLoadFrame != null && typeof cancelAnimationFrame === "function") {
-        cancelAnimationFrame(historyLoadFrame);
-        historyLoadFrame = null;
-      }
+      cancelRenderAndHistoryFrames();
       cancelWindowSyncFrame();
       if (typeof document !== "undefined" && typeof document.removeEventListener === "function") {
         document.removeEventListener("selectionchange", handleSelectionChange);
@@ -3107,25 +3077,13 @@ export function createSessionPanel({
       if (streamKeyPrefix) unregisterStreamPacerListener(paneId);
       clearStreamPacer(streamKeyPrefix);
       unregisterActivityMap(state.renderedActivities);
-      for (const activity of state.renderedActivities.values()) {
-        for (const group of activity?.commandGroups?.values?.() || []) {
-          group?.commandGroupState?.cancelTransition?.();
-        }
-      }
-      for (const cached of state.renderedItems.values()) {
-        cached.node?.messageActionBinding?.dispose?.();
-      }
-      for (const view of state.turnPlanNodes.values()) {
-        view?.resizeObserver?.disconnect?.();
-      }
-      state.renderedItems.clear();
-      state.renderedTurns.clear();
-      state.renderedActivities.clear();
-      state.turnPlanNodes.clear();
+      clearRenderedDomState({ clearTurnPlans: true });
       composerController?.dispose?.();
       composerController = null;
       userMessageNav?.dispose?.();
-      userMessageNav = null; navLoading = false; navRetry = 0; navRetryAt = 0;
+      userMessageNav = null;
+      navRetryAt = 0;
+      navRetryExhausted = false;
       taskPlanScroll?.dispose?.();
       taskPlanScroll = null;
       delegatedSubScrollers?.dispose?.();
@@ -3191,30 +3149,61 @@ export function createSessionPanel({
   }
   const isDesktopMainForNav = () => !disposed && visible && paneMode === "main"
     && !state.creating && (typeof matchMedia !== "function" || matchMedia("(min-width:761px)").matches);
-  // ARCH-R10：桌面主会话按需加载消息导航；失败清状态、规范中文提示并支持 ?retry= 重试。
+  // ARCH-R10 / ARCH-R17：桌面主会话按需加载消息导航；统一复用 loadDeferredModule 管理缓存、去重与有限重试上限。
   function ensureUserMessageNav(force = false) {
-    if (userMessageNav || navLoading || !root || !messagesEl || !state.turns.size || !isDesktopMainForNav()) return;
+    if (userMessageNav || navRetryExhausted || !root || !messagesEl || !state.turns.size || !isDesktopMainForNav()) return;
     if (!force && Date.now() < navRetryAt) return;
-    navLoading = true;
-    const n = navRetry;
-    void (n > 0 ? import(`./user-message-nav.js?retry=${n}`) : import("./user-message-nav.js")).then(mod => {
-      if (disposed || userMessageNav || typeof mod?.createUserMessageNav !== "function") return;
-      navRetry = 0; navRetryAt = 0;
+    void loadDeferredModule(
+      "user-message-nav",
+      retry => (retry > 0 ? import(`./user-message-nav.js?retry=${retry}`) : import("./user-message-nav.js"))
+    ).then(mod => {
+      if (disposed || userMessageNav) return;
+      navRetryAt = 0;
       userMessageNav = mod.createUserMessageNav({
-        hostEl: root, messagesEl, getThreadId: () => currentThreadId(), getOwnerScope: () => activeScope(),
-        getTurns: () => state.turns, getTurnNode: turnId => getRenderedTurnNode(turnId),
+        hostEl: root,
+        messagesEl,
+        getThreadId: () => currentThreadId(),
+        getOwnerScope: () => activeScope(),
+        getTurns: () => state.turns,
+        getTurnNode: turnId => getRenderedTurnNode(turnId),
         jumpToTurn: jumpOptions => pane.jumpToTurn(jumpOptions),
-        onBeforeScrollNavigate: () => { scrollFollow?.setFollow?.(false); setFollowMessages(false); },
-        performNavigationScroll, scrollToVirtualTurn, isDesktopMain: isDesktopMainForNav
+        onBeforeScrollNavigate: () => {
+          scrollFollow?.setFollow?.(false);
+          setFollowMessages(false);
+        },
+        performNavigationScroll,
+        scrollToVirtualTurn,
+        isDesktopMain: isDesktopMainForNav
       });
-      userMessageNav.mount(); userMessageNav.refresh?.();
-    }).catch(() => {
-      navRetry += 1; navRetryAt = Date.now() + 5000;
-      if (!disposed && isDesktopMainForNav()) notice("消息导航加载失败，请稍后重试。", true);
-    }).finally(() => { navLoading = false; });
+      userMessageNav.mount();
+      userMessageNav.refresh?.();
+    }).catch(error => {
+      const exhaustedMessage = "页面模块多次加载失败，请刷新页面后重试。";
+      const exhausted = error?.code === "DEFERRED_MODULE_RETRY_EXHAUSTED"
+        || error?.message === exhaustedMessage;
+      if (exhausted) {
+        if (!navRetryExhausted) {
+          navRetryExhausted = true;
+          if (!disposed && isDesktopMainForNav()) notice(exhaustedMessage, true);
+        }
+        return;
+      }
+      const now = Date.now();
+      const shouldNotify = now >= navRetryAt;
+      navRetryAt = now + 5000;
+      if (shouldNotify && !disposed && isDesktopMainForNav()) {
+        notice("消息导航加载失败，请稍后重试。", true);
+      }
+    });
   }
-  if (paneMode === "main" && root && messagesEl) onTranscriptRender(() => { ensureUserMessageNav(); userMessageNav?.refresh?.(); });
-  syncSubagentMetaBar(); constructed = true;
+  if (paneMode === "main" && root && messagesEl) {
+    onTranscriptRender(() => {
+      ensureUserMessageNav();
+      userMessageNav?.refresh?.();
+    });
+  }
+  syncSubagentMetaBar();
+  constructed = true;
   if (!registerMain && composerController) composerController.updateComposer?.();
   return pane;
 }

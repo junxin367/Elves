@@ -8301,7 +8301,7 @@ test("PC 端左侧会话列表方案 A（OPT-013 零逐帧重排纯 GPU 推栏�
       "ui/popup.js": { activePopup: null, closePopup() {}, fitPopup() {}, openPopup() {}, togglePopup() {} },
       "ui/select.js": { setSelectOptions() {} },
       "core/actions.js": { closeComposerMenus() {}, loadModels: async () => {}, mutate: async () => ({}), renderSidebar() {}, requireAuthentication() {}, updateComposer() {} },
-      "core/lazy-page.js": { SETTINGS_PAGE_PRELOAD_DEPS: [], mountLazyPage() {} },
+      "core/lazy-page.js": { SETTINGS_PAGE_PRELOAD_DEPS: [], mountLazyPage() {}, loadDeferredModule: (_key, load) => load(0) },
       "core/overlay-coordinator.js": { handleOverlayEscape() {} },
       "core/pane-registry.js": { disposeAllConversationPanes() {}, getMainConversationPane: () => null, notifyAllPanesWorkspaceVisibility() {} },
       "core/state.js": { app: makeNode(), getConnected: () => true, getNativeConnectionVersion: () => 1, session: { device: { id: "dev-1" }, capabilities: {} }, setSession() {}, setPageVisible() {}, getSidebar: () => ({ preferences: { mode: "project" } }) },
@@ -10647,7 +10647,7 @@ test("[F2-A / OPT-013 回归] @layer overrides 胜过 @layer features、#model-s
       "ui/popup.js": { activePopup: null, cancelPendingPopup() {}, closePopup() {}, fitPopup() {}, openPopup() {}, pendingPopup: null, togglePopup() {} },
       "ui/select.js": { setSelectOptions() {} },
       "core/actions.js": { closeComposerMenus() {}, loadModels: async () => {}, mutate: async () => ({}), renderSidebar() {}, requireAuthentication() {}, updateComposer() {} },
-      "core/lazy-page.js": { SETTINGS_PAGE_PRELOAD_DEPS: [], mountLazyPage() {} },
+      "core/lazy-page.js": { SETTINGS_PAGE_PRELOAD_DEPS: [], mountLazyPage() {}, loadDeferredModule: (_key, load) => load(0) },
       "core/overlay-coordinator.js": { handleOverlayEscape() {} },
       "core/pane-registry.js": { disposeAllConversationPanes() {}, getMainConversationPane: () => null, notifyAllPanesWorkspaceVisibility() {} },
       "core/state.js": { app: makeJointEl(), getConnected: () => true, getNativeConnectionVersion: () => 1, session: { device: { id: "dev-f2a" }, capabilities: {} }, setSession() {}, setPageVisible() {}, getSidebar: () => ({ preferences: { mode: "project" } }) },
@@ -11116,7 +11116,7 @@ test("回归 [ARCH-004 R1 / 项 3 & 7c]：左右并发推栏 A1/A2 交叉强制�
       "ui/select.js": { setSelectOptions() {} },
       "core/actions.js": { closeComposerMenus() {}, loadModels: async () => {}, mutate: async () => ({}), renderSidebar() {}, requireAuthentication() {}, updateComposer() {} },
       "core/bootstrap.js": { announceAppReady() {} },
-      "core/lazy-page.js": { SETTINGS_PAGE_PRELOAD_DEPS: [], mountLazyPage() {} },
+      "core/lazy-page.js": { SETTINGS_PAGE_PRELOAD_DEPS: [], mountLazyPage() {}, loadDeferredModule: (_key, load) => load(0) },
       "core/overlay-coordinator.js": { handleOverlayEscape() {} },
       "core/pane-registry.js": { disposeAllConversationPanes() {}, getMainConversationPane: () => null, notifyAllPanesWorkspaceVisibility() {} },
       "core/state.js": { app: makeCrossEl(), getConnected: () => true, getNativeConnectionVersion: () => 1, session: { device: { id: "d-cross" }, capabilities: {} }, setSession() {}, setPageVisible() {}, getSidebar: () => ({ preferences: { mode: "project" } }) },
@@ -11385,4 +11385,233 @@ test("回归 [ARCH-004 R1 / 项 3 & 7c]：左右并发推栏 A1/A2 交叉强制�
   assert.equal(mobileGetContext().threadId, "main-thread-1", "覆盖层关闭后应恢复主会话上下文");
 
   mobileTools.dispose();
+});
+
+test("ARCH-R17: lazy-session-tools 复用 loadDeferredModule 管理重试上限、按钮忙态与销毁前加载释放", async () => {
+  const makeStubEl = (tag, cls = "") => {
+    const attrs = new Map();
+    return {
+      tagName: String(tag || "div").toUpperCase(),
+      className: cls,
+      disabled: false,
+      hidden: false,
+      removed: false,
+      attrs,
+      classList: { contains: () => false, add() {}, remove() {} },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.get(k) ?? null; },
+      removeAttribute(k) { attrs.delete(k); },
+      addEventListener() {},
+      removeEventListener() {},
+      remove() { this.removed = true; },
+      after() {},
+    };
+  };
+
+  // 1) 真实 loadDeferredModule 驱动：前 3 次加载失败触发普通中文提示，第 4 次达上限仅提示一次且不再加载
+  {
+    const notices = [];
+    const observedRetries = [];
+    let failCount = 0;
+
+    const realLazyLoader = createHarnessModuleLoader({
+      mocks: {
+        "ui/button.js": { createButton: () => makeStubEl("button") },
+        "ui/dom.js": { element: tag => makeStubEl(tag) },
+        "ui/notice.js": { notice: () => {} },
+      },
+    });
+    trackLoader(realLazyLoader);
+    const { loadDeferredModule: realLoadDeferred } = await realLazyLoader.importModule("core/lazy-page.js");
+
+    const trigger = makeStubEl("button", "icon-button");
+    let insertedBtn = null;
+    trigger.after = node => {
+      insertedBtn = node;
+    };
+
+    const loader = createHarnessModuleLoader({
+      mocks: {
+        "platform.js": { isAndroidContainer: () => false },
+        "ui/notice.js": { notice: (msg, isErr) => notices.push({ msg, isErr }) },
+        "core/lazy-page.js": {
+          loadDeferredModule: (key, _loadFn) => realLoadDeferred(key, async retry => {
+            observedRetries.push(retry);
+            failCount += 1;
+            throw new Error(`network fail ${failCount}`);
+          }),
+        },
+      },
+      globals: {
+        document: { createElement: tag => makeStubEl(tag) },
+        window: {
+          matchMedia: () => ({
+            matches: true,
+            addEventListener() {},
+            removeEventListener() {},
+          }),
+        },
+      },
+    });
+    trackLoader(loader);
+    const { mountLazySessionTools } = await loader.importModule("features/session/lazy-session-tools.js");
+    const tools = mountLazySessionTools({
+      trigger,
+      getContext: () => ({ threadId: "t-r17", creating: false, projectId: "" }),
+    });
+    assert.ok(insertedBtn, "桌面端应插入占位工具按钮");
+    assert.equal(insertedBtn.hidden, false);
+
+    // 连续 3 次加载失败（retry = 0, 1, 2）
+    for (let i = 0; i < 3; i++) {
+      await assert.rejects(() => tools.ensureMounted(), /network fail/);
+      assert.equal(insertedBtn.disabled, false, "失败后应解除按钮禁用");
+      assert.equal(insertedBtn.getAttribute("aria-busy"), "false", "失败后应清除 aria-busy");
+    }
+    assert.deepEqual(observedRetries, [0, 1, 2], "应由 loadDeferredModule 递进传递 retry=0,1,2");
+    assert.deepEqual(
+      notices.map(item => item.msg),
+      [
+        "工作区工具加载失败，请重试。",
+        "工作区工具加载失败，请重试。",
+        "工作区工具加载失败，请重试。",
+      ],
+    );
+
+    // 第 4 次触发：命中 loadDeferredModule 3 次上限，仅提示一次刷新文案
+    const r4 = await tools.ensureMounted();
+    assert.equal(r4, null);
+    assert.equal(notices.length, 4);
+    assert.equal(notices[3].msg, "页面模块多次加载失败，请刷新页面后重试。");
+
+    // 第 5 次触发：不再自动加载，也不再重复提示
+    const r5 = await tools.ensureMounted();
+    assert.equal(r5, null);
+    assert.equal(notices.length, 4, "达重试上限后每个实例只提示一次，不再重复弹窗");
+    assert.deepEqual(observedRetries, [0, 1, 2], "达重试上限后不得再发起模块加载");
+    tools.dispose();
+  }
+
+  // 2) 加载中按钮保持 disabled/aria-busy，且加载完成前销毁会立即释放已挂载实例；390 移动端按钮隐藏且不触发加载
+  {
+    let resolveLoad = null;
+    let mountedDisposed = false;
+    let loadCalls = 0;
+    let insertedBtn = null;
+    const trigger = makeStubEl("button", "icon-button");
+    trigger.after = node => {
+      insertedBtn = node;
+    };
+
+    const loader = createHarnessModuleLoader({
+      mocks: {
+        "platform.js": { isAndroidContainer: () => false },
+        "ui/notice.js": { notice: () => {} },
+        "core/lazy-page.js": {
+          loadDeferredModule: () => {
+            loadCalls += 1;
+            return new Promise(resolve => {
+              resolveLoad = resolve;
+            });
+          },
+        },
+      },
+      globals: {
+        document: {
+          createElement: tag => makeStubEl(tag),
+        },
+        window: {
+          matchMedia: () => ({
+            matches: true,
+            addEventListener() {},
+            removeEventListener() {},
+          }),
+        },
+      },
+    });
+    trackLoader(loader);
+    const { mountLazySessionTools } = await loader.importModule("features/session/lazy-session-tools.js");
+    const tools = mountLazySessionTools({
+      trigger,
+      getContext: () => ({ threadId: "t-r17-busy", creating: false, projectId: "" }),
+    });
+
+    const pending = tools.ensureMounted();
+    assert.equal(insertedBtn.disabled, true, "加载中按钮必须 disabled");
+    assert.equal(insertedBtn.getAttribute("aria-busy"), "true", "加载中按钮必须 aria-busy=true");
+
+    // 加载返回时在 mountSessionTools 回调期间或返回前销毁
+    let mountedCount = 0;
+    resolveLoad({
+      mountSessionTools: () => {
+        mountedCount += 1;
+        tools.dispose();
+        return {
+          dispose: () => {
+            mountedDisposed = true;
+          },
+          updateContext() {},
+        };
+      },
+    });
+    const res = await pending;
+    assert.equal(res, null);
+    assert.equal(mountedCount, 1);
+    assert.equal(mountedDisposed, true, "加载完成前面板已销毁时必须立即释放实例");
+    assert.equal(loadCalls, 1);
+  }
+
+  // 3) 390 窄屏：按钮隐藏，点击与桌面分栏入口均不触发模块加载
+  {
+    let mobileLoadCalls = 0;
+    let insertedBtn = null;
+    let clickHandler = null;
+    const trigger = makeStubEl("button", "icon-button");
+    trigger.after = node => {
+      insertedBtn = node;
+    };
+    const mobileLoader = createHarnessModuleLoader({
+      mocks: {
+        "platform.js": { isAndroidContainer: () => false },
+        "ui/notice.js": { notice: () => {} },
+        "core/lazy-page.js": {
+          loadDeferredModule: () => {
+            mobileLoadCalls += 1;
+            return Promise.resolve({});
+          },
+        },
+      },
+      globals: {
+        document: {
+          createElement: tag => {
+            const el = makeStubEl(tag);
+            el.addEventListener = (type, fn) => {
+              if (type === "click") clickHandler = fn;
+            };
+            return el;
+          },
+        },
+        window: {
+          innerWidth: 390,
+          matchMedia: () => ({
+            matches: false,
+            addEventListener() {},
+            removeEventListener() {},
+          }),
+        },
+      },
+    });
+    trackLoader(mobileLoader);
+    const { mountLazySessionTools } = await mobileLoader.importModule("features/session/lazy-session-tools.js");
+    const tools = mountLazySessionTools({
+      trigger,
+      getContext: () => ({ threadId: "t-r17-390", creating: false, projectId: "" }),
+    });
+    assert.equal(insertedBtn.hidden, true, "390 窄屏下占位按钮必须隐藏");
+    clickHandler?.();
+    assert.equal(tools.openSideThread({ id: "side-1" }), false, "390 窄屏下桌面侧边入口应同步返回 false");
+    assert.equal(tools.openSideCreation(), null, "390 窄屏下桌面侧边创建应同步返回 null");
+    assert.equal(mobileLoadCalls, 0, "390 窄屏下不得触发工作区工具加载");
+    tools.dispose();
+  }
 });
