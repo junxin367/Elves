@@ -3590,17 +3590,13 @@ test("设置页默认权限模式菜单复用会话区权限菜单配置，公�
 
 
 test("Android 内置浏览器打开入口支持传递当前会话 threadId 并优先传工作区相对路径", async () => {
-  const [shellSrc, localFilesSrc, previewJava, routeJava, sessionJava, activityJava, mainJava] = await Promise.all([
-    readFile(new URL("../../assets/harness/features/shell.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/features/local-files.js", import.meta.url), "utf8"),
+  const [previewJava, routeJava, sessionJava, activityJava, mainJava] = await Promise.all([
     readFile(new URL("../../apps/elves-android/app/src/main/java/com/junxin367/elves/WorkspacePreview.java", import.meta.url), "utf8"),
     readFile(new URL("../../apps/elves-android/app/src/main/java/com/junxin367/elves/BrowserRoutePolicy.java", import.meta.url), "utf8"),
     readFile(new URL("../../apps/elves-android/app/src/main/java/com/junxin367/elves/BrowserSession.java", import.meta.url), "utf8"),
     readFile(new URL("../../apps/elves-android/app/src/main/java/com/junxin367/elves/BrowserActivity.java", import.meta.url), "utf8"),
     readFile(new URL("../../apps/elves-android/app/src/main/java/com/junxin367/elves/MainActivity.java", import.meta.url), "utf8"),
   ]);
-  assert.match(shellSrc, /return openAndroidBrowser\("", \{ threadId \}\);/);
-  assert.match(localFilesSrc, /isAndroidContainer\(\)\s+&& capabilities\?\.outsideWorkspace !== true && capabilities\?\.workspaceRelativePath/);
   assert.match(previewJava, /resolveRootSegments\(WorkspaceDocumentClient\.ParsedWorkspacePath parsed\)/);
   assert.match(routeJava, /static boolean isRelativeLocalFileInput\(String input\)/);
   assert.match(sessionJava, /void setWorkspaceThreadId\(String threadId\)/);
@@ -3608,7 +3604,215 @@ test("Android 内置浏览器打开入口支持传递当前会话 threadId 并�
   assert.match(activityJava, /session\.setWorkspaceThreadId\(pendingThreadId\)/);
   assert.match(mainJava, /parameters\.putString\("threadId", threadId\)/);
 
-  // 实际运行 openAndroidBrowser 验证桥接载荷结构（无 initialUrl 时带 threadId，有 initialUrl 时不重复带 threadId）
+  // 1) 真实挂载 features/shell.js 验证会话菜单「打开内置浏览器」向 openAndroidBrowser 传递当前会话 threadId
+  {
+    const env = createDomEnv({ width: 1280, height: 800 });
+    const appNode = env.element("div");
+    const domBySel = new Map();
+    const getSel = sel => {
+      if (!domBySel.has(sel)) {
+        const el = env.element("div");
+        el.id = sel.replace(/^#/, "");
+        domBySel.set(sel, el);
+      }
+      return domBySel.get(sel);
+    };
+    const browserCalls = [];
+    let capturedMenuOpts = null;
+    let mainState = { creating: false, selectedId: "thread_42", thread: { id: "thread_42" } };
+    const shellLoader = createHarnessModuleLoader({
+      globals: {
+        document: env.document,
+        window: env.window,
+        matchMedia: env.window.matchMedia,
+        getComputedStyle: env.window.getComputedStyle,
+        requestAnimationFrame: env.window.requestAnimationFrame,
+        cancelAnimationFrame: env.window.cancelAnimationFrame,
+        ResizeObserver: class { observe() {} disconnect() {} },
+        MutationObserver: class { observe() {} disconnect() {} },
+        localStorage: storage(),
+        sessionStorage: storage(),
+        location: new URL("https://harness.example/"),
+        history: env.window.history,
+      },
+      mocks: {
+        "ui/dom.js": {
+          $: sel => getSel(sel),
+          element: env.element,
+          button: (text, label, onClick, cls) => {
+            const b = env.element("button", cls, text);
+            if (label) b.setAttribute("aria-label", label);
+            if (onClick) b.onclick = onClick;
+            return b;
+          },
+        },
+        "ui/popup.js": createPopupMock(),
+        "ui/dialog.js": { ...(await import("../../assets/harness/ui/dialog.js")), confirmAction: async () => true },
+        "ui/notice.js": { notice() {}, syncNoticeOwner() {} },
+        "ui/clipboard.js": { ...(await import("../../assets/harness/ui/clipboard.js")), copyText: async () => true },
+        "ui/input.js": { ...(await import("../../assets/harness/ui/input.js")), applySearchInput: () => ({ sync() {}, dispose() {} }) },
+        "ui/select.js": { ...(await import("../../assets/harness/ui/select.js")), setSelectOptions() {} },
+        "ui/motion.js": { ...(await import("../../assets/harness/ui/motion.js")), canAnimateMotion: () => false, waitForMotionEnd: () => null },
+        "diagnostics.js": createDiagnosticsMock(),
+        "attachments.js": { ...(await import("../../assets/harness/attachments.js")), openVideoPreview: () => ({ close() {} }) },
+        "channels.js": {
+          ...(await import("../../assets/harness/channels.js")),
+          measurementsExcludingOrigin: (_o, list) => list || [],
+          prepareRemoteTunnelAccess: async () => {},
+          remoteChannelRoutes: () => [{ name: "FRP" }],
+          requestRemote: async () => ({}),
+        },
+        "background-tasks.js": {
+          ...(await import("../../assets/harness/background-tasks.js")),
+          watchTaskList: () => ({ value: () => ({ supported: true, items: [], reason: "" }), dispose() {}, observe() {} }),
+        },
+        "features/main-navigation.js": { mainNavigationItems: [], isElvesClient: () => false, showConversationPage: () => true, disposeMainNavigation() {}, mountMainNavigation() {} },
+        "features/api.js": { api: async () => ({ ok: true }), operationErrorState: () => null, receiptResultState: () => null, promoteReadPriority() {}, readTurnIndex: async () => ({}), readTurnsAround: async () => ({}), hydrateToolOutput: async () => ({}) },
+        "features/session/lifecycle.js": { disconnect() {}, refreshConnectionFromIndicator() {} },
+        "features/session/login.js": { showLogin() {} },
+        "features/session/open-in.js": { clientOpenInContext: () => ({}), applicationIcon: () => env.element("span"), mountWorkspaceOpenIn: () => ({ dispose() {} }), threadOpenInMenu: () => [], fileOpenInMenu: () => [], projectOpenInExplorer: async () => {} },
+        "features/conversation/conversation-pane.js": {
+          createSessionPanel: () => new Proxy({
+            id: "main",
+            mode: "main",
+            get state() { return mainState; },
+            get threadId() { return mainState.selectedId; },
+            get creating() { return mainState.creating; },
+            widthAnchor: { preserve(fn) { fn?.(); }, invalidate() {}, dispose() {} },
+            refs: new Proxy({}, { get: () => env.element("div") }),
+            elements: { messages: getSel("#messages") },
+            dispose() {},
+            setThread() {},
+          }, { get: (t, p) => (p in t ? t[p] : () => {}) }),
+        },
+        "features/session/lazy-session-tools.js": {
+          mountLazySessionTools: () => new Proxy({ hasMobileOverlay: () => false }, { get: (t, p) => (p in t ? t[p] : () => {}) }),
+        },
+        "session-menu.js": {
+          mountSessionMenu: opts => {
+            capturedMenuOpts = opts;
+            return new Proxy({}, { get: () => () => {} });
+          },
+        },
+        "platform.js": createPlatformMock({
+          isAndroidContainer: () => true,
+          openAndroidBrowser: (url, opts) => {
+            browserCalls.push({ url, opts });
+            return Promise.resolve();
+          },
+        }),
+      },
+    });
+    try {
+      const actionsMod = await shellLoader.importModule("core/actions.js");
+      actionsMod.registerActions(Object.fromEntries(actionsMod.ACTION_NAMES.map(name => [name, async () => {}])));
+      const stateMod = await shellLoader.importModule("core/state.js");
+      stateMod.setSession({ transport: "remote", readOnly: false, device: { id: "dev-android", createdAtMs: 1 }, capabilities: {} });
+      stateMod.setConnected(true);
+      const paneReg = await shellLoader.importModule("core/pane-registry.js");
+      const shellMod = await shellLoader.importModule("features/shell.js");
+      // 将 app 指向假节点供 shell() 挂载
+      env.document.querySelector = sel => (sel === "#app" ? appNode : getSel(sel));
+      shellMod.shell();
+      assert.ok(capturedMenuOpts?.openBrowser, "shell.js 必须为会话菜单提供 openBrowser 回调");
+      // 确认 paneRegistry 返回的主会话状态供 shell.openBrowser 读取
+      const registeredMain = paneReg.getMainConversationPane?.();
+      if (registeredMain) registeredMain.state = mainState;
+      await capturedMenuOpts.openBrowser();
+      assert.deepEqual(browserCalls.at(-1), { url: "", opts: { threadId: "thread_42" } }, "主会话应将 threadId 传给 openAndroidBrowser");
+      mainState = { creating: true, selectedId: "thread_42", thread: null };
+      if (registeredMain) registeredMain.state = mainState;
+      await capturedMenuOpts.openBrowser();
+      assert.deepEqual(browserCalls.at(-1), { url: "", opts: { threadId: "" } }, "新建会话态不传递旧 threadId");
+    } finally {
+      shellLoader.dispose();
+    }
+  }
+
+  // 2) 真实执行 features/local-files.js 验证 Android 内置浏览器优先传工作区相对路径，工作区外回退绝对路径
+  {
+    const browserUrls = [];
+    const lfLoader = createHarnessModuleLoader({
+      globals: {
+        location: new URL("https://harness.example/"),
+      },
+      mocks: {
+        "platform.js": createPlatformMock({
+          isAndroidContainer: () => true,
+          openAndroidBrowser: url => {
+            browserUrls.push(url);
+            return Promise.resolve();
+          },
+        }),
+        "workspace-preview.js": { openWorkspacePreviewWindow() {} },
+        "ui/notice.js": { notice() {} },
+        "ui/clipboard.js": { copyText: async () => true },
+        "ui/popup.js": createPopupMock(),
+        "core/pane-registry.js": {
+          readMainSessionState: () => ({ creating: false, selectedId: "thread_42", thread: { id: "thread_42", cwd: "/workspace" } }),
+        },
+        "core/state.js": createStateMock({
+          session: { device: { id: "dev-android" }, readOnly: false },
+        }),
+        "features/api.js": { api: async () => ({ ok: true }) },
+        "features/session/capabilities.js": createCapabilitiesMock({ privateInputScope: () => "dev-android" }),
+        "features/session/open-in.js": { applicationIcon: () => null, fileOpenInMenu: () => [] },
+        "features/quotes/selection.js": { resolveTargetWritablePane: () => null },
+        "features/session/related-state.js": { relatedSessionView: null },
+      },
+    });
+    try {
+      const lfMod = await lfLoader.importModule("features/local-files.js");
+      const refActions = lfMod.localFileReferenceActions({ openFile: () => {} });
+      const insideOptions = refActions.getMenuOptions("/workspace/temp/preview.html", null, {
+        exists: true,
+        kind: "file",
+        outsideWorkspace: false,
+        workspaceRelativePath: "temp/preview.html",
+        canPreview: true,
+        canOpenBrowserDesktop: true,
+        canOpenBrowserAndroid: true,
+        canReveal: false,
+        canOpenIn: false,
+        openInCategory: "none",
+      });
+      const insideBrowserItem = insideOptions.find(opt => opt?.value === "openBrowser");
+      assert.ok(insideBrowserItem?.action, "Android 工作区内文件应提供浏览器打开菜单项");
+      insideBrowserItem.action();
+      await flushMicrotasks();
+      assert.equal(
+        browserUrls.at(-1),
+        "https://harness.example/api/workspace/view/thread_42/temp/preview.html",
+        "Android 工作区内文件应优先使用 workspaceRelativePath 构造内置浏览器 URL",
+      );
+
+      const outsideOptions = refActions.getMenuOptions("/etc/hosts", null, {
+        exists: true,
+        kind: "file",
+        outsideWorkspace: true,
+        workspaceRelativePath: "should-not-use",
+        canPreview: true,
+        canOpenBrowserDesktop: true,
+        canOpenBrowserAndroid: true,
+        canReveal: false,
+        canOpenIn: false,
+        openInCategory: "none",
+      });
+      const outsideBrowserItem = outsideOptions.find(opt => opt?.value === "openBrowser");
+      assert.ok(outsideBrowserItem?.action);
+      outsideBrowserItem.action();
+      await flushMicrotasks();
+      assert.equal(
+        browserUrls.at(-1),
+        "https://harness.example/api/workspace/view/thread_42/%2Fetc/hosts",
+        "工作区外文件不得误用 workspaceRelativePath，应保留绝对路径",
+      );
+    } finally {
+      lfLoader.dispose();
+    }
+  }
+
+  // 3) 实际运行 openAndroidBrowser 验证桥接载荷结构（无 initialUrl 时带 threadId，有 initialUrl 时不重复带 threadId）
   const sent = [];
   const listeners = new Set();
   const loader = createHarnessModuleLoader({
@@ -4416,18 +4620,306 @@ test("聊天、设置及定时任务的模型菜单统一最小宽度 250px 与 
     }
   }
 
-  // 3) 核对设置与定时任务全部 5 处模型菜单均已接入统一宽度配置
-  const [instanceSettings, naming, promptOpt, scheduledTasks] = await Promise.all([
-    readFile(new URL("../../assets/harness/features/settings/instance-settings.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/features/settings/conversation-naming.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/features/composer/prompt-optimization.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/features/scheduled-tasks.js", import.meta.url), "utf8"),
-  ]);
-  assert.match(instanceSettings, /configureModelMenuWidth\(visibilityTrigger\)/);
-  assert.match(instanceSettings, /configureModelMenuWidth\(modelSelect\)/);
-  assert.match(naming, /configureModelMenuWidth\(models\)/);
-  assert.match(promptOpt, /configureModelMenuWidth\(modelControl\)/);
-  assert.match(scheduledTasks, /configureModelMenuWidth\(modelSelect\)/);
+  // 3) 真实挂载设置与定时任务 4 个模块，核对全部 5 处模型菜单触发器均应用统一宽度配置
+  {
+    const assertModelMenuWidth = (trigger, name) => {
+      assert.ok(trigger, `应能挂载并找到模型触发器：${name}`);
+      assert.equal(trigger.popupWidth, MODEL_MENU_MIN_WIDTH, `${name} 须设置统一最小宽度`);
+      assert.equal(trigger.popupMaxWidth, MODEL_MENU_MAX_WIDTH, `${name} 须设置统一最大宽度`);
+      assert.equal(trigger.popupAutoWidth, true, `${name} 须开启自适应宽度`);
+    };
+    const env = createDomEnv({ width: 1280, height: 800 });
+    const select = selectComponentHarness();
+    const sharedSettingsStub = {
+      ready: true,
+      revision: 1,
+      epoch: "ep-1",
+      error: "",
+      settings: {
+        conversationNaming: { enabled: true, refresh: false, instanceId: "codex:local", model: "gpt-5", maxTitleChars: 24, systemPrompt: "" },
+        promptOptimization: { instanceId: "codex:local", model: "gpt-5", reasoningEffort: "medium", style: "concise", includeRecentContext: false, prompts: { concise: "p" } },
+      },
+    };
+    const menuLoader = createHarnessModuleLoader({
+      globals: {
+        document: env.document,
+        window: env.window,
+        matchMedia: env.window.matchMedia,
+        getComputedStyle: env.window.getComputedStyle,
+        requestAnimationFrame: env.window.requestAnimationFrame,
+        cancelAnimationFrame: env.window.cancelAnimationFrame,
+        ResizeObserver: class { observe() {} disconnect() {} },
+        MutationObserver: class { observe() {} disconnect() {} },
+        localStorage: storage(),
+        sessionStorage: storage(),
+        location: new URL("http://127.0.0.1:45222/"),
+        history: env.window.history,
+      },
+      mocks: {
+        "ui/dom.js": {
+          $: (sel, root) => root?.querySelector?.(sel) ?? env.document.querySelector(sel),
+          element: env.element,
+          button: (text, label, onClick, cls) => {
+            const b = env.element("button", cls, text);
+            if (label) b.setAttribute("aria-label", label);
+            if (onClick) b.onclick = onClick;
+            return b;
+          },
+        },
+        "ui/button.js": createButtonMock(env.element),
+        "ui/icons.js": {
+          icon: name => env.element("span", `ui-icon ui-icon--${name}`, name),
+          promptOptimizationIcon: () => env.element("span", "opt-icon"),
+        },
+        "ui/select.js": {
+          selectControl: (id, label, options, value, cls) => {
+            const c = env.element("button", `select-trigger ${cls || ""}`.trim());
+            if (id) c.id = id;
+            if (label) c.setAttribute("aria-label", label);
+            c.selectOptions = options || [];
+            c.value = value ?? "";
+            return c;
+          },
+          setSelectOptions: (c, options, value) => { c.selectOptions = options || []; if (value !== undefined) c.value = value; },
+          setSelectValue: (c, value) => { c.value = value; },
+        },
+        "ui/switch.js": {
+          createSwitch: ({ checked = false, ariaLabel = "" } = {}) => {
+            const s = env.element("input", "ui-switch");
+            s.type = "checkbox";
+            s.checked = Boolean(checked);
+            if (ariaLabel) s.setAttribute("aria-label", ariaLabel);
+            return s;
+          },
+          setSwitchState: (s, { checked } = {}) => { if (checked !== undefined) s.checked = Boolean(checked); },
+        },
+        "ui/badge.js": { createBadge: ({ label = "" } = {}) => env.element("span", "ui-badge", label), setBadgeVariant() {} },
+        "ui/segmented.js": {
+          createSegmented: (opts = {}) => ({
+            root: env.element("div"),
+            items: (opts.items || opts.options || []).map(() => env.element("button")),
+            setValue() {},
+            setDisabled() {},
+          }),
+        },
+        "ui/datetime.js": {
+          closeDateTimePicker() {},
+          createDateTimePicker: () => env.element("div", "ui-datetime"),
+          setDateTimeInvalid() {},
+          setDateTimePresets() {},
+          setDateTimeValue() {},
+        },
+        "ui/input.js": {
+          ...(await import("../../assets/harness/ui/input.js")),
+          createTextInput: ({ id = "" } = {}) => Object.assign(env.element("input"), id ? { id } : {}),
+          createTextarea: ({ id = "" } = {}) => Object.assign(env.element("textarea"), id ? { id } : {}),
+          createSearchInput: () => ({ root: env.element("div"), input: env.element("input"), sync() {} }),
+          createUnitInput: ({ id = "" } = {}) => ({ root: env.element("div"), input: Object.assign(env.element("input"), id ? { id } : {}), setError() {} }),
+        },
+        "ui/state-block.js": { createStateBlock: () => env.element("div", "ui-state-block"), syncStateStage() {} },
+        "ui/dialog.js": {
+          confirmAction: async () => true,
+          openSettingsPrompt: async () => null,
+          createModalDialog: ({ id = "" } = {}) => {
+            const dialog = env.element("div", "ui-modal");
+            if (id) dialog.id = id;
+            const body = env.element("div");
+            const foot = env.element("div");
+            const closeButton = env.element("button");
+            dialog.append(body, foot);
+            dialog.close = () => { dialog.isConnected = false; };
+            return {
+              dialog,
+              body,
+              foot,
+              closeButton,
+              open: () => { env.document.body.append(dialog); },
+              requestClose: () => { dialog.isConnected = false; },
+            };
+          },
+        },
+        "ui/notice.js": { notice() {} },
+        "ui/popup.js": createPopupMock(),
+        "ui/tooltip.js": { bindRichTooltip: () => () => {} },
+        "platform.js": createPlatformMock({ isAndroidContainer: () => false }),
+        "core/actions.js": createActionsMock(),
+        "core/pane-registry.js": {
+          ...(await import("../../assets/harness/core/pane-registry.js")),
+          getAllRegisteredConversationPanes: () => [],
+          getConversationPanesForThread: () => [],
+          getMainConversationPane: () => null,
+          readMainSessionState: () => ({ creating: false, selectedId: null, thread: null }),
+        },
+        "core/state.js": createStateMock({
+          connected: true,
+          session: {
+            device: { id: "dev-menu-width" },
+            readOnly: false,
+            capabilities: { promptOptimizationSettings: true, scheduledTasks: true },
+          },
+          sidebar: { threads: [], projects: [], preferences: { mode: "list" } },
+        }),
+        "features/main-navigation.js": { isElvesClient: () => true, showConversationPage: () => true },
+        "features/session/capabilities.js": createCapabilitiesMock({ privateInputScope: () => "dev-menu-width" }),
+        "features/session/instances.js": {
+          sessionInstances: [{ id: "codex:local", backend: "codex", label: "Codex", ready: true, installed: true, enabled: true }],
+          sessionTypes: [],
+          activeInstanceId: () => "codex:local",
+          conversationInstanceId: () => "codex:local",
+          enabledInstanceIds: () => ["codex:local"],
+          availableSessionInstances: () => [{ id: "codex:local", backend: "codex", label: "Codex", ready: true, installed: true, enabled: true }],
+          installedSessionInstances: () => [{ id: "codex:local", backend: "codex", label: "Codex", ready: true, installed: true, enabled: true }],
+          sessionInstanceEnabled: () => true,
+          applySessionInstances() {},
+          sessionInstanceInfo: () => ({ id: "codex:local", backend: "codex", label: "Codex", ready: true }),
+          instancePickerOptions: () => [{ value: "codex:local", label: "Codex", icon: "codex" }],
+        },
+        "features/session/instance-catalog.js": {
+          applySessionPreferences() {},
+          loadSessionInstances: async () => [{ id: "codex:local", backend: "codex", label: "Codex", ready: true, installed: true, enabled: true }],
+          setInstanceDisplay: async () => {},
+          renderSessionInstances() {},
+        },
+        "features/session/thread-cache.js": createThreadCacheMock({ readCachedInstanceModels: () => null }),
+        "features/settings/shared-state.js": {
+          sharedSettingsState: sharedSettingsStub,
+          sharedSettingsWritable: () => true,
+          subscribeSharedSettings: () => () => {},
+        },
+        "features/settings/instance-settings-cache.js": {
+          abortInstanceSettingsRead() {},
+          cachedInstanceSettings: () => null,
+          hydratePersistedInstanceSettings: async () => null,
+          instanceSettingsIdentity: (id, section) => `${id}:${section}`,
+          invalidateInstanceSettings() {},
+          purgeInstanceSettings() {},
+          readInstanceSettings: async (_id, _section, opts = {}) => {
+            const res = {
+              ok: true,
+              instanceId: "codex:local",
+              backend: "codex",
+              readOnly: false,
+              revision: "r1",
+              preferenceRevision: "p1",
+              models: [{ model: "gpt-5", displayName: "GPT-5" }],
+              settings: {
+                hiddenModelIds: [],
+                todo: true,
+                memories: false,
+                multiAgent: false,
+                goals: false,
+                ultraReasoningEnabled: false,
+                compactionModelEnabled: true,
+                compactionModel: "gpt-5",
+                compactionModelMode: "auto",
+              },
+              extraSettings: [{
+                id: "compactionModel",
+                group: "缓存与压缩",
+                kind: "enum",
+                label: "手动压缩模型",
+                description: "指定手动压缩使用的模型",
+                readOnly: false,
+                enabledKey: "compactionModelEnabled",
+                modeKey: "compactionModelMode",
+                modeOptions: [{ value: "auto", label: "自动" }],
+                options: [{ value: "session", label: "跟随会话模型" }, { value: "gpt-5", label: "GPT-5" }],
+              }],
+            };
+            opts?.onUpdate?.(res);
+            return res;
+          },
+          storeInstanceSettings() {},
+          syncInstanceCatalogAndStore: async (_id, _section, value) => value,
+          settingsEnvironments: async () => [{ id: "codex:local", backend: "codex", label: "Codex", ready: true, installed: true, enabled: true }],
+          settingsPageCache: () => ({ get: () => null, set() {}, delete() {}, clear() {} }),
+        },
+        "features/settings/instance-api-settings.js": { mountInstanceApiSettings: () => ({ dispose() {} }) },
+        "features/api.js": {
+          api: async path => {
+            if (path === "/api/settings/prompt-optimization") {
+              return { defaults: { instanceId: "codex:local", model: "gpt-5", reasoningEffort: "medium", style: "concise", includeRecentContext: false, prompts: { concise: "p" } } };
+            }
+            if (path === "/api/settings/environments") {
+              return { instances: [{ id: "codex:local", backend: "codex", label: "Codex", ready: true, installed: true, enabled: true }] };
+            }
+            if (path === "/api/models" || path.startsWith("/api/models?")) {
+              return { models: [{ id: "gpt-5", label: "GPT-5" }] };
+            }
+            if (path === "/api/settings/instances") {
+              return {
+                instances: [{
+                  id: "codex:local",
+                  backend: "codex",
+                  label: "Codex",
+                  ready: true,
+                  installed: true,
+                  enabled: true,
+                  revision: "r1",
+                  settings: { compactionModelEnabled: true, compactionModel: "gpt-5", compactionModelMode: "auto" },
+                  options: [{
+                    id: "compactionModel",
+                    section: "general",
+                    kind: "enum",
+                    label: "手动压缩模型",
+                    enabledKey: "compactionModelEnabled",
+                    modeKey: "compactionModelMode",
+                    modeOptions: [{ value: "auto", label: "自动" }],
+                    options: [{ value: "session", label: "跟随会话模型" }, { value: "gpt-5", label: "GPT-5" }],
+                  }],
+                }],
+              };
+            }
+            if (path === "/api/scheduled-tasks") return { tasks: [] };
+            return { ok: true };
+          },
+        },
+      },
+    });
+    try {
+      // 3.1 instance-settings.js：显示模型触发器 + 手动压缩模型选择器（2 处）
+      const instSettingsMod = await menuLoader.importModule("features/settings/instance-settings.js");
+      const instHost = env.element("div");
+      env.document.body.append(instHost);
+      const instView = instSettingsMod.mountInstanceSettingsPage({
+        page: instHost,
+        section: "general",
+        getSelectedInstance: () => "codex:local",
+        setSelectedInstance: noop,
+      });
+      await instView.show(true);
+      await flushMicrotasks();
+      assertModelMenuWidth(instHost.querySelector("#settings-general-hiddenModelIds"), "instance-settings 显示模型");
+      assertModelMenuWidth(instHost.querySelector(".instance-setting-compaction-model-select"), "instance-settings 手动压缩模型");
+      instView.dispose();
+
+      // 3.2 conversation-naming.js：命名模型选择器（1 处）
+      const namingMod = await menuLoader.importModule("features/settings/conversation-naming.js");
+      const namingHost = env.element("div");
+      env.document.body.append(namingHost);
+      const namingView = namingMod.mountConversationNaming(namingHost);
+      assertModelMenuWidth(namingHost.querySelector("#conversation-naming-model"), "conversation-naming 命名模型");
+      namingView?.dispose?.();
+
+      // 3.3 prompt-optimization.js：优化模型选择器（1 处）
+      const promptOptMod = await menuLoader.importModule("features/composer/prompt-optimization.js");
+      await promptOptMod.openPromptOptimizationSettings();
+      await flushMicrotasks();
+      assertModelMenuWidth(env.document.body.querySelector("#prompt-optimization-model"), "prompt-optimization 优化模型");
+      promptOptMod.promptOptimizationSettingsDialog?.close?.();
+
+      // 3.4 scheduled-tasks.js：定时任务请求模型选择器（1 处）
+      const scheduledMod = await menuLoader.importModule("features/scheduled-tasks.js");
+      const scheduledHost = env.element("div");
+      env.document.body.append(scheduledHost);
+      const scheduledPage = scheduledMod.mountScheduledTasksPage(scheduledHost);
+      assertModelMenuWidth(scheduledHost.querySelector("#scheduled-model"), "scheduled-tasks 请求模型");
+      if (typeof scheduledPage === "function") scheduledPage();
+      else scheduledPage?.dispose?.();
+    } finally {
+      menuLoader.dispose();
+    }
+  }
 });
 
 
@@ -4737,14 +5229,155 @@ test("权限选择器可保留未确认占位，显式选择才触发 change", (
 
 
 test("权限入口紧邻加号，手机固定图标宽度且底栏强制单行", async () => {
-  const [composerSrc, shellSrc, devServerSrc] = await Promise.all([
-    readFile(new URL("../../assets/harness/features/composer/composer-dom.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/features/shell.js", import.meta.url), "utf8"),
-    readFile(new URL("../dev-harness.mjs", import.meta.url), "utf8"),
-  ]);
-  assert.match(composerSrc, /controls\.append\(addBtn,\s*\.\.\.\(permissionsBtn \? \[permissionsBtn\] : \[\]\),/);
-  assert.match(shellSrc, /mountComposer:\s*createSessionComposer/);
+  const devServerSrc = await readFile(new URL("../dev-harness.mjs", import.meta.url), "utf8");
   assert.match(devServerSrc, /"\/api\/settings\/permissions"/);
+
+  // 1) 真实调用 createComposerDom 验证权限按钮挂载在 addBtn 紧邻其后（无权限能力时不插入）
+  {
+    const env = createDomEnv({ width: 390, height: 844 });
+    const composerLoader = createHarnessModuleLoader({
+      globals: { document: env.document, window: env.window },
+      mocks: {
+        "ui/dom.js": { $: () => null, element: env.element, button: () => env.element("button") },
+        "ui/icons.js": {
+          icon: name => env.element("span", `ui-icon ui-icon--${name}`, name),
+          promptOptimizationIcon: () => env.element("span", "opt-icon"),
+        },
+        "ui/select.js": {
+          ...(await import("../../assets/harness/ui/select.js")),
+          selectControl: (id, label, options, value, cls) => {
+            const btn = env.element("button", `select-trigger ${cls || ""}`.trim());
+            if (id) btn.id = id;
+            if (label) btn.setAttribute("aria-label", label);
+            btn.selectOptions = options;
+            btn.value = value;
+            return btn;
+          },
+        },
+        "features/composer/prompt-optimization-icon.js": { promptOptimizationIcon: () => env.element("span", "opt-icon") },
+      },
+    });
+    try {
+      const { createComposerDom } = await composerLoader.importModule("features/composer/composer-dom.js");
+      const withPerm = createComposerDom({ pane: { root: env.element("div") }, semanticIds: true, capabilities: { permissions: true } }).dom;
+      const controls = withPerm.form.querySelector(".composer-controls");
+      assert.ok(controls && withPerm.permissionsBtn, "开启 permissions 能力时应渲染权限按钮");
+      assert.equal(controls.children[0], withPerm.addBtn, "加号按钮应位于控制区首位");
+      assert.equal(controls.children[1], withPerm.permissionsBtn, "权限入口必须紧邻加号按钮");
+      assert.equal(controls.children[2], withPerm.optimizeBtn);
+
+      const withoutPerm = createComposerDom({ pane: { root: env.element("div") }, semanticIds: false, capabilities: { permissions: false } }).dom;
+      const controlsNoPerm = withoutPerm.form.querySelector(".composer-controls");
+      assert.equal(withoutPerm.permissionsBtn, null);
+      assert.equal(controlsNoPerm.children[0], withoutPerm.addBtn);
+      assert.equal(controlsNoPerm.children[1], withoutPerm.optimizeBtn);
+    } finally {
+      composerLoader.dispose();
+    }
+  }
+
+  // 2) 真实挂载 features/shell.js 验证主会话面板使用 createSessionComposer 挂载输入区
+  {
+    const env = createDomEnv({ width: 1280, height: 800 });
+    const appNode = env.element("div");
+    const domBySel = new Map();
+    const getSel = sel => {
+      if (!domBySel.has(sel)) {
+        const el = env.element("div");
+        el.id = sel.replace(/^#/, "");
+        domBySel.set(sel, el);
+      }
+      return domBySel.get(sel);
+    };
+    const fakeCreateSessionComposer = function fakeCreateSessionComposer() {};
+    let capturedPanelOptions = null;
+    const shellLoader = createHarnessModuleLoader({
+      globals: {
+        document: env.document,
+        window: env.window,
+        matchMedia: env.window.matchMedia,
+        getComputedStyle: env.window.getComputedStyle,
+        requestAnimationFrame: env.window.requestAnimationFrame,
+        cancelAnimationFrame: env.window.cancelAnimationFrame,
+        ResizeObserver: class { observe() {} disconnect() {} },
+        MutationObserver: class { observe() {} disconnect() {} },
+        localStorage: storage(),
+        sessionStorage: storage(),
+        location: new URL("http://127.0.0.1:45222/"),
+        history: env.window.history,
+      },
+      mocks: {
+        "ui/dom.js": {
+          $: sel => getSel(sel),
+          element: env.element,
+          button: (text, label, onClick, cls) => {
+            const b = env.element("button", cls, text);
+            if (label) b.setAttribute("aria-label", label);
+            if (onClick) b.onclick = onClick;
+            return b;
+          },
+        },
+        "ui/popup.js": createPopupMock(),
+        "ui/dialog.js": { ...(await import("../../assets/harness/ui/dialog.js")), confirmAction: async () => true },
+        "ui/notice.js": { notice() {}, syncNoticeOwner() {} },
+        "ui/clipboard.js": { ...(await import("../../assets/harness/ui/clipboard.js")), copyText: async () => true },
+        "ui/input.js": { ...(await import("../../assets/harness/ui/input.js")), applySearchInput: () => ({ sync() {}, dispose() {} }) },
+        "ui/select.js": { ...(await import("../../assets/harness/ui/select.js")), setSelectOptions() {} },
+        "ui/motion.js": { ...(await import("../../assets/harness/ui/motion.js")), canAnimateMotion: () => false, waitForMotionEnd: () => null },
+        "diagnostics.js": createDiagnosticsMock(),
+        "attachments.js": { ...(await import("../../assets/harness/attachments.js")), openVideoPreview: () => ({ close() {} }) },
+        "channels.js": {
+          ...(await import("../../assets/harness/channels.js")),
+          measurementsExcludingOrigin: (_o, list) => list || [],
+          prepareRemoteTunnelAccess: async () => {},
+          remoteChannelRoutes: () => [],
+          requestRemote: async () => ({}),
+        },
+        "background-tasks.js": {
+          ...(await import("../../assets/harness/background-tasks.js")),
+          watchTaskList: () => ({ value: () => ({ supported: true, items: [], reason: "" }), dispose() {}, observe() {} }),
+        },
+        "features/main-navigation.js": { mainNavigationItems: [], isElvesClient: () => true, showConversationPage: () => true, disposeMainNavigation() {}, mountMainNavigation() {} },
+        "features/api.js": { api: async () => ({ ok: true }), operationErrorState: () => null, receiptResultState: () => null, promoteReadPriority() {}, readTurnIndex: async () => ({}), readTurnsAround: async () => ({}), hydrateToolOutput: async () => ({}) },
+        "features/session/lifecycle.js": { disconnect() {}, refreshConnectionFromIndicator() {} },
+        "features/session/login.js": { showLogin() {} },
+        "features/session/open-in.js": { clientOpenInContext: () => ({}), applicationIcon: () => env.element("span"), mountWorkspaceOpenIn: () => ({ dispose() {} }), threadOpenInMenu: () => [], fileOpenInMenu: () => [], projectOpenInExplorer: async () => {} },
+        "features/composer/session-composer.js": { createSessionComposer: fakeCreateSessionComposer },
+        "features/conversation/conversation-pane.js": {
+          createSessionPanel: opts => {
+            capturedPanelOptions = opts;
+            return new Proxy({
+              id: "main",
+              mode: "main",
+              state: { turns: new Map(), selectedId: null, creating: false },
+              widthAnchor: { preserve(fn) { fn?.(); }, invalidate() {}, dispose() {} },
+              refs: new Proxy({}, { get: () => env.element("div") }),
+              elements: { messages: getSel("#messages") },
+              dispose() {},
+              setThread() {},
+            }, { get: (t, p) => (p in t ? t[p] : () => {}) });
+          },
+        },
+        "features/session/lazy-session-tools.js": {
+          mountLazySessionTools: () => new Proxy({ hasMobileOverlay: () => false }, { get: (t, p) => (p in t ? t[p] : () => {}) }),
+        },
+        "session-menu.js": { mountSessionMenu: () => new Proxy({}, { get: () => () => {} }) },
+        "platform.js": createPlatformMock(),
+      },
+    });
+    registerCleanup(() => shellLoader.dispose());
+    const actionsMod = await shellLoader.importModule("core/actions.js");
+    actionsMod.registerActions(Object.fromEntries(actionsMod.ACTION_NAMES.map(name => [name, async () => {}])));
+    const stateMod = await shellLoader.importModule("core/state.js");
+    stateMod.setSession({ transport: "desktop", readOnly: false, device: { id: "dev-shell", createdAtMs: 1 }, capabilities: {} });
+    stateMod.setConnected(true);
+    env.document.querySelector = sel => (sel === "#app" ? appNode : getSel(sel));
+    const shellMod = await shellLoader.importModule("features/shell.js");
+    shellMod.shell();
+    assert.equal(capturedPanelOptions?.mode, "main");
+    assert.equal(capturedPanelOptions?.mountComposer, fakeCreateSessionComposer, "主会话面板必须挂载统一 createSessionComposer");
+  }
+
   const sheet = loadHarnessCss();
   const mobileMedia = { media: "(max-width: 760px)" };
   assert.ok(
@@ -7051,8 +7684,129 @@ test("光照滑块仅在自动主题下显示，5至40可保存并在切换模�
   pc.setSystemDark(false);
   assert.equal(pc.appearance.theme, "dark", "手动深色模式不应受系统颜色变化覆盖");
 
-  const appearanceDialogSource = await readFile(new URL("../../assets/harness/features/appearance/dialog.js", import.meta.url), "utf8");
-  assert.match(appearanceDialogSource, /<span id="appearance-theme-label">主题模式<\/span>/);
+  // 真实挂载 features/appearance/dialog.js 校验设置→外观页渲染“主题模式”标签及 aria-labelledby 绑定
+  {
+    const env = createDomEnv({ width: 1280, height: 800 });
+    const screen = env.element("div");
+    let capturedHtml = "";
+    Object.defineProperty(screen, "innerHTML", {
+      get() { return capturedHtml; },
+      set(val) { capturedHtml = String(val ?? ""); },
+    });
+    const fakeNode = () => {
+      const node = env.element("div");
+      node.value = "";
+      node.checked = false;
+      node.focus = noop;
+      node.click = noop;
+      node.querySelector = () => fakeNode();
+      node.querySelectorAll = () => [];
+      node.closest = () => {
+        const parent = env.element("div");
+        parent.append(env.element("span"));
+        return parent;
+      };
+      return node;
+    };
+    const nodesBySel = new Map();
+    const getNode = sel => {
+      if (!nodesBySel.has(sel)) nodesBySel.set(sel, fakeNode());
+      return nodesBySel.get(sel);
+    };
+    screen.querySelector = sel => getNode(sel);
+    screen.querySelectorAll = () => [];
+    const origCreateElement = env.document.createElement.bind(env.document);
+    env.document.createElement = tag => {
+      const el = origCreateElement(tag);
+      if (String(tag).toLowerCase() === "canvas") {
+        el.getContext = () => ({ font: "", measureText: text => ({ width: String(text || "").length * 8 }) });
+      }
+      return el;
+    };
+    const dialogLoader = createHarnessModuleLoader({
+      globals: {
+        document: env.document,
+        window: env.window,
+        matchMedia: env.window.matchMedia,
+        getComputedStyle: env.window.getComputedStyle,
+        requestAnimationFrame: env.window.requestAnimationFrame,
+        cancelAnimationFrame: env.window.cancelAnimationFrame,
+        ResizeObserver: class { observe() {} disconnect() {} },
+        MutationObserver: class { observe() {} disconnect() {} },
+        localStorage: storage(),
+        sessionStorage: storage(),
+        location: new URL("http://127.0.0.1:45222/"),
+        history: env.window.history,
+      },
+      mocks: {
+        "ui/dom.js": { $: sel => getNode(sel), element: env.element, button: () => fakeNode() },
+        "ui/button.js": createButtonMock(env.element),
+        "ui/icons.js": { icon: name => env.element("span", "ui-icon", name) },
+        "ui/input.js": {
+          ...(await import("../../assets/harness/ui/input.js")),
+          applyUnitInput: () => ({ setError() {}, sync() {} }),
+          createTextInput: () => fakeNode(),
+        },
+        "ui/motion.js": { MOTION_EXIT_FALLBACK_MS: 200, prefersReducedMotion: () => true, waitForMotionEnd: () => null },
+        "ui/notice.js": { notice() {} },
+        "ui/popup.js": createPopupMock(),
+        "ui/select.js": { selectControl: () => fakeNode(), setSelectOptions() {}, setSelectValue() {} },
+        "ui/segmented.js": { createSegmented: () => ({ root: fakeNode(), setValue() {}, setDisabled() {} }) },
+        "ui/switch.js": { createSwitch: () => fakeNode(), setSwitchState() {} },
+        "ui/tooltip.js": { dismissPinnedRichTooltip() {} },
+        "ui/dialog.js": { confirmAction: async () => true },
+        "diagnostics.js": createDiagnosticsMock({ exportAndroidDiagnostics() {}, sendAndroidDiagnostics: async () => {} }),
+        "permissions.js": { mountInstancePermissions: () => ({ refresh: async () => {}, dispose() {} }) },
+        "platform.js": createPlatformMock({
+          getAndroidAppInfo: async () => null,
+          getAndroidNotificationSettings: async () => null,
+          openAndroidNotificationSystemSettings: async () => {},
+          requestAndroidNotificationPermission: async () => {},
+          subscribeAndroidNotificationSettings: () => () => {},
+        }),
+        "pwa.js": { getPwaCacheState: () => ({ status: "idle" }), retryPwaCache: async () => {} },
+        "core/actions.js": createActionsMock(),
+        "core/pane-registry.js": { readMainSessionState: () => ({ creating: false, selectedId: null, thread: null }) },
+        "core/state.js": createStateMock({ connected: true, session: { device: { id: "dev-theme" }, readOnly: false, capabilities: {} } }),
+        "features/api.js": { api: async () => ({ ok: true }) },
+        "features/appearance/apply.js": {
+          applyAppearance() {},
+          mountAutomaticThemeLightSetting: () => () => {},
+          setAppearanceThemeMode() {},
+          syncRemoteBackground: async () => {},
+        },
+        "features/conversation/live-store.js": { pruneLiveThreadStores() {} },
+        "features/composer/options-state.js": { rememberInstancePermissionCatalog() {} },
+        "features/session/capabilities.js": createCapabilitiesMock(),
+        "features/session/instance-catalog.js": { renderSessionInstances() {} },
+        "features/session/instances.js": { availableSessionInstances: () => [], installedSessionInstances: () => [] },
+        "features/settings/remote-settings.js": { mountRemoteSettings: () => ({ refresh: async () => {}, dispose() {} }) },
+        "features/settings/conversation-naming.js": { mountConversationNaming: () => ({ refresh: async () => {}, dispose() {} }) },
+        "features/settings/mcp-settings.js": { mountMcpSettings: () => ({ refresh: async () => {}, dispose() {} }) },
+        "features/settings/skills-settings.js": { mountSkillsSettings: () => ({ refresh: async () => {}, dispose() {} }) },
+        "features/settings/instance-settings-cache.js": { settingsEnvironments: async () => [], settingsPageCache: () => ({ get: () => null, set() {}, clear() {} }) },
+        "features/settings/instance-settings.js": {
+          instanceSettingPages: [{ id: "types", section: "general", pageId: "appearance-types-page" }],
+          mountInstanceSettingsPage: () => ({ show: async () => {}, refresh: async () => {}, dispose() {}, showApiSettings: () => false }),
+          mountShortcuts: () => ({ refresh() {}, dispose() {} }),
+          readRememberedSettingsInstance: () => "",
+          settingsNavigation: [{ id: "personal", label: "个人", items: [{ id: "customization", label: "外观" }] }],
+        },
+        "features/shell-state.js": { sessionMenu: null },
+        "features/sidebar/list-state.js": { projectVisibleThreadCounts: () => new Map() },
+      },
+    });
+    try {
+      const dialogMod = await dialogLoader.importModule("features/appearance/dialog.js");
+      const settingsPage = dialogMod.mountSettingsPage(screen, { onBack: noop, onBeforeBack: () => true });
+      assert.match(capturedHtml, /<span id="appearance-theme-label">主题模式<\/span>/, "设置→外观页应渲染“主题模式”标签");
+      assert.match(capturedHtml, /id="appearance-theme-slot"[^>]*aria-labelledby="appearance-theme-label"/);
+      if (typeof settingsPage === "function") settingsPage();
+      else settingsPage?.dispose?.();
+    } finally {
+      dialogLoader.dispose();
+    }
+  }
   const sheet = loadHarnessCss();
   assert.ok(
     sheet.hasDeclaration(

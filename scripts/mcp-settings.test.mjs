@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
-import fs from "node:fs";
 import test from "node:test";
 import "./harness-test-safety.mjs";
+import { createHarnessModuleLoader } from "./harness-esm-loader.mjs";
 
 import {
   MCP_ICON_ONLY_THRESHOLD,
@@ -245,12 +245,34 @@ function createModalTestDom() {
       this.dispatch("close");
     }
   }
+  function collectText(node) {
+    if (!node) return "";
+    let out = node.textContent || "";
+    for (const child of node.children || []) out += collectText(child);
+    return out;
+  }
+
   function matches(node, selector) {
     return selector.split(",").some(raw => {
       const s = raw.trim();
       if (!s) return false;
       if (s === "dialog[open]") return node.tagName === "DIALOG" && node.open;
       if (s === "[aria-invalid='true']") return node.getAttribute("aria-invalid") === "true";
+      const attrMatch = s.match(/^([A-Za-z0-9_.-]*)\[([A-Za-z0-9_-]+)(?:=["']?([^"'\]]+)["']?)?\]$/);
+      if (attrMatch) {
+        const [, prefix, attrName, attrVal] = attrMatch;
+        if (prefix) {
+          if (prefix.startsWith(".")) {
+            if (!prefix.slice(1).split(".").every(cls => node.classList.contains(cls))) return false;
+          } else if (node.tagName.toLowerCase() !== prefix.toLowerCase()) {
+            return false;
+          }
+        }
+        const actual = attrName.startsWith("data-")
+          ? (node.getAttribute(attrName) ?? node.dataset?.[attrName.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase())])
+          : node.getAttribute(attrName);
+        return attrVal === undefined ? actual != null : String(actual) === attrVal;
+      }
       if (s.startsWith(".")) return s.slice(1).split(".").every(cls => node.classList.contains(cls));
       return node.tagName.toLowerCase() === s.toLowerCase();
     });
@@ -262,15 +284,102 @@ function createModalTestDom() {
     createElement: tag => new MiniElement(tag),
     querySelector: sel => body.querySelector(sel),
     querySelectorAll: sel => body.querySelectorAll(sel),
+    addEventListener() {},
+    removeEventListener() {},
   };
-  const win = { addEventListener() {}, removeEventListener() {} };
+  const win = {
+    addEventListener() {},
+    removeEventListener() {},
+    matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+  };
   const prevDoc = globalThis.document;
   const prevWin = globalThis.window;
   globalThis.document = doc;
   globalThis.window = win;
-  return () => {
+  const restore = () => {
     globalThis.document = prevDoc;
     globalThis.window = prevWin;
+  };
+  restore.doc = doc;
+  restore.win = win;
+  restore.collectText = collectText;
+  return restore;
+}
+
+async function mountRealMcpSettingsHarness({
+  sessionConfig = {},
+  apiHandler,
+  sharedSubscribers = [],
+  popupTriggers = [],
+} = {}) {
+  const restore = createModalTestDom();
+  const notices = [];
+  const loader = createHarnessModuleLoader({
+    globals: {
+      document: restore.doc,
+      window: restore.win,
+      requestAnimationFrame: fn => { fn(); return 1; },
+      cancelAnimationFrame() {},
+    },
+    mocks: {
+      "ui/tooltip.js": {
+        installRichHoverTooltip: () => ({ close() {}, dispose() {} }),
+      },
+      "ui/notice.js": {
+        notice: (msg, err = false) => notices.push({ msg, err }),
+      },
+      "ui/popup.js": {
+        activePopup: null,
+        closePopup() {},
+        togglePopup(trigger) {
+          popupTriggers.push(trigger);
+        },
+      },
+      "ui/dialog.js": {
+        ...(await import("../assets/harness/ui/dialog.js")),
+        confirmAction: async () => true,
+      },
+      "core/state.js": {
+        getConnected: () => true,
+        session: {
+          transport: "desktop",
+          readOnly: false,
+          device: { id: "dev-local", createdAtMs: 1 },
+          capabilities: { unifiedMcp: true, desktopMcpManagement: true },
+          ...sessionConfig,
+        },
+      },
+      "features/api.js": {
+        api: (...args) => apiHandler(...args),
+      },
+      "features/session/capabilities.js": {
+        privateInputScope: s => s?.device?.id || "dev-local",
+      },
+      "features/settings/shared-state.js": {
+        subscribeSharedSettings: fn => {
+          sharedSubscribers.push(fn);
+          return () => {
+            const idx = sharedSubscribers.indexOf(fn);
+            if (idx >= 0) sharedSubscribers.splice(idx, 1);
+          };
+        },
+      },
+    },
+  });
+  const host = restore.doc.createElement("div");
+  restore.doc.body.append(host);
+  const { mountMcpSettings } = await loader.importModule("features/settings/mcp-settings.js");
+  const handle = mountMcpSettings(host);
+  return {
+    host,
+    handle,
+    notices,
+    collectText: restore.collectText,
+    dispose() {
+      handle.dispose();
+      loader.dispose();
+      restore();
+    },
   };
 }
 
@@ -347,16 +456,65 @@ test("MCP 编辑与导入弹窗默认不渲染底部 2 个空错误占位元素�
   }
 });
 
-test("MCP 环境分组 WSL 企鹅图标统一复用原生 wslIcon 且不染成蓝色", () => {
+test("MCP 环境分组 WSL 企鹅图标统一复用原生 wslIcon 且不染成蓝色", async () => {
   const validPng = "data:image/png;base64,iVBORw0KGgo=";
   assert.equal(nativePngIconData(validPng), validPng);
   assert.equal(nativePngIconData("data:image/svg+xml;base64,PHN2Zz4="), null);
   assert.equal(nativePngIconData("javascript:alert(1)"), null);
   assert.equal(nativePngIconData(""), null);
 
-  const mcpSource = fs.readFileSync(new URL("../assets/harness/features/settings/mcp-settings.js", import.meta.url), "utf8");
-  assert.match(mcpSource, /nativePngIconData\(session\?\.wslIcon\)/);
-  assert.equal((mcpSource.match(/\.append\(renderEnvGroupIcon\(group\)\)/g) || []).length, 2, "桌面表头与移动端分组应同时复用原生 WSL 图标渲染");
+  // 真实挂载 mcp-settings.js：确认桌面表头与移动端分组同时使用原生 PNG wslIcon，缺失/非法时回退内置 SVG
+  const instancesWithCustomWsl = [
+    ...LOCAL_3,
+    { id: "claude:wsl:arch", backend: "claude", name: "Claude", distribution: "Arch", isWsl: true, available: true },
+  ];
+  const sampleSnapshot = {
+    ok: true,
+    snapshotSeq: 1,
+    desktopManagement: true,
+    remoteMasked: false,
+    readOnly: false,
+    instances: instancesWithCustomWsl,
+    servers: [
+      { id: "context7", transport: "stdio", command: "npx", args: ["-y", "context7"], enabled: { "codex:local": true } },
+    ],
+    discovered: [],
+  };
+  const hWithIcon = await mountRealMcpSettingsHarness({
+    sessionConfig: { wslIcon: validPng },
+    apiHandler: async () => structuredClone(sampleSnapshot),
+  });
+  try {
+    hWithIcon.handle.show();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    const desktopWslPill = hWithIcon.host.querySelector(".mcp-group-pill[data-env=wsl]");
+    const mobileWslGlyph = hWithIcon.host.querySelector(".mcp-mobile-env-glyph[data-env=wsl]");
+    assert.ok(desktopWslPill, "桌面表头应渲染 WSL 环境分组条");
+    assert.ok(mobileWslGlyph, "移动端卡片应渲染 WSL 环境分组图标");
+    const desktopImg = desktopWslPill.querySelector(".mcp-env-native-icon");
+    const mobileImg = mobileWslGlyph.querySelector(".mcp-env-native-icon");
+    assert.equal(desktopImg?.src, validPng, "桌面表头 WSL 分组应使用 session.wslIcon 原生 PNG");
+    assert.equal(mobileImg?.src, validPng, "移动端 WSL 分组应使用 session.wslIcon 原生 PNG");
+  } finally {
+    hWithIcon.dispose();
+  }
+
+  const hFallback = await mountRealMcpSettingsHarness({
+    sessionConfig: { wslIcon: "javascript:alert(1)" },
+    apiHandler: async () => structuredClone(sampleSnapshot),
+  });
+  try {
+    hFallback.handle.show();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    const desktopWslPill = hFallback.host.querySelector(".mcp-group-pill[data-env=wsl]");
+    const mobileWslGlyph = hFallback.host.querySelector(".mcp-mobile-env-glyph[data-env=wsl]");
+    assert.equal(desktopWslPill.querySelector(".mcp-env-native-icon"), null, "非法 wslIcon 不得渲染 img");
+    assert.ok(desktopWslPill.querySelector(".ui-icon"), "非法 wslIcon 时桌面分组应回退内置矢量图标");
+    assert.equal(mobileWslGlyph.querySelector(".mcp-env-native-icon"), null);
+    assert.ok(mobileWslGlyph.querySelector(".ui-icon"), "非法 wslIcon 时移动端分组应回退内置矢量图标");
+  } finally {
+    hFallback.dispose();
+  }
 
   const css = loadHarnessCss();
   const desktopWslDecls = css.getDeclarationEntries(".mcp-group-pill[data-env=wsl]");
@@ -497,10 +655,34 @@ test("MCP 导入弹窗在多实例凭据存在差异时支持单选来源，编�
     assert.equal(diffHost.hidden, true, "全部实例同步一致后应隐藏差异区");
     previewModal.close("test");
 
-    // 4) 主界面底栏文案不再出现“未纳管或存在差异”
-    const mcpSettingsSrc = fs.readFileSync(new URL("../assets/harness/features/settings/mcp-settings.js", import.meta.url), "utf8");
-    assert.doesNotMatch(mcpSettingsSrc, /未纳管或存在差异/);
-    assert.match(mcpSettingsSrc, /发现 \$\{discovered\.length\} 个未纳管的 MCP/);
+    // 4) 真实挂载主界面：存在未纳管 MCP 时底栏与按钮角标只提示“发现 N 个未纳管的 MCP”，不再出现“未纳管或存在差异”
+    const hPage = await mountRealMcpSettingsHarness({
+      apiHandler: async () => ({
+        ok: true,
+        snapshotSeq: 1,
+        desktopManagement: true,
+        remoteMasked: false,
+        readOnly: false,
+        instances: LOCAL_3,
+        servers: [],
+        discovered: [
+          { id: "ext-1", transport: "stdio", targetPreview: "npx ext-1", sources: ["codex:local"] },
+          { id: "ext-2", transport: "http", targetPreview: "https://example.com", sources: ["claude:local"] },
+        ],
+      }),
+    });
+    try {
+      hPage.handle.show();
+      await new Promise(resolve => setTimeout(resolve, 0));
+      const importDot = hPage.host.querySelector(".mcp-button-dot");
+      assert.equal(importDot?.hidden, false);
+      assert.equal(importDot?.getAttribute("aria-label"), "发现 2 个未纳管的 MCP");
+      const pageText = hPage.collectText(hPage.host);
+      assert.doesNotMatch(pageText, /未纳管或存在差异/);
+      assert.match(pageText, /发现 2 个未纳管的 MCP/);
+    } finally {
+      hPage.dispose();
+    }
   } finally {
     restore();
   }
@@ -509,14 +691,23 @@ test("MCP 导入弹窗在多实例凭据存在差异时支持单选来源，编�
 test("MCP 行级更多菜单同时提供「在全部实例开启」与「从全部实例关闭」，并复用公共并发调度与 toggleBatch", async () => {
   const partialServer = {
     id: "context7",
+    transport: "stdio",
+    command: "npx",
+    args: ["-y", "context7"],
     enabled: { "codex:local": true, "claude:local": false, "antigravity:local": false, "claude:wsl:u": true, "antigravity:wsl:d": false },
   };
   const allOnServer = {
     id: "all-on",
+    transport: "stdio",
+    command: "npx",
+    args: ["-y", "all-on"],
     enabled: { "codex:local": true, "claude:local": true, "antigravity:local": true, "claude:wsl:u": true, "antigravity:wsl:d": false },
   };
   const allOffServer = {
     id: "all-off",
+    transport: "stdio",
+    command: "npx",
+    args: ["-y", "all-off"],
     enabled: { "codex:local": false, "claude:local": false, "antigravity:local": false, "claude:wsl:u": false, "antigravity:wsl:d": true },
   };
 
@@ -553,17 +744,159 @@ test("MCP 行级更多菜单同时提供「在全部实例开启」与「从全�
   assert.equal(shouldApplySnapshotSeq(10, 9), false);
   assert.equal(shouldApplySnapshotSeq(10, 10), true);
 
-  const mcpSettingsSrc = fs.readFileSync(new URL("../assets/harness/features/settings/mcp-settings.js", import.meta.url), "utf8");
-  assert.match(mcpSettingsSrc, /label:\s*"在全部实例开启"[\s\S]*?icon:\s*"check"[\s\S]*?disabled:\s*readOnly \|\| conflict \|\| inactiveInstances\.length === 0[\s\S]*?setServerEverywhere\(server, inactiveInstances, true\)/);
-  assert.match(mcpSettingsSrc, /label:\s*"从全部实例关闭"[\s\S]*?icon:\s*"close"[\s\S]*?disabled:\s*readOnly \|\| conflict \|\| activeInstances\.length === 0[\s\S]*?setServerEverywhere\(server, activeInstances, false\)/);
-  assert.ok(
-    mcpSettingsSrc.indexOf('label: "在全部实例开启"') < mcpSettingsSrc.indexOf('label: "从全部实例关闭"'),
-    "「在全部实例开启」应排在「从全部实例关闭」上方",
-  );
-  assert.match(mcpSettingsSrc, /enqueueInstanceToggle\(inst\.id,/);
-  assert.match(mcpSettingsSrc, /enqueueBatchToggle\(targetIds,/);
-  assert.match(mcpSettingsSrc, /executeBatchToggle\(/);
-  assert.match(mcpSettingsSrc, /shouldApplySnapshotSeq\(localState\.snapshotSeq,/);
-  assert.match(mcpSettingsSrc, /applyServerSnapshot\(res,\s*\{\s*clearConflict:\s*true,\s*forceSeq:\s*true\s*\}\)/);
-  assert.match(mcpSettingsSrc, /if \(pendingMutations > 0 \|\| localState\.busyCells\.size > 0 \|\| localState\.conflictPending\) return;/);
+  // 真实挂载 mcp-settings.js：验证更多菜单项排序/图标/禁用态、批量 toggleBatch、单格并发防回滚与冲突/在途写入屏蔽外部广播重读
+  const popupTriggers = [];
+  const sharedSubscribers = [];
+  const apiCalls = [];
+  let pendingToggleCodex = null;
+  let pendingToggleWsl = null;
+  let currentSeq = 10;
+  const makeSnapshot = (servers, seq = currentSeq) => ({
+    ok: true,
+    snapshotSeq: seq,
+    desktopManagement: true,
+    remoteMasked: false,
+    readOnly: false,
+    instances: MULTI_5.map(i => ({ ...i, revision: `rev-${i.id}-${seq}` })),
+    servers: structuredClone(servers),
+    discovered: [],
+  });
+  let serverState = [structuredClone(partialServer), structuredClone(allOnServer), structuredClone(allOffServer)];
+  let nextToggleShouldConflict = false;
+
+  const h = await mountRealMcpSettingsHarness({
+    popupTriggers,
+    sharedSubscribers,
+    apiHandler: async (_url, body) => {
+      apiCalls.push(structuredClone(body));
+      if (body.action === "read") {
+        if (body.force) {
+          // 强制重新读取即使 snapshotSeq 更小也应以 forceSeq: true 覆盖并清除冲突
+          return makeSnapshot(serverState, 5);
+        }
+        return makeSnapshot(serverState, currentSeq);
+      }
+      if (body.action === "toggleBatch") {
+        const target = serverState.find(s => s.id === body.id);
+        for (const entry of body.targets || []) target.enabled[entry.instanceId] = Boolean(body.enabled);
+        currentSeq += 1;
+        return { ...makeSnapshot(serverState, currentSeq), batchReport: { succeeded: (body.targets || []).map(e => e.instanceId), failed: [] } };
+      }
+      if (body.action === "toggle") {
+        if (nextToggleShouldConflict) {
+          nextToggleShouldConflict = false;
+          throw Object.assign(new Error("配置文件已在外部变化"), { errorCode: "revisionConflict", conflictInstanceId: body.instanceId });
+        }
+        if (body.instanceId === "codex:local") {
+          return new Promise(resolve => {
+            pendingToggleCodex = () => {
+              const target = serverState.find(s => s.id === body.id);
+              target.enabled[body.instanceId] = Boolean(body.enabled);
+              // 故意返回较旧的 snapshotSeq (10)，检验不回滚较新响应 (12)
+              resolve(makeSnapshot(serverState, 10));
+            };
+          });
+        }
+        if (body.instanceId === "claude:wsl:u") {
+          return new Promise(resolve => {
+            pendingToggleWsl = () => {
+              const target = serverState.find(s => s.id === body.id);
+              target.enabled[body.instanceId] = Boolean(body.enabled);
+              currentSeq = 12;
+              resolve(makeSnapshot(serverState, 12));
+            };
+          });
+        }
+      }
+      return makeSnapshot(serverState, currentSeq);
+    },
+  });
+  try {
+    h.handle.show();
+    await new Promise(resolve => setTimeout(resolve, 0));
+
+    // 1) 行级更多菜单项顺序、图标与禁用态
+    const openMenuFor = id => {
+      const btn = h.host.querySelector(`[data-mcp-focus="more:${id}"]`);
+      assert.ok(btn, `应渲染 ${id} 的更多操作按钮`);
+      if (typeof btn.onclick === "function") btn.onclick();
+      else btn.dispatch("click");
+      return popupTriggers.at(-1).menuOptions;
+    };
+    const partialItems = openMenuFor("context7");
+    const enableIdx = partialItems.findIndex(item => item.label === "在全部实例开启");
+    const disableIdx = partialItems.findIndex(item => item.label === "从全部实例关闭");
+    assert.ok(enableIdx >= 0 && disableIdx >= 0, "更多菜单必须同时提供全开与全关选项");
+    assert.ok(enableIdx < disableIdx, "「在全部实例开启」应排在「从全部实例关闭」上方");
+    assert.equal(partialItems[enableIdx].icon, "check");
+    assert.equal(partialItems[disableIdx].icon, "close");
+    assert.equal(partialItems[enableIdx].disabled, false);
+    assert.equal(partialItems[disableIdx].disabled, false);
+
+    const allOnItems = openMenuFor("all-on");
+    assert.equal(allOnItems.find(i => i.label === "在全部实例开启").disabled, true);
+    assert.equal(allOnItems.find(i => i.label === "从全部实例关闭").disabled, false);
+
+    const allOffItems = openMenuFor("all-off");
+    assert.equal(allOffItems.find(i => i.label === "在全部实例开启").disabled, false);
+    assert.equal(allOffItems.find(i => i.label === "从全部实例关闭").disabled, true);
+
+    // 2) 点击「在全部实例开启」触发单次 toggleBatch，仅作用于未开启在线实例
+    partialItems[enableIdx].action();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    const batchCall = apiCalls.find(c => c.action === "toggleBatch" && c.id === "context7");
+    assert.ok(batchCall, "全开应调用 toggleBatch");
+    assert.equal(batchCall.enabled, true);
+    assert.deepEqual(batchCall.targets.map(t => t.instanceId), ["claude:local", "antigravity:local"]);
+
+    // 3) 不同实例单格并发切换 + 在途变更期间忽略外部 mcpChanged 广播 + 陈旧 snapshotSeq 不回滚
+    const codexCb = h.host.querySelector('[data-mcp-focus="cell:context7::codex:local"]');
+    const wslCb = h.host.querySelector('[data-mcp-focus="cell:context7::claude:wsl:u"]');
+    const toggleCb = cb => {
+      cb.checked = !cb.checked;
+      cb.dispatch("change");
+    };
+    toggleCb(codexCb);
+    toggleCb(wslCb);
+    await new Promise(resolve => setTimeout(resolve, 0));
+    assert.ok(pendingToggleCodex && pendingToggleWsl, "两个不同实例的单格切换应并发进入请求");
+
+    // 变更在途时收到共享 mcpChanged 广播不得发起额外 read
+    const readCountBeforeShared = apiCalls.filter(c => c.action === "read").length;
+    for (const sub of sharedSubscribers) sub({ mcpChanged: true });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    assert.equal(apiCalls.filter(c => c.action === "read").length, readCountBeforeShared, "存在在途写入时不得因 mcpChanged 重读");
+
+    // 先完成较新 seq=12，再完成较旧 seq=10
+    pendingToggleWsl();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    pendingToggleCodex();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    // 较旧 seq=10 被丢弃，context7 在 codex:local 上仍保持上一次最新快照(12)的开启态，而 claude:wsl:u 已关闭
+    const afterRaceCodex = h.host.querySelector('[data-mcp-focus="cell:context7::codex:local"]')?.checked;
+    const afterRaceWsl = h.host.querySelector('[data-mcp-focus="cell:context7::claude:wsl:u"]')?.checked;
+    assert.equal(afterRaceWsl, false);
+    assert.equal(afterRaceCodex, true, "较旧 snapshotSeq 响应不得覆盖较新快照");
+
+    // 4) 写入冲突后菜单全开/全关置灰且忽略 mcpChanged，点击「重新读取」强制 forceSeq 恢复
+    nextToggleShouldConflict = true;
+    toggleCb(h.host.querySelector('[data-mcp-focus="cell:context7::codex:local"]'));
+    await new Promise(resolve => setTimeout(resolve, 0));
+    const conflictItems = openMenuFor("context7");
+    assert.equal(conflictItems.find(i => i.label === "在全部实例开启").disabled, true);
+    assert.equal(conflictItems.find(i => i.label === "从全部实例关闭").disabled, true);
+    const readCountInConflict = apiCalls.filter(c => c.action === "read").length;
+    for (const sub of sharedSubscribers) sub({ mcpChanged: true });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    assert.equal(apiCalls.filter(c => c.action === "read").length, readCountInConflict, "冲突锁定态下不得因 mcpChanged 静默重读");
+
+    const reloadBtn = h.host.querySelectorAll("button").find(b => h.collectText(b).includes("重新读取"));
+    assert.ok(reloadBtn, "底栏应提供重新读取按钮");
+    reloadBtn.dispatch("click");
+    await new Promise(resolve => setTimeout(resolve, 0));
+    const recoveredItems = openMenuFor("context7");
+    assert.equal(recoveredItems.find(i => i.label === "从全部实例关闭").disabled, false, "强制重新读取后应清除冲突锁并覆盖快照");
+  } finally {
+    h.dispose();
+  }
 });

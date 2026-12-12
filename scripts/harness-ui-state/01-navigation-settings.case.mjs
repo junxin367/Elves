@@ -1,6 +1,5 @@
 import test, { afterEach } from "node:test";
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
 import { loadHarnessCss } from "../harness-css-helper.mjs";
 import { createHarnessModuleLoader, withHarnessMocks } from "../harness-esm-loader.mjs";
 import { createSidebarPreferenceStore } from "../../assets/harness/recovery-store.js";
@@ -1917,28 +1916,198 @@ test("设置页操作栏统一置于卡片外部底部，左状态右按钮同�
   assert.equal(permFooter.children[1].children[1].textContent, "保存");
   assert.match(permFooter.children[1].children[1].className, /\bui-button--primary\b/);
 
-  // 2) 自定义指令、会话命名、会话实例与样式契约：全部采用卡片外 .settings-page-footer，重读统一 secondary，API 底栏间距 12px。
-  const [dialogJs, namingJs, instanceJs] = await Promise.all([
-    readFile(new URL("../../assets/harness/features/appearance/dialog.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/features/settings/conversation-naming.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/features/settings/instance-settings.js", import.meta.url), "utf8"),
-  ]);
+  // 2) 真实挂载自定义指令/设置页（dialog.js）、会话命名（conversation-naming.js）、会话实例（instance-settings.js）与 API 设置（instance-api-settings.js），校验卡片外 .settings-page-footer、按钮变体与固定预留槽。
+  const dom = createDomEnv();
+  const textOf = node => {
+    if (!node) return "";
+    if (typeof node === "string") return node;
+    return `${node.textContent || ""}${(node.children || []).map(textOf).join("")}`;
+  };
+  const findAll = (rootNode, predicate) => {
+    const out = [];
+    const walk = node => {
+      if (!node || typeof node !== "object") return;
+      if (predicate(node)) out.push(node);
+      for (const ch of node.children || []) walk(ch);
+    };
+    walk(rootNode);
+    return out;
+  };
+
+  // 2a) 会话命名页：重读按钮为 secondary 并位于卡片外 .settings-page-footer.conversation-naming-footer，且无 .conversation-naming-failure
+  {
+    const namingDom = createDomEnv();
+    const namingPage = namingDom.element("div");
+    const namingLoader = createHarnessModuleLoader({
+      globals: {
+        document: namingDom.document,
+        window: { addEventListener() {}, removeEventListener() {}, dispatchEvent: () => true, matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }) },
+        localStorage: storage(),
+      },
+      mocks: {
+        "ui/dom.js": { $: () => null, element: namingDom.element, button: namingDom.button },
+        "ui/notice.js": { notice() {}, syncNoticeOwner() {} },
+        "ui/popup.js": { ...(await import("../../assets/harness/ui/popup.js")), activePopup: null, closePopup() {}, openPopup() {}, refreshPopup() {}, togglePopup() {} },
+        "ui/icons.js": { icon: name => namingDom.element("span", "ui-icon", name), productLogo: () => namingDom.element("img"), productLogoSrc: () => "", promptOptimizationIcon: () => namingDom.element("span"), syncProductLogos() {}, syncSessionActiveAnimations() {}, installSessionActiveAnimationSync() {} },
+        "features/api.js": { api: async () => ({ ok: true, defaults: defaultSharedSettings().conversationNaming, status: {} }), operationErrorState: () => null, receiptResultState: () => null, promoteReadPriority() {}, readTurnIndex: async () => ({}), readTurnsAround: async () => ({}), hydrateToolOutput: async () => ({}) },
+        "features/settings/instance-settings-cache.js": {
+          settingsEnvironments: () => [],
+          settingsPageCache: name => ({
+            identity: () => "id1",
+            peek: () => null,
+            invalidate() {},
+            read: async () => (name === "naming-models"
+              ? { data: [{ model: "fixture" }] }
+              : { defaults: defaultSharedSettings().conversationNaming, status: {} }),
+          }),
+        },
+        "core/actions.js": { saveSharedSettings: async () => ({ settings: defaultSharedSettings() }) },
+      },
+    });
+    registerCleanup(() => namingLoader.dispose());
+    const coreState = await namingLoader.importModule("core/state.js");
+    const sharedStateMod = await namingLoader.importModule("features/settings/shared-state.js");
+    coreState.setConnected(true);
+    coreState.setSession({ readOnly: false, device: { id: "d1", createdAtMs: 1 }, capabilities: { conversationNamingMessages: true } });
+    Object.assign(sharedStateMod.sharedSettingsState, { ready: true, saving: false, revision: 1, epoch: "e1", settings: defaultSharedSettings() });
+    const { mountConversationNaming } = await namingLoader.importModule("features/settings/conversation-naming.js");
+    const mountedNaming = mountConversationNaming(namingPage);
+    registerCleanup(() => mountedNaming.dispose());
+    await mountedNaming.show();
+    const namingFooter = findAll(namingPage, n => n.classList.contains("settings-page-footer") && n.classList.contains("conversation-naming-footer"))[0];
+    assert.ok(namingFooter, "会话命名页须在卡片外渲染 .settings-page-footer.conversation-naming-footer");
+    const namingReload = findAll(namingFooter, n => n.tagName === "BUTTON" && textOf(n).includes("重新读取"))[0];
+    assert.ok(namingReload && namingReload.classList.contains("ui-button--secondary"), "会话命名重读按钮应统一为 secondary");
+    assert.equal(findAll(namingPage, n => n.classList.contains("conversation-naming-failure")).length, 0, "会话命名设置页不再展示上次自动命名失败提示条");
+  }
+
+  // 2b) 会话实例页：复用 mountInstanceSettingsFixture，校验卡片外 .settings-page-footer.instance-settings-footer 与 secondary 重读按钮
+  {
+    const instFixture = await mountInstanceSettingsFixture({});
+    const instFooter = findAll(instFixture.page, n => n.classList?.contains("settings-page-footer") && n.classList?.contains("instance-settings-footer"))[0];
+    assert.ok(instFooter, "会话实例页须渲染 .settings-page-footer.instance-settings-footer");
+    const instReload = findAll(instFooter, n => n.tagName === "BUTTON" && textOf(n).includes("重新读取"))[0];
+    assert.ok(instReload && instReload.classList?.contains("ui-button--secondary"), "会话实例/扩展页重读按钮应统一为 secondary 并置于卡片外 .settings-page-footer");
+  }
+
+  // 2c) 设置页总控（dialog.js）：真实调用 mountSettingsPage 渲染设置页模板并验证自定义指令底栏、紧凑错误槽与离线/背景预留槽结构
+  {
+    const dialogDom = createDomEnv();
+    const screen = dialogDom.element("section");
+    screen.isConnected = true;
+    const stubNodes = new Map();
+    const getStub = sel => {
+      if (!stubNodes.has(sel)) {
+        const el = dialogDom.element("div");
+        el.value = "";
+        el.checked = false;
+        el.focus = () => {};
+        el.querySelector = s => getStub(`${sel} ${s}`);
+        el.querySelectorAll = () => [];
+        el.closest = s => getStub(`closest:${s}`);
+        el.firstElementChild = dialogDom.element("span");
+        el.parentElement = dialogDom.element("div");
+        el.selectOptions = [];
+        stubNodes.set(sel, el);
+      }
+      return stubNodes.get(sel);
+    };
+    const dialogLoader = createHarnessModuleLoader({
+      globals: {
+        document: { ...dialogDom.document, createElement: tag => Object.assign(dialogDom.element(tag), { getContext: () => ({ measureText: () => ({ width: 40 }) }) }), documentElement: dialogDom.element("html"), body: dialogDom.element("body"), head: dialogDom.element("head"), getElementById: id => getStub(`#${id}`), querySelector: sel => getStub(sel), querySelectorAll: () => [], addEventListener() {}, removeEventListener() {} },
+        window: { addEventListener() {}, removeEventListener() {}, dispatchEvent: () => true, matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }) },
+        matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+        MutationObserver: class { observe() {} disconnect() {} },
+        ResizeObserver: class { observe() {} disconnect() {} },
+        requestAnimationFrame: () => 1,
+        cancelAnimationFrame() {},
+        getComputedStyle: () => ({ getPropertyValue: () => "", font: "14px sans-serif" }),
+        localStorage: storage(),
+        sessionStorage: storage(),
+        location: { href: "http://127.0.0.1/", origin: "http://127.0.0.1", pathname: "/", search: "", hash: "" },
+        navigator: { onLine: true, userAgent: "" },
+      },
+      mocks: {
+        "ui/dom.js": { $: sel => getStub(sel), element: dialogDom.element, button: dialogDom.button },
+        "ui/popup.js": { ...(await import("../../assets/harness/ui/popup.js")), activePopup: null, closePopup() {}, openPopup() {}, refreshPopup() {}, togglePopup() {} },
+        "ui/notice.js": { notice() {}, syncNoticeOwner() {} },
+        "ui/icons.js": { icon: name => dialogDom.element("span", "ui-icon", name), productLogo: () => dialogDom.element("img"), productLogoSrc: () => "", promptOptimizationIcon: () => dialogDom.element("span"), syncProductLogos() {}, syncSessionActiveAnimations() {}, installSessionActiveAnimationSync() {} },
+        "features/settings/conversation-naming.js": { mountConversationNaming: () => ({ show() {}, hide() {}, dispose() {} }), receiveConversationNaming() {} },
+        "features/settings/instance-settings.js": {
+          settingsNavigation: [
+            { id: "general-group", label: "常规", items: [{ id: "general", label: "常规", icon: "settings" }] },
+          ],
+          instanceSettingPages: [
+            { id: "types", label: "会话实例", description: "" },
+            { id: "models", label: "模型与深度", description: "" },
+          ],
+          mountInstanceSettingsPage: () => ({ show() {}, hide() {}, dispose() {} }),
+          mountShortcuts: () => ({ show() {}, hide() {}, dispose() {} }),
+          readRememberedSettingsInstance: () => "",
+          rememberSettingsInstance() {},
+        },
+        "features/settings/mcp-settings.js": { mountMcpSettings: () => ({ show() {}, hide() {}, preload() {}, dispose() {} }) },
+        "features/settings/skills-settings.js": { mountSkillsSettings: () => ({ show() {}, hide() {}, preload() {}, dispose() {} }) },
+        "features/settings/permissions.js": { mountInstancePermissions: () => ({ show() {}, hide() {}, dispose() {} }) },
+        "features/api.js": { api: async () => ({ ok: true }), operationErrorState: () => null, receiptResultState: () => null, promoteReadPriority() {}, readTurnIndex: async () => ({}), readTurnsAround: async () => ({}), hydrateToolOutput: async () => ({}) },
+      },
+    });
+    registerCleanup(() => dialogLoader.dispose());
+    const actionsMod = await dialogLoader.importModule("core/actions.js");
+    actionsMod.registerActions(Object.fromEntries(actionsMod.ACTION_NAMES.map(name => [name, async () => {}])));
+    const coreState = await dialogLoader.importModule("core/state.js");
+    coreState.setConnected(true);
+    coreState.setSession({ readOnly: false, device: { id: "d1", createdAtMs: 1 }, capabilities: {} });
+    const { mountSettingsPage } = await dialogLoader.importModule("features/appearance/dialog.js");
+    const mountedDialog = mountSettingsPage(screen, { onBack() {} });
+    registerCleanup(() => mountedDialog?.dispose?.());
+    const html = String(screen.innerHTML || "");
+    assert.match(
+      html,
+      /<\/textarea><\/div>\s*<\/div>[\s\S]*?<div class="settings-page-footer instruction-footer">[\s\S]*?id="instruction-reload" class="ui-button ui-button--secondary ui-button--md"[^>]*>重新读取<\/button><button id="instruction-save"[^>]*>保存<\/button>/,
+      "自定义指令操作栏应位于 .appearance-instructions-card 外部下方，且保存文案统一为「保存」",
+    );
+    assert.match(html, /appearance-field-copy--compact/, "外观页无副标题数值与颜色行应接入 36px 紧凑错误容器");
+    assert.match(html, /<\/div>\s*<!--[^>]*离线缓存[^>]*-->\s*<div id="appearance-cache-state" class="appearance-cache-banner"/, "离线缓存提示应位于常规页卡片外页末");
+    assert.match(html, /<\/div>\s*<!--[^>]*背景状态[^>]*-->\s*<p id="appearance-background-status" class="appearance-background-status is-reserved"/, "背景状态提示应位于卡片外并使用固定预留槽");
+    assert.match(html, /appearance-reading-font-field[\s\S]*?appearance-reading-font-control/, "文件阅读字号说明应并入行内且恢复默认按钮与输入框等高同行");
+  }
+
+  // 2d) API 设置页（instance-api-settings.js）：真实挂载 mountInstanceApiSettings 校验字段错误槽采用 .instance-api-field-error.is-reserved
+  {
+    const apiDom = createDomEnv();
+    const apiContainer = apiDom.element("div");
+    const apiLoader = createHarnessModuleLoader({
+      globals: {
+        document: { ...apiDom.document, createTextNode: text => ({ textContent: String(text ?? "") }) },
+        window: { addEventListener() {}, removeEventListener() {}, dispatchEvent: () => true },
+        localStorage: storage(),
+      },
+      mocks: {
+        "ui/dom.js": { $: () => null, element: apiDom.element, button: apiDom.button },
+        "ui/notice.js": { notice() {}, syncNoticeOwner() {} },
+        "ui/popup.js": { ...(await import("../../assets/harness/ui/popup.js")), activePopup: null, closePopup() {}, openPopup() {}, refreshPopup() {}, togglePopup() {} },
+        "ui/icons.js": { icon: name => apiDom.element("span", "ui-icon", name), productLogo: () => apiDom.element("img"), productLogoSrc: () => "", promptOptimizationIcon: () => apiDom.element("span"), syncProductLogos() {}, syncSessionActiveAnimations() {}, installSessionActiveAnimationSync() {} },
+        "features/api.js": { api: async () => ({ ok: true, config: {}, models: [] }), operationErrorState: () => null, receiptResultState: () => null, promoteReadPriority() {}, readTurnIndex: async () => ({}), readTurnsAround: async () => ({}), hydrateToolOutput: async () => ({}) },
+      },
+    });
+    registerCleanup(() => apiLoader.dispose());
+    const coreState = await apiLoader.importModule("core/state.js");
+    coreState.setConnected(true);
+    coreState.setSession({ readOnly: false, device: { id: "d1", createdAtMs: 1 }, capabilities: {} });
+    const { mountInstanceApiSettings } = await apiLoader.importModule("features/settings/instance-api-settings.js");
+    const mountedApi = mountInstanceApiSettings({
+      container: apiContainer,
+      instanceId: "codex:local",
+      instanceLabel: "Codex",
+      backend: "codex",
+    });
+    registerCleanup(() => mountedApi?.dispose?.());
+    const reservedErrors = findAll(apiContainer, n => n.classList?.contains("instance-api-field-error") && n.classList?.contains("is-reserved"));
+    assert.ok(reservedErrors.length >= 1, "API 设置字段校验错误应使用 .instance-api-field-error.is-reserved 固定预留槽");
+  }
+
   const sheet = loadHarnessCss();
-  assert.match(
-    dialogJs,
-    /<\/textarea>\s*<\/div>[\s\S]*?<div class="settings-page-footer instruction-footer">[\s\S]*?id="instruction-reload" class="ui-button ui-button--secondary ui-button--md"[^>]*>重新读取<\/button><button id="instruction-save"[^>]*>保存<\/button>/,
-    "自定义指令操作栏应位于 .appearance-instructions-card 外部下方，且保存文案统一为「保存」",
-  );
-  assert.match(
-    namingJs,
-    /const reload = createButton\(\{[^}]*label: "重新读取"[^}]*variant: "secondary"[\s\S]*?const footer = element\("div", "settings-page-footer conversation-naming-footer"\);/,
-    "会话命名重读按钮应统一为 secondary 并置于卡片外 .settings-page-footer",
-  );
-  assert.match(
-    instanceJs,
-    /const reload = createButton\(\{[^}]*label: "重新读取"[^}]*variant: "secondary"[\s\S]*?const footer = element\("div", "settings-page-footer instance-settings-footer"\);/,
-    "会话实例/扩展页重读按钮应统一为 secondary 并置于卡片外 .settings-page-footer",
-  );
   // 通过结构化 rule.order 校验级联顺序，免疫多文件拆分与 @layer 包裹。
   const textareaHoverRules = sheet.findRules(".ui-textarea:hover:not(:disabled,:focus)");
   const instructionHoverBgRule = sheet
@@ -1971,15 +2140,8 @@ test("设置页操作栏统一置于卡片外部底部，左状态右按钮同�
     "API 设置底栏按钮间距应与全站操作栏统一为 12px",
   );
 
-  // 3) DESIGN.md 31.1 防挤压/0增高契约与会话命名设置页移除上次命名失败提示条。
-  const apiJs = await readFile(new URL("../../assets/harness/features/settings/instance-api-settings.js", import.meta.url), "utf8");
-  assert.doesNotMatch(namingJs, /conversation-naming-failure/, "会话命名设置页不再展示上次自动命名失败提示条");
+  // 3) DESIGN.md 31.1 防挤压/0增高样式契约。
   assert.equal(sheet.findRules(/\.conversation-naming-failure\b/).length, 0, "样式表同步移除废弃的命名失败条样式");
-  assert.match(dialogJs, /appearance-field-copy--compact/, "外观页无副标题数值与颜色行应接入 36px 紧凑错误容器");
-  assert.match(dialogJs, /<\/div>\s*<!--[^>]*离线缓存[^>]*-->\s*<div id="appearance-cache-state" class="appearance-cache-banner"/, "离线缓存提示应位于常规页卡片外页末");
-  assert.match(dialogJs, /<\/div>\s*<!--[^>]*背景状态[^>]*-->\s*<p id="appearance-background-status" class="appearance-background-status is-reserved"/, "背景状态提示应位于卡片外并使用固定预留槽");
-  assert.match(dialogJs, /appearance-reading-font-field[\s\S]*?appearance-reading-font-control/, "文件阅读字号说明应并入行内且恢复默认按钮与输入框等高同行");
-  assert.match(apiJs, /instance-api-field-error is-reserved/, "API 设置字段校验错误应使用固定预留槽");
   assert.ok(sheet.hasDeclaration(".instance-api-field-error.is-reserved[hidden]", "display", "block", { media: null, important: true }));
   assert.ok(sheet.hasDeclaration(".instance-api-field-error.is-reserved[hidden]", "visibility", "hidden", { media: null }));
   assert.ok(

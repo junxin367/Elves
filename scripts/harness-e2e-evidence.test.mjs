@@ -1097,7 +1097,8 @@ test("跨 VM 的真实形状 DOM 观察在正式 runner 保存后仍与 JSON 证
     reload: async () => { throw new Error("此只读观察用例不应刷新"); },
     playwright: { evaluate: async () => dom, domSnapshot: async () => '- button "新建会话"\n' },
     screenshot: async () => png };
-  const context = await createRemoteAccessE2EContext({ tab, targetOrigin: origin, runId, outputDir });
+  const { root: sourceRoot } = await sourceRepository(t);
+  const context = await createRemoteAccessE2EContext({ tab, targetOrigin: origin, runId, outputDir, sourceRoot });
   await runRemoteAccessCase("read.ready", context);
   const entry = context.report.cases.find(value => value.id === "read.ready");
   assert.equal(entry.status, "passed");
@@ -2456,7 +2457,8 @@ async function requiredCaseReportFixture(t) {
       }),
     },
   };
-  const options = { tab, runId: "unit_required_cases", targetOrigin: origin, outputDir };
+  const { root: sourceRoot } = await sourceRepository(t);
+  const options = { tab, runId: "unit_required_cases", targetOrigin: origin, outputDir, sourceRoot };
   const context = await createRemoteAccessE2EContext(options);
   // 仅构造报告状态，验证恢复与汇总；不代表这些业务案例真实执行通过。
   for (const entry of context.report.cases) Object.assign(entry, {
@@ -2553,8 +2555,9 @@ test("真实runner缺少外部driver时blocked且零提交，仅用本机tab替�
       }),
     },
   };
+  const { root: sourceRoot } = await sourceRepository(t);
   const context = await createRemoteAccessE2EContext({
-    tab, runId: "unit_missing_drivers", targetOrigin: origin, outputDir,
+    tab, runId: "unit_missing_drivers", targetOrigin: origin, outputDir, sourceRoot,
     authorization: { allowFaults: true, allowDrafts: true, allowQueueChanges: true },
     environmentTarget: {
       kind: "dedicated-test-service", instanceId: "unit_missing_drivers-service",
@@ -2653,7 +2656,8 @@ test("排队草稿runner在fill未改变实际contenteditable时停止，不能�
       return { records: [{ source: "rpc", ...reference, threadId: mainId, readId: raw.readId,
         rawFacts: Object.fromEntries(Object.keys(raw).map(key => [key, `/${key}`])) }] };
     } };
-  const ctx = await createRemoteAccessE2EContext({ tab, runId, targetOrigin: origin, outputDir,
+  const { root: sourceRoot } = await sourceRepository(t);
+  const ctx = await createRemoteAccessE2EContext({ tab, runId, targetOrigin: origin, outputDir, sourceRoot,
     timeoutMs: 40, pollMs: 1, authorization: { allowQueueChanges: true, allowDrafts: true }, drivers: { native } });
   for (const [key, id] of [["main", mainId], ["control", controlId]]) {
     ctx.report.actions[`unit-create-${key}`] = { status: "confirmed" };

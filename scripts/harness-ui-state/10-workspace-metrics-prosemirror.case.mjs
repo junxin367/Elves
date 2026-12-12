@@ -1,6 +1,5 @@
 import test, { afterEach } from "node:test";
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
 import { loadHarnessCss } from "../harness-css-helper.mjs";
 import { createHarnessModuleLoader, withHarnessMocks } from "../harness-esm-loader.mjs";
 import {
@@ -3827,12 +3826,140 @@ test("会话切换在最终草稿恢复后请求末尾定位，同一会话刷�
     );
   }
 
-  // startNewChat 统一走 canMainPaneTakeFocus + focusPromptEnd(..., { allowEmpty: true })，与切会话共用跨端焦点策略。
-  const selectionSrc = await readFile(new URL("../../assets/harness/features/conversation/selection.js", import.meta.url), "utf8");
-  assert.match(
-    selectionSrc,
-    /const mainPromptEl = getMainPaneRef\("prompt"\);\s*if \(focus && canMainPaneTakeFocus\(mainPromptEl\)\) focusPromptEnd\(mainPromptEl, \{ allowEmpty: true \}\);/
-  );
+  // 真实执行 selection.js 的 startNewChat：统一走 canMainPaneTakeFocus + focusPromptEnd(..., { allowEmpty: true })，与切会话共用跨端焦点策略。
+  for (const { focus, allowFocus, expectedCalls } of [
+    { focus: true, allowFocus: true, expectedCalls: 1 },
+    { focus: true, allowFocus: false, expectedCalls: 0 },
+    { focus: false, allowFocus: true, expectedCalls: 0 },
+  ]) {
+    const focusCalls = [];
+    const mainPromptNode = { id: "main-prompt", isConnected: true };
+    const titleEl = { textContent: "" };
+    const pathEl = { textContent: "" };
+    const selectEls = {
+      projectSelect: { value: "proj-1" },
+      backendSelect: { value: "codex:local" },
+      projectSelectSlot: { hidden: true },
+      prompt: mainPromptNode,
+    };
+    await withHarnessMocks(
+      {
+        "ui/dom.js": {
+          $: sel => (sel === "#thread-title" ? titleEl : sel === "#thread-path" ? pathEl : null),
+          element: () => ({}),
+          button: () => ({}),
+        },
+        "ui/popup.js": { ...popupStub, closePopup: noop },
+        "ui/select.js": { ...(await import("../../assets/harness/ui/select.js")), setSelectValue: (el, v) => { if (el) el.value = v ?? ""; } },
+        "core/pane-registry.js": {
+          ...(await import("../../assets/harness/core/pane-registry.js")),
+          canMainPaneTakeFocus: el => el === mainPromptNode && allowFocus,
+          getMainPaneRef: name => selectEls[name] || null,
+          getMainConversationPane: () => new Proxy({ rebind: noop }, { get: (t, p) => (p in t ? t[p] : noop) }),
+          readMainSessionState: () => ({ selectedId: null, creating: false, selectionVersion: 1, thread: null }),
+        },
+        "features/composer/prompt-editor.js": {
+          composerPrompt: () => mainPromptNode,
+          focusPromptEditor: () => true,
+          focusPromptEnd: (el, opts) => focusCalls.push({ el, opts }),
+          promptPlainText: () => "",
+          promptSelection: () => ({ start: 0, end: 0 }),
+          setPromptSelection: noop,
+          writePromptContent: noop,
+          syncSelectedSkillsFromPrompt: noop,
+          sameSkills: () => true,
+          skillIdentity: s => String(s?.name || ""),
+          skillNodeKey: s => String(s?.name || ""),
+          skillVisibleName: s => String(s?.name || ""),
+          resizeEditorInput: noop,
+          serializeComposerPromptParts: () => ({ text: "" }),
+          requestPromptEndFocus: noop,
+          syncRequestedPromptEndFocus: noop,
+          effortLabels: {},
+          clampInlinePos: (_d, p) => p,
+          createFileMentionChipElement: () => ({}),
+          createInlineQuoteChipElement: () => ({}),
+          createSkillChipElement: () => ({}),
+          destroyProseMirrorPrompt: noop,
+          getPromptPmView: () => null,
+          insertPmFileMentionAtCaret: () => null,
+          insertPmFileMentionAtRange: () => null,
+          insertPmGoalAtSlash: () => false,
+          insertPmInlineQuoteAtCaret: () => null,
+          insertPmInlineQuoteAtRange: () => null,
+          insertPmSkillAtSlash: () => null,
+          mountProseMirrorPrompt: () => null,
+          pastePmCodexSkills: () => false,
+          pastePmInlineMentions: () => false,
+          pmFileMentionNodeKey: () => "",
+          pmInlineQuoteNodeKey: () => "",
+          removePmInlineQuoteById: () => false,
+          resolvePmDocRange: () => null,
+          syncPmSkillMentions: noop,
+          promptDomText: () => "",
+          promptHasContent: () => false,
+          promptSlashSnapshot: () => null,
+          syncPromptEmptyClasses: noop,
+          skillToken: () => "",
+          promptTokenPlacements: () => [],
+          promptSkillPlacements: () => [],
+          promptFileMentionPlacements: () => [],
+          promptSlashSegmentStart: () => 0,
+          ensureScheduledPromptSpacing: noop,
+          replacePromptRange: noop,
+          invalidateEditorHeightCache: noop,
+          resizeComposerInput: noop,
+          serializePromptSelectionForClipboard: () => "",
+          blurPromptForApproval: noop,
+          syncPromptTrailingBreak: noop,
+          promptBoundaryOffset: () => 0,
+          resolvePromptSelectionRange: () => null,
+          promptTokensBeforeBoundary: () => new Set(),
+          forgetPromptCanonicalText: noop,
+          restorePromptCanonicalContent: noop,
+        },
+      },
+      async loader => {
+        const actionsMod = await loader.importModule("core/actions.js");
+        actionsMod.registerActions(Object.fromEntries(actionsMod.ACTION_NAMES.map(name => [name, asyncNoop])));
+        const stateMod = await loader.importModule("core/state.js");
+        stateMod.setConnected(true);
+        stateMod.setSession({ readOnly: false, device: { id: "d1", createdAtMs: 1 }, capabilities: {} });
+        stateMod.setSidebar({ projects: [{ id: "proj-1", roots: ["E:/p1"] }] });
+        const selectionMod = await loader.importModule("features/conversation/selection.js");
+        await selectionMod.startNewChat("proj-1", { focus, closeSidebar: false });
+      },
+      {
+        globals: {
+          document: {
+            querySelector: () => null,
+            querySelectorAll: () => [],
+            getElementById: () => null,
+            head: { append: noop },
+            createElement: () => ({ style: {}, setAttribute: noop }),
+            addEventListener: noop,
+            removeEventListener: noop,
+            documentElement: { style: {} },
+            hidden: false,
+            activeElement: null,
+          },
+          window: { addEventListener: noop, removeEventListener: noop, dispatchEvent: () => true },
+          requestAnimationFrame: () => 1,
+          cancelAnimationFrame: noop,
+          location: { href: "http://127.0.0.1/", origin: "http://127.0.0.1", pathname: "/", search: "", hash: "" },
+          history: { state: {}, pushState: noop, replaceState: noop },
+          EventSource: { OPEN: 1 },
+          localStorage: { getItem: () => null, setItem: noop, removeItem: noop },
+          sessionStorage: { getItem: () => null, setItem: noop, removeItem: noop },
+        },
+      }
+    );
+    assert.equal(focusCalls.length, expectedCalls, `startNewChat({ focus: ${focus}, allowFocus: ${allowFocus} }) 焦点调用次数应准确匹配`);
+    if (expectedCalls === 1) {
+      assert.equal(focusCalls[0].el, mainPromptNode);
+      assert.deepEqual(focusCalls[0].opts, { allowEmpty: true });
+    }
+  }
 });
 
 
@@ -4036,8 +4163,7 @@ test("独立客户端切回前台时恢复编辑框焦点和光标，其他控�
   h.document.focused = true;
   h.restorePromptFocus();
   assert.equal(h.prompt.focusCalls, 2);
-  const pageLifecycleSrc = await readFile(new URL("../../assets/harness/features/session/page-lifecycle.js", import.meta.url), "utf8");
-  assert.match(pageLifecycleSrc, /window\.addEventListener\("focus", restorePromptFocus\)/);
+  assert.equal(typeof h.winListeners.get("focus"), "function", "installPageLifecycle 须在 window 上注册 focus 事件以恢复编辑框焦点");
 });
 
 
@@ -4637,8 +4763,34 @@ test("会话编辑区 ProseMirror 单源文档模型：剪切、清空、跨原�
     }
   );
 
-  const promptEditorSrc = await readFile(new URL("../../assets/harness/features/composer/prompt-editor.js", import.meta.url), "utf8");
-  assert.doesNotMatch(promptEditorSrc, /_elvesCanonicalText/, "切换 ProseMirror 后不得保留旁路 _elvesCanonicalText 缓存");
+  // 6) 真实调用 prompt-editor.js：切换 ProseMirror 后写入/读取/替换均不建立旁路 _elvesCanonicalText 缓存
+  await withHarnessMocks(
+    {},
+    async loader => {
+      const promptEditorMod = await loader.importModule("features/composer/prompt-editor.js");
+      const mockPrompt = {
+        value: "",
+        textContent: "",
+        innerHTML: "",
+        childNodes: [],
+        dataset: {},
+        style: {},
+        classList: { toggle: noop, add: noop, remove: noop, contains: () => false },
+        replaceChildren: noop,
+      };
+      promptEditorMod.writePromptContent(mockPrompt, "line1\nline2", [], null, null);
+      assert.equal(Object.prototype.hasOwnProperty.call(mockPrompt, "_elvesCanonicalText"), false, "writePromptContent 不得写入旁路 _elvesCanonicalText 缓存");
+      assert.equal("forgetPromptCanonicalText" in promptEditorMod, false, "历史空壳函数 forgetPromptCanonicalText 须已删除");
+      assert.equal("restorePromptCanonicalContent" in promptEditorMod, false, "历史空壳函数 restorePromptCanonicalContent 须已删除");
+      assert.equal(mockPrompt._elvesCanonicalText, undefined, "切换 ProseMirror 后不得保留旁路 _elvesCanonicalText 缓存");
+    },
+    {
+      globals: {
+        document: { documentElement: { style: {} }, createElement: () => ({ style: {} }), querySelector: () => null, querySelectorAll: () => [] },
+        window: { addEventListener: noop, removeEventListener: noop, dispatchEvent: () => true },
+      },
+    }
+  );
 });
 
 
@@ -5394,8 +5546,14 @@ test("斜杠菜单提供提示词优化，支持搜索并保留命令外输入",
   disabledOpt.click();
   assert.equal(h.getActivatedCount(), 1, "工具栏优化不可用时不从斜杠菜单绕过限制");
 
-  const menuCtrlSrc = await readFile(new URL("../../assets/harness/features/composer/session-menu-controller.js", import.meta.url), "utf8");
-  assert.match(menuCtrlSrc, /if \(entry\.type === "promptOptimize"\)[\s\S]*?activateOptimization\(\)/);
+  // 键盘 Enter 路径同样经由 promptOptimize 分支调用 activateOptimization()
+  h.optimize.disabled = false;
+  h.prompt.value = "整理需求 /optimize";
+  h.prompt.selectionStart = h.prompt.selectionEnd = h.prompt.value.length;
+  h.menuController.updateSkillMenu();
+  const enterHandled = h.menuController.handleSlashKeydown({ key: "Enter", preventDefault: noop, stopPropagation: noop });
+  assert.equal(enterHandled, true);
+  assert.equal(h.getActivatedCount(), 2, "键盘确认 promptOptimize 斜杠命令应同样触发 activateOptimization()");
 });
 
 

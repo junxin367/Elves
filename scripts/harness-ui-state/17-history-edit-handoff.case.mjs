@@ -1,6 +1,5 @@
 import test, { afterEach } from "node:test";
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
 import { createHarnessModuleLoader, withHarnessMocks } from "../harness-esm-loader.mjs";
 import * as realComposerRules from "../../assets/harness/features/composer/composer-rules.js";
 import * as realLocalInputs from "../../assets/harness/local-inputs.js";
@@ -1108,7 +1107,7 @@ async function withProseMirrorPrompt(fn) {
   });
 }
 
-async function createClaudeSlashMenuHarness() {
+async function createClaudeSlashMenuHarness({ loadSkillChoices: customLoadSkillChoices = null } = {}) {
   function element(tag, className = "", text = "") {
     const el = {
       tagName: String(tag || "").toUpperCase(),
@@ -1343,6 +1342,25 @@ async function createClaudeSlashMenuHarness() {
       },
       "features/composer/prompt-editor.js": {
         focusPromptEditor() { return true; },
+      focusPromptEnd() {},
+      requestPromptEndFocus() {},
+      skillToken: s => s?.name || "",
+      promptTokenPlacements: () => [],
+      promptSkillPlacements: () => [],
+      promptFileMentionPlacements: () => [],
+      promptSlashSegmentStart: () => 0,
+      ensureScheduledPromptSpacing() {},
+      replacePromptRange() {},
+      invalidateEditorHeightCache() {},
+      resizeComposerInput() {},
+      serializePromptSelectionForClipboard: () => "",
+      blurPromptForApproval() {},
+      syncPromptTrailingBreak() {},
+      promptBoundaryOffset: () => 0,
+      resolvePromptSelectionRange: () => null,
+      promptTokensBeforeBoundary: () => new Set(),
+      forgetPromptCanonicalText() {},
+      restorePromptCanonicalContent() {},
         insertPmFileMentionAtRange: () => null,
         insertPmGoalAtSlash: () => false,
         insertPmSkillAtSlash: () => null,
@@ -1390,8 +1408,8 @@ async function createClaudeSlashMenuHarness() {
   coreActionsMod.registerActions({
     closeComposerMenus: () => { menu.hidden = true; },
     loadModels: async () => {},
-    loadPaneSkillChoices: async () => {},
-    loadSkillChoices: async () => {},
+    loadPaneSkillChoices: async (...args) => (customLoadSkillChoices ? customLoadSkillChoices(...args) : undefined),
+    loadSkillChoices: async (...args) => (customLoadSkillChoices ? customLoadSkillChoices(...args) : undefined),
   });
 
   const pane = {
@@ -1510,6 +1528,9 @@ async function createClaudeSlashMenuHarness() {
     context,
     prompt,
     menu,
+    pane,
+    coreStateMod,
+    skillCatalogMod,
     skill: name => ({ name, command: name, path: `claude-skill:${name}`, backend: "claude", scope: "native" }),
   };
 }
@@ -3240,7 +3261,7 @@ test("UI-006 二轮审查排漏回归：芯片后边界抑制、同名多命令�
   assert.ok(rules.scoreSlashField(hugeTarget, "aa") >= 2000, "2000 词目标运行迭代缩写 DP 不得栈溢出");
   assert.ok(performance.now() - hugeT0 < 100, "2000 词目标迭代 DP 必须快速完成");
 
-  // P2-4: 同一编辑器两处相同 `/open` 间跳转必须重置 skillIndex，且源码契约完备
+  // P2-4: 同一编辑器两处相同 `/open` 间跳转必须重置 skillIndex；验证优化写回/恢复重置 Slash 抑制、跨 realm Set 兼容与异步目录失败防串态
   const h = await createClaudeSlashMenuHarness(), c = h.context;
   c.skillScope = c.activeSkillCatalogContext().scope;
   c.skillChoices = [h.skill("open-alpha"), h.skill("open-beta"), h.skill("open-gamma")];
@@ -3253,14 +3274,224 @@ test("UI-006 二轮审查排漏回归：芯片后边界抑制、同名多命令�
   c.updateSkillMenu();
   assert.equal(c.skillIndex, 0, "光标跳转到正文中另一处相同 /open 起点时必须重置高亮索引为 0");
 
-  const sendSrc = await readFile(new URL("../../assets/harness/features/composer/session-send-controller.js", import.meta.url), "utf8");
-  assert.match(sendSrc, /writePromptContent\(prompt,\s*prev\.originalText\);\s*if\s*\(typeof onInputReset === "function"\)\s*onInputReset\(\);/, "提示词优化恢复原文时必须重置 Slash 抑制");
-  assert.match(sendSrc, /writePromptContent\(prompt,\s*nextText\);\s*if\s*\(typeof onInputReset === "function"\)\s*onInputReset\(\);/, "提示词优化写入新文本时必须重置 Slash 抑制");
-  assert.match(sendSrc, /host\.writeOptimizationContent\(nextText,\s*null,\s*null,\s*null\);/, "提示词优化结果应用必须经 writeOptimizationContent 写回各宿主输入区");
-  const editorSrc = await readFile(new URL("../../assets/harness/features/composer/prompt-editor.js", import.meta.url), "utf8");
-  assert.doesNotMatch(editorSrc, /afterSkills instanceof Set/, "promptPoint 必须使用 duck-typing 替代 instanceof Set 以兼容跨 realm");
-  const menuSrc = await readFile(new URL("../../assets/harness/features/composer/session-menu-controller.js", import.meta.url), "utf8");
-  assert.match(menuSrc, /privateInputScope\(session\)\s*!==\s*ownerAtLoad[\s\S]*?bindingEpoch[\s\S]*?epochAtLoad[\s\S]*?skillCatalogUsable\(scopeAtLoad\)/, "异步目录加载失败回调须校验 owner、bindingEpoch 与最新可用性");
+  // 1) 真实执行 session-send-controller.js：提示词优化应用结果与恢复原文均须经 writeOptimizationContent 写回各宿主并触发 onInputReset()
+  let inputResetCalls = 0;
+  let hostWriteCalls = [];
+  const optPrompt = { value: "原提示词 /open", disabled: false, closest: () => null };
+  const optBtn = {
+    hidden: false,
+    disabled: false,
+    dataset: {},
+    title: "",
+    attrs: new Map(),
+    setAttribute(k, v) { this.attrs.set(k, v); },
+    getAttribute(k) { return this.attrs.get(k) ?? null; },
+  };
+  await withHarnessMocks({
+    "ui/notice.js": { notice() {}, syncNoticeOwner() {} },
+    "features/api.js": {
+      api: async (url, payload) => {
+        if (url === "/api/action/optimizePrompt") {
+          return { state: "completed", result: { state: "completed", text: `优化后：${payload.input}`, totalTokens: 12 } };
+        }
+        return { ok: true };
+      },
+      operationErrorState: () => null,
+      receiptResultState: () => null,
+      promoteReadPriority() {},
+      readTurnIndex: async () => ({}),
+      readTurnsAround: async () => ({}),
+      hydrateToolOutput: async () => ({}),
+    },
+    "features/composer/prompt-editor.js": {
+      composerPrompt: () => optPrompt,
+      focusPromptEditor() { return true; },
+      focusPromptEnd() {},
+      requestPromptEndFocus() {},
+      skillToken: s => s?.name || "",
+      promptTokenPlacements: () => [],
+      promptSkillPlacements: () => [],
+      promptFileMentionPlacements: () => [],
+      promptSlashSegmentStart: () => 0,
+      ensureScheduledPromptSpacing() {},
+      replacePromptRange() {},
+      invalidateEditorHeightCache() {},
+      resizeComposerInput() {},
+      serializePromptSelectionForClipboard: () => "",
+      blurPromptForApproval() {},
+      syncPromptTrailingBreak() {},
+      promptBoundaryOffset: () => 0,
+      resolvePromptSelectionRange: () => null,
+      promptTokensBeforeBoundary: () => new Set(),
+      forgetPromptCanonicalText() {},
+      restorePromptCanonicalContent() {},
+      promptPlainText: node => String(node?.value ?? ""),
+      promptSelection: () => ({ start: 0, end: 0 }),
+      resizeEditorInput() {},
+      sameSkills: (a, b) => JSON.stringify(a) === JSON.stringify(b),
+      setPromptSelection() {},
+      syncSelectedSkillsFromPrompt() {},
+      writePromptContent(node, text) {
+        hostWriteCalls.push(text);
+        node.value = text;
+      },
+      skillIdentity: s => `${s.name}\0${s.path}`,
+      skillNodeKey: s => `${s.name}\0${s.path}`,
+      skillVisibleName: s => s?.name || "",
+      effortLabels: {},
+      clampInlinePos: (_d, p) => p,
+      createFileMentionChipElement: () => ({}),
+      createInlineQuoteChipElement: () => ({}),
+      createSkillChipElement: () => ({}),
+      destroyProseMirrorPrompt() {},
+      getPromptPmView: () => null,
+      insertPmFileMentionAtCaret: () => null,
+      insertPmFileMentionAtRange: () => null,
+      insertPmGoalAtSlash: () => false,
+      insertPmInlineQuoteAtCaret: () => null,
+      insertPmInlineQuoteAtRange: () => null,
+      insertPmSkillAtSlash: () => null,
+      mountProseMirrorPrompt: () => null,
+      pastePmCodexSkills: () => false,
+      pastePmInlineMentions: () => false,
+      pmFileMentionNodeKey: f => String(f?.path || ""),
+      pmInlineQuoteNodeKey: q => String(q?.id || ""),
+      removePmInlineQuoteById: () => false,
+      resolvePmDocRange: () => null,
+      syncPmSkillMentions() {},
+      promptDomText: node => String(node?.value ?? ""),
+      promptHasContent: node => Boolean(node?.value),
+      promptSlashSnapshot: () => null,
+      serializeComposerPromptParts: (text, skills = [], goalMode = null, scheduledAt = null, fileMentions = [], inlineQuotes = []) => ({
+        text: String(text || ""), skills, goalMode, scheduledAt, fileMentions, inlineQuotes,
+      }),
+      syncRequestedPromptEndFocus() {},
+      syncPromptEmptyClasses() {},
+    },
+  }, async loader => {
+    const coreActionsMod = await loader.importModule("core/actions.js");
+    coreActionsMod.registerActions(Object.fromEntries(coreActionsMod.ACTION_NAMES.map(name => [name, async () => {}])));
+    const coreStateMod = await loader.importModule("core/state.js");
+    coreStateMod.setConnected(true);
+    coreStateMod.setSession({
+      transport: "desktop",
+      readOnly: false,
+      device: { id: "dev-opt", createdAtMs: 1 },
+      capabilities: { promptOptimization: true, promptOptimizationSettings: true },
+    });
+    const sendMod = await loader.importModule("features/composer/session-send-controller.js");
+    const optState = {
+      selectedSkills: [],
+      selectedFileMentions: [],
+      selectedInlineQuotes: [],
+      selectedGoal: null,
+      selectedScheduledAt: null,
+      sending: false,
+      stopping: false,
+      compactingSubmit: false,
+    };
+    const ctrl = sendMod.createSessionSendController({
+      pane: { id: "main", primaryMain: true, visible: true, state: { turns: new Map() }, capabilities: { allowCreating: false } },
+      getThreadId: () => "t-opt",
+      isCreating: () => false,
+      getOwnerScope: () => "dev-opt",
+      getDraftKey: () => "t-opt",
+      dom: { prompt: optPrompt, optimizeBtn: optBtn, fastBtn: {}, ownershipRetryBtn: {}, ownershipReleaseBtn: {}, permissionsBtn: {}, projectSelect: null },
+      state: optState,
+      attachments: { list: () => [], snapshot: () => [], clear() {}, set() {} },
+      isDisposed: () => false,
+      isScopeValid: () => true,
+      isReadOnly: () => false,
+      activeThread: () => ({ id: "t-opt", backend: "codex" }),
+      activePaneBackend: () => "codex",
+      activePaneInstanceId: () => "codex:local",
+      effectiveModelId: () => "gpt-5",
+      effectiveEffort: () => "medium",
+      canTakeFocus: () => true,
+      updateComposer() {},
+      renderPendingArea() {},
+      loadScheduledMessages: async () => {},
+      onInputReset: () => { inputResetCalls += 1; },
+    });
+    await ctrl.activateOptimization();
+    assert.equal(optPrompt.value, "优化后：原提示词 /open", "提示词优化结果应写回输入区");
+    assert.equal(inputResetCalls, 1, "提示词优化写入新文本时必须调用 onInputReset() 重置 Slash 抑制");
+    await ctrl.activateOptimization();
+    assert.equal(optPrompt.value, "原提示词 /open", "再次点击优化按钮应恢复原提示词");
+    assert.equal(inputResetCalls, 2, "提示词优化恢复原文时必须调用 onInputReset() 重置 Slash 抑制");
+    assert.deepEqual(hostWriteCalls, ["优化后：原提示词 /open", "原提示词 /open"]);
+    ctrl.dispose();
+  }, {
+    globals: {
+      document: {
+        hidden: false,
+        activeElement: null,
+        documentElement: { style: {} },
+        createElement: () => ({ style: {} }),
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        addEventListener() {},
+        removeEventListener() {},
+      },
+      window: { addEventListener() {}, removeEventListener() {}, dispatchEvent() {} },
+      matchMedia: () => ({ matches: false }),
+      localStorage: createMemoryStorage(),
+      navigator: { onLine: true, userAgent: "" },
+    },
+  });
+
+  // 2) 真实执行 prosemirror-prompt.js：plainOffsetToPmPos 对 afterTokens 使用 duck-typing (.has)，兼容跨 realm 伪 Set
+  await withHarnessMocks({}, async loader => {
+    const pmMod = await loader.importModule("features/composer/prosemirror-prompt.js");
+    const skill = { name: "demo", path: "C:/skills/demo/SKILL.md" };
+    const doc = pmMod.buildDocFromParts("hello", [skill], null, null, [], []);
+    const key = pmMod.pmSkillNodeKey(skill);
+    const crossRealmHas = { has: k => k === key };
+    const crossRealmEmpty = { has: () => false };
+    assert.equal(crossRealmHas instanceof Set, false);
+    const posAfter = pmMod.plainOffsetToPmPos(doc, 0, crossRealmHas);
+    const posBefore = pmMod.plainOffsetToPmPos(doc, 0, crossRealmEmpty);
+    assert.equal(posAfter, posBefore + 1, "非 instanceof Set 的跨 realm Set-like 对象应正确控制落位在原子节点之后");
+  }, {
+    globals: {
+      document: { documentElement: { style: {} }, createElement: () => ({ style: {} }), querySelector: () => null, querySelectorAll: () => [] },
+    },
+  });
+
+  // 3) 真实执行 session-menu-controller.js：异步目录加载失败回调须校验 owner、bindingEpoch 与最新 skillCatalogUsable
+  const menuText = node => {
+    let out = node?.textContent || "";
+    for (const ch of node?.children || []) out += menuText(ch);
+    return out;
+  };
+  for (const scenario of ["valid", "ownerChanged", "epochChanged", "becameUsable"]) {
+    let rejectLoad = null;
+    const mh = await createClaudeSlashMenuHarness({
+      loadSkillChoices: () => new Promise((_, rej) => { rejectLoad = rej; }),
+    });
+    const scope = mh.context.activeSkillCatalogContext().scope;
+    mh.skillCatalogMod.skillCatalogs.delete(scope);
+    mh.prompt.value = "/open";
+    mh.prompt.selectionStart = mh.prompt.selectionEnd = 5;
+    mh.context.updateSkillMenu();
+    assert.ok(rejectLoad, `${scenario}: 目录未就绪时应发起异步加载`);
+    if (scenario === "ownerChanged") {
+      mh.coreStateMod.setSession({ device: { id: "device-other" }, capabilities: { claudeSessions: true, projectlessCreation: true } });
+    } else if (scenario === "epochChanged") {
+      mh.pane.bindingEpoch += 1;
+    } else if (scenario === "becameUsable") {
+      mh.skillCatalogMod.skillCatalogs.set(scope, { data: [mh.skill("open-ready")], loadedAt: Date.now(), epoch: "epoch", stale: false });
+    }
+    rejectLoad(new Error("目录接口超时"));
+    await Promise.resolve();
+    await Promise.resolve();
+    const rendered = menuText(mh.menu);
+    if (scenario === "valid") {
+      assert.match(rendered, /目录接口超时/, "同 owner/同 epoch 且仍不可用时应渲染加载失败文案");
+    } else {
+      assert.doesNotMatch(rendered, /目录接口超时/, `${scenario} 场景下过期异步失败回调不得覆盖菜单`);
+    }
+  }
 });
 
 test("Antigravity 首次 CLI 引导失败提示：桌面端提供一键打开终端与备选复制，远程端屏蔽终端按钮并展示命令块与复制", async () => {

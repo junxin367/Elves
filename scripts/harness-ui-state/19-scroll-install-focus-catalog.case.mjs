@@ -25,10 +25,6 @@ function deferred() {
   return { promise, resolve, reject };
 }
 
-async function readHarnessAsset(relPath) {
-  return readFile(new URL(`../../assets/harness/${relPath}`, import.meta.url), "utf8");
-}
-
 function createMemoryStorage(initial = {}) {
   const store = new Map(Object.entries(initial));
   return {
@@ -2533,10 +2529,9 @@ test("全系统滚动条统一采用 Codex App 边框色逻辑，会话栏滚动
 
 
 test("文件与变更页非主要文字对比度（方案 B）与三道架构门禁：表面分层、语义文字防误用、四端令牌单一真源", async () => {
-  const [{ appearanceThemeColors, appearanceSurfaceColors, appearanceContrastRatio, mixColor }, previewSource] = await Promise.all([
-    import("../../assets/harness/features/appearance/theme.js"),
-    readFile(new URL("../../assets/harness/workspace-preview.js", import.meta.url), "utf8"),
-  ]);
+  const { appearanceThemeColors, appearanceSurfaceColors, appearanceContrastRatio, mixColor } = await import(
+    "../../assets/harness/features/appearance/theme.js"
+  );
   const styleSheet = loadHarnessCss();
   const parseRgba = value => {
     const match = String(value || "").match(/^rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\)$/);
@@ -2719,8 +2714,33 @@ test("文件与变更页非主要文字对比度（方案 B）与三道架构门
   const manualDarkTokens = new Set(styleSheet.getCustomProperties(":root[data-theme=dark]", { exact: true, media: null }).keys());
   const transitionPropValue = styleSheet.getDeclarationValue("html.theme-transition", "transition-property", { media: null }) || "";
   const transitionTokens = new Set([...transitionPropValue.matchAll(/--[a-z0-9-]+/g)].map(m => m[0]));
-  const previewTokensSlice = previewSource.match(/const colorTokens = new Set\(\[([\s\S]*?)\]\);/)?.[1] || "";
-  const previewColorTokenSet = new Set([...previewTokensSlice.matchAll(/"([a-z0-9-]+)"/g)].map(m => m[1]));
+  // 真实执行 workspace-preview.js 的 openWorkspacePreviewWindow -> publishAppearance，捕获同步到预览缓存的全部色值令牌
+  const previewStorage = createMemoryStorage();
+  const sampleThemeColors = appearanceThemeColors("dark", { background: "#222222", foreground: "#d4d4d4", accent: "#0078d4", contrast: 60 });
+  const realPlatform = await import("../../assets/harness/platform.js");
+  await withHarnessMocks({
+    "platform.js": { ...realPlatform, desktopWindowBridge: () => ({ openPreview: async () => {} }) },
+  }, async loader => {
+    const previewMod = await loader.importModule("workspace-preview.js");
+    previewMod.openWorkspacePreviewWindow(
+      { kind: "file", path: "README.md", threadId: "t1" },
+      { transport: "desktop" }
+    );
+  }, {
+    globals: {
+      document: { documentElement: { dataset: { theme: "dark" }, style: {} } },
+      localStorage: previewStorage,
+      getComputedStyle: () => ({
+        getPropertyValue: prop => {
+          const name = String(prop || "").replace(/^--/, "");
+          return sampleThemeColors[name] || "#123456";
+        },
+      }),
+    },
+  });
+  const previewSnapshot = JSON.parse(previewStorage.getItem("elves-preview-appearance") || "null");
+  assert.ok(previewSnapshot && previewSnapshot.values, "openWorkspacePreviewWindow 应同步写入 elves-preview-appearance 快照");
+  const previewColorTokenSet = new Set(Object.keys(previewSnapshot.values));
   const hasRegisteredColorProperty = propName => styleSheet.getProperties(propName).some(p =>
     p.declarations.get("syntax") === "\"<color>\""
     && p.declarations.get("inherits") === "true"
@@ -2728,7 +2748,6 @@ test("文件与变更页非主要文字对比度（方案 B）与三道架构门
   );
   const semanticPairs = ["warning", "danger", "green", "skill"];
   const allSemanticTokens = semanticPairs.flatMap(name => [name, `${name}-text`]);
-  const sampleThemeColors = appearanceThemeColors("dark", { background: "#222222", foreground: "#d4d4d4", accent: "#0078d4", contrast: 60 });
   for (const token of allSemanticTokens) {
     assert.ok(typeof sampleThemeColors[token] === "string" && sampleThemeColors[token].startsWith("#"), `theme.js 应输出 --${token}`);
     assert.equal(hasRegisteredColorProperty(`--${token}`), true, `应注册 @property --${token}`);
@@ -2737,13 +2756,15 @@ test("文件与变更页非主要文字对比度（方案 B）与三道架构门
     assert.ok(systemDarkGuardedTokens.has(`--${token}`), `系统暗色 :root:not([data-theme=light]) 静态回退应包含 --${token}`);
     assert.ok(manualDarkTokens.has(`--${token}`), `手动暗色 :root[data-theme=dark] 静态回退应包含 --${token}`);
     assert.ok(!systemDarkUnguardedTokens.has(`--${token}`), `禁止在任意无 :not([data-theme=light]) 守卫的暗色裸 :root 中定义 --${token}`);
-    assert.ok(previewColorTokenSet.has(token), `workspace-preview.js colorTokens 集合应精确包含 "${token}"`);
+    assert.ok(previewColorTokenSet.has(token), `workspace-preview.js 应实际同步 "${token}" 令牌`);
+    assert.equal(previewSnapshot.values[token], sampleThemeColors[token], `workspace-preview.js 同步的 "${token}" 色值应与计算样式一致`);
   }
   assert.ok(typeof sampleThemeColors["text-secondary"] === "string", "theme.js 应输出 --text-secondary");
   assert.equal(hasRegisteredColorProperty("--text-secondary"), true, "应注册 @property --text-secondary");
   assert.ok(transitionTokens.has("--text-secondary"), "html.theme-transition 应精确包含 --text-secondary");
   assert.ok(lightRootTokens.has("--text-secondary"), "浅色 :root 静态回退应包含 --text-secondary");
-  assert.ok(previewColorTokenSet.has("text-secondary"), 'workspace-preview.js colorTokens 集合应精确包含 "text-secondary"');
+  assert.ok(previewColorTokenSet.has("text-secondary"), 'workspace-preview.js 应实际同步 "text-secondary" 令牌');
+  assert.equal(previewSnapshot.values["text-secondary"], sampleThemeColors["text-secondary"]);
 
   // CSS 关键规则契约校验（含悬停/展开抬升控件占位符与描述、菜单危险项及工作区阅读页/后台任务/子智能体状态文字）
   for (const sel of [

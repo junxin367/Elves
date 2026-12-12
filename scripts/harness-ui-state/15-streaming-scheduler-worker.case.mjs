@@ -1,6 +1,5 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
 import { WORKSPACE_READ_ENDPOINT_BY_PATH as REAL_WORKSPACE_READ_ENDPOINT_BY_PATH } from "../../assets/harness/channels.js";
 import { withHarnessMocks } from "../harness-esm-loader.mjs";
 
@@ -214,31 +213,601 @@ test("流式输出优化（阶段 2 · 3A）：展开态思考与命令输出原
 
 
 test("设置页全部行容器统一使用非交互 div，点击标题与说明不通过 <label> 误触右侧开关或控件", async () => {
-  const settingsFiles = [
-    "../../assets/harness/features/settings/instance-settings.js",
-    "../../assets/harness/features/settings/conversation-naming.js",
-    "../../assets/harness/features/settings/remote-settings.js",
-    "../../assets/harness/permissions.js",
-    "../../assets/harness/features/session/instance-catalog.js",
-    "../../assets/harness/features/appearance/dialog.js",
-    "../../assets/harness/features/appearance/apply.js",
-  ];
-  for (const rel of settingsFiles) {
-    const src = await readFile(new URL(rel, import.meta.url), "utf8");
-    assert.doesNotMatch(
-      src,
-      /<label\b[^>]*class="[^"]*(?:appearance-field|appearance-notification-row)/,
-      `${rel} 不得使用 <label> 包裹设置行（点击标题会误触右侧开关/控件）`
-    );
-    assert.doesNotMatch(
-      src,
-      /element\(\s*["']label["']\s*,\s*["'][^"']*(?:appearance-field|appearance-notification-row|conversation-naming-threshold-item)/,
-      `${rel} 不得使用 element("label", ...) 创建设置行容器`
+  // 轻量内存 DOM，支持收集每个模块渲染出的全部 .appearance-field / .appearance-notification-row / .conversation-naming-threshold-item 节点
+  const makeMiniDom = () => {
+    const createNode = (tag, className = "", text = "") => {
+      const attrs = new Map();
+      const listeners = new Map();
+      const styleMap = new Map();
+      const node = {
+        tagName: String(tag || "div").toUpperCase(),
+        nodeType: 1,
+        id: "",
+        className: String(className || ""),
+        _text: text == null ? "" : String(text),
+        _innerHTML: "",
+        children: [],
+        parentNode: null,
+        parentElement: null,
+        hidden: false,
+        disabled: false,
+        checked: false,
+        value: "",
+        type: "",
+        title: "",
+        dataset: {},
+        isConnected: true,
+        style: {
+          setProperty: (k, v) => styleMap.set(k, String(v)),
+          getPropertyValue: k => styleMap.get(k) || "",
+          removeProperty: k => styleMap.delete(k),
+        },
+        get textContent() { return this._text + this.children.map(c => c.textContent).join(""); },
+        set textContent(v) { this._text = v == null ? "" : String(v); this.children = []; },
+        get innerHTML() { return this._innerHTML; },
+        set innerHTML(v) { this._innerHTML = String(v ?? ""); },
+        get firstElementChild() { return this.children[0] || null; },
+        get lastElementChild() { return this.children[this.children.length - 1] || null; },
+        classList: {
+          add: (...names) => {
+            const set = new Set(node.className.split(/\s+/).filter(Boolean));
+            for (const n of names) if (n) set.add(n);
+            node.className = [...set].join(" ");
+          },
+          remove: (...names) => {
+            const del = new Set(names);
+            node.className = node.className.split(/\s+/).filter(n => n && !del.has(n)).join(" ");
+          },
+          toggle: (n, force) => {
+            const on = force === undefined ? !node.classList.contains(n) : !!force;
+            on ? node.classList.add(n) : node.classList.remove(n);
+            return on;
+          },
+          contains: n => node.className.split(/\s+/).includes(n),
+        },
+        setAttribute(k, v) {
+          attrs.set(k, String(v));
+          if (k === "id") this.id = String(v);
+          if (k === "class") this.className = String(v);
+        },
+        getAttribute: k => (k === "id" ? (this.id || attrs.get(k) || null) : (attrs.get(k) ?? null)),
+        removeAttribute: k => attrs.delete(k),
+        hasAttribute: k => attrs.has(k),
+        append(...items) {
+          for (const item of items) {
+            if (item == null || typeof item === "boolean") continue;
+            if (typeof item === "string" || typeof item === "number") {
+              this._text += String(item);
+              continue;
+            }
+            if (item.parentNode) item.parentNode.removeChild?.(item);
+            item.parentNode = this;
+            item.parentElement = this;
+            this.children.push(item);
+          }
+        },
+        prepend(...items) {
+          for (const item of [...items].reverse()) {
+            if (!item || typeof item !== "object") continue;
+            if (item.parentNode) item.parentNode.removeChild?.(item);
+            item.parentNode = this;
+            item.parentElement = this;
+            this.children.unshift(item);
+          }
+        },
+        removeChild(child) {
+          const idx = this.children.indexOf(child);
+          if (idx >= 0) this.children.splice(idx, 1);
+          if (child) { child.parentNode = null; child.parentElement = null; }
+          return child;
+        },
+        replaceChildren(...items) {
+          for (const c of this.children) { c.parentNode = null; c.parentElement = null; }
+          this.children = [];
+          this._text = "";
+          this.append(...items);
+        },
+        remove() { this.parentNode?.removeChild?.(this); },
+      before(...items) {
+        if (!this.parentNode) return;
+        for (const item of items) if (item && typeof item === "object") this.parentNode.insertBefore(item, this);
+      },
+      after(...items) {
+        if (!this.parentNode) return;
+        const next = this.nextSibling;
+        for (const item of items) if (item && typeof item === "object") this.parentNode.insertBefore(item, next);
+      },
+        contains(target) {
+          let cur = target;
+          while (cur) {
+            if (cur === this) return true;
+            cur = cur.parentNode;
+          }
+          return false;
+        },
+        addEventListener(type, fn) {
+          if (!listeners.has(type)) listeners.set(type, new Set());
+          listeners.get(type).add(fn);
+        },
+        removeEventListener(type, fn) { listeners.get(type)?.delete(fn); },
+        dispatchEvent(ev) { for (const fn of [...(listeners.get(ev?.type) || [])]) fn(ev); return true; },
+        focus: noop,
+        blur: noop,
+        click: noop,
+        getBoundingClientRect: () => ({ left: 0, top: 0, right: 320, bottom: 40, width: 320, height: 40 }),
+        closest(sel) {
+          let cur = this;
+          while (cur) {
+            if (matchesSimple(cur, sel)) return cur;
+            cur = cur.parentNode;
+          }
+          return null;
+        },
+        querySelector(sel) { return this.querySelectorAll(sel)[0] || null; },
+        querySelectorAll(sel) {
+          const selectors = String(sel || "").split(",").map(s => s.trim()).filter(Boolean);
+          const out = [];
+          const walk = n => {
+            for (const c of n.children || []) {
+              if (selectors.some(s => matchesSimple(c, s))) out.push(c);
+              walk(c);
+            }
+          };
+          walk(this);
+          return out;
+        },
+      };
+      if (String(tag).toLowerCase() === "canvas") {
+        node.getContext = () => ({ font: "", measureText: t => ({ width: String(t || "").length * 8 }) });
+      }
+      return node;
+    };
+    const matchesSimple = (el, sel) => {
+      if (!el || !sel) return false;
+      if (sel.startsWith("#")) return el.id === sel.slice(1);
+      if (sel.startsWith(".")) return el.classList.contains(sel.slice(1));
+      return el.tagName === sel.toUpperCase();
+    };
+    const body = createNode("body");
+    const docEl = createNode("html");
+    docEl.append(body);
+    const doc = {
+      hidden: false,
+      body,
+      documentElement: docEl,
+      activeElement: null,
+      createElement: tag => createNode(tag),
+      createTextNode: txt => ({ nodeType: 3, textContent: String(txt ?? "") }),
+      createDocumentFragment: () => createNode("fragment"),
+      getElementById: id => body.querySelector(`#${id}`),
+      querySelector: sel => body.querySelector(sel),
+      querySelectorAll: sel => body.querySelectorAll(sel),
+      addEventListener: noop,
+      removeEventListener: noop,
+    };
+    const win = {
+      innerWidth: 1280,
+      innerHeight: 800,
+      document: doc,
+      location: new URL("http://127.0.0.1:45222/"),
+      history: { state: null, pushState: noop, replaceState: noop, back: noop },
+      matchMedia: () => ({ matches: false, addEventListener: noop, removeEventListener: noop }),
+      getComputedStyle: () => ({ getPropertyValue: () => "", fontSize: "14px", fontFamily: "sans-serif" }),
+      requestAnimationFrame: cb => { cb(0); return 1; },
+      cancelAnimationFrame: noop,
+      addEventListener: noop,
+      removeEventListener: noop,
+    };
+    const storage = () => {
+      const m = new Map();
+      return {
+        getItem: k => (m.has(k) ? m.get(k) : null),
+        setItem: (k, v) => { m.set(k, String(v)); },
+        removeItem: k => { m.delete(k); },
+        clear: () => m.clear(),
+      };
+    };
+    return {
+      doc,
+      win,
+      element: (tag, cls = "", txt = "") => createNode(tag, cls, txt),
+      storage,
+      globals: {
+        document: doc,
+        window: win,
+        location: win.location,
+        history: win.history,
+        matchMedia: win.matchMedia,
+        getComputedStyle: win.getComputedStyle,
+        requestAnimationFrame: win.requestAnimationFrame,
+        cancelAnimationFrame: win.cancelAnimationFrame,
+        ResizeObserver: class { observe() {} disconnect() {} },
+        MutationObserver: class { observe() {} disconnect() {} },
+        localStorage: storage(),
+        sessionStorage: storage(),
+      },
+    };
+  };
+
+  const ROW_SELECTOR = ".appearance-field, .appearance-notification-row, .conversation-naming-threshold-item";
+  const assertAllRowsDiv = (root, label, minCount = 1) => {
+    const rows = root.querySelectorAll(ROW_SELECTOR);
+    assert.ok(rows.length >= minCount, `${label} 应至少渲染 ${minCount} 个设置行，实际 ${rows.length}`);
+    for (const row of rows) {
+      assert.equal(row.tagName, "DIV", `${label} 中设置行 (${row.className}) 必须使用非交互 DIV 而非 ${row.tagName}`);
+    }
+  };
+
+  // 1) permissions.js + remote-settings.js (mountClaudeRecapSettings) + appearance/apply.js + instance-catalog.js + conversation-naming.js + instance-settings.js
+  {
+    const env = makeMiniDom();
+    const { doc, element } = env;
+    const selectControl = (id, ariaLabel = "") => {
+      const el = element("button", "ui-select");
+      el.id = id;
+      el.setAttribute("aria-label", ariaLabel);
+      return el;
+    };
+    const instanceRecord = {
+      id: "codex:local", backend: "codex", label: "Codex", ready: true, installed: true,
+      legacyDefault: true, environmentId: "local", user: "u", executable: "codex",
+    };
+    const claudeRecord = {
+      id: "claude:local", backend: "claude", label: "Claude", ready: true, installed: true,
+      legacyDefault: true, environmentId: "local", user: "u", executable: "claude",
+    };
+    const instancesHost = element("div");
+    instancesHost.id = "appearance-session-instances";
+    doc.body.append(instancesHost);
+
+    await withHarnessMocks(
+      {
+        "platform.js": {
+          ...(await import("../../assets/harness/platform.js")),
+          isAndroidContainer: () => true,
+        },
+        "ui/dom.js": {
+          $: (sel, scope) => (scope || doc).querySelector(sel),
+          element,
+          button: (tx, lb, cb, cls = "") => {
+            const b = element("button", cls, tx);
+            if (lb) b.setAttribute("aria-label", lb);
+            b.onclick = cb;
+            return b;
+          },
+        },
+        "ui/button.js": {
+          applyButton: btn => btn,
+          createButton: (tx, opts = {}) => element("button", opts.className || "", tx),
+          setButtonLoading: noop,
+        },
+        "ui/input.js": {
+          ...(await import("../../assets/harness/ui/input.js")),
+          applyUnitInput: () => ({ setError: noop, sync: noop }),
+          createTextInput: () => element("input"),
+        },
+        "ui/notice.js": { notice: noop, syncNoticeOwner: noop },
+        "ui/popup.js": {
+          ...(await import("../../assets/harness/ui/popup.js")),
+          activePopup: () => null,
+          closePopup: noop,
+          fitPopup: noop,
+          openPopup: noop,
+          togglePopup: noop,
+        },
+        "ui/select.js": {
+          selectControl,
+          setSelectOptions: (el, opts, val) => {
+            if (!el) return;
+            el.options = opts || [];
+            el.value = val != null ? String(val) : String(opts?.[0]?.value ?? "");
+          },
+          setSelectValue: (el, val) => { if (el) el.value = String(val ?? ""); },
+        },
+        "ui/switch.js": {
+          applySwitch: el => { el.type = "checkbox"; return el; },
+          createSwitch: () => element("input", "ui-switch"),
+          setSwitchState: noop,
+        },
+        "ui/dialog.js": { ...(await import("../../assets/harness/ui/dialog.js")), confirmAction: async () => true },
+        "ui/menu-parts.js": {
+          ...(await import("../../assets/harness/ui/menu-parts.js")),
+          configureModelMenuWidth: noop,
+        },
+        "core/pane-registry.js": {
+          ...(await import("../../assets/harness/core/pane-registry.js")),
+          readMainSessionState: () => ({ creating: false, selectedId: null, thread: null }),
+        },
+        "features/api.js": {
+          operationErrorState: () => "failed",
+          receiptResultState: () => "completed",
+          promoteReadPriority: noop,
+          readTurnIndex: async () => ({}),
+          readTurnsAround: async () => ({}),
+          hydrateToolOutput: async () => ({}),
+          api: async path => {
+            if (path === "/api/settings/instance") {
+              return {
+                ok: true, instanceId: "codex:local", backend: "codex", readOnly: false,
+                revision: "r1", preferenceRevision: "p1",
+                models: [{ model: "gpt-5", displayName: "GPT-5" }],
+                settings: {
+                  hiddenModelIds: [], todo: true, memories: true, multiAgent: false, goals: true,
+                  ultraReasoningEnabled: false, autoCompactTokenLimit: 0, manualCompactionModel: "",
+                },
+                extraSettings: [
+                  { id: "fast", group: "general", kind: "boolean", label: "快速模式", description: "示例说明", value: false, readOnly: false },
+                ],
+              };
+            }
+            if (path === "/api/settings/permissions") {
+              return {
+                ok: true, instanceId: "codex:local", backend: "codex", readOnly: false,
+                revision: "r1", mode: "default", approvalPolicy: "on-request", sandboxMode: "workspace-write",
+                options: [{ value: "default", label: "默认" }],
+              };
+            }
+            if (path === "/api/settings/conversation-naming") {
+              return { ok: true, enabled: true, instanceId: "codex:local", model: "gpt-5", maxTitleLength: 30, revision: "r1" };
+            }
+            if (path === "/api/settings/claude-recap") {
+              return { ok: true, instanceId: "claude:local", backend: "claude", enabled: true, revision: "r1" };
+            }
+            return { ok: true, environments: [], instances: [instanceRecord, claudeRecord] };
+          },
+        },
+        "features/settings/shared-settings.js": {
+          saveSharedSettings: asyncNoop,
+          saveSharedSettingsPatch: asyncNoop,
+        },
+      },
+      async loader => {
+        const actionsMod = await loader.importModule("core/actions.js");
+        actionsMod.registerActions(Object.fromEntries(actionsMod.ACTION_NAMES.map(n => [n, asyncNoop])));
+        const [stateMod, instancesMod, catalogMod, applyMod, permsMod, remoteMod, namingMod, instSettingsMod] = await Promise.all([
+          loader.importModule("core/state.js"),
+          loader.importModule("features/session/instances.js"),
+          loader.importModule("features/session/instance-catalog.js"),
+          loader.importModule("features/appearance/apply.js"),
+          loader.importModule("permissions.js"),
+          loader.importModule("features/settings/remote-settings.js"),
+          loader.importModule("features/settings/conversation-naming.js"),
+          loader.importModule("features/settings/instance-settings.js"),
+        ]);
+        stateMod.setSession({
+          device: { id: "d1", createdAtMs: 1 }, readOnly: false, capabilities: {},
+          claudeInstanceId: "claude:local",
+        });
+        stateMod.setConnected(true);
+        instancesMod.setSessionInstances([instanceRecord, claudeRecord]);
+
+        // 1.1 appearance/apply.js: Android 自动模式光照阈值行
+        const autoHost = element("div");
+        doc.body.append(autoHost);
+        applyMod.mountAutomaticThemeLightSetting(autoHost);
+        assertAllRowsDiv(autoHost, "appearance/apply.js", 1);
+
+        // 1.2 session/instance-catalog.js: 会话实例开关行
+        catalogMod.renderSessionInstances();
+        assertAllRowsDiv(instancesHost, "session/instance-catalog.js", 2);
+
+        // 1.3 permissions.js: 实例权限设置行
+        const permHost = element("div");
+        doc.body.append(permHost);
+        const permView = permsMod.mountInstancePermissions({
+          page: permHost,
+          element,
+          selectControl,
+          setSelectOptions: (el, opts, val) => {
+            if (el) el.value = val != null ? String(val) : String(opts?.[0]?.value ?? "");
+          },
+          setSelectValue: (el, val) => { if (el) el.value = String(val ?? ""); },
+          api: async () => ({
+            ok: true, instanceId: "codex:local", backend: "codex", readOnly: false,
+            revision: "r1",
+            settings: { approvalPolicy: "on-request", sandboxMode: "workspace-write" },
+          }),
+          getInstances: () => [instanceRecord],
+          loadInstances: async () => [instanceRecord],
+          readOnly: () => false,
+          authorizationScope: () => "d1:1",
+          onLoaded: noop,
+        });
+        try {
+          await permView.show("codex:local");
+          assertAllRowsDiv(permHost, "permissions.js", 3);
+        } finally {
+          permView?.dispose?.();
+        }
+
+        // 1.4 settings/remote-settings.js: Claude 回顾设置行
+        const recapHost = element("div");
+        doc.body.append(recapHost);
+        const recapView = remoteMod.mountClaudeRecapSettings({
+          page: recapHost,
+          element,
+          selectControl,
+          setSelectOptions: noop,
+          api: async () => ({ ok: true, instanceId: "claude:local", backend: "claude", enabled: true, revision: "r1" }),
+          getInstances: () => [claudeRecord],
+          loadInstances: async () => [claudeRecord],
+          readOnly: () => false,
+          authorizationScope: () => "d1:1",
+        });
+        try {
+          assertAllRowsDiv(recapHost, "settings/remote-settings.js", 2);
+        } finally {
+          recapView?.dispose?.();
+        }
+
+        // 1.5 settings/conversation-naming.js: 会话命名所有行（含阈值项）
+        const namingHost = element("div");
+        doc.body.append(namingHost);
+        const namingView = namingMod.mountConversationNaming(namingHost);
+        try {
+          assertAllRowsDiv(namingHost, "settings/conversation-naming.js", 3);
+        } finally {
+          namingView?.dispose?.();
+        }
+
+        // 1.6 settings/instance-settings.js: 实例常规设置页与快捷键页
+        const instHost = element("div");
+        doc.body.append(instHost);
+        const instView = instSettingsMod.mountInstanceSettingsPage({
+          page: instHost,
+          section: "general",
+          getSelectedInstance: () => "codex:local",
+          setSelectedInstance: noop,
+        });
+        try {
+          await instView.show(true);
+          assertAllRowsDiv(instHost, "settings/instance-settings.js", 2);
+        } finally {
+          instView?.dispose?.();
+        }
+      },
+      { globals: env.globals }
     );
   }
-  const namingSrc = await readFile(new URL("../../assets/harness/features/settings/conversation-naming.js", import.meta.url), "utf8");
-  assert.match(namingSrc, /tag\s*=\s*"div"/, "会话命名行辅助函数默认容器必须为 div");
-  assert.doesNotMatch(namingSrc, /row\([^)]*,\s*["']label["']/, "会话命名行不得显式传入 label 容器");
+
+  // 2) appearance/dialog.js: 挂载设置页检查模板渲染出的全部设置行容器均为 <div>（绝不使用 <label>）
+  {
+    const env = makeMiniDom();
+    const { doc, element } = env;
+    let capturedHtml = "";
+    const screen = element("div");
+    Object.defineProperty(screen, "innerHTML", {
+      get: () => capturedHtml,
+      set: v => { capturedHtml = String(v ?? ""); },
+      configurable: true,
+    });
+    const fakeNode = () => {
+      const n = element("div");
+      n.querySelector = () => fakeNode();
+      n.querySelectorAll = () => [];
+      n.closest = () => {
+        const p = element("div");
+        p.append(element("span"));
+        return p;
+      };
+      return n;
+    };
+    const nodesBySel = new Map();
+    const getNode = sel => {
+      if (!nodesBySel.has(sel)) nodesBySel.set(sel, fakeNode());
+      return nodesBySel.get(sel);
+    };
+    screen.querySelector = sel => getNode(sel);
+    screen.querySelectorAll = () => [];
+    const createdRows = [];
+    const trackedElement = (tag, cls = "", txt = "") => {
+      const node = element(tag, cls, txt);
+      if (String(cls || "").split(/\s+/).some(c => c === "appearance-field" || c === "appearance-notification-row")) {
+        createdRows.push(node);
+      }
+      return node;
+    };
+    await withHarnessMocks(
+      {
+        "ui/dom.js": { $: sel => getNode(sel), element: trackedElement, button: () => fakeNode() },
+        "ui/button.js": { applyButton: btn => btn, createButton: () => fakeNode(), setButtonLoading: noop },
+        "ui/icons.js": { icon: name => element("span", "ui-icon", name) },
+        "ui/input.js": {
+          ...(await import("../../assets/harness/ui/input.js")),
+          applyUnitInput: () => ({ setError: noop, sync: noop }),
+          createTextInput: () => fakeNode(),
+        },
+        "ui/motion.js": { MOTION_EXIT_FALLBACK_MS: 200, prefersReducedMotion: () => true, waitForMotionEnd: () => null },
+        "ui/notice.js": { notice: noop, syncNoticeOwner: noop },
+        "ui/popup.js": {
+          ...(await import("../../assets/harness/ui/popup.js")),
+          activePopup: () => null, closePopup: noop, fitPopup: noop, openPopup: noop, togglePopup: noop,
+        },
+        "ui/select.js": { selectControl: () => fakeNode(), setSelectOptions: noop, setSelectValue: noop },
+        "ui/segmented.js": { createSegmented: () => ({ root: fakeNode(), setValue: noop, setDisabled: noop }) },
+        "ui/switch.js": { createSwitch: () => fakeNode(), setSwitchState: noop },
+        "ui/tooltip.js": { dismissPinnedRichTooltip: noop },
+        "ui/dialog.js": { ...(await import("../../assets/harness/ui/dialog.js")), confirmAction: async () => true },
+        "diagnostics.js": {
+          exportAndroidDiagnostics: asyncNoop, sendAndroidDiagnostics: asyncNoop,
+          recordDiagnostic: noop, diagnosticLocation: () => "",
+        },
+        "permissions.js": { mountInstancePermissions: () => ({ refresh: asyncNoop, dispose: noop }) },
+        "platform.js": {
+          ...(await import("../../assets/harness/platform.js")),
+          getAndroidAppInfo: async () => null,
+          getAndroidNotificationSettings: async () => null,
+          openAndroidNotificationSystemSettings: asyncNoop,
+          requestAndroidNotificationPermission: asyncNoop,
+          subscribeAndroidNotificationSettings: () => noop,
+        },
+        "pwa.js": { getPwaCacheState: () => ({ status: "idle" }), retryPwaCache: asyncNoop },
+        "core/pane-registry.js": { readMainSessionState: () => ({ creating: false, selectedId: null, thread: null }) },
+        "features/api.js": {
+          operationErrorState: () => "failed",
+          receiptResultState: () => "completed",
+          promoteReadPriority: noop,
+          readTurnIndex: async () => ({}),
+          readTurnsAround: async () => ({}),
+          hydrateToolOutput: async () => ({}),
+          api: async () => ({ ok: true }),
+        },
+        "features/appearance/apply.js": {
+          applyAppearance: noop, mountAutomaticThemeLightSetting: () => noop,
+          setAppearanceThemeMode: noop, syncRemoteBackground: asyncNoop,
+        },
+        "features/conversation/live-store.js": { pruneLiveThreadStores: noop },
+        "features/composer/options-state.js": { rememberInstancePermissionCatalog: noop },
+        "features/session/capabilities.js": {
+          isAndroidContainer: () => false, isElvesClient: () => true,
+          privateInputScope: () => "d1:1", threadReadOnly: () => false,
+        },
+        "features/session/instance-catalog.js": { renderSessionInstances: noop },
+        "features/session/instances.js": { availableSessionInstances: () => [], installedSessionInstances: () => [] },
+        "features/settings/remote-settings.js": { mountRemoteSettings: () => ({ refresh: asyncNoop, dispose: noop }) },
+        "features/settings/conversation-naming.js": { mountConversationNaming: () => ({ refresh: asyncNoop, dispose: noop }) },
+        "features/settings/mcp-settings.js": { mountMcpSettings: () => ({ refresh: asyncNoop, dispose: noop }) },
+        "features/settings/skills-settings.js": { mountSkillsSettings: () => ({ refresh: asyncNoop, dispose: noop }) },
+        "features/settings/instance-settings-cache.js": {
+          settingsEnvironments: async () => [],
+          settingsPageCache: () => ({ get: () => null, set: noop, clear: noop }),
+        },
+        "features/settings/instance-settings.js": {
+          instanceSettingPages: [{ id: "types", section: "general", pageId: "appearance-types-page" }],
+          mountInstanceSettingsPage: () => ({ show: asyncNoop, refresh: asyncNoop, dispose: noop, showApiSettings: () => false }),
+          mountShortcuts: () => ({ refresh: noop, dispose: noop }),
+          readRememberedSettingsInstance: () => "",
+          settingsNavigation: [{ id: "personal", label: "个人", items: [{ id: "customization", label: "外观" }] }],
+        },
+        "features/shell-state.js": { sessionMenu: null },
+        "features/sidebar/list-state.js": { projectVisibleThreadCounts: () => new Map() },
+      },
+      async loader => {
+        const actionsMod = await loader.importModule("core/actions.js");
+        actionsMod.registerActions(Object.fromEntries(actionsMod.ACTION_NAMES.map(n => [n, asyncNoop])));
+        const stateMod = await loader.importModule("core/state.js");
+        stateMod.setSession({ device: { id: "d1", createdAtMs: 1 }, readOnly: false, capabilities: {} });
+        stateMod.setConnected(true);
+        const dialogMod = await loader.importModule("features/appearance/dialog.js");
+        const dispose = dialogMod.mountSettingsPage(screen, { onBack: noop, onBeforeBack: () => true });
+        try {
+          const rowTags = [...capturedHtml.matchAll(/<([a-z0-9-]+)\b[^>]*\bclass="([^"]*)"/gi)]
+            .filter(([, , cls]) => cls.split(/\s+/).some(c => c === "appearance-field" || c === "appearance-notification-row"));
+          assert.ok(rowTags.length >= 10, `appearance/dialog.js 应渲染多行设置容器，实际命中 ${rowTags.length}`);
+          for (const [, tag] of rowTags) {
+            assert.equal(tag.toLowerCase(), "div", `appearance/dialog.js 模板中设置行不得使用 <${tag}>`);
+          }
+          for (const node of createdRows) {
+            assert.equal(node.tagName, "DIV", `appearance/dialog.js 动态创建的设置行不得使用 ${node.tagName}`);
+          }
+        } finally {
+          if (typeof dispose === "function") dispose();
+          else dispose?.dispose?.();
+        }
+      },
+      { globals: env.globals }
+    );
+  }
 });
 
 
@@ -2505,25 +3074,287 @@ test("七轮终审回归：SharedWorker 升级 v3 与 ready.rpc 能力协商防�
 
 
 test("Antigravity 被动异步唤醒时末轮 completed 轮次可联动运行态流光、finalMessageIndex 与流式打底", async () => {
-  const historyViewSrc = await readFile(
-    new URL("../../assets/harness/features/conversation/history-view.js", import.meta.url),
-    "utf8"
-  );
-  assert.match(
-    historyViewSrc,
-    /const passiveAgyRunning = turn === lastRealTurn[\s\S]*currentBackend === "antigravity"[\s\S]*activeThread\.viewKind !== "subagent"[\s\S]*activeThread\.passiveActiveTurnId === turn\.id[\s\S]*isThreadRunning\(\)[\s\S]*turn\.status !== "inProgress"[\s\S]*!isCompactionLocked\(\)/,
-    "history-view.js 必须通过权威 passiveActiveTurnId 精准命中非子代理末轮，避免并发读或子代理视图误把旧末轮复活"
-  );
-  assert.match(
-    historyViewSrc,
-    /const finalIndex = finalMessageIndex\(turn,\s*\{\s*ignoreItem:\s*isDuplicateAgyErrorMessage,\s*running:\s*turnRunning\s*\}\)/,
-    "history-view.js 必须将 turnRunning 传入 finalMessageIndex"
-  );
-  assert.match(
-    historyViewSrc,
-    /if \(turn\.status === "interrupted" && !turnRunning/,
-    "被唤醒续跑中的 interrupted 末轮不得同时展示“已停止”"
-  );
+  // 轻量内存节点工具（复用供 history-view / shell / sidebar / selection 真实行为验证）
+  const createMiniNode = (tag, className = "", text = "") => {
+    const attrs = new Map();
+    const styleMap = new Map();
+    const node = {
+      tagName: String(tag || "div").toUpperCase(),
+      nodeType: 1,
+      id: "",
+      className: String(className || ""),
+      _text: text == null ? "" : String(text),
+      _innerHTML: "",
+      children: [],
+      parentNode: null,
+      parentElement: null,
+      hidden: false,
+      disabled: false,
+      open: false,
+      title: "",
+      dataset: {},
+      isConnected: true,
+      clientHeight: 600,
+      scrollHeight: 600,
+      scrollTop: 0,
+      style: {
+        setProperty: (k, v) => styleMap.set(k, String(v)),
+        getPropertyValue: k => styleMap.get(k) || "",
+        removeProperty: k => styleMap.delete(k),
+      },
+      get textContent() { return this._text + this.children.map(c => c.textContent).join(""); },
+      set textContent(v) { this._text = v == null ? "" : String(v); this.children = []; },
+      get innerHTML() { return this._innerHTML; },
+      set innerHTML(v) { this._innerHTML = String(v ?? ""); },
+      get firstElementChild() { return this.children[0] || null; },
+      get lastElementChild() { return this.children[this.children.length - 1] || null; },
+      get childNodes() { return this.children; },
+      get firstChild() { return this.children[0] || null; },
+      get nextSibling() {
+        const siblings = this.parentNode?.children;
+        if (!siblings) return null;
+        const idx = siblings.indexOf(this);
+        return idx >= 0 ? (siblings[idx + 1] || null) : null;
+      },
+      insertBefore(item, ref) {
+        if (!item) return item;
+        if (item.parentNode) item.parentNode.removeChild?.(item);
+        item.parentNode = this; item.parentElement = this;
+        const idx = ref ? this.children.indexOf(ref) : -1;
+        if (idx >= 0) this.children.splice(idx, 0, item);
+        else this.children.push(item);
+        return item;
+      },
+      classList: {
+        add: (...names) => {
+          const set = new Set(node.className.split(/\s+/).filter(Boolean));
+          for (const n of names) if (n) set.add(n);
+          node.className = [...set].join(" ");
+        },
+        remove: (...names) => {
+          const del = new Set(names);
+          node.className = node.className.split(/\s+/).filter(n => n && !del.has(n)).join(" ");
+        },
+        toggle: (n, f) => {
+          const on = f === undefined ? !node.classList.contains(n) : !!f;
+          on ? node.classList.add(n) : node.classList.remove(n);
+          return on;
+        },
+        contains: n => node.className.split(/\s+/).includes(n),
+      },
+      setAttribute(k, v) { attrs.set(k, String(v)); if (k === "id") this.id = String(v); if (k === "class") this.className = String(v); },
+      getAttribute: k => (k === "id" ? (this.id || attrs.get(k) || null) : (attrs.get(k) ?? null)),
+      removeAttribute: k => attrs.delete(k),
+      hasAttribute: k => attrs.has(k),
+      append(...items) {
+        for (const item of items) {
+          if (item == null || typeof item === "boolean") continue;
+          if (typeof item === "string" || typeof item === "number") { this._text += String(item); continue; }
+          if (item.parentNode) item.parentNode.removeChild?.(item);
+          item.parentNode = this; item.parentElement = this;
+          this.children.push(item);
+        }
+      },
+      prepend(...items) {
+        for (const item of [...items].reverse()) {
+          if (!item || typeof item !== "object") continue;
+          if (item.parentNode) item.parentNode.removeChild?.(item);
+          item.parentNode = this; item.parentElement = this;
+          this.children.unshift(item);
+        }
+      },
+      removeChild(child) {
+        const idx = this.children.indexOf(child);
+        if (idx >= 0) this.children.splice(idx, 1);
+        if (child) { child.parentNode = null; child.parentElement = null; }
+        return child;
+      },
+      replaceChildren(...items) {
+        for (const c of this.children) { c.parentNode = null; c.parentElement = null; }
+        this.children = []; this._text = "";
+        this.append(...items);
+      },
+      remove() { this.parentNode?.removeChild?.(this); },
+      before(...items) {
+        if (!this.parentNode) return;
+        for (const item of items) if (item && typeof item === "object") this.parentNode.insertBefore(item, this);
+      },
+      after(...items) {
+        if (!this.parentNode) return;
+        const next = this.nextSibling;
+        for (const item of items) if (item && typeof item === "object") this.parentNode.insertBefore(item, next);
+      },
+      contains(target) { let cur = target; while (cur) { if (cur === this) return true; cur = cur.parentNode; } return false; },
+      addEventListener: noop, removeEventListener: noop, dispatchEvent: () => true, focus: noop, blur: noop, click: noop,
+      getBoundingClientRect: () => ({ left: 0, top: 0, right: 320, bottom: 40, width: 320, height: 40 }),
+      closest(sel) { let cur = this; while (cur) { if (matchNode(cur, sel)) return cur; cur = cur.parentNode; } return null; },
+      querySelector(sel) { return this.querySelectorAll(sel)[0] || null; },
+      querySelectorAll(sel) {
+        const parts = String(sel || "").split(",").map(s => s.trim()).filter(Boolean);
+        const out = [];
+        const walk = n => {
+          for (const c of n.children || []) {
+            if (parts.some(p => matchNode(c, p))) out.push(c);
+            walk(c);
+          }
+        };
+        walk(this);
+        return out;
+      },
+    };
+    return node;
+  };
+  const matchNode = (el, sel) => {
+    if (!el || !sel) return false;
+    if (sel.startsWith("#")) return el.id === sel.slice(1);
+    if (sel.startsWith(".")) return el.classList.contains(sel.slice(1));
+    return el.tagName === sel.toUpperCase();
+  };
+
+  // 0) 真实运行 features/conversation/history-view.js：校验 passiveAgyRunning 精准命中非子代理末轮、向 finalMessageIndex 透传 running，且续跑中的 interrupted 末轮不渲染“已停止”
+  {
+    const finalIndexCalls = [];
+    const doc = {
+      hidden: false,
+      body: createMiniNode("body"),
+      documentElement: createMiniNode("html"),
+      activeElement: null,
+      createElement: t => createMiniNode(t),
+      createTextNode: s => ({ nodeType: 3, textContent: String(s ?? "") }),
+      createDocumentFragment: () => createMiniNode("fragment"),
+      getElementById: () => null,
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      addEventListener: noop, removeEventListener: noop,
+    };
+    let compactionLockedFlag = false;
+    await withHarnessMocks(
+      {
+        "ui/dom.js": {
+          $: (sel, scope) => (scope || doc.body).querySelector(sel),
+          button: (tx, lb, cb, cls = "") => Object.assign(createMiniNode("button", cls, tx), { onclick: cb }),
+          element: (t, c = "", tx = "") => createMiniNode(t, c, tx),
+          reconcileChildren: (parent, next) => parent.replaceChildren(...next),
+        },
+        "ui/notice.js": { notice: noop, syncNoticeOwner: noop },
+        "core/pane-registry.js": {
+          ...(await import("../../assets/harness/core/pane-registry.js")),
+          getMainConversationPane: () => null,
+          readMainSessionState: () => ({}),
+        },
+        "features/conversation/history-window.js": { createHistoryWindowController: () => null },
+        "features/conversation/layout.js": { withStableMessageLayout: (_root, fn) => fn() },
+        "features/messages/activity-state.js": {
+          renderedActivities: new Map(),
+          registerActivityMap: noop,
+          unregisterActivityMap: noop,
+          claudeTurnAwaitingStart: () => false,
+          activityPresentation: (_turn, running) => ({ text: running ? "已处理 2秒" : "用时 5秒", ticking: running, live: running }),
+          updateActivitySummary: noop,
+          WORK_SUMMARY_MIN_DWELL_MS: 420,
+          WORK_SUMMARY_IDLE_GAP_MS: 320,
+          flushCommandGroupTransitions: noop,
+          stopActivityTimer: noop,
+          syncActivityTimer: noop,
+          workGroupSummary: () => ({ text: "工作", icon: "toolModules" }),
+          finalMessageIndex: (turn, opts) => {
+            finalIndexCalls.push({ turnId: turn.id, running: opts?.running === true });
+            return opts?.running ? -1 : (turn.items || []).findIndex(i => i.type === "agentMessage");
+          },
+          isProcessItem: item => item?.type !== "userMessage",
+          isWorkItem: item => item?.type === "commandExecution",
+          renderActivityGroup: (_items, _prev, running) => createMiniNode("div", running ? "activity-group live" : "activity-group"),
+          revealActivityItem: noop,
+        },
+        "features/messages/message-actions.js": { renderMessageActions: noop },
+        "features/messages/items.js": {
+          renderItem: item => createMiniNode("article", `msg-${item.type}`, item.text || ""),
+          renderMessageActions: noop,
+        },
+      },
+      async loader => {
+        const actionsMod = await loader.importModule("core/actions.js");
+        actionsMod.registerActions({
+          ...Object.fromEntries(actionsMod.ACTION_NAMES.map(n => [n, asyncNoop])),
+          renderItem: item => createMiniNode("article", `msg-${item.type}`, item.text || ""),
+        });
+        const stateMod = await loader.importModule("core/state.js");
+        stateMod.setSession({ device: { id: "d1", createdAtMs: 1 }, capabilities: {} });
+        stateMod.setConnected(true);
+        const { renderMessages } = await loader.importModule("features/conversation/history-view.js");
+        const makeTurn = (id, status = "interrupted") => ({
+          id,
+          status,
+          items: [
+            { id: "u1", type: "userMessage", content: [{ type: "text", text: "你好" }] },
+            { id: "m1", type: "agentMessage", status: "completed", phase: "final_answer", text: "阶段答复" },
+          ],
+        });
+        const runRender = ({ viewKind = "thread", passiveActiveTurnId = "t-last", compaction = false }) => {
+          compactionLockedFlag = compaction;
+          finalIndexCalls.length = 0;
+          const root = createMiniNode("div", "messages");
+          const turn = makeTurn("t-last", "interrupted");
+          const paneCtx = {
+            mode: viewKind === "subagent" ? "subagent" : "main",
+            root,
+            threadId: "agy-passive-1",
+            backend: "antigravity",
+            creating: false,
+            historyInitialized: true,
+            thread: {
+              id: "agy-passive-1",
+              backend: "antigravity",
+              viewKind,
+              status: { type: "active" },
+              passiveActiveTurnId,
+              passiveStartedAtMs: Date.now() - 2000,
+            },
+            turns: new Map([["t-last", turn]]),
+            transcriptEvents: new Map(),
+            renderedItems: new Map(),
+            renderedTurns: new Map(),
+            renderedActivities: new Map(),
+            followMessages: true,
+            sessionPlan: null,
+            historyCursor: null,
+            historyError: null,
+            capabilities: {},
+            getSortedTurns: () => [turn],
+            isReadOnly: () => false,
+            isActiveThread: () => true,
+            compactionLocked: () => compaction,
+            onRendered: noop,
+            afterRender: noop,
+            syncEmptyState: noop,
+          };
+          renderMessages(true, paneCtx);
+          return {
+            root,
+            lastCall: finalIndexCalls.at(-1),
+            hasStoppedMarker: root.querySelectorAll(".turn-end").some(n => n.textContent.includes("已停止")),
+          };
+        };
+
+        // 命中权威 passiveActiveTurnId 且非子代理、非压缩锁定：turnRunning=true 传给 finalMessageIndex，不展示“已停止”
+        const activeHit = runRender({ viewKind: "thread", passiveActiveTurnId: "t-last", compaction: false });
+        assert.deepEqual(activeHit.lastCall, { turnId: "t-last", running: true }, "命中 passiveActiveTurnId 须向 finalMessageIndex 传入 running: true");
+        assert.equal(activeHit.hasStoppedMarker, false, "被唤醒续跑中的 interrupted 末轮不得同时展示“已停止”");
+
+        // 子代理视图不得误把旧末轮复活
+        const subagentMiss = runRender({ viewKind: "subagent", passiveActiveTurnId: "t-last", compaction: false });
+        assert.deepEqual(subagentMiss.lastCall, { turnId: "t-last", running: false }, "子代理视图不得启用 passiveAgyRunning");
+        assert.equal(subagentMiss.hasStoppedMarker, true, "未进入续跑态的 interrupted 末轮须正常显示“已停止”");
+
+        // passiveActiveTurnId 不匹配或处于压缩锁定时均不得启用 passiveAgyRunning
+        const idMiss = runRender({ viewKind: "thread", passiveActiveTurnId: "t-other", compaction: false });
+        assert.deepEqual(idMiss.lastCall, { turnId: "t-last", running: false });
+        const compMiss = runRender({ viewKind: "thread", passiveActiveTurnId: "t-last", compaction: true });
+        assert.deepEqual(compMiss.lastCall, { turnId: "t-last", running: false });
+      },
+      { globals: { document: doc, window: { addEventListener: noop, removeEventListener: noop, dispatchEvent: () => true }, location: new URL("http://127.0.0.1:45222/"), history: { state: null, pushState: noop, replaceState: noop }, CustomEvent: class { constructor(t, o) { this.type = t; this.detail = o?.detail; } }, matchMedia: () => ({ matches: false, addEventListener: noop, removeEventListener: noop }), requestAnimationFrame: cb => { cb(); return 1; }, cancelAnimationFrame: noop } }
+    );
+  }
 
   // 1) finalMessageIndex 与 activityPresentation 行为验证（原生 ESM 加载真实 activity-state.js）
   await withHarnessMocks(
@@ -2608,53 +3439,238 @@ test("Antigravity 被动异步唤醒时末轮 completed 轮次可联动运行态
     globalThis.cancelAnimationFrame = prevCancelRaf;
   }
 
-  // 3) 协议联动与防未读闪点、防历史回退、侧栏即时刷新核验
-  const eventsSrc = await readFile(
-    new URL("../../assets/harness/features/conversation/events.js", import.meta.url),
-    "utf8"
-  );
-  assert.match(
-    eventsSrc,
-    /applySidebarThreadStatus\(eventThreadId,\s*params\.status,\s*\{\s*unread\s*\}\)/,
-    "events.js 收到 thread/status/changed 必须即时更新侧栏状态，不等待 1200ms 防抖"
-  );
-  const historySrc = await readFile(
-    new URL("../../assets/harness/features/conversation/history.js", import.meta.url),
-    "utf8"
-  );
-  assert.match(
-    historySrc,
-    /params\?\.passiveSettled === true && becomingIdle[\s\S]*markVisibleThreadRead\(\)/,
-    "被动唤醒退出回 idle 时必须对当前可见会话立即调用 markVisibleThreadRead 防止蓝点闪现与切走残留"
-  );
-  assert.match(
-    historySrc,
-    /const passiveStreaming = stateThread\?\.viewKind !== "subagent"[\s\S]*!!stateThread\?\.passiveActiveTurnId && stateThread\.passiveActiveTurnId === snapshot\.id/,
-    "mergeHistoryTurn 必须仅为非子代理视图的被动唤醒末轮启用流式防回退保护"
-  );
-  assert.match(
-    historySrc,
-    /mainPane\?\.state\?\.passiveReadPending === true[\s\S]*st\.passiveReadPending === true/,
-    "history.js 必须在历史页与 reloadThread 落位后补发挂起的 passiveReadPending 已读"
-  );
-  const liveIngestSrc = await readFile(
-    new URL("../../assets/harness/features/conversation/live-ingest.js", import.meta.url),
-    "utf8"
-  );
-  assert.match(
-    liveIngestSrc,
-    /Object\.hasOwn\(params,\s*"passiveActiveTurnId"\)/,
-    "live-ingest.js 必须在后台会话同步维护 passiveActiveTurnId 与 passiveStartedAtMs"
-  );
-  const sidebarListSrc = await readFile(
-    new URL("../../assets/harness/features/sidebar/list.js", import.meta.url),
-    "utf8"
-  );
-  assert.match(
-    sidebarListSrc,
-    /\.\.\.\(getSidebar\(\)\.projects \|\| \[\]\)\.flatMap\(project => project\.threads \|\| \[\]\)/,
-    "sidebar/list.js 自动已读检查必须同时覆盖项目分组内的会话"
-  );
+  // 3) 协议联动与防未读闪点、防历史回退、侧栏即时刷新真实执行核验（events.js / history.js / live-ingest.js / sidebar/list.js）
+  // 3.1 events.js: thread/status/changed 即时调用 applySidebarThreadStatus 并立刻渲染侧栏；passiveSettled=true 清除 5s 已读抑制窗
+  {
+    let renderSidebarCount = 0;
+    const bgRow = {
+      id: "agy-bg",
+      status: { type: "active" },
+      hasUnreadTurn: false,
+      priority: { status: { type: "active" }, active: true, attentionState: "active" },
+      requests: [],
+    };
+    await withHarnessMocks(
+      {
+        "channels.js": { ...(await import("../../assets/harness/channels.js")), handleRemoteChannelEvent: () => false },
+        "ui/notice.js": { notice: noop, syncNoticeOwner: noop },
+        "core/pane-registry.js": {
+          ...(await import("../../assets/harness/core/pane-registry.js")),
+          dispatchToSubscribedPanes: () => ({ deliveredPanes: [], mainDelivered: false, errors: [] }),
+          getConversationPanesForThread: () => [],
+          getMainConversationPane: () => null,
+          readMainSessionState: () => ({ selectedId: "other-thread", creating: false, followMessages: true, thread: null }),
+        },
+        "features/conversation/event-sync.js": {
+          pendingPassiveReadThreadId: null,
+          pendingOpenReadVersion: null,
+          setPendingPassiveReadThreadId: noop,
+          setPendingOpenReadVersion: noop,
+          resetNotifiedPassiveState: noop,
+          scheduleReload: noop,
+          scheduleSidebarRefresh: noop,
+        },
+        "features/conversation/live-ingest.js": {
+          applyAnchoredCompactionsToLiveStore: noop, ingestBackgroundThreadEvent: () => ({ ingested: false }), pruneLiveStoreBranch: noop,
+        },
+        "features/session/connection.js": { refreshConnectedSession: asyncNoop, setConnection: noop },
+        "features/shell-state.js": { ...(await import("../../assets/harness/features/shell-state.js")), sessionMenu: null, sessionTools: null },
+      },
+      async loader => {
+        const actionsMod = await loader.importModule("core/actions.js");
+        actionsMod.registerActions({
+          ...Object.fromEntries(actionsMod.ACTION_NAMES.map(n => [n, asyncNoop])),
+          renderSidebar: () => { renderSidebarCount += 1; },
+        });
+        const stateMod = await loader.importModule("core/state.js");
+        stateMod.setSession({ device: { id: "d1", createdAtMs: 1 }, capabilities: {} });
+        stateMod.setConnected(true);
+        stateMod.setSidebar({ recent: [bgRow], pinnedThreads: [], projects: [] });
+        const [listStateMod, { receive }] = await Promise.all([
+          loader.importModule("features/sidebar/list-state.js"),
+          loader.importModule("features/conversation/events.js"),
+        ]);
+        listStateMod.sidebarReadRefreshSuppressions.add("agy-bg");
+        listStateMod.sidebarDeferredReadRefreshIds.add("agy-bg");
+        receive({
+          method: "thread/status/changed",
+          params: { threadId: "agy-bg", status: { type: "idle" }, passiveSettled: true },
+        });
+        assert.equal(bgRow.status?.type, "idle", "events.js 收到 thread/status/changed 必须同步即时更新侧栏状态");
+        assert.equal(bgRow.hasUnreadTurn, true, "非当前可见会话 passiveSettled 回 idle 须即时记未读");
+        assert.equal(renderSidebarCount, 1, "侧栏状态变更必须同步调用 renderSidebar，不等待 1200ms 防抖");
+        assert.equal(listStateMod.sidebarReadRefreshSuppressions.has("agy-bg"), false, "passiveSettled=true 必须立即清除 5s 已读抑制窗");
+        assert.equal(listStateMod.sidebarDeferredReadRefreshIds.has("agy-bg"), false);
+      },
+      { globals: { document: { hidden: false, body: createMiniNode("body"), documentElement: createMiniNode("html"), querySelector: () => null, querySelectorAll: () => [], getElementById: () => null, createElement: t => createMiniNode(t), addEventListener: noop, removeEventListener: noop }, window: { addEventListener: noop, removeEventListener: noop, dispatchEvent: () => true }, CustomEvent: class { constructor(t, o) { this.type = t; this.detail = o?.detail; } }, matchMedia: () => ({ matches: false, addEventListener: noop, removeEventListener: noop }), location: new URL("http://127.0.0.1:45222/"), history: { state: null, pushState: noop, replaceState: noop } } }
+    );
+  }
+
+  // 3.2 live-ingest.js: 后台 store 同步维护 passiveActiveTurnId / passiveStartedAtMs，进入被动唤醒撤下编辑态，passiveSettled=true 标 stale
+  {
+    const bgStore = {
+      threadId: "agy-bg-store",
+      hydrated: true,
+      syncState: "live",
+      thread: {
+        id: "agy-bg-store",
+        backend: "antigravity",
+        status: { type: "idle" },
+        messageEditReady: true,
+        editableMessage: { turnId: "t1", messageId: "u1" },
+      },
+      turns: new Map(),
+      transcriptEvents: new Map(),
+      turnVersions: new Map(),
+      turnFieldVersions: new Map(),
+      itemVersions: new Map(),
+      partialItems: new Set(),
+    };
+    await withHarnessMocks(
+      {
+        "features/approval-state.js": { blockingRequestState: () => null },
+        "features/conversation/history-state.js": {
+          completedItem: item => item?.status === "completed",
+          normalizeDisplayedTurnItems: items => items,
+          normalizeDisplayedUserMessage: item => item,
+        },
+        "features/conversation/live-store.js": {
+          getLiveThreadStore: () => bgStore,
+          isLiveStoreActive: () => false,
+          pruneLiveThreadStores: noop,
+          putLiveThreadStore: noop,
+          touchLiveThreadStore: noop,
+        },
+        "features/conversation/transcript-events.js": {
+          enrichTurnTranscriptEvents: turn => turn,
+          mergeItemProjection: (prev, next) => ({ ...prev, ...next }),
+          mergeTranscriptEventEntry: noop,
+        },
+        "features/queue/sent-display.js": { reconcileConfirmedInputOrder: noop },
+      },
+      async loader => {
+        const { ingestBackgroundThreadEvent } = await loader.importModule("features/conversation/live-ingest.js");
+        ingestBackgroundThreadEvent(
+          "scope-1",
+          { method: "thread/status/changed" },
+          { threadId: "agy-bg-store", status: { type: "active" }, passiveActiveTurnId: "t-wake", passiveStartedAtMs: 55_000 }
+        );
+        assert.equal(bgStore.thread.passiveActiveTurnId, "t-wake", "live-ingest 须维护 passiveActiveTurnId");
+        assert.equal(bgStore.thread.passiveStartedAtMs, 55_000, "live-ingest 须维护 passiveStartedAtMs");
+        assert.equal(bgStore.thread.messageEditReady, false, "进入被动唤醒必须撤下 messageEditReady");
+        assert.equal(bgStore.thread.editableMessage, null, "进入被动唤醒必须撤下 editableMessage");
+
+        ingestBackgroundThreadEvent(
+          "scope-1",
+          { method: "thread/status/changed" },
+          { threadId: "agy-bg-store", status: { type: "idle" }, passiveSettled: true }
+        );
+        assert.equal(bgStore.syncState, "stale", "后台 live-store 收到 passiveSettled=true 必须标为 stale");
+        assert.equal(bgStore.thread.passiveActiveTurnId, null);
+      }
+    );
+  }
+
+  // 3.3 sidebar/list.js: 自动已读检查必须同时覆盖项目分组内（projects[].threads）的会话
+  {
+    const markReadPayloads = [];
+    const projThread = {
+      id: "proj-only-thread",
+      backend: "antigravity",
+      title: "仅在项目分组内的会话",
+      status: { type: "idle" },
+      hasUnreadTurn: true,
+    };
+    const sidebarPayload = {
+      ok: true,
+      recent: [],
+      pinnedThreads: [],
+      projects: [{ id: "p1", name: "Proj", threads: [projThread] }],
+      unreadSideThreads: [],
+      nextCursor: null,
+    };
+    const doc = {
+      hidden: false,
+      body: createMiniNode("body"),
+      documentElement: createMiniNode("html"),
+      getElementById: () => null,
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      createElement: t => createMiniNode(t),
+      addEventListener: noop, removeEventListener: noop,
+    };
+    const realSetTimeout = globalThis.setTimeout;
+    await withHarnessMocks(
+      {
+        "platform.js": {
+          ...(await import("../../assets/harness/platform.js")),
+          isAndroidContainer: () => false,
+          postPlatformMessage: noop,
+        },
+        "ui/dom.js": { $: () => null, button: () => createMiniNode("button"), element: (t, c, tx) => createMiniNode(t, c, tx) },
+        "ui/notice.js": { notice: noop, syncNoticeOwner: noop },
+        "ui/popup.js": {
+          ...(await import("../../assets/harness/ui/popup.js")),
+          activePopup: () => null, closePopup: noop, openPopup: noop,
+        },
+        "core/pane-registry.js": {
+          ...(await import("../../assets/harness/core/pane-registry.js")),
+          getMainConversationPane: () => ({
+            threadId: "proj-only-thread",
+            primaryMain: true,
+            visible: true,
+            state: {
+              selectedId: "proj-only-thread",
+              thread: projThread,
+              historyInitialized: true,
+              followMessages: true,
+              historyError: null,
+              transcriptChecking: false,
+            },
+          }),
+          readMainSessionState: () => ({
+            selectedId: "proj-only-thread",
+            creating: false,
+            thread: projThread,
+            historyInitialized: true,
+            followMessages: true,
+          }),
+        },
+        "features/api.js": {
+          operationErrorState: () => "failed",
+          receiptResultState: () => "completed",
+          promoteReadPriority: noop,
+          readTurnIndex: async () => ({}),
+          readTurnsAround: async () => ({}),
+          hydrateToolOutput: async () => ({}),
+          api: async () => sidebarPayload,
+        },
+        "features/shell-state.js": { ...(await import("../../assets/harness/features/shell-state.js")), sessionMenu: null, sessionTools: null },
+      },
+      async loader => {
+        const actionsMod = await loader.importModule("core/actions.js");
+        actionsMod.registerActions({
+          ...Object.fromEntries(actionsMod.ACTION_NAMES.map(n => [n, asyncNoop])),
+          mutate: async (action, payload) => {
+            if (action === "markRead") markReadPayloads.push(payload);
+            return { ok: true };
+          },
+        });
+        const stateMod = await loader.importModule("core/state.js");
+        stateMod.setSession({ device: { id: "d1", createdAtMs: 1 }, readOnly: false, capabilities: {} });
+        stateMod.setConnected(true);
+        const listMod = await loader.importModule("features/sidebar/list.js");
+        await listMod.loadSidebar(null, { fresh: true });
+        await new Promise(r => realSetTimeout(r, 0));
+        assert.deepEqual(
+          markReadPayloads,
+          [{ threadId: "proj-only-thread" }],
+          "sidebar/list.js 自动已读检查必须覆盖 projects[].threads 内的当前会话"
+        );
+      },
+      { globals: { document: doc, setTimeout: (fn, ms) => { const t = realSetTimeout(fn, ms); t?.unref?.(); return t; }, window: { addEventListener: noop, removeEventListener: noop, dispatchEvent: () => true }, CustomEvent: class { constructor(t, o) { this.type = t; this.detail = o?.detail; } }, matchMedia: () => ({ matches: false, addEventListener: noop, removeEventListener: noop }), location: new URL("http://127.0.0.1:45222/"), history: { state: null, pushState: noop, replaceState: noop }, localStorage: { getItem: () => null, setItem: noop, removeItem: noop }, sessionStorage: { getItem: () => null, setItem: noop, removeItem: noop } } }
+    );
+  }
 
   // 4) Round-2 行为验证：applySidebarThreadStatus 绝不破坏 Codex activeFlags 等待态，
   //    且被动唤醒进入 active 隐藏列表红三角、回 idle 按 lastTurnOutcome 恢复；标题区状态图标已按 UI-001 去除。
@@ -2704,19 +3720,119 @@ test("Antigravity 被动异步唤醒时末轮 completed 轮次可联动运行态
     }
   );
 
-  const [threadDisplaySrc, shellSrc] = await Promise.all([
-    readFile(new URL("../../assets/harness/features/session/thread-display.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/features/shell.js", import.meta.url), "utf8")
-  ]);
-  assert.doesNotMatch(threadDisplaySrc, /renderOutcomeMarker/, "按 UI-001 去除标题区状态图标渲染函数");
-  assert.doesNotMatch(shellSrc, /id="thread-state"|thread-state-header/, "主会话标题区不得再渲染状态图标");
+  // 4.1 真实验证 UI-001：thread-display.js 不再导出 renderOutcomeMarker，shell.js 主会话标题区不渲染 #thread-state / .thread-state-header
+  {
+    const doc = {
+      hidden: false,
+      body: createMiniNode("body"),
+      documentElement: createMiniNode("html"),
+      activeElement: null,
+      createElement: t => createMiniNode(t),
+      createTextNode: s => ({ nodeType: 3, textContent: String(s ?? "") }),
+      createDocumentFragment: () => createMiniNode("fragment"),
+      getElementById: () => null,
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      addEventListener: noop, removeEventListener: noop,
+    };
+    let shellHtml = "";
+    const appNode = createMiniNode("div");
+    Object.defineProperty(appNode, "innerHTML", {
+      get: () => shellHtml,
+      set: v => { shellHtml = String(v ?? ""); },
+      configurable: true,
+    });
+    const domBySel = new Map();
+    const getSel = sel => {
+      if (sel === "#app") return appNode;
+      if (!domBySel.has(sel)) {
+        const el = createMiniNode("div");
+        el.id = sel.replace(/^#/, "");
+        domBySel.set(sel, el);
+      }
+      return domBySel.get(sel);
+    };
+    const noopProxy = () => new Proxy({}, { get: () => noop });
+    await withHarnessMocks(
+      {
+        "attachments.js": { ...(await import("../../assets/harness/attachments.js")), openVideoPreview: noop },
+        "background-tasks.js": { ...(await import("../../assets/harness/background-tasks.js")), watchTaskList: () => ({ value: () => ({ supported: true, items: [], reason: "" }), dispose: noop, observe: noop }) },
+        "channels.js": { ...(await import("../../assets/harness/channels.js")), measurementsExcludingOrigin: () => [], prepareRemoteTunnelAccess: asyncNoop, remoteChannelRoutes: () => [], requestRemote: asyncNoop },
+        "platform.js": { ...(await import("../../assets/harness/platform.js")), openAndroidBrowser: asyncNoop, postPlatformMessage: noop },
+        "session-menu.js": { mountSessionMenu: () => noopProxy() },
+        "ui/clipboard.js": { ...(await import("../../assets/harness/ui/clipboard.js")), copyText: async () => true },
+        "ui/dialog.js": { ...(await import("../../assets/harness/ui/dialog.js")), confirmAction: async () => true },
+        "ui/dom.js": { $: sel => getSel(sel), element: (t, c, tx) => createMiniNode(t, c, tx), button: () => createMiniNode("button") },
+        "ui/input.js": { ...(await import("../../assets/harness/ui/input.js")), applySearchInput: () => ({ sync: noop, dispose: noop }) },
+        "ui/motion.js": { ...(await import("../../assets/harness/ui/motion.js")), canAnimateMotion: () => false, waitForMotionEnd: () => null },
+        "ui/notice.js": { notice: noop, syncNoticeOwner: noop },
+        "ui/popup.js": { ...(await import("../../assets/harness/ui/popup.js")), activePopup: () => null, closePopup: noop, fitPopup: noop, openPopup: noop, togglePopup: noop },
+        "ui/select.js": { ...(await import("../../assets/harness/ui/select.js")), setSelectOptions: noop },
+        "features/api.js": {
+          operationErrorState: () => "failed",
+          receiptResultState: () => "completed",
+          promoteReadPriority: noop,
+          readTurnIndex: async () => ({}),
+          readTurnsAround: async () => ({}),
+          hydrateToolOutput: async () => ({}),
+          api: async () => ({ ok: true }),
+        },
+        "features/main-navigation.js": { mainNavigationItems: [], disposeMainNavigation: noop, mountMainNavigation: noop, isElvesClient: () => true, showConversationPage: () => true },
+        "features/composer/session-composer.js": { createSessionComposer: noop },
+        "features/conversation/conversation-pane.js": {
+          createSessionPanel: () => new Proxy({
+            id: "main", mode: "main", state: { turns: new Map(), selectedId: null, creating: false },
+            widthAnchor: { preserve: fn => fn?.(), invalidate: noop, dispose: noop },
+            refs: new Proxy({}, { get: () => createMiniNode("div") }), elements: { messages: getSel("#messages") },
+          }, { get: (t, p) => (p in t ? t[p] : noop) }),
+        },
+        "features/conversation/history.js": {
+          createMainSessionPanelCallbacks: () => ({}), loadHistory: asyncNoop, mergeHistoryTurn: () => null,
+          reloadThread: asyncNoop, historyPlaceholder: () => null, scheduleHistoryLoad: noop,
+        },
+        "features/session/lazy-session-tools.js": { mountLazySessionTools: () => noopProxy() },
+        "features/session/lifecycle.js": { disconnect: noop, refreshConnectionFromIndicator: noop },
+        "features/session/login.js": { showLogin: noop },
+      },
+      async loader => {
+        const actionsMod = await loader.importModule("core/actions.js");
+        actionsMod.registerActions(Object.fromEntries(actionsMod.ACTION_NAMES.map(n => [n, asyncNoop])));
+        const [threadDisplayMod, shellMod, stateMod] = await Promise.all([
+          loader.importModule("features/session/thread-display.js"),
+          loader.importModule("features/shell.js"),
+          loader.importModule("core/state.js"),
+        ]);
+        assert.equal("renderOutcomeMarker" in threadDisplayMod, false, "按 UI-001 不得保留标题区状态图标渲染函数 renderOutcomeMarker");
+        stateMod.setSession({ transport: "desktop", readOnly: false, device: { id: "d1", createdAtMs: 1 }, capabilities: {} });
+        stateMod.setConnected(true);
+        shellMod.shell();
+        assert.doesNotMatch(shellHtml, /id="thread-state"|thread-state-header/, "主会话标题区不得再渲染状态图标");
+      },
+      {
+        globals: {
+          document: doc,
+          window: {
+            innerWidth: 1280, innerHeight: 800, addEventListener: noop, removeEventListener: noop, dispatchEvent: () => true,
+            matchMedia: () => ({ matches: false, addEventListener: noop, removeEventListener: noop }),
+            getComputedStyle: () => ({ getPropertyValue: () => "" }),
+          },
+          CustomEvent: class { constructor(t, o) { this.type = t; this.detail = o?.detail; } },
+          matchMedia: () => ({ matches: false, addEventListener: noop, removeEventListener: noop }),
+          getComputedStyle: () => ({ getPropertyValue: () => "" }),
+          requestAnimationFrame: cb => { cb(); return 1; },
+          cancelAnimationFrame: noop,
+          location: new URL("http://127.0.0.1:45222/"),
+          history: { state: null, pushState: noop, replaceState: noop, back: noop },
+          ResizeObserver: class { observe() {} disconnect() {} },
+          MutationObserver: class { observe() {} disconnect() {} },
+          localStorage: { getItem: () => null, setItem: noop, removeItem: noop },
+          sessionStorage: { getItem: () => null, setItem: noop, removeItem: noop },
+        },
+      }
+    );
+  }
 
-  // 5) Round-3 行为验证：history.js 保留结算前快照的 _passiveReadPending，并在重连/刷新时采纳冷却期追加的更长正文
-  assert.match(
-    historySrc,
-    /mainPane\.state\.passiveReadPending === true[\s\S]*!\(next\.hasUnreadTurn === true \|\| snap\.runtimeChanged\)/,
-    "被动结算与 /api/read/thread 并发时，旧快照（runtimeChanged）不得过早清掉 passiveReadPending"
-  );
+  // 5) Round-3 ~ Round-7 行为验证：history.js（mergeHistoryTurn + createMainSessionPanelCallbacks）、session-model.js、event-sync.js、selection.js
   const currentCooldownTurn = {
     id: "t1",
     status: "completed",
@@ -2724,6 +3840,27 @@ test("Antigravity 被动异步唤醒时末轮 completed 轮次可联动运行态
       { id: "agy-thought-1", type: "reasoning", status: "completed", content: ["前段思考"] },
       { id: "agy-msg-1", type: "agentMessage", status: "completed", text: "残余" }
     ]
+  };
+  let mockDocumentHidden = false;
+  const markReadCalls = [];
+  const scheduleReloadCalls = [];
+  let syncEditableCalls = 0;
+  let activeThreadFlag = false;
+  const mockMainPane = {
+    threadId: "agy-r3",
+    state: {
+      thread: { id: "agy-r3", backend: "antigravity", viewKind: "thread", status: { type: "idle" } },
+      turns: new Map([["t1", currentCooldownTurn]]),
+      historyInitialized: false,
+      historyError: null,
+      transcriptChecking: false,
+      latestHistoryReadFailed: false,
+      historyAutoFailed: false,
+      passiveReadPending: false,
+    },
+    setThreadReadState: noop,
+    handleModelsUpdated: noop,
+    renderMessages: noop,
   };
   await withHarnessMocks(
     {
@@ -2733,10 +3870,15 @@ test("Antigravity 被动异步唤醒时末轮 completed 轮次可联动运行态
       "ui/icons.js": { icon: () => ({}) },
       "ui/notice.js": { notice: noop },
       "core/actions.js": {
+        loadSidebar: asyncNoop, reloadThread: asyncNoop,
         renderApprovals: noop, renderMessages: noop, renderSidebar: noop,
         resolvePending: asyncNoop, scheduleMessages: noop, selectThread: asyncNoop, updateComposer: noop,
       },
-      "core/pane-registry.js": { getMainConversationPane: () => null, readMainSessionState: () => ({}) },
+      "core/pane-registry.js": {
+        ...(await import("../../assets/harness/core/pane-registry.js")),
+        getMainConversationPane: () => mockMainPane,
+        readMainSessionState: () => ({ selectedId: "agy-r3", thread: mockMainPane.state.thread }),
+      },
       "core/state.js": { getPageLeaving: () => false, session: null, getSidebar: () => null },
       "core/stores.js": { transcriptCache: { remove: noop } },
       "core/util.js": { randomId: () => "id" },
@@ -2745,10 +3887,6 @@ test("Antigravity 被动异步唤醒时末轮 completed 轮次可联动运行态
       "features/composer/model-catalog.js": { reconcileRemoteFastPreference: v => v },
       "features/composer/scheduled-message.js": { reloadScheduledMessages: asyncNoop },
       "features/composer/send-state.js": { sending: false },
-      "features/conversation/event-sync.js": {
-        pendingOpenReadVersion: null, pendingPassiveReadThreadId: null, scheduleReload: noop,
-        setPendingOpenReadVersion: noop, setPendingPassiveReadThreadId: noop,
-      },
       "features/conversation/history-state.js": {
         claudeHistoryCursor: () => null,
         completedItem: item => item?.status === "completed" || item?.status === "failed" || item?.status === "interrupted",
@@ -2774,12 +3912,27 @@ test("Antigravity 被动异步唤醒时末轮 completed 轮次可联动运行态
         editingMessage: null, isLocalMessageEditInFlight: () => false, noteLocalEditReverted: noop,
         prepareHistoryPageEditHandoff: () => ({ applied: false }), setEditingMessage: noop,
       },
-      "features/messages/user-content.js": { markVisibleThreadRead: asyncNoop },
+      "features/messages/user-content.js": {
+        markVisibleThreadRead: async (...args) => { markReadCalls.push(args); },
+      },
       "features/queue/queue.js": { reconcileQueuedEditRecovery: noop },
       "features/queue/sent-display.js": { reconcileConfirmedInputOrder: noop, reconcileSentMessageDisplays: noop },
-      "features/queue/state.js": { pendingSteer: null, setPendingSteer: noop, syncEditableMessageMetadata: noop },
-      "features/session/capabilities.js": { claudeThreadId: () => false, isActiveThread: () => false, normalizeRelatedView: v => v, privateInputScope: () => "scope" },
-      "features/session/connection-state.js": { recoveryErrorSilenceDepth: 0, refreshTimer: null, setRefreshTimer: noop },
+      "features/queue/state.js": {
+        pendingSteer: null, setPendingSteer: noop,
+        syncEditableMessageMetadata: () => { syncEditableCalls += 1; },
+      },
+      "features/session/capabilities.js": {
+        claudeThreadId: () => false, isActiveThread: () => activeThreadFlag,
+        normalizeRelatedView: v => v, privateInputScope: () => "scope",
+      },
+      "features/session/connection-state.js": {
+        foregroundReadGeneration: 1,
+        recoveryErrorSilenceDepth: 0,
+        refreshTimer: null,
+        setRefreshTimer: t => { if (t) { scheduleReloadCalls.push(t); clearTimeout(t); } },
+        sidebarTimer: null,
+        setSidebarTimer: noop,
+      },
       "features/session/instances.js": { threadLocation: () => "" },
       "features/session/related-state.js": { relatedSessionView: null, relatedThreadViews: new Map(), setRelatedSessionView: noop },
       "features/session/related.js": {
@@ -2795,7 +3948,12 @@ test("Antigravity 被动异步唤醒时末轮 completed 轮次可联动运行态
       "features/shell-state.js": { sessionMenu: null, sessionTools: null },
     },
     async loader => {
-      const { mergeHistoryTurn } = await loader.importModule("features/conversation/history.js");
+      const [{ mergeHistoryTurn, createMainSessionPanelCallbacks }, eventSyncMod] = await Promise.all([
+        loader.importModule("features/conversation/history.js"),
+        loader.importModule("features/conversation/event-sync.js"),
+      ]);
+
+      // 5.1 mergeHistoryTurn 冷却期补全与 passiveStreaming（仅非子代理末轮启用）
       const mergeState = {
         thread: { id: "agy-r3", backend: "antigravity", viewKind: "thread", passiveActiveTurnId: null },
         turns: new Map([["t1", currentCooldownTurn]]),
@@ -2813,14 +3971,11 @@ test("Antigravity 被动异步唤醒时末轮 completed 轮次可联动运行态
           { id: "agy-msg-1", type: "agentMessage", status: "completed", text: "残余分片合并" }
         ]
       };
-      // readVersion=6 > itemVersion=5 (!newer)：服务端快照严格更长时必须采纳更完整正文与思考
       const mergedGrew = mergeHistoryTurn(serverCooldownSnapshot, 6, { cached: false, state: mergeState });
       assert.equal(mergedGrew.items[0].content[0], "前段思考+完整补全", "重连快照更长时必须补全冷却期追加的 reasoning");
       assert.equal(mergedGrew.items[1].text, "残余分片合并", "重连快照更长时必须补全冷却期追加的 agentMessage");
-      // readVersion=4 < itemVersion=5 (newer)：实时 SSE 领先于本次读取时仍必须保留本地更新
       const mergedNewer = mergeHistoryTurn(serverCooldownSnapshot, 4, { cached: false, state: mergeState });
       assert.equal(mergedNewer.items[1].text, "残余", "本地在本次读取后有更新（newer）时不得被旧快照覆盖");
-      // 服务端快照更短时（旧快照）不得截断本地已收到正文
       const staleShorter = {
         id: "t1",
         status: "completed",
@@ -2831,86 +3986,247 @@ test("Antigravity 被动异步唤醒时末轮 completed 轮次可联动运行态
       };
       const mergedStale = mergeHistoryTurn(staleShorter, 6, { cached: false, state: mergeState });
       assert.equal(mergedStale.items[1].text, "残余", "服务端快照更短时不得截断本地已完成正文");
-    }
+
+      // passiveStreaming：非 subagent 且命中 passiveActiveTurnId 时，保留本地未落盘的新增实时项；subagent 不保留
+      const liveExtraTurn = {
+        id: "t-pass",
+        status: "completed",
+        items: [
+          { id: "m-old", type: "agentMessage", status: "completed", text: "旧内容" },
+          { id: "m-live-extra", type: "agentMessage", status: "inProgress", text: "被动续跑实时项" },
+        ],
+      };
+      const snapWithoutExtra = {
+        id: "t-pass",
+        status: "completed",
+        items: [{ id: "m-old", type: "agentMessage", status: "completed", text: "旧内容" }],
+      };
+      const passiveStateMain = {
+        thread: { id: "agy-r3", backend: "antigravity", viewKind: "thread", passiveActiveTurnId: "t-pass" },
+        turns: new Map([["t-pass", liveExtraTurn]]),
+        itemVersions: new Map([["t-pass:m-live-extra", 10]]),
+        turnVersions: new Map(), turnFieldVersions: new Map(), partialItems: new Set(), transcriptEvents: new Map(),
+      };
+      const mergedPassiveMain = mergeHistoryTurn(snapWithoutExtra, 12, { cached: false, state: passiveStateMain });
+      assert.equal(mergedPassiveMain.items.some(i => i.id === "m-live-extra"), true, "非子代理被动唤醒末轮必须启用流式防回退保护");
+      const passiveStateSub = {
+        ...passiveStateMain,
+        thread: { id: "agy-sub", backend: "antigravity", viewKind: "subagent", passiveActiveTurnId: "t-pass" },
+      };
+      const mergedPassiveSub = mergeHistoryTurn(snapWithoutExtra, 12, { cached: false, state: passiveStateSub });
+      assert.equal(mergedPassiveSub.items.some(i => i.id === "m-live-extra"), false, "子代理视图不得启用 passiveStreaming 保留旧项");
+
+      // 5.2 createMainSessionPanelCallbacks 行为核验
+      const cbs = createMainSessionPanelCallbacks();
+
+      // (a) 进入被动唤醒：撤下旧编辑态 + 冷切未初始化/缺末轮时 scheduleReload
+      syncEditableCalls = 0;
+      scheduleReloadCalls.length = 0;
+      mockMainPane.state.historyInitialized = false;
+      cbs.onEventApplied(
+        { method: "thread/status/changed" },
+        { status: { type: "active" }, passiveActiveTurnId: "t-missing" },
+        {},
+        mockMainPane
+      );
+      assert.equal(syncEditableCalls, 1, "主面板进入被动唤醒必须同步撤下旧编辑态");
+      assert.equal(scheduleReloadCalls.length, 1, "冷切在途进入被动唤醒必须调度补拉");
+
+      // (b) 冷切未初始化跳过实时 item/updated 时须触发补拉，historyAutoFailed=true 时尊重熔断
+      scheduleReloadCalls.length = 0;
+      mockMainPane.state.historyInitialized = false;
+      mockMainPane.state.historyAutoFailed = false;
+      cbs.onEventApplied({ method: "item/updated" }, { turnId: "t-unseen" }, { ingestResult: { ingested: false } }, mockMainPane);
+      assert.equal(scheduleReloadCalls.length, 1, "冷切未初始化阶段跳过实时 item/updated 须触发补拉");
+      mockMainPane.state.historyAutoFailed = true;
+      cbs.onEventApplied({ method: "item/updated" }, { turnId: "t-unseen" }, { ingestResult: { ingested: false } }, mockMainPane);
+      assert.equal(scheduleReloadCalls.length, 1, "historyAutoFailed=true 时必须熔断不循环补拉");
+      mockMainPane.state.historyAutoFailed = false;
+
+      // (c) passiveSettled=true 回 idle：未就绪时登记 pendingPassiveReadThreadId 与 passiveReadPending，并立即调用 markVisibleThreadRead
+      markReadCalls.length = 0;
+      mockMainPane.state.historyInitialized = false;
+      mockMainPane.state.passiveReadPending = false;
+      cbs.onEventApplied(
+        { method: "thread/status/changed" },
+        { status: { type: "idle" }, passiveSettled: true },
+        {},
+        mockMainPane
+      );
+      assert.equal(eventSyncMod.pendingPassiveReadThreadId, "agy-r3", "未初始化时收到 passiveSettled 必须登记 pendingPassiveReadThreadId");
+      assert.equal(mockMainPane.state.passiveReadPending, true, "未初始化时必须置 passiveReadPending = true");
+      assert.equal(markReadCalls.length, 1, "passiveSettled=true 回 idle 须立即尝试 markVisibleThreadRead");
+
+      // (d) onReconcileThread：runtimeChanged 旧快照不得清掉 passiveReadPending；非 runtimeChanged 且无未读才清除
+      cbs.onReconcileThread({ id: "agy-r3", hasUnreadTurn: false }, null, { runtimeChanged: true, fastChanged: true });
+      assert.equal(mockMainPane.state.passiveReadPending, true, "旧快照 runtimeChanged 不得过早清掉 passiveReadPending");
+      cbs.onReconcileThread({ id: "agy-r3", hasUnreadTurn: false }, null, { runtimeChanged: false, fastChanged: true });
+      assert.equal(mockMainPane.state.passiveReadPending, false, "权威已读新快照应清除 passiveReadPending");
+
+      // (e) onAfterThreadAndHistory：仅在当前读次有效、页面可见且历史成功落位时才消费挂起的被动已读
+      mockMainPane.state.passiveReadPending = true;
+      eventSyncMod.setPendingPassiveReadThreadId("agy-r3");
+      mockMainPane.state.historyInitialized = true;
+      mockMainPane.state.historyError = null;
+      mockMainPane.state.transcriptChecking = false;
+      mockMainPane.state.latestHistoryReadFailed = true;
+      markReadCalls.length = 0;
+      cbs.onAfterThreadAndHistory({ id: "agy-r3" }, { threadId: "agy-r3", isCurrent: () => true });
+      assert.equal(eventSyncMod.pendingPassiveReadThreadId, "agy-r3", "历史读取失败时不得提前销毁 pendingPassiveReadThreadId");
+      assert.equal(mockMainPane.state.passiveReadPending, true);
+      assert.equal(markReadCalls.length, 0);
+
+      mockMainPane.state.latestHistoryReadFailed = false;
+      mockDocumentHidden = true;
+      cbs.onAfterThreadAndHistory({ id: "agy-r3" }, { threadId: "agy-r3", isCurrent: () => true });
+      assert.equal(eventSyncMod.pendingPassiveReadThreadId, "agy-r3", "页面隐藏时不得提前销毁 pendingPassiveReadThreadId");
+      assert.equal(markReadCalls.length, 0);
+
+      mockDocumentHidden = false;
+      cbs.onAfterThreadAndHistory({ id: "agy-r3" }, { threadId: "agy-r3", isCurrent: () => true });
+      assert.equal(eventSyncMod.pendingPassiveReadThreadId, null, "满足全部条件时须消费 pendingPassiveReadThreadId");
+      assert.equal(mockMainPane.state.passiveReadPending, false);
+      assert.deepEqual(markReadCalls, [["agy-r3"]], "满足全部条件时须补发 markVisibleThreadRead");
+
+      // (f) onThreadReadCommitted：匹配 pendingOpenReadVersion 时补交 opened: true 已读
+      markReadCalls.length = 0;
+      eventSyncMod.setPendingOpenReadVersion(9);
+      cbs.onThreadReadCommitted({ id: "agy-r3", title: "AGY" }, { threadId: "agy-r3", epoch: 9, initialSelection: false });
+      assert.equal(eventSyncMod.pendingOpenReadVersion, null);
+      assert.deepEqual(markReadCalls, [["agy-r3", { opened: true }]], "主面板接管冷切后必须按原契约补交 opened: true 已读");
+
+      // (g) onAfterHistoryPage：历史页落位后补发挂起的 passiveReadPending 已读
+      markReadCalls.length = 0;
+      mockMainPane.state.passiveReadPending = true;
+      cbs.onAfterHistoryPage({ threadId: "agy-r3", latestPage: true });
+      assert.equal(mockMainPane.state.passiveReadPending, false);
+      assert.deepEqual(markReadCalls, [["agy-r3"]]);
+    },
+    { globals: { document: { get hidden() { return mockDocumentHidden; } } } }
   );
 
-  // 6) Round-4 契约验证：passiveSettled=true 清除 5s 已读抑制窗防蓝点闪灭；进入被动唤醒撤下旧编辑入口
-  assert.match(
-    eventsSrc,
-    /event\.method === "thread\/status\/changed"[\s\S]*params\.passiveSettled === true[\s\S]*sidebarReadRefreshSuppressions\.delete\(eventThreadId\)/,
-    "passiveSettled=true 必须清除 sidebarReadRefreshSuppressions，防止未读蓝点 1.2s 后闪灭"
-  );
-  assert.match(
-    historySrc,
-    /if \(passiveTurnId\) \{[\s\S]*syncEditableMessageMetadata/,
-    "主面板进入被动唤醒时必须同步撤下旧编辑态防止队列暂停后编辑按钮误闪现"
-  );
-  assert.match(
-    liveIngestSrc,
-    /if \(next\.passiveActiveTurnId\) \{[\s\S]*next\.messageEditReady = false;[\s\S]*next\.editableMessage = null;/,
-    "主/侧统一经 live-ingest 进入被动唤醒时必须撤下旧 messageEditReady / editableMessage"
-  );
+  // 6) session-model.js（reconcileThreadReadSnapshot）+ event-sync.js（resetNotifiedPassiveState）+ selection.js（selectThread 登记 pendingOpenReadVersion）
+  {
+    const { reconcileThreadReadSnapshot } = await import("../../assets/harness/features/conversation/session-model.js");
+    const reconciled = reconcileThreadReadSnapshot(
+      { id: "agy-r5", status: { type: "idle" }, messageEditReady: true, editableMessage: { turnId: "t1", messageId: "u1" } },
+      null,
+      { runtimeChanged: true, notifiedStatus: { type: "active" }, notifiedPassiveTurnId: "t-wake", notifiedPassiveStartedAtMs: 1000 }
+    );
+    assert.equal(reconciled.messageEditReady, false, "单源 reconcileThreadReadSnapshot 在途旧快照撞上被动唤醒时不得复活 messageEditReady");
+    assert.equal(reconciled.editableMessage, null, "单源 reconcileThreadReadSnapshot 在途旧快照撞上被动唤醒时不得复活 editableMessage");
+    assert.equal(reconciled.passiveActiveTurnId, "t-wake");
 
-  // 7) Round-5 契约验证：单源 session-model 在途 /api/read/thread 不得复活编辑入口；冷切在途进入被动唤醒或跳过实时更新必须触发补拉
-  const selectionSrc = await readFile(
-    new URL("../../assets/harness/features/conversation/selection.js", import.meta.url),
-    "utf8"
-  );
-  const sessionModelSrc = await readFile(
-    new URL("../../assets/harness/features/conversation/session-model.js", import.meta.url),
-    "utf8"
-  );
-  assert.match(
-    sessionModelSrc,
-    /runtimeChanged && notifiedStatus[\s\S]*latest\.messageEditReady = false;[\s\S]*latest\.editableMessage = null;/,
-    "单源 reconcileThreadReadSnapshot 在途旧快照撞上新活跃/被动唤醒状态时不得复活 messageEditReady"
-  );
-  assert.match(
-    historySrc,
-    /if \(!pane\.state\.historyInitialized \|\| !pane\.state\.turns\.has\(passiveTurnId\)\)[\s\S]*scheduleReload\(\)/,
-    "冷切在途进入被动唤醒时必须调度补拉避免末轮首段实时内容永久缺失"
-  );
-  assert.match(
-    historySrc,
-    /if \(turnId && !pane\.state\.turns\.has\(turnId\) && !ingestResult\?\.ingested[\s\S]*!pane\.state\.historyInitialized && !pane\.state\.historyAutoFailed\)[\s\S]*scheduleReload\(\)/,
-    "冷切未初始化阶段跳过实时 item/updated 时须触发补拉，同时尊重 historyAutoFailed 熔断避免 450ms 循环闪烁"
-  );
+    await withHarnessMocks(
+      {
+        "ui/notice.js": { notice: noop, syncNoticeOwner: noop },
+        "core/pane-registry.js": {
+          ...(await import("../../assets/harness/core/pane-registry.js")),
+          readMainSessionState: () => ({ selectedId: null, creating: false, thread: null }),
+        },
+      },
+      async loader => {
+        const actionsMod = await loader.importModule("core/actions.js");
+        actionsMod.registerActions(Object.fromEntries(actionsMod.ACTION_NAMES.map(n => [n, asyncNoop])));
+        const esMod = await loader.importModule("features/conversation/event-sync.js");
+        esMod.setPendingPassiveReadThreadId("t-reset");
+        esMod.setPendingOpenReadVersion(77);
+        assert.equal(esMod.pendingPassiveReadThreadId, "t-reset");
+        assert.equal(esMod.pendingOpenReadVersion, 77);
+        esMod.resetNotifiedPassiveState();
+        assert.equal(esMod.pendingPassiveReadThreadId, null, "resetNotifiedPassiveState 必须清空 pendingPassiveReadThreadId");
+        assert.equal(esMod.pendingOpenReadVersion, null, "resetNotifiedPassiveState 必须清空 pendingOpenReadVersion");
+      },
+      { globals: { document: { hidden: false, querySelector: () => null, querySelectorAll: () => [], getElementById: () => null, createElement: t => createMiniNode(t), addEventListener: noop, removeEventListener: noop } } }
+    );
+  }
 
-  // 8) Round-6 契约验证：模块级 pendingPassiveReadThreadId / pendingOpenReadVersion 防冷切漏交 markRead；后台 passiveSettled 标 stale
-  const eventSyncSrc = await readFile(
-    new URL("../../assets/harness/features/conversation/event-sync.js", import.meta.url),
-    "utf8"
-  );
-  assert.match(
-    eventSyncSrc,
-    /export let pendingPassiveReadThreadId = null, pendingOpenReadVersion = null;[\s\S]*pendingPassiveReadThreadId = null;[\s\S]*pendingOpenReadVersion = null;/,
-    "event-sync.js 必须维护并在 resetNotifiedPassiveState 中清理模块级 pendingPassiveReadThreadId / pendingOpenReadVersion"
-  );
-  assert.match(
-    historySrc,
-    /!curThread \|\| !pane\.state\.historyInitialized \|\| pane\.state\.historyError \|\| pane\.state\.transcriptChecking[\s\S]*setPendingPassiveReadThreadId\(id\)/,
-    "passiveSettled 在 thread===null / !historyInitialized / historyError / transcriptChecking 时必须登记模块级 pendingPassiveReadThreadId"
-  );
-  assert.match(
-    selectionSrc,
-    /!initialSide[\s\S]*setPendingOpenReadVersion\(version\)/,
-    "selectThread 冷切发起读取前必须登记 pendingOpenReadVersion"
-  );
-  assert.match(
-    historySrc,
-    /pendingOpenReadVersion === epoch[\s\S]*markVisibleThreadRead\(threadId,\s*\{\s*opened:\s*true\s*\}\)/,
-    "主面板接管冷切后必须按原契约补交 opened: true 已读，防止空闲会话永久残留未读蓝点"
-  );
-  assert.match(
-    liveIngestSrc,
-    /if \(becomingIdle && params\.passiveSettled === true\) \{[\s\S]*store\.syncState = "stale";/,
-    "后台 live-store 收到 passiveSettled=true 必须标为 stale，确保切回静默补拉后台命令终态回执"
-  );
-
-  // 9) Round-7 契约验证：onAfterThreadAndHistory 仅在当前读次有效、可见且历史成功落位时才消费挂起被动已读
-  assert.match(
-    historySrc,
-    /onAfterThreadAndHistory\(latest,\s*\{\s*threadId,\s*isCurrent\s*\}\)[\s\S]*isCurrent\(\) && !document\.hidden && st\.historyInitialized && !st\.historyError[\s\S]*!st\.transcriptChecking && !st\.latestHistoryReadFailed[\s\S]*pendingPassiveReadThreadId === threadId/,
-    "单源主面板回调不得在历史失败或短暂切后台中止时提前销毁 pendingPassiveReadThreadId / _passiveReadPending"
-  );
+  // selection.js selectThread 冷切读取前必须登记 pendingOpenReadVersion
+  {
+    const nativeSetTimeout = globalThis.setTimeout;
+    const openReadVersions = [];
+    const doc = {
+      hidden: false,
+      body: createMiniNode("body"),
+      documentElement: createMiniNode("html"),
+      activeElement: null,
+      createElement: t => createMiniNode(t),
+      createTextNode: s => ({ nodeType: 3, textContent: String(s ?? "") }),
+      getElementById: () => null,
+      querySelector: () => createMiniNode("div"),
+      querySelectorAll: () => [],
+      addEventListener: noop, removeEventListener: noop,
+    };
+    const fakeMainPane = new Proxy({
+      id: "main",
+      threadId: null,
+      state: {
+        selectedId: null, creating: false, selectionVersion: 0, thread: null, turns: new Map(),
+        tokenUsageVersion: 1, fastModeVersion: 1, goalVersion: 1, queueVersion: 1,
+      },
+      rebind({ threadId }) {
+        this.threadId = threadId;
+        this.state.selectedId = threadId;
+        this.state.selectionVersion += 1;
+        return { bindingEpoch: this.state.selectionVersion, bindingToken: "tok", threadId };
+      },
+      resetNotifiedSnapshots: noop,
+      loadThreadAndHistory: async () => ({ ok: true }),
+      reloadThread: async () => ({ ok: true }),
+      syncTabState: noop,
+      updateComposer: noop,
+    }, { get: (t, p) => (p in t ? t[p] : noop) });
+    await withHarnessMocks(
+      {
+        "platform.js": { ...(await import("../../assets/harness/platform.js")), isAndroidContainer: () => false },
+        "ui/dom.js": { $: () => createMiniNode("div"), element: (t, c, tx) => createMiniNode(t, c, tx), button: () => createMiniNode("button") },
+        "ui/notice.js": { notice: noop, syncNoticeOwner: noop },
+        "ui/popup.js": { ...(await import("../../assets/harness/ui/popup.js")), closePopup: noop },
+        "core/pane-registry.js": {
+          ...(await import("../../assets/harness/core/pane-registry.js")),
+          getMainConversationPane: () => fakeMainPane,
+          getMainPaneRef: () => null,
+          readMainSessionState: () => fakeMainPane.state,
+          readMainComposerState: () => ({
+            selectedSkills: [], selectedFileMentions: [], selectedInlineQuotes: [],
+            quotedReferences: [], selectedGoal: null, selectedScheduledAt: null, modelChoiceVersion: 0,
+          }),
+        },
+        "features/api.js": {
+          operationErrorState: () => "failed",
+          receiptResultState: () => "completed",
+          promoteReadPriority: noop,
+          readTurnIndex: async () => ({}),
+          readTurnsAround: async () => ({}),
+          hydrateToolOutput: async () => ({}),
+          api: async () => ({ ok: true }),
+        },
+        "features/conversation/event-sync.js": {
+          pendingPassiveReadThreadId: null,
+          pendingOpenReadVersion: null,
+          setPendingPassiveReadThreadId: noop,
+          setPendingOpenReadVersion: v => { openReadVersions.push(v); },
+          resetNotifiedPassiveState: noop,
+          scheduleReload: noop,
+          scheduleSidebarRefresh: noop,
+        },
+        "features/shell-state.js": { ...(await import("../../assets/harness/features/shell-state.js")), sessionMenu: null, sessionTools: null },
+      },
+      async loader => {
+        const actionsMod = await loader.importModule("core/actions.js");
+        actionsMod.registerActions(Object.fromEntries(actionsMod.ACTION_NAMES.map(n => [n, asyncNoop])));
+        const stateMod = await loader.importModule("core/state.js");
+        stateMod.setSession({ device: { id: "d1", createdAtMs: 1 }, readOnly: false, capabilities: {} });
+        stateMod.setConnected(true);
+        const { selectThread } = await loader.importModule("features/conversation/selection.js");
+        await selectThread("agy-cold-1", { closeSidebar: false });
+        await new Promise(r => nativeSetTimeout(r, 20));
+        assert.ok(
+          openReadVersions.length >= 1 && Number.isInteger(openReadVersions[0]) && openReadVersions[0] > 0,
+          `selectThread 冷切读取前必须登记 pendingOpenReadVersion，实际: ${JSON.stringify(openReadVersions)}`
+        );
+      },
+      { globals: { document: doc, requestAnimationFrame: cb => { cb(); return 1; }, cancelAnimationFrame: noop, setTimeout: (fn, ms) => { const t = nativeSetTimeout(fn, ms); t?.unref?.(); return t; }, window: { addEventListener: noop, removeEventListener: noop, dispatchEvent: () => true }, CustomEvent: class { constructor(t, o) { this.type = t; this.detail = o?.detail; } }, matchMedia: () => ({ matches: false, addEventListener: noop, removeEventListener: noop }), location: new URL("http://127.0.0.1:45222/"), history: { state: null, pushState: noop, replaceState: noop }, localStorage: { getItem: () => null, setItem: noop, removeItem: noop }, sessionStorage: { getItem: () => null, setItem: noop, removeItem: noop }, EventSource: { OPEN: 1 } } }
+    );
+  }
 });

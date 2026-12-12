@@ -3194,7 +3194,7 @@ export async function createRemoteAccessE2EContext(options) {
     } catch (error) { if (error.code !== "ENOENT") throw error; }
   }
   const environment = JSON.stringify(options.versionEvidence || null);
-  const fingerprint = await sourceFingerprint();
+  const fingerprint = await sourceFingerprint(options.sourceRoot ? { root: options.sourceRoot } : undefined);
   if (previous) {
     invariant(previous.schemaVersion === 2 && previous.scriptVersion === REMOTE_ACCESS_E2E_VERSION
       && previous.runId === options.runId && previous.origin === options.targetOrigin,

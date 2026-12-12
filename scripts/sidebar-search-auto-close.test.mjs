@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import "./harness-test-safety.mjs";
-import { readFile } from "node:fs/promises";
+import { createHarnessModuleLoader } from "./harness-esm-loader.mjs";
 import {
   createSidebarSearchAutoClose,
   SIDEBAR_SEARCH_AUTO_CLOSE_DELAY_MS
@@ -325,27 +325,369 @@ test("侧栏隐藏或主导航切离会话页时，空搜索框立即收起；�
   assert.equal(f.autoCloseCount, 1, "dispose 后旧定时器不得继续触发");
 });
 
-test("shell.js 与 clipboard.js 接线契约完整", async () => {
-  const shellSrc = await readFile(new URL("../assets/harness/features/shell.js", import.meta.url), "utf8");
-  const clipboardSrc = await readFile(new URL("../assets/harness/ui/clipboard.js", import.meta.url), "utf8");
-  assert.match(shellSrc, /createSidebarSearchAutoClose\(/, "shell.js 必须接入 createSidebarSearchAutoClose");
-  assert.match(shellSrc, /activePopup\.trigger\?\.closest\?\.\("#sidebar-search-control"\)\s*===\s*searchControl/,
-    "shell.js 必须识别经 text-context-menu 合成锚点打开的搜索框右键菜单");
-  assert.match(shellSrc, /onAutoClose:\s*\(\)\s*=>\s*setSidebarSearchOpen\(false,\s*\{\s*restoreFocus:\s*false,\s*closePopups:\s*false\s*\}\)/,
-    "自动收起不得抢回焦点或误关刚点开的弹出菜单");
-  assert.match(shellSrc, /searchControl\.onkeydown\s*=/,
-    "Escape 监听须挂在 searchControl 以同时覆盖输入框与清除按钮");
-  assert.match(shellSrc, /if\s*\(mobileOverlay\s*\|\|\s*!open\)\s*onSidebarHidden\?\.\(\);/,
-    "侧栏收起、抽屉关闭或全屏覆盖时须即时收起空搜索框");
-  assert.match(shellSrc, /if\s*\(visible\s*===\s*false\)\s*\{\s*sidebarSearchAutoClose\.closeNowIfEmpty\(\);/,
-    "主导航切离会话页时须即时收起空搜索框");
-  assert.match(shellSrc, /onSidebarLayoutDispose\?\.\(\);/,
-    "shell 清理时须同步 dispose 搜索自动收起监听器");
-  const logoutBody = shellSrc.match(/const logout = async \(\) => \{[\s\S]*?\n  \};/)?.[0] || "";
-  assert.doesNotMatch(logoutBody, /sidebarSearchAutoClose|setSidebarSearchOpen/,
-    "退出流程不需要单独处理搜索框收起");
-  assert.match(shellSrc, /hasRelatedPopupOpen:\s*isSearchRelatedPopup/,
-    "shell.js 须同步提供搜索相关弹层展开状态，防止无焦点右键菜单期间被迟到事件或到期回调收起");
-  assert.match(clipboardSrc, /new EventCtor\("elves-copy"\)/,
-    "ui/clipboard.js 复制成功后须派发 elves-copy 以便刷新空搜索框延迟收起窗口");
+test("shell.js 与 clipboard.js 接线契约完整（真实模块行为验证）", async () => {
+  // 1) 真实加载 ui/clipboard.js：复制成功后必须派发 elves-copy 事件以便刷新空搜索框延迟收起窗口
+  const clipboardEvents = [];
+  const clipboardDoc = {
+    dispatchEvent(evt) {
+      clipboardEvents.push(evt?.type);
+      return true;
+    },
+  };
+  const clipLoader = createHarnessModuleLoader({
+    globals: {
+      document: clipboardDoc,
+      navigator: { clipboard: { writeText: async () => {} } },
+      CustomEvent: class { constructor(type, init) { this.type = type; this.detail = init?.detail; } },
+    },
+    mocks: {
+      "ui/notice.js": { notice() {}, syncNoticeOwner() {} },
+    },
+  });
+  try {
+    const clipboardMod = await clipLoader.importModule("ui/clipboard.js");
+    const copied = await clipboardMod.copyText("hello", { silent: true });
+    assert.equal(copied, true);
+    assert.deepEqual(clipboardEvents, ["elves-copy"], "ui/clipboard.js 复制成功后须派发 elves-copy 事件");
+  } finally {
+    clipLoader.dispose();
+  }
+
+  // 2) 真实加载 features/shell.js：端到端验证 createSidebarSearchAutoClose 接线、合成右键锚点、Escape、侧栏收起、切页、dispose 与 logout 行为
+  function makeNode(tag = "div", className = "") {
+    const classes = new Set(String(className || "").split(/\s+/).filter(Boolean));
+    const attrs = new Map();
+    const listeners = new Map();
+    const node = {
+      nodeType: 1,
+      tagName: String(tag).toUpperCase(),
+      value: "",
+      hidden: false,
+      disabled: false,
+      inert: false,
+      isConnected: true,
+      dataset: {},
+      children: [],
+      style: { setProperty() {}, removeProperty() {} },
+      focusCalls: 0,
+      classList: {
+        add: (...xs) => xs.forEach(x => x && classes.add(x)),
+        remove: (...xs) => xs.forEach(x => classes.delete(x)),
+        contains: x => classes.has(x),
+        toggle: (x, f) => { const on = f === undefined ? !classes.has(x) : Boolean(f); if (on) classes.add(x); else classes.delete(x); return on; },
+      },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+      removeAttribute(k) { attrs.delete(k); },
+      addEventListener(type, fn) { if (!listeners.has(type)) listeners.set(type, new Set()); listeners.get(type).add(fn); },
+      removeEventListener(type, fn) { listeners.get(type)?.delete(fn); },
+      append(...nodes) { for (const n of nodes) { if (n && typeof n === "object") { n.parentElement = node; this.children.push(n); } } },
+      replaceChildren(...nodes) { this.children = []; this.append(...nodes); },
+      contains(target) {
+        if (target === node) return true;
+        return this.children.some(c => c === target || c.contains?.(target));
+      },
+      closest(sel) {
+        let cur = node;
+        while (cur) {
+          if (cur._selector === sel) return cur;
+          cur = cur.parentElement;
+        }
+        return null;
+      },
+      focus() { node.focusCalls += 1; },
+      blur() {},
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      getBoundingClientRect: () => ({ top: 0, left: 0, width: 300, height: 40, bottom: 40, right: 300 }),
+    };
+    return node;
+  }
+
+  const nodes = new Map();
+  const getSel = sel => {
+    if (!nodes.has(sel)) {
+      const n = makeNode("div");
+      n._selector = sel;
+      nodes.set(sel, n);
+    }
+    return nodes.get(sel);
+  };
+  const searchControl = getSel("#sidebar-search-control");
+  searchControl.hidden = true;
+  const searchInput = getSel("#sidebar-search");
+  const searchClear = getSel("#sidebar-search-clear");
+  searchControl.append(searchInput, searchClear);
+  const searchToggle = getSel("#sidebar-search-toggle");
+  const newChatBtn = getSel("#new-chat");
+  const typeFilter = getSel("#sidebar-type-filter");
+  const openSidebarBtn = getSel("#open-sidebar");
+  const appNode = getSel("#app");
+
+  let closePopupCalls = 0;
+  const mockActivePopup = { trigger: null, node: null };
+  let capturedNavOpts = null;
+  let autoCloseDisposeCount = 0;
+  let capturedAutoCloseOpts = null;
+  const clock = createFakeClock();
+  const doc = createEventTarget({
+    body: makeNode("body"),
+    documentElement: makeNode("html"),
+    activeElement: null,
+    createElement: tag => makeNode(tag),
+    createElementNS: (_ns, tag) => makeNode(tag),
+    createTextNode: text => ({ textContent: String(text ?? "") }),
+    getElementById: id => getSel(`#${id}`),
+    querySelector: sel => getSel(sel),
+    querySelectorAll: () => [],
+  });
+  const win = createEventTarget({
+    innerWidth: 1280,
+    innerHeight: 800,
+    matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+    getComputedStyle: () => ({ getPropertyValue: () => "" }),
+    requestAnimationFrame: () => 1,
+    cancelAnimationFrame() {},
+    dispatchEvent() { return true; },
+  });
+
+  const loader = createHarnessModuleLoader({
+    globals: {
+      document: doc,
+      window: win,
+      matchMedia: win.matchMedia,
+      getComputedStyle: win.getComputedStyle,
+      requestAnimationFrame: win.requestAnimationFrame,
+      cancelAnimationFrame: win.cancelAnimationFrame,
+      ResizeObserver: class { observe() {} disconnect() {} },
+      MutationObserver: class { observe() {} disconnect() {} },
+      localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+      sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+      location: { href: "http://127.0.0.1/", pathname: "/", hash: "" },
+      history: { state: {}, pushState() {}, replaceState() {}, back() {} },
+      CustomEvent: class { constructor(type, init) { this.type = type; this.detail = init?.detail; } },
+    },
+    mocks: {
+      "ui/dom.js": {
+        $: sel => getSel(sel),
+        element: (tag, cls, text = "") => Object.assign(makeNode(tag, cls), { textContent: text }),
+        button: (text, label, onClick, cls) => {
+          const b = Object.assign(makeNode("button", cls), { textContent: text });
+          if (label) b.setAttribute("aria-label", label);
+          if (onClick) b.onclick = onClick;
+          return b;
+        },
+      },
+      "ui/popup.js": {
+        ...(await import("../assets/harness/ui/popup.js")),
+        activePopup: mockActivePopup,
+        closePopup() { closePopupCalls += 1; },
+        fitPopup() {},
+        openPopup() {},
+        togglePopup() {},
+      },
+      "ui/dialog.js": { ...(await import("../assets/harness/ui/dialog.js")), confirmAction: async () => true },
+      "ui/notice.js": { notice() {}, syncNoticeOwner() {} },
+      "ui/clipboard.js": { ...(await import("../assets/harness/ui/clipboard.js")), copyText: async () => true },
+      "ui/input.js": { ...(await import("../assets/harness/ui/input.js")), applySearchInput: () => ({ sync() {}, dispose() {} }) },
+      "ui/select.js": { ...(await import("../assets/harness/ui/select.js")), setSelectOptions() {} },
+      "ui/motion.js": {
+        ...(await import("../assets/harness/ui/motion.js")),
+        canAnimateMotion: () => false,
+        waitForMotionEnd: () => null,
+      },
+      "features/sidebar/search-auto-close.js": {
+        SIDEBAR_SEARCH_AUTO_CLOSE_DELAY_MS,
+        createSidebarSearchAutoClose(opts) {
+          capturedAutoCloseOpts = opts;
+          const ctrl = createSidebarSearchAutoClose({
+            ...opts,
+            doc,
+            win,
+            setTimer: (fn, ms) => clock.setTimer(fn, ms),
+            clearTimer: id => clock.clearTimer(id),
+          });
+          return {
+            ...ctrl,
+            dispose() {
+              autoCloseDisposeCount += 1;
+              return ctrl.dispose();
+            },
+          };
+        },
+      },
+      "attachments.js": {
+        LONG_PASTE_TEXT_THRESHOLD: 16 * 1024,
+        videoPreviewMarkup: () => "",
+        openVideoPreview: () => ({ close() {} }),
+        bindMediaPreviewDismiss: () => () => {},
+        bindMessageVideos() {},
+        closeActiveMediaPreviews() {},
+        fitMediaPreview: () => ({ resize() {}, update() {}, dispose() {} }),
+        mediaPreviewContainsPoint: () => false,
+        retryOriginalImage() {},
+        loadAttachmentThumbnail() {},
+        safeInlineImageSource: () => "",
+        setVideoPreviewObserver() {},
+        composerLocalInputsSupported: () => false,
+        attachmentsFromRemoteImages: () => [],
+        attachmentsFromQueuedMessage: async () => [],
+        renderQueuedMessageAttachments: () => makeNode("div"),
+        renderMessageFileAttachment: () => makeNode("div"),
+        createComposerAttachmentsController: () => ({}),
+      },
+      "channels.js": {
+        WORKSPACE_READ_ENDPOINTS: [],
+        WORKSPACE_READ_ENDPOINT_BY_PATH: new Map(),
+        measurementsExcludingOrigin: (_o, list) => list || [],
+        prepareRemoteTunnelAccess: async () => {},
+        clearRemoteChannels() {},
+        remoteChannelRoutes: () => [],
+        setRemoteChannelMeasurements() {},
+        remoteMediaCandidates: p => [p],
+        remoteMediaUrl: s => s,
+        validateRemoteReceipt: () => true,
+        requestRemote: async () => ({}),
+        sendRemoteMessage: async () => ({}),
+        raceRemoteRead: async () => ({}),
+        activateRemoteChannels() {},
+        observeChannelConfiguration: () => () => {},
+        applyChannelConfiguration() {},
+        handleRemoteChannelEvent() {},
+        ChannelEventMerger: class {},
+        decodeWsBinaryJsonFrame: async () => null,
+        setReadOverWsBridge() {},
+        requestReadOverWs: async () => null,
+        createChannelEventStream: () => ({}),
+      },
+      "background-tasks.js": {
+        normalizeBackgroundTasks: () => [],
+        backgroundTaskCount: () => 0,
+        taskNoticeText: () => "",
+        visibleTaskTurn: () => false,
+        preserveBackgroundTaskSnapshot: t => t,
+        updateSessionMenuAria() {},
+        watchTaskList: () => ({ value: () => ({ supported: true, items: [], reason: "" }), dispose() {}, observe() {} }),
+      },
+      "features/main-navigation.js": {
+        mainNavigationItems: [],
+        isElvesClient: () => true,
+        showConversationPage: () => true,
+        disposeMainNavigation() {},
+        mountMainNavigation(opts) { capturedNavOpts = opts; },
+      },
+      "features/api.js": {
+        api: async () => ({ ok: true }),
+        operationErrorState: () => null,
+        receiptResultState: () => null,
+        promoteReadPriority() {},
+        readTurnIndex: async () => ({}),
+        readTurnsAround: async () => ({}),
+        hydrateToolOutput: async () => ({}),
+      },
+      "features/session/lifecycle.js": { disconnect() {}, refreshConnectionFromIndicator() {} },
+      "features/session/login.js": { showLogin() {} },
+      "features/session/open-in.js": {
+        clientOpenInContext: () => ({}),
+        applicationIcon: () => makeNode("span"),
+        mountWorkspaceOpenIn: () => ({ dispose() {} }),
+        threadOpenInMenu: () => [],
+        fileOpenInMenu: () => [],
+        projectOpenInExplorer: async () => {},
+      },
+      "features/conversation/conversation-pane.js": {
+        createSessionPanel: () => new Proxy({
+          id: "main",
+          mode: "main",
+          state: { turns: new Map(), selectedId: null, creating: false },
+          widthAnchor: { preserve(fn) { fn?.(); }, invalidate() {}, dispose() {} },
+          refs: new Proxy({}, { get: () => makeNode("div") }),
+          elements: { messages: getSel("#messages") },
+          dispose() {},
+          setThread() {},
+        }, { get: (t, p) => (p in t ? t[p] : () => {}) }),
+      },
+      "features/session/lazy-session-tools.js": {
+        mountLazySessionTools: () => new Proxy({ hasMobileOverlay: () => false }, { get: (t, p) => (p in t ? t[p] : () => {}) }),
+      },
+      "session-menu.js": {
+        mountSessionMenu: () => new Proxy({}, { get: () => () => {} }),
+      },
+      "platform.js": {
+        ...(await import("../assets/harness/platform.js")),
+        openAndroidBrowser() {},
+        postPlatformMessage() {},
+        isAndroidContainer: () => false,
+        isDesktopApp: () => false,
+      },
+    },
+  });
+  try {
+    const actionsMod = await loader.importModule("core/actions.js");
+    actionsMod.registerActions(Object.fromEntries(actionsMod.ACTION_NAMES.map(name => [name, async () => {}])));
+    const stateMod = await loader.importModule("core/state.js");
+    stateMod.setSession({ transport: "desktop", readOnly: false, device: { id: "dev-1", createdAtMs: 1 }, capabilities: {} });
+    stateMod.setConnected(true);
+    const shellStateMod = await loader.importModule("features/shell-state.js");
+    const shellMod = await loader.importModule("features/shell.js");
+    shellMod.shell();
+
+    assert.ok(capturedAutoCloseOpts, "shell.js 必须接入 createSidebarSearchAutoClose");
+    assert.equal(typeof capturedAutoCloseOpts.hasRelatedPopupOpen, "function");
+
+    // 1) 点开搜索，Escape 监听挂在 searchControl（可覆盖输入框与清除按钮）
+    searchToggle.onclick();
+    assert.equal(searchControl.hidden, false);
+    assert.equal(newChatBtn.hidden, true);
+    let prevented = false, stopped = false;
+    searchControl.onkeydown({ key: "Escape", isComposing: false, preventDefault() { prevented = true; }, stopPropagation() { stopped = true; } });
+    assert.equal(prevented, true);
+    assert.equal(stopped, true);
+    assert.equal(searchControl.hidden, true, "Escape 应关闭搜索框");
+
+    // 2) 自动收起不抢回焦点、不关闭刚点开的弹层
+    searchToggle.onclick();
+    const focusBeforeAutoClose = searchToggle.focusCalls;
+    const closePopupBeforeAutoClose = closePopupCalls;
+    doc.dispatch("focusin", { target: makeNode("div") }, true);
+    clock.advance(SIDEBAR_SEARCH_AUTO_CLOSE_DELAY_MS);
+    assert.equal(searchControl.hidden, true, "超时后空搜索框应自动收起");
+    assert.equal(searchToggle.focusCalls, focusBeforeAutoClose, "自动收起不得抢回焦点到 searchToggle");
+    assert.equal(closePopupCalls, closePopupBeforeAutoClose, "自动收起不得关闭用户刚点开的弹出菜单");
+
+    // 3) 经 text-context-menu 合成锚点打开的搜索框右键菜单期间不得自动收起
+    searchToggle.onclick();
+    mockActivePopup.trigger = { closest: sel => (sel === "#sidebar-search-control" ? searchControl : null) };
+    mockActivePopup.node = makeNode("div");
+    assert.equal(capturedAutoCloseOpts.hasRelatedPopupOpen(), true, "应识别经合成锚点打开的搜索框右键菜单");
+    doc.dispatch("focusin", { target: makeNode("div") }, true);
+    clock.advance(SIDEBAR_SEARCH_AUTO_CLOSE_DELAY_MS * 2);
+    assert.equal(searchControl.hidden, false, "搜索框右键菜单展开期间不得自动收起");
+    mockActivePopup.trigger = null;
+    mockActivePopup.node = null;
+
+    // 4) 切离会话页时立即收起空搜索框
+    capturedNavOpts.onConversationVisibility(false);
+    assert.equal(searchControl.hidden, true, "主导航切离会话页时须即时收起空搜索框");
+
+    // 5) 侧栏收起时立即收起空搜索框
+    searchToggle.onclick();
+    assert.equal(searchControl.hidden, false);
+    openSidebarBtn.onclick();
+    assert.equal(searchControl.hidden, true, "侧栏收起时须即时收起空搜索框");
+    openSidebarBtn.onclick(); // 展开回原位
+
+    // 6) 退出登录流程不额外收起搜索框
+    searchToggle.onclick();
+    assert.equal(searchControl.hidden, false);
+    await capturedNavOpts.logout();
+    assert.equal(searchControl.hidden, false, "退出流程不需要单独处理搜索框收起");
+
+    // 7) shell 清理时同步 dispose 搜索自动收起监听器
+    const beforeDispose = autoCloseDisposeCount;
+    shellStateMod.sidebarLayoutCleanup();
+    assert.equal(autoCloseDisposeCount, beforeDispose + 1, "shell 清理时须同步 dispose 搜索自动收起监听器");
+  } finally {
+    loader.dispose();
+  }
 });

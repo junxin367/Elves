@@ -866,10 +866,19 @@ test("方案 B 优先事项更多功能菜单结构：分组显示(置顶) + 分
   assert.deepEqual(afterPin.map(b => b.getAttribute("aria-checked")), ["true", "false", "true"]);
   assert.equal(afterPin[0].querySelector(".choice-check").textContent, "✓");
 
-  // 确认图标均已在 ui/icons.js 注册，且样式表配置了分组标签与 priority-options-popup
-  const iconsSource = await readFile(new URL("../assets/harness/ui/icons.js", import.meta.url), "utf8");
-  assert.match(iconsSource, /sortOrder:\s*'/);
-  assert.match(iconsSource, /sortStatus:\s*'/);
+  // 确认图标均已在 ui/icons.js 注册并真实渲染出对应 SVG，且样式表配置了分组标签与 priority-options-popup
+  await withHarnessMocks({
+    "ui/dom.js": {
+      element: (tag, className = "") => ({ tag, className, dataset: {}, attrs: new Map(), innerHTML: "", setAttribute(k, v) { this.attrs.set(k, v); } }),
+    },
+  }, async loader => {
+    const { icon } = await loader.importModule("ui/icons.js");
+    const sortOrderNode = icon("sortOrder");
+    const sortStatusNode = icon("sortStatus");
+    assert.match(sortOrderNode.innerHTML, /<path\b/, "sortOrder 图标应渲染有效 SVG path");
+    assert.match(sortStatusNode.innerHTML, /<circle\b/, "sortStatus 图标应渲染有效 SVG circle");
+    assert.notEqual(sortOrderNode.innerHTML, sortStatusNode.innerHTML, "sortOrder 与 sortStatus 图标路径不应退化为相同占位");
+  });
   const css = loadHarnessCss();
   assert.ok(css.findRules(".menu-group-label", { exact: true }).length > 0, "须定义 .menu-group-label 分组标签规则");
   assert.equal(css.getDeclarationValue(".priority-options-popup .popup-option > .ui-icon", "color"), "var(--muted)");
@@ -1408,9 +1417,16 @@ test("第 2 轮审查回归（P1/P2）：跨 epoch token 不碰撞、空缓存�
   assert.deepEqual(cold.priorityIdsRendered(), ["t1", "t2", "t3"]);
   assert.equal(emptyStorage.data.size, 1);
 
-  // 3) 图标几何检查：sortStatus 两圆半径与圆心距满足无描边重叠（1.6px 线宽 -> 半径+0.8 须小于圆心半距）
-  const iconsSource = await readFile(new URL("../assets/harness/ui/icons.js", import.meta.url), "utf8");
-  const statusSvg = iconsSource.match(/sortStatus:\s*'([^']+)'/)?.[1] || "";
+  // 3) 图标几何检查：通过真实调用 ui/icons.js icon("sortStatus") 检查两圆半径与圆心距满足无描边重叠（1.6px 线宽 -> 半径+0.8 须小于圆心半距）
+  let statusSvg = "";
+  await withHarnessMocks({
+    "ui/dom.js": {
+      element: (tag, className = "") => ({ tag, className, dataset: {}, attrs: new Map(), innerHTML: "", setAttribute(k, v) { this.attrs.set(k, v); } }),
+    },
+  }, async loader => {
+    const { icon } = await loader.importModule("ui/icons.js");
+    statusSvg = icon("sortStatus").innerHTML || "";
+  });
   const circles = [...statusSvg.matchAll(/<circle cx="([\d.]+)" cy="([\d.]+)" r="([\d.]+)"/g)]
     .map(m => ({ cx: Number(m[1]), cy: Number(m[2]), r: Number(m[3]) }));
   assert.equal(circles.length, 2);

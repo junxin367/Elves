@@ -1,6 +1,5 @@
 import test, { afterEach } from "node:test";
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
 import { loadHarnessCss } from "../harness-css-helper.mjs";
 import { createHarnessModuleLoader, withHarnessMocks } from "../harness-esm-loader.mjs";
 import { messageActionState, renderMessageActions } from "../../assets/harness/features/messages/message-actions.js";
@@ -4723,8 +4722,100 @@ test("编辑框的定时标记显示“定时发送 · 时间”，按目标标�
     "悬停显示文字下划线反馈且不改变行内尺寸",
   );
   assert.ok(css.hasDeclaration(".prompt-editor[aria-disabled=true] .inline-scheduled", "cursor", "not-allowed"), "禁用态编辑框显示禁止光标");
-  const composerJs = await readFile(new URL("../../assets/harness/features/composer/composer-editor-bindings.js", import.meta.url), "utf8");
-  assert.match(composerJs, /closest\?\.\("\.inline-scheduled"\)\s*&&\s*prompt\.getAttribute\("aria-disabled"\)\s*!==\s*"true"/, "禁用态点击定时标签不打开选择器");
+  // 真实运行 composer-editor-bindings.js 验证禁用态点击定时标签不打开选择器，启用态正常打开
+  {
+    const doc = createMockDocument();
+    const win = createMockWindow(doc);
+    const domMock = createDomHelperMock(doc);
+    const prompt = domMock.element("div", "prompt-editor");
+    const chip = domMock.element("span", "inline-scheduled", "定时发送");
+    prompt.append(chip);
+    doc.body.append(prompt);
+    let opened = 0;
+    const abortCtrl = new AbortController();
+    await withHarnessMocks(
+      {
+        "attachments.js": { ...(await import("../../assets/harness/attachments.js")), LONG_PASTE_TEXT_THRESHOLD: 16 * 1024 },
+        "platform.js": { ...(await import("../../assets/harness/platform.js")), isAndroidContainer: () => false },
+        "core/state.js": {
+          app: null, session: { device: { id: "dev-1" }, readOnly: false },
+          getSidebar: () => ({ projects: [], threads: [] }),
+          getConnected: () => true, getTransportConnected: () => true, getBusy: () => false,
+          getNativeConnectionVersion: () => 1, getPageLeaving: () => false, getStopping: () => false,
+          setSession: noop, setSidebar: noop, setConnected: noop, setTransportConnected: noop,
+          setBusy: noop, setNativeConnectionVersion: noop, setPageLeaving: noop, setStopping: noop,
+          syncCoreStateStore: noop, updateConnectionState: noop, resetCoreStateStore: noop,
+          getCoreState: () => ({}), getCoreStateRevision: () => 0,
+          subscribeCoreState: () => noop, subscribeCoreStateSelector: () => noop,
+          batchCoreState: fn => fn?.(),
+          coreStateStore: { getState: () => ({}), getRevision: () => 0, setState: noop, subscribe: () => noop, subscribeSelector: () => noop, batch: fn => fn?.() },
+        },
+        "core/util.js": { randomId: () => "id-1" },
+        "ui/clipboard.js": { ...(await import("../../assets/harness/ui/clipboard.js")), copyRichContent: async () => true, copyText: async () => true },
+        "ui/notice.js": { notice: noop, syncNoticeOwner: noop },
+        "ui/popup.js": { ...(await import("../../assets/harness/ui/popup.js")), activePopup: null },
+        "features/approval-deck.js": {
+          applyCompactApprovalDeck: noop, cancelAllQuestionAutoAdvance: noop, cancelQuestionAutoAdvance: noop,
+          closeAllApprovalDeckOverlays: noop, closeApprovalDeckOverlays: noop, collectExistingApprovalCards: () => [],
+          expandComposerForApprovalEditing: noop, getApprovalPanelMode: () => "idle",
+          hasActiveApprovalRequests: () => false, resetApprovalPanelState: noop,
+          restoreAllComposerFocusApprovalDecks: noop, setApprovalPanelMode: noop,
+        },
+        "features/queue/queued-edit.js": { maybeEditLastQueuedMessageFromKeydown: () => false, undoQueuedMessageEdit: noop },
+        "features/shell-state.js": { ...(await import("../../assets/harness/features/shell-state.js")), sessionTools: null },
+        "features/composer/new-chat.js": { changeCreationBackend: noop, changeCreationProject: noop },
+        "features/composer/permissions.js": { changeComposerPermissions: noop, loadInstancePermissionCatalog: noop },
+        "features/composer/prompt-edit-history.js": { configurePromptEditor: noop },
+        "features/composer/warm.js": { warmSessionOnInput: noop },
+        "features/quotes/render.js": {
+          closeQuotePreviewPopover: noop, locateQuoteTarget: async () => false,
+          openQuotePreviewPopover: noop, renderComposerQuotesBar: noop, renderMessageQuotesBar: () => null,
+        },
+      },
+      async loader => {
+        const { bindComposerEditor } = await loader.importModule("features/composer/composer-editor-bindings.js");
+        bindComposerEditor({
+          pane: { id: "main", mode: "main", visible: true, refs: {} },
+          state: { sending: false, selectedSkills: [], selectedFileMentions: [], selectedQuotes: [] },
+          refs: {
+            prompt, form: domMock.element("form"), sendBtn: domMock.element("button"),
+            approvalArea: domMock.element("div"), permissionsBtn: null, projectSelect: null, backendSelect: null,
+            skillMenu: domMock.element("div"), fileMentionMenu: domMock.element("div"), modelMenu: domMock.element("div"),
+          },
+          options: {},
+          capabilities: { writable: true },
+          attachments: { pasteImages: () => false, addLocalFiles: noop },
+          lifecycleAbort: abortCtrl,
+          menuController: { closeSkillMenu: noop, closeFileMentionMenu: noop, updateSkillMenu: noop, updateFileMentionMenu: noop, handleSlashKeydown: () => false, handleAtKeydown: () => false },
+          auxController: { openSchedulePicker: () => { opened += 1; } },
+          sendController: { send: asyncNoop },
+          getThreadId: () => "t-1",
+          activeThread: () => ({ id: "t-1" }),
+          isCreating: () => false,
+          isReadOnly: () => false,
+          isPromptReadOnly: () => false,
+          isPaneConnected: () => true,
+          isDisposed: () => false,
+          activePaneBackend: () => "codex",
+          activePaneInstanceId: () => "codex:local",
+          activeEditingQueued: () => null,
+          currentSendShortcutMode: () => "enter",
+          isQuotesDisabled: () => false,
+          getDraftKey: () => "t-1",
+          getOwnerScope: () => "s-1",
+          updateSessionComposer: noop,
+        });
+        prompt.setAttribute("aria-disabled", "true");
+        prompt.dispatchEvent({ type: "click", target: chip, clientX: 4, clientY: 4, preventDefault: noop, stopPropagation: noop });
+        assert.equal(opened, 0, "禁用态点击定时标签不打开选择器");
+        prompt.removeAttribute("aria-disabled");
+        prompt.dispatchEvent({ type: "click", target: chip, clientX: 4, clientY: 4, preventDefault: noop, stopPropagation: noop });
+        assert.equal(opened, 1, "启用态点击定时标签应打开选择器");
+        abortCtrl.abort();
+      },
+      { globals: { document: doc, window: win } }
+    );
+  }
 });
 
 
@@ -4752,12 +4843,48 @@ test("Antigravity 权限模式、无限制警示色、会话身份与图标品�
   assert.ok(css.findRules(/\.composer-antigravity-permissions-popup \.popup-option\[data-value=bypassPermissions\]/).length > 0);
   assert.ok(css.findRules(".composer-antigravity-permissions-popup .popup-note").length > 0);
 
-  const capabilitiesSource = await readFile(new URL("../../assets/harness/features/session/capabilities.js", import.meta.url), "utf8");
-  const iconsSource = await readFile(new URL("../../assets/harness/ui/icons.js", import.meta.url), "utf8");
-  assert.match(capabilitiesSource, /export function antigravityThreadId\(id\)/);
-  assert.match(capabilitiesSource, /antigravityThreadId\(id\) \? "antigravity"/);
-  assert.match(iconsSource, /antigravity:\s*'<path /);
-  assert.match(iconsSource, /\["codex", "claude", "antigravity"\]\.includes\(name\)/);
+  // 真实执行 capabilities.js 与 ui/icons.js 验证 Antigravity 会话身份判定与三后端品牌图标标记
+  {
+    const doc = createMockDocument();
+    const domMock = createDomHelperMock(doc);
+    await withHarnessMocks(
+      {
+        "ui/dom.js": domMock,
+        "core/pane-registry.js": createPaneRegistryMock(),
+        "core/state.js": { session: null, getConnected: () => true, getTransportConnected: () => true, getSidebar: () => null },
+        "features/composer/creation-state.js": { creationInstanceId: "", creationBackend: "codex", creationProject: "" },
+        "features/session/instances.js": { availableSessionInstances: () => [], sessionInstanceEnabled: () => true },
+        "features/session/thread-cache.js": createThreadCacheMock(),
+      },
+      async loader => {
+        const [capMod, iconsMod] = await Promise.all([
+          loader.importModule("features/session/capabilities.js"),
+          loader.importModule("ui/icons.js"),
+        ]);
+        assert.equal(capMod.antigravityThreadId("antigravity-demo-1"), true);
+        assert.equal(capMod.antigravityThreadId("claude-demo-1"), false);
+        assert.equal(capMod.antigravityThreadId("codex-demo-1"), false);
+        assert.equal(capMod.conversationBackend({ id: "antigravity-demo-1" }), "antigravity");
+
+        for (const brand of ["codex", "claude", "antigravity"]) {
+          const glyph = iconsMod.icon(brand);
+          assert.equal(glyph.dataset.backend, brand, `${brand} 图标必须带品牌 data-backend 标记`);
+          assert.match(glyph.innerHTML, /<path\b/, `${brand} 图标必须渲染 SVG path`);
+        }
+        assert.equal(iconsMod.icon("plus").dataset.backend, undefined, "非品牌图标不得设置 data-backend");
+      },
+      {
+        globals: {
+          document: doc,
+          window: createMockWindow(doc),
+          localStorage: createMemoryStorage(),
+          sessionStorage: createMemoryStorage(),
+          location: new URL("http://127.0.0.1:45222/"),
+          matchMedia: () => ({ matches: false, addEventListener: noop, removeEventListener: noop }),
+        },
+      }
+    );
+  }
 });
 
 
@@ -5112,13 +5239,80 @@ test("Antigravity 无需点击自动刷新，5h/7d 分组一起展示并支持�
   }
   await verifyTierDisplay({ backend: "claude", subscriptionType: "Google AI Pro", expectedLabel: "Google AI Pro" });
 
-  // 额外核对：斜杠技能缓存隔离、权限目录缓存无死循环与内置工具展示语义
-  const skillCatalogSource = await readFile(new URL("../../assets/harness/features/composer/skill-catalog.js", import.meta.url), "utf8");
-  const optionsStateSource = await readFile(new URL("../../assets/harness/features/composer/options-state.js", import.meta.url), "utf8");
-  const activityStateSource = await readFile(new URL("../../assets/harness/features/messages/activity-state.js", import.meta.url), "utf8");
-  assert.match(skillCatalogSource, /isolatedSkillBackend\(scope\)/);
-  assert.match(optionsStateSource, /\["claude", "antigravity"\]\.includes\(value\.backend\)/);
-  assert.match(activityStateSource, /\["claude", "antigravity"\]\.includes\(item\.source\)/);
+  // 额外核对：真实运行 skill-catalog.js、options-state.js 与 activity-state.js 校验 Antigravity/Claude 隔离语义
+  {
+    const doc = createMockDocument();
+    await withHarnessMocks(
+      {
+        "ui/dom.js": createDomHelperMock(doc),
+        "ui/icons.js": createIconsMock(doc),
+        "core/pane-registry.js": createPaneRegistryMock(),
+        "features/session/thread-cache.js": createThreadCacheMock(),
+      },
+      async loader => {
+        const [stateMod, skillCatMod, optStateMod, actStateMod] = await Promise.all([
+          loader.importModule("core/state.js"),
+          loader.importModule("features/composer/skill-catalog.js"),
+          loader.importModule("features/composer/options-state.js"),
+          loader.importModule("features/messages/activity-state.js"),
+        ]);
+        stateMod.setSession({ device: { id: "dev-ag" } });
+        stateMod.setConnected(true);
+
+        // 1) skill-catalog.js: Claude/Antigravity 按后端独立缓存，不受 Codex 全局加载态牵连
+        const agScope = "antigravity:antigravity:local:thread:t-ag";
+        const claudeScope = "claude:claude:local:thread:t-cl";
+        const codexScope = "thread:t-cx";
+        skillCatMod.setGlobalSkillsLoadedAt(0);
+        skillCatMod.skillCatalogs.set(skillCatMod.skillScopeKey(agScope), { backend: "antigravity", epoch: "", loadedAt: Date.now(), data: [] });
+        skillCatMod.skillCatalogs.set(skillCatMod.skillScopeKey(claudeScope), { backend: "claude", epoch: "", loadedAt: Date.now(), data: [] });
+        skillCatMod.skillCatalogs.set(skillCatMod.skillScopeKey(codexScope), { backend: "codex", epoch: "", loadedAt: Date.now(), data: [] });
+        assert.equal(skillCatMod.skillCatalogUsable(agScope), true, "Antigravity 技能缓存按后端独立可用");
+        assert.equal(skillCatMod.skillCatalogUsable(claudeScope), true, "Claude 技能缓存按后端独立可用");
+        assert.equal(skillCatMod.skillCatalogUsable(codexScope), false, "Codex 技能缓存依赖全局目录就绪");
+
+        // 2) options-state.js: 仅 Claude 与 Antigravity 写入实例权限目录缓存
+        optStateMod.rememberInstancePermissionCatalog("antigravity:local", {
+          backend: "antigravity", instanceId: "antigravity:local", supportedModes: ["default", "auto"], settings: { permissionMode: "default" },
+        });
+        optStateMod.rememberInstancePermissionCatalog("claude:local", {
+          backend: "claude", instanceId: "claude:local", supportedModes: ["default", "plan"], settings: { permissionMode: "plan" },
+        });
+        optStateMod.rememberInstancePermissionCatalog("codex:local", {
+          backend: "codex", instanceId: "codex:local", supportedModes: ["configured"], settings: {},
+        });
+        assert.deepEqual(optStateMod.instancePermissionCatalogs.get("antigravity:local")?.modes, ["default", "auto"]);
+        assert.deepEqual(optStateMod.instancePermissionCatalogs.get("claude:local")?.modes, ["default", "plan"]);
+        assert.equal(optStateMod.instancePermissionCatalogs.has("codex:local"), false);
+
+        // 3) activity-state.js: Claude 与 Antigravity 的 dynamicToolCall 归为内置工具摘要而非外部集成
+        const agSummary = actStateMod.workGroupSummary([
+          { type: "dynamicToolCall", source: "antigravity", tool: "read_file", arguments: { path: "README.md" } },
+        ]);
+        const claudeSummary = actStateMod.workGroupSummary([
+          { type: "dynamicToolCall", source: "claude", tool: "Read", arguments: { file_path: "README.md" } },
+        ]);
+        const externalSummary = actStateMod.workGroupSummary([
+          { type: "dynamicToolCall", source: "codex", tool: "custom_ext", arguments: {} },
+        ]);
+        assert.match(agSummary.text, /浏览了文件|使用了工具/, "Antigravity 内置工具应归纳为浏览/使用工具摘要");
+        assert.doesNotMatch(agSummary.text, /集成/, "Antigravity 内置工具不应按外部集成展示");
+        assert.match(claudeSummary.text, /浏览了文件|使用了工具/, "Claude 内置工具应归纳为浏览/使用工具摘要");
+        assert.doesNotMatch(claudeSummary.text, /集成/, "Claude 内置工具不应按外部集成展示");
+        assert.match(externalSummary.text, /custom_ext/, "非 Claude/Antigravity 动态工具保持集成名称展示");
+      },
+      {
+        globals: {
+          document: doc,
+          window: createMockWindow(doc),
+          localStorage: createMemoryStorage(),
+          sessionStorage: createMemoryStorage(),
+          location: new URL("http://127.0.0.1:45222/"),
+          matchMedia: () => ({ matches: false, addEventListener: noop, removeEventListener: noop }),
+        },
+      }
+    );
+  }
 });
 
 
@@ -5161,13 +5355,98 @@ test("Antigravity 历史会话在详情尚未加载时也能识别已启用实�
     assert.equal(instancesMod.conversationInstanceId({ id: "antigravity-other-2" }), "antigravity:local");
   }, { globals: { document: createMockDocument() } });
 
-  // 验证权限与实例设置前端已放开所有实例统一模型显示设置及 Antigravity 钩子
-  const permissionsSource = await readFile(new URL("../../assets/harness/permissions.js", import.meta.url), "utf8");
-  const instanceSettingsSource = await readFile(new URL("../../assets/harness/features/settings/instance-settings.js", import.meta.url), "utf8");
-  assert.match(permissionsSource, /permissionOptions\(record\.backend, record\.supportedModes\)/);
-  assert.doesNotMatch(instanceSettingsSource, /\["claude", "antigravity"\]\.includes\(record\.backend\)/);
-  assert.match(instanceSettingsSource, /instance-model-visibility-trigger/);
-  assert.match(instanceSettingsSource, /name === "hooks" \? "hook" : "server"/);
+  // 真实挂载 permissions.js 与 instance-settings.js 验证 Antigravity 受限权限模式、统一显示模型与 hooks 键名
+  {
+    const doc = createMockDocument();
+    const domMock = createDomHelperMock(doc);
+    const { mountInstancePermissions } = await import("../../assets/harness/permissions.js");
+    const host = domMock.element("div");
+    doc.body.append(host);
+    const createdSelects = [];
+    const selectControlStub = (id, label, options, value) => {
+      const c = domMock.element("button");
+      c.id = id;
+      c.setAttribute("aria-label", label);
+      c.selectOptions = options || [];
+      c.value = value ?? "";
+      createdSelects.push(c);
+      return c;
+    };
+    const permView = mountInstancePermissions({
+      page: host,
+      element: domMock.element,
+      selectControl: selectControlStub,
+      setSelectOptions: (c, options, value) => { c.selectOptions = options || []; if (value !== undefined) c.value = value; },
+      setSelectValue: (c, value) => { c.value = value; },
+      api: async () => ({
+        ok: true,
+        instanceId: "antigravity:local",
+        backend: "antigravity",
+        readOnly: false,
+        revision: "r1",
+        supportedModes: ["default", "accept-edits"],
+        settings: { permissionMode: "default" },
+      }),
+      getInstances: () => [{ id: "antigravity:local", backend: "antigravity", label: "Antigravity", ready: true, installed: true }],
+      readOnly: () => false,
+      authorizationScope: () => "dev-p",
+    });
+    await permView.show?.();
+    await settle();
+    const modeSelect = createdSelects.find(c => c.id === "permission-mode" || c.selectOptions.some(o => o.value === "accept-edits"));
+    assert.ok(modeSelect, "应渲染权限模式选择器");
+    assert.deepEqual(modeSelect.selectOptions.map(o => o.value), ["default", "accept-edits"], "权限设置页必须按 record.supportedModes 动态过滤可选模式");
+    permView.dispose?.();
+  }
+
+  // 真实挂载 instance-settings.js 验证 Antigravity 开放「显示模型」且 hooks 切换提交 settings.hook
+  {
+    const savedPayloads = [];
+    const h = await createInstanceSettingsHarness({
+      instances: [{ id: "antigravity:local", backend: "antigravity", label: "Antigravity", ready: true, installed: true, enabled: true }],
+      apiImpl: async (_path, payload) => {
+        if (payload?.operation === "save") {
+          savedPayloads.push(payload.settings);
+          return {
+            ok: true, instanceId: "antigravity:local", backend: "antigravity", revision: "r2", preferenceRevision: "p2",
+            readOnly: false, settingsEpoch: "ep-1", instanceRevision: 2, settings: { hiddenModelIds: [] },
+            inventory: { enabled: true, data: [{ id: "pre-hook", name: "PreHook", canToggle: true, enabled: false }] },
+          };
+        }
+        return {
+          ok: true, instanceId: "antigravity:local", backend: "antigravity", revision: "r1", preferenceRevision: "p1",
+          readOnly: false, settingsEpoch: "ep-1", instanceRevision: 1,
+          models: [{ model: "gemini-pro", displayName: "Gemini Pro" }],
+          settings: { hiddenModelIds: [] },
+          extraSettings: [],
+          inventory: { enabled: true, data: [{ id: "pre-hook", name: "PreHook", canToggle: true, enabled: true }] },
+        };
+      },
+    });
+    const generalView = h.pageMod.mountInstanceSettingsPage({
+      page: h.page, section: "general", getSelectedInstance: () => "antigravity:local", setSelectedInstance: noop,
+    });
+    await generalView.show(true);
+    await settle();
+    assert.ok(h.page.querySelector(".instance-model-visibility-trigger"), "Antigravity 实例常规设置页必须展示显示模型多选触发器");
+    generalView.dispose();
+
+    const hooksPage = h.doc.createElement("div");
+    hooksPage.className = "appearance-settings-page";
+    h.doc.body.append(hooksPage);
+    const hooksView = h.pageMod.mountInstanceSettingsPage({
+      page: hooksPage, section: "hooks", getSelectedInstance: () => "antigravity:local", setSelectedInstance: noop,
+    });
+    await hooksView.show(true);
+    await settle();
+    const hookSwitch = hooksPage.querySelector("input[type=checkbox]") || [...hooksPage.querySelectorAll("input")].find(el => typeof el.onchange === "function");
+    assert.ok(hookSwitch, "Antigravity hooks 页应渲染可切换的 hook 开关");
+    hookSwitch.checked = false;
+    hookSwitch.onchange();
+    await settle();
+    assert.deepEqual(savedPayloads.at(-1), { hook: { id: "pre-hook", enabled: false } }, "hooks 页保存载荷必须使用 hook 字段而非 server");
+    hooksView.dispose();
+  }
 });
 
 
@@ -5280,9 +5559,28 @@ async function createInstanceSettingsHarness({
 
 
 test("所有会话实例统一使用多选菜单管理显示模型并支持连续勾选串行保存", async () => {
-  const popupSource = await readFile(new URL("../../assets/harness/ui/popup.js", import.meta.url), "utf8");
-  assert.match(popupSource, /const hasPinned = hasHeader \|\| hasFooter;/);
-  assert.match(popupSource, /trigger\.popupEmptyText \|\| \(hasPinned \? "本机暂无可用项目" : "暂无可用选项"\)/);
+  // 真实运行 ui/popup.js 验证空选项弹层的默认空态、带固定头/尾空态与自定义 popupEmptyText 文案
+  {
+    const hPopup = await createInstanceSettingsHarness({ instances: [] });
+    const trigger = hPopup.doc.createElement("button");
+    trigger.getBoundingClientRect = () => ({ left: 20, top: 20, right: 120, bottom: 52, width: 100, height: 32 });
+    hPopup.doc.body.append(trigger);
+
+    trigger.menuOptions = [];
+    hPopup.popupMod.openPopup(trigger);
+    assert.match(hPopup.popupMod.activePopup.node.textContent, /暂无可用选项/, "无固定项且未定制空态文案时应展示默认“暂无可用选项”");
+    hPopup.popupMod.closePopup(false, { immediate: true });
+
+    trigger.menuOptions = [{ value: "__header", label: "不在项目中工作", header: true }];
+    hPopup.popupMod.openPopup(trigger);
+    assert.match(hPopup.popupMod.activePopup.node.textContent, /本机暂无可用项目/, "存在 header/footer 固定项且无正文选项时应展示“本机暂无可用项目”");
+    hPopup.popupMod.closePopup(false, { immediate: true });
+
+    trigger.popupEmptyText = "自定义空态提示";
+    hPopup.popupMod.openPopup(trigger);
+    assert.match(hPopup.popupMod.activePopup.node.textContent, /自定义空态提示/, "显式配置 popupEmptyText 时优先展示自定义空态");
+    hPopup.popupMod.closePopup(false, { immediate: true });
+  }
 
   for (const backend of ["codex", "claude", "antigravity"]) {
     const instanceId = `${backend}:local`;
@@ -5655,8 +5953,66 @@ test("真实实例设置页、缓存与公共菜单联动：首次保存不禁�
 
 
 test("设置页会话实例按上次选择记忆恢复，不再跟随当前选中会话所属实例", async () => {
-  const dialogCode = await readFile(new URL("../../assets/harness/features/appearance/dialog.js", import.meta.url), "utf8");
-  assert.doesNotMatch(dialogCode, /\bactiveInstanceId\b/, "设置页 dialog.js 不再按当前活跃会话所属实例决定默认目标");
+  // 真实导入 features/appearance/dialog.js，刻意不在 features/session/instances.js mock 中导出 activeInstanceId：
+  // 若 dialog.js 重新依赖 activeInstanceId，ESM 模块链接会立即失败。
+  {
+    const doc = createMockDocument();
+    const win = createMockWindow(doc);
+    await withHarnessMocks(
+      {
+        "diagnostics.js": { exportAndroidDiagnostics: noop, sendAndroidDiagnostics: asyncNoop, recordDiagnostic: noop },
+        "permissions.js": { mountInstancePermissions: () => ({ show: asyncNoop, refreshInstance: asyncNoop, dispose: noop }) },
+        "platform.js": {
+          ...(await import("../../assets/harness/platform.js")),
+          isAndroidContainer: () => false,
+          getAndroidAppInfo: async () => null,
+          getAndroidNotificationSettings: async () => null,
+          openAndroidNotificationSystemSettings: asyncNoop,
+          requestAndroidNotificationPermission: asyncNoop,
+          subscribeAndroidNotificationSettings: () => noop,
+        },
+        "pwa.js": { getPwaCacheState: () => ({ status: "idle" }), retryPwaCache: asyncNoop },
+        "ui/dom.js": createDomHelperMock(doc),
+        "ui/icons.js": createIconsMock(doc),
+        "ui/notice.js": { notice: noop, syncNoticeOwner: noop },
+        "ui/popup.js": { ...(await import("../../assets/harness/ui/popup.js")), activePopup: null, closePopup: noop, fitPopup: noop, setActivePopup: noop },
+        "ui/dialog.js": { confirmAction: async () => true },
+        "ui/tooltip.js": { dismissPinnedRichTooltip: noop },
+        "core/actions.js": { closeComposerMenus: noop, loadSidebar: asyncNoop, renderSidebar: noop, saveSharedSettings: asyncNoop, updateComposer: noop },
+        "core/pane-registry.js": createPaneRegistryMock(),
+        "core/state.js": { getConnected: () => false, session: null },
+        "features/api.js": createApiMock(),
+        "features/appearance/apply.js": { applyAppearance: noop, mountAutomaticThemeLightSetting: () => noop, setAppearanceThemeMode: noop, syncRemoteBackground: asyncNoop },
+        "features/conversation/live-store.js": { pruneLiveThreadStores: noop },
+        "features/composer/options-state.js": { rememberInstancePermissionCatalog: noop },
+        "features/session/capabilities.js": { privateInputScope: () => "scope-a" },
+        "features/session/instance-catalog.js": { renderSessionInstances: noop },
+        "features/session/instances.js": {
+          availableSessionInstances: () => [],
+          installedSessionInstances: () => [],
+        },
+        "features/settings/remote-settings.js": { mountRemoteSettings: () => ({ refreshInstance: asyncNoop, dispose: noop }) },
+        "features/settings/conversation-naming.js": { mountConversationNaming: () => ({ dispose: noop }) },
+        "features/settings/mcp-settings.js": { mountMcpSettings: () => ({ dispose: noop }) },
+        "features/settings/skills-settings.js": { mountSkillsSettings: () => ({ dispose: noop }) },
+        "features/settings/instance-settings-cache.js": { settingsEnvironments: async () => [], settingsPageCache: () => ({ get: () => null, set: noop, clear: noop }) },
+        "features/settings/instance-settings.js": {
+          instanceSettingPages: [],
+          mountInstanceSettingsPage: () => ({ show: asyncNoop, dispose: noop }),
+          mountShortcuts: () => ({ dispose: noop }),
+          readRememberedSettingsInstance: () => "claude:wsl-ubuntu",
+          settingsNavigation: [],
+        },
+        "features/shell-state.js": { sessionMenu: null },
+        "features/sidebar/list-state.js": { projectVisibleThreadCounts: () => new Map() },
+      },
+      async loader => {
+        const dialogMod = await loader.importModule("features/appearance/dialog.js");
+        assert.equal(typeof dialogMod.mountSettingsPage, "function", "设置页 dialog.js 必须在不依赖 activeInstanceId 的情况下正常链接");
+      },
+      { globals: { document: doc, window: win } }
+    );
+  }
 
   const mockStorage = createMemoryStorage();
   let activeChatInstance = "antigravity:local";

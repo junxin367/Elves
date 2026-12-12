@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
 import "./harness-test-safety.mjs";
 import { fileURLToPath } from "node:url";
 import { loadHarnessCss } from "./harness-css-helper.mjs";
+import { withHarnessMocks } from "./harness-esm-loader.mjs";
 
 class FakeElement {
   constructor(tag) {
@@ -350,8 +350,36 @@ test("style.css 全局为全部 .transcript-event 应用双侧渐变淡出横线
   assert.equal(storedTranscriptEventTypes.has("goalCompleted"), true);
   assert.equal(storedTranscriptEventTypes.has("claudeTaskNotification"), false);
   assert.equal(isFingerprintItemCompleted({ id: "codex-goal-1", type: "goalCompleted", backend: "codex" }, false), true);
-  const liveStore = await readFile(path.join(rootDir, "assets/harness/features/conversation/live-store.js"), "utf8");
-  assert.match(liveStore, /import\s*\{[^}]*storedTranscriptEventTypes[^}]*\}\s*from\s*"\.\/history-state\.js"/);
+  // 真实执行 live-store.js：确认其复用 history-state.js 导出的 storedTranscriptEventTypes 过滤转录事件（保留 goalCompleted、过滤 claudeTaskNotification）
+  await withHarnessMocks({}, async loader => {
+    const liveStoreMod = await loader.importModule("features/conversation/live-store.js");
+    const store = liveStoreMod.putLiveThreadStore("scope-a", "thread-goal", {
+      turns: [{ id: "t1", status: "completed", items: [] }],
+      transcriptEvents: [
+        { turnId: "t1", item: { id: "ev-goal", type: "goalCompleted", outcome: "completed" } },
+        { turnId: "t1", item: { id: "ev-task", type: "claudeTaskNotification", text: "ignored" } },
+      ],
+    });
+    assert.equal(store.transcriptEvents.has("t1:ev-goal"), true, "live-store 应保留 storedTranscriptEventTypes 内的 goalCompleted");
+    assert.equal(store.transcriptEvents.has("t1:ev-task"), false, "live-store 应过滤不在 storedTranscriptEventTypes 内的事件");
+  });
+  await withHarnessMocks({
+    "features/conversation/history-state.js": {
+      completedItem: () => true,
+      storedTranscriptEventTypes: new Set(["customStoredEvent"]),
+    },
+  }, async loader => {
+    const liveStoreMod = await loader.importModule("features/conversation/live-store.js");
+    const store = liveStoreMod.putLiveThreadStore("scope-b", "thread-goal", {
+      turns: [{ id: "t1", status: "completed", items: [] }],
+      transcriptEvents: [
+        { turnId: "t1", item: { id: "ev-custom", type: "customStoredEvent" } },
+        { turnId: "t1", item: { id: "ev-goal", type: "goalCompleted" } },
+      ],
+    });
+    assert.equal(store.transcriptEvents.has("t1:ev-custom"), true, "live-store 应实际读取 history-state.js 的 storedTranscriptEventTypes");
+    assert.equal(store.transcriptEvents.has("t1:ev-goal"), false);
+  });
 });
 
 test("createGoalStatusController 与多面板统一动态计时调度器：共享单一定时器、按 backendConnected 独立在线态且互不误杀", async () => {

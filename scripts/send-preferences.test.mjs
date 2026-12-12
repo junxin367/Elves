@@ -1025,44 +1025,48 @@ test("真实无头 Chromium 端到端验收（OPT-003 + OPT-010）：设置页 3
       "对照组：已应用新模型的普通提交清理后应正常重置本地预选覆盖"
     );
 
-    // 回归校验：执行中 steer 提交不附带撤回定时消息残留的 permissionMode
-    const sendControllerSource = await readFile(path.join(repoRoot, "assets/harness/features/composer/session-send-controller.js"), "utf8");
-    assert.match(
-      sendControllerSource,
-      /!wasCreating\s*&&\s*!activeSteerSubmission\s*&&\s*draft\.scheduledMessage\?\.permissionMode/,
-      "执行中直发引导必须排除撤回定时消息残留的 permissionMode"
-    );
+    // 回归校验：执行中 steer 提交不附带撤回定时消息残留的 permissionMode（在真实浏览器页面注入残留草稿并实测请求载荷）
+    await cdp.eval(`(async () => {
+      const { draftKey, scheduledMessageDrafts } = await import("/features/composer/drafts.js");
+      scheduledMessageDrafts.set(draftKey(), { permissionMode: "full-access" });
+    })()`);
 
     // 模拟后端受限态自动降级为入队并返回 steeringFallback: true，断言顶部 #notice 绝不显示
     await cdp.eval(`document.getElementById("notice")?.classList.remove("visible", "error")`);
-    mock.state.nextSendResponse = (body, requestId) => ({
-      status: 200,
-      body: {
-        requestId,
-        state: "completed",
-        result: {
-          ok: true,
-          confirmed: true,
-          threadId: body.threadId,
-          deliveryState: "queued",
-          steeringFallback: true,
-          steeringFallbackReason: "当前有待处理审批或问答，消息已加入排队",
-          queueEpoch: "opt003-010-q-epoch",
-          queueRevision: 1,
-          queuedEdits: [],
-          queuedMessages: [{
-            id: "q-fb-1",
-            text: body.prompt,
-            clientUserMessageId: body.clientUserMessageId,
-            state: "queued",
-            paused: false,
-          }],
+    let capturedSteerBody = null;
+    mock.state.nextSendResponse = (body, requestId) => {
+      capturedSteerBody = body;
+      return {
+        status: 200,
+        body: {
+          requestId,
+          state: "completed",
+          result: {
+            ok: true,
+            confirmed: true,
+            threadId: body.threadId,
+            deliveryState: "queued",
+            steeringFallback: true,
+            steeringFallbackReason: "当前有待处理审批或问答，消息已加入排队",
+            queueEpoch: "opt003-010-q-epoch",
+            queueRevision: 1,
+            queuedEdits: [],
+            queuedMessages: [{
+              id: "q-fb-1",
+              text: body.prompt,
+              clientUserMessageId: body.clientUserMessageId,
+              state: "queued",
+              paused: false,
+            }],
+          },
         },
-      },
-    });
+      };
+    };
     await cdp.eval(`document.getElementById("prompt").focus()`);
     await cdp.pressEnter();
     await waitFor(`document.getElementById("prompt").value === "" && document.querySelectorAll(".queued-message").length === 1`);
+    assert.equal(capturedSteerBody?.sendMode, "steer", "执行中引导应携带 sendMode=steer");
+    assert.equal(capturedSteerBody?.permissionMode, undefined, "执行中直发引导必须排除撤回定时消息残留的 permissionMode");
     await new Promise(resolve => setTimeout(resolve, 120));
     const noticeState = await cdp.eval(`({
       visible: document.getElementById("notice")?.classList.contains("visible"),

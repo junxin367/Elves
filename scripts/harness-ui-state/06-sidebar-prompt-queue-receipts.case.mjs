@@ -1,6 +1,5 @@
 import test, { afterEach } from "node:test";
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
 import { loadHarnessCss } from "../harness-css-helper.mjs";
 import { createHarnessModuleLoader, withHarnessMocks } from "../harness-esm-loader.mjs";
 import { createSidebarPreferenceStore } from "../../assets/harness/recovery-store.js";
@@ -1929,13 +1928,201 @@ test("执行中状态统一采用方案 B 星轨彗星图标、主题状态色�
     label: "正在运行",
     icon: "sessionActive",
   });
-  const [iconsJs, sessionMenuJs, composerJs] = await Promise.all([
-    readFile(new URL("../../assets/harness/ui/icons.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/session-menu.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/features/composer/composer-view-model.js", import.meta.url), "utf8"),
-  ]);
+  // 真实执行 ui/icons.js、session-menu.js 与 composer-view-model.js 校验三处运行态图标渲染
+  {
+    const doc = createMockDocument();
+    const win = createMockWindow(doc);
+    await withHarnessMocks(
+      {
+        "ui/dom.js": createDomModuleMock(doc),
+        "ui/popup.js": createPopupMock(),
+        "ui/motion.js": { ...(await import("../../assets/harness/ui/motion.js")), canAnimateMotion: () => false, waitForMotionEnd: () => null },
+      },
+      async loader => {
+        const iconsMod = await loader.importModule("ui/icons.js");
+        const activeIcon = iconsMod.icon("sessionActive");
+        assert.match(activeIcon.innerHTML, /session-active-track[\s\S]*session-active-rotor[\s\S]*pathLength="100"[\s\S]*session-active-halo/);
+
+        const { mountSessionMenu } = await loader.importModule("session-menu.js");
+        const trigger = doc.createElement("button");
+        trigger.getBoundingClientRect = () => ({ left: 20, top: 20, right: 60, bottom: 52, width: 40, height: 32 });
+        doc.body.append(trigger);
+        const menu = mountSessionMenu({
+          trigger,
+          getContext: () => ({
+            deviceId: "d1", cacheScope: "scope-1", authorization: "auth-1",
+            threadId: "t-main", available: true, connected: true,
+            subagentsEnabled: false, sideThreadsEnabled: true, sideThreadView: false, relatedScope: "s1",
+          }),
+          load: async () => ({
+            ok: true,
+            threadId: "t-main",
+            subagents: [],
+            completedSubagents: [],
+            completedSubagentCount: 0,
+            sideThreads: [{ id: "side-1", title: "侧边运行中", running: true }],
+          }),
+          onData: () => {},
+          openChanges: () => {}, openBrowser: () => {}, openFiles: () => {},
+          openSubagent: () => {}, openSubagents: () => {},
+          createSideThread: () => {}, openSideThread: () => {},
+          renameSideThread: () => {}, closeSideThread: () => {},
+          beforeOpen: () => {}, onError: () => {},
+        });
+        try {
+          trigger.click();
+          await settle(3);
+          const mark = doc.body.querySelector(".session-related-menu-state.active");
+          assert.ok(mark, "侧边运行中会话行应渲染 .session-related-menu-state.active");
+          assert.equal(mark.classList.contains("spinner"), false, "侧边运行中状态不再使用旧 .spinner");
+          assert.equal(mark.classList.contains("session-related-menu-running"), true);
+          assert.match(mark.innerHTML, /session-active-rotor/);
+        } finally {
+          menu.dispose();
+        }
+      },
+      { globals: { document: doc, window: win, matchMedia: win.matchMedia, requestAnimationFrame: cb => { cb(); return 1; }, cancelAnimationFrame: () => {} } }
+    );
+  }
+  // 真实执行 composer-view-model.js 验证 sendLoading 时渲染 sessionActive 并附加 .send-sending-icon
+  {
+    const doc = createMockDocument();
+    const win = createMockWindow(doc);
+    const sendBtn = doc.createElement("button");
+    const sendStatus = doc.createElement("span");
+    const form = doc.createElement("form");
+    const prompt = doc.createElement("div");
+    const modelBtn = doc.createElement("button");
+    const addBtn = doc.createElement("button");
+    const optimizeBtn = doc.createElement("button");
+    const contextInfoBtn = doc.createElement("button");
+    const fastBtn = doc.createElement("button");
+    const expiredBanner = doc.createElement("div");
+    const ownershipBanner = doc.createElement("div");
+    const ownershipRetryBtn = doc.createElement("button");
+    const ownershipReleaseBtn = doc.createElement("button");
+    const composerAnchor = doc.createElement("div");
+    const composerArea = doc.createElement("div");
+    doc.body.append(composerArea);
+    await withHarnessMocks(
+      {
+        "ui/dom.js": createDomModuleMock(doc),
+        "ui/popup.js": createPopupMock(),
+        "ui/notice.js": createNoticeMock(),
+        "core/pane-registry.js": createPaneRegistryMock({}).mock,
+        "features/composer/prompt-editor.js": createPromptEditorMock({ promptPlainText: () => "hi" }),
+        "features/session/capabilities.js": createCapabilitiesMock(),
+        "features/session/instances.js": createInstancesMock(),
+      },
+      async loader => {
+        const actionsMod = await loader.importModule("core/actions.js");
+        actionsMod.registerActions(Object.fromEntries(actionsMod.ACTION_NAMES.map(n => [n, async () => {}])));
+        const stateMod = await loader.importModule("core/state.js");
+        stateMod.setSession({ device: { id: "d1", createdAtMs: 1 }, readOnly: false, capabilities: {} });
+        stateMod.setConnected(true);
+        const vmMod = await loader.importModule("features/composer/composer-view-model.js");
+        const state = {
+          sending: true,
+          sendingSubmission: { state: "sending", phase: "submitting" },
+          stopping: false,
+          compactingSubmit: false,
+          selectedSkills: [],
+          selectedFileMentions: [],
+          selectedQuotes: [],
+          quotedReferences: [],
+          selectedGoal: false,
+          selectedScheduledAt: null,
+        };
+        const noopProxy = (base = {}) => new Proxy(base, { get: (t, p) => (p in t ? t[p] : () => {}) });
+        prompt.value = "hi";
+        const updater = vmMod.createComposerViewUpdater({
+          pane: {
+            id: "main", mode: "main", visible: true, primaryMain: true,
+            state: { thread: { id: "t1" }, turns: new Map() },
+            isActiveThread: () => false,
+            syncTabState() {},
+            updateScrollControl() {},
+            callbacks: {},
+          },
+          state,
+          refs: {
+            composerArea, composerAnchor, form, prompt, sendBtn, sendStatus, modelBtn, addBtn,
+            optimizeBtn, contextInfoBtn, fastBtn, permissionsBtn: null, projectSelect: null,
+            clearProjectBtn: null, backendSelect: null, branchBadge: null, expiredBanner,
+            ownershipBanner, ownershipRetryBtn, ownershipReleaseBtn,
+            queuedArea: doc.createElement("div"), scheduledArea: doc.createElement("div"),
+            goalArea: doc.createElement("div"), pendingArea: doc.createElement("div"),
+            approvalArea: doc.createElement("div"), metricsNode: doc.createElement("div"),
+            claudeUsageBtn: null, quotesBar: doc.createElement("div"),
+            attachmentNote: doc.createElement("span"),
+            skillMenu: Object.assign(doc.createElement("div"), { hidden: true }),
+            fileMentionMenu: Object.assign(doc.createElement("div"), { hidden: true }),
+            modelMenu: Object.assign(doc.createElement("div"), { hidden: true }),
+          },
+          elements: {
+            expiredTitle: doc.createElement("strong"),
+            expiredDesc: doc.createElement("span"),
+            draftLineBadge: doc.createElement("span"),
+            attachmentNote: doc.createElement("span"),
+            permissionsLabel: doc.createElement("span"),
+          },
+          capabilities: { writable: true, fixedThread: false },
+          attachments: noopProxy({
+            hasPending: () => false, hasFailed: () => false, hasItems: () => false, hasImages: () => false,
+            hasLocalFiles: () => false, canAutoInline: () => false, inlineStagedImages: async () => {},
+            hasPendingUploads: () => false, localInputsPayload: () => [], imagesPayload: () => [],
+            isConvertingStagedImages: () => false, stagedImageConversionNote: () => "",
+            canInlineStagedImages: () => false, snapshot: () => [], count: () => 0, isLoading: () => false,
+          }),
+          menuController: noopProxy(),
+          auxController: noopProxy(),
+          sendController: noopProxy({
+            activeSubmission: () => ({ state: "sending", phase: "submitting" }),
+            isSendingNow: () => state.sending,
+            isStoppingNow: () => false,
+            isCompactingNow: () => false,
+            isFastWriting: () => false,
+            ownershipOp: () => null,
+            activeQuoteConflict: () => "",
+          }),
+          getThreadId: () => "t1",
+          activeThread: () => ({ id: "t1", status: { type: "idle" } }),
+          isCreating: () => false,
+          isReadOnly: () => false,
+          isPromptReadOnly: () => false,
+          isPaneConnected: () => true,
+          isDisposed: () => false,
+          activePaneBackend: () => "codex",
+          activePaneInstanceId: () => "codex:local",
+          activeEditingQueued: () => null,
+          getOwnerScope: () => "d1",
+          getDraftKey: () => "t1",
+          effectiveModelId: () => "gpt-5",
+          effectiveEffort: () => "",
+          currentSessionSendMode: () => "queue",
+          currentSendShortcutMode: () => "enter",
+          isTouchOnly: () => false,
+          syncQuotesBar() {},
+          syncApprovalDockState() {},
+          tryTransferFocus() {},
+          syncComposerHeight() {},
+        });
+        updater.updateSessionComposer();
+        assert.equal(sendBtn.dataset.loading, "true");
+        const sendingIcon = sendBtn.querySelector(".send-sending-icon");
+        assert.ok(sendingIcon, "sendLoading=true 时按钮图标须附加 .send-sending-icon");
+        assert.match(sendingIcon.innerHTML, /session-active-rotor/, "sendLoading=true 时须使用 sessionActive 星轨图标");
+
+        state.sending = false;
+        state.sendingSubmission = null;
+        updater.updateSessionComposer();
+        assert.equal(sendBtn.dataset.loading, "false");
+        assert.equal(sendBtn.querySelector(".send-sending-icon"), null, "非发送中态不应保留 .send-sending-icon");
+      },
+      { globals: { document: doc, window: win, matchMedia: win.matchMedia } }
+    );
+  }
   const sheet = loadHarnessCss();
-  assert.match(iconsJs, /sessionActive:\s*'[^']*session-active-track[^']*session-active-rotor[^']*pathLength="100"[^']*session-active-halo/);
   const activeStatusProperty = sheet.getProperties("--session-status-active")[0];
   assert.ok(activeStatusProperty);
   assert.equal(activeStatusProperty.declarations.get("syntax"), '"<color>"');
@@ -1975,9 +2162,6 @@ test("执行中状态统一采用方案 B 星轨彗星图标、主题状态色�
       }),
     );
   }
-  assert.doesNotMatch(sessionMenuJs, /mark\.classList\.add\("spinner",\s*"session-related-menu-running"\)/);
-  assert.match(composerJs, /const indicator = snap\.sendLoading \? icon\("sessionActive"\) : icon\(snap\.sendIconKind\);/);
-  assert.match(composerJs, /if \(snap\.sendLoading\) indicator\.classList\.add\("send-sending-icon"\);/);
   assert.ok(
     sheet.hasDeclaration(".send-button > .send-sending-icon", "width", "16px", { media: null })
       && sheet.hasDeclaration(".send-button > .send-sending-icon", "height", "16px", { media: null })
@@ -1990,33 +2174,97 @@ test("执行中状态统一采用方案 B 星轨彗星图标、主题状态色�
 });
 
 test("会话内容过程图标升级（星轨进行中、方案 A 无框终态微符、运行态微动效与回底流体三点）契约", async () => {
-  const [iconsJs, itemsJs, toolInfoJs, mediaJs, activityStateJs, itemPresJs] = await Promise.all([
-    readFile(new URL("../../assets/harness/ui/icons.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/features/messages/items.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/features/messages/tool-info.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/features/messages/media.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/features/messages/activity-state.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/features/messages/item-presentation.js", import.meta.url), "utf8"),
-  ]);
   const sheet = loadHarnessCss();
+  const doc = createMockDocument();
+  const win = createMockWindow(doc);
+  await withHarnessMocks(
+    {
+      "ui/dom.js": createDomModuleMock(doc),
+      "ui/notice.js": createNoticeMock(),
+      "ui/popup.js": createPopupMock(),
+      "ui/clipboard.js": { ...(await import("../../assets/harness/ui/clipboard.js")), copyText: async () => true },
+      "attachments.js": createAttachmentsMock(),
+      "channels.js": createChannelsMock(),
+      "platform.js": createPlatformMock(),
+      "core/pane-registry.js": createPaneRegistryMock({}).mock,
+      "core/stores.js": createStoresMock(),
+      "features/api.js": createApiMock(),
+    },
+    async loader => {
+      const stateMod = await loader.importModule("core/state.js");
+      stateMod.setSession({ device: { id: "d1" }, capabilities: {} });
+      stateMod.setConnected(true);
+      const actionsMod = await loader.importModule("core/actions.js");
+      actionsMod.registerActions(Object.fromEntries(actionsMod.ACTION_NAMES.map(n => [n, async () => {}])));
 
-  for (const name of ["toolModules", "skillCard", "toolDone", "toolFailed", "toolInterrupted", "toolUnknown"]) {
-    assert.match(iconsJs, new RegExp(`\\b${name}:\\s*'`), `ui/icons.js 必须注册 ${name}`);
-  }
-  assert.match(iconsJs, /thinking-bulb-core[\s\S]*thinking-bulb-spark/);
-  assert.match(iconsJs, /skill-card-glow[\s\S]*skill-card-star/);
-  assert.match(iconsJs, /compaction-arrow-top[\s\S]*compaction-mid-bar[\s\S]*compaction-arrow-bottom/);
-  assert.match(iconsJs, /terminal-cursor/);
-  assert.match(iconsJs, /globe-meridian/);
-  assert.match(iconsJs, /search-lens-glint/);
+      const [iconsMod, itemsMod, toolInfoMod, mediaMod, actStateMod, itemPresMod] = await Promise.all([
+        loader.importModule("ui/icons.js"),
+        loader.importModule("features/messages/items.js"),
+        loader.importModule("features/messages/tool-info.js"),
+        loader.importModule("features/messages/media.js"),
+        loader.importModule("features/messages/activity-state.js"),
+        loader.importModule("features/messages/item-presentation.js"),
+      ]);
 
-  assert.match(itemsJs, /const stateIcon = active \? "sessionActive" : failed \? "toolFailed" : interrupted \? "toolInterrupted" : unknown \? "toolUnknown" : "toolDone";/);
-  assert.match(toolInfoJs, /visual = icon\("skillCard"\);/);
-  assert.match(itemPresJs, /case "Skill": return \{ icon: "skillCard"/);
-  assert.match(mediaJs, /state\.visual\.className = running \? "image-view-icon is-active" : "image-view-icon";/);
-  assert.match(mediaJs, /running \? icon\("sessionActive"\)\.innerHTML/);
-  assert.match(activityStateJs, /tools\.length \? "toolModules"/);
-  assert.match(itemPresJs, /icon:\s*"toolModules"/);
+      // 1) ui/icons.js 真实渲染并验证 6 个新过程图标及微动效 SVG 类名
+      for (const name of ["toolModules", "skillCard", "toolDone", "toolFailed", "toolInterrupted", "toolUnknown"]) {
+        assert.match(iconsMod.icon(name).innerHTML, /<(?:path|circle|g|rect)\b/, `ui/icons.js 必须注册 ${name}`);
+      }
+      assert.match(iconsMod.icon("thinking").innerHTML, /thinking-bulb-core[\s\S]*thinking-bulb-spark/);
+      assert.match(iconsMod.icon("skillCard").innerHTML, /skill-card-glow[\s\S]*skill-card-star/);
+      assert.match(iconsMod.icon("compaction").innerHTML, /compaction-arrow-top[\s\S]*compaction-mid-bar[\s\S]*compaction-arrow-bottom/);
+      assert.match(iconsMod.icon("terminal").innerHTML, /terminal-cursor/);
+      assert.match(iconsMod.icon("globe").innerHTML, /globe-meridian/);
+      assert.match(iconsMod.icon("search").innerHTML, /search-lens-glint/);
+
+      // 2) item-presentation.js: Skill 使用 skillCard，通用工具使用 toolModules
+      assert.equal(itemPresMod.claudeToolPresentation({ tool: "Skill", arguments: { skill: "demo" } }).icon, "skillCard");
+      assert.equal(itemPresMod.genericToolPresentation({ type: "dynamicToolCall", tool: "customTool" }).icon, "toolModules");
+
+      // 3) activity-state.js: 工具活动组摘要图标为 toolModules
+      const toolSummary = actStateMod.workGroupSummary([{ type: "mcpToolCall", server: "gh", tool: "list", status: "completed" }]);
+      assert.equal(toolSummary.icon, "toolModules");
+
+      // 4) tool-info.js: renderSkillReadItem 使用 skillCard 图标
+      const skillNode = toolInfoMod.renderSkillReadItem(
+        { id: "sk-1", type: "commandExecution", status: "completed" },
+        null,
+        { name: "demo-skill", path: "/skills/demo/SKILL.md" }
+      );
+      assert.match(skillNode.querySelector(".ui-icon")?.innerHTML || "", /skill-card-star/, "renderSkillReadItem 须使用 skillCard 图标");
+
+      // 5) media.js: renderImageViewGroup 进行中附加 .is-active 与 sessionActive 星轨，终态切回静态图标
+      const imgRunning = mediaMod.renderImageViewGroup([{ id: "iv-1", status: "inProgress", path: "a.png" }], null);
+      const runningVis = imgRunning.querySelector(".image-view-icon");
+      assert.equal(runningVis?.className, "image-view-icon is-active");
+      assert.match(runningVis?.innerHTML || "", /session-active-rotor/);
+      const imgDone = mediaMod.renderImageViewGroup([{ id: "iv-1", status: "completed", path: "a.png" }], imgRunning);
+      assert.equal(imgDone.querySelector(".image-view-icon")?.className, "image-view-icon");
+
+      // 6) items.js: renderItem 对 reasoning 的 5 种状态分别输出 sessionActive / toolFailed / toolInterrupted / toolUnknown / toolDone
+      for (const [status, active, expectedClass, expectedIcon] of [
+        ["inProgress", true, "is-active", "sessionActive"],
+        ["failed", false, "is-failed", "toolFailed"],
+        ["interrupted", false, "is-interrupted", "toolInterrupted"],
+        ["unknown", false, "is-unknown", "toolUnknown"],
+        ["completed", false, "is-done", "toolDone"],
+      ]) {
+        const rendered = itemsMod.renderItem(
+          { id: `r-${status}`, type: "reasoning", status, summary: ["思考中"] },
+          null, true, active, `k-${status}`
+        );
+        const stateIconNode = rendered.querySelector(".tool-state");
+        assert.ok(stateIconNode?.classList.contains(expectedClass), `status=${status} 须带 .${expectedClass}`);
+        assert.equal(stateIconNode.innerHTML, iconsMod.icon(expectedIcon).innerHTML, `status=${status} 须使用 ${expectedIcon} 图标`);
+      }
+    },
+    {
+      globals: {
+        document: doc, window: win, location: win.location, matchMedia: win.matchMedia,
+        localStorage: createMemoryStorage(), sessionStorage: createMemoryStorage(),
+      },
+    }
+  );
 
   assert.ok(
     sheet.hasDeclaration(".scroll-working-dots", "display", "flex", { media: null })
@@ -2396,8 +2644,15 @@ test("空优先事项仍可开启置顶分组，折叠和切换项目视图不�
 });
 
 test("最近会话优先事项分组右键菜单在删除上方提供带分割线的“移出分组”，仅空闲且已读会话可移出", async () => {
-  const iconsSource = await readFile(new URL("../../assets/harness/ui/icons.js", import.meta.url), "utf8");
-  assert.match(iconsSource, /removeFromGroup:\s*'<path /, "移出分组须在 icons.js 登记独立线框图标");
+  const iconDoc = createMockDocument();
+  await withHarnessMocks(
+    { "ui/dom.js": createDomModuleMock(iconDoc) },
+    async loader => {
+      const { icon } = await loader.importModule("ui/icons.js");
+      assert.match(icon("removeFromGroup").innerHTML, /<path\b/, "移出分组须在 icons.js 登记独立线框图标");
+    },
+    { globals: { document: iconDoc } }
+  );
 
   // 1. threadMenuOptions 顺序与分割线契约（本机与远程均在删除会话上方、上下带分割线）
   const h = await createRecentSidebarHarness({ showPinned: true });
@@ -3905,18 +4160,247 @@ test("AGY 进入新建/未探测历史会话或打开 + 菜单时主动探测命
     { globals: { document: doc, window: win, location: win.location, localStorage: createMemoryStorage() } },
   );
 
-  // 校验接线关系（直接读取 .js 生产源码，不依赖 harness-source.mjs / vm）
-  const [shellJs, menuCtrlJs, newChatJs, historyJs] = await Promise.all([
-    readFile(new URL("../../assets/harness/features/shell.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/features/composer/session-menu-controller.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/features/composer/new-chat.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/features/conversation/history.js", import.meta.url), "utf8"),
-  ]);
-  assert.match(shellJs, /mountComposer:\s*createSessionComposer/);
-  assert.match(shellJs, /createMainSessionPanelCallbacks\(\{\s*ensureAntigravityCommandCatalog\s*\}\)/);
-  assert.match(menuCtrlJs, /function refreshAntigravityCatalogForMenu\(\)[\s\S]*?ensureAntigravityCommandCatalog\(\{ interactive: true \}\);[\s\S]*?addBtn\.onclick = \(\) => \{\s*refreshAntigravityCatalogForMenu\(\);/);
-  assert.match(newChatJs, /ensureAntigravityCommandCatalog\(\)/);
-  assert.match(historyJs, /ensureAntigravityCommandCatalog\?\.\(\)/);
+  // 真实执行 shell.js、session-menu-controller.js、new-chat.js 与 history.js 校验 Antigravity 动态探测接线
+  {
+    const ensureCalls = [];
+    const ensureStub = opts => { ensureCalls.push(opts || {}); };
+    const fakeCreateSessionComposer = function fakeCreateSessionComposer() {};
+    let capturedPanelOpts = null;
+    let capturedHistoryCbArg = null;
+    const sDoc = createMockDocument();
+    const sWin = createMockWindow(sDoc);
+    const domBySel = new Map();
+    const getSel = sel => {
+      if (!domBySel.has(sel)) {
+        const el = sDoc.createElement("div");
+        el.id = sel.replace(/^#/, "");
+        domBySel.set(sel, el);
+      }
+      return domBySel.get(sel);
+    };
+    const appNode = sDoc.createElement("div");
+    await withHarnessMocks(
+      {
+        "ui/dom.js": { $: sel => getSel(sel), element: (t, c, tx) => new FakeDomNode(t, c, tx, sDoc), button: (tx, lb, cb, c) => Object.assign(new FakeDomNode("button", c, tx, sDoc), { onclick: cb }) },
+        "ui/popup.js": createPopupMock(),
+        "ui/dialog.js": createDialogMock(sDoc),
+        "ui/notice.js": createNoticeMock(),
+        "ui/clipboard.js": { ...(await import("../../assets/harness/ui/clipboard.js")), copyText: async () => true },
+        "ui/input.js": createInputMock(sDoc),
+        "ui/select.js": { ...(await import("../../assets/harness/ui/select.js")), setSelectOptions() {} },
+        "ui/motion.js": { ...(await import("../../assets/harness/ui/motion.js")), canAnimateMotion: () => false, waitForMotionEnd: () => null },
+        "diagnostics.js": createDiagnosticsMock(),
+        "attachments.js": createAttachmentsMock(),
+        "channels.js": createChannelsMock(),
+        "background-tasks.js": { ...(await import("../../assets/harness/background-tasks.js")), watchTaskList: () => ({ value: () => ({ supported: true, items: [], reason: "" }), dispose() {}, observe() {} }) },
+        "features/main-navigation.js": { mainNavigationItems: [], isElvesClient: () => true, showConversationPage: () => true, disposeMainNavigation() {}, mountMainNavigation() {} },
+        "features/api.js": {
+          ...createApiMock(),
+          promoteReadPriority() {},
+          readTurnIndex: async () => ({}),
+          readTurnsAround: async () => ({}),
+          hydrateToolOutput: async () => ({}),
+        },
+        "features/session/lifecycle.js": { disconnect() {}, refreshConnectionFromIndicator() {} },
+        "features/session/login.js": { showLogin() {} },
+        "features/session/open-in.js": createOpenInMock(sDoc),
+        "features/composer/session-composer.js": { createSessionComposer: fakeCreateSessionComposer },
+        "features/composer/skills.js": { ensureAntigravityCommandCatalog: ensureStub, syncBackendSkills() {}, syncPaneSkills() {}, scheduleCatalogRefresh() {} },
+        "features/conversation/history.js": {
+          createMainSessionPanelCallbacks: opts => {
+            capturedHistoryCbArg = opts;
+            return {};
+          },
+          loadHistory: async () => {},
+          mergeHistoryTurn: () => null,
+          reloadThread: async () => {},
+          historyPlaceholder: () => null,
+          scheduleHistoryLoad() {},
+        },
+        "features/conversation/conversation-pane.js": {
+          createSessionPanel: opts => {
+            capturedPanelOpts = opts;
+            return new Proxy({
+              id: "main", mode: "main", state: { turns: new Map(), selectedId: null, creating: false },
+              widthAnchor: { preserve(fn) { fn?.(); }, invalidate() {}, dispose() {} },
+              refs: new Proxy({}, { get: () => sDoc.createElement("div") }), elements: { messages: getSel("#messages") },
+              dispose() {}, setThread() {},
+            }, { get: (t, p) => (p in t ? t[p] : () => {}) });
+          },
+        },
+        "features/session/lazy-session-tools.js": {
+          mountLazySessionTools: () => new Proxy({ hasMobileOverlay: () => false }, { get: (t, p) => (p in t ? t[p] : () => {}) }),
+        },
+        "session-menu.js": { mountSessionMenu: () => new Proxy({}, { get: () => () => {} }) },
+        "platform.js": createPlatformMock(),
+      },
+      async loader => {
+        const actionsMod = await loader.importModule("core/actions.js");
+        actionsMod.registerActions(Object.fromEntries(actionsMod.ACTION_NAMES.map(n => [n, async () => {}])));
+        const stateMod = await loader.importModule("core/state.js");
+        stateMod.setSession({
+          transport: "desktop",
+          readOnly: false,
+          device: { id: "d1", createdAtMs: 1 },
+          capabilities: {},
+          instances: [
+            { id: "codex:local", backend: "codex", ready: true, enabled: true, legacyDefault: true },
+            { id: "antigravity:local", backend: "antigravity", ready: true, enabled: true, legacyDefault: true },
+          ],
+        });
+        stateMod.setConnected(true);
+        sDoc.querySelector = sel => (sel === "#app" ? appNode : getSel(sel));
+        const shellMod = await loader.importModule("features/shell.js");
+        shellMod.shell();
+        assert.equal(capturedPanelOpts?.mountComposer, fakeCreateSessionComposer, "shell.js 须向主面板接入 createSessionComposer");
+        assert.equal(capturedHistoryCbArg?.ensureAntigravityCommandCatalog, ensureStub, "shell.js 须向 createMainSessionPanelCallbacks 注入 ensureAntigravityCommandCatalog");
+      },
+      {
+        globals: {
+          document: sDoc, window: sWin, matchMedia: sWin.matchMedia, getComputedStyle: sWin.getComputedStyle,
+          requestAnimationFrame: cb => { cb(); return 1; }, cancelAnimationFrame: () => {},
+          ResizeObserver: class { observe() {} disconnect() {} }, MutationObserver: class { observe() {} disconnect() {} },
+          localStorage: createMemoryStorage(), sessionStorage: createMemoryStorage(),
+          location: sWin.location, history: sWin.history,
+        },
+      }
+    );
+
+    // session-menu-controller.js 点击 `+` 按钮触发 interactive 探测 + new-chat.js 切换实例触发探测 + history.js 首读缺能力触发探测
+    const mDoc = createMockDocument();
+    const mWin = createMockWindow(mDoc);
+    const interactiveCalls = [];
+    const addBtn = mDoc.createElement("button");
+    const prompt = mDoc.createElement("div");
+    const menuMainState = {
+      creating: true,
+      selectedId: null,
+      thread: null,
+      mainPane: { bumpBinding() {}, setThreadReadState() {}, handleModelsUpdated() {}, state: { historyInitialized: false } },
+    };
+    await withHarnessMocks(
+      {
+        "platform.js": createPlatformMock(),
+        "attachments.js": createAttachmentsMock(),
+        "ui/dom.js": createDomModuleMock(mDoc),
+        "ui/icons.js": createIconsMock(mDoc),
+        "ui/file-icons.js": { applyWorkspaceFileIcon() {} },
+        "ui/notice.js": createNoticeMock(),
+        "ui/popup.js": createPopupMock(),
+        "core/overlay-coordinator.js": {
+          ...(await import("../../assets/harness/core/overlay-coordinator.js")),
+          closeOverlaysForOwner() {},
+          pathContainsNode: () => false,
+          registerOverlay: () => () => {},
+        },
+        "core/pane-registry.js": {
+          ...createPaneRegistryMock(menuMainState).mock,
+          readMainComposerState: () => ({
+            selectedSkills: [],
+            selectedFileMentions: [],
+            selectedInlineQuotes: [],
+            quotedReferences: [],
+            selectedGoal: null,
+            selectedScheduledAt: null,
+            modelChoiceVersion: 0,
+          }),
+        },
+        "features/api.js": {
+          ...createApiMock(),
+          promoteReadPriority() {},
+          readTurnIndex: async () => ({}),
+          readTurnsAround: async () => ({}),
+          hydrateToolOutput: async () => ({}),
+        },
+        "features/composer/prompt-editor.js": createPromptEditorMock(),
+        "features/composer/skills.js": {
+          ensureAntigravityCommandCatalog: opts => interactiveCalls.push(opts || {}),
+          syncPaneSkills() {},
+          scheduleCatalogRefresh() {},
+        },
+        "features/shell-state.js": { ...(await import("../../assets/harness/features/shell-state.js")), sessionTools: null },
+      },
+      async loader => {
+        const actionsMod = await loader.importModule("core/actions.js");
+        actionsMod.registerActions(Object.fromEntries(actionsMod.ACTION_NAMES.map(n => [n, async () => {}])));
+        const stateMod = await loader.importModule("core/state.js");
+        stateMod.setSession({
+          transport: "desktop",
+          readOnly: false,
+          device: { id: "d1", createdAtMs: 1 },
+          capabilities: {},
+          instances: [
+            { id: "codex:local", backend: "codex", ready: true, enabled: true, legacyDefault: true },
+            { id: "antigravity:local", backend: "antigravity", ready: true, enabled: true, legacyDefault: true },
+          ],
+        });
+        stateMod.setConnected(true);
+        const [menuMod, newChatMod, historyMod, themeMod] = await Promise.all([
+          loader.importModule("features/composer/session-menu-controller.js"),
+          loader.importModule("features/composer/new-chat.js"),
+          loader.importModule("features/conversation/history.js"),
+          loader.importModule("features/appearance/theme.js"),
+        ]);
+        themeMod.appearance.sessionInstances = { "codex:local": true, "antigravity:local": true };
+
+        // 1) session-menu-controller addBtn.onclick 触发 { interactive: true }
+        const ctrl = menuMod.createSessionMenuController({
+          pane: { id: "main", primaryMain: true, visible: true, mode: "main", refs: {}, isActiveThread: () => false },
+          state: { sending: false, selectedSkills: [], selectedFileMentions: [], selectedGoal: false, selectedScheduledAt: null },
+          dom: {
+            form: mDoc.createElement("form"), prompt, addBtn, modelBtn: mDoc.createElement("button"),
+            modelMenu: mDoc.createElement("div"), skillMenu: mDoc.createElement("div"), skillMenuId: "sm",
+            fileMentionMenu: mDoc.createElement("div"), fileMentionMenuId: "fm",
+            contextInfoBtn: mDoc.createElement("button"), projectSelect: null,
+          },
+          capabilities: { writable: true, fixedThread: false },
+          attachments: { openFilePicker() {}, canAddLocalInputs: () => false, canAddImages: () => false, openImagePicker() {}, openLocalFilePicker() {} },
+          lifecycleAbort: new AbortController(),
+          getThreadId: () => "antigravity-1",
+          activeThread: () => ({ id: "antigravity-1", backend: "antigravity" }),
+          isCreating: () => false,
+          getDraftKey: () => "antigravity-1",
+          activePaneBackend: () => "antigravity",
+          activePaneInstanceId: () => "antigravity:local",
+          isReadOnly: () => false,
+          isDisposed: () => false,
+          hasPendingReceipt: () => false,
+          goalComposerReason: () => "",
+          rememberDraft() {},
+          updateComposer() {},
+        });
+        addBtn.onclick();
+        assert.deepEqual(interactiveCalls.at(-1), { interactive: true }, "点击 + 按钮须触发 ensureAntigravityCommandCatalog({ interactive: true })");
+        ctrl.dispose();
+
+        // 2) new-chat.js setCreationBackend 切换 Antigravity 实例触发 ensureAntigravityCommandCatalog()
+        const beforeNewChat = interactiveCalls.length;
+        newChatMod.setCreationBackend("antigravity:local");
+        assert.ok(interactiveCalls.length > beforeNewChat, "new-chat.js 切换实例须触发 ensureAntigravityCommandCatalog()");
+
+        // 3) history.js onThreadReadCommitted 首读缺原生能力字段的 Antigravity 主会话触发 ensureAntigravityCommandCatalog()
+        menuMainState.creating = false;
+        menuMainState.selectedId = "antigravity-1";
+        menuMainState.thread = { id: "antigravity-1", backend: "antigravity", title: "AGY", nativeCapabilities: {} };
+        let historyEnsureCount = 0;
+        const cbs = historyMod.createMainSessionPanelCallbacks({
+          ensureAntigravityCommandCatalog: () => { historyEnsureCount += 1; },
+        });
+        cbs.onThreadReadCommitted(
+          { id: "antigravity-1", backend: "antigravity", title: "AGY", nativeCapabilities: {} },
+          { threadId: "antigravity-1", epoch: 1, initialSelection: true }
+        );
+        assert.equal(historyEnsureCount, 1, "history.js 首读缺能力字段的 Antigravity 会话须触发 ensureAntigravityCommandCatalog()");
+      },
+      {
+        globals: {
+          document: mDoc, window: mWin, location: mWin.location, history: mWin.history, matchMedia: mWin.matchMedia,
+          EventSource: { OPEN: 1 },
+          localStorage: createMemoryStorage(), sessionStorage: createMemoryStorage(),
+        },
+      }
+    );
+  }
 });
 
 test("Claude 与 Codex 均显示独立提示词优化，不依赖原生连接并保留恢复、附件和写入限制", async () => {
@@ -4353,17 +4837,109 @@ test("提示词优化跨会话替换回归：切走后台完成、切回前完�
     assert.equal(control.dataset.state, "optimized", "切回侧边标签后应立即呈现淡绿色恢复原提示词态");
   }
 
-  // 静态契约核对
-  const [paneJs, sendCtrlJs, queuedEditJs, draftRestoreJs] = await Promise.all([
-    readFile(new URL("../../assets/harness/features/conversation/conversation-pane.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/features/composer/session-send-controller.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/features/queue/queued-edit.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/features/composer/draft-restore.js", import.meta.url), "utf8"),
-  ]);
-  assert.match(paneJs, /function bumpBinding\(\{\s*resetToken = true,\s*expectDraftRestore = resetToken !== false\s*\} = \{\}\)[\s\S]*?composerController\?\.onRebind\?\.\(\{\s*expectDraftRestore\s*\}\)/);
-  assert.match(sendCtrlJs, /function onRebind\(\{\s*expectDraftRestore = true\s*\} = \{\}\)/);
-  assert.match(queuedEditJs, /cancelPromptOptimizationForScope\(promptOptimizationScopeKey\(privateInputScope\(session\), edit\.threadId, edit\.editId\)/);
-  assert.match(draftRestoreJs, /clearPromptOptimizations\(\{\s*notifyServer:\s*false\s*\}\)/);
+  // 真实执行 conversation-pane.js、session-send-controller.js、queued-edit.js 与 draft-restore.js 校验重绑与取消/清理闭环
+  {
+    const doc = createMockDocument();
+    const win = createMockWindow(doc);
+    const rebindCalls = [];
+    const cancelledScopes = [];
+    const clearedCalls = [];
+    const paneReg = createPaneRegistryMock({ selectedId: "t-1", creating: false, thread: { id: "t-1" } });
+    await withHarnessMocks(
+      {
+        "platform.js": createPlatformMock(),
+        "attachments.js": createAttachmentsMock(),
+        "channels.js": createChannelsMock(),
+        "diagnostics.js": createDiagnosticsMock(),
+        "markdown.js": createMarkdownMock(),
+        "ui/dom.js": createDomModuleMock(doc),
+        "ui/icons.js": createIconsMock(doc),
+        "ui/notice.js": createNoticeMock(),
+        "ui/popup.js": createPopupMock(),
+        "ui/dialog.js": createDialogMock(doc),
+        "ui/button.js": createButtonMock(doc),
+        "core/pane-registry.js": paneReg.mock,
+        "core/stores.js": createStoresMock(),
+        "features/api.js": {
+          ...createApiMock(),
+          promoteReadPriority() {},
+          readTurnIndex: async () => ({}),
+          readTurnsAround: async () => ({}),
+          hydrateToolOutput: async () => ({}),
+        },
+        "features/composer/prompt-editor.js": createPromptEditorMock(),
+        "features/composer/prompt-optimization-state.js": {
+          ...(await import("../../assets/harness/features/composer/prompt-optimization-state.js")),
+          cancelPromptOptimizationForScope: (scopeKey, opts) => { cancelledScopes.push({ scopeKey, opts }); },
+          clearPromptOptimizations: opts => { clearedCalls.push(opts); },
+        },
+        "features/shell-state.js": { ...(await import("../../assets/harness/features/shell-state.js")), sessionTools: null },
+      },
+      async loader => {
+        const actionsMod = await loader.importModule("core/actions.js");
+        actionsMod.registerActions(Object.fromEntries(actionsMod.ACTION_NAMES.map(n => [n, async () => {}])));
+        const stateMod = await loader.importModule("core/state.js");
+        stateMod.setSession({ transport: "desktop", readOnly: false, device: { id: "dev-rebind", createdAtMs: 1 }, capabilities: {} });
+        stateMod.setConnected(true);
+
+        const [paneMod, queuedEditMod, draftRestoreMod, optStateMod, capMod] = await Promise.all([
+          loader.importModule("features/conversation/conversation-pane.js"),
+          loader.importModule("features/queue/queued-edit.js"),
+          loader.importModule("features/composer/draft-restore.js"),
+          loader.importModule("features/composer/prompt-optimization-state.js"),
+          loader.importModule("features/session/capabilities.js"),
+        ]);
+
+        // 1) conversation-pane.js bumpBinding 向 composerController.onRebind 传递 expectDraftRestore（默认随 resetToken !== false）
+        const root = doc.createElement("div");
+        const messagesEl = doc.createElement("div");
+        const scrollBtn = doc.createElement("button");
+        doc.body.append(root, messagesEl, scrollBtn);
+        const panel = paneMod.createSessionPanel({
+          id: "main",
+          mode: "main",
+          root,
+          messages: messagesEl,
+          scrollToBottom: scrollBtn,
+          mountComposer: () => ({
+            onRebind: opts => rebindCalls.push(opts),
+            updateComposer() {},
+            syncComposerHeight() {},
+            closeMenus() {},
+            dispose() {},
+          }),
+        });
+        panel.bumpBinding();
+        panel.bumpBinding({ resetToken: false });
+        assert.deepEqual(rebindCalls, [{ expectDraftRestore: true }, { expectDraftRestore: false }],
+          "bumpBinding 必须把 expectDraftRestore 正确透传给 composerController.onRebind");
+        panel.dispose();
+
+        // 2) queued-edit.js finishQueuedMessageEdit 取消对应排队编辑作用域的提示词优化
+        const editObj = { threadId: "t-queue", editId: "edit-9", pane: null };
+        queuedEditMod.finishQueuedMessageEdit(editObj);
+        const expectedScope = optStateMod.promptOptimizationScopeKey(capMod.privateInputScope(stateMod.session), "t-queue", "edit-9");
+        assert.equal(
+          cancelledScopes.some(entry => entry.scopeKey === expectedScope),
+          true,
+          "finishQueuedMessageEdit 必须取消对应 editId 作用域的提示词优化"
+        );
+
+        // 3) draft-restore.js clearPrivateInputs 清理内存提示词优化且 notifyServer: false
+        draftRestoreMod.clearPrivateInputs({ persisted: false });
+        assert.deepEqual(clearedCalls.at(-1), { notifyServer: false },
+          "clearPrivateInputs 必须调用 clearPromptOptimizations({ notifyServer: false })");
+      },
+      {
+        globals: {
+          document: doc, window: win, location: win.location, matchMedia: win.matchMedia,
+          localStorage: createMemoryStorage(), sessionStorage: createMemoryStorage(),
+          ResizeObserver: class { observe() {} disconnect() {} },
+          MutationObserver: class { observe() {} disconnect() {} },
+        },
+      }
+    );
+  }
 });
 
 // ---- 6. Mermaid 渲染根观察与文件预览测试（Tests #40–#43） ----

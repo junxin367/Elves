@@ -20,6 +20,232 @@ function createMemoryStorage() {
   };
 }
 
+function createMiniDom16() {
+  const docListeners = new Map();
+  const winListeners = new Map();
+  const addMap = (m, t, fn) => { if (!m.has(t)) m.set(t, new Set()); m.get(t).add(fn); };
+  const remMap = (m, t, fn) => { m.get(t)?.delete(fn); };
+  const fireMap = (m, t, ev) => { for (const fn of [...(m.get(t) || [])]) fn(ev); };
+
+  const matchesPart = (el, sel) => {
+    if (!sel || !el) return false;
+    const stripped = sel.replace(/:not\([^)]+\)/g, "");
+    if (stripped.startsWith("#") && !stripped.includes("[") && !stripped.includes(".")) return el.id === stripped.slice(1);
+    const idMatch = stripped.match(/#([a-zA-Z0-9_-]+)/);
+    if (idMatch && el.id !== idMatch[1]) return false;
+    const tagMatch = stripped.match(/^([a-zA-Z0-9_-]+)/);
+    if (tagMatch && el.tag !== tagMatch[1].toLowerCase()) return false;
+    const classTokens = [...stripped.matchAll(/\.([a-zA-Z0-9_-]+)/g)].map(m => m[1]);
+    if (classTokens.length && !classTokens.every(c => el.classList.contains(c))) return false;
+    const attrMatches = [...stripped.matchAll(/\[([^\]=]+)(?:="?([^"\]]*)"?)?\]/g)];
+    for (const [, k, v] of attrMatches) {
+      const actual = k === "open" ? (el.open ? "" : el.getAttribute("open")) : el.getAttribute(k);
+      if (v === undefined) { if (actual == null) return false; }
+      else if (String(actual) !== v) return false;
+    }
+    return Boolean(idMatch || tagMatch || classTokens.length || attrMatches.length);
+  };
+  const matchesSel = (el, sel) => String(sel || "").split(",").some(p => matchesPart(el, p.trim()));
+
+  const makeEl = (tag, className = "", text = null) => {
+    const attrs = new Map();
+    const listeners = new Map();
+    const children = [];
+    const el = {
+      tag: String(tag || "div").toLowerCase(),
+      tagName: String(tag || "div").toUpperCase(),
+      nodeType: 1,
+      id: "",
+      className: className || "",
+      _ownText: text ?? "",
+      innerHTML: "",
+      children,
+      dataset: {},
+      style: {
+        setProperty(k, v) { this[k] = v; },
+        getPropertyValue(k) { return this[k] || ""; },
+        removeProperty(k) { delete this[k]; },
+      },
+      disabled: false,
+      hidden: false,
+      inert: false,
+      open: false,
+      isConnected: true,
+      tabIndex: 0,
+      value: "",
+      src: "",
+      alt: "",
+      readyState: 0,
+      currentTime: 0,
+      duration: 0,
+      paused: true,
+      ended: false,
+      scrollTop: 0,
+      scrollHeight: 0,
+      clientHeight: 200,
+      offsetWidth: 200,
+      offsetHeight: 120,
+      parentElement: null,
+      parentNode: null,
+      focusCalls: 0,
+      classList: {
+        contains: n => el.className.split(/\s+/).includes(n),
+        add: (...names) => { el.className = [...new Set([...el.className.split(/\s+/).filter(Boolean), ...names])].join(" "); },
+        remove: (...names) => { const d = new Set(names); el.className = el.className.split(/\s+/).filter(n => n && !d.has(n)).join(" "); },
+        toggle: (n, f) => { const on = f === undefined ? !el.classList.contains(n) : !!f; on ? el.classList.add(n) : el.classList.remove(n); return on; },
+      },
+      get textContent() { return el._ownText + el.children.map(c => c.textContent ?? "").join(""); },
+      set textContent(v) { el._ownText = String(v ?? ""); el.children.length = 0; },
+      set title(v) { if (v) attrs.set("title", String(v)); else attrs.delete("title"); },
+      get title() { return attrs.get("title") || ""; },
+      get firstChild() { return el.children[0] || null; },
+      get firstElementChild() { return el.children[0] || null; },
+      get lastElementChild() { return el.children.at(-1) || null; },
+      setAttribute(k, v) {
+        const s = String(v);
+        attrs.set(k, s);
+        if (k === "id") el.id = s;
+        if (k === "open") el.open = true;
+        if (k === "src") el.src = s;
+        if (k.startsWith("data-")) el.dataset[k.slice(5).replace(/-([a-z])/g, (_, ch) => ch.toUpperCase())] = s;
+      },
+      getAttribute(k) {
+        if (k === "src" && !attrs.has("src") && el.src) return el.src;
+        return attrs.has(k) ? attrs.get(k) : null;
+      },
+      hasAttribute(k) { return k === "open" ? (el.open || attrs.has("open")) : attrs.has(k); },
+      removeAttribute(k) {
+        attrs.delete(k);
+        if (k === "open") el.open = false;
+        if (k === "src") el.src = "";
+      },
+      append(...nodes) {
+        for (const c of nodes) {
+          if (c == null) continue;
+          if (typeof c === "string") { el._ownText += c; continue; }
+          c.parentElement = el;
+          c.parentNode = el;
+          children.push(c);
+        }
+      },
+      prepend(...nodes) {
+        const items = nodes.filter(c => c != null && typeof c !== "string");
+        for (const c of items) { c.parentElement = el; c.parentNode = el; }
+        children.unshift(...items);
+      },
+      appendChild(c) { el.append(c); return c; },
+      insertBefore(c, ref) {
+        c.parentElement = el; c.parentNode = el;
+        const idx = ref ? children.indexOf(ref) : -1;
+        if (idx >= 0) children.splice(idx, 0, c); else children.push(c);
+        return c;
+      },
+      removeChild(c) {
+        const idx = children.indexOf(c);
+        if (idx >= 0) { children.splice(idx, 1); c.parentElement = null; c.parentNode = null; }
+        return c;
+      },
+      before(...nodes) { if (el.parentElement) for (const c of nodes) if (c != null) el.parentElement.insertBefore(c, el); },
+      after(...nodes) {
+        if (!el.parentElement) return;
+        const idx = el.parentElement.children.indexOf(el);
+        const ref = idx >= 0 ? el.parentElement.children[idx + 1] || null : null;
+        for (const c of nodes) if (c != null) el.parentElement.insertBefore(c, ref);
+      },
+      replaceChildren(...nodes) { children.length = 0; el._ownText = ""; el.append(...nodes); },
+      replaceWith(...nodes) { el.before(...nodes); el.remove(); },
+      remove() { el.parentElement?.removeChild?.(el); },
+      contains(target) {
+        let cur = target;
+        while (cur) { if (cur === el) return true; cur = cur.parentElement; }
+        return false;
+      },
+      closest(sel) {
+        let cur = el;
+        while (cur) { if (matchesSel(cur, sel)) return cur; cur = cur.parentElement; }
+        return null;
+      },
+      querySelectorAll(sel) {
+        const out = [];
+        const walk = n => {
+          for (const c of n.children || []) {
+            if (matchesSel(c, sel)) out.push(c);
+            walk(c);
+          }
+        };
+        walk(el);
+        return out;
+      },
+      querySelector(sel) { return el.querySelectorAll(sel)[0] || null; },
+      addEventListener(type, fn) { addMap(listeners, type, fn); },
+      removeEventListener(type, fn) { remMap(listeners, type, fn); },
+      dispatchEvent(ev) {
+        const event = typeof ev === "string" ? { type: ev } : { ...ev };
+        event.target ??= el;
+        event.currentTarget = el;
+        event.preventDefault ??= noop;
+        event.stopPropagation ??= noop;
+        fireMap(listeners, event.type, event);
+        if (event.type === "click" && typeof el.onclick === "function") el.onclick(event);
+        return !event.defaultPrevented;
+      },
+      focus() { el.focusCalls += 1; document.activeElement = el; },
+      blur() { if (document.activeElement === el) document.activeElement = null; },
+      click() { el.dispatchEvent({ type: "click" }); },
+      showModal() { el.open = true; attrs.set("open", ""); },
+      close() {
+        if (!el.open) return;
+        el.open = false;
+        attrs.delete("open");
+        if (typeof el.onclose === "function") el.onclose();
+        el.dispatchEvent({ type: "close" });
+      },
+      play() { el.paused = false; return Promise.resolve(); },
+      pause() { el.paused = true; },
+      load() {},
+      scrollIntoView() {},
+      getBoundingClientRect: () => ({ left: 0, top: 0, right: 200, bottom: 120, width: 200, height: 120 }),
+    };
+    return el;
+  };
+
+  const body = makeEl("body");
+  const document = {
+    body,
+    documentElement: Object.assign(makeEl("html"), { style: { setProperty() {}, removeProperty() {} } }),
+    activeElement: null,
+    hidden: false,
+    title: "",
+    createElement: tag => makeEl(tag),
+    createElementNS: (_ns, tag) => makeEl(tag),
+    createTextNode: text => ({ nodeType: 3, textContent: String(text ?? "") }),
+    createDocumentFragment: () => makeEl("fragment"),
+    getElementById: id => body.querySelector(`#${id}`),
+    querySelector: sel => body.querySelector(sel),
+    querySelectorAll: sel => body.querySelectorAll(sel),
+    addEventListener: (t, fn) => addMap(docListeners, t, fn),
+    removeEventListener: (t, fn) => remMap(docListeners, t, fn),
+    dispatchEvent: ev => { fireMap(docListeners, ev.type, ev); return true; },
+  };
+  const window = {
+    document,
+    innerWidth: 1280,
+    innerHeight: 800,
+    visualViewport: null,
+    location: new URL("http://127.0.0.1:45223/"),
+    history: { state: {}, pushState(s) { this.state = s; }, replaceState(s) { this.state = s; }, back() {} },
+    matchMedia: () => ({ matches: true, addEventListener: noop, removeEventListener: noop }),
+    getSelection: () => ({ isCollapsed: true }),
+    getComputedStyle: () => ({ getPropertyValue: () => "#ffffff" }),
+    requestAnimationFrame: cb => { cb(); return 1; },
+    cancelAnimationFrame: noop,
+    addEventListener: (t, fn) => addMap(winListeners, t, fn),
+    removeEventListener: (t, fn) => remMap(winListeners, t, fn),
+    dispatchEvent: ev => { fireMap(winListeners, ev.type, ev); return true; },
+  };
+  return { makeEl, document, window };
+}
+
 test("阶段1扩展：WS 6字节二进制 gzip 解码与 Zip Bomb 拦截、FIFO 严格保序、次通道边界、api.js 扩展路由与视频全屏源释放", async () => {
   const { gzipSync } = await import("node:zlib");
   const channelsMod = await import(`../../assets/harness/channels.js?stage1=${Date.now()}`);
@@ -629,15 +855,225 @@ test("阶段1扩展：WS 6字节二进制 gzip 解码与 Zip Bomb 拦截、FIFO 
     assert.deepEqual(excludedList.excludedOrigins, ["https://fast-secondary.shares.zrok.io"],
       "measurementsExcludingOrigin 必须仅把本次显式排除源写入不可枚举 excludedOrigins");
     assert.equal(Object.keys(excludedList).includes("excludedOrigins"), false, "excludedOrigins 须为不可枚举属性");
-    const [shellSrc, filesSrc, toolsSrc] = await Promise.all([
-      readFile(new URL("../../assets/harness/features/shell.js", import.meta.url), "utf8"),
-      readFile(new URL("../../assets/harness/session-files.js", import.meta.url), "utf8"),
-      readFile(new URL("../../assets/harness/session-tools/changes-store.js", import.meta.url), "utf8"),
-    ]);
-    assert.match(shellSrc, /request:\s*Object\.assign\(\(path,\s*options,\s*consume,\s*measurementsOverride\s*=\s*null\)\s*=>[\s\S]*?measurementsOverride\?\.excludedOrigins[\s\S]*?\{\s*readOverWs:\s*true\s*\}\)/,
-      "shell.js 必须为工作区 request 标记 readOverWs: true 并优先读取 measurementsOverride.excludedOrigins 精准标脏");
-    assert.match(filesSrc, /request === requestRemote \|\| request\?\.readOverWs === true/);
-    assert.match(toolsSrc, /transport === requestRemote \|\| transport\?\.readOverWs === true/);
+    // 真实运行 shell.js、session-files.js 与 session-tools/changes-store.js 验证 readOverWs 与 excludedOrigins 精准标脏
+    {
+      const dom = createMiniDom16();
+      const domBySel = new Map();
+      const getSel = sel => {
+        if (!domBySel.has(sel)) {
+          const el = dom.makeEl("div");
+          el.id = sel.replace(/^#/, "");
+          domBySel.set(sel, el);
+        }
+        return domBySel.get(sel);
+      };
+      let capturedToolsOpts = null;
+      const markedUnavailable = [];
+      const remoteCalls = [];
+      const liveMeasurements = [
+        { origin: "https://primary.example.com", status: "unavailable", milliseconds: null },
+        { origin: "https://fast-secondary.shares.zrok.io", status: "ready", milliseconds: 20 },
+        { origin: "https://backup.example.com", status: "ready", milliseconds: 80 },
+      ];
+      await withHarnessMocks(
+        {
+          "ui/dom.js": { $: sel => getSel(sel), element: dom.makeEl, button: (t, l, cb, c) => Object.assign(dom.makeEl("button", c, t), { onclick: cb }) },
+          "ui/popup.js": { ...(await import("../../assets/harness/ui/popup.js")), activePopup: null, closePopup: noop, fitPopup: noop, openPopup: noop, togglePopup: noop },
+          "ui/dialog.js": { ...(await import("../../assets/harness/ui/dialog.js")), confirmAction: async () => true },
+          "ui/notice.js": { notice: noop, syncNoticeOwner: noop },
+          "ui/clipboard.js": { ...(await import("../../assets/harness/ui/clipboard.js")), copyText: async () => true },
+          "ui/input.js": { ...(await import("../../assets/harness/ui/input.js")), applySearchInput: () => ({ sync: noop, dispose: noop }) },
+          "ui/select.js": { ...(await import("../../assets/harness/ui/select.js")), setSelectOptions: noop },
+          "ui/motion.js": { ...(await import("../../assets/harness/ui/motion.js")), canAnimateMotion: () => false, waitForMotionEnd: () => null },
+          "diagnostics.js": { recordDiagnostic: noop, exportAndroidDiagnostics: noop, sendAndroidDiagnostics: asyncNoop },
+          "attachments.js": { ...(await import("../../assets/harness/attachments.js")), openVideoPreview: () => ({ close: noop }) },
+          "channels.js": {
+            ...(await import("../../assets/harness/channels.js")),
+            measurementsExcludingOrigin: channelsMod.measurementsExcludingOrigin,
+            prepareRemoteTunnelAccess: asyncNoop,
+            remoteChannelRoutes: () => [],
+            requestRemote: async (p, o, c, m) => { remoteCalls.push({ p, m }); return { ok: true }; },
+          },
+          "background-tasks.js": { ...(await import("../../assets/harness/background-tasks.js")), watchTaskList: () => ({ value: () => ({ supported: true, items: [], reason: "" }), dispose: noop, observe: noop }) },
+          "features/main-navigation.js": { mainNavigationItems: [], isElvesClient: () => true, showConversationPage: () => true, disposeMainNavigation: noop, mountMainNavigation: noop },
+          "features/api.js": { api: async () => ({ ok: true }), operationErrorState: () => null, receiptResultState: () => null, promoteReadPriority: noop, readTurnIndex: async () => ({}), readTurnsAround: async () => ({}), hydrateToolOutput: async () => ({}) },
+          "features/session/lifecycle.js": { disconnect: noop, refreshConnectionFromIndicator: noop },
+          "features/session/login.js": { showLogin: noop },
+          "features/session/open-in.js": { clientOpenInContext: () => ({}), applicationIcon: () => dom.makeEl("span"), mountWorkspaceOpenIn: () => ({ dispose: noop }), threadOpenInMenu: () => [], fileOpenInMenu: () => [], projectOpenInExplorer: asyncNoop },
+          "features/session/connection-state.js": {
+            initialAuthenticationRequired: false, restoreAuthenticationRequirement: noop,
+            setAuthenticationRequired: noop, remoteLoginClientId: () => "c1",
+            loginPageCleanup: null, setLoginPageCleanup: noop, connectionErrorMessage: () => "",
+            sessionRequest: null, connectionPollVersion: 0, setSessionRequest: noop, setConnectionPollVersion: noop,
+            sessionRecoveryReads: new WeakMap(), connectionCycleVersion: 0, connectionRtt: null,
+            setConnectionCycleVersion: noop, setConnectionRtt: noop,
+            connectionLatencyVersion: 0, connectionLatencyFloor: 0, connectionRouteSignature: "", connectionLatencyRefresh: null,
+            setConnectionLatencyVersion: noop, setConnectionLatencyFloor: noop, setConnectionRouteSignature: noop, setConnectionLatencyRefresh: noop,
+            channelRtts: new Map(), connectionRttDescription: "", cancelConnectionProbe: noop,
+            currentChannelMeasurements: () => liveMeasurements,
+            markMessageChannelUnavailable: origin => markedUnavailable.push(origin),
+            renderConnectionIndicator: noop, stream: null, setStream: noop,
+            connectionReconnecting: false, setConnectionReconnecting: noop,
+            connectionOfflineGraceTimer: null, setConnectionOfflineGraceTimer: noop,
+            connectionGraceDeadline: 0, setConnectionGraceDeadline: noop,
+            connectionGraceExpireHandler: null, setConnectionGraceExpireHandler: noop,
+            connectionFastProbeTimer: null, setConnectionFastProbeTimer: noop,
+            connectionFastProbeStep: 0, setConnectionFastProbeStep: noop,
+            connectionOfflinePending: false, setConnectionOfflinePending: noop,
+            foregroundReadsRetired: false, setForegroundReadsRetired: noop,
+            connectionWasReconnectingBeforeHide: false, setConnectionWasReconnectingBeforeHide: noop,
+            networkAuthority: { online: true, priority: 0, reason: "" },
+            setPendingNetworkProbeCancel: noop, cancelPendingNetworkProbeTimer: noop,
+            isNativeAuthorityProtected: () => false, syncNativeHoldOverride: noop,
+            isNetworkOnline: () => true, setNetworkAuthority: noop, clearNetworkAuthority: noop,
+            noteHttpNetworkReachable: noop, sidebarTimer: null, refreshTimer: null,
+            setSidebarTimer: noop, setRefreshTimer: noop, streamRetry: null, streamBackoff: 1000,
+            setStreamRetry: noop, setStreamBackoff: noop, connectionPollPending: null, setConnectionPollPending: noop,
+            connectionRecoveryRequest: null, setConnectionRecoveryRequest: noop,
+            recoveryErrorSilenceDepth: 0, connecting: null, setConnecting: noop, setRefreshRequest: noop,
+            foregroundReadGeneration: 0, setForegroundReadGeneration: noop,
+            withRecoveryErrorSilence: fn => fn?.(), refreshAll: asyncNoop, recordRuntimeDiagnostic: noop,
+          },
+          "features/conversation/conversation-pane.js": {
+            createSessionPanel: () => new Proxy({
+              id: "main", mode: "main", state: { turns: new Map(), selectedId: null, creating: false },
+              widthAnchor: { preserve(fn) { fn?.(); }, invalidate: noop, dispose: noop },
+              refs: new Proxy({}, { get: () => dom.makeEl("div") }), elements: { messages: getSel("#messages") },
+              dispose: noop, setThread: noop,
+            }, { get: (t, p) => (p in t ? t[p] : noop) }),
+          },
+          "features/session/lazy-session-tools.js": {
+            mountLazySessionTools: opts => {
+              capturedToolsOpts = opts;
+              return new Proxy({ hasMobileOverlay: () => false }, { get: (t, p) => (p in t ? t[p] : noop) });
+            },
+          },
+          "session-menu.js": { mountSessionMenu: () => new Proxy({}, { get: () => noop }) },
+          "platform.js": { ...(await import("../../assets/harness/platform.js")), isAndroidContainer: () => false, getAndroidAppInfo: async () => null },
+        },
+        async loader => {
+          const actionsMod = await loader.importModule("core/actions.js");
+          actionsMod.registerActions(Object.fromEntries(actionsMod.ACTION_NAMES.map(name => [name, asyncNoop])));
+          const stateMod = await loader.importModule("core/state.js");
+          stateMod.setSession({ transport: "desktop", readOnly: false, device: { id: "dev-ws", createdAtMs: 1 }, capabilities: {} });
+          stateMod.setConnected(true);
+          const shellMod = await loader.importModule("features/shell.js");
+          const appNode = dom.makeEl("div");
+          dom.document.querySelector = sel => (sel === "#app" ? appNode : getSel(sel));
+          shellMod.shell();
+          assert.equal(capturedToolsOpts?.request?.readOverWs, true, "shell.js 必须为工作区 request 标记 readOverWs: true");
+          await capturedToolsOpts.request("/api/workspace/files", {}, r => r, excludedList);
+          assert.deepEqual(markedUnavailable, ["https://fast-secondary.shares.zrok.io"],
+            "shell.js 工作区 request 必须仅标脏 measurementsOverride.excludedOrigins，不得误把陈旧 unavailable 项重标脏");
+          assert.equal(
+            remoteCalls.at(-1)?.m?.find(item => item.origin === "https://fast-secondary.shares.zrok.io")?.status,
+            "unavailable",
+            "传给 requestRemote 的候选列表须已将失败次通道标为 unavailable"
+          );
+          assert.deepEqual(
+            remoteCalls.at(-1)?.m?.excludedOrigins,
+            ["https://fast-secondary.shares.zrok.io"],
+            "传给 requestRemote 的候选列表须保留 excludedOrigins 排除标记"
+          );
+        },
+        {
+          globals: {
+            document: dom.document, window: dom.window, matchMedia: dom.window.matchMedia,
+            getComputedStyle: dom.window.getComputedStyle, requestAnimationFrame: dom.window.requestAnimationFrame,
+            cancelAnimationFrame: dom.window.cancelAnimationFrame,
+            ResizeObserver: class { observe() {} disconnect() {} },
+            MutationObserver: class { observe() {} disconnect() {} },
+            localStorage: createMemoryStorage(), sessionStorage: createMemoryStorage(),
+            location: dom.window.location, history: dom.window.history,
+          },
+        }
+      );
+    }
+
+    // 真实运行 session-files.js 与 session-tools/changes-store.js 验证标记 readOverWs: true 时优先走 requestReadOverWs
+    {
+      const dom = createMiniDom16();
+      const wsRpcCalls = [];
+      const httpFileCalls = [];
+      const fakeRev = "b".repeat(64);
+      await withHarnessMocks(
+        {
+          "channels.js": {
+            measurementsExcludingOrigin: (_o, l) => l || [],
+            requestReadOverWs: async (action, body) => {
+              wsRpcCalls.push({ action, body });
+              if (action === "workspace/files") {
+                return { status: 200, body: { ok: true, revision: fakeRev, root: "/repo", path: "", truncated: false, files: [] } };
+              }
+              return { status: 200, body: { ok: true, revision: fakeRev, root: "/repo", repositories: [{ path: "", root: "/repo" }], files: [] } };
+            },
+            requestRemote: async () => ({ ok: true }),
+          },
+          "markdown.js": { bindLocalFileReferences: noop, markdown: t => t, releaseMermaidBlocks: noop, renderMermaidBlocks: noop, withStableMessageLayout: (_r, fn) => fn?.() },
+          "attachments.js": { safeInlineImageSource: s => s },
+          "ui/button.js": { createButton: ({ label = "", className = "", onClick } = {}) => { const b = dom.makeEl("button", className, label); if (onClick) b.onclick = onClick; return b; } },
+          "ui/input.js": { createSearchInput: () => { const wrap = dom.makeEl("div"); const input = dom.makeEl("input"); const clearButton = dom.makeEl("button"); wrap.append(input, clearButton); return { wrap, root: wrap, input, clearButton, sync: noop, dispose: noop }; } },
+          "ui/icons.js": { icon: name => dom.makeEl("span", `icon-${name}`), promptOptimizationIcon: () => dom.makeEl("span", "opt-icon") },
+          "ui/file-icons.js": { applyWorkspaceFileIcon: noop },
+          "ui/popup.js": { activePopup: null, cancelPendingPopup: noop, closePopup: noop, pendingPopup: null },
+          "ui/mobile-screen.js": {
+            acquireWorkspaceInertLock: noop, cancelMobileScreenExit: noop, clearMobileScreenRoutes: s => ({ ...(s || {}) }),
+            enterMobileScreen: noop, exitMobileScreen: () => ({ active: false, cancel: noop }), hasTopModalOrPopup: () => false,
+            releaseWorkspaceInertLock: noop, restoreMobileScreenFocus: noop, stripRelatedReturnToParent: s => ({ ...(s || {}) }), trapMobileScreenTabFocus: noop,
+          },
+          "ui/workspace-branch.js": { createWorkspaceBranch: () => dom.makeEl("span"), setWorkspaceBranch: noop, workspaceBranchLabel: () => "" },
+          "file-preview.js": { validFileWindow: () => false, renderTextWindow: noop, virtualSource: () => "", validResource: () => false, mountFileMedia: noop, validFormat: () => false, formatNav: noop, mountPicture: noop, renderArchive: noop, renderUnavailableFile: noop },
+        },
+        async loader => {
+          const { mountSessionFiles } = await loader.importModule("session-files.js");
+          const { createChangesStore } = await loader.importModule("session-tools/changes-store.js");
+          const ws = dom.makeEl("div");
+          const trig = dom.makeEl("button");
+          dom.document.body.append(ws, trig);
+          const customReq = Object.assign(async () => {
+            httpFileCalls.push("files");
+            return { ok: true, revision: fakeRev, root: "/repo", path: "", truncated: false, files: [] };
+          }, { readOverWs: true });
+          const filesView = mountSessionFiles({
+            workspace: ws, trigger: trig,
+            getContext: () => ({ deviceId: "dev-ws", cacheScope: "s1", threadId: "t-ws" }),
+            request: customReq,
+          });
+          await filesView.open();
+          await new Promise(resolve => setImmediate(resolve));
+          assert.equal(wsRpcCalls.some(c => c.action === "workspace/files"), true, "session-files.js 在 request.readOverWs === true 时须优先走 requestReadOverWs");
+          assert.equal(httpFileCalls.length, 0, "WS 快车道命中后不应回落 HTTP");
+          filesView.dispose();
+
+          const customTransport = Object.assign(async () => {
+            httpFileCalls.push("changes");
+            return { ok: true, revision: fakeRev, root: "/repo", repositories: [], files: [] };
+          }, { readOverWs: true });
+          const store = createChangesStore({
+            workspace: ws,
+            getContext: () => ({ deviceId: "dev-ws", cacheScope: "s1", threadId: "t-ws", connected: true }),
+            onUnauthorized: noop,
+            cache: null,
+            transport: customTransport,
+            dom: {
+              changesStatus: dom.makeEl("p"), fileList: dom.makeEl("div"), detail: dom.makeEl("div"),
+              fileSearch: dom.makeEl("input"), refreshListButton: dom.makeEl("button"),
+              refreshDetailButton: dom.makeEl("button"), rootLocation: { set: noop },
+            },
+            hooks: { clearDetailControls: noop, isDisposed: () => false, isOpened: () => true, isDetailVisible: () => false },
+          });
+          await store.request("/api/workspace/changes", { threadId: "t-ws" }, new AbortController().signal, store.currentContext());
+          assert.equal(wsRpcCalls.some(c => c.action === "workspace/changes"), true, "changes-store.js 在 transport.readOverWs === true 时须优先走 requestReadOverWs");
+          store.dispose();
+        },
+        {
+          globals: {
+            document: dom.document, window: dom.window, location: dom.window.location, history: dom.window.history,
+            matchMedia: dom.window.matchMedia, requestAnimationFrame: dom.window.requestAnimationFrame, cancelAnimationFrame: dom.window.cancelAnimationFrame,
+          },
+        }
+      );
+    }
   } finally {
     s3?.close();
     s4?.close();
@@ -655,15 +1091,6 @@ test("阶段1扩展：WS 6字节二进制 gzip 解码与 Zip Bomb 拦截、FIFO 
 test("会话流程图与 Mermaid 图表点击放大：安全 SVG 校验、触发器交互、主题换图与共享预览容器互斥", async () => {
   const { closeActiveMediaPreviews, safeInlineImageSource } = await import("../../assets/harness/attachments.js");
   const { createMarkdownRenderer } = await import("../../assets/harness/markdown-renderer.js");
-  const [
-    attachmentsSrc, mediaStateSrc, sessionToolsSrc, sessionFilesSrc, workspacePreviewSrc
-  ] = await Promise.all([
-    readFile(new URL("../../assets/harness/attachments.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/features/messages/media-state.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/session-tools.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/session-files.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/workspace-preview.js", import.meta.url), "utf8"),
-  ]);
 
   // 1) safeInlineImageSource({ allowSvg: true }) 支持 Mermaid 的 data:image/svg+xml;charset=utf-8,... 并拦住不安全 SVG
   const validFlowchartSvg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 120" width="240" height="120"><g><rect width="80" height="40"/><text>Step A</text></g></svg>';
@@ -945,27 +1372,261 @@ test("会话流程图与 Mermaid 图表点击放大：安全 SVG 校验、触发
     globalThis.window = origWindow;
   }
 
-  // 3) 共享媒体预览容器、互斥关闭、异步 onclose 焦点保护、跨侧边 iframe 转发、文件预览与关闭按钮叠放样式契约核对
-  assert.match(attachmentsSrc, /closeActiveMediaPreviews\(\);/, "openVideoPreview 打开前应调用 closeActiveMediaPreviews");
-  assert.match(attachmentsSrc, /&& !hasOpenDialog\)\s*trigger\.focus/, "视频弹窗异步 onclose 在其他弹窗已打开时不得抢回焦点");
-  assert.match(mediaStateSrc, /if \(activePopup\) closePopup\(\);\s*closeActiveMediaPreviews\(\);/,
-    "openImagePreview 打开前应清理弹层并按 [open] 互斥关闭全部在途媒体弹窗");
-  assert.match(mediaStateSrc, /&& !hasOpenDialog\)\s*trigger\.focus/, "图片弹窗异步 onclose 在其他弹窗已打开时不得抢回焦点");
-  assert.match(mediaStateSrc, /isDiagram\s*=\s*image\?\.isDiagram === true \|\| image\?\.classList\?\.contains\?\.\("mermaid-diagram"\) === true/,
-    "openImagePreview 应识别流程图/Mermaid 图表并标记 isDiagram");
-  assert.match(mediaStateSrc, /conversationPaneFromNode\(link \|\| image\)\?\.noteOpenedMediaPreview\?\.\(dialog\)/,
-    "同文档侧边会话与子智能体面板直接复用顶层预览容器并登记精确 dialog 归属以便隐藏/关闭时仅收起本面板预览");
-  assert.match(mediaStateSrc, /image-preview-diagram/, "弹窗内图表应附加 .image-preview-diagram 样式类");
-  assert.match(mediaStateSrc, /renderMermaidBlocks\(root,[\s\S]*openImagePreview\);/,
-    "scheduleMermaidBlocks 必须将 openImagePreview 接入 Mermaid 渲染");
-  assert.match(mediaStateSrc, /for \(const pane of getSideConversationPanes\(\)\)/,
-    "scheduleMermaidBlocks 必须同时渲染可见的同文档侧边面板中的 Mermaid 流程图");
-  assert.match(sessionFilesSrc, /disposeDiagramPreview\.openDiagramPreview\s*=/,
-    "文件预览 Markdown 中的图表点击应复用共享预览弹窗并随 releasePreview 生命周期关闭");
-  assert.match(workspacePreviewSrc, /closeActiveMediaPreviews\(\);/,
-    "独立文件预览窗打开图片/流程图时应按 [open] 互斥关闭在途弹窗");
-  assert.match(workspacePreviewSrc, /image-preview-diagram/,
-    "独立文件预览窗应为流程图添加 .image-preview-diagram");
+  // 3) 真实执行 attachments.js、media-state.js、session-files.js 与 workspace-preview.js 校验共享媒体预览容器、互斥关闭、异步 onclose 焦点保护与 Mermaid 接入
+  {
+    const dom = createMiniDom16();
+    // 3.1 attachments.js openVideoPreview: 打开前互斥关闭在途预览，且其他弹窗仍打开时 onclose 不抢回焦点
+    await withHarnessMocks(
+      {
+        "channels.js": { ...(await import("../../assets/harness/channels.js")), remoteMediaCandidates: p => [p], remoteMediaUrl: p => p },
+        "platform.js": { ...(await import("../../assets/harness/platform.js")), isAndroidContainer: () => false },
+        "ui/icons.js": { icon: name => dom.makeEl("span", `icon-${name}`), promptOptimizationIcon: () => dom.makeEl("span", "opt-icon") },
+      },
+      async loader => {
+        const { openVideoPreview } = await loader.importModule("attachments.js");
+        const existingImgDialog = dom.makeEl("dialog", "image-preview-dialog");
+        existingImgDialog.id = "image-preview-dialog";
+        existingImgDialog.showModal();
+        dom.document.body.append(existingImgDialog);
+
+        const trigger = dom.makeEl("button");
+        dom.document.body.append(trigger);
+        const videoSource = `/api/workspace/media/${"d".repeat(64)}`;
+        const videoHandle = openVideoPreview(trigger, videoSource, null, "demo.mp4", noop, { autoplay: false });
+        assert.equal(existingImgDialog.open, false, "openVideoPreview 打开前应互斥关闭已有活跃媒体弹窗");
+
+        // 另有其他弹窗处于打开态时关闭视频弹窗，不得抢回焦点到 trigger
+        const anotherDialog = dom.makeEl("dialog");
+        anotherDialog.showModal();
+        dom.document.body.append(anotherDialog);
+        dom.document.activeElement = null;
+        const focusBefore = trigger.focusCalls;
+        videoHandle.close();
+        assert.equal(trigger.focusCalls, focusBefore, "视频弹窗异步 onclose 在其他弹窗已打开时不得抢回焦点");
+        anotherDialog.close();
+        anotherDialog.remove();
+
+        // 无其他弹窗时关闭视频弹窗应恢复焦点到 trigger
+        const handle2 = openVideoPreview(trigger, videoSource, null, "demo.mp4", noop, { autoplay: false });
+        dom.document.activeElement = null;
+        handle2.close();
+        assert.equal(trigger.focusCalls, focusBefore + 1, "无其他活跃弹窗时关闭视频弹窗应归还焦点");
+      },
+      { globals: { document: dom.document, window: dom.window, location: dom.window.location, matchMedia: dom.window.matchMedia, getComputedStyle: dom.window.getComputedStyle, ResizeObserver: class { observe() {} disconnect() {} }, Image: function FakeImage() { return dom.makeEl("img"); } } }
+    );
+  }
+
+  {
+    // 3.2 media-state.js: openImagePreview 关弹层+互斥关预览+标记 diagram+登记面板归属+onclose 焦点保护 + scheduleMermaidBlocks 主/侧双渲染
+    const dom = createMiniDom16();
+    let closePopupCalls = 0;
+    let closeMediaCalls = 0;
+    const notedDialogs = [];
+    const mermaidRenderCalls = [];
+    const mainMessages = dom.makeEl("div", "messages"); mainMessages.id = "messages";
+    const sideMessages = dom.makeEl("div", "messages");
+    dom.document.body.append(mainMessages, sideMessages);
+    const sidePane = {
+      id: "side-1", visible: true, disposed: false,
+      refs: { messages: sideMessages },
+      state: { followMessages: false },
+      noteOpenedMediaPreview: d => notedDialogs.push(d),
+    };
+    const mockActivePopup = { trigger: dom.makeEl("button"), node: dom.makeEl("div") };
+    await withHarnessMocks(
+      {
+        "attachments.js": {
+          bindMediaPreviewDismiss: () => noop,
+          closeActiveMediaPreviews: () => { closeMediaCalls += 1; },
+          fitMediaPreview: () => ({ resize: noop, update: noop, dispose: noop }),
+          mediaPreviewContainsPoint: () => false,
+          safeInlineImageSource,
+          setVideoPreviewObserver: noop,
+        },
+        "channels.js": { remoteMediaUrl: s => s },
+        "local-inputs.js": { desktopImagePattern: /^\/api\/(?:desktop\/)?input-files\// },
+        "markdown.js": {
+          renderMermaidBlocks: (root, _onDone, _withLayout, onPreview) => mermaidRenderCalls.push({ root, onPreview }),
+          withStableMessageLayout: (_r, fn) => fn?.(),
+        },
+        "ui/dom.js": {
+          $: sel => dom.document.querySelector(sel),
+          element: dom.makeEl,
+          button: (t, l, cb, c) => { const b = dom.makeEl("button", c, t); b.setAttribute("aria-label", l); b.onclick = cb; return b; },
+        },
+        "ui/icons.js": { icon: name => dom.makeEl("span", `icon-${name}`), promptOptimizationIcon: () => dom.makeEl("span", "opt-icon") },
+        "ui/media-menu.js": { bindImageContextMenu: noop },
+        "ui/popup.js": { activePopup: mockActivePopup, closePopup: () => { closePopupCalls += 1; } },
+        "ui/image-zoom.js": { enableImagePreviewZoom: () => noop },
+        "core/state.js": { getPageLeaving: () => false, session: { device: { id: "dev-1" } } },
+        "core/pane-registry.js": {
+          conversationPaneFromNode: () => sidePane,
+          getMainConversationPane: () => null,
+          getSideConversationPanes: () => [sidePane],
+          readMainSessionState: () => ({ selectionVersion: 1, followMessages: false }),
+        },
+        "features/session/capabilities.js": { privateInputScope: () => "dev-1" },
+        "features/session/related.js": { rememberTransientHistory: noop },
+        "features/shell-state.js": { composerScroll: null, messagesWidthAnchor: null },
+      },
+      async loader => {
+        const mediaStateMod = await loader.importModule("features/messages/media-state.js");
+        const trigger = dom.makeEl("button");
+        dom.document.body.append(trigger);
+        const handle = mediaStateMod.openImagePreview(trigger, {
+          isDiagram: true,
+          alt: "流程图",
+          originalImageSource: validUtf8Url,
+        });
+        assert.equal(closePopupCalls, 1, "openImagePreview 打开前应清理活跃弹层");
+        assert.equal(closeMediaCalls, 1, "openImagePreview 打开前应互斥关闭全部在途媒体弹窗");
+        assert.equal(notedDialogs.length, 1, "同文档侧边会话面板须登记精确 dialog 归属");
+        const img = notedDialogs[0].querySelector("img");
+        assert.equal(img?.classList.contains("image-preview-diagram"), true, "弹窗内图表应附加 .image-preview-diagram 样式类");
+        const vp = notedDialogs[0].querySelector(".image-preview-viewport");
+        assert.equal(vp?.hasAttribute("title"), false, "主页面图片预览视口不得设置原生 title");
+
+        // 其他弹窗打开时关闭图片预览不抢回焦点
+        const otherDlg = dom.makeEl("dialog"); otherDlg.showModal(); dom.document.body.append(otherDlg);
+        dom.document.activeElement = null;
+        const focusBefore = trigger.focusCalls;
+        handle.close();
+        assert.equal(trigger.focusCalls, focusBefore, "图片弹窗异步 onclose 在其他弹窗已打开时不得抢回焦点");
+        otherDlg.close(); otherDlg.remove();
+
+        // scheduleMermaidBlocks 同时覆盖主工作区和可见侧边面板，且透传 openImagePreview
+        mediaStateMod.scheduleMermaidBlocks();
+        await Promise.resolve();
+        assert.equal(mermaidRenderCalls.length, 2, "scheduleMermaidBlocks 必须同时渲染主工作区与可见同文档侧边面板");
+        assert.equal(mermaidRenderCalls[0].root, mainMessages);
+        assert.equal(mermaidRenderCalls[0].onPreview, mediaStateMod.openImagePreview);
+        assert.equal(mermaidRenderCalls[1].root, sideMessages);
+        assert.equal(mermaidRenderCalls[1].onPreview, mediaStateMod.openImagePreview);
+      },
+      { globals: { document: dom.document, window: dom.window, getComputedStyle: dom.window.getComputedStyle } }
+    );
+  }
+
+  {
+    // 3.3 session-files.js: 文件预览 Markdown 中的图表点击复用 openImagePreview 且随 dispose 关闭
+    const dom = createMiniDom16();
+    let capturedOnPreview = null;
+    let diagramOpened = 0;
+    let diagramClosed = 0;
+    const fakeRev = "c".repeat(64);
+    await withHarnessMocks(
+      {
+        "channels.js": { measurementsExcludingOrigin: (_o, l) => l || [], requestReadOverWs: async () => null, requestRemote: async () => ({ ok: true }) },
+        "markdown.js": {
+          bindLocalFileReferences: noop, markdown: t => t, releaseMermaidBlocks: noop,
+          renderMermaidBlocks: (_root, _onDone, _withLayout, onPreview) => { capturedOnPreview = onPreview; },
+          withStableMessageLayout: (_r, fn) => fn?.(),
+        },
+        "attachments.js": { safeInlineImageSource },
+        "ui/button.js": { createButton: ({ label = "", className = "", onClick } = {}) => { const b = dom.makeEl("button", className, label); if (onClick) b.onclick = onClick; return b; } },
+        "ui/input.js": { createSearchInput: () => { const wrap = dom.makeEl("div"); const input = dom.makeEl("input"); const clearButton = dom.makeEl("button"); wrap.append(input, clearButton); return { wrap, root: wrap, input, clearButton, sync: noop, dispose: noop }; } },
+        "ui/icons.js": { icon: name => dom.makeEl("span", `icon-${name}`), promptOptimizationIcon: () => dom.makeEl("span", "opt-icon") },
+        "ui/file-icons.js": { applyWorkspaceFileIcon: noop },
+        "ui/popup.js": { activePopup: null, cancelPendingPopup: noop, closePopup: noop, pendingPopup: null },
+        "ui/mobile-screen.js": {
+          acquireWorkspaceInertLock: noop, cancelMobileScreenExit: noop, clearMobileScreenRoutes: s => ({ ...(s || {}) }),
+          enterMobileScreen: noop, exitMobileScreen: () => ({ active: false, cancel: noop }), hasTopModalOrPopup: () => false,
+          releaseWorkspaceInertLock: noop, restoreMobileScreenFocus: noop, stripRelatedReturnToParent: s => ({ ...(s || {}) }), trapMobileScreenTabFocus: noop,
+        },
+        "ui/workspace-branch.js": { createWorkspaceBranch: () => dom.makeEl("span"), setWorkspaceBranch: noop, workspaceBranchLabel: () => "" },
+        "file-preview.js": { validFileWindow: () => false, renderTextWindow: noop, virtualSource: () => "", validResource: () => false, mountFileMedia: noop, validFormat: () => false, formatNav: noop, mountPicture: noop, renderArchive: noop, renderUnavailableFile: noop },
+      },
+      async loader => {
+        const { mountSessionFiles } = await loader.importModule("session-files.js");
+        const ws = dom.makeEl("div");
+        const trig = dom.makeEl("button");
+        dom.document.body.append(ws, trig);
+        const filesView = mountSessionFiles({
+          workspace: ws, trigger: trig,
+          getContext: () => ({ deviceId: "dev-1", cacheScope: "s1", threadId: "t-1" }),
+          openImagePreview: () => {
+            diagramOpened += 1;
+            return { close: () => { diagramClosed += 1; } };
+          },
+          request: async () => ({
+            ok: true, revision: fakeRev, root: "/repo", path: "README.md", truncated: false,
+            kind: "text", text: "```mermaid\ngraph TD; A-->B;\n```",
+          }),
+        });
+        await filesView.openFile("README.md");
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(typeof capturedOnPreview, "function", "文件预览 Markdown 必须向 renderMermaidBlocks 传入图表放大预览回调");
+        capturedOnPreview(dom.makeEl("button"), { isDiagram: true, originalImageSource: validUtf8Url });
+        assert.equal(diagramOpened, 1, "点击文件预览内 Mermaid 图表应复用共享 openImagePreview");
+        filesView.dispose();
+        assert.equal(diagramClosed, 1, "关闭/释放文件预览时必须同步关闭已打开的图表预览弹窗");
+      },
+      {
+        globals: {
+          document: dom.document, window: dom.window, location: dom.window.location, history: dom.window.history,
+          matchMedia: dom.window.matchMedia, requestAnimationFrame: dom.window.requestAnimationFrame, cancelAnimationFrame: dom.window.cancelAnimationFrame,
+          MutationObserver: class { observe() {} disconnect() {} },
+        },
+      }
+    );
+  }
+
+  {
+    // 3.4 workspace-preview.js: 独立文件预览窗互斥关闭在途媒体弹窗、为流程图加 .image-preview-diagram 且不设 viewport.title
+    const dom = createMiniDom16();
+    let closeMediaCalls = 0;
+    let capturedPreviewImage = null;
+    const host = dom.makeEl("div"); host.id = "file-preview";
+    dom.document.body.append(host);
+    const previewUrl = new URL("http://127.0.0.1:45223/file-preview.html#kind=file&path=README.md&threadId=t-1");
+    await withHarnessMocks(
+      {
+        "attachments.js": {
+          bindMediaPreviewDismiss: () => noop,
+          closeActiveMediaPreviews: () => { closeMediaCalls += 1; },
+          fitMediaPreview: () => ({ resize: noop, update: noop, dispose: noop }),
+          mediaPreviewContainsPoint: () => false,
+          openVideoPreview: () => ({ close: noop }),
+          safeInlineImageSource,
+        },
+        "channels.js": {
+          activateRemoteChannels: noop, clearRemoteChannels: noop,
+          requestRemote: async () => ({ transport: "desktop", device: { id: "dev-1", createdAtMs: 1 }, capabilities: {} }),
+        },
+        "platform.js": { desktopWindowBridge: () => ({ openPreview: asyncNoop }) },
+        "ui/icons.js": { icon: name => dom.makeEl("span", `icon-${name}`), promptOptimizationIcon: () => dom.makeEl("span", "opt-icon") },
+        "ui/image-zoom.js": { enableImagePreviewZoom: () => noop },
+        "ui/media-menu.js": { bindImageContextMenu: noop },
+        "ui/popup.js": { activePopup: null, closePopup: noop },
+        "ui/text-context-menu.js": { installTextContextMenu: noop },
+        "session-tools.js": {
+          mountWorkspacePreview: opts => {
+            capturedPreviewImage = opts.openImagePreview;
+            return { dispose: noop };
+          },
+        },
+      },
+      async loader => {
+        await loader.importModule("workspace-preview.js");
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(typeof capturedPreviewImage, "function", "独立文件预览页应将 previewImage 传给 mountWorkspacePreview");
+        capturedPreviewImage(null, { isDiagram: true, alt: "流程图", originalImageSource: validUtf8Url });
+        assert.equal(closeMediaCalls, 1, "独立文件预览窗打开图片/流程图时应按 [open] 互斥关闭在途弹窗");
+        const dlg = dom.document.querySelector("#image-preview-dialog");
+        assert.ok(dlg, "独立文件预览窗应挂载 #image-preview-dialog");
+        assert.equal(dlg.querySelector("img")?.classList.contains("image-preview-diagram"), true, "独立文件预览窗应为流程图添加 .image-preview-diagram");
+        assert.equal(dlg.querySelector(".image-preview-viewport")?.hasAttribute("title"), false, "独立预览窗图片视口不得设置原生 title");
+        dlg.close();
+      },
+      {
+        globals: {
+          document: dom.document, window: dom.window, location: previewUrl,
+          localStorage: createMemoryStorage(), getComputedStyle: dom.window.getComputedStyle,
+          CSS: { supports: () => true },
+        },
+      }
+    );
+  }
   const sheet = loadHarnessCss();
   assert.equal(sheet.hasDeclaration(".mermaid-diagram-trigger", "cursor", "zoom-in", { media: null }), true,
     "流程图触发器应提供 zoom-in 光标与统一主题过渡令牌");
@@ -1710,15 +2371,152 @@ test("会话正文清理非必要浏览器默认 hover（title），保留 aria-
     },
     { globals: { document: fakeDoc } }
   );
-  // 预览弹窗与独立文件预览窗视口不再设置 viewport.title（保留 aria-label）
-  const [mediaStateJs, workspacePreviewJs, historyViewJs] = await Promise.all([
-    readFile(new URL("../../assets/harness/features/messages/media-state.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/workspace-preview.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/features/conversation/history-view.js", import.meta.url), "utf8"),
-  ]);
-  assert.doesNotMatch(mediaStateJs, /viewport\.title\s*=/, "主页面图片预览视口不得设置原生 title");
-  assert.doesNotMatch(workspacePreviewJs, /viewport\.title\s*=/, "独立预览窗图片视口不得设置原生 title");
-  assert.match(historyViewJs, /note\.title\s*=\s*`Claude 原生中断记录：/, "Claude 原生中断原文悬停提示须保留");
+  // 预览弹窗与独立文件预览窗视口不再设置 viewport.title（保留 aria-label），且 Claude 原生中断记录保留悬停 title
+  {
+    const dom = createMiniDom16();
+    const validPng = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+    await withHarnessMocks(
+      {
+        "attachments.js": {
+          bindMediaPreviewDismiss: () => noop, closeActiveMediaPreviews: noop,
+          fitMediaPreview: () => ({ resize: noop, update: noop, dispose: noop }),
+          mediaPreviewContainsPoint: () => false, safeInlineImageSource: s => s, setVideoPreviewObserver: noop,
+        },
+        "channels.js": { remoteMediaUrl: s => s },
+        "local-inputs.js": { desktopImagePattern: /^\/api\/(?:desktop\/)?input-files\// },
+        "markdown.js": { renderMermaidBlocks: noop, withStableMessageLayout: (_r, fn) => fn?.() },
+        "ui/dom.js": { $: sel => dom.document.querySelector(sel), element: dom.makeEl, button: (t, l, cb, c) => Object.assign(dom.makeEl("button", c, t), { onclick: cb }) },
+        "ui/icons.js": { icon: name => dom.makeEl("span", `icon-${name}`), promptOptimizationIcon: () => dom.makeEl("span", "opt-icon") },
+        "ui/media-menu.js": { bindImageContextMenu: noop },
+        "ui/popup.js": { activePopup: null, closePopup: noop },
+        "ui/image-zoom.js": { enableImagePreviewZoom: () => noop },
+        "core/state.js": { getPageLeaving: () => false, session: { device: { id: "dev-1" } } },
+        "core/pane-registry.js": { conversationPaneFromNode: () => null, getMainConversationPane: () => null, getSideConversationPanes: () => [], readMainSessionState: () => ({ selectionVersion: 1, followMessages: false }) },
+        "features/session/capabilities.js": { privateInputScope: () => "dev-1" },
+        "features/session/related.js": { rememberTransientHistory: noop },
+        "features/shell-state.js": { composerScroll: null, messagesWidthAnchor: null },
+      },
+      async loader => {
+        const { openImagePreview } = await loader.importModule("features/messages/media-state.js");
+        const handle = openImagePreview(null, { originalImageSource: validPng, alt: "示例图" });
+        const vp = dom.document.querySelector(".image-preview-viewport");
+        assert.ok(vp, "主页面图片预览应渲染 .image-preview-viewport");
+        assert.equal(vp.hasAttribute("title"), false, "主页面图片预览视口不得设置原生 title");
+        assert.ok(vp.getAttribute("aria-label"), "主页面图片预览视口须保留 aria-label");
+        handle.close();
+      },
+      { globals: { document: dom.document, window: dom.window, getComputedStyle: dom.window.getComputedStyle } }
+    );
+  }
+  {
+    const dom = createMiniDom16();
+    const validPng = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+    let capturedPreviewImage = null;
+    const host = dom.makeEl("div"); host.id = "file-preview";
+    dom.document.body.append(host);
+    const previewUrl = new URL("http://127.0.0.1:45223/file-preview.html#kind=file&path=a.png&threadId=t-1");
+    await withHarnessMocks(
+      {
+        "attachments.js": {
+          bindMediaPreviewDismiss: () => noop, closeActiveMediaPreviews: noop,
+          fitMediaPreview: () => ({ resize: noop, update: noop, dispose: noop }),
+          mediaPreviewContainsPoint: () => false, openVideoPreview: () => ({ close: noop }), safeInlineImageSource: s => s,
+        },
+        "channels.js": { activateRemoteChannels: noop, clearRemoteChannels: noop, requestRemote: async () => ({ transport: "desktop", device: { id: "dev-1", createdAtMs: 1 }, capabilities: {} }) },
+        "platform.js": { desktopWindowBridge: () => ({ openPreview: asyncNoop }) },
+        "ui/icons.js": { icon: name => dom.makeEl("span", `icon-${name}`), promptOptimizationIcon: () => dom.makeEl("span", "opt-icon") },
+        "ui/image-zoom.js": { enableImagePreviewZoom: () => noop },
+        "ui/media-menu.js": { bindImageContextMenu: noop },
+        "ui/popup.js": { activePopup: null, closePopup: noop },
+        "ui/text-context-menu.js": { installTextContextMenu: noop },
+        "session-tools.js": { mountWorkspacePreview: opts => { capturedPreviewImage = opts.openImagePreview; return { dispose: noop }; } },
+      },
+      async loader => {
+        await loader.importModule("workspace-preview.js");
+        await new Promise(resolve => setImmediate(resolve));
+        capturedPreviewImage(null, { originalImageSource: validPng, alt: "示例图" });
+        const vp = dom.document.querySelector(".image-preview-viewport");
+        assert.ok(vp, "独立预览窗应渲染 .image-preview-viewport");
+        assert.equal(vp.hasAttribute("title"), false, "独立预览窗图片视口不得设置原生 title");
+        assert.ok(vp.getAttribute("aria-label"), "独立预览窗图片视口须保留 aria-label");
+        dom.document.querySelector("#image-preview-dialog")?.close();
+      },
+      { globals: { document: dom.document, window: dom.window, location: previewUrl, localStorage: createMemoryStorage(), getComputedStyle: dom.window.getComputedStyle, CSS: { supports: () => true } } }
+    );
+  }
+  {
+    const dom = createMiniDom16();
+    const messagesNode = dom.makeEl("div", "messages");
+    dom.document.body.append(messagesNode);
+    await withHarnessMocks(
+      {
+        "ui/dom.js": { $: sel => dom.document.querySelector(sel), element: dom.makeEl, button: (t, l, cb, c) => Object.assign(dom.makeEl("button", c, t), { onclick: cb }) },
+        "ui/icons.js": { icon: name => dom.makeEl("span", `icon-${name}`), promptOptimizationIcon: () => dom.makeEl("span", "opt-icon") },
+        "ui/notice.js": { notice: noop, syncNoticeOwner: noop },
+        "ui/popup.js": { ...(await import("../../assets/harness/ui/popup.js")), activePopup: null, closePopup: noop },
+        "core/pane-registry.js": { ...(await import("../../assets/harness/core/pane-registry.js")), getMainConversationPane: () => null, readMainSessionState: () => ({ selectedId: "claude-1" }) },
+        "features/messages/media-state.js": {
+          abortMessageImageRefreshes: noop, assetMediaReadVersion: () => 0,
+          currentMessageImageOwner: () => false, itemMediaReadVersion: () => 0,
+          markdownRenderVersion: 0, messageImageMediaReads: new WeakMap(),
+          messageImageOwner: () => null, messageImageReadSequence: 0,
+          messageImageRefreshes: new Map(), openImagePreview: noop,
+          remoteImagesMediaVersion: () => 0, scheduleMermaidBlocks: noop,
+          setMarkdownRenderVersion: noop, setMessageImageReadSequence: noop,
+        },
+        "features/shell-state.js": { ...(await import("../../assets/harness/features/shell-state.js")), messagesWidthAnchor: null },
+      },
+      async loader => {
+        const stateMod = await loader.importModule("core/state.js");
+        stateMod.setSession({ device: { id: "dev-1" }, capabilities: {} });
+        stateMod.setConnected(true);
+        const actionsMod = await loader.importModule("core/actions.js");
+        actionsMod.registerActions({
+          ...Object.fromEntries(actionsMod.ACTION_NAMES.map(name => [name, asyncNoop])),
+          renderItem: () => null,
+        });
+        const historyViewMod = await loader.importModule("features/conversation/history-view.js");
+        const turn = {
+          id: "turn-1",
+          status: "interrupted",
+          items: [],
+          nativeInterruption: { id: "ni-1", source: "claude", text: "Interrupted by user" },
+        };
+        const paneCtx = {
+          mode: "main",
+          root: messagesNode,
+          threadId: "claude-1",
+          backend: "claude",
+          creating: false,
+          historyInitialized: true,
+          thread: { id: "claude-1", backend: "claude", status: { type: "idle" } },
+          turns: new Map([["turn-1", turn]]),
+          transcriptEvents: new Map(),
+          renderedItems: new Map(),
+          renderedTurns: new Map(),
+          renderedActivities: new Map(),
+          followMessages: true,
+          sessionPlan: null,
+          historyCursor: null,
+          historyError: "",
+          capabilities: { allowEdit: false, allowFork: false, allowCreating: false },
+          getSortedTurns: () => [turn],
+          isReadOnly: () => false,
+          isActiveThread: () => false,
+          compactionLocked: () => false,
+          onRendered: noop,
+          afterRender: noop,
+          updateScrollControl: noop,
+          syncEmptyState: noop,
+        };
+        historyViewMod.renderMessages(true, paneCtx);
+        const note = messagesNode.querySelector(".turn-end");
+        assert.ok(note, "Claude 中断轮次应渲染 .turn-end 提示");
+        assert.equal(note.title, "Claude 原生中断记录：Interrupted by user", "Claude 原生中断原文悬停提示须保留");
+      },
+      { globals: { document: dom.document, window: dom.window, location: dom.window.location, matchMedia: dom.window.matchMedia, localStorage: createMemoryStorage(), sessionStorage: createMemoryStorage() } }
+    );
+  }
 
   // 9) 正文文件引用链接、压缩 ⓘ 按钮与消息底栏纯图标按钮/时间戳仍按规范保留 title
   const { marked, Marked, Renderer } = await import("../../assets/harness/vendor/marked.esm.js");
@@ -1846,10 +2644,19 @@ test("消息操作栏图标间与图标到日期可见净距视觉对齐、断�
 
 test("折叠过程行方案 A：420ms 停留尾帧合并、320ms 空窗防抖、同项思考直通、终态零延迟与柔和淡换", async () => {
   const sheet = loadHarnessCss();
-  const iconsJs = await readFile(new URL("../../assets/harness/ui/icons.js", import.meta.url), "utf8");
+  const dom = createMiniDom16();
+  await withHarnessMocks(
+    { "ui/dom.js": { element: dom.makeEl } },
+    async loader => {
+      const { icon } = await loader.importModule("ui/icons.js");
+      const thinkingGlyph = icon("thinking");
+      assert.match(thinkingGlyph.innerHTML, /<circle class="thinking-bulb-core"[^>]*><path /,
+        "thinking 图标必须包含 thinking-bulb-core 圆芯与外廓 path");
+    },
+    { globals: { document: dom.document } }
+  );
 
-  // 1) CSS 与图标静态门禁：方案 A 淡入淡出、运行中思考态保留柔化图标槽、减少动态效果关闭过渡、通用 tools 图标隐藏左下角未读圆点
-  assert.match(iconsJs, /\bthinking:\s*'<circle class="thinking-bulb-core"[^>]*><path /);
+  // 1) CSS 门禁：方案 A 淡入淡出、运行中思考态保留柔化图标槽、减少动态效果关闭过渡、通用 tools 图标隐藏左下角未读圆点
   assert.equal(sheet.hasDeclaration(".command-group-title-stage", "position", "relative", { media: null }), true);
   assert.equal(sheet.hasDeclaration(".command-group-title-stage", "display", "grid", { media: null }), true);
   assert.equal(sheet.hasDeclaration(".command-group-title-stage", "align-items", "center", { media: null }), true);
@@ -2971,8 +3778,24 @@ test("三实例问答卡片与已回答气泡方案 A：推荐徽标跟随原文
 
 
 test("内置主题从 assets/harness/themes/*.json 文件储存与加载，支持标准协议校验、序列化与动态扩展", async () => {
-  const themeModuleSource = await readFile(new URL("../../assets/harness/features/appearance/theme.js", import.meta.url), "utf8");
-  assert.doesNotMatch(themeModuleSource, /"VS Code Plus"|#16a34a|#1a1c1f/, "theme.js 不得继续硬编码各套正式主题配色");
+  // 真实导入干净的 theme.js 实例（未加载 JSON 清单前），验证不得硬编码正式主题名称或配色
+  await withHarnessMocks(
+    {
+      "diagnostics.js": { recordDiagnostic: noop },
+      "platform.js": { isAndroidContainer: () => false },
+    },
+    async loader => {
+      const freshThemeMod = await loader.importModule("features/appearance/theme.js");
+      freshThemeMod.resetAppearanceThemeRegistry();
+      assert.equal(freshThemeMod.builtinThemesLoaded, false);
+      const initialThemes = freshThemeMod.listAppearanceThemes();
+      assert.equal(initialThemes.some(item => item.label === "VS Code Plus" || item.id === "vscode-plus"), false,
+        "未加载 themes/*.json 前 theme.js 不得硬编码 VS Code Plus 等正式主题");
+      const fallbackJson = JSON.stringify(freshThemeMod.fallbackThemePalette);
+      assert.doesNotMatch(fallbackJson, /#16a34a|#1a1c1f/i, "紧急回退色板不得硬编码各套正式 JSON 主题配色");
+    },
+    { globals: { localStorage: createMemoryStorage(), matchMedia: () => ({ matches: false }) } }
+  );
 
   // 1) 真实磁盘上的 index.json 与 3 套主题 JSON 文件须通过标准协议校验且数值与产品约定一致
   const themesDir = new URL("../../assets/harness/themes/", import.meta.url);

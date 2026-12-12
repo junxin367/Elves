@@ -3,11 +3,6 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { withHarnessMocks } from "./harness-esm-loader.mjs";
 
-const lifecycleSource = await readFile(new URL("../assets/harness/features/session/lifecycle.js", import.meta.url), "utf8");
-const pageLifecycleSource = await readFile(new URL("../assets/harness/features/session/page-lifecycle.js", import.meta.url), "utf8");
-const sessionComposerSource = await readFile(new URL("../assets/harness/features/composer/session-composer.js", import.meta.url), "utf8");
-const composerViewModelSource = await readFile(new URL("../assets/harness/features/composer/composer-view-model.js", import.meta.url), "utf8");
-const composerEditorBindingsSource = await readFile(new URL("../assets/harness/features/composer/composer-editor-bindings.js", import.meta.url), "utf8");
 const mainActivitySource = await readFile(
   new URL("../apps/elves-android/app/src/main/java/com/junxin367/elves/MainActivity.java", import.meta.url),
   "utf8"
@@ -837,24 +832,418 @@ test("软重连宽限态：已在线遇短波动保持 connected=true、顶栏�
   );
 });
 
-test("硬离线时编辑框保持可编辑草稿不踢焦，仅禁用联机发送并提示明确原因", () => {
-  // 直接核对 session-composer / composer-view-model / composer-editor-bindings 源码中的业务只读与离线分离约束，确保未将 !connected 混入编辑框 disabled / 只读文案
-  assert.match(sessionComposerSource, /const isPromptReadOnly = \(\) => \{/);
-  assert.match(sessionComposerSource, /const isReadOnly = \(\) => !isPaneConnected\(\) \|\| isPromptReadOnly\(\);/);
-  assert.match(composerEditorBindingsSource, /isReadOnly: \(\) => isPromptReadOnly\(\),/);
-  assert.match(composerViewModelSource, /else if \(blockedBy === "offline"\) sendTitle = "连接中断，恢复连接后可发送";/);
-  assert.match(composerViewModelSource, /sendBtn\.title = snap\.sendTitle;/);
-  assert.match(composerViewModelSource, /: !\(typeof paneOnline === "boolean" \? paneOnline : getConnected\(\)\) \? "连接已中断，可继续编辑草稿，恢复连接后发送…"/);
-  assert.match(
-    composerViewModelSource,
-    /const keepReadOnlyTips = !ownedElsewhere && !expired && !closed;\s*const keepDraftFocus = !\(typeof promptReadOnly === "boolean" \? promptReadOnly : readOnly\);\s*const readOnlyOverlayOptions = \{[\s\S]*?keepContextUsage: keepReadOnlyTips,[\s\S]*?keepApprovalComposerFocus: keepDraftFocus,/
+test("硬离线时编辑框保持可编辑草稿不踢焦，仅禁用联机发送并提示明确原因", async () => {
+  const makeNode = (tag = "div") => {
+    const classes = new Set();
+    const attrs = new Map();
+    const listeners = new Map();
+    const node = {
+      tagName: String(tag).toUpperCase(),
+      value: "",
+      textContent: "",
+      title: "",
+      hidden: false,
+      disabled: false,
+      isConnected: true,
+      dataset: {},
+      style: { setProperty() {}, removeProperty() {} },
+      children: [],
+      classList: {
+        add: (...xs) => xs.forEach(x => x && classes.add(x)),
+        remove: (...xs) => xs.forEach(x => classes.delete(x)),
+        contains: x => classes.has(x),
+        toggle: (x, f) => { const on = f === undefined ? !classes.has(x) : Boolean(f); if (on) classes.add(x); else classes.delete(x); return on; },
+      },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+      removeAttribute(k) { attrs.delete(k); },
+      addEventListener(type, fn) { if (!listeners.has(type)) listeners.set(type, []); listeners.get(type).push(fn); },
+      removeEventListener(type, fn) { const arr = listeners.get(type); if (arr) { const i = arr.indexOf(fn); if (i >= 0) arr.splice(i, 1); } },
+      dispatch(type, evt = {}) { for (const fn of [...(listeners.get(type) || [])]) fn(evt); },
+      append(...xs) { this.children.push(...xs); },
+      replaceChildren(...xs) { this.children = [...xs]; },
+      closest: () => null,
+      contains: target => target === node,
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      focus() {},
+      blur() {},
+    };
+    return node;
+  };
+
+  // 1) 真实加载 composer-view-model.js：硬离线时 isPromptReadOnly=false、isReadOnly=true；
+  // 编辑框保持可编辑草稿与离线提示文案，sendBtn.title 为“连接中断，恢复连接后可发送”，并保留审批区焦点与上下文提示。
+  const overlayClosures = [];
+  await withHarnessMocks(
+    {
+      "ui/notice.js": { notice() {}, syncNoticeOwner() {} },
+      "features/composer/prompt-editor.js": {
+        promptPlainText: node => String(node?.value ?? ""),
+        syncPromptEmptyClasses() {},
+        resizeEditorInput() {},
+        focusPromptEditor: () => true,
+        focusPromptEnd() {},
+        promptSelection: () => ({ start: 0, end: 0 }),
+        setPromptSelection() {},
+        writePromptContent() {},
+        syncSelectedSkillsFromPrompt() {},
+        sameSkills: () => true,
+        skillIdentity: () => "",
+        skillNodeKey: () => "",
+        skillVisibleName: () => "",
+        composerPrompt: () => makeNode("div"),
+        serializeComposerPromptParts: () => ({ text: "" }),
+        requestPromptEndFocus() {},
+        syncRequestedPromptEndFocus() {},
+        effortLabels: {},
+        clampInlinePos: (_d, p) => p,
+        createFileMentionChipElement: () => makeNode("span"),
+        createInlineQuoteChipElement: () => makeNode("span"),
+        createSkillChipElement: () => makeNode("span"),
+        destroyProseMirrorPrompt() {},
+        getPromptPmView: () => null,
+        insertPmFileMentionAtCaret: () => null,
+        insertPmFileMentionAtRange: () => null,
+        insertPmGoalAtSlash: () => false,
+        insertPmInlineQuoteAtCaret: () => null,
+        insertPmInlineQuoteAtRange: () => null,
+        insertPmSkillAtSlash: () => null,
+        mountProseMirrorPrompt: (_node, cfg) => { capturedPromptConfig = cfg; return null; },
+        pastePmCodexSkills: () => false,
+        pastePmInlineMentions: () => false,
+        pmFileMentionNodeKey: () => "",
+        pmInlineQuoteNodeKey: () => "",
+        removePmInlineQuoteById: () => false,
+        resolvePmDocRange: () => null,
+        syncPmSkillMentions() {},
+        promptDomText: () => "",
+        promptHasContent: () => false,
+        promptSlashSnapshot: () => null,
+        skillToken: () => "",
+        promptTokenPlacements: () => [],
+        promptSkillPlacements: () => [],
+        promptFileMentionPlacements: () => [],
+        promptSlashSegmentStart: () => 0,
+        ensureScheduledPromptSpacing() {},
+        replacePromptRange() {},
+        invalidateEditorHeightCache() {},
+        resizeComposerInput() {},
+        serializePromptSelectionForClipboard: () => "",
+        blurPromptForApproval() {},
+        syncPromptTrailingBreak() {},
+        promptBoundaryOffset: () => 0,
+        resolvePromptSelectionRange: () => null,
+        promptTokensBeforeBoundary: () => new Set(),
+        forgetPromptCanonicalText() {},
+        restorePromptCanonicalContent() {},
+      },
+    },
+    async loader => {
+      const actionsMod = await loader.importModule("core/actions.js");
+      actionsMod.registerActions(Object.fromEntries(actionsMod.ACTION_NAMES.map(name => [name, async () => {}])));
+      const coreState = await loader.importModule("core/state.js");
+      coreState.setConnected(false);
+      coreState.setSession({ readOnly: false, device: { id: "d1", createdAtMs: 1 }, capabilities: {} });
+      const vmMod = await loader.importModule("features/composer/composer-view-model.js");
+
+      const prompt = makeNode("div");
+      const sendBtn = makeNode("button");
+      const form = makeNode("form");
+      const ctx = {
+        pane: { id: "main", primaryMain: true, visible: true, syncTabState() {}, isActiveThread: () => false, state: { turns: new Map(), lifecycle: { status: "ready" } } },
+        capabilities: { allowCreating: true, allowEdit: true, queuedEdit: true },
+        fixedThread: false,
+        refs: new Proxy({
+          composerArea: makeNode("div"),
+          composerDockStage: makeNode("div"),
+          form,
+          prompt,
+          sendBtn,
+          stopBtn: makeNode("button"),
+          addBtn: makeNode("button"),
+          optimizeBtn: makeNode("button"),
+          fastBtn: makeNode("button"),
+          modelBtn: makeNode("button"),
+          permissionsBtn: makeNode("button"),
+          contextInfoBtn: makeNode("button"),
+          claudeUsageBtn: makeNode("button"),
+          approvalArea: makeNode("div"),
+          pendingArea: makeNode("div"),
+          queueArea: makeNode("div"),
+          scheduledArea: makeNode("div"),
+          ownershipBanner: makeNode("div"),
+          ownershipText: makeNode("span"),
+          ownershipRetryBtn: makeNode("button"),
+          ownershipReleaseBtn: makeNode("button"),
+          projectSelect: makeNode("select"),
+          projectSelectSlot: makeNode("div"),
+          backendSelect: makeNode("select"),
+          backendSelectSlot: makeNode("div"),
+          quotesBar: makeNode("div"),
+          skillMenu: Object.assign(makeNode("div"), { hidden: true }),
+          fileMentionMenu: Object.assign(makeNode("div"), { hidden: true }),
+          modelMenu: Object.assign(makeNode("div"), { hidden: true }),
+          metricsNode: makeNode("div"),
+        }, { get(t, k) { if (!(k in t) && typeof k === "string") t[k] = makeNode("div"); return t[k]; } }),
+        elements: new Proxy({
+          draftLineBadge: makeNode("span"),
+          readonlyNote: makeNode("div"),
+          composerNotice: makeNode("div"),
+          sendModeBadge: makeNode("span"),
+        }, { get(t, k) { if (!(k in t) && typeof k === "string") t[k] = makeNode("div"); return t[k]; } }),
+        state: {
+          selectedSkills: [],
+          selectedFileMentions: [],
+          selectedInlineQuotes: [],
+          selectedQuotes: [],
+          selectedGoal: null,
+          selectedScheduledAt: null,
+          sending: false,
+          stopping: false,
+          compactingSubmit: false,
+        },
+        attachments: {
+          list: () => [],
+          snapshot: () => [],
+          hasAttachments: () => false,
+          localInputsPayload: () => [],
+          imagesPayload: () => [],
+          isConvertingStagedImages: () => false,
+          stagedImageConversionNote: () => "",
+          canInlineStagedImages: () => false,
+          isLoading: () => false,
+          hasPending: () => false,
+          setDisabled() {},
+          inlineStagedImages: async () => {},
+          render() {},
+          setReadOnly() {},
+        },
+        isDisposed: () => false,
+        isPaneConnected: () => false,
+        isPromptReadOnly: () => false,
+        isReadOnly: () => true,
+        activeEditingQueued: () => null,
+        effectiveModelId: () => "gpt-5",
+        effectiveEffort: () => "medium",
+        currentSendShortcutMode: () => "enter",
+        currentSessionSendMode: () => "queue",
+        getThreadId: () => "t-offline",
+        isCreating: () => false,
+        activeThread: () => ({ id: "t-offline", backend: "codex", status: { type: "idle" } }),
+        activePaneBackend: () => "codex",
+        activePaneInstanceId: () => "codex:local",
+        isMissing: () => false,
+        sendController: {
+          hasPendingReceipt: () => false,
+          isReceiptSending: () => false,
+          isFastWriting: () => false,
+          activeSubmissionForCurrent: () => null,
+          goalComposerReason: () => "",
+          syncOwnershipButtons() {},
+          updateOptimizationButton() {},
+          updateFastButton() {},
+          renderPendingArea() {},
+          renderOwnershipBanner() {},
+        },
+        menuController: {
+          closeOwnedOverlays: (reason, opts) => overlayClosures.push({ reason, opts }),
+          syncPaneSkillCatalog() {},
+          syncAddMenuOptions() {},
+          renderSkillMenu() {},
+          refitMenus() {},
+          syncModelButton() {},
+          syncPermissionsButton() {},
+          syncContextInfoButton() {},
+          syncClaudeUsageButton() {},
+        },
+        auxController: new Proxy({}, { get: () => () => {} }),
+        approvalFocus: { sync() {} },
+        getOwnerScope: () => "d1",
+        syncQuotesBar() {},
+        syncApprovalDockState() {},
+        tryTransferFocus() {},
+      };
+      const prepared = {
+        id: "t-offline",
+        creating: false,
+        t: { id: "t-offline", backend: "codex", status: { type: "idle" } },
+        closed: false,
+        expired: false,
+        ownedElsewhere: false,
+        bgTasks: false,
+        backend: "codex",
+        instanceId: "codex:local",
+        active: false,
+        activity: null,
+        activeSubmission: null,
+        paneOnline: false,
+        followEnd: false,
+      };
+      const snap = vmMod.deriveComposerSnapshot(ctx, prepared);
+      assert.equal(snap.readOnly, true);
+      assert.equal(snap.promptDisabled, false, "硬离线时业务编辑态应保持可编辑，不将断网混入 promptDisabled");
+      assert.equal(snap.sendTitle, "连接中断，恢复连接后可发送");
+      assert.equal(snap.promptPlaceholder, "连接已中断，可继续编辑草稿，恢复连接后发送…");
+      assert.equal(snap.readOnlyOverlayOptions.keepContextUsage, true, "离线只读时应保留上下文提示");
+      assert.equal(snap.readOnlyOverlayOptions.keepApprovalComposerFocus, true, "离线可写草稿时应保留审批输入区焦点，不踢焦");
+
+      const updater = vmMod.createComposerViewUpdater(ctx);
+      updater.updateSessionComposer();
+      assert.equal(sendBtn.title, "连接中断，恢复连接后可发送");
+      assert.equal(prompt.disabled, false, "硬离线时编辑框不得 disabled");
+      assert.ok(
+        overlayClosures.some(c => c.reason === "owner-readonly" && c.opts?.keepApprovalComposerFocus === true && c.opts?.keepContextUsage === true),
+        "离线时 closeOwnedOverlays 必须携带 keepApprovalComposerFocus 与 keepContextUsage"
+      );
+    },
+    {
+      globals: {
+        document: { hidden: false, documentElement: { style: {} }, createElement: makeNode, createTextNode: t => ({ textContent: String(t ?? "") }), querySelector: () => null, querySelectorAll: () => [], getElementById: () => null, head: makeNode("head"), addEventListener() {}, removeEventListener() {} },
+        window: { addEventListener() {}, removeEventListener() {}, dispatchEvent: () => true, matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }) },
+        matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+        location: { href: "http://127.0.0.1/", origin: "http://127.0.0.1", pathname: "/", search: "", hash: "" },
+        history: { state: {} },
+        localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+        sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+        navigator: { onLine: false, userAgent: "" },
+      },
+    }
   );
-  assert.match(
-    composerViewModelSource,
-    /if \(snap\.readOnly\) \{\s*menuController\.closeOwnedOverlays\("owner-readonly",\s*snap\.readOnlyOverlayOptions\);\s*\}/
+
+  // 2) 真实加载 composer-editor-bindings.js：验证硬离线时编辑框 isReadOnly 指向 isPromptReadOnly、右键粘贴放行纯文本路径、点击定时标签提示明确离线文案
+  const bindingNotices = [];
+  let capturedPromptConfig = null;
+  let schedulePickerCalls = 0;
+  await withHarnessMocks(
+    {
+      "ui/notice.js": { notice: (msg, err) => bindingNotices.push({ msg, err }), syncNoticeOwner() {} },
+      "ui/text-context-menu.js": { installTextContextMenu: () => () => {} },
+      "features/composer/prompt-edit-history.js": {
+        configurePromptEditor: (_node, cfg) => { capturedPromptConfig = cfg?.pmHooks || null; },
+      },
+      "features/composer/prompt-editor.js": {
+        composerPrompt: (_node, cfg) => { capturedPromptConfig = cfg; return { dispose() {} }; },
+        focusPromptEditor: () => true,
+        promptPlainText: node => String(node?.value ?? ""),
+        promptSelection: () => ({ start: 0, end: 0 }),
+        setPromptSelection() {},
+        replacePromptRange() {},
+        resolvePromptSelectionRange: () => null,
+        serializePromptSelectionForClipboard: () => null,
+        skillIdentity: () => "",
+        syncSelectedSkillsFromPrompt() {},
+        writePromptContent() {},
+        sameSkills: () => true,
+        skillNodeKey: () => "",
+        skillVisibleName: () => "",
+        resizeEditorInput() {},
+        serializeComposerPromptParts: () => ({ text: "" }),
+        focusPromptEnd() {},
+        requestPromptEndFocus() {},
+        syncRequestedPromptEndFocus() {},
+        effortLabels: {},
+        clampInlinePos: (_d, p) => p,
+        createFileMentionChipElement: () => makeNode("span"),
+        createInlineQuoteChipElement: () => makeNode("span"),
+        createSkillChipElement: () => makeNode("span"),
+        destroyProseMirrorPrompt() {},
+        getPromptPmView: () => null,
+        insertPmFileMentionAtCaret: () => null,
+        insertPmFileMentionAtRange: () => null,
+        insertPmGoalAtSlash: () => false,
+        insertPmInlineQuoteAtCaret: () => null,
+        insertPmInlineQuoteAtRange: () => null,
+        insertPmSkillAtSlash: () => null,
+        mountProseMirrorPrompt: (_node, cfg) => { capturedPromptConfig = cfg; return null; },
+        pastePmCodexSkills: () => false,
+        pastePmInlineMentions: () => false,
+        pmFileMentionNodeKey: () => "",
+        pmInlineQuoteNodeKey: () => "",
+        removePmInlineQuoteById: () => false,
+        resolvePmDocRange: () => null,
+        syncPmSkillMentions() {},
+        promptDomText: () => "",
+        promptHasContent: () => false,
+        promptSlashSnapshot: () => null,
+        syncPromptEmptyClasses() {},
+        skillToken: () => "",
+        promptTokenPlacements: () => [],
+        promptSkillPlacements: () => [],
+        promptFileMentionPlacements: () => [],
+        promptSlashSegmentStart: () => 0,
+        ensureScheduledPromptSpacing() {},
+        invalidateEditorHeightCache() {},
+        resizeComposerInput() {},
+        blurPromptForApproval() {},
+        syncPromptTrailingBreak() {},
+        promptBoundaryOffset: () => 0,
+        promptTokensBeforeBoundary: () => new Set(),
+        forgetPromptCanonicalText() {},
+        restorePromptCanonicalContent() {},
+      },
+    },
+    async loader => {
+      const bindMod = await loader.importModule("features/composer/composer-editor-bindings.js");
+      const prompt = makeNode("div");
+      const form = makeNode("form");
+      const lifecycleAbort = new AbortController();
+      let paneConnected = false;
+      let promptReadOnly = false;
+      bindMod.bindComposerEditor({
+        pane: { id: "main", primaryMain: true, bindingEpoch: 1, visible: true },
+        capabilities: { allowEdit: true, queuedEdit: true },
+        refs: { form, prompt, sendBtn: makeNode("button") },
+        state: { selectedSkills: [], selectedFileMentions: [], selectedInlineQuotes: [], selectedGoal: null, selectedScheduledAt: null },
+        attachments: { list: () => [], pasteFromContextMenu: async () => ({ handled: true }) },
+        lifecycleAbort,
+        isDisposed: () => false,
+        isPaneConnected: () => paneConnected,
+        isPromptReadOnly: () => promptReadOnly,
+        isReadOnly: () => !paneConnected || promptReadOnly,
+        getOwnerScope: () => "d1",
+        getDraftKey: () => "t-offline",
+        getThreadId: () => "t-offline",
+        isCreating: () => false,
+        activeEditingQueued: () => null,
+        activePaneBackend: () => "codex",
+        currentSendShortcutMode: () => "enter",
+        sendController: { rememberDraft() {}, submit: async () => {} },
+        menuController: { updateSkillMenu() {}, updateFileMentionMenu() {}, handleKeydown: () => false, closeOwnedOverlays() {} },
+        auxController: { openSchedulePicker: () => { schedulePickerCalls += 1; } },
+        approvalFocus: { notifyEditing() {} },
+        updateSessionComposer() {},
+      });
+      assert.equal(capturedPromptConfig.isReadOnly(), false, "硬离线但非业务只读时 composerPrompt.isReadOnly() 应返回 false");
+      promptReadOnly = true;
+      assert.equal(capturedPromptConfig.isReadOnly(), true, "业务只读时 composerPrompt.isReadOnly() 应返回 true");
+      promptReadOnly = false;
+      const pasteRes = await prompt.handleContextMenuPaste({});
+      assert.deepEqual(pasteRes, { handled: false }, "硬离线时右键粘贴应返回 { handled: false } 交还原生纯文本剪贴板路径");
+      prompt.dispatch("click", {
+        target: { closest: sel => (sel === ".inline-scheduled" ? {} : null) },
+        clientX: 0,
+        clientY: 0,
+      });
+      assert.equal(schedulePickerCalls, 0, "硬离线时点击定时标签不得打开定时选择器");
+      assert.ok(
+        bindingNotices.some(n => n.msg === "连接已中断，恢复连接后可修改定时发送" && n.err === true),
+        "硬离线时点击定时标签须提示明确离线原因"
+      );
+      lifecycleAbort.abort();
+    },
+    {
+      globals: {
+        document: { hidden: false, documentElement: { style: {} }, createElement: makeNode, createTextNode: t => ({ textContent: String(t ?? "") }), querySelector: () => null, querySelectorAll: () => [], getElementById: () => null, head: makeNode("head"), addEventListener() {}, removeEventListener() {} },
+        window: { addEventListener() {}, removeEventListener() {}, dispatchEvent: () => true, getSelection: () => ({ isCollapsed: true }) },
+        location: { href: "http://127.0.0.1/", origin: "http://127.0.0.1", pathname: "/", search: "", hash: "" },
+        history: { state: {} },
+        localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+        sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+        navigator: { onLine: false, userAgent: "" },
+      },
+    }
   );
-  assert.match(composerEditorBindingsSource, /if \(!isPaneConnected\(\)\) return \{ handled: false \};/);
-  assert.match(composerEditorBindingsSource, /连接已中断，恢复连接后可修改定时发送/);
 });
 
 test("第 1 轮回归：Read-Over-WS 收到无关帧后自重挂 5s 探活、watch send 抛错不双 fail、原生显式断网不被滞后 onLine 反转、同 epoch reset 清连续游标", async () => {
@@ -1902,9 +2291,119 @@ test("终审 7 项回归：宽限尾段恢复不反杀、硬离线首探失败�
   });
 });
 
-test("page-lifecycle.js 与 Android 原生层接入统一网络切换感知、去重与无自旋并发约束", () => {
-  assert.match(pageLifecycleSource, /browserConn\?\.addEventListener\?\.\("change"/);
-  assert.match(pageLifecycleSource, /globalThis\.window\?\.addEventListener\?\.\("elves-network-changed"/);
+test("page-lifecycle.js 与 Android 原生层接入统一网络切换感知、去重与无自旋并发约束", async () => {
+  // 1) 真实加载 page-lifecycle.js：验证 navigator.connection change 与 window elves-network-changed 事件监听与触发
+  await withConnectionHarness({ loadPageLifecycle: true }, async h => {
+    const connListeners = new Map();
+    h.navigator.connection = {
+      type: "wifi",
+      effectiveType: "4g",
+      addEventListener(type, fn) {
+        if (!connListeners.has(type)) connListeners.set(type, new Set());
+        connListeners.get(type).add(fn);
+      },
+      removeEventListener(type, fn) { connListeners.get(type)?.delete(fn); },
+    };
+    let probeCalls = 0;
+    h.setApi(async path => {
+      if (path === "/api/session") {
+        probeCalls += 1;
+        return { device: { id: "dev-1", createdAtMs: 1 }, serviceConnected: true };
+      }
+      return { ok: true };
+    });
+    h.pageLifecycle.installPageLifecycle();
+    assert.ok(connListeners.get("change")?.size >= 1, "page-lifecycle.js 须监听 navigator.connection change 事件");
+    assert.ok(h.winListeners.get("elves-network-changed")?.size >= 1, "page-lifecycle.js 须监听 window elves-network-changed 事件");
+
+    // 触发网络类型切换与原生 elves-network-changed 事件均能驱动连接探测
+    h.connection.beginConnectionGrace();
+    h.navigator.connection.type = "cellular";
+    for (const cb of connListeners.get("change")) cb();
+    await h.clock.advance(400);
+    assert.ok(probeCalls >= 1, "navigator.connection change 应触发连接恢复探测");
+    const callsBeforeNative = probeCalls;
+    await h.clock.advance(500);
+    for (const cb of h.winListeners.get("elves-network-changed")) cb({ detail: { connected: true, handle: 42 } });
+    await h.clock.advance(400);
+    assert.ok(probeCalls > callsBeforeNative, "window elves-network-changed 应触发连接恢复探测");
+  });
+
+  // 2) 真实加载 lifecycle.js：验证快速恢复探活按 [800, 1600, 2600] ms 步进，且滞留 >= 400ms 的同 scope 探测可被 route-change 替换
+  await withConnectionHarness({ loadLifecycle: true }, async h => {
+    const probeTimes = [];
+    const pendingResolvers = [];
+    let holdRequests = false;
+    h.setApi(async path => {
+      if (path === "/api/session") {
+        probeTimes.push(h.clock.now);
+        if (holdRequests) {
+          return new Promise(resolve => pendingResolvers.push(resolve));
+        }
+        throw new Error("network down");
+      }
+      return { ok: true };
+    });
+    h.connection.beginConnectionGrace();
+    const t0 = h.clock.now;
+    h.lifecycle.scheduleFastRecoveryProbe({ reason: "route-change", reset: true });
+    await h.clock.advance(799);
+    assert.equal(probeTimes.length, 0, "800ms 前不得提前触发首轮快速探活");
+    await h.clock.advance(1);
+    assert.equal(probeTimes.length, 1);
+    assert.equal(probeTimes[0] - t0, 800, "首轮快速探活延迟应为 800ms");
+    await h.clock.advance(1599);
+    assert.equal(probeTimes.length, 1);
+    await h.clock.advance(1);
+    assert.equal(probeTimes.length, 2);
+    assert.equal(probeTimes[1] - probeTimes[0], 1600, "第二轮快速探活延迟应为 1600ms");
+    await h.clock.advance(2599);
+    assert.equal(probeTimes.length, 2);
+    await h.clock.advance(1);
+    assert.equal(probeTimes.length, 3);
+    assert.equal(probeTimes[2] - probeTimes[1], 2600, "第三轮快速探活延迟应为 2600ms");
+    assert.equal(h.connState.connectionFastProbeTimer, null, "三轮快速探活结束后快探定时器应归空");
+    h.lifecycle.scheduleFastRecoveryProbe({ reason: "route-change" });
+    assert.equal(h.connState.connectionFastProbeTimer, null, "已走完 [800, 1600, 2600] 全部步进后不再安排第 4 轮自动快探");
+  });
+
+  // 2b) 滞留替换：400ms 内合并为同一请求，>=400ms 后 route-change 主动替换过期探活，>=1000ms 发起新的 /api/session
+  await withConnectionHarness({ loadLifecycle: true }, async h => {
+    const probeTimes = [];
+    const pendingResolvers = [];
+    h.setApi(async (path, _body, _id, signal) => {
+      if (path === "/api/session") {
+        probeTimes.push(h.clock.now);
+        return new Promise((resolve, reject) => {
+          const onAbort = () => reject(Object.assign(new Error("aborted"), { name: "AbortError" }));
+          if (signal?.aborted) { onAbort(); return; }
+          signal?.addEventListener?.("abort", onAbort, { once: true });
+          pendingResolvers.push(resolve);
+        });
+      }
+      return { ok: true };
+    });
+    const p1 = h.lifecycle.probeConnectionRecovery({ quiet: true, reason: "online" });
+    await h.clock.advance(200);
+    const pMerged = h.lifecycle.probeConnectionRecovery({ quiet: true, reason: "route-change" });
+    assert.equal(pMerged, p1, "400ms 内的并发触发应合并为同一探测 Promise");
+    assert.equal(probeTimes.length, 1);
+    await h.clock.advance(250); // 累计 450ms >= 400ms
+    const pReplaced = h.lifecycle.probeConnectionRecovery({ quiet: true, reason: "route-change" });
+    await h.clock.flushMicrotasks();
+    assert.notEqual(pReplaced, p1, "滞留 >=400ms 的过期探测须被 route-change 替换");
+    await h.clock.advance(700); // 累计 1150ms >= 1000ms，退役旧在途 /api/session 并发起新探测
+    const pReplacedFresh = h.lifecycle.probeConnectionRecovery({ quiet: true, reason: "route-change" });
+    await h.clock.flushMicrotasks();
+    assert.notEqual(pReplacedFresh, pReplaced);
+    assert.equal(probeTimes.length, 2, "超过 1000ms 滞留后替换过期探测须发起新的 /api/session 请求");
+    while (pendingResolvers.length) {
+      pendingResolvers.shift()({ device: { id: "dev-1", createdAtMs: 1 }, serviceConnected: true });
+    }
+    await Promise.allSettled([p1, pReplaced, pReplacedFresh]);
+  });
+
+  // 3) Android 原生 Java 源码约束（非 assets/harness JS）
   assert.match(mainActivitySource, /registerDefaultNetworkCallback/);
   assert.match(mainActivitySource, /elves-network-changed/);
   assert.match(mainActivitySource, /NotificationService\.onNetworkChanged\(snapshot\.connected \? snapshot\.handle : -1L\)/);
@@ -1917,8 +2416,6 @@ test("page-lifecycle.js 与 Android 原生层接入统一网络切换感知、�
   assert.match(notificationStreamClientSource, /private int networkResetEpoch;/);
   assert.match(notificationStreamClientSource, /private volatile long nextDiscoveryAt;/);
   assert.doesNotMatch(notificationStreamClientSource, /networkResetRequested/);
-  assert.match(lifecycleSource, /FAST_RECOVERY_PROBE_DELAYS = \[800, 1600, 2600\]/);
-  assert.match(lifecycleSource, /shouldReplaceStale = connectionRecoveryRequest\?\.scope === scope/);
 });
 
 test("SharedWorker 僵死时不被周期性 noteNetworkChange(resume-open) 饿死降级，且后台隐藏仅顺延暂停时长", async () => {

@@ -301,6 +301,11 @@ function createMiniDomElement(tag = "div", className = "", text = "") {
     },
     append(...items) {
       for (const item of items) {
+        if (!item) continue;
+        if (item.tagName === "FRAGMENT") {
+          this.append(...item.children);
+          continue;
+        }
         if (item && typeof item === "object") item.parentNode = this;
         this.children.push(item);
       }
@@ -309,8 +314,24 @@ function createMiniDomElement(tag = "div", className = "", text = "") {
       for (const item of items) if (item && typeof item === "object") item.parentNode = this;
       this.children.unshift(...items);
     },
-    before() {},
-    after() {},
+    before(...items) {
+      if (!this.parentNode) return;
+      const idx = this.parentNode.children.indexOf(this);
+      if (idx < 0) return;
+      for (const item of items) {
+        if (item && typeof item === "object") item.parentNode = this.parentNode;
+      }
+      this.parentNode.children.splice(idx, 0, ...items);
+    },
+    after(...items) {
+      if (!this.parentNode) return;
+      const idx = this.parentNode.children.indexOf(this);
+      if (idx < 0) return;
+      for (const item of items) {
+        if (item && typeof item === "object") item.parentNode = this.parentNode;
+      }
+      this.parentNode.children.splice(idx + 1, 0, ...items);
+    },
     replaceChildren(...items) {
       this._text = "";
       this.children = [];
@@ -320,8 +341,25 @@ function createMiniDomElement(tag = "div", className = "", text = "") {
     focus() {},
     blur() {},
     closest() { return null; },
-    querySelector() { return null; },
-    querySelectorAll() { return []; },
+    querySelector(sel) { return this.querySelectorAll(sel)[0] || null; },
+    querySelectorAll(sel) {
+      const selectors = String(sel || "").split(",").map(s => s.trim()).filter(Boolean);
+      const match = el => selectors.some(s => {
+        if (!el || typeof el !== "object") return false;
+        if (s.startsWith(".")) return Boolean(el.classList?.contains(s.slice(1)));
+        if (s.startsWith("#")) return el.id === s.slice(1);
+        return el.tagName === s.toUpperCase();
+      });
+      const out = [];
+      const walk = n => {
+        for (const c of n.children || []) {
+          if (match(c)) out.push(c);
+          walk(c);
+        }
+      };
+      walk(this);
+      return out;
+    },
     contains(target) { return target === this || this.children.includes(target); },
     getBoundingClientRect() { return { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 }; },
     setRangeText(replacement, start = 0, end = this.value.length) {
@@ -391,6 +429,8 @@ async function withSessionComposerHarness({
     activeElement: null,
     createElement: tag => createMiniDomElement(tag),
     createTextNode: txt => ({ nodeType: 3, textContent: String(txt ?? "") }),
+    createDocumentFragment: () => createMiniDomElement("fragment"),
+    getElementById: () => null,
     addEventListener() {},
     removeEventListener() {},
     querySelector: () => null,
@@ -444,7 +484,10 @@ async function withSessionComposerHarness({
       "platform.js": { isAndroidContainer: () => false },
       "session-files.js": { createWorkspaceBranch: async () => {} },
       "core/actions.js": { loadModels: async () => {} },
-      "core/overlay-coordinator.js": { registerOverlay: () => () => {} },
+      "core/overlay-coordinator.js": {
+        ...(await import("../assets/harness/core/overlay-coordinator.js")),
+        registerOverlay: () => () => {},
+      },
       "core/pane-registry.js": {
         canMainPaneTakeFocus: () => false,
         canPaneTakeFocus: () => false,
@@ -932,10 +975,20 @@ test("[OPT-011 单元测试] queueMessageDisplayPrompt 还原技能芯片 & anti
 });
 
 test("[OPT-011 布局契约] 方案 B：图片/文件附件在引用胶囊上方，去除内部分隔线", async () => {
-  const composerDomSrc = await readFile(path.join(assetRoot, "features/composer/composer-dom.js"), "utf8");
+  // 真实执行 features/composer/composer-dom.js（经 createSessionComposer 挂载），验证附件容器、引用栏与附件提示行的 DOM 顺序
+  await withSessionComposerHarness({}, h => {
+    const quotesBar = h.composer.refs.quotesBar;
+    const attachmentsRoot = h.composer.refs.attachmentsRoot;
+    const attachmentNote = h.composer.refs.attachmentNote;
+    assert.ok(quotesBar && attachmentsRoot && attachmentNote, "必须同时挂载 attachmentsRoot、quotesBar 与 attachmentNote");
+    const siblings = quotesBar.parentNode?.children || [];
+    const attIdx = siblings.indexOf(attachmentsRoot);
+    const quoteIdx = siblings.indexOf(quotesBar);
+    const noteIdx = siblings.indexOf(attachmentNote);
+    assert.ok(attIdx >= 0 && quoteIdx > attIdx, "图片/文件附件容器必须位于引用胶囊栏上方");
+    assert.ok(noteIdx > quoteIdx, "附件提示行应位于引用胶囊栏下方与正文上方");
+  });
   const css = loadHarnessCss();
-  assert.match(composerDomSrc, /if\s*\(attachments\.root\)\s*quotesBar\.before\(attachments\.root\);/, "图片/文件附件容器必须位于引用胶囊栏上方");
-  assert.match(composerDomSrc, /quotesBar\.after\(attachmentNote\);/, "附件提示行应位于引用胶囊栏下方与正文上方");
   const barDecls = css.getDeclarations(".composer-context-bar", { media: null });
   assert.equal(barDecls.get("padding"), "0", "引用胶囊栏应按方案 B 设为 padding:0");
   assert.equal(barDecls.get("margin"), "0 0 8px", "引用胶囊栏应按方案 B 保持 8px 下留白");
@@ -943,24 +996,22 @@ test("[OPT-011 布局契约] 方案 B：图片/文件附件在引用胶囊上方
 });
 
 test("[OPT-011 第 2 轮回归] 队列编辑前导空白+Skill+/goal、统一 /gooal 口径、引用冲突优先展示与 handlePromptKeydown 快捷键分工", async () => {
-  const [sendCtrlSrc, queuedEditSrc] = await Promise.all([
-    readFile(path.join(assetRoot, "features/composer/session-send-controller.js"), "utf8"),
-    readFile(path.join(assetRoot, "features/queue/queued-edit.js"), "utf8"),
-  ]);
-
   const sampleQuote = [{ id: "q1", kind: "message", text: "参考上下文" }];
 
   // 1) 用户要求（2026-12-09）：排队消息取回后即为普通草稿，发送统一走普通发送路径；
-  //    经原生 ESM 加载真实 queued-edit.js 与 prompt-editor.js 验证 mergeOrdinaryDrafts、submitQueuedMessageEdit 与 restoreUnfinishedQueuedMessageEdit。
+  //    经原生 ESM 加载真实 queued-edit.js 与 prompt-editor.js 验证 mergeOrdinaryDrafts、submitQueuedMessageEdit、restoreUnfinishedQueuedMessageEdit 与目标+引用合并预检拦截。
+  const queuedEditNotices = [];
+  let queuedEditMutateCalls = 0;
+  let currentDraftSnapshot = { text: "", skills: [], fileMentions: [], inlineQuotes: [], attachments: [], quotes: [], goalMode: null };
   await withHarnessMocks(
     {
       "attachments.js": { attachmentsFromQueuedMessage: () => [] },
       "local-inputs.js": { isLocalInput: entry => entry?.kind === "file" || entry?.kind === "folder" },
       "platform.js": { isAndroidContainer: () => false },
       "ui/clipboard.js": { serializeRichSkillSelection: () => "" },
-      "ui/notice.js": { notice: () => {} },
+      "ui/notice.js": { notice: (msg, err) => { queuedEditNotices.push({ msg, err: !!err }); } },
       "ui/popup.js": { closePopup: () => {} },
-      "core/actions.js": { closeComposerMenus: () => {}, mutate: async fn => fn(), updateComposer: () => {} },
+      "core/actions.js": { closeComposerMenus: () => {}, mutate: async () => { queuedEditMutateCalls += 1; return { ok: true }; }, updateComposer: () => {} },
       "core/pane-registry.js": {
         canMainPaneTakeFocus: () => false,
         conversationPaneFromNode: () => null,
@@ -971,9 +1022,9 @@ test("[OPT-011 第 2 轮回归] 队列编辑前导空白+Skill+/goal、统一 /g
         getMainPaneComposer: () => null,
         getMainPaneRef: () => null,
         readMainComposerState: () => ({}),
-        readMainSessionState: () => ({}),
+        readMainSessionState: () => ({ selectedId: "t1", creating: false, thread: { id: "t1", backend: "codex", queuedMessages: [] } }),
       },
-      "core/state.js": { getBusy: () => false, getConnected: () => true, getPageLeaving: () => false, session: null, getStopping: () => false },
+      "core/state.js": { getBusy: () => false, getConnected: () => true, getPageLeaving: () => false, session: { device: { id: "d1", createdAtMs: 1 }, capabilities: {} }, getStopping: () => false },
       "features/main-navigation.js": { isElvesClient: () => false },
       "features/approval-deck.js": { expandComposerForApprovalEditing: () => {} },
       "features/composer/prosemirror-prompt.js": MOCK_PROSEMIRROR_PROMPT,
@@ -981,22 +1032,30 @@ test("[OPT-011 第 2 轮回归] 队列编辑前导空白+Skill+/goal、统一 /g
       "features/goal/state.js": { setSelectedGoal: () => {} },
       "features/composer/scheduled-state.js": { setSelectedScheduledAt: () => {} },
       "features/conversation/receipt-context.js": {
-        beginReceiptActivity: () => {},
-        captureReceiptOwner: () => null,
+        beginReceiptActivity: () => () => {},
+        captureReceiptOwner: () => ({}),
         receiptActivityForThread: () => null,
       },
       "features/conversation/receipt-registry.js": { receiptForPayload: () => null },
       "features/composer/draft-restore.js": { restoreDraft: () => {} },
-      "features/composer/input-content.js": { queuedMessageInputDraft: () => ({}) },
+      "features/composer/input-content.js": {
+        queuedMessageInputDraft: msg => ({
+          text: msg?.text || "",
+          skills: msg?.skills || [],
+          fileMentions: msg?.fileMentions || [],
+          inlineQuotes: msg?.inlineQuotes || [],
+          quotes: msg?.quotes || [],
+        }),
+      },
       "features/composer/drafts.js": {
-        inputDraftEmpty: draft => !draft?.text && !(draft?.skills?.length) && !(draft?.attachments?.length) && !(draft?.quotes?.length),
+        inputDraftEmpty: draft => !draft?.text && !(draft?.skills?.length) && !(draft?.attachments?.length) && !(draft?.quotes?.length) && !draft?.goalMode,
         normalizeQueueInsertBeforeIds: x => x,
         persistQueuedEditDraft: async () => {},
         persistQueuedEdits: () => {},
         recoveryGeneration: 1,
-        snapshotDraft: () => ({}),
+        snapshotDraft: () => currentDraftSnapshot,
         storeDraft: () => {},
-        storedDraft: () => ({}),
+        storedDraft: () => currentDraftSnapshot,
       },
       "features/composer/options-state.js": { setSelectedEffort: () => {}, setSelectedModel: () => {} },
       "features/composer/prompt-optimization-state.js": {
@@ -1011,7 +1070,7 @@ test("[OPT-011 第 2 轮回归] 队列编辑前导空白+Skill+/goal、统一 /g
         editingQueuedPanesForEdit: () => [],
         getPaneEditingQueuedMessage: () => null,
         hasQueuedActionBusyForThread: () => false,
-        queuedActionBusy: () => false,
+        queuedActionBusy: new Set(),
         queuedEditById: () => null,
         queuedEdits: new Map(),
         setEditingQueuedMessage: () => {},
@@ -1036,6 +1095,7 @@ test("[OPT-011 第 2 轮回归] 队列编辑前导空白+Skill+/goal、统一 /g
 
       assert.equal(await queuedEdit.submitQueuedMessageEdit(), false, "已取消受限排队编辑态，发送统一走普通发送路径");
       assert.equal(queuedEdit.restoreUnfinishedQueuedMessageEdit(), false, "不再跨端自动拉回服务端未提交排队编辑事务");
+      assert.equal("hasLeadingSkillBeforeGoal" in queuedEdit, false, "queued-edit.js 不再保留脆弱的 _offset === 0 判定");
 
       const mergedWithLeadingSpace = queuedEdit.mergeOrdinaryDrafts(
         { text: "", skills: [], fileMentions: [], inlineQuotes: [], attachments: [], quotes: [], goalMode: null },
@@ -1051,11 +1111,19 @@ test("[OPT-011 第 2 轮回归] 队列编辑前导空白+Skill+/goal、统一 /g
         "取回为普通草稿后「前导空白 + Skill 芯片 + /goal + 引用」序列化结果保持一致"
       );
       assert.equal(mergedWithLeadingSpace.quotes.length, 1);
-      assert.match(
-        queuedEditSrc,
-        /base\.goalMode && \(mergedQuotes\.length > 0 \|\| incomingMeta\.inlineQuoteCount > 0\)/,
-        "目标模式普通草稿合并含引用的排队消息前必须预检拦截"
-      );
+
+      // 目标模式普通草稿合并含引用的排队消息前必须预检拦截，绝不调用 mutate 移除队列项
+      currentDraftSnapshot = {
+        text: "制定发布计划", skills: [], fileMentions: [], inlineQuotes: [], attachments: [], quotes: [], goalMode: "goal-1",
+      };
+      queuedEditNotices.length = 0;
+      queuedEditMutateCalls = 0;
+      const blocked = await queuedEdit.beginQueuedMessageEdit("t1", {
+        id: "q-with-quote", text: "含引用排队项", quotes: sampleQuote,
+      });
+      assert.equal(blocked, false, "目标模式普通草稿合并含引用的排队消息前必须预检拦截");
+      assert.equal(queuedEditMutateCalls, 0, "预检拦截时绝不得调用 mutate 删原队列项");
+      assert.match(queuedEditNotices.at(-1)?.msg || "", /当前草稿已开启目标模式，不支持合并带引用的排队消息/);
     }
   );
 
@@ -1152,11 +1220,153 @@ test("[OPT-011 第 2 轮回归] 队列编辑前导空白+Skill+/goal、统一 /g
   });
   assert.match(brokenSkillComposer.quoteConflictReason, /目标模式暂不支持附带引用/, "失效 Skill 剥离后暴露 /goal 时按钮态必须同步拦截，杜绝按钮启用但提交拒发");
 
-  // 校验 session-send-controller.js 单源口径源码契约
-  assert.match(sendCtrlSrc, /resolveTypedGoalPrefix\(draft\.text,\s*\{\s*backend,\s*backendGoalReady:\s*goalAllowed,/);
-  assert.match(sendCtrlSrc, /if\s*\(\(goalMode && \(\(Array\.isArray\(draft\.quotes\) && draft\.quotes\.length\) \|\| \(Array\.isArray\(draft\.inlineQuotes\) && draft\.inlineQuotes\.length\)\)\)\s*\|\|\s*\(quotes\.length && isGoalPrompt\(finalPrompt\)\)\)/);
-  assert.doesNotMatch(sendCtrlSrc, /parseGoalPrefix/, "session-send-controller.js 不再保留与后端分裂的二次 parseGoalPrefix 校验");
-  assert.doesNotMatch(queuedEditSrc, /hasLeadingSkillBeforeGoal/, "queued-edit.js 不再保留脆弱的 _offset === 0 判定");
+  // 真实运行 session-send-controller.js（createSessionSendController）：校验统一 resolveTypedGoalPrefix 口径、/gooal 与 quotes/inlineQuotes 互斥拦截
+  {
+    const scNotices = [];
+    const scMutates = [];
+    let scDraftText = "";
+    let scSelectedGoal = null;
+    let scSelectedSkills = [];
+    let scQuotes = [];
+    let scInlineQuotes = [];
+    const scDoc = {
+      hidden: false,
+      head: createMiniDomElement("head"),
+      body: createMiniDomElement("body"),
+      documentElement: createMiniDomElement("html"),
+      activeElement: null,
+      createElement: tag => createMiniDomElement(tag),
+      createTextNode: txt => ({ nodeType: 3, textContent: String(txt ?? "") }),
+      getElementById: () => null,
+      addEventListener() {},
+      removeEventListener() {},
+      querySelector: () => null,
+      querySelectorAll: () => [],
+    };
+    const scWin = {
+      innerWidth: 1280, innerHeight: 800,
+      addEventListener() {}, removeEventListener() {}, dispatchEvent: () => true,
+      matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+    };
+    await withHarnessMocks(
+      {
+        "platform.js": { ...(await import("../assets/harness/platform.js")), isAndroidContainer: () => false },
+        "ui/notice.js": { notice: (msg, err) => { scNotices.push({ msg, err: !!err }); }, syncNoticeOwner() {} },
+        "ui/popup.js": { ...(await import("../assets/harness/ui/popup.js")), activePopup: null, closePopup() {} },
+        "core/pane-registry.js": {
+          ...(await import("../assets/harness/core/pane-registry.js")),
+          getMainConversationPane: () => null,
+          readMainSessionState: () => ({ selectedId: "t-send", creating: false, thread: { id: "t-send", backend: "codex" } }),
+        },
+        "features/composer/prosemirror-prompt.js": MOCK_PROSEMIRROR_PROMPT,
+      },
+      async loader => {
+        const actionsMod = await loader.importModule("core/actions.js");
+        actionsMod.registerActions({
+          ...Object.fromEntries(actionsMod.ACTION_NAMES.map(n => [n, async () => {}])),
+          mutate: async (action, payload) => {
+            scMutates.push({ action, payload });
+            return { ok: true, confirmed: true, threadId: "t-send" };
+          },
+        });
+        const stateMod = await loader.importModule("core/state.js");
+        stateMod.setSession({
+          device: { id: "d1", createdAtMs: 1 }, readOnly: false,
+          capabilities: { quotedReferences: true, sessionSendMode: true },
+        });
+        stateMod.setConnected(true);
+        const { createSessionSendController } = await loader.importModule("features/composer/session-send-controller.js");
+        const promptNode = createMiniDomElement("textarea");
+        const state = {
+          sending: false, stopping: false, compactingSubmit: false,
+          selectedModel: "gpt-5", selectedEffort: "", modelChoiceVersion: 0,
+          get selectedSkills() { return scSelectedSkills; }, set selectedSkills(v) { scSelectedSkills = v; },
+          selectedFileMentions: [],
+          get selectedInlineQuotes() { return scInlineQuotes; }, set selectedInlineQuotes(v) { scInlineQuotes = v; },
+          get quotedReferences() { return scQuotes; }, set quotedReferences(v) { scQuotes = v; },
+          get selectedGoal() { return scSelectedGoal; }, set selectedGoal(v) { scSelectedGoal = v; },
+          selectedScheduledAt: null,
+        };
+        const ctrl = createSessionSendController({
+          pane: {
+            id: "main", mode: "main", primaryMain: true, visible: true, bindingEpoch: 1,
+            state: { thread: { id: "t-send", backend: "codex", status: { type: "idle" } }, turns: new Map() },
+            isActiveThread: () => false,
+            reloadThread: async () => {},
+            scheduleMessages() {},
+          },
+          capabilities: { writable: true, fixedThread: false, allowGoal: true },
+          dom: {
+            prompt: promptNode, sendBtn: createMiniDomElement("button"), optimizeBtn: createMiniDomElement("button"),
+            fastBtn: createMiniDomElement("button"), permissionsBtn: null, projectSelect: null,
+            ownershipRetryBtn: createMiniDomElement("button"), ownershipReleaseBtn: createMiniDomElement("button"),
+          },
+          state,
+          attachments: {
+            hasPending: () => false, hasFailed: () => false, isLoading: () => false,
+            snapshot: () => [], imagesPayload: () => [], localInputsPayload: () => [],
+            isConvertingStagedImages: () => false, stagedImageConversionNote: () => "",
+            clear() {},
+          },
+          getThreadId: () => "t-send",
+          activeThread: () => ({ id: "t-send", backend: "codex", status: { type: "idle" } }),
+          isCreating: () => false,
+          isReadOnly: () => false,
+          isScopeValid: () => true,
+          isDisposed: () => false,
+          activePaneBackend: () => "codex",
+          activePaneInstanceId: () => "codex:local",
+          getOwnerScope: () => "scope-1",
+          getDraftKey: () => "t-send",
+          effectiveModelId: () => "gpt-5",
+          effectiveEffort: () => "",
+          canTakeFocus: () => false,
+          updateComposer() {},
+          renderPendingArea() {},
+          loadScheduledMessages: async () => {},
+        });
+
+        // (a) /gooal 容错前缀 + 引用：经 resolveTypedGoalPrefix 统一口径拦截，不发起 mutate
+        scNotices.length = 0; scMutates.length = 0;
+        scDraftText = "/gooal 完成验收"; promptNode.value = scDraftText;
+        scSelectedGoal = null; scSelectedSkills = []; scQuotes = sampleQuote; scInlineQuotes = [];
+        await ctrl.sendMessage();
+        assert.equal(scMutates.length, 0, "Codex /gooal + 引用提交前必须拦截");
+        assert.match(scNotices.at(-1)?.msg || "", /目标模式暂不支持附带引用/);
+
+        // (b) goalMode + 行内引用 inlineQuotes：同样必须拦截
+        scNotices.length = 0; scMutates.length = 0;
+        scDraftText = "正常目标描述"; promptNode.value = scDraftText;
+        scSelectedGoal = "goal-1"; scSelectedSkills = []; scQuotes = []; scInlineQuotes = [{ id: "iq-1", kind: "message", text: "行内摘录" }];
+        await ctrl.sendMessage();
+        assert.equal(scMutates.length, 0, "goalMode + inlineQuotes 提交前必须拦截");
+        assert.match(scNotices.at(-1)?.msg || "", /目标模式暂不支持附带引用/);
+
+        // (c) 前导空白 + 有效 Skill + /goal + 引用：不误判为目标模式，放行提交
+        scNotices.length = 0; scMutates.length = 0;
+        scDraftText = "  /goal 说明"; promptNode.value = scDraftText;
+        scSelectedGoal = null;
+        scSelectedSkills = [{ name: "fai-ops", path: "/repo/skills/fai-ops/SKILL.md", _offset: 2 }];
+        scQuotes = sampleQuote; scInlineQuotes = [];
+        await ctrl.sendMessage();
+        assert.equal(scMutates.length, 1, "前导空白 + 有效 Skill + /goal + 引用应由统一 resolveTypedGoalPrefix 放行");
+
+        ctrl.dispose();
+      },
+      {
+        globals: {
+          document: scDoc,
+          window: scWin,
+          CustomEvent: class { constructor(t, o) { this.type = t; this.detail = o?.detail; } },
+          matchMedia: scWin.matchMedia,
+          location: new URL("http://127.0.0.1:45222/"),
+          history: { state: null, pushState() {}, replaceState() {} },
+          localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+          sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+        },
+      }
+    );
+  }
 
   // 3) 真实 handlePromptKeydown（通过 createSessionComposer 注册的 pmHooks.onKeydown）：精确区分引用冲突、纯锁定态与前置校验提示态
   await withSessionComposerHarness({}, h => {
@@ -2720,7 +2930,6 @@ test("[OPT-011 真实无头 Chromium 端到端验收] 划词工具条、弹性�
 
 test("已发送消息气泡内引用胶囊与编辑区视觉/结构一致、桌面 200px/220px 且手机 140px、不展示来源角色描述", async () => {
   const css = loadHarnessCss();
-  const renderSrc = await readFile(path.join(repoRoot, "assets/harness/features/quotes/render.js"), "utf8");
   const barDecls = css.getDeclarations(".composer-context-bar", { media: null });
   assert.equal(barDecls.get("display"), "flex");
   assert.equal(barDecls.get("flex-wrap"), "nowrap");
@@ -2780,10 +2989,77 @@ test("已发送消息气泡内引用胶囊与编辑区视觉/结构一致、桌�
     false,
     "粗指针/移动端不得将 .message-quotes-bar max-width 覆写为 100%"
   );
-  assert.match(renderSrc, /function quoteDisplayLabel\(quote\)/);
-  assert.doesNotMatch(renderSrc, /quote-pill-sub/);
-  assert.doesNotMatch(renderSrc, /message-quote-preview/);
-  assert.doesNotMatch(renderSrc, /btn\.title = `\$\{labelText\}：\$\{preview\}`/);
+
+  // 真实运行 features/quotes/render.js：验证编辑区与已发送消息气泡引用不展示来源角色描述、无 .quote-pill-sub / .message-quote-preview、title 不拼接“来源：摘录”
+  const rDoc = {
+    hidden: false,
+    body: createMiniDomElement("body"),
+    documentElement: createMiniDomElement("html"),
+    activeElement: null,
+    createElement: tag => createMiniDomElement(tag),
+    createTextNode: txt => ({ nodeType: 3, textContent: String(txt ?? "") }),
+    createDocumentFragment: () => createMiniDomElement("fragment"),
+    getElementById: () => null,
+    addEventListener() {},
+    removeEventListener() {},
+    querySelector: () => null,
+    querySelectorAll: () => [],
+  };
+  await withHarnessMocks(
+    {
+      "ui/dom.js": {
+        $: () => null,
+        element: (tag, cls = "", txt = "") => createMiniDomElement(tag, cls, txt),
+        button: (tx, lb, cb, cls = "") => createMiniDomElement("button", cls, tx),
+      },
+      "ui/icons.js": { icon: name => createMiniDomElement("span", "ui-icon", name) },
+      "ui/motion.js": { canAnimateMotion: () => false, waitForMotionEnd: () => null },
+      "ui/notice.js": { notice() {}, syncNoticeOwner() {} },
+      "core/overlay-coordinator.js": {
+        ...(await import("../assets/harness/core/overlay-coordinator.js")),
+        registerOverlay: () => () => {},
+      },
+      "core/pane-registry.js": { ...(await import("../assets/harness/core/pane-registry.js")) },
+      "core/state.js": { getSidebar: () => null },
+      "features/shell-state.js": { sessionTools: null },
+      "features/messages/activity-state.js": { revealActivityItem() {} },
+    },
+    async loader => {
+      const renderMod = await loader.importModule("features/quotes/render.js");
+      const aiQuote = {
+        id: "q-ai-1", kind: "message", role: "assistant", label: "AI 回复",
+        text: "真实消息摘录内容", preview: "真实消息摘录内容",
+      };
+      const fileQuote = {
+        id: "q-file-1", kind: "workspaceFile", path: "src/app.js", lineStart: 12, lineEnd: 15,
+        text: "const x = 1;",
+      };
+
+      const composerBar = createMiniDomElement("div", "composer-context-bar");
+      renderMod.renderComposerQuotesBar(composerBar, [aiQuote, fileQuote], { onRemove() {}, onClearAll() {} });
+      assert.equal(composerBar.querySelectorAll(".quote-pill-sub").length, 0, "编辑区引用胶囊不得渲染 .quote-pill-sub");
+      const composerPills = composerBar.querySelectorAll(".quote-pill");
+      assert.equal(composerPills.length, 2);
+      assert.equal(composerPills[0].textContent.includes("AI 回复"), false, "无 path 消息引用不得展示来源角色描述“AI 回复”");
+      assert.equal(composerPills[0].textContent.includes("真实消息摘录内容"), true);
+
+      const singleMsgBar = renderMod.renderMessageQuotesBar({ quotedReferences: [aiQuote] });
+      assert.ok(singleMsgBar);
+      assert.equal(singleMsgBar.querySelectorAll(".message-quote-preview").length, 0, "已发送消息气泡引用不得渲染 .message-quote-preview");
+      const lineBtn = singleMsgBar.querySelector(".message-quote-line");
+      assert.ok(lineBtn);
+      assert.equal(lineBtn.textContent.includes("AI 回复"), false, "消息气泡引用不得展示来源角色描述");
+      assert.equal(lineBtn.textContent.includes("真实消息摘录内容"), true);
+      assert.notEqual(lineBtn.title, "AI 回复：真实消息摘录内容", "按钮 title 不得拼接“来源：摘录”");
+      assert.equal(lineBtn.title, "真实消息摘录内容");
+
+      const multiMsgBar = renderMod.renderMessageQuotesBar({ quotedReferences: [aiQuote, fileQuote] });
+      const chips = multiMsgBar.querySelectorAll(".message-quote-chip");
+      assert.equal(chips.length, 2);
+      assert.equal(chips[1].title, "src/app.js", "带路径引用 title 应展示完整路径");
+    },
+    { globals: { document: rDoc, window: { addEventListener() {}, removeEventListener() {} } } }
+  );
 });
 
 test("[OPT-011 真实无头 Chromium 焦点回归] 划词引用后先清旧选区再聚焦 ProseMirror，焦点与可见光标同步返回编辑区且立即可输入", async t => {

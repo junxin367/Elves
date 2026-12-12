@@ -1,15 +1,12 @@
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
-import path from "node:path";
 import test from "node:test";
 import { withHarnessMocks } from "./harness-esm-loader.mjs";
-
-const HARNESS_ROOT = path.resolve(import.meta.dirname, "../assets/harness");
 
 function makeElement(tag, className = "", text = "") {
   const el = {
     tag,
     tagName: String(tag || "").toUpperCase(),
+    ownerDocument: { createElement: makeElement },
     className,
     text,
     hidden: false,
@@ -25,8 +22,31 @@ function makeElement(tag, className = "", text = "") {
     setAttribute(key, value) { this.attrs[key] = value; },
     getAttribute(key) { return Object.prototype.hasOwnProperty.call(this.attrs, key) ? this.attrs[key] : null; },
     removeAttribute(key) { delete this.attrs[key]; },
-    append(...items) { this.children.push(...items); },
-    replaceChildren(...items) { this.text = ""; this.children = items; },
+    append(...items) {
+      for (const item of items) {
+        if (item && typeof item === "object") item.parentElement = el;
+        this.children.push(item);
+      }
+    },
+    insertBefore(item, ref) {
+      if (item && typeof item === "object") {
+        const oldIdx = this.children.indexOf(item);
+        if (oldIdx >= 0) this.children.splice(oldIdx, 1);
+        item.parentElement = el;
+      }
+      const idx = ref ? this.children.indexOf(ref) : -1;
+      if (idx >= 0) this.children.splice(idx, 0, item);
+      else this.children.push(item);
+      return item;
+    },
+    removeChild(item) {
+      const idx = this.children.indexOf(item);
+      if (idx >= 0) this.children.splice(idx, 1);
+      if (item && typeof item === "object") item.parentElement = null;
+      return item;
+    },
+    remove() { this.parentElement?.removeChild?.(el); },
+    replaceChildren(...items) { this.text = ""; this.children = []; this.append(...items); },
     get textContent() {
       return this.text + this.children.map(child => (typeof child === "string" ? child : child?.textContent || "")).join("");
     },
@@ -44,7 +64,8 @@ function makeElement(tag, className = "", text = "") {
       };
       visit(this);
       return result;
-    }
+    },
+    querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
   };
   return el;
 }
@@ -266,11 +287,71 @@ test("[P0-2 & P1-5] 异步问答同版本读取不复活已答问题，快照消
 });
 
 test("[P0-3 & P2-8] 定时撤回回执 404 标记 receiptMissing 并开放人工确认解锁，主会话恢复横幅同样开放忽略入口", async () => {
-  const pendingSrc = await readFile(path.join(HARNESS_ROOT, "features", "conversation", "pending.js"), "utf8");
-  assert.match(
-    pendingSrc,
-    /if \(current\.action === "withdrawScheduledMessage"\)\s*\{\s*\/\/[^\n]*\n\s*if \(!current\.receiptMissing\) savePending\(\{ \.\.\.current, receiptMissing: true \}\);/,
-    "pending.js 处理 404 时须为 withdrawScheduledMessage 标记 receiptMissing"
+  // 真实执行 pending.js 的 resolvePending()：withdrawScheduledMessage 回执 404 时首次标记 receiptMissing 并保存，二次 404 不重复写盘
+  const pendingSaved = [];
+  let pendingObj = {
+    id: "w-404",
+    action: "withdrawScheduledMessage",
+    deviceId: "dev-1",
+    operationScope: "dev-1",
+    payload: { threadId: "t-1", messageId: "sched-1" },
+  };
+  await withHarnessMocks(
+    {
+      "features/api.js": {
+        api: async () => {
+          throw Object.assign(new Error("Not Found"), { code: 404 });
+        },
+        operationErrorState: () => null,
+        receiptResultState: () => null,
+        promoteReadPriority() {},
+        readTurnIndex: async () => ({}),
+        readTurnsAround: async () => ({}),
+        hydrateToolOutput: async () => ({}),
+      },
+      "features/conversation/pending-store.js": {
+        restoreStoredPending: () => null,
+        savePending: next => {
+          pendingSaved.push(next);
+          pendingObj = next;
+        },
+      },
+      "ui/notice.js": { notice() {}, syncNoticeOwner() {} },
+    },
+    async loader => {
+      const actionsMod = await loader.importModule("core/actions.js");
+      actionsMod.registerActions({
+        ...Object.fromEntries(actionsMod.ACTION_NAMES.map(name => [name, async () => {}])),
+        renderItem: () => makeElement("article", "msg"),
+      });
+      const stateMod = await loader.importModule("core/state.js");
+      stateMod.setConnected(true);
+      stateMod.setSession({ device: { id: "dev-1", createdAtMs: 1 }, capabilities: {} });
+      const capMod = await loader.importModule("features/session/capabilities.js");
+      pendingObj.operationScope = capMod.privateInputScope(stateMod.session);
+      const pendingStateMod = await loader.importModule("features/conversation/pending-state.js");
+      pendingStateMod.setPending(pendingObj);
+      const receiptRegistryMod = await loader.importModule("features/conversation/receipt-registry.js");
+      receiptRegistryMod.trackReceipt?.(pendingObj);
+      const pendingMod = await loader.importModule("features/conversation/pending.js");
+      await pendingMod.resolvePending(pendingObj);
+      const marked = pendingSaved.at(-1);
+      assert.equal(marked?.receiptMissing, true, "pending.js 遇到 withdrawScheduledMessage 404 须调用 savePending 标记 receiptMissing");
+      const countAfterFirst = pendingSaved.length;
+      pendingStateMod.setPending(marked);
+      receiptRegistryMod.trackReceipt?.(marked);
+      await pendingMod.resolvePending(marked);
+      assert.equal(pendingSaved.length, countAfterFirst, "已标记 receiptMissing 后再次 404 不得重复写入");
+    },
+    {
+      globals: {
+        document: { hidden: false, documentElement: { style: {} }, querySelector: () => null, querySelectorAll: () => [], addEventListener() {}, removeEventListener() {} },
+        window: { addEventListener() {}, removeEventListener() {}, dispatchEvent: () => true },
+        localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+        sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+        navigator: { onLine: true, userAgent: "" },
+      },
+    }
   );
 
   const savedPendingCalls = [];
@@ -722,15 +803,196 @@ test("[P1-4] 空闲历史行内编辑在目标消失或外部新轮次/压缩时
     }
   );
 
-  // 3) 静态接线校验：history-view 复用缓存编辑节点刷新 updateMessageEditor 且渲染后无目标自动退出；events 监听 turn/started 与 contextCompaction
-  const [hvSrc, evSrc] = await Promise.all([
-    readFile(path.join(HARNESS_ROOT, "features", "conversation", "history-view.js"), "utf8"),
-    readFile(path.join(HARNESS_ROOT, "features", "conversation", "events.js"), "utf8"),
-  ]);
-  assert.match(hvSrc, /if \(cached\?\.node === node\) updateMessageEditor\(\);/);
-  assert.match(hvSrc, /!renderedEditingNode[\s\S]*?abortIdleMessageEdit\(activeThreadId/);
-  assert.match(evSrc, /event\.method === "turn\/started"[\s\S]*?abortIdleMessageEdit\(eventThreadId/);
-  assert.match(evSrc, /contextCompaction[\s\S]*?abortIdleMessageEdit\(eventThreadId/);
+  // 3) 真实执行 history-view.js 与 events.js：复用缓存编辑节点刷新 updateMessageEditor，目标消失自动退出；turn/started 与 contextCompaction 触发 abortIdleMessageEdit
+  let editorUpdateCalls = 0;
+  const hvAborts = [];
+  const cachedEditNode = makeElement("article", "msg user");
+  cachedEditNode.dataset = {};
+  const hvRoot = makeElement("div", "messages");
+  hvRoot.querySelector = () => null;
+  hvRoot.clientHeight = 600;
+  hvRoot.scrollHeight = 600;
+  await withHarnessMocks(
+    {
+      "features/messages/message-edit.js": {
+        editingMessage: { threadId: "t-edit", turnId: "turn-1", messageId: "m-1" },
+        setEditingMessage() {},
+        registerTranscriptPersistCanceler() {},
+        registerMessageEditRecovery() {},
+        abortIdleMessageEdit: (tid, opts) => hvAborts.push({ tid, opts }),
+        noteLocalMessageEditStarted() {},
+        noteLocalEditReverted() {},
+        noteLocalMessageEditFailed: () => false,
+        clearCompletedLocalEditReverts() {},
+        settleLocalEditRevertAfterApply() {},
+        consumeLocalEditRevertEcho: () => false,
+        markMessageEditApplied() {},
+        isMessageEditApplied: () => false,
+        isLocalMessageEditInFlight: () => false,
+        prepareHistoryPageEditHandoff: () => null,
+        applyAcceptedMessageEdit: () => false,
+        beginMessageEdit() {},
+        cancelMessageEdit() {},
+        applyMessageEditProgress() {},
+        updateMessageEditor: () => { editorUpdateCalls += 1; },
+        messageEditor: () => cachedEditNode,
+        applyAgyOnboardingFailure() {},
+        queuedEditSubmittingAction: () => "",
+      },
+      "features/messages/items.js": {
+        renderItem: () => makeElement("article", "msg"),
+        renderTurnActivity: () => null,
+        itemSignature: item => String(item?.id || ""),
+        shouldMergeActivity: () => false,
+      },
+      "ui/dom.js": {
+        $: () => null,
+        element: makeElement,
+        button: (text, label, onClick, cls) => makeButton({ label: text, accessibleLabel: label, onClick, className: cls }),
+      },
+    },
+    async loader => {
+      const actionsMod = await loader.importModule("core/actions.js");
+      actionsMod.registerActions({
+        ...Object.fromEntries(actionsMod.ACTION_NAMES.map(name => [name, async () => {}])),
+        renderItem: () => makeElement("article", "msg"),
+      });
+      const stateMod = await loader.importModule("core/state.js");
+      stateMod.setConnected(true);
+      stateMod.setSession({ device: { id: "dev-1", createdAtMs: 1 }, capabilities: {} });
+      const hvMod = await loader.importModule("features/conversation/history-view.js");
+      const editItem = { id: "m-1", type: "userMessage", content: [{ type: "text", text: "原文" }] };
+      const turns = new Map([["turn-1", { id: "turn-1", status: "completed", items: [editItem] }]]);
+      const paneCtx = {
+        mode: "main",
+        root: hvRoot,
+        threadId: "t-edit",
+        backend: "codex",
+        creating: false,
+        historyInitialized: true,
+        thread: { id: "t-edit", backend: "codex", status: { type: "idle" } },
+        turns,
+        transcriptEvents: new Map(),
+        renderedItems: new Map(),
+        renderedTurns: new Map(),
+        renderedActivities: new Map(),
+        followMessages: true,
+        sessionPlan: null,
+        historyCursor: null,
+        historyError: "",
+        capabilities: { allowEdit: true, allowFork: false, allowCreating: false },
+        getSortedTurns: () => [...paneCtx.turns.values()],
+        isReadOnly: () => false,
+        isActiveThread: () => false,
+        compactionLocked: () => false,
+        onRendered() {},
+        afterRender() {},
+        syncEmptyState() {},
+      };
+      // 首次渲染建立缓存，二次渲染命中缓存复用节点并触发 updateMessageEditor()
+      hvMod.renderMessages(true, paneCtx);
+      hvMod.renderMessages(true, paneCtx);
+      assert.ok(editorUpdateCalls >= 1, "history-view 复用缓存编辑节点时须刷新 updateMessageEditor()");
+      assert.equal(hvAborts.length, 0);
+
+      // 目标消息从记录中消失 -> 触发 abortIdleMessageEdit
+      paneCtx.turns = new Map([["turn-2", { id: "turn-2", status: "completed", items: [{ id: "m-other", type: "userMessage", content: [{ type: "text", text: "其他" }] }] }]]);
+      paneCtx.renderedItems.clear();
+      hvMod.renderMessages(true, paneCtx);
+      assert.equal(hvAborts.length, 1, "history-view 渲染后编辑目标已不在当前记录时须自动触发 abortIdleMessageEdit");
+      assert.equal(hvAborts[0].tid, "t-edit");
+    },
+    {
+      globals: {
+        document: {
+          hidden: false,
+          head: makeElement("head"),
+          documentElement: { style: {} },
+          getElementById: () => null,
+          querySelector: () => null,
+          querySelectorAll: () => [],
+          createElement: makeElement,
+          addEventListener() {},
+          removeEventListener() {},
+        },
+        window: { addEventListener() {}, removeEventListener() {}, dispatchEvent: () => true },
+        location: { href: "http://127.0.0.1/", origin: "http://127.0.0.1", pathname: "/", search: "", hash: "" },
+        history: { state: {}, pushState() {}, replaceState() {} },
+        localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+        sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+        navigator: { onLine: true, userAgent: "" },
+      },
+    }
+  );
+
+  const evAborts = [];
+  await withHarnessMocks(
+    {
+      "features/messages/message-edit.js": {
+        editingMessage: { threadId: "t-edit", turnId: "turn-1", messageId: "m-1" },
+        setEditingMessage() {},
+        registerTranscriptPersistCanceler() {},
+        registerMessageEditRecovery() {},
+        abortIdleMessageEdit: (tid, opts) => evAborts.push({ tid, opts }),
+        noteLocalMessageEditStarted() {},
+        noteLocalEditReverted() {},
+        noteLocalMessageEditFailed: () => false,
+        clearCompletedLocalEditReverts() {},
+        settleLocalEditRevertAfterApply() {},
+        consumeLocalEditRevertEcho: () => false,
+        markMessageEditApplied() {},
+        isMessageEditApplied: () => false,
+        isLocalMessageEditInFlight: () => false,
+        prepareHistoryPageEditHandoff: () => null,
+        applyAcceptedMessageEdit: () => false,
+        beginMessageEdit() {},
+        cancelMessageEdit() {},
+        applyMessageEditProgress() {},
+        updateMessageEditor() {},
+        messageEditor: () => null,
+        applyAgyOnboardingFailure() {},
+        queuedEditSubmittingAction: () => "",
+      },
+      "ui/notice.js": { notice() {}, syncNoticeOwner() {} },
+    },
+    async loader => {
+      const actionsMod = await loader.importModule("core/actions.js");
+      actionsMod.registerActions({
+        ...Object.fromEntries(actionsMod.ACTION_NAMES.map(name => [name, async () => {}])),
+        renderItem: () => makeElement("article", "msg"),
+      });
+      const stateMod = await loader.importModule("core/state.js");
+      stateMod.setConnected(true);
+      stateMod.setSession({ device: { id: "dev-1", createdAtMs: 1 }, capabilities: {} });
+      const eventsMod = await loader.importModule("features/conversation/events.js");
+      eventsMod.receive({ method: "turn/started", params: { threadId: "t-edit", turn: { id: "turn-new", status: "inProgress", items: [] } } });
+      eventsMod.receive({ method: "item/started", params: { threadId: "t-edit", afterItemId: "m-1", item: { id: "cmp-1", type: "contextCompaction" } } });
+      assert.equal(evAborts.length, 2, "events.js 收到 turn/started 与 contextCompaction 时均须触发 abortIdleMessageEdit");
+      assert.equal(evAborts[0].tid, "t-edit");
+      assert.equal(evAborts[1].tid, "t-edit");
+    },
+    {
+      globals: {
+        document: {
+          hidden: false,
+          head: makeElement("head"),
+          documentElement: { style: {} },
+          getElementById: () => null,
+          querySelector: () => null,
+          querySelectorAll: () => [],
+          createElement: makeElement,
+          addEventListener() {},
+          removeEventListener() {},
+        },
+        window: { addEventListener() {}, removeEventListener() {}, dispatchEvent: () => true },
+        location: { href: "http://127.0.0.1/", origin: "http://127.0.0.1", pathname: "/", search: "", hash: "" },
+        history: { state: {}, pushState() {}, replaceState() {} },
+        localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+        sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+        navigator: { onLine: true, userAgent: "" },
+      },
+    }
+  );
 });
 
 test("[P1-6] 目标恢复遇 404 删会话与跨会话待确认不死锁，旧排队编辑核对 404/失败提供人工确认解锁", async () => {
@@ -1080,7 +1342,103 @@ test("[P1-7 & P2-8] 清空可见草稿自动清除 scheduledMessageDrafts，thre
     }
   );
 
-  // 5) P1-7：scheduled-message.js 撤回后同步同会话已打开侧边面板
-  const schedSrc = await readFile(path.join(HARNESS_ROOT, "features", "composer", "scheduled-message.js"), "utf8");
-  assert.match(schedSrc, /syncSidePanesAfterWithdrawal[\s\S]*?sidePane\.composer\?\.restoreDraft\?\.\(key\)[\s\S]*?sidePane\.composer\?\.onScheduledMessagesChanged\?\.\(\)/);
+  // 5) P1-7：真实执行 scheduled-message.js applyScheduledMessageWithdrawal：撤回后同步同会话已打开侧边面板
+  const sideRestores = [];
+  let sideSchedChanged = 0;
+  let sideReceiptChanged = 0;
+  let sideComposerUpdated = 0;
+  const mockSidePane = {
+    id: "side-1",
+    primaryMain: false,
+    disposed: false,
+    threadId: "t-sched",
+    state: { selectedId: "t-sched" },
+    composer: {
+      restoreDraft: key => sideRestores.push(key),
+      onScheduledMessagesChanged: () => { sideSchedChanged += 1; },
+      onReceiptChanged: () => { sideReceiptChanged += 1; },
+      updateComposer: () => { sideComposerUpdated += 1; },
+    },
+  };
+  await withHarnessMocks(
+    {
+      "core/stores.js": {
+        recoveryStore: {
+          put: async () => {},
+          remove: async () => {},
+          list: async () => [],
+          listMany: async () => [],
+          clear: async () => {},
+        },
+        readCache: {
+          get: async () => null,
+          put: async () => {},
+          remove: async () => {},
+          clear: async () => {},
+        },
+        transcriptCache: {
+          get: () => null,
+          put: () => undefined,
+          takeView: () => null,
+          remove() {},
+          clear() {},
+        },
+      },
+      "ui/notice.js": { notice() {}, syncNoticeOwner() {} },
+    },
+    async loader => {
+      const actionsMod = await loader.importModule("core/actions.js");
+      actionsMod.registerActions({
+        ...Object.fromEntries(actionsMod.ACTION_NAMES.map(name => [name, async () => {}])),
+        renderItem: () => makeElement("article", "msg"),
+      });
+      const stateMod = await loader.importModule("core/state.js");
+      stateMod.setConnected(true);
+      stateMod.setSession({ device: { id: "dev-1", createdAtMs: 1 }, capabilities: {} });
+      const capMod = await loader.importModule("features/session/capabilities.js");
+      const paneRegistryMod = await loader.importModule("core/pane-registry.js");
+      paneRegistryMod.registerConversationPane(mockSidePane);
+      const schedMod = await loader.importModule("features/composer/scheduled-message.js");
+      const record = {
+        id: "w-side-sync",
+        deviceId: "dev-1",
+        operationScope: capMod.privateInputScope(stateMod.session),
+        selectionToken: "tok-1",
+        payload: { threadId: "t-sched", messageId: "sm-1" },
+      };
+      const result = {
+        ok: true,
+        messageId: "sm-1",
+        threadId: "t-sched",
+        sendAtMs: Date.now() + 60_000,
+        draft: { threadId: "t-sched", prompt: "撤回回到草稿", images: [], files: [], model: "gpt-5", reasoningEffort: "medium" },
+      };
+      await schedMod.applyScheduledMessageWithdrawal(record, result, { interactive: true });
+      assert.deepEqual(sideRestores, ["t-sched"], "撤回完成后须调用同会话侧边面板 composer.restoreDraft(key)");
+      assert.equal(sideSchedChanged, 1, "撤回完成后须通知同会话侧边面板刷新定时消息状态");
+      assert.equal(sideReceiptChanged, 1);
+      assert.equal(sideComposerUpdated, 1);
+    },
+    {
+      globals: {
+        document: {
+          hidden: false,
+          head: makeElement("head"),
+          documentElement: { style: {} },
+          getElementById: () => null,
+          createElement: () => ({ style: {}, setAttribute() {} }),
+          querySelector: () => null,
+          querySelectorAll: () => [],
+          addEventListener() {},
+          removeEventListener() {},
+        },
+        window: { addEventListener() {}, removeEventListener() {}, dispatchEvent: () => true },
+        location: { href: "http://127.0.0.1/", origin: "http://127.0.0.1", pathname: "/", search: "", hash: "" },
+        history: { state: {}, pushState() {}, replaceState() {} },
+        localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+        sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+        navigator: { onLine: true, userAgent: "" },
+      },
+    }
+  );
 });

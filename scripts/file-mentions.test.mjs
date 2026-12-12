@@ -35,6 +35,268 @@ import { withHarnessMocks } from "./harness-esm-loader.mjs";
 const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const assetRoot = path.join(rootDir, "assets/harness");
 
+function createMiniDom() {
+  const docListeners = new Map();
+  const winListeners = new Map();
+  const addMap = (m, t, fn) => { if (!m.has(t)) m.set(t, new Set()); m.get(t).add(fn); };
+  const remMap = (m, t, fn) => { m.get(t)?.delete(fn); };
+  const fireMap = (m, t, ev) => { for (const fn of [...(m.get(t) || [])]) fn(ev); };
+
+  const matchesSel = (el, sel) => {
+    if (!sel || !el) return false;
+    const parts = sel.split(",").map(s => s.trim()).filter(Boolean);
+    if (parts.length > 1) return parts.some(p => matchesSel(el, p));
+    if (sel.startsWith("#")) return el.id === sel.slice(1);
+    const notMatches = [...sel.matchAll(/:not\(\[([^\]=]+)=([^\]]+)\]\)/g)];
+    for (const [, k, rawV] of notMatches) {
+      const v = rawV.replace(/^"|"$/g, "");
+      const camel = k.startsWith("data-") ? k.slice(5).replace(/-([a-z])/g, (_, ch) => ch.toUpperCase()) : "";
+      const actual = camel ? (el.dataset?.[camel] ?? el.getAttribute(k)) : el.getAttribute(k);
+      if (String(actual) === v) return false;
+    }
+    const stripped = sel.replace(/:not\([^)]+\)/g, "");
+    const classTokens = [...stripped.matchAll(/\.([a-zA-Z0-9_-]+)/g)].map(m => m[1]);
+    if (classTokens.length && !classTokens.every(c => el.classList.contains(c))) return false;
+    const attrMatches = [...stripped.matchAll(/\[([^\]=]+)(?:="?([^"\]]*)"?)?\]/g)];
+    for (const [, k, v] of attrMatches) {
+      if (k.startsWith("data-")) {
+        const camel = k.slice(5).replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
+        const actual = el.dataset?.[camel] ?? el.getAttribute(k);
+        if (v === undefined) { if (actual == null) return false; }
+        else if (String(actual) !== v) return false;
+      } else {
+        const actual = el.getAttribute(k);
+        if (v === undefined) { if (actual == null) return false; }
+        else if (String(actual) !== v) return false;
+      }
+    }
+    return classTokens.length > 0 || attrMatches.length > 0 || notMatches.length > 0 || stripped.toLowerCase() === el.tag;
+  };
+
+  const makeEl = (tag, className = "", text = null) => {
+    const attrs = new Map();
+    const listeners = new Map();
+    const children = [];
+    const el = {
+      tag: String(tag || "div").toLowerCase(),
+      tagName: String(tag || "div").toUpperCase(),
+      nodeType: 1,
+      id: "",
+      className: className || "",
+      _ownText: text ?? "",
+      children,
+      dataset: {},
+      style: { setProperty(k, v) { this[k] = v; }, removeProperty(k) { delete this[k]; } },
+      disabled: false,
+      hidden: false,
+      inert: false,
+      isConnected: true,
+      tabIndex: 0,
+      value: "",
+      scrollTop: 0,
+      scrollHeight: 0,
+      clientHeight: 200,
+      offsetWidth: 160,
+      offsetHeight: 80,
+      parentElement: null,
+      classList: {
+        contains: n => el.className.split(/\s+/).includes(n),
+        add: (...names) => { el.className = [...new Set([...el.className.split(/\s+/).filter(Boolean), ...names])].join(" "); },
+        remove: (...names) => { const d = new Set(names); el.className = el.className.split(/\s+/).filter(n => n && !d.has(n)).join(" "); },
+        toggle: (n, f) => { const on = f === undefined ? !el.classList.contains(n) : !!f; on ? el.classList.add(n) : el.classList.remove(n); return on; },
+      },
+      get textContent() { return el._ownText + el.children.map(c => c.textContent ?? "").join(""); },
+      set textContent(v) { el._ownText = String(v ?? ""); el.children.length = 0; },
+      set title(v) { if (v) attrs.set("title", String(v)); else attrs.delete("title"); },
+      get title() { return attrs.get("title") || ""; },
+      get firstChild() { return el.children[0] || null; },
+      get firstElementChild() { return el.children[0] || null; },
+      get lastElementChild() { return el.children.at(-1) || null; },
+      setAttribute(k, v) {
+        const s = String(v);
+        attrs.set(k, s);
+        if (k === "id") el.id = s;
+        if (k.startsWith("data-")) el.dataset[k.slice(5).replace(/-([a-z])/g, (_, ch) => ch.toUpperCase())] = s;
+      },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+      hasAttribute(k) { return attrs.has(k); },
+      removeAttribute(k) { attrs.delete(k); },
+      append(...nodes) {
+        for (const c of nodes) {
+          if (c == null) continue;
+          if (typeof c === "string") { el._ownText += c; continue; }
+          c.parentElement = el;
+          children.push(c);
+        }
+      },
+      prepend(...nodes) {
+        const items = nodes.filter(c => c != null && typeof c !== "string");
+        for (const c of items) c.parentElement = el;
+        children.unshift(...items);
+      },
+      appendChild(c) { el.append(c); return c; },
+      insertBefore(c, ref) {
+        c.parentElement = el;
+        const idx = ref ? children.indexOf(ref) : -1;
+        if (idx >= 0) children.splice(idx, 0, c); else children.push(c);
+        return c;
+      },
+      removeChild(c) {
+        const idx = children.indexOf(c);
+        if (idx >= 0) { children.splice(idx, 1); c.parentElement = null; }
+        return c;
+      },
+      before(...nodes) {
+        if (!el.parentElement) return;
+        for (const c of nodes) if (c != null) el.parentElement.insertBefore(c, el);
+      },
+      after(...nodes) {
+        if (!el.parentElement) return;
+        const siblings = el.parentElement.children;
+        const idx = siblings.indexOf(el);
+        const ref = idx >= 0 ? siblings[idx + 1] || null : null;
+        for (const c of nodes) if (c != null) el.parentElement.insertBefore(c, ref);
+      },
+      replaceChildren(...nodes) { children.length = 0; el._ownText = ""; el.append(...nodes); },
+      replaceWith(...nodes) { el.before(...nodes); el.remove(); },
+      remove() { el.parentElement?.removeChild?.(el); },
+      contains(target) {
+        let cur = target;
+        while (cur) { if (cur === el) return true; cur = cur.parentElement; }
+        return false;
+      },
+      closest(sel) {
+        let cur = el;
+        while (cur) { if (matchesSel(cur, sel)) return cur; cur = cur.parentElement; }
+        return null;
+      },
+      querySelectorAll(sel) {
+        const out = [];
+        const walk = n => {
+          for (const c of n.children || []) {
+            if (matchesSel(c, sel)) out.push(c);
+            walk(c);
+          }
+        };
+        walk(el);
+        return out;
+      },
+      querySelector(sel) { return el.querySelectorAll(sel)[0] || null; },
+      addEventListener(type, fn) { addMap(listeners, type, fn); },
+      removeEventListener(type, fn) { remMap(listeners, type, fn); },
+      dispatchEvent(ev) {
+        const event = typeof ev === "string" ? { type: ev } : { ...ev };
+        event.target ??= el;
+        event.currentTarget = el;
+        event.preventDefault ??= () => { event.defaultPrevented = true; };
+        event.stopPropagation ??= () => {};
+        fireMap(listeners, event.type, event);
+        if (event.type === "click" && typeof el.onclick === "function") el.onclick(event);
+        return !event.defaultPrevented;
+      },
+      focus() { document.activeElement = el; },
+      blur() { if (document.activeElement === el) document.activeElement = null; },
+      click() { el.dispatchEvent({ type: "click" }); },
+      scrollIntoView() {},
+      getBoundingClientRect: () => ({ left: 0, top: 0, right: 160, bottom: 32, width: 160, height: 32 }),
+    };
+    return el;
+  };
+
+  const body = makeEl("body");
+  const document = {
+    body,
+    documentElement: Object.assign(makeEl("html"), { style: { setProperty() {}, removeProperty() {} } }),
+    activeElement: null,
+    createElement: tag => makeEl(tag),
+    createElementNS: (_ns, tag) => makeEl(tag),
+    createTextNode: text => ({ nodeType: 3, textContent: String(text ?? "") }),
+    getElementById: id => body.querySelector(`#${id}`),
+    querySelector: sel => body.querySelector(sel),
+    querySelectorAll: sel => body.querySelectorAll(sel),
+    addEventListener: (t, fn) => addMap(docListeners, t, fn),
+    removeEventListener: (t, fn) => remMap(docListeners, t, fn),
+    dispatchEvent: ev => { fireMap(docListeners, ev.type, ev); return true; },
+  };
+  const window = {
+    document,
+    innerWidth: 1280,
+    innerHeight: 800,
+    location: new URL("http://127.0.0.1:45223/"),
+    history: { state: {}, pushState(s) { this.state = s; }, replaceState(s) { this.state = s; }, back() {} },
+    matchMedia: () => ({ matches: true, addEventListener() {}, removeEventListener() {} }),
+    getSelection: () => ({ isCollapsed: true }),
+    getComputedStyle: () => ({ getPropertyValue: () => "" }),
+    requestAnimationFrame: cb => { cb(); return 1; },
+    cancelAnimationFrame() {},
+    addEventListener: (t, fn) => addMap(winListeners, t, fn),
+    removeEventListener: (t, fn) => remMap(winListeners, t, fn),
+    dispatchEvent: ev => { fireMap(winListeners, ev.type, ev); return true; },
+  };
+  return { makeEl, document, window };
+}
+
+function createPromptEditorMock(overrides = {}) {
+  return {
+    effortLabels: {},
+    clampInlinePos: (_d, p) => p,
+    createFileMentionChipElement: () => ({}),
+    createInlineQuoteChipElement: () => ({}),
+    destroyProseMirrorPrompt() {},
+    getPromptPmView: () => null,
+    insertPmFileMentionAtCaret() {},
+    insertPmFileMentionAtRange() {},
+    insertPmGoalAtSlash() {},
+    insertPmInlineQuoteAtCaret() {},
+    insertPmInlineQuoteAtRange() {},
+    insertPmSkillAtSlash() {},
+    mountProseMirrorPrompt() {},
+    pastePmCodexSkills() {},
+    pastePmInlineMentions() {},
+    pmFileMentionNodeKey: () => "",
+    pmInlineQuoteNodeKey: () => "",
+    removePmInlineQuoteById() {},
+    resolvePmDocRange: () => null,
+    syncPmSkillMentions: () => false,
+    skillIdentity: s => s?.path || "",
+    sameSkills: () => true,
+    skillNodeKey: s => s?.path || "",
+    skillVisibleName: s => s?.name || "",
+    promptDomText: () => "",
+    promptPlainText: () => "",
+    forgetPromptCanonicalText() {},
+    restorePromptCanonicalContent() {},
+    syncPromptTrailingBreak() {},
+    promptBoundaryOffset: () => 0,
+    resolvePromptSelectionRange: () => null,
+    promptSelection: () => ({ start: 0, end: 0 }),
+    promptTokensBeforeBoundary: () => [],
+    setPromptSelection() {},
+    focusPromptEnd() {},
+    requestPromptEndFocus() {},
+    syncRequestedPromptEndFocus() {},
+    skillToken: () => "",
+    promptTokenPlacements: () => [],
+    promptSkillPlacements: () => [],
+    promptFileMentionPlacements: () => [],
+    promptSlashSegmentStart: () => -1,
+    promptSlashSnapshot: () => null,
+    writePromptContent() {},
+    ensureScheduledPromptSpacing() {},
+    syncSelectedSkillsFromPrompt() {},
+    replacePromptRange() {},
+    composerPrompt: () => "",
+    serializeComposerPromptParts: () => ({ prompt: "", fileMentionsWithRanges: [], inlineQuotesWithRanges: [] }),
+    invalidateEditorHeightCache() {},
+    resizeEditorInput() {},
+    resizeComposerInput() {},
+    serializePromptSelectionForClipboard: () => "",
+    focusPromptEditor() {},
+    blurPromptForApproval() {},
+    ...overrides,
+  };
+}
+
 // 复用型 ESM 夹具：真实加载 prompt-editor.js 与 input-content.js（及其内部真实的 file-mentions / quotes/model / skill-path），
 // 仅 Mock ProseMirror 与主面板/UI 边界依赖，彻底替代源码切片与 node:vm。
 function withComposerPromptModules(fn) {
@@ -266,22 +528,26 @@ test("[行内 @文件提及] 主题对比度：--file-mention-text 浅/深色对
 });
 
 test("[行内 @文件提及] 6 处 /api/workspace/mention-search 端点与样式同款契约校验", async () => {
-  const [httpApiRs, channelsRs, channelsJs, devHarness, androidOrigin] = await Promise.all([
+  const [httpApiRs, channelsRs, devHarness, androidOrigin, channelsMod] = await Promise.all([
     readFile(path.join(rootDir, "crates/elves-harness/src/http_api.rs"), "utf8"),
     readFile(path.join(rootDir, "crates/elves-harness/src/channels.rs"), "utf8"),
-    readFile(path.join(assetRoot, "channels.js"), "utf8"),
     readFile(path.join(rootDir, "scripts/dev-harness.mjs"), "utf8"),
-    readFile(path.join(rootDir, "apps/elves-android/app/src/main/java/com/junxin367/elves/ServiceOrigin.java"), "utf8")
+    readFile(path.join(rootDir, "apps/elves-android/app/src/main/java/com/junxin367/elves/ServiceOrigin.java"), "utf8"),
+    import("../assets/harness/channels.js")
   ]);
   for (const [name, content] of [
     ["http_api.rs", httpApiRs],
     ["channels.rs", channelsRs],
-    ["channels.js", channelsJs],
     ["dev-harness.mjs", devHarness],
     ["ServiceOrigin.java", androidOrigin]
   ]) {
     assert.match(content, /\/api\/workspace\/mention-search/, `${name} 必须同步登记 /api/workspace/mention-search`);
   }
+  assert.ok(
+    channelsMod.WORKSPACE_READ_ENDPOINTS.some(entry => entry?.path === "/api/workspace/mention-search")
+      && channelsMod.WORKSPACE_READ_ENDPOINT_BY_PATH.has("/api/workspace/mention-search"),
+    "channels.js 必须同步登记 /api/workspace/mention-search 读端点"
+  );
   const css = loadHarnessCss();
   assert.ok(css.getProperties("--file-mention-text").length > 0, "样式表须声明 --file-mention-text @property");
   const sharedMentionRules = css.findRules(
@@ -376,8 +642,6 @@ test("[行内 @文件提及] 第 1 轮审查回归：停顿字符、未闭合引
 });
 
 test("[会话右键引用提速] 预热在途去重、缓存同步命中、WSL/mnt 兜底首帧即现引用项与预热事件接线", async () => {
-  const markdownSrc = await readFile(path.join(assetRoot, "markdown.js"), "utf8");
-
   const deferred = () => {
     let resolve, reject;
     const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
@@ -577,18 +841,75 @@ test("[会话右键引用提速] 预热在途去重、缓存同步命中、WSL/m
     }
   );
 
-  // 3) markdown.js 已接入悬停防抖、右键按下（button===2）与触摸长按预热
-  assert.match(markdownSrc, /event\.button === 2[\s\S]{0,120}triggerPrefetch\(\)/, "右键按下应零延迟触发预热");
-  assert.match(markdownSrc, /addEventListener\("pointerenter"[\s\S]{0,220}triggerPrefetch\(\)/, "鼠标停留应防抖预热");
+  // 3) 真实执行 markdown.js bindLocalFileReferences 验证悬停 60ms 防抖、pointerleave 取消、右键按下（button===2）与触摸长按预热
+  {
+    const dom = createMiniDom();
+    let timerSeq = 0;
+    const timers = new Map();
+    const fakeSetTimeout = (fn, ms) => {
+      const id = ++timerSeq;
+      timers.set(id, { fn, ms });
+      return id;
+    };
+    const fakeClearTimeout = id => { timers.delete(id); };
+    const prefetched = [];
+    await withHarnessMocks(
+      {
+        "ui/icons.js": { icon: name => dom.makeEl("span", `icon-${name}`) },
+        "ui/notice.js": { notice() {}, syncNoticeOwner() {} },
+        "ui/popup.js": { ...(await import("../assets/harness/ui/popup.js")), openPopup() {}, closePopup() {} },
+        "ui/clipboard.js": { copyText: async () => true },
+      },
+      async loader => {
+        const { bindLocalFileReferences } = await loader.importModule("markdown.js");
+        const container = dom.makeEl("div");
+        const link = dom.makeEl("a", "message-file-reference", "src/app.js");
+        link.setAttribute("data-local-file-path", "src/app.js");
+        container.append(link);
+        dom.document.body.append(container);
+
+        bindLocalFileReferences(container, {
+          prefetchContextMenu: targetPath => prefetched.push(targetPath),
+          openFile() {},
+        });
+
+        // 右键按下零延迟立即预热
+        link.dispatchEvent({ type: "pointerdown", button: 2, pointerType: "mouse" });
+        assert.deepEqual(prefetched, ["src/app.js"], "右键按下应零延迟触发预热");
+
+        // 鼠标悬停后快速划出（pointerleave）取消防抖预热
+        link.dispatchEvent({ type: "pointerenter", pointerType: "mouse" });
+        assert.equal(timers.size, 1, "pointerenter 应注册 60ms 预热定时器");
+        const firstTimer = [...timers.values()][0];
+        assert.equal(firstTimer.ms, 60);
+        link.dispatchEvent({ type: "pointerleave", pointerType: "mouse" });
+        assert.equal(timers.size, 0, "pointerleave 应立即取消悬停预热定时器");
+
+        // 鼠标悬停满 60ms 触发预热
+        link.dispatchEvent({ type: "pointerenter", pointerType: "mouse" });
+        const hoverEntry = [...timers.values()][0];
+        timers.clear();
+        hoverEntry.fn();
+        assert.deepEqual(prefetched, ["src/app.js", "src/app.js"], "鼠标停留满 60ms 应触发预热");
+
+        // 触摸长按开始立即预热，并在指针抬起时清理长按定时器
+        link.dispatchEvent({ type: "pointerdown", button: 0, isPrimary: true, pointerType: "touch", pointerId: 7, clientX: 10, clientY: 10 });
+        assert.equal(prefetched.length, 3, "触摸长按开始时应立即触发预热");
+        link.dispatchEvent({ type: "pointerup", pointerId: 7 });
+      },
+      {
+        globals: {
+          document: dom.document,
+          window: dom.window,
+          setTimeout: fakeSetTimeout,
+          clearTimeout: fakeClearTimeout,
+        },
+      }
+    );
+  }
 });
 
 test("[全站右键菜单提速] 打开方式预热去重与文本编辑器共享缓存、侧栏懒构造与文件树/变更悬停预热", async () => {
-  const [actionsSrc, sessionFilesSrc, changesViewsSrc] = await Promise.all([
-    readFile(path.join(assetRoot, "features/sidebar/actions.js"), "utf8"),
-    readFile(path.join(assetRoot, "session-files.js"), "utf8"),
-    readFile(path.join(assetRoot, "session-tools/changes-views.js"), "utf8")
-  ]);
-
   // 1) open-in.js: prefetchSubmenu + submenu 在途去重，且同工作区新文本文件 peekSubmenu 共享通用编辑器（不含 defaultApp）
   const deferred = () => {
     let resolve, reject;
@@ -677,7 +998,7 @@ test("[全站右键菜单提速] 打开方式预热去重与文本编辑器共�
       "features/settings/shared-state.js": { sharedSettingsState: { ready: false, settings: { sidebar: {} } }, subscribeSharedSettings: () => () => {} },
     },
     async loader => {
-      const { setLazyRowMenuOptions } = await loader.importModule("features/sidebar/actions.js");
+      const { bindSidebarRowMenu, setLazyRowMenuOptions } = await loader.importModule("features/sidebar/actions.js");
       const node = {};
       let buildCount = 0;
       setLazyRowMenuOptions(node, () => [{ value: `v-${++buildCount}` }]);
@@ -688,47 +1009,250 @@ test("[全站右键菜单提速] 打开方式预热去重与文本编辑器共�
       setLazyRowMenuOptions(node, () => [{ value: `v-${++buildCount}` }]);
       assert.equal(buildCount, 1, "刷新重设 builder 时不得提前执行");
       assert.deepEqual(node.menuOptions, [{ value: "v-2" }]);
+
+      // 3.1) 侧栏会话行右键按下（button===2）应触发子菜单预热
+      const dom = createMiniDom();
+      const rowContainer = dom.makeEl("div", "sidebar-row");
+      const menuBtn = dom.makeEl("button", "row-menu-button");
+      menuBtn.id = "row-menu-1";
+      let rowPrefetchCalls = 0;
+      setLazyRowMenuOptions(menuBtn, () => [{
+        value: "openIn",
+        prefetchSubmenu: () => { rowPrefetchCalls += 1; },
+      }]);
+      bindSidebarRowMenu(rowContainer, menuBtn);
+      rowContainer.dispatchEvent({ type: "pointerdown", button: 2, pointerType: "mouse" });
+      assert.equal(rowPrefetchCalls, 1, "侧栏会话行右键按下应预热子菜单");
     }
   );
 
-  // 3) 文件树、变更列表与侧栏右键均已接线预热
-  assert.match(actionsSrc, /event\.button === 2[\s\S]{0,160}prefetchRowSubmenus\(menu\)/, "侧栏会话行右键按下应预热子菜单");
-  assert.match(sessionFilesSrc, /addEventListener\("pointerenter"[\s\S]{0,360}prefetchFileMenu\(\)/, "文件树应支持 60ms 悬停防抖预热");
-  assert.match(changesViewsSrc, /addEventListener\("pointerenter"[\s\S]{0,360}prefetchChangeMenu\(\)/, "变更列表应支持 60ms 悬停防抖预热");
+  // 3.2) 真实挂载 session-files.js 验证文件树 60ms 悬停防抖预热、pointerleave 取消与右键按下立即预热
+  {
+    const dom = createMiniDom();
+    let timerSeq = 0;
+    const timers = new Map();
+    const fakeSetTimeout = (fn, ms) => { const id = ++timerSeq; timers.set(id, { fn, ms }); return id; };
+    const fakeClearTimeout = id => { timers.delete(id); };
+    const prefetchedFiles = [];
+    const onFileContextMenu = () => {};
+    onFileContextMenu.prefetch = (payload, ctx) => { prefetchedFiles.push({ payload, ctx }); };
+    await withHarnessMocks(
+      {
+        "channels.js": {
+          measurementsExcludingOrigin: (_o, l) => l || [],
+          requestReadOverWs: async () => null,
+          requestRemote: async () => ({
+            ok: true, root: "/repo", directory: "",
+            entries: [{ name: "README.md", path: "README.md", kind: "file", size: 128 }]
+          }),
+        },
+        "markdown.js": {
+          bindLocalFileReferences() {}, markdown: t => t,
+          releaseMermaidBlocks() {}, renderMermaidBlocks() {},
+          withStableMessageLayout: (_r, fn) => fn?.(),
+        },
+        "attachments.js": { safeInlineImageSource: s => s },
+        "ui/button.js": { createButton: ({ label = "", onClick, className = "" } = {}) => { const b = dom.makeEl("button", className, label); if (onClick) b.onclick = onClick; return b; } },
+        "ui/input.js": {
+          createSearchInput: () => {
+            const wrap = dom.makeEl("div");
+            const input = dom.makeEl("input");
+            const clearButton = dom.makeEl("button");
+            wrap.append(input, clearButton);
+            return { wrap, root: wrap, input, clearButton, sync() {}, dispose() {} };
+          },
+        },
+        "ui/icons.js": { icon: name => dom.makeEl("span", `icon-${name}`) },
+        "ui/file-icons.js": { applyWorkspaceFileIcon() {} },
+        "ui/popup.js": { activePopup: null, cancelPendingPopup() {}, closePopup() {}, pendingPopup: null },
+        "ui/mobile-screen.js": {
+          acquireWorkspaceInertLock() {}, cancelMobileScreenExit() {}, clearMobileScreenRoutes: s => ({ ...(s || {}) }),
+          enterMobileScreen() {}, exitMobileScreen: () => ({ active: false, cancel() {} }), hasTopModalOrPopup: () => false,
+          releaseWorkspaceInertLock() {}, restoreMobileScreenFocus() {},
+          stripRelatedReturnToParent: s => ({ ...(s || {}) }), trapMobileScreenTabFocus() {},
+        },
+        "ui/workspace-branch.js": { createWorkspaceBranch: () => dom.makeEl("span"), setWorkspaceBranch() {}, workspaceBranchLabel: () => "" },
+        "file-preview.js": {
+          validFileWindow: () => false, renderTextWindow() {}, virtualSource: () => "",
+          validResource: () => false, mountFileMedia() {}, validFormat: () => false,
+          formatNav() {}, mountPicture() {}, renderArchive() {}, renderUnavailableFile() {},
+        },
+      },
+      async loader => {
+        const { mountSessionFiles } = await loader.importModule("session-files.js");
+        const workspace = dom.makeEl("div");
+        const trigger = dom.makeEl("button");
+        dom.document.body.append(workspace, trigger);
+        const filesView = mountSessionFiles({
+          workspace,
+          trigger,
+          getContext: () => ({ deviceId: "dev-1", cacheScope: "s1", threadId: "t-1" }),
+          onFileContextMenu,
+          request: async () => ({
+            ok: true, revision: "a".repeat(64), root: "/repo", path: "", truncated: false,
+            files: [{ name: "README.md", path: "README.md", kind: "file", size: 128 }]
+          }),
+        });
+        await filesView.open();
+        await new Promise(resolve => setImmediate(resolve));
+        const fileBtn = workspace.querySelector(".session-tools-file");
+        assert.ok(fileBtn, "session-files 应渲染文件项按钮");
+        timers.clear();
+        fileBtn.dispatchEvent({ type: "pointerenter", pointerType: "mouse" });
+        assert.equal(timers.size, 1, "文件树悬停应启动 60ms 预热防抖");
+        assert.equal([...timers.values()][0].ms, 60);
+        fileBtn.dispatchEvent({ type: "pointerleave", pointerType: "mouse" });
+        assert.equal(timers.size, 0, "快速划出文件树行应取消防抖预热");
+        fileBtn.dispatchEvent({ type: "pointerenter", pointerType: "mouse" });
+        const hoverCb = [...timers.values()][0].fn;
+        timers.clear();
+        hoverCb();
+        assert.equal(prefetchedFiles.length, 1, "文件树悬停满 60ms 应触发预热");
+        assert.equal(prefetchedFiles[0].payload.path, "README.md");
+        fileBtn.dispatchEvent({ type: "pointerdown", button: 2, pointerType: "mouse" });
+        assert.equal(prefetchedFiles.length, 2, "文件树右键按下应零延迟触发预热");
+        filesView.dispose?.();
+      },
+      {
+        globals: {
+          document: dom.document,
+          window: dom.window,
+          location: dom.window.location,
+          history: dom.window.history,
+          matchMedia: dom.window.matchMedia,
+          requestAnimationFrame: dom.window.requestAnimationFrame,
+          cancelAnimationFrame: dom.window.cancelAnimationFrame,
+          setTimeout: fakeSetTimeout,
+          clearTimeout: fakeClearTimeout,
+        },
+      }
+    );
+  }
+
+  // 3.3) 真实执行 session-tools/changes-views.js 验证变更列表 60ms 悬停防抖预热与右键按下预热
+  {
+    const dom = createMiniDom();
+    let timerSeq = 0;
+    const timers = new Map();
+    const fakeSetTimeout = (fn, ms) => { const id = ++timerSeq; timers.set(id, { fn, ms }); return id; };
+    const fakeClearTimeout = id => { timers.delete(id); };
+    const prefetchedChanges = [];
+    const onFileContextMenu = () => {};
+    onFileContextMenu.prefetch = (payload, ctx) => { prefetchedChanges.push({ payload, ctx }); };
+    await withHarnessMocks(
+      {
+        "attachments.js": { safeInlineImageSource: s => s },
+        "session-files.js": {
+          createWorkspaceBranch: () => dom.makeEl("span"),
+          displayWorkspaceName: v => String(v || ""),
+          displayWorkspacePath: v => String(v || ""),
+          setWorkspaceBranch() {},
+        },
+        "ui/button.js": { createButton: ({ label = "" } = {}) => dom.makeEl("button", "", label) },
+      },
+      async loader => {
+        const { createChangesViews } = await loader.importModule("session-tools/changes-views.js");
+        const fileList = dom.makeEl("div");
+        const detail = dom.makeEl("div");
+        dom.document.body.append(fileList, detail);
+        const project = {
+          number: 1,
+          rendered: "",
+          listView: dom.makeEl("div"),
+          buttons: new Map(),
+          groups: new Map(),
+          repos: new Map(),
+          searchCollapsed: new Set(),
+          ui: { query: "", scrollTop: 0, collapsed: {}, wrap: false },
+          list: {
+            revision: "rev-1",
+            root: "/repo",
+            repositories: [{ path: "", root: "/repo" }],
+            files: [{ path: "src/index.js", status: "M", section: "unstaged", repository: "" }],
+          },
+        };
+        const store = {
+          state: { project, displayedProject: null },
+          ownsProject: p => p === project,
+          markViewChanged() {},
+          finishDetailRequest() {},
+        };
+        const views = createChangesViews({
+          getContext: () => ({ threadId: "t-1", contextKey: "t-1" }),
+          openImagePreview() {},
+          onFileContextMenu,
+          navigationOwner: "nav-1",
+          store,
+          dom: {
+            changesStatus: dom.makeEl("p"),
+            fileSearch: dom.makeEl("input"),
+            fileSearchControl: { sync() {} },
+            fileList,
+            rootLocation: { set() {}, setPath() {}, setBranch() {} },
+            detail,
+            detailTitle: dom.makeEl("h2"),
+            detailLocation: { set() {}, setPath() {}, setBranch() {} },
+            detailControls: dom.makeEl("div"),
+            diffStats: dom.makeEl("span"),
+            wrapButton: dom.makeEl("button"),
+            wrapButtonSkel: dom.makeEl("span"),
+            detailNotice: dom.makeEl("p"),
+            detailControlsScroll: { sync() {} },
+          },
+          hooks: { isDisposed: () => false },
+        });
+        views.renderFiles(project);
+        const changeBtn = fileList.querySelector(".session-tools-file");
+        assert.ok(changeBtn, "changes-views 应渲染变更文件按钮");
+        changeBtn.dispatchEvent({ type: "pointerenter", pointerType: "mouse" });
+        assert.equal(timers.size, 1, "变更列表悬停应启动 60ms 防抖预热");
+        assert.equal([...timers.values()][0].ms, 60);
+        changeBtn.dispatchEvent({ type: "pointerleave", pointerType: "mouse" });
+        assert.equal(timers.size, 0, "划出变更项应取消防抖预热");
+        changeBtn.dispatchEvent({ type: "pointerenter", pointerType: "mouse" });
+        const hoverCb = [...timers.values()][0].fn;
+        timers.clear();
+        hoverCb();
+        assert.equal(prefetchedChanges.length, 1, "变更列表悬停满 60ms 应触发预热");
+        assert.equal(prefetchedChanges[0].payload.path, "src/index.js");
+        changeBtn.dispatchEvent({ type: "pointerdown", button: 2, pointerType: "mouse" });
+        assert.equal(prefetchedChanges.length, 2, "变更列表右键按下应零延迟触发预热");
+        views.dispose();
+      },
+      {
+        globals: {
+          document: dom.document,
+          window: dom.window,
+          setTimeout: fakeSetTimeout,
+          clearTimeout: fakeClearTimeout,
+        },
+      }
+    );
+  }
 });
 
 test("[行内 @文件提及] @ 候选弹窗菜单项禁用 hover 提示（移除按钮/文件名/路径全部 title，保留 aria-label）", async () => {
-  const menuCtrlSrc = await readFile(path.join(assetRoot, "features/composer/session-menu-controller.js"), "utf8");
-  const makeEl = (tag, className = "", text = null) => {
-    const attrs = new Map();
-    const children = [];
-    const el = {
-      tag, className, textContent: text ?? "", children,
-      set title(v) { if (v) attrs.set("title", String(v)); else attrs.delete("title"); },
-      get title() { return attrs.get("title") || ""; },
-      setAttribute(k, v) { attrs.set(k, String(v)); },
-      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
-      hasAttribute(k) { return attrs.has(k); },
-      removeAttribute(k) { attrs.delete(k); },
-      append(...nodes) { children.push(...nodes); },
-      addEventListener() {}
-    };
-    return el;
+  const dom = createMiniDom();
+  const collectTitles = node => {
+    const list = [];
+    if (node.hasAttribute("title")) list.push(`${node.tag}.${node.className}=${node.getAttribute("title")}`);
+    for (const child of node.children || []) list.push(...collectTitles(child));
+    return list;
   };
   await withHarnessMocks(
     {
       "ui/dom.js": {
-        element: makeEl,
+        element: dom.makeEl,
         button: (text, label, _action, className = "") => {
-          const node = makeEl("button", className, text);
+          const node = dom.makeEl("button", className, text);
           node.type = "button";
           node.title = label;
           node.setAttribute("aria-label", label);
           return node;
         },
       },
-      "ui/icons.js": { icon: name => makeEl("span", `icon-${name}`) },
-      "ui/input.js": { createSearchInput: () => makeEl("input") },
+      "ui/icons.js": { icon: name => dom.makeEl("span", `icon-${name}`) },
+      "ui/input.js": { createSearchInput: () => dom.makeEl("input") },
     },
     async loader => {
       const { createMenuItem } = await loader.importModule("ui/menu-parts.js");
@@ -744,12 +1268,6 @@ test("[行内 @文件提及] @ 候选弹窗菜单项禁用 hover 提示（移除
         labelTag: "strong",
         className: "file-mention-option"
       });
-      const collectTitles = node => {
-        const list = [];
-        if (node.hasAttribute("title")) list.push(`${node.tag}.${node.className}=${node.getAttribute("title")}`);
-        for (const child of node.children || []) list.push(...collectTitles(child));
-        return list;
-      };
       assert.deepEqual(collectTitles(item), [], "suppressTooltip=true 时按钮、文件名与路径描述均不得带 title 属性");
       assert.equal(item.getAttribute("aria-label"), "文件 scripts/harness-source.mjs（变更 M）", "移除 hover 提示时须保留 aria-label 无障碍朗读");
 
@@ -763,10 +1281,149 @@ test("[行内 @文件提及] @ 候选弹窗菜单项禁用 hover 提示（移除
     }
   );
 
-  const blockMatch = menuCtrlSrc.match(/createMenuItem\(\{[\s\S]*?className:\s*`file-mention-option[\s\S]*?\}\);/);
-  assert.ok(blockMatch, "应能定位 session-menu-controller.js 中的 file-mention-option 构造块");
-  assert.match(blockMatch[0], /\bsuppressTooltip:\s*true\b/, "@ 弹窗菜单项必须显式传入 suppressTooltip: true");
-  assert.doesNotMatch(blockMatch[0], /\btitle:\s*relPath\b/, "@ 弹窗菜单项不应再传入 title: relPath");
+  // 真实运行 session-menu-controller.js 渲染 @ 候选弹窗，校验 .file-mention-option 不带任何 title 且保留 aria-label
+  {
+    const mDom = createMiniDom();
+    const prompt = mDom.makeEl("div", "prompt");
+    const fileMentionMenu = mDom.makeEl("div", "composer-popover");
+    fileMentionMenu.hidden = true;
+    const skillMenu = mDom.makeEl("div"); skillMenu.hidden = true;
+    const modelMenu = mDom.makeEl("div"); modelMenu.hidden = true;
+    mDom.document.body.append(prompt, fileMentionMenu, skillMenu, modelMenu);
+    mDom.document.activeElement = prompt;
+
+    await withHarnessMocks(
+      {
+        "platform.js": { ...(await import("../assets/harness/platform.js")), isAndroidContainer: () => false },
+        "attachments.js": { ...(await import("../assets/harness/attachments.js")), composerLocalInputsSupported: () => false },
+        "ui/dom.js": {
+          $: sel => mDom.document.querySelector(sel),
+          element: mDom.makeEl,
+          button: (text, label, action, className = "") => {
+            const node = mDom.makeEl("button", className, text);
+            node.type = "button";
+            node.title = label;
+            node.setAttribute("aria-label", label);
+            if (action) node.onclick = action;
+            return node;
+          },
+        },
+        "ui/icons.js": { icon: name => mDom.makeEl("span", `icon-${name}`), promptOptimizationIcon: () => mDom.makeEl("span", "opt-icon") },
+        "ui/file-icons.js": { applyWorkspaceFileIcon() {} },
+        "ui/notice.js": { notice() {}, syncNoticeOwner() {} },
+        "ui/popup.js": {
+          ...(await import("../assets/harness/ui/popup.js")),
+          activePopup: null, closePopup() {}, fitPopup() {}, openPopup() {}, togglePopup() {},
+        },
+        "core/overlay-coordinator.js": {
+          closeOverlaysForOwner() {}, pathContainsNode: () => false, registerOverlay: () => () => {},
+        },
+        "core/pane-registry.js": {
+          ...(await import("../assets/harness/core/pane-registry.js")),
+          conversationPaneFromNode: () => null,
+        },
+        "core/state.js": {
+          app: null,
+          getConnected: () => true,
+          getTransportConnected: () => true,
+          getBusy: () => false,
+          getNativeConnectionVersion: () => 1,
+          getPageLeaving: () => false,
+          getStopping: () => false,
+          getSidebar: () => ({ projects: [{ id: "proj-1", name: "Repo", path: "/repo" }], threads: [] }),
+          session: { transport: "desktop", readOnly: false, device: { id: "dev-1" }, capabilities: { workspaceMentionSearch: true } },
+          setSession() {}, setSidebar() {}, setConnected() {}, setTransportConnected() {},
+          setBusy() {}, setNativeConnectionVersion() {}, setPageLeaving() {}, setStopping() {},
+          syncCoreStateStore() {}, updateConnectionState() {}, resetCoreStateStore() {},
+          getCoreState: () => ({}), getCoreStateRevision: () => 0,
+          subscribeCoreState: () => () => {}, subscribeCoreStateSelector: () => () => {},
+          batchCoreState: fn => fn?.(),
+          coreStateStore: { getState: () => ({}), getRevision: () => 0, setState() {}, subscribe: () => () => {}, subscribeSelector: () => () => {}, batch: fn => fn?.() },
+        },
+        "features/api.js": {
+          api: async endpoint => {
+            if (endpoint === "/api/workspace/mention-search") {
+              return {
+                ok: true,
+                items: [{ path: "scripts/harness-source.mjs", name: "harness-source.mjs", isDir: false, changed: true, changeStatus: "M" }],
+              };
+            }
+            return { ok: true };
+          },
+          operationErrorState: () => null,
+          receiptResultState: () => null,
+          promoteReadPriority() {},
+          readTurnIndex: async () => ({}),
+          readTurnsAround: async () => ({}),
+          hydrateToolOutput: async () => ({}),
+        },
+        "features/composer/prompt-editor.js": createPromptEditorMock({
+          promptPlainText: () => "@harness",
+          promptSelection: () => ({ start: 8, end: 8 }),
+          promptSlashSnapshot: () => ({
+            value: "@harness",
+            selectionStart: 8,
+            selectionEnd: 8,
+            selection: { start: 8, end: 8 },
+            collapsed: true,
+            minStart: 0,
+            tokenOffsets: null,
+          }),
+        }),
+        "features/composer/skills.js": {
+          ensureAntigravityCommandCatalog() {}, syncPaneSkills() {},
+        },
+        "features/shell-state.js": { ...(await import("../assets/harness/features/shell-state.js")), sessionTools: null },
+      },
+      async loader => {
+        const actionsMod = await loader.importModule("core/actions.js");
+        actionsMod.registerActions(Object.fromEntries(actionsMod.ACTION_NAMES.map(name => [name, async () => {}])));
+        const { createSessionMenuController } = await loader.importModule("features/composer/session-menu-controller.js");
+        const ctrl = createSessionMenuController({
+          pane: { id: "main", primaryMain: true, visible: true, mode: "main", refs: {}, isActiveThread: () => false },
+          state: { sending: false, selectedSkills: [], selectedFileMentions: [], selectedGoal: false, selectedScheduledAt: null },
+          dom: {
+            form: mDom.makeEl("form"), prompt, addBtn: mDom.makeEl("button"), modelBtn: mDom.makeEl("button"),
+            modelMenu, skillMenu, skillMenuId: "sm", fileMentionMenu, fileMentionMenuId: "fm",
+            contextInfoBtn: mDom.makeEl("button"), projectSelect: null,
+          },
+          capabilities: { writable: true, fixedThread: false, fileMentions: true },
+          attachments: { openFilePicker() {} },
+          lifecycleAbort: new AbortController(),
+          getThreadId: () => "thread-1",
+          activeThread: () => ({ id: "thread-1", cwd: "/repo" }),
+          isCreating: () => false,
+          getDraftKey: () => "thread-1",
+          activePaneBackend: () => "codex",
+          activePaneInstanceId: () => "codex:local",
+          isReadOnly: () => false,
+          isDisposed: () => false,
+          hasPendingReceipt: () => false,
+          rememberDraft() {},
+          updateComposer() {},
+        });
+        ctrl.updateFileMentionMenu();
+        // 等待 100ms 防抖与异步 API 回包
+        await new Promise(resolve => setTimeout(resolve, 160));
+        const opt = fileMentionMenu.querySelector(".file-mention-option");
+        assert.ok(opt, "session-menu-controller 应渲染 .file-mention-option 菜单项");
+        assert.deepEqual(collectTitles(opt), [], "@ 候选菜单项及其子节点均不得含 title 属性");
+        assert.equal(opt.getAttribute("aria-label"), "文件 scripts/harness-source.mjs（变更 M）");
+        ctrl.dispose();
+      },
+      {
+        globals: {
+          document: mDom.document,
+          window: mDom.window,
+          localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+          sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+          matchMedia: mDom.window.matchMedia,
+          requestAnimationFrame: mDom.window.requestAnimationFrame,
+          cancelAnimationFrame: mDom.window.cancelAnimationFrame,
+        },
+      }
+    );
+  }
 });
 
 test("[跨项目单草稿对齐 Codex App] fileMentions.projectId 与 quotes.sourceProjectId 透传及失效 Skill 提交剥离", async () => {
@@ -795,16 +1452,165 @@ test("[跨项目单草稿对齐 Codex App] fileMentions.projectId 与 quotes.sou
   const serializedQuotes = serializeQuotesPayload([qA]);
   assert.equal(serializedQuotes[0]?.sourceProjectId, "proj-a");
 
-  // 3) 静态核验 input-content.js 与 prosemirror-prompt.js 对失效灰态 Skill 的处理闭环
-  const [inputContentSrc, pmSrc, menuCtrlSrc] = await Promise.all([
-    readFile(path.join(assetRoot, "features/composer/input-content.js"), "utf8"),
-    readFile(path.join(assetRoot, "features/composer/prosemirror-prompt.js"), "utf8"),
-    readFile(path.join(assetRoot, "features/composer/session-menu-controller.js"), "utf8")
-  ]);
-  assert.match(inputContentSrc, /\.filter\(skill => typeof skill\?\.path === "string" && skill\.path\.trim\(\)\.length > 0\)/,
-    "composerDraft.skills 必须同步过滤 path 为空的灰态失效 Skill");
-  assert.match(pmSrc, /export function syncPmSkillMentions\(/, "prosemirror-prompt.js 必须导出 syncPmSkillMentions");
-  assert.match(menuCtrlSrc, /syncSkillMentionsFromCatalog\(\);/, "目录刷新后必须自动同步 Skill 胶囊有效/灰态");
+  // 3) 真实执行 input-content.js、prosemirror-prompt.js 与 session-menu-controller.js 校验失效灰态 Skill 处理闭环
+  await withComposerPromptModules(async ({ inputContent: { composerInputContent } }) => {
+    const content = composerInputContent({
+      text: "执行检查",
+      skills: [
+        { name: "valid-skill", path: "/repo/.agents/skills/valid/SKILL.md", _offset: 0, _order: 0 },
+        { name: "stale-skill", path: "", _offset: 2, _order: 1 },
+        { name: "blank-skill", path: "   ", _offset: 3, _order: 2 },
+      ],
+    });
+    assert.deepEqual(
+      content.skills,
+      [{ name: "valid-skill", path: "/repo/.agents/skills/valid/SKILL.md" }],
+      "提交载荷 skills 必须剥离 path 为空的失效灰态 Skill"
+    );
+    assert.deepEqual(
+      content.composerDraft.skills,
+      [{ name: "valid-skill", path: "/repo/.agents/skills/valid/SKILL.md", _offset: 0, _order: 0 }],
+      "composerDraft.skills 必须同步过滤 path 为空的灰态失效 Skill"
+    );
+  });
+
+  {
+    const dom = createMiniDom();
+    await withHarnessMocks(
+      {
+        "platform.js": { ...(await import("../assets/harness/platform.js")), isAndroidContainer: () => false },
+        "ui/icons.js": { icon: name => dom.makeEl("span", `icon-${name}`), promptOptimizationIcon: () => dom.makeEl("span", "opt-icon") },
+        "ui/file-icons.js": { applyWorkspaceFileIcon() {} },
+        "ui/clipboard.js": { serializeRichSkillSelection: () => "" },
+      },
+      async loader => {
+        const pmMod = await loader.importModule("features/composer/prosemirror-prompt.js");
+        assert.equal(typeof pmMod.syncPmSkillMentions, "function", "prosemirror-prompt.js 必须导出 syncPmSkillMentions");
+        assert.equal(pmMod.syncPmSkillMentions(dom.makeEl("div"), [], { backend: "codex" }), false, "未挂载 PM 视图的节点安全返回 false");
+      },
+      { globals: { document: dom.document, window: dom.window } }
+    );
+  }
+
+  {
+    const dom = createMiniDom();
+    const prompt = dom.makeEl("div");
+    const skillMenu = dom.makeEl("div"); skillMenu.hidden = true;
+    const fileMentionMenu = dom.makeEl("div"); fileMentionMenu.hidden = true;
+    const modelMenu = dom.makeEl("div"); modelMenu.hidden = true;
+    const syncCalls = [];
+    const catalogMap = new Map([["scope-1", { loadedAt: Date.now(), items: [{ name: "s1", path: "/skills/s1/SKILL.md" }] }]]);
+    await withHarnessMocks(
+      {
+        "platform.js": { ...(await import("../assets/harness/platform.js")), isAndroidContainer: () => false },
+        "attachments.js": { ...(await import("../assets/harness/attachments.js")), composerLocalInputsSupported: () => false },
+        "ui/dom.js": { $: sel => dom.document.querySelector(sel), element: dom.makeEl, button: () => dom.makeEl("button") },
+        "ui/icons.js": { icon: name => dom.makeEl("span", `icon-${name}`), promptOptimizationIcon: () => dom.makeEl("span", "opt-icon") },
+        "ui/file-icons.js": { applyWorkspaceFileIcon() {} },
+        "ui/notice.js": { notice() {}, syncNoticeOwner() {} },
+        "ui/popup.js": {
+          ...(await import("../assets/harness/ui/popup.js")),
+          activePopup: null, closePopup() {}, fitPopup() {}, openPopup() {}, togglePopup() {},
+        },
+        "core/overlay-coordinator.js": { closeOverlaysForOwner() {}, pathContainsNode: () => false, registerOverlay: () => () => {} },
+        "core/pane-registry.js": {
+          ...(await import("../assets/harness/core/pane-registry.js")),
+          conversationPaneFromNode: () => null,
+        },
+        "core/state.js": {
+          app: null,
+          getConnected: () => true, getTransportConnected: () => true, getBusy: () => false,
+          getNativeConnectionVersion: () => 1, getPageLeaving: () => false, getStopping: () => false,
+          getSidebar: () => ({ projects: [], threads: [] }),
+          session: { device: { id: "dev-1" }, readOnly: false, capabilities: {} },
+          setSession() {}, setSidebar() {}, setConnected() {}, setTransportConnected() {},
+          setBusy() {}, setNativeConnectionVersion() {}, setPageLeaving() {}, setStopping() {},
+          syncCoreStateStore() {}, updateConnectionState() {}, resetCoreStateStore() {},
+          getCoreState: () => ({}), getCoreStateRevision: () => 0,
+          subscribeCoreState: () => () => {}, subscribeCoreStateSelector: () => () => {},
+          batchCoreState: fn => fn?.(),
+          coreStateStore: { getState: () => ({}), getRevision: () => 0, setState() {}, subscribe: () => () => {}, subscribeSelector: () => () => {}, batch: fn => fn?.() },
+        },
+        "features/api.js": {
+          api: async () => ({ ok: true }),
+          operationErrorState: () => null,
+          receiptResultState: () => null,
+          promoteReadPriority() {},
+          readTurnIndex: async () => ({}),
+          readTurnsAround: async () => ({}),
+          hydrateToolOutput: async () => ({}),
+        },
+        "features/composer/prompt-editor.js": createPromptEditorMock({
+          syncPmSkillMentions: (p, skills, opts) => { syncCalls.push({ p, skills, opts }); return true; },
+        }),
+        "features/composer/skills.js": { ensureAntigravityCommandCatalog() {}, syncPaneSkills() {} },
+        "features/shell-state.js": { ...(await import("../assets/harness/features/shell-state.js")), sessionTools: null },
+      },
+      async loader => {
+        const actionsMod = await loader.importModule("core/actions.js");
+        actionsMod.registerActions(Object.fromEntries(actionsMod.ACTION_NAMES.map(name => [name, async () => {}])));
+        const skillCatalogMod = await loader.importModule("features/composer/skill-catalog.js");
+        const skillContextMod = await loader.importModule("features/composer/skill-context.js");
+        const targetCtx = skillContextMod.resolveSkillTargetContext({
+          creating: false,
+          threadId: "thread-1",
+          thread: { id: "thread-1", cwd: "/repo" },
+          backend: "codex",
+          instanceId: "codex:local",
+          pane: { id: "main", mode: "main" },
+        });
+        const realScope = targetCtx?.scope || "";
+        const realScopeKey = skillCatalogMod.skillScopeKey(realScope);
+        skillCatalogMod.setGlobalSkillsLoadedAt(Date.now());
+        skillCatalogMod.skillCatalogs.set(realScopeKey, { loadedAt: Date.now(), data: [{ name: "s1", path: "/skills/s1/SKILL.md" }] });
+        skillCatalogMod.setSkillScope(realScope);
+        skillCatalogMod.setSkillChoices([{ name: "s1", path: "/skills/s1/SKILL.md" }]);
+        const { createSessionMenuController } = await loader.importModule("features/composer/session-menu-controller.js");
+        let draftSaved = 0;
+        const ctrl = createSessionMenuController({
+          pane: { id: "main", primaryMain: true, visible: true, mode: "main", refs: {}, isActiveThread: () => false },
+          state: { sending: false, selectedSkills: [{ name: "s1", path: "/skills/s1/SKILL.md" }], selectedFileMentions: [], selectedGoal: false, selectedScheduledAt: null },
+          dom: {
+            prompt, addBtn: dom.makeEl("button"), modelBtn: dom.makeEl("button"),
+            modelMenu, skillMenu, skillMenuId: "sm", fileMentionMenu, fileMentionMenuId: "fm",
+            contextInfoBtn: dom.makeEl("button"), projectSelect: null,
+          },
+          capabilities: { writable: true, fixedThread: false },
+          attachments: {
+            openFilePicker() {}, canAddLocalInputs: () => false, canAddImages: () => false,
+            openImagePicker() {}, openLocalFilePicker() {},
+          },
+          lifecycleAbort: new AbortController(),
+          getThreadId: () => "thread-1",
+          activeThread: () => ({ id: "thread-1", cwd: "/repo" }),
+          isCreating: () => false,
+          getDraftKey: () => "thread-1",
+          activePaneBackend: () => "codex",
+          activePaneInstanceId: () => "codex:local",
+          isReadOnly: () => false,
+          isDisposed: () => false,
+          hasPendingReceipt: () => false,
+          goalComposerReason: () => "",
+          rememberDraft: () => { draftSaved += 1; },
+          updateComposer() {},
+        });
+        ctrl.onSkillsUpdated(realScope);
+        assert.equal(syncCalls.length, 1, "目录刷新后 onSkillsUpdated 必须自动调用 syncPmSkillMentions 同步 Skill 胶囊");
+        assert.equal(syncCalls[0].p, prompt);
+        assert.equal(syncCalls[0].opts.backend, "codex");
+        assert.equal(draftSaved, 1, "胶囊变化后必须同步保存草稿");
+        ctrl.dispose();
+      },
+      {
+        globals: {
+          document: dom.document,
+          window: dom.window,
+          localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+          sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+        },
+      }
+    );
+  }
 });
 
 test("[跨项目 @file 收口] 绝对路径气泡渲染与去重、跨项目重名消歧与跨项目目录打开", async () => {
@@ -870,13 +1676,167 @@ test("[跨项目 @file 收口] 绝对路径气泡渲染与去重、跨项目重�
   assert.equal(bubbleMap.get("E:/code/projA/README.md")?.fullText, "projA/README.md");
   assert.equal(bubbleMap.get("E:/code/projB/README.md")?.fullText, "projB/README.md");
 
-  // 4) 跨项目目录芯片点击透传 projectId 给 sessionTools.open("files", { projectId })
-  const [editorBindingsSrc, toolsSrc] = await Promise.all([
-    readFile(path.join(assetRoot, "features/composer/composer-editor-bindings.js"), "utf8"),
-    readFile(path.join(assetRoot, "session-tools.js"), "utf8")
-  ]);
-  assert.match(editorBindingsSrc, /sessionTools\?\.open\?\.\("files",\s*mentionProjectId \? \{ projectId: mentionProjectId \} : undefined\)/);
-  assert.match(toolsSrc, /function open\(name,\s*\{ projectId = null \} = \{\}\)/);
+  // 4) 真实执行 composer-editor-bindings.js 与 session-tools.js 验证跨项目目录芯片点击透传 projectId
+  {
+    const dom = createMiniDom();
+    const prompt = dom.makeEl("div", "prompt");
+    const form = dom.makeEl("form");
+    const openCalls = [];
+    const notices = [];
+    await withHarnessMocks(
+      {
+        "attachments.js": { ...(await import("../assets/harness/attachments.js")), LONG_PASTE_TEXT_THRESHOLD: 16 * 1024 },
+        "platform.js": { ...(await import("../assets/harness/platform.js")), isAndroidContainer: () => false },
+        "core/state.js": {
+          app: null,
+          getSidebar: () => ({ projects: [{ id: "proj-a", name: "Alpha" }], threads: [] }),
+          session: { device: { id: "dev-1" }, readOnly: false },
+          getConnected: () => true,
+          getTransportConnected: () => true,
+          getBusy: () => false,
+          getNativeConnectionVersion: () => 1,
+          getPageLeaving: () => false,
+          getStopping: () => false,
+          setSession() {}, setSidebar() {}, setConnected() {}, setTransportConnected() {},
+          setBusy() {}, setNativeConnectionVersion() {}, setPageLeaving() {}, setStopping() {},
+          syncCoreStateStore() {}, updateConnectionState() {}, resetCoreStateStore() {},
+          getCoreState: () => ({}), getCoreStateRevision: () => 0,
+          subscribeCoreState: () => () => {}, subscribeCoreStateSelector: () => () => {},
+          batchCoreState: fn => fn?.(),
+          coreStateStore: { getState: () => ({}), getRevision: () => 0, setState() {}, subscribe: () => () => {}, subscribeSelector: () => () => {}, batch: fn => fn?.() },
+        },
+        "core/util.js": { randomId: () => "id-1" },
+        "ui/clipboard.js": { ...(await import("../assets/harness/ui/clipboard.js")), copyRichContent: async () => true, copyText: async () => true },
+        "ui/notice.js": { notice: msg => notices.push(msg), syncNoticeOwner() {} },
+        "ui/popup.js": { ...(await import("../assets/harness/ui/popup.js")), activePopup: null },
+        "features/approval-deck.js": {
+          applyCompactApprovalDeck() {}, cancelAllQuestionAutoAdvance() {}, cancelQuestionAutoAdvance() {},
+          closeAllApprovalDeckOverlays() {}, closeApprovalDeckOverlays() {}, collectExistingApprovalCards: () => [],
+          expandComposerForApprovalEditing() {}, getApprovalPanelMode: () => "idle",
+          hasActiveApprovalRequests: () => false, resetApprovalPanelState() {},
+          restoreAllComposerFocusApprovalDecks() {}, setApprovalPanelMode() {},
+        },
+        "features/queue/queued-edit.js": { maybeEditLastQueuedMessageFromKeydown: () => false, undoQueuedMessageEdit() {} },
+        "features/shell-state.js": {
+          ...(await import("../assets/harness/features/shell-state.js")),
+          sessionTools: { open: (name, opts) => openCalls.push({ name, opts }), openFile() {} },
+        },
+        "features/composer/new-chat.js": { changeCreationBackend() {}, changeCreationProject() {} },
+        "features/composer/permissions.js": { changeComposerPermissions() {}, loadInstancePermissionCatalog() {} },
+        "features/composer/prompt-edit-history.js": { configurePromptEditor() {} },
+        "features/composer/prompt-editor.js": createPromptEditorMock(),
+        "features/composer/warm.js": { warmSessionOnInput() {} },
+        "features/quotes/render.js": {
+          closeQuotePreviewPopover() {},
+          locateQuoteTarget: async () => false,
+          openQuotePreviewPopover() {},
+          renderComposerQuotesBar() {},
+          renderMessageQuotesBar: () => null,
+        },
+      },
+      async loader => {
+        const { bindComposerEditor } = await loader.importModule("features/composer/composer-editor-bindings.js");
+        const abortCtrl = new AbortController();
+        const cleanup = bindComposerEditor({
+          pane: { id: "main", mode: "main", visible: true, refs: {} },
+          state: { sending: false, selectedSkills: [], selectedFileMentions: [], selectedQuotes: [] },
+          refs: {
+            prompt, form, sendBtn: dom.makeEl("button"), approvalArea: dom.makeEl("div"),
+            permissionsBtn: null, projectSelect: null, backendSelect: null,
+            skillMenu: dom.makeEl("div"), fileMentionMenu: dom.makeEl("div"), modelMenu: dom.makeEl("div"),
+          },
+          options: {},
+          capabilities: { writable: true },
+          attachments: { pasteImages: () => false, addLocalFiles() {} },
+          lifecycleAbort: abortCtrl,
+          menuController: { closeSkillMenu() {}, closeFileMentionMenu() {}, updateSkillMenu() {}, updateFileMentionMenu() {}, handleSlashKeydown: () => false, handleAtKeydown: () => false },
+          auxController: { openSchedulePicker() {} },
+          sendController: { send: async () => {} },
+          getThreadId: () => "thread-1",
+          activeThread: () => ({ id: "thread-1", cwd: "/repo" }),
+          isCreating: () => false,
+          isReadOnly: () => false,
+          isPromptReadOnly: () => false,
+          isPaneConnected: () => true,
+          isDisposed: () => false,
+          activePaneBackend: () => "codex",
+          activePaneInstanceId: () => "codex:local",
+          activeEditingQueued: () => null,
+          currentSendShortcutMode: () => "enter",
+          isQuotesDisabled: () => false,
+          getDraftKey: () => "thread-1",
+          getOwnerScope: () => "scope-1",
+          updateSessionComposer() {},
+        });
+        const crossDirChip = dom.makeEl("span", "inline-file");
+        crossDirChip.setAttribute("data-file-mention-path", "src/utils");
+        crossDirChip.setAttribute("data-file-mention-dir", "true");
+        crossDirChip.setAttribute("data-file-mention-project-id", "proj-a");
+        prompt.append(crossDirChip);
+        prompt.dispatchEvent({ type: "click", target: crossDirChip, clientX: 5, clientY: 5 });
+        assert.deepEqual(openCalls.at(-1), { name: "files", opts: { projectId: "proj-a" } }, "跨项目目录芯片点击必须透传 { projectId }");
+
+        const localDirChip = dom.makeEl("span", "inline-file");
+        localDirChip.setAttribute("data-file-mention-path", "docs");
+        localDirChip.setAttribute("data-file-mention-dir", "true");
+        prompt.append(localDirChip);
+        prompt.dispatchEvent({ type: "click", target: localDirChip, clientX: 5, clientY: 5 });
+        assert.deepEqual(openCalls.at(-1), { name: "files", opts: undefined }, "同项目目录芯片点击不附加多余 projectId");
+        abortCtrl.abort();
+        cleanup?.();
+      },
+      { globals: { document: dom.document, window: dom.window } }
+    );
+  }
+
+  {
+    const dom = createMiniDom();
+    const openedTabs = [];
+    await withHarnessMocks(
+      {
+        "session-files.js": {
+          mountSessionFiles: () => ({ open() {}, dispose() {} }),
+          displayWorkspaceName: v => String(v || ""),
+          displayWorkspacePath: v => String(v || ""),
+          createWorkspaceBranch: () => dom.makeEl("span"),
+          setWorkspaceBranch() {},
+        },
+        "platform.js": { isAndroidContainer: () => false },
+        "ui/icons.js": { icon: name => dom.makeEl("span", `icon-${name}`) },
+        "task-views.js": { mountMobileTaskView: () => ({ dispose() {} }) },
+        "subagent-views.js": { mountMobileSubagentsView: () => ({ dispose() {} }) },
+        "session-tools/changes-pages.js": { mountSessionToolPages: () => ({ open() {}, dispose() {} }) },
+        "session-tools/reader-layout.js": {
+          createReaderLayout: () => new Proxy({
+            syncVisibility() {}, applyWidth() {}, dispose() {},
+          }, { get: (t, p) => (p in t ? t[p] : () => {}) }),
+        },
+        "session-tools/reader-tabs.js": {
+          tabKey: t => `${t.kind}:${t.sourceProjectId || ""}`,
+          createReaderTabs: () => new Proxy({
+            openTab: tab => openedTabs.push(tab),
+          }, { get: (t, p) => (p in t ? t[p] : () => {}) }),
+        },
+      },
+      async loader => {
+        const { mountSessionTools } = await loader.importModule("session-tools.js");
+        const workspace = dom.makeEl("div");
+        const trigger = dom.makeEl("button");
+        dom.document.body.append(workspace, trigger);
+        const tools = mountSessionTools({
+          workspace,
+          trigger,
+          getContext: () => ({ authorizationKey: "auth-1", contextKey: "thread-1", threadId: "thread-1", projectId: "proj-main" }),
+        });
+        tools.open("files", { projectId: "proj-a" });
+        assert.deepEqual(openedTabs.at(-1), { kind: "files", sourceProjectId: "proj-a" }, "session-tools.open 应将跨项目 projectId 透传为 sourceProjectId");
+        tools.open("files");
+        assert.deepEqual(openedTabs.at(-1), { kind: "files" }, "未指定跨项目 projectId 时不附加 sourceProjectId");
+        tools.dispose?.();
+      },
+      { globals: { document: dom.document, window: dom.window, matchMedia: dom.window.matchMedia } }
+    );
+  }
 });
 
 test("[第 2 轮架构收敛回归] WSL UNC 气泡属性保留与安全边界、排队取回手打同名/乱序跨项目无损恢复", async () => {

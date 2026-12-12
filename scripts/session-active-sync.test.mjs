@@ -128,21 +128,164 @@ test("installSessionActiveAnimationSync 单元测试：对齐星轨彗星动画�
   assert.equal(unrelatedAnim.startTime, 880, "不得影响无关动画");
   assert.equal(docGetAnimationsCalls, 0, "精准节点同步不得触发全文档 doc.getAnimations()");
 
-  // 5) 入口与生命周期显式联动契约
-  const [appJs, pageLifecycleJs] = await Promise.all([
-    readFile(path.join(HARNESS_ROOT, "app.js"), "utf8"),
-    readFile(path.join(HARNESS_ROOT, "features", "session", "page-lifecycle.js"), "utf8"),
-  ]);
+  // 5) 入口与生命周期显式联动真实执行校验（app.js 启动挂载 + page-lifecycle.js 回前台顺序联动）
+  const noop = () => {};
+  const asyncNoop = async () => {};
+  {
+    let installSyncCalls = 0;
+    const appDoc = {
+      hidden: false,
+      documentElement: { dataset: {} },
+      body: { append: noop, querySelector: () => null, querySelectorAll: () => [] },
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      getElementById: () => null,
+      addEventListener: noop,
+      removeEventListener: noop,
+    };
+    await withHarnessMocks(
+      {
+        "diagnostics.js": { configureAndroidDiagnostics: noop },
+        "platform.js": { installAndroidClickHapticFeedback: noop, postPlatformMessage: noop },
+        "ui/icons.js": { installSessionActiveAnimationSync: () => { installSyncCalls += 1; } },
+        "ui/popup.js": { registerAppMenuCloser: noop },
+        "ui/text-context-menu.js": { installTextContextMenu: noop },
+        "core/actions.js": { registerActions: noop },
+        "core/state.js": { session: null },
+        "features/api.js": { api: asyncNoop },
+        "features/appearance/apply.js": { startAppearance: noop },
+        "features/approval-state.js": { restoreQuestionReceipts: noop },
+        "features/approvals.js": { renderApprovals: noop },
+        "features/composer/composer-menus.js": { closeComposerMenus: noop, installComposerMenuViewportListeners: noop },
+        "features/composer/composer.js": { updateComposer: noop },
+        "features/composer/models.js": { loadModels: asyncNoop },
+        "features/composer/skills.js": { loadPaneSkillChoices: asyncNoop, loadSkillChoices: asyncNoop, refreshSkillCatalog: asyncNoop },
+        "features/conversation/compaction.js": { restoreCompactions: noop },
+        "features/conversation/events.js": { receive: noop },
+        "features/conversation/history-view.js": { flushStreamingTick: noop, renderMessages: noop, scheduleMessages: noop, scheduleStreamItemUpdate: noop },
+        "features/conversation/history.js": { reloadThread: asyncNoop },
+        "features/conversation/stream-pacer.js": { installStreamPacer: noop },
+        "features/conversation/pending-store.js": { restoreStoredPending: noop },
+        "features/conversation/pending.js": { mutate: asyncNoop, resolvePending: asyncNoop },
+        "features/conversation/selection.js": { selectThread: asyncNoop, showWelcome: noop, startNewChat: asyncNoop },
+        "features/global-input.js": { installBackNavigationHandlers: noop, installGlobalInputHandlers: noop },
+        "features/goal/composer.js": { restoreGoalComposerRecoveries: noop },
+        "features/local-files.js": { installLocalFileOpenListener: noop },
+        "features/messages/items.js": { renderItem: noop },
+        "features/messages/media.js": { installMarkdownRefresh: noop },
+        "features/messages/message-edit.js": { messageEditor: noop },
+        "features/notifications.js": { installNotificationOpenListener: noop },
+        "features/quotes/toolbar.js": { installQuoteSelectionController: noop, resolveContextMenuQuoteAction: noop },
+        "features/settings/shared.js": { receiveSharedSettings: noop, refreshSharedSettings: asyncNoop, saveSharedSettings: asyncNoop, syncSharedSettings: noop },
+        "features/queue/queue.js": { applyQueuedSendResult: noop, renderQueueArea: noop },
+        "features/queue/queued-edit-recovery.js": { renderQueuedEditRecoveryControls: noop },
+        "features/queue/state.js": { restoreQueuedEdits: noop },
+        "features/session/connection-state.js": { initialAuthenticationRequired: true, restoreAuthenticationRequirement: noop },
+        "features/session/connection.js": { installChannelConfigurationObserver: noop },
+        "features/session/lifecycle.js": { connect: asyncNoop, reconnectChangedAuthorization: asyncNoop },
+        "features/session/native-projects.js": { installNativeProjectListener: noop, openPendingNativeProject: asyncNoop },
+        "features/session/login.js": { handleInitialConnectionError: noop, requireAuthentication: noop, showLogin: noop },
+        "features/session/page-lifecycle.js": { installPageLifecycle: noop, retryConnectionRecovery: noop },
+        "features/session/side-panel.js": { applyWorkspaceWindowMode: noop, installSidePanelMessageListener: noop },
+        "features/shell.js": { shell: noop },
+        "features/sidebar/actions.js": { installSidebarPreferenceSync: noop },
+        "features/sidebar/deletion-state.js": { restoreThreadDeletions: noop },
+        "features/sidebar/list.js": { installSidebarPrioritySortSync: noop, loadSidebar: asyncNoop, renderSidebar: noop },
+      },
+      async loader => {
+        await loader.importModule("app.js");
+        assert.equal(installSyncCalls, 1, "app.js 启动入口必须调用 installSessionActiveAnimationSync()");
+      },
+      { globals: { document: appDoc, window: { addEventListener: noop, removeEventListener: noop } } }
+    );
+  }
+  {
+    const order = [];
+    const docListeners = new Map();
+    const lcDoc = {
+      hidden: true,
+      documentElement: { dataset: {}, style: {} },
+      activeElement: null,
+      addEventListener(type, fn) {
+        if (!docListeners.has(type)) docListeners.set(type, new Set());
+        docListeners.get(type).add(fn);
+      },
+      removeEventListener(type, fn) { docListeners.get(type)?.delete(fn); },
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      getElementById: () => null,
+    };
+    const lcWin = {
+      addEventListener: noop,
+      removeEventListener: noop,
+      dispatchEvent: () => true,
+      matchMedia: () => ({ matches: false, addEventListener: noop, removeEventListener: noop }),
+    };
+    await withHarnessMocks(
+      {
+        "ui/icons.js": {
+          ...(await import("../assets/harness/ui/icons.js")),
+          syncSessionActiveAnimations: () => { order.push("syncSessionActiveAnimations"); },
+        },
+        "ui/notice.js": { notice: noop, syncNoticeOwner: noop },
+        "core/pane-registry.js": {
+          ...(await import("../assets/harness/core/pane-registry.js")),
+          canMainPaneTakeFocus: () => false,
+          getMainPaneRef: () => null,
+          notifySidePanesVisibilityChanged: noop,
+          readMainSessionState: () => ({ selectedId: null, creating: false, thread: null }),
+        },
+        "features/sidebar/list.js": {
+          flushDeferredSidebarRender: () => { order.push("flushDeferredSidebarRender"); },
+          installSidebarPrioritySortSync: noop,
+          loadSidebar: asyncNoop,
+          renderSidebar: noop,
+          syncClientUnreadBadge: noop,
+          startClientUnreadBadgePolling: noop,
+          stopClientUnreadBadgePolling: noop,
+        },
+        "features/session/lifecycle.js": {
+          connect: asyncNoop, ensureStream: noop, probeConnectionRecovery: asyncNoop, rememberPageInputs: noop,
+          retireForegroundReads: noop, scheduleFastRecoveryProbe: noop, startConnectionPoll: noop,
+          stopConnectionPoll: noop, suspendPage: noop,
+        },
+        "features/session/login.js": { handleInitialConnectionError: noop, showConnectionRecovery: noop },
+        "features/shell-state.js": { ...(await import("../assets/harness/features/shell-state.js")), sessionTools: null, sessionMenu: null },
+      },
+      async loader => {
+        const actionsMod = await loader.importModule("core/actions.js");
+        actionsMod.registerActions(Object.fromEntries(actionsMod.ACTION_NAMES.map(n => [n, asyncNoop])));
+        const { installPageLifecycle } = await loader.importModule("features/session/page-lifecycle.js");
+        installPageLifecycle();
+        assert.equal(lcDoc.documentElement.dataset.pageHidden, "true", "隐藏启动时须置 data-page-hidden=true");
+        assert.deepEqual(order, [], "隐藏态不得触发回前台补绘与星轨同步");
+
+        lcDoc.hidden = false;
+        for (const fn of docListeners.get("visibilitychange") || []) fn();
+        assert.equal(lcDoc.documentElement.dataset.pageHidden, "false", "回前台后须解除 data-page-hidden");
+        assert.deepEqual(
+          order,
+          ["flushDeferredSidebarRender", "syncSessionActiveAnimations"],
+          "syncPageHiddenAttribute 解除隐藏态后须先补齐延后的侧栏 DOM 渲染，再同步重对齐星轨彗星"
+        );
+      },
+      {
+        globals: {
+          document: lcDoc,
+          window: lcWin,
+          location: new URL("http://127.0.0.1:45222/"),
+          history: { state: null, pushState: noop, replaceState: noop },
+          CustomEvent: class { constructor(t, o) { this.type = t; this.detail = o?.detail; } },
+          matchMedia: lcWin.matchMedia,
+          EventSource: { OPEN: 1 },
+          localStorage: { getItem: () => null, setItem: noop, removeItem: noop },
+          sessionStorage: { getItem: () => null, setItem: noop, removeItem: noop },
+        },
+      }
+    );
+  }
+
   const css = loadHarnessCss();
-  assert.match(appJs, /import\s*\{\s*installSessionActiveAnimationSync\s*\}\s*from\s*"\.\/ui\/icons\.js"/);
-  assert.match(appJs, /installSessionActiveAnimationSync\(\);/);
-  assert.match(pageLifecycleJs, /import\s*\{\s*syncSessionActiveAnimations\s*\}\s*from\s*"\.\.\/\.\.\/ui\/icons\.js"/);
-  assert.match(pageLifecycleJs, /flushDeferredSidebarRender/);
-  assert.match(
-    pageLifecycleJs,
-    /const syncPageHiddenAttribute[\s\S]*?flushDeferredSidebarRender\(\)[\s\S]*?syncSessionActiveAnimations\(\)/,
-    "syncPageHiddenAttribute 解除隐藏态后须先补齐延后的侧栏 DOM 渲染，再同步重对齐星轨彗星"
-  );
   assert.ok(css.getKeyframes("session-active-orbit").length > 0, "须定义 @keyframes session-active-orbit");
   assert.ok(css.getKeyframes("session-active-halo").length > 0, "须定义 @keyframes session-active-halo");
   assert.ok(
