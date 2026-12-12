@@ -1926,20 +1926,19 @@ test("[R1-P1] ARCH-005：backgroundOutput 空串不误屏蔽延迟水合、hasPe
           describeTask: (t, e) => { describeCalls += 1; return describeTaskObject(t, e); },
           buildTaskActions: (t, e, h) => { buildCalls += 1; return buildTaskActionDescriptors(t, e, h); }
         });
-        const standalone = resolveTaskViewActions(c.task, c.env, handlers);
         const injStop = injected.actions.find(a => a.value === "stop") || null;
-        const stdStop = standalone.actions.find(a => a.value === "stop") || null;
         assert.equal(Boolean(injStop), c.expectedStop.present, `${c.name}: 注入模式停止入口存在性`);
-        assert.equal(Boolean(stdStop), c.expectedStop.present, `${c.name}: 降级模式停止入口存在性`);
         if (c.expectedStop.present) {
           assert.equal(injStop.disabled, c.expectedStop.disabled, `${c.name}: disabled`);
-          assert.equal(stdStop.disabled, c.expectedStop.disabled, `${c.name}: fallback disabled`);
           assert.equal(injStop.loading, c.expectedStop.loading, `${c.name}: loading`);
-          assert.equal(stdStop.loading, c.expectedStop.loading, `${c.name}: fallback loading`);
           assert.equal(injStop.label, c.expectedStop.label, `${c.name}: label`);
-          assert.equal(stdStop.label, c.expectedStop.label, `${c.name}: fallback label`);
         }
       }
+      assert.throws(
+        () => resolveTaskViewActions(cases[0].task, cases[0].env, { onStop: noop }),
+        /显式注入 describeTask 与 buildTaskActions/,
+        "未注入能力描述器时必须抛出明确错误，不再静默回退至本地副本"
+      );
       assert.equal(describeCalls, cases.length);
       assert.equal(buildCalls, cases.length);
     }

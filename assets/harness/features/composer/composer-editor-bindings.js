@@ -525,7 +525,7 @@ export function bindComposerEditor({
           placement: "inline",
           text: quoteChip.dataset?.inlineQuoteText || ""
         });
-        if (matched && typeof openQuotePreviewPopover === "function") {
+        if (matched) {
           event.stopPropagation();
           menuController.closeSkillMenu();
           menuController.closeFileMentionMenu();
@@ -537,7 +537,7 @@ export function bindComposerEditor({
               if (removePmInlineQuoteById(prompt, target?.id || quoteId)) {
                 sendController.rememberDraft();
                 updateSessionComposer();
-                if (typeof syncMobileQuoteDock === "function") syncMobileQuoteDock(pane);
+                syncMobileQuoteDock(pane);
               }
             }
           });

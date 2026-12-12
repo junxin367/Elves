@@ -132,7 +132,7 @@ export async function copySessionId(item, options = {}) {
   const silent = opts.silent === true;
   const writer = opts.writeText !== undefined
     ? opts.writeText
-    : (typeof copyText === "function" ? copyText : null);
+    : (copyText);
   if (typeof writer !== "function") return false;
   try {
     const result = silent ? await writer(text, { silent: true }) : await writer(text);

@@ -410,8 +410,12 @@ async fn r02_phase_a_claude_sqlite_history_matches_legacy_field_for_field_across
     )
     .unwrap();
 
-    // 旧路径：未挂载 SessionStoreBridge 的裸 Claude 实例
-    let legacy_claude = crate::claude::Claude::new(dir.path()).unwrap();
+    // 独立内存 SQLite 对照实例（用于读取未拆离 deferOutput 的全量内存投影，不与主控争用目录 session-store.db）。
+    let reference_claude = crate::claude::Claude::new_with_session_store(
+        dir.path(),
+        Arc::new(crate::session_store_bridge::SessionStoreBridge::new_in_memory().unwrap()),
+    )
+    .unwrap();
     // 新路径：完整 HarnessController（已挂载 SessionStoreBridge，默认 SQLite 主读路径）
     let controller = HarnessController::new(dir.path().to_path_buf()).unwrap();
     let auth = make_desktop_auth(&controller).await;
@@ -430,7 +434,10 @@ async fn r02_phase_a_claude_sqlite_history_matches_legacy_field_for_field_across
         json!({ "threadId": &main_id, "turnId": "cl-main-t0" }),
         json!({ "threadId": &fork_id }),
     ] {
-        let legacy_res = legacy_claude.history(&req).await.unwrap();
+        let legacy_res = reference_claude
+            .history_inline_for_test(&req)
+            .await
+            .unwrap();
         let mut sqlite_res = controller
             .call_backend("history", req.clone(), &auth)
             .await
@@ -476,12 +483,15 @@ async fn r02_phase_a_claude_sqlite_history_matches_legacy_field_for_field_across
         .test_replace_turns_and_save(&main_id, rewound_turns.clone())
         .await
         .unwrap();
-    legacy_claude
+    reference_claude
         .test_replace_turns_and_save(&main_id, rewound_turns)
         .await
         .unwrap();
     let req_after_rewind = json!({ "threadId": &main_id });
-    let legacy_rewound = legacy_claude.history(&req_after_rewind).await.unwrap();
+    let legacy_rewound = reference_claude
+        .history_inline_for_test(&req_after_rewind)
+        .await
+        .unwrap();
     let mut sqlite_rewound = controller
         .call_backend("history", req_after_rewind, &auth)
         .await
@@ -614,7 +624,11 @@ async fn r02_phase_a_antigravity_sqlite_history_matches_legacy_field_for_field_a
     )
     .unwrap();
 
-    let legacy_agy = crate::antigravity::Antigravity::new(dir.path()).unwrap();
+    let reference_agy = crate::antigravity::Antigravity::new_with_session_store(
+        dir.path(),
+        Arc::new(crate::session_store_bridge::SessionStoreBridge::new_in_memory().unwrap()),
+    )
+    .unwrap();
     let controller = HarnessController::new(dir.path().to_path_buf()).unwrap();
     let auth = make_desktop_auth(&controller).await;
 
@@ -636,7 +650,7 @@ async fn r02_phase_a_antigravity_sqlite_history_matches_legacy_field_for_field_a
         json!({ "threadId": side_id }),
         json!({ "threadId": fork_id }),
     ] {
-        let legacy_res = legacy_agy.history_authorized(&req, None).await.unwrap();
+        let legacy_res = reference_agy.history_inline_for_test(&req).await.unwrap();
         let mut sqlite_res = controller
             .call_backend("history", req.clone(), &auth)
             .await
@@ -792,8 +806,16 @@ async fn r02_phase_a_long_session_first_page_payload_shrink_benchmark() {
     std::fs::write(claude_dir.join(format!("{claude_id}.json")), &turns_bytes).unwrap();
     std::fs::write(agy_dir.join(format!("{agy_id}.json")), &turns_bytes).unwrap();
 
-    let legacy_claude = crate::claude::Claude::new(dir.path()).unwrap();
-    let legacy_agy = crate::antigravity::Antigravity::new(dir.path()).unwrap();
+    let reference_claude = crate::claude::Claude::new_with_session_store(
+        dir.path(),
+        Arc::new(crate::session_store_bridge::SessionStoreBridge::new_in_memory().unwrap()),
+    )
+    .unwrap();
+    let reference_agy = crate::antigravity::Antigravity::new_with_session_store(
+        dir.path(),
+        Arc::new(crate::session_store_bridge::SessionStoreBridge::new_in_memory().unwrap()),
+    )
+    .unwrap();
     let controller = HarnessController::new(dir.path().to_path_buf()).unwrap();
     let auth = make_desktop_auth(&controller).await;
 
@@ -804,9 +826,12 @@ async fn r02_phase_a_long_session_first_page_payload_shrink_benchmark() {
         for limit in [4usize, 10usize] {
             let req = json!({ "threadId": tid, "limit": limit });
             let legacy_val = if is_claude {
-                legacy_claude.history(&req).await.unwrap()
+                reference_claude
+                    .history_inline_for_test(&req)
+                    .await
+                    .unwrap()
             } else {
-                legacy_agy.history_authorized(&req, None).await.unwrap()
+                reference_agy.history_inline_for_test(&req).await.unwrap()
             };
             let mut sqlite_val = controller
                 .call_backend("history", req, &auth)

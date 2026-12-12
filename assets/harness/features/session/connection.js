@@ -17,7 +17,7 @@ import { reloadScheduledMessages, retireScheduledMessageRead } from "../composer
 import {
   messageSkillLoadScope, setMessageSkillLoadScope, skillLoading, skillScope
 } from "../composer/skill-catalog.js";
-import { stopGoalLiveTimer, syncGoalLiveTimer } from "../goal/state.js";
+import { syncGoalLiveTimer } from "../goal/state.js";
 import { resumePendingGoalEditReceipts } from "../goal/status.js";
 import { backendAvailable, privateInputScope } from "./capabilities.js";
 import {
@@ -140,7 +140,7 @@ export async function syncConnectionState(source = stream, { recoveryProbe = fal
     const abortedOrOfflineAfterGenChange = networkGenChanged
       && (error?.connectionProbeAborted === true
         || error?.name === "AbortError"
-        || !(typeof isNetworkOnline === "function" ? isNetworkOnline() : globalThis.navigator?.onLine !== false));
+        || !(isNetworkOnline()));
     if (!isCurrent() || abortedOrOfflineAfterGenChange) return false;
     // 在线态切网（Wi-Fi↔5G 无 offline 事件）或已在宽限期内遇到单次探测失败时，
     // 先进入/维持软重连宽限态（由快探或到期统一判定），绝不直接打入硬离线。
@@ -158,7 +158,7 @@ export async function syncConnectionState(source = stream, { recoveryProbe = fal
   // 则此迟到响应属于断网前在途请求，直接丢弃，绝不闪回绿灯或清空刚建立的 4.5s 断网宽限。
   if (effectiveNetworkGen !== undefined && typeof networkAuthority === "object" && networkAuthority
       && effectiveNetworkGen !== networkAuthority.generation
-      && (typeof isNetworkOnline === "function" ? !isNetworkOnline() : globalThis.navigator?.onLine === false)) {
+      && (!isNetworkOnline())) {
     return false;
   }
   if (privateInputScope(latest) !== privateInputScope(session)) {
@@ -168,7 +168,7 @@ export async function syncConnectionState(source = stream, { recoveryProbe = fal
   setSession(latest);
   syncSharedSettings(latest);
   const serviceOk = backendAvailable(latest);
-  if (serviceOk && typeof noteHttpNetworkReachable === "function") {
+  if (serviceOk) {
     noteHttpNetworkReachable(effectiveNetworkGen, { manual: reason === "manual" });
   }
   const streamOpen = source?.readyState === EventSource.OPEN;
@@ -181,7 +181,7 @@ export async function syncConnectionState(source = stream, { recoveryProbe = fal
     setConnection(serviceOk && streamOpen, { transport: streamOpen });
   }
   // 会话能力快照可能更新了非主面板后端的服务可用状态，须通知侧边面板按各自后端刷新连接态。
-  if (typeof notifySidePanesConnectionChanged === "function") notifySidePanesConnectionChanged(streamOpen);
+  notifySidePanesConnectionChanged(streamOpen);
   renderApprovals();
   return true;
 }
@@ -198,7 +198,7 @@ export function setConnection(value, { transport = undefined } = {}) {
   }
   const prevTransport = typeof getTransportConnected() === "boolean" ? getTransportConnected() : null;
   const nextTransport = typeof transport === "boolean" ? transport : !!value;
-  if (typeof setTransportConnected === "function") setTransportConnected(nextTransport);
+  setTransportConnected(nextTransport);
   const transportChanged = prevTransport !== nextTransport;
   const changed = getConnected() !== value;
   const restored = !getConnected() && value;
@@ -219,7 +219,7 @@ export function setConnection(value, { transport = undefined } = {}) {
         void checkThreadDeletion(record, { background: true, followPending: true, fromConnection: !restored });
       }
     }
-    if (typeof resumePendingGoalEditReceipts === "function") resumePendingGoalEditReceipts();
+    resumePendingGoalEditReceipts();
   }
   if (changed) recordRuntimeDiagnostic("connection.state");
   if (!value) stopRelatedSessionTimers();
@@ -233,11 +233,10 @@ export function setConnection(value, { transport = undefined } = {}) {
       || connectionRtt.connectionVersion !== connectionCycleVersion)) setConnectionRtt(null);
   renderConnectionIndicator();
   updateComposer();
-  if (typeof syncGoalLiveTimer === "function") syncGoalLiveTimer();
-  else if (!value) stopGoalLiveTimer();
+  syncGoalLiveTimer();
   if (changed) syncAppearanceThemeControls?.();
-  if ((changed || transportChanged) && typeof notifySidePanesConnectionChanged === "function") notifySidePanesConnectionChanged(nextTransport);
-  if (changed && readMainSessionState().selectedId && typeof scheduleMessages === "function") scheduleMessages();
+  if ((changed || transportChanged)) notifySidePanesConnectionChanged(nextTransport);
+  if (changed && readMainSessionState().selectedId) scheduleMessages();
   if (readMainSessionState().thread?.requests?.some(request => request.method === "remote/requestUserInputAsync")) renderApprovals();
 }
 // 用户要求优化手机端 Wi-Fi 切换与短时网络波动探测：
@@ -268,13 +267,13 @@ export function syncConnectionForActiveBackend(latest = session) {
   }
   // 统一消费单一网络事实源：处于离线或离线宽限待确认态时，即使底层流尚未完成拆链，
   // 切换/新建会话也绝不能借残留 stream.readyState===OPEN 把硬离线复活为假在线。
-  const networkOk = (typeof isNetworkOnline === "function" ? isNetworkOnline() : globalThis.navigator?.onLine !== false)
+  const networkOk = (isNetworkOnline())
     && !(typeof connectionOfflinePending === "boolean" && connectionOfflinePending);
   if (!getConnected() && !networkOk) {
     const wasTransport = getTransportConnected() === true;
-    if (typeof setTransportConnected === "function") setTransportConnected(false);
+    setTransportConnected(false);
     renderConnectionIndicator();
-    if (wasTransport && typeof notifySidePanesConnectionChanged === "function") notifySidePanesConnectionChanged(false);
+    if (wasTransport) notifySidePanesConnectionChanged(false);
     return;
   }
   const transportOk = streamOpen && networkOk;
@@ -323,9 +322,7 @@ export function beginConnectionGrace({
           || !connectionReconnecting) return;
       // 仅当既未收到待处理离线事件、网络权威源判定在线、且底层流已 OPEN 时才发起一次最终核对，
       // 且不提前 clearConnectionGrace 闪回绿色在线：核对成功才切绿，失败立刻转硬离线。
-      const networkOnline = typeof isNetworkOnline === "function"
-        ? isNetworkOnline()
-        : globalThis.navigator?.onLine !== false;
+      const networkOnline = isNetworkOnline();
       if (stream?.readyState === EventSource.OPEN && networkOnline && !connectionOfflinePending) {
         void syncConnectionState(stream).catch(() => {});
         return;

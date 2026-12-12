@@ -25,8 +25,8 @@ const MOTION_ENTER_FALLBACK_MS = Number.isFinite(Number(motionModule?.MOTION_ENT
 const MOTION_EXIT_FALLBACK_MS = Number.isFinite(Number(motionModule?.MOTION_EXIT_FALLBACK_MS))
   ? Number(motionModule.MOTION_EXIT_FALLBACK_MS)
   : 205;
-const canAnimateMotion = (...args) => (typeof motionModule?.canAnimateMotion === "function" ? motionModule.canAnimateMotion(...args) : false);
-const waitForMotionEnd = (...args) => (typeof motionModule?.waitForMotionEnd === "function" ? motionModule.waitForMotionEnd(...args) : null);
+const canAnimateMotion = (...args) => motionModule.canAnimateMotion(...args);
+const waitForMotionEnd = (...args) => motionModule.waitForMotionEnd(...args);
 import { notice } from "../ui/notice.js";
 import { activePopup, closePopup, fitPopup, openPopup, togglePopup } from "../ui/popup.js";
 import { setSelectOptions } from "../ui/select.js";
@@ -78,10 +78,7 @@ import {
   activeBackend, anyBackendConnected, isAntigravity, isClaude, isTransportConnected, privateInputScope,
   sideThreadsEnabled, subagentsEnabled, threadReadOnly
 } from "./session/capabilities.js";
-import {
-  connectionRttDescription, currentChannelMeasurements, loginPageCleanup,
-  markMessageChannelUnavailable, setAuthenticationRequired, stream
-} from "./session/connection-state.js";
+import { connectionRttDescription, currentChannelMeasurements, loginPageCleanup, markMessageChannelUnavailable, setAuthenticationRequired } from "./session/connection-state.js";
 import { availableSessionInstances, creationLocationText, newChatBackendOptions } from "./session/instances.js";
 import { mountWorkspaceOpenIn } from "./session/open-in.js";
 import { mountLazySessionTools } from "./session/lazy-session-tools.js";
@@ -227,14 +224,10 @@ export function shell() {
         // 绝不因主面板停留在只读子智能体、缺失会话、外部占用或已过期临时侧边而连坐禁用新建与其他正常会话菜单。
         // 同步核对：sidebar/list.js（menuDisabled）、harness-ui-state.test.mjs。
         const newChatBtn = $("#new-chat");
-        const globalOnline = typeof anyBackendConnected === "function"
-          ? anyBackendConnected()
-          : getConnected();
+        const globalOnline = anyBackendConnected();
         // 统一以 anyBackendConnected() 为新建会话在线事实源（内部已受 isTransportConnected() 约束），
         // 避免 transportConnected=false（硬离线/宽限待确认）期间仍被残留 stream.readyState===OPEN 绕过放行。
-        const newChatOnline = typeof anyBackendConnected === "function"
-          ? globalOnline
-          : (getConnected() || Boolean((session?.capabilities?.claudeSessions || session?.capabilities?.antigravitySessions) && stream?.readyState === EventSource.OPEN));
+        const newChatOnline = globalOnline;
         if (newChatBtn) {
           newChatBtn.disabled = !!session?.readOnly || !newChatOnline;
         }
@@ -262,7 +255,7 @@ export function shell() {
   const mainCreating = () => mainPane.creating;
   announceAppReady();
   mainPane.refs.messages.append(welcomeNode());
-  if (typeof syncMessagesEmptyState === "function") syncMessagesEmptyState(mainPane.refs.messages);
+  syncMessagesEmptyState(mainPane.refs.messages);
   $("#sidebar-search-toggle").append(icon("search"));
   const workspace = $(".workspace"), sidebarPanel = $("#session-sidebar");
   const compactSidebarMedia = matchMedia("(max-width: 760px)");
@@ -384,7 +377,7 @@ export function shell() {
     if (mobileOverlay || !open) onSidebarHidden?.();
     const conversationInert = mobileOverlay || (compact && open);
     $(".conversation").inert = conversationInert;
-    if (conversationInert && typeof cancelAllQuestionAutoAdvance === "function") {
+    if (conversationInert) {
       cancelAllQuestionAutoAdvance();
     }
     const label = open ? "收起侧边栏" : "打开侧边栏";
@@ -493,7 +486,7 @@ export function shell() {
   globalThis.addEventListener?.("resize", syncSidebarScrollbarWidth);
   // ARCH-003：由宿主外壳负责同步页面可见性至 coreStateStore（不在 core/state.js 顶层挂全局 DOM 监听），卸载时成对清理。
   const onShellVisibilityChange = () => {
-    coreStateModule.setPageVisible?.(typeof document !== "undefined" ? !document.hidden : true, "visibilitychange");
+    coreStateModule.setPageVisible(typeof document !== "undefined" ? !document.hidden : true, "visibilitychange");
   };
   onShellVisibilityChange();
   if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
@@ -698,8 +691,8 @@ export function shell() {
     onConversationVisibility: visible => {
       if (visible === false) {
         sidebarSearchAutoClose.closeNowIfEmpty();
-        if (typeof closeQuotePreviewPopover === "function") closeQuotePreviewPopover({ immediate: true });
-        if (typeof dismissQuoteSelectionOverlays === "function") dismissQuoteSelectionOverlays();
+        closeQuotePreviewPopover({ immediate: true });
+        dismissQuoteSelectionOverlays();
       }
       notifyAllPanesWorkspaceVisibility(visible !== false);
       syncReceiptNotices();
@@ -789,7 +782,7 @@ export function shell() {
       return { deviceId: session?.device.id, threadId: id, creating: isCreating,
         workspaceFilePreview: session?.capabilities?.workspaceFilePreview === true,
         workspaceChangesLive: session?.capabilities?.workspaceChangesLive === true,
-        connected: typeof isTransportConnected === "function" ? isTransportConnected() : getConnected(),
+        connected: isTransportConnected(),
         connectionVersion:getNativeConnectionVersion(),taskScopeSupported:cur?.viewKind!=="subagent" && cur?.ephemeral!==true,
         subagentsEnabled: subagentsEnabled(),
         // Claude/Antigravity 切会话或从子智能体返回主会话瞬间 thread 暂为 null：

@@ -191,7 +191,7 @@ impl CodexHarness {
                 return Err(error(409, "侧边会话执行中，无法删除"));
             }
             self.side_command(
-                crate::action::CommandAction::CloseSideThread,
+                elves_protocol_types::action::CommandAction::CloseSideThread,
                 &json!({"threadId":id,"parentThreadId":parent}),
                 authorization,
             )

@@ -44,9 +44,7 @@ function renderGenericToolOutput(body, item) {
         entry.node.hidden = true; truncated = true; continue;
       }
       entry.output.textContent = entry.text.slice(0, remaining);
-      if (typeof restoreTrackedScrollPosition === "function") {
-        restoreTrackedScrollPosition(entry.output, { initialFollow: false, reengageThresholdPx: 8, force: false });
-      }
+      restoreTrackedScrollPosition(entry.output, { initialFollow: false, reengageThresholdPx: 8, force: false });
       truncated = entry.text.length > remaining;
       remaining = Math.max(0, remaining - entry.text.length);
     }
@@ -63,28 +61,16 @@ function removeExistingBody(existingBody) {
   existingBody?.remove();
 }
 function scrollOutputWithFollow(output, streaming, update) {
-  if (typeof withTrackedScrollUpdate === "function") {
-    withTrackedScrollUpdate(output, update, {
-      streaming: Boolean(streaming),
-      preserveWhenNotFollowing: true,
-      atBottomThresholdPx: 24,
-      reengageThresholdPx: 8
-    });
-    return;
-  }
-  const atBottom = output.scrollHeight - output.scrollTop - output.clientHeight <= 24;
-  const prevTop = output.scrollTop;
-  const prevHeight = output.scrollHeight;
-  update();
-  if (atBottom && (streaming || output.scrollHeight > prevHeight)) {
-    output.scrollTop = output.scrollHeight;
-  } else if (Math.abs(output.scrollTop - prevTop) >= 0.5) {
-    output.scrollTop = prevTop;
-  }
+  withTrackedScrollUpdate(output, update, {
+    streaming: Boolean(streaming),
+    preserveWhenNotFollowing: true,
+    atBottomThresholdPx: 24,
+    reengageThresholdPx: 8
+  });
 }
 
 export function restoreOutputScrollPosition(output, { streaming = false } = {}) {
-  if (!output || typeof restoreTrackedScrollPosition !== "function") return;
+  if (!output) return;
   restoreTrackedScrollPosition(output, {
     initialFollow: Boolean(streaming),
     reengageThresholdPx: 8,
@@ -197,7 +183,7 @@ export function renderToolOutput(details, item, {
 } = {}) {
   if (!details.open) {
     removeExistingBody(details.querySelector(":scope > .tool-body"));
-    if (streamKey && typeof dropStreamPacerKey === "function") dropStreamPacerKey(streamKey);
+    if (streamKey) dropStreamPacerKey(streamKey);
     return;
   }
   const existingBody = details.querySelector(":scope > .tool-body");
@@ -340,7 +326,7 @@ export function renderToolOutput(details, item, {
     }
     body._toolOutputState = deferredState;
     details.append(body);
-    if ((isCommand || pipeline.previewText) && typeof initTrackedScroll === "function") {
+    if ((isCommand || pipeline.previewText)) {
       initTrackedScroll(output, { initialFollow: false, reengageThresholdPx: 8 });
     }
     return;
@@ -353,10 +339,8 @@ export function renderToolOutput(details, item, {
     const body = element("div", "tool-body");
     renderGenericToolOutput(body, item);
     details.append(body);
-    if (typeof initTrackedScroll === "function") {
-      for (const output of body.querySelectorAll?.(".tool-output") || []) {
-        initTrackedScroll(output, { initialFollow: false, reengageThresholdPx: 8 });
-      }
+    for (const output of body.querySelectorAll?.(".tool-output") || []) {
+      initTrackedScroll(output, { initialFollow: false, reengageThresholdPx: 8 });
     }
     return;
   }
@@ -368,7 +352,7 @@ export function renderToolOutput(details, item, {
   // 保留已展开的 shown 分页量、划词选区与滚动条位置，并接入平滑吐字与增量分块渐显。
   if (item.type === "reasoning") {
     // 首次从折叠态点开时传 seedIfNew: true，立即展示此前已累计的思考全文，仅对点开后新增 delta 平滑吐字。
-    const paced = streamKey && typeof syncStreamText === "function"
+    const paced = streamKey
       ? syncStreamText(streamKey, text, { running: streaming, seedIfNew: !existingBody }) : { text, streaming };
     const state = existingBody?._toolOutputState;
     const mdBase = markdownOptions && typeof markdownOptions === "object" ? markdownOptions : null;
@@ -407,7 +391,7 @@ export function renderToolOutput(details, item, {
     body.append(output, more);
     details.append(body);
     if (paced.streaming) output.scrollTop = output.scrollHeight;
-    if (typeof initTrackedScroll === "function") initTrackedScroll(output, { initialFollow: Boolean(paced.streaming), reengageThresholdPx: 8 });
+    initTrackedScroll(output, { initialFollow: Boolean(paced.streaming), reengageThresholdPx: 8 });
     return;
   }
 
@@ -439,7 +423,7 @@ export function renderToolOutput(details, item, {
         if (!state.bgSummaryEl) {
           state.bgSummaryEl = element("pre", "tool-output", bgSummary);
           existingBody.append(state.bgSummaryEl);
-          if (typeof initTrackedScroll === "function") initTrackedScroll(state.bgSummaryEl, { initialFollow: false, reengageThresholdPx: 8 });
+          initTrackedScroll(state.bgSummaryEl, { initialFollow: false, reengageThresholdPx: 8 });
         } else if (state.bgSummaryEl.textContent !== bgSummary) {
           state.bgSummaryEl.textContent = bgSummary;
         }
@@ -489,10 +473,8 @@ export function renderToolOutput(details, item, {
     body._toolOutputState = newState;
     details.append(body);
     if (streaming) output.scrollTop = output.scrollHeight;
-    if (typeof initTrackedScroll === "function") {
-      initTrackedScroll(output, { initialFollow: Boolean(streaming), reengageThresholdPx: 8 });
-      if (newState.bgSummaryEl) initTrackedScroll(newState.bgSummaryEl, { initialFollow: false, reengageThresholdPx: 8 });
-    }
+    initTrackedScroll(output, { initialFollow: Boolean(streaming), reengageThresholdPx: 8 });
+    if (newState.bgSummaryEl) initTrackedScroll(newState.bgSummaryEl, { initialFollow: false, reengageThresholdPx: 8 });
     return;
   }
 
@@ -521,5 +503,5 @@ export function renderToolOutput(details, item, {
     body.append(element("p", "tool-result-empty muted", truncatedNote));
   }
   details.append(body);
-  if (typeof initTrackedScroll === "function") initTrackedScroll(output, { initialFollow: false, reengageThresholdPx: 8 });
+  initTrackedScroll(output, { initialFollow: false, reengageThresholdPx: 8 });
 }

@@ -255,11 +255,9 @@ export function applyCachedModelCatalog(saved) {
     fastModeOwner: normalized.defaults?.fastModeOwner,
     fastModelAliases: normalized.defaults?.fastModelAliases });
   setModelsLoadedAt(normalized.loadedAt);
-  if (typeof setModelsNeedsRevalidate === "function") {
-    setModelsNeedsRevalidate(normalized.needsRevalidate === true);
-  }
-  if (typeof setModelLoadError === "function") setModelLoadError("");
-  if (typeof syncMainModelCatalogMirror === "function") syncMainModelCatalogMirror();
+  setModelsNeedsRevalidate(normalized.needsRevalidate === true);
+  setModelLoadError("");
+  syncMainModelCatalogMirror();
 }
 // 用户要求（OPT-001）：新建会话与切换实例优先同步命中已恢复的实例模型目录，避免同步渲染首帧闪出“模型信息暂不可用”或“正在读取模型…”。
 // 内存热缓存严格按授权 scope 隔离并在每次读取时复核 normalizeCachedModelCatalog；设置保存/失效统一经 removeCachedModelCatalog 同步驱逐。
@@ -407,27 +405,20 @@ export function invalidateModelCatalog(scope, {
   let diskTask = Promise.resolve();
   if (mode === "soft") {
     if (scope) diskTask = markCachedModelCatalogStale(scope, instanceId).catch(() => {});
-    if (typeof markModelCatalogEntriesStale === "function") markModelCatalogEntriesStale(targetKey);
+    markModelCatalogEntriesStale(targetKey);
   } else if (targetKey) {
     if (scope) diskTask = removeCachedModelCatalog(scope, instanceId).catch(() => {});
-    if (typeof bumpModelSettingsVersion === "function") bumpModelSettingsVersion(targetKey);
-    if (typeof removeModelCatalogEntry === "function") removeModelCatalogEntry(targetKey);
+    bumpModelSettingsVersion(targetKey);
+    removeModelCatalogEntry(targetKey);
     // 单实例硬失效命中当前主面板实例时，只清空主面板全局镜像，绝不调用 invalidateModelSettings() 误杀其他无关实例的缓存与在途请求。
     if (typeof modelsScope === "string" && targetKey === modelsScope) {
-      if (typeof resetMainModelCatalogMirror === "function") {
-        resetMainModelCatalogMirror();
-      } else {
-        setModels([]); setModelsLoadedAt(0);
-        if (typeof setModelsNeedsRevalidate === "function") setModelsNeedsRevalidate(false);
-        setModelsPromise(null); setModelsRetryAt(0);
-        setModelDefaults({ model: "", reasoningEffort: "" }); setModelLoadError("");
-      }
+      resetMainModelCatalogMirror();
     }
   } else {
     if (scope) diskTask = clearCachedModelCatalogs(scope, fallbackTargets).catch(() => {});
-    if (typeof invalidateModelSettings === "function") invalidateModelSettings();
+    invalidateModelSettings();
   }
-  if (notifySidePanes && typeof notifySidePanesModelsUpdated === "function") {
+  if (notifySidePanes) {
     notifySidePanesModelsUpdated();
   }
   return diskTask;
@@ -543,7 +534,7 @@ export function clearReadViews() {
   modelCatalogSoftStaleAllAt.clear();
   modelCatalogSoftStaleByKeyAt.clear();
   modelCatalogWriteSeq.clear();
-  if (typeof clearModelCatalogEntries === "function") clearModelCatalogEntries();
+  clearModelCatalogEntries();
   threadSubagentCapabilities.clear();
   if (typeof threadSideCapabilities !== "undefined" && threadSideCapabilities) {
     threadSideCapabilities.clear();
@@ -567,7 +558,7 @@ export function clearReadViews() {
   setModelsRetryAt(0);
   modelsPromise?.controller?.abort();
   setModels([]); setModelsPromise(null); setModelsLoadedAt(0);
-  if (typeof setModelsNeedsRevalidate === "function") setModelsNeedsRevalidate(false);
+  setModelsNeedsRevalidate(false);
   setModelDefaults({ model: "", reasoningEffort: "" });
   setModelLoadError(""); setModelsScope("");
   return readCache.clear(previousScope).catch(() => {});

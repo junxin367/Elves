@@ -180,7 +180,7 @@ export function enrichTurnTranscriptEvents(turn, eventsMap = readMainSessionStat
   return { ...turn, items: settledItems(items) };
 }
 export function refreshTranscriptEvents(pane = null) {
-  const targetPane = pane || (typeof getMainConversationPane === "function" ? getMainConversationPane() : null);
+  const targetPane = pane || (getMainConversationPane());
   const turns = targetPane?.state?.turns || readMainSessionState().turns;
   const transcriptEvents = targetPane?.state?.transcriptEvents || readMainSessionState().transcriptEvents;
   if (!turns || Object.isFrozen(turns)) return;

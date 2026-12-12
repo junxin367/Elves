@@ -51,11 +51,7 @@ function mergeClassList(existing = "", tokens = []) {
 }
 
 function createNode(tag, className = "", text = undefined) {
-  if (typeof element === "function") return element(tag, className, text);
-  const node = document.createElement(tag);
-  if (className) node.className = className;
-  if (text != null) node.textContent = text;
-  return node;
+  return element(tag, className, text);
 }
 
 function setAttr(node, name, value) {
@@ -285,14 +281,7 @@ export function closeDateTimePicker({ restoreFocus = false, revert = false, imme
   const state = pickerStates.get(current.trigger);
   syncExpandedState(current.trigger, state, false);
   // 用户要求（OPT-002）：日期时间浮层与菜单组件统一使用 120ms 关闭淡出；逻辑态立即关闭，视觉节点淡出后卸载。
-  if (typeof dismissMenuNode === "function") {
-    dismissMenuNode(current.node, { immediate, trigger: current.trigger });
-  } else {
-    if (current.node.hasAttribute?.("popover") && current.node.matches?.(":popover-open")) {
-      current.node.hidePopover();
-    }
-    current.node.remove?.();
-  }
+  dismissMenuNode(current.node, { immediate, trigger: current.trigger });
   if (revert && state) {
     if (state.mode === "date-range") {
       const rangeChanged = state.startMs !== current.snapshotStartMs || state.endMs !== current.snapshotEndMs;
@@ -345,9 +334,7 @@ export function fitDateTimePicker() {
   const availableBelow = Math.max(0, top + height - (box.bottom + gap) - padding);
   const availableAbove = Math.max(0, box.top - gap - top - padding);
   const above = availableBelow < panelHeight && availableAbove > availableBelow;
-  const nextLeft = typeof menuHorizontalLeft === "function"
-    ? menuHorizontalLeft(box, panelWidth, { left, width }, padding)
-    : Math.max(left + padding, Math.min(box.left, left + width - panelWidth - padding));
+  const nextLeft = menuHorizontalLeft(box, panelWidth, { left, width }, padding);
   const nextTop = Math.max(
     top + padding,
     Math.min(above ? box.top - gap - panelHeight : box.bottom + gap, top + height - padding - panelHeight)
@@ -366,7 +353,7 @@ export function openDateTimePicker(trigger) {
     closeDateTimePicker({ restoreFocus: true, revert: false });
     return null;
   }
-  if (typeof flushClosingMenus === "function") flushClosingMenus(trigger);
+  flushClosingMenus(trigger);
   closeDateTimePicker({ restoreFocus: false, revert: false });
   closePopup(false);
 
@@ -872,15 +859,7 @@ export function createDateTimePicker({
     setAttr(inputNode, "aria-label", resolvedAria);
 
     const iconAria = `打开${resolvedAria}选择器`;
-    if (typeof button === "function") {
-      iconButton = button("", iconAria, handleToggle, "ui-datetime-icon-btn");
-    } else {
-      iconButton = createNode("button", "ui-datetime-icon-btn");
-      iconButton.type = "button";
-      setAttr(iconButton, "aria-label", iconAria);
-      if (typeof iconButton.addEventListener === "function") iconButton.addEventListener("click", handleToggle);
-      else iconButton.onclick = handleToggle;
-    }
+    iconButton = button("", iconAria, handleToggle, "ui-datetime-icon-btn");
     setAttr(iconButton, "aria-haspopup", "dialog");
     setAttr(iconButton, "aria-expanded", "false");
     const glyph = icon("calendar");
@@ -953,15 +932,7 @@ export function createDateTimePicker({
     state.inputNode = inputNode;
     state.iconButton = iconButton;
   } else {
-    if (typeof button === "function") {
-      trigger = button("", resolvedAria, handleToggle, classes);
-    } else {
-      trigger = createNode("button", classes);
-      trigger.type = "button";
-      setAttr(trigger, "aria-label", resolvedAria);
-      if (typeof trigger.addEventListener === "function") trigger.addEventListener("click", handleToggle);
-      else trigger.onclick = handleToggle;
-    }
+    trigger = button("", resolvedAria, handleToggle, classes);
     if (id) trigger.id = id;
     if (trigger.dataset) trigger.dataset.triggerMode = "trigger";
     setAttr(trigger, "aria-haspopup", "dialog");

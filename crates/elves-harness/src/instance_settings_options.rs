@@ -44,8 +44,7 @@ fn definition(backend: &str, section: &str, key: &str) -> Option<&'static Defini
 }
 
 fn matches_section(item: &Definition, section: &str) -> bool {
-    // 用户要求“模型与思考”并入会话实例；保留 models 接口兼容已有客户端，general 返回同一批原生字段。
-    item.section == section || section == "general" && item.section == "models"
+    item.section == section
 }
 
 fn raw_value(document: &Value, item: &Definition) -> Value {

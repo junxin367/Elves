@@ -54,7 +54,7 @@ async fn parse_settings_request<'a>(
         .filter(|id| !id.is_empty() && id.len() <= 160)
         .ok_or_else(|| ApiError::new(400, "请选择会话实例"))?;
     let section = payload["section"].as_str().unwrap_or("general");
-    if !["general", "models", "skills", "mcp", "hooks"].contains(&section) {
+    if !["general", "skills", "mcp", "hooks"].contains(&section) {
         return Err(ApiError::new(400, "实例设置分类无效"));
     }
     let operation = payload["operation"].as_str().unwrap_or("read");
@@ -203,7 +203,7 @@ async fn execute_codex_claude_settings(
     }
     if target.backend == "codex"
         && instance != "codex:local"
-        && ["models", "skills", "hooks"].contains(&section)
+        && ["skills", "hooks"].contains(&section)
     {
         return Err(ApiError::new(
             409,
@@ -221,10 +221,8 @@ async fn execute_codex_claude_settings(
         authorization,
     )
     .await?;
-    // 【向后兼容入口（计划退役：v0.3.0 或 2026-06-30 前随旧 models section 请求下线后移除，已在架构优化方向索引退役清理台账登记）】
-    // 模型默认值并入会话实例，读取和保存共用当前实例及同一原生配置版本；models 仅保留兼容入口。
-    let model_settings =
-        target.installed && matches!(section, "general" | "models") && !adapter_read_only;
+    // 模型默认值已并入 general（会话实例），读取和保存共用当前实例及同一原生配置版本。
+    let model_settings = target.installed && section == "general" && !adapter_read_only;
     let directory = &state.controller.state_dir;
     let mut updated = false;
     if operation == "resetMemories" {
@@ -893,10 +891,7 @@ async fn save_codex_claude_special_change(
     let expected_pref = payload["expectedPreferenceRevision"].as_str().unwrap_or("");
     if changes.contains_key("hiddenModelIds") {
         // 用户要求所有会话实例统一支持显示模型；写入只保存在 Elves 实例偏好，不修改 Codex/Claude 原生配置文件。
-        if !matches!(section, "general" | "models")
-            || changes.len() != 1
-            || !changes["hiddenModelIds"].is_array()
-        {
+        if section != "general" || changes.len() != 1 || !changes["hiddenModelIds"].is_array() {
             return Err(ApiError::new(
                 400,
                 "模型显示设置仅支持单独修改当前实例的隐藏名单",
@@ -992,10 +987,7 @@ async fn save_codex_claude_special_change(
         return Ok(true);
     }
     if changes.contains_key("ultraReasoningEnabled") {
-        if !matches!(section, "general" | "models")
-            || target.backend != "codex"
-            || changes.len() != 1
-        {
+        if section != "general" || target.backend != "codex" || changes.len() != 1 {
             return Err(ApiError::new(400, "Ultra 开关需要单独保存"));
         }
         let value = &changes["ultraReasoningEnabled"];
@@ -1308,9 +1300,6 @@ fn build_codex_claude_response_locked(
     let preference_entry = preference["instances"][instance].clone();
     let mut values = match section {
         "general" => general_view(&target.backend, document)?,
-        "models" => json!({
-            "ultraReasoningEnabled":ultra_enabled(directory, instance)?
-        }),
         _ => json!({}),
     };
     if target.backend == "codex" && section == "general" {

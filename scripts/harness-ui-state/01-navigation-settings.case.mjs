@@ -589,6 +589,7 @@ async function navigationFixture(native = false, transport = native ? "desktop" 
       },
       "core/state.js": {
         session: { transport, capabilities: { management: false, desktopRemoteAccess } },
+        setActiveRoute() {},
       },
       "platform.js": { isAndroidContainer: () => android },
       "features/approval-deck.js": {

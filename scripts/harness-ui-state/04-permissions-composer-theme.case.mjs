@@ -3600,7 +3600,7 @@ test("Android 内置浏览器打开入口支持传递当前会话 threadId 并�
     readFile(new URL("../../apps/elves-android/app/src/main/java/com/junxin367/elves/MainActivity.java", import.meta.url), "utf8"),
   ]);
   assert.match(shellSrc, /return openAndroidBrowser\("", \{ threadId \}\);/);
-  assert.match(localFilesSrc, /typeof isAndroidContainer === "function" && isAndroidContainer\(\)\s+&& capabilities\?\.outsideWorkspace !== true && capabilities\?\.workspaceRelativePath/);
+  assert.match(localFilesSrc, /isAndroidContainer\(\)\s+&& capabilities\?\.outsideWorkspace !== true && capabilities\?\.workspaceRelativePath/);
   assert.match(previewJava, /resolveRootSegments\(WorkspaceDocumentClient\.ParsedWorkspacePath parsed\)/);
   assert.match(routeJava, /static boolean isRelativeLocalFileInput\(String input\)/);
   assert.match(sessionJava, /void setWorkspaceThreadId\(String threadId\)/);

@@ -821,16 +821,16 @@ export function createUserMessageNav(options = {}) {
     : null;
   const readTurnIndexFn = typeof options.readTurnIndex === "function"
     ? options.readTurnIndex
-    : (typeof apiModule?.readTurnIndex === "function" ? apiModule.readTurnIndex : null);
+    : apiModule.readTurnIndex;
   const notifyFn = typeof options.notice === "function"
     ? options.notice
-    : (typeof noticeModule?.notice === "function" ? noticeModule.notice : null);
+    : noticeModule.notice;
   const isDesktopMain = typeof options.isDesktopMain === "function"
     ? options.isDesktopMain
     : () => (typeof window === "undefined" ? true : window.innerWidth > 760);
   const isReducedMotion = typeof options.isReducedMotion === "function"
     ? options.isReducedMotion
-    : (typeof motionModule?.prefersReducedMotion === "function" ? motionModule.prefersReducedMotion : () => false);
+    : motionModule.prefersReducedMotion;
   const getLeftGutterPx = typeof options.getLeftGutterPx === "function" ? options.getLeftGutterPx : null;
   const nowFn = typeof options.now === "function" ? options.now : () => Date.now();
   // 强制守住 DESIGN.md 第 57 条悬停 300ms 最低延迟下限，防止业务侧误传过小值。

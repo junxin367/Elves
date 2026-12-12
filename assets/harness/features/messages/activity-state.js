@@ -35,8 +35,7 @@ export function finalMessageIndex(turn, { ignoreItem = null, running = turn.stat
     if (item.type === "error") continue;
     if (item.type === "agentMessage") {
       const rawText = textContent(item);
-      const visibleText = (typeof stripGoalSentinelForDisplay === "function"
-        ? stripGoalSentinelForDisplay(rawText, { streaming: running }) : rawText).trim();
+      const visibleText = (stripGoalSentinelForDisplay(rawText, { streaming: running })).trim();
       if (!visibleText) continue;
       if (item.delivery === "async" || item.requestUserInputAsync != null) return -1;
       if (item.phase === "commentary") return -1;
@@ -58,8 +57,7 @@ export function claudeTurnAwaitingStart(turn) {
     && !(turn.items || []).some(item => {
       if (item.type !== "agentMessage") return false;
       const rawText = textContent(item);
-      return (typeof stripGoalSentinelForDisplay === "function"
-        ? stripGoalSentinelForDisplay(rawText, { streaming: false }) : rawText).trim();
+      return (stripGoalSentinelForDisplay(rawText, { streaming: false })).trim();
     });
 }
 function activityTimestamp(value, milliseconds = false) {
@@ -80,8 +78,7 @@ export function activityPresentation(turn, running, now = Date.now(), { passiveS
     if (item.type !== "agentMessage" || item.phase !== "final_answer"
         || item.delivery === "async" || item.requestUserInputAsync != null) return false;
     const rawText = textContent(item);
-    return Boolean((typeof stripGoalSentinelForDisplay === "function"
-      ? stripGoalSentinelForDisplay(rawText, { streaming: running }) : rawText).trim());
+    return Boolean((stripGoalSentinelForDisplay(rawText, { streaming: running })).trim());
   });
   // Antigravity 原生被动唤醒复用旧终态末轮时，仅以本次被动唤醒起点 passiveStartedAtMs 计时，
   // 绝不沿用数小时前的旧 turnStartedAtMs 制造“已处理数小时”后瞬间回跳的错觉。

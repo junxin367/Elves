@@ -592,7 +592,6 @@ function createPromptEditorMock(overrides = {}) {
     ensureScheduledPromptSpacing: noop,
     focusPromptEditor: noop,
     focusPromptEnd: noop,
-    forgetPromptCanonicalText: noop,
     getPromptPmView: () => null,
     insertPmFileMentionAtCaret: noop,
     insertPmFileMentionAtRange: noop,
@@ -623,7 +622,6 @@ function createPromptEditorMock(overrides = {}) {
     resizeEditorInput: noop,
     resolvePmDocRange: () => null,
     resolvePromptSelectionRange: () => null,
-    restorePromptCanonicalContent: noop,
     sameSkills: (left, right) =>
       JSON.stringify((left || []).map(skill => `${skill?.name || ""}\0${skill?.path || ""}`))
       === JSON.stringify((right || []).map(skill => `${skill?.name || ""}\0${skill?.path || ""}`)),

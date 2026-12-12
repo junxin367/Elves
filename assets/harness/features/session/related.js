@@ -420,7 +420,7 @@ async function retireExpiredSideThread(id) {
     markSidebarThreadReadLocally(id);
     getSidebar().unreadSideThreads = (getSidebar().unreadSideThreads || []).filter(item => item.id !== id);
   }
-  const activeMainPane = typeof getMainConversationPane === "function" ? getMainConversationPane() : null;
+  const activeMainPane = getMainConversationPane();
   if (readMainSessionState().thread?.id === id) {
     activeMainPane?.setThread?.({ ...readMainSessionState().thread, readOnly: true, sideThreadExpired: true, sideThreadClosed: false });
   } else {
@@ -444,7 +444,7 @@ export async function clearMissingThreadSelection(id) {
   if (id !== readMainSessionState().selectedId || !session) return false;
   const current = normalizeRelatedView(relatedSessionView, id);
   if (current?.kind === "side" && (current.ephemeral === false || readMainSessionState().thread?.id === id && readMainSessionState().thread.ephemeral === false)) {
-    if (typeof removeLiveThreadStore === "function") removeLiveThreadStore(privateInputScope(session), id);
+    removeLiveThreadStore(privateInputScope(session), id);
     await returnToParentSession();
     notice("此持久侧边已不可读取，已返回主会话", true);
     return true;
@@ -452,7 +452,7 @@ export async function clearMissingThreadSelection(id) {
   if (current?.kind === "side")
     return retireExpiredSideThread(id);
   if (normalizeRelatedView(relatedSessionView, id)?.kind === "subagent") {
-    if (typeof removeLiveThreadStore === "function") removeLiveThreadStore(privateInputScope(session), id);
+    removeLiveThreadStore(privateInputScope(session), id);
     const parentId = current?.openedFromThreadId || current?.parentThreadId || "";
     const hasNestedToolRoute = Boolean(
       history?.state?.elvesFiles || history?.state?.elvesTools || history?.state?.elvesTaskView
@@ -474,7 +474,7 @@ export async function clearMissingThreadSelection(id) {
   showWelcome({ startNew: false, clearHash: true });
   sessionMenu?.removeThread?.(id);
   transcriptCache.remove(session.device.id, id);
-  if (typeof removeLiveThreadStore === "function") removeLiveThreadStore(privateInputScope(session), id);
+  removeLiveThreadStore(privateInputScope(session), id);
   threadDisplays.delete(threadDisplayKey(id));
   threadSubagentCapabilities.delete(threadDisplayKey(id));
   if (typeof threadSideCapabilities !== "undefined" && threadSideCapabilities) {
@@ -584,7 +584,7 @@ export async function retireNativeSideThreads(ids, { notify = true, reason = "cl
     sessionMenu?.removeThread(id);
     relatedThreadViews.delete(id);
     transcriptCache.remove(session?.device.id, id);
-    if (typeof removeLiveThreadStore === "function") removeLiveThreadStore(privateInputScope(session), id);
+    removeLiveThreadStore(privateInputScope(session), id);
     threadDisplays.delete(threadDisplayKey(id));
     discardPersistentThreadDisplay(id);
     if (readScope) void readCache.remove(readScope, "transcript", id).catch(() => {});
@@ -593,7 +593,7 @@ export async function retireNativeSideThreads(ids, { notify = true, reason = "cl
     getSidebar().unreadSideThreads = getSidebar().unreadSideThreads.filter(item => !closed.has(item.id));
   syncSideThreadUnread();
   if (current?.kind === "side" && closed.has(current.threadId)) {
-    const activeMainPane = typeof getMainConversationPane === "function" ? getMainConversationPane() : null;
+    const activeMainPane = getMainConversationPane();
     if (readMainSessionState().thread?.id === current.threadId) {
       activeMainPane?.setThread?.({ ...readMainSessionState().thread, readOnly: true, sideThreadClosed: true });
     }
@@ -672,7 +672,7 @@ export function handleSideThreadShortcut(event) {
       || event.code !== "KeyS" && event.key?.toLowerCase() !== "s"
       || document.querySelector("dialog[open]")) return false;
   // 同文档架构下，仅主会话及可见可写侧边会话面板允许触发快捷键；只读子智能体面板不得获得创建会话写入能力。
-  if (typeof conversationPaneFromNode === "function" && conversationPaneFromNode(event.target)?.mode === "subagent")
+  if (conversationPaneFromNode(event.target)?.mode === "subagent")
     return false;
   if (!createDesktopSideThread()) return false;
   event.preventDefault();
@@ -708,7 +708,7 @@ export function showSideCreation(record, { recordHistory = true } = {}) {
   status.setAttribute("role", "status");
   const statusSpinner = element("span", "spinner");
   statusSpinner.setAttribute("aria-hidden", "true");
-  if (typeof icon === "function") statusSpinner.append(icon("sessionActive"));
+  statusSpinner.append(icon("sessionActive"));
   status.append(statusSpinner, element("p", "", "正在创建侧边会话…"));
   panel.append(header, status);
   // 挂载等待页前先冲刷在途的关联退出动画与旧等待页退出句柄，防止与 relatedExitTransition 交叉锁死 workspace.inert。

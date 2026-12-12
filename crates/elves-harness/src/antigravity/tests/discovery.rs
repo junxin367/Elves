@@ -669,7 +669,7 @@ fn validates_local_and_wsl_configs_and_edit_replay_prompt() {
 #[ignore = "需要本机或 WSL 已安装官方 agy CLI 的真实 ACP 联调验收"]
 async fn live_real_agy_acp_local_and_wsl_smoke() {
     let dir = tempfile::tempdir().unwrap();
-    let ag = Antigravity::new(dir.path()).unwrap();
+    let ag = Antigravity::open_for_test(dir.path()).unwrap();
     let envs = crate::preferences::detect(dir.path(), true).await;
     let instances: Vec<_> = crate::instances::catalog(&envs)
         .into_iter()
@@ -790,7 +790,7 @@ async fn live_real_agy_acp_local_and_wsl_smoke() {
 #[tokio::test]
 async fn set_permissions_response_includes_instance_id_and_applies_to() {
     let dir = tempfile::tempdir().unwrap();
-    let ag = Antigravity::new(dir.path()).unwrap();
+    let ag = Antigravity::open_for_test(dir.path()).unwrap();
     let id = "antigravity-perm-test-1";
     let cfg = EnvConfig {
         distribution: String::new(),
@@ -867,7 +867,7 @@ async fn set_permissions_response_includes_instance_id_and_applies_to() {
 #[tokio::test]
 async fn naming_context_and_rename_expected_name_support_antigravity() {
     let dir = tempfile::tempdir().unwrap();
-    let ag = Antigravity::new(dir.path()).unwrap();
+    let ag = Antigravity::open_for_test(dir.path()).unwrap();
     let id = "antigravity-naming-1";
     let cfg = EnvConfig {
         distribution: String::new(),
@@ -968,7 +968,7 @@ async fn naming_context_and_rename_expected_name_support_antigravity() {
 #[tokio::test]
 async fn handle_session_update_delivers_streaming_reply_to_final_thread_id() {
     let dir = tempfile::tempdir().unwrap();
-    let ag = Antigravity::new(dir.path()).unwrap();
+    let ag = Antigravity::open_for_test(dir.path()).unwrap();
     let id = "antigravity-final-stream-1";
     let cfg = EnvConfig {
         distribution: String::new(),
@@ -1113,7 +1113,7 @@ fn merge_discovered_session_updates_idle_managed_updated_at_only_with_native_tim
 #[tokio::test]
 async fn agy_sidebar_projects_persistent_error_rate_limit_and_exact_waiting_flags() {
     let dir = tempfile::tempdir().unwrap();
-    let ag = Antigravity::new(dir.path()).unwrap();
+    let ag = Antigravity::open_for_test(dir.path()).unwrap();
     let id = "antigravity-status-sync";
     let cfg = EnvConfig {
         distribution: String::new(),
@@ -1238,7 +1238,7 @@ async fn agy_sidebar_projects_persistent_error_rate_limit_and_exact_waiting_flag
 #[tokio::test]
 async fn discovery_reads_local_sqlite_summaries_without_spawning_acp() {
     let dir = tempfile::tempdir().unwrap();
-    let ag = Antigravity::new(dir.path()).unwrap();
+    let ag = Antigravity::open_for_test(dir.path()).unwrap();
     let gemini_root = dir.path().join("fake-gemini");
     let cli_dir = gemini_root.join("antigravity-cli");
     let conv_dir = cli_dir.join("conversations");
@@ -1422,7 +1422,7 @@ async fn discovery_reads_local_sqlite_summaries_without_spawning_acp() {
 #[tokio::test]
 async fn discovery_handles_missing_or_corrupt_sqlite_safely_with_cooldown() {
     let dir = tempfile::tempdir().unwrap();
-    let ag = Antigravity::new(dir.path()).unwrap();
+    let ag = Antigravity::open_for_test(dir.path()).unwrap();
     let gemini_root = dir.path().join("empty-gemini");
     std::fs::create_dir_all(&gemini_root).unwrap();
     *ag.test_gemini_root.lock().unwrap() = Some(gemini_root.clone());
@@ -1463,7 +1463,7 @@ async fn discovery_imports_app_sessions_and_reports_partial_directory_failure() 
     // AGY-002：桌面 App 目录的会话必须进入列表；某个产品目录读取失败时其余目录照常导入，
     // 失败原因写入发现错误状态（侧栏可见），目录恢复后错误清除。
     let dir = tempfile::tempdir().unwrap();
-    let ag = Antigravity::new(dir.path()).unwrap();
+    let ag = Antigravity::open_for_test(dir.path()).unwrap();
     let gemini_root = dir.path().join("fake-gemini");
     let write_db = |product: &str, id: &str, title: &str| {
         let product_dir = gemini_root.join(product);
@@ -1541,7 +1541,7 @@ async fn discovery_imports_app_sessions_and_reports_partial_directory_failure() 
 #[tokio::test]
 async fn discovery_inflight_guard_deduplicates_concurrent_triggers() {
     let dir = tempfile::tempdir().unwrap();
-    let ag = Antigravity::new(dir.path()).unwrap();
+    let ag = Antigravity::open_for_test(dir.path()).unwrap();
     assert!(ag.should_schedule_discovery("antigravity:local").await);
     let guard = ag
         .try_acquire_discovery_inflight("antigravity:local")
@@ -1559,7 +1559,7 @@ async fn discovery_inflight_guard_deduplicates_concurrent_triggers() {
 #[tokio::test]
 async fn discovery_canonicalizes_legacy_desktop_project_id_and_handles_persist_failure() {
     let dir = tempfile::tempdir().unwrap();
-    let ag = Antigravity::new(dir.path()).unwrap();
+    let ag = Antigravity::open_for_test(dir.path()).unwrap();
     let gemini_root = dir.path().join("gemini-proj");
     let cli_dir = gemini_root.join("antigravity-cli");
     let conv_dir = cli_dir.join("conversations");
@@ -1719,7 +1719,7 @@ async fn run_prewarm_after_pty_ready_waits_for_signal_and_skips_when_dropped() {
 #[tokio::test]
 async fn add_known_instances_hides_renamed_or_removed_wsl_distributions() {
     let dir = tempfile::tempdir().unwrap();
-    let ag = Antigravity::new(dir.path()).unwrap();
+    let ag = Antigravity::open_for_test(dir.path()).unwrap();
     let old_conv: Conversation = serde_json::from_value(json!({
         "id": "antigravity-old-wsl",
         "nativeId": "old-wsl-native",

@@ -81,9 +81,9 @@ export function showLogin() {
   workspaceOpenIn?.dispose(); setWorkspaceOpenIn(null);
   stopGoalLiveTimer();
   closePopup(); closeContextUsageTip();
-  if (typeof closeQuotePreviewPopover === "function") closeQuotePreviewPopover({ immediate: true });
-  if (typeof dismissQuoteSelectionOverlays === "function") dismissQuoteSelectionOverlays();
-  if (typeof closeActiveMediaPreviews === "function") closeActiveMediaPreviews();
+  closeQuotePreviewPopover({ immediate: true });
+  dismissQuoteSelectionOverlays();
+  closeActiveMediaPreviews();
   $("#goal-edit-dialog")?.close?.("cancel");
   $("#scheduled-send-dialog")?.close?.("cancel");
   composerScroll?.dispose(); setComposerScroll(null);
@@ -100,9 +100,9 @@ export function showLogin() {
   sidebarReadRefreshSuppressions.clear();
   sidebarReadRefreshSuppressions._tokens?.clear();
   if (typeof sidebarDeferredReadRefreshIds !== "undefined") sidebarDeferredReadRefreshIds.clear();
-  if (typeof cancelSidebarClearableRetry === "function") cancelSidebarClearableRetry();
+  cancelSidebarClearableRetry();
   if (typeof sidebarPriorityRefreshSuppressions !== "undefined") sidebarPriorityRefreshSuppressions.clear();
-  if (typeof clearAllThreadInlineErrors === "function") clearAllThreadInlineErrors();
+  clearAllThreadInlineErrors();
   projectVisibleThreadCounts.clear(); collapsedSidebarSections.clear();
   setApprovalSignature(null);
   drafts.clear(); skillDrafts.clear(); attachmentDrafts.clear(); goalDrafts.clear();
@@ -163,7 +163,7 @@ export function showLogin() {
   });
   submit.id = "pair-submit";
   const spinner = element("span", "spinner"); spinner.hidden = true; spinner.setAttribute("aria-hidden", "true");
-  if (typeof icon === "function") spinner.append(icon("sessionActive"));
+  spinner.append(icon("sessionActive"));
   const submitText = element("span", "", "连接");
   submit.append(spinner, submitText);
   const status = element("p", "pair-status muted");
@@ -427,8 +427,8 @@ function showNativeConnectionRecovery(error = null, working = false) {
   disposeMainNavigation();
   loginPageCleanup?.();
   closePopup();
-  if (typeof closeQuotePreviewPopover === "function") closeQuotePreviewPopover({ immediate: true });
-  if (typeof dismissQuoteSelectionOverlays === "function") dismissQuoteSelectionOverlays();
+  closeQuotePreviewPopover({ immediate: true });
+  dismissQuoteSelectionOverlays();
   const page = element("div", "pair-page"), panel = element("main", "pair-panel");
   const heading = createPairHeading();
   const message = element("p", `pair-status ${error ? "error-text" : "muted"}`,
@@ -455,21 +455,21 @@ function recoverNativeAuthentication() {
   rememberPageInputs();
   const previousConnection = connecting;
   disconnect();
-  if (typeof resetRelatedSessions === "function") resetRelatedSessions();
-  if (typeof disposeAllConversationPanes === "function") disposeAllConversationPanes({ sync: false });
-  if (typeof sessionTools !== "undefined") { sessionTools?.dispose({ sync: false }); if (typeof setSessionTools === "function") setSessionTools(null); }
-  if (typeof sessionMenu !== "undefined") { sessionMenu?.dispose?.(); if (typeof setSessionMenu === "function") setSessionMenu(null); }
-  if (typeof workspaceOpenIn !== "undefined") { workspaceOpenIn?.dispose(); if (typeof setWorkspaceOpenIn === "function") setWorkspaceOpenIn(null); }
-  if (typeof stopGoalLiveTimer === "function") stopGoalLiveTimer();
-  if (typeof closeContextUsageTip === "function") closeContextUsageTip();
-  if (typeof closeQuotePreviewPopover === "function") closeQuotePreviewPopover({ immediate: true });
-  if (typeof dismissQuoteSelectionOverlays === "function") dismissQuoteSelectionOverlays();
-  if (typeof composerScroll !== "undefined") { composerScroll?.dispose(); if (typeof setComposerScroll === "function") setComposerScroll(null); }
-  if (typeof taskPlanScroll !== "undefined") { taskPlanScroll?.dispose(); if (typeof setTaskPlanScroll === "function") setTaskPlanScroll(null); }
-  if (typeof messagesWidthAnchor !== "undefined") { messagesWidthAnchor?.dispose(); if (typeof setMessagesWidthAnchor === "function") setMessagesWidthAnchor(null); }
-  if (typeof sidebarLayoutCleanup !== "undefined") { sidebarLayoutCleanup?.(); if (typeof setSidebarLayoutCleanup === "function") setSidebarLayoutCleanup(null); }
-  if (typeof setCloseMobileSidebar === "function") setCloseMobileSidebar(() => {});
-  if (typeof setSession === "function") setSession(null);
+  resetRelatedSessions();
+  disposeAllConversationPanes({ sync: false });
+  if (typeof sessionTools !== "undefined") { sessionTools?.dispose({ sync: false }); setSessionTools(null); }
+  if (typeof sessionMenu !== "undefined") { sessionMenu?.dispose?.(); setSessionMenu(null); }
+  if (typeof workspaceOpenIn !== "undefined") { workspaceOpenIn?.dispose(); setWorkspaceOpenIn(null); }
+  stopGoalLiveTimer();
+  closeContextUsageTip();
+  closeQuotePreviewPopover({ immediate: true });
+  dismissQuoteSelectionOverlays();
+  if (typeof composerScroll !== "undefined") { composerScroll?.dispose(); setComposerScroll(null); }
+  if (typeof taskPlanScroll !== "undefined") { taskPlanScroll?.dispose(); setTaskPlanScroll(null); }
+  if (typeof messagesWidthAnchor !== "undefined") { messagesWidthAnchor?.dispose(); setMessagesWidthAnchor(null); }
+  if (typeof sidebarLayoutCleanup !== "undefined") { sidebarLayoutCleanup?.(); setSidebarLayoutCleanup(null); }
+  setCloseMobileSidebar(() => {});
+  setSession(null);
   setAuthenticationRequired(false);
   showNativeConnectionRecovery(null, true);
   nativeAuthenticationRecovery = (async () => {
@@ -493,7 +493,7 @@ export function requireAuthentication() {
   setAuthenticationRequired(true);
   if (typeof sessionTools !== "undefined") { sessionTools?.dispose?.({ sync: false }); setSessionTools(null); }
   getMainConversationPane()?.clearBinding?.({ keepVersion: true });
-  if (typeof disposeAllConversationPanes === "function") disposeAllConversationPanes({ sync: false });
+  disposeAllConversationPanes({ sync: false });
   setSession(null); setSidebar(null);
   void clearPrivateInputs().catch(() => {});
   postPlatformMessage("auth-required");
@@ -556,7 +556,7 @@ export function showConnectionRecovery(error) {
     savePending(null);
     setPendingNotificationOpen(null);
     if (typeof sessionTools !== "undefined") { sessionTools?.dispose?.({ sync: false }); setSessionTools(null); }
-    if (typeof disposeAllConversationPanes === "function") disposeAllConversationPanes({ sync: false });
+    disposeAllConversationPanes({ sync: false });
     setSession(null);
     const cleanup = clearPrivateInputs().catch(() => {});
     retry.disabled = true;

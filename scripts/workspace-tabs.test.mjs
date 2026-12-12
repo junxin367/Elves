@@ -16,6 +16,7 @@ import {
 } from "../assets/harness/ui/mobile-screen.js";
 import { normalizeSessionStatus, sessionStatusPresentation } from "../assets/harness/session-status.js";
 import { formatDateTime, formatDurationMs, formatResponsiveDateTimeParts } from "../assets/harness/format.js";
+import { buildTaskActionDescriptors, describeTaskObject } from "../assets/harness/core/object-capabilities.js";
 import { loadHarnessCss } from "./harness-css-helper.mjs";
 import { createHarnessModuleLoader, withHarnessMocks } from "./harness-esm-loader.mjs";
 
@@ -2126,7 +2127,8 @@ async function taskHarness({ detail = true, mobile = false } = {}) {
     stopper: () => ({ ok: true, threadId: "thread-a", taskId: "task-a", status: "requested" }) };
   const options = { item: detail ? { kind: "task", taskId: "task-a", title: h.row.name } : { kind: "records" },
     getContext: () => h.identity, read: async (...args) => { reads.push(args); return h.reader(...args); },
-    stop: async args => { stops.push(args); return h.stopper(args); }, pending, openTask: task => opened.push(task) };
+    stop: async args => { stops.push(args); return h.stopper(args); }, pending, openTask: task => opened.push(task),
+    describeTask: describeTaskObject, buildTaskActions: buildTaskActionDescriptors };
   const rawPage = mobile ? mountMobileTaskView(host, options) : mountTaskView(host, options);
   let pageDisposed = false;
   const disposePage = (...args) => {
@@ -5883,6 +5885,8 @@ test("UI-007/UI-008 模块级行为回归：后台任务/子智能体覆盖隔�
   const mobileTask = taskCtx.mountMobileTaskView(workspace, {
     getContext: () => ({ threadId: "t-1", connected: true }),
     read: async () => ({ items: [] }),
+    describeTask: describeTaskObject,
+    buildTaskActions: buildTaskActionDescriptors,
     onOverlayChange: active => overlays.push(active),
     onClose: detail => closeEvents.push(detail),
   });
@@ -5899,6 +5903,8 @@ test("UI-007/UI-008 模块级行为回归：后台任务/子智能体覆盖隔�
   const mobileTask2 = taskCtx.mountMobileTaskView(workspace, {
     getContext: () => ({ threadId: "t-1", connected: true }),
     read: async () => ({ items: [] }),
+    describeTask: describeTaskObject,
+    buildTaskActions: buildTaskActionDescriptors,
     onOverlayChange: active => overlays.push(active),
     onClose: detail => closeEvents.push(detail),
   });
@@ -7021,6 +7027,8 @@ test("手机端统一整页底座 ui/mobile-screen.js：后台任务双层进出
     read: async ({ taskId } = {}) => taskId
       ? { ok: true, threadId: "thread-a", taskId, task: { id: taskId, name: "任务一", status: "completed" } }
       : { ok: true, threadId: "thread-a", records: [{ id: "task-1", name: "任务一", status: "completed" }] },
+    describeTask: describeTaskObject,
+    buildTaskActions: buildTaskActionDescriptors,
     onOverlayChange: active => taskOverlays.push(active),
     onClose: detail => taskCloses.push(detail),
   });
@@ -7142,6 +7150,8 @@ test("手机端统一整页底座 ui/mobile-screen.js：后台任务双层进出
     read: async ({ taskId } = {}) => taskId
       ? { ok: true, threadId: "thread-a", taskId, task: { id: taskId, name: "任务二", status: "completed" } }
       : { ok: true, threadId: "thread-a", records: [{ id: "task-2", name: "任务二", status: "completed" }] },
+    describeTask: describeTaskObject,
+    buildTaskActions: buildTaskActionDescriptors,
   });
   mobileTasks2.open({ kind: "records" });
   mobileTasks2.open({ kind: "task", taskId: "task-2", title: "任务二" });
@@ -8294,7 +8304,7 @@ test("PC 端左侧会话列表方案 A（OPT-013 零逐帧重排纯 GPU 推栏�
       "core/lazy-page.js": { SETTINGS_PAGE_PRELOAD_DEPS: [], mountLazyPage() {} },
       "core/overlay-coordinator.js": { handleOverlayEscape() {} },
       "core/pane-registry.js": { disposeAllConversationPanes() {}, getMainConversationPane: () => null, notifyAllPanesWorkspaceVisibility() {} },
-      "core/state.js": { app: makeNode(), getConnected: () => true, getNativeConnectionVersion: () => 1, session: { device: { id: "dev-1" }, capabilities: {} }, setSession() {}, getSidebar: () => ({ preferences: { mode: "project" } }) },
+      "core/state.js": { app: makeNode(), getConnected: () => true, getNativeConnectionVersion: () => 1, session: { device: { id: "dev-1" }, capabilities: {} }, setSession() {}, setPageVisible() {}, getSidebar: () => ({ preferences: { mode: "project" } }) },
       "features/api.js": { api: async () => ({}) },
       "features/main-navigation.js": { disposeMainNavigation() {}, mountMainNavigation() {} },
       "features/appearance/theme.js": { appearance: { theme: "dark" } },
@@ -10640,7 +10650,7 @@ test("[F2-A / OPT-013 回归] @layer overrides 胜过 @layer features、#model-s
       "core/lazy-page.js": { SETTINGS_PAGE_PRELOAD_DEPS: [], mountLazyPage() {} },
       "core/overlay-coordinator.js": { handleOverlayEscape() {} },
       "core/pane-registry.js": { disposeAllConversationPanes() {}, getMainConversationPane: () => null, notifyAllPanesWorkspaceVisibility() {} },
-      "core/state.js": { app: makeJointEl(), getConnected: () => true, getNativeConnectionVersion: () => 1, session: { device: { id: "dev-f2a" }, capabilities: {} }, setSession() {}, getSidebar: () => ({ preferences: { mode: "project" } }) },
+      "core/state.js": { app: makeJointEl(), getConnected: () => true, getNativeConnectionVersion: () => 1, session: { device: { id: "dev-f2a" }, capabilities: {} }, setSession() {}, setPageVisible() {}, getSidebar: () => ({ preferences: { mode: "project" } }) },
       "features/api.js": { api: async () => ({}) },
       "features/main-navigation.js": { disposeMainNavigation() {}, mountMainNavigation() {} },
       "features/appearance/theme.js": { appearance: { theme: "dark" } },
@@ -11109,7 +11119,7 @@ test("回归 [ARCH-004 R1 / 项 3 & 7c]：左右并发推栏 A1/A2 交叉强制�
       "core/lazy-page.js": { SETTINGS_PAGE_PRELOAD_DEPS: [], mountLazyPage() {} },
       "core/overlay-coordinator.js": { handleOverlayEscape() {} },
       "core/pane-registry.js": { disposeAllConversationPanes() {}, getMainConversationPane: () => null, notifyAllPanesWorkspaceVisibility() {} },
-      "core/state.js": { app: makeCrossEl(), getConnected: () => true, getNativeConnectionVersion: () => 1, session: { device: { id: "d-cross" }, capabilities: {} }, setSession() {}, getSidebar: () => ({ preferences: { mode: "project" } }) },
+      "core/state.js": { app: makeCrossEl(), getConnected: () => true, getNativeConnectionVersion: () => 1, session: { device: { id: "d-cross" }, capabilities: {} }, setSession() {}, setPageVisible() {}, getSidebar: () => ({ preferences: { mode: "project" } }) },
       "features/api.js": { api: async () => ({}) },
       "features/main-navigation.js": { disposeMainNavigation() {}, mountMainNavigation() {} },
       "features/appearance/theme.js": { appearance: { theme: "dark" } },

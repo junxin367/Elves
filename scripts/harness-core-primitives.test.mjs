@@ -2820,136 +2820,22 @@ test("[P1-2] 真实 composer.js + scheduled-message.js + instances.js + capabili
       assert.equal(disabledClaudeSnap.instanceEnabled, false);
       assert.equal(composerMod.canSendMainComposerMessage().code, ACTION_GUARD_CODES.INSTANCE_DISABLED);
       assert.equal(schedMod.evaluateMainScheduleGuard().code, ACTION_GUARD_CODES.INSTANCE_DISABLED);
-    },
-    { globals: { document: { hidden: false } } }
-  );
 
-  // 4) 验证真实 scheduled-message.js 独立兜底路径（buildMainComposerGuardSnapshot 与 canScheduleMessage 均不可用时）
-  //    在 creating=true 下同样优先读 activeInstanceId/activeBackend 不被 codex:local 短路，且响应 composerState.sending/stopping
-  let fallbackSending = false;
-  let fallbackStopping = false;
-  const fallbackSessionState = {
-    selectedId: null,
-    selectionVersion: 2,
-    selectionToken: "tok-p1-2-fb",
-    creating: true,
-    thread: null,
-    tokenUsageVersion: 0
-  };
-  await withHarnessMocks(
-    {
-      "ui/button.js": { createButton: () => makeMiniEl("button") },
-      "ui/datetime.js": {
-        closeDateTimePicker() {},
-        createDateTimePicker: () => makeMiniEl("input"),
-        setDateTimeBounds() {},
-        setDateTimeInvalid() {},
-        setDateTimeValue() {}
-      },
-      "ui/dialog.js": { createModalDialog: () => ({ dialog: makeMiniEl("dialog"), body: makeMiniEl("div"), foot: makeMiniEl("div"), open() {} }) },
-      "ui/dom.js": {
-        $: () => null,
-        element: (tag, cls, text) => makeMiniEl(tag, cls, text),
-        button: (label, _a, _c, cls) => makeMiniEl("button", cls, label)
-      },
-      "ui/icons.js": { icon: () => makeMiniEl("span") },
-      "ui/notice.js": { notice() {} },
-      "ui/popup.js": { activePopup: null, closePopup() {}, openPopup() {}, renderPopup() {}, togglePopup() {} },
-      "core/actions.js": { closeComposerMenus() {}, mutate: async () => ({ ok: true }), renderSidebar() {}, updateComposer() {} },
-      "core/action-guards.js": {
-        ACTION_GUARD_CODES,
-        canScheduleMessage: undefined,
-        canSendMessage: undefined,
-        canStartGoal: undefined,
-        canSteerRunningTurn: undefined,
-        evaluateComposerGuards: undefined
-      },
-      "core/pane-registry.js": {
-        canMainPaneTakeFocus: () => true,
-        getConversationPanesForThread: () => [],
-        getMainConversationPane: () => ({ id: "main" }),
-        getMainPaneAttachments: () => ({ isLoading: () => false, hasAttachments: () => false }),
-        getMainPaneRef: () => null,
-        getSubscribedConversationPanes: () => [],
-        readMainComposerState: () => ({ selectedGoal: null, sending: fallbackSending, stopping: fallbackStopping }),
-        readMainSessionState: () => fallbackSessionState
-      },
-      "core/state.js": {
-        getBusy: () => false,
-        getConnected: () => true,
-        getNativeConnectionVersion: () => 1,
-        getPageLeaving: () => false,
-        session: {
-          device: { id: "dev-p1-2-fb" },
-          readOnly: false,
-          serviceConnected: true,
-          capabilities: { claudeSessions: true, antigravitySessions: true, scheduledMessages: true }
-        },
-        getSidebar: () => null,
-        getStopping: () => false,
-        getTransportConnected: () => true
-      },
-      "core/stores.js": { recoveryStore: { put: async () => {}, remove: async () => {} } },
-      "core/util.js": { randomId: () => "rand-p1-2-fb" },
-      "features/api.js": { api: async () => ({ ok: true }), receiptResultState: () => "ok" },
-      "features/appearance/theme.js": { appearance },
-      "features/composer/composer.js": { buildMainComposerGuardSnapshot: undefined },
-      "features/composer/draft-restore.js": { restoreDraft() {} },
-      "features/composer/drafts.js": {
-        failedInputRecoveries: new Map(),
-        inputDraftEmpty: () => false,
-        persistInputDraft() {},
-        recoveryGeneration: 0,
-        rememberDraft() {},
-        snapshotDraft: () => ({}),
-        storeDraft() {},
-        storedDraft: () => null
-      },
-      "features/composer/input-content.js": { queuedMessageInputDraft: () => null },
-      "features/composer/prompt-editor.js": { ensureScheduledPromptSpacing() {}, focusPromptEditor() {}, promptSelection: () => null },
-      "features/composer/scheduled-state.js": { scheduledTimeLabel: () => "", setSelectedScheduledAt() {} },
-      "features/composer/selected-skills.js": { renderSelectedSkills() {} },
-      "features/conversation/pending-state.js": { pending: null, reportMutationError() {} },
-      "features/conversation/receipt-context.js": { beginReceiptActivity: () => () => {}, captureReceiptOwner: () => ({}), receiptActivityForThread: () => null },
-      "features/messages/message-edit.js": { editingMessage: null },
-      "features/queue/state.js": { editingQueuedMessage: null },
-      "features/session/related-state.js": {
-        relatedNavigationOwner: "test",
-        relatedSessionView: null,
-        relatedThreadViews: new Map(),
-        syncRelatedMenuCapabilities() {},
-        threadSideCapabilities: new Map(),
-        threadSubagentCapabilities: new Map()
-      },
-      "features/session/thread-cache.js": { currentThreadDisplay: () => null },
-      "features/sidebar/deletion-state.js": { threadDeleted: () => false, threadDeletionLocked: () => false }
-    },
-    async loader => {
-      const creationMod = await loader.importModule("features/composer/creation-state.js");
-      const instancesMod = await loader.importModule("features/session/instances.js");
-      const schedMod = await loader.importModule("features/composer/scheduled-message.js");
-      instancesMod.setSessionInstances([
-        { id: "codex:local", backend: "codex", label: "Codex", ready: true, installed: true, legacyDefault: true },
-        { id: "claude:local", backend: "claude", label: "Claude", ready: true, installed: true, legacyDefault: true }
-      ]);
-
-      // 4a) 停用 codex:local、启用 claude:local 时兜底分支不短路（报 thread_required 而非 instance_disabled）
+      // 4) 停用 codex:local、启用 claude:local 时 scheduled-message.js 经统一单源 composer.js + action-guards.js 放行，
+      //    并在已有会话下准确识别 composerState.sending / composerState.stopping
       appearance.sessionInstances["codex:local"] = false;
       appearance.sessionInstances["claude:local"] = true;
-      creationMod.assignCreationBackend("claude");
-      creationMod.setCreationInstanceId("claude:local");
       assert.equal(schedMod.evaluateMainScheduleGuard().code, ACTION_GUARD_CODES.THREAD_REQUIRED);
 
-      // 4b) 已有会话下兜底分支准确识别 composerState.sending / composerState.stopping
-      fallbackSessionState.creating = false;
-      fallbackSessionState.selectedId = "claude-00000000-0000-0000-0000-000000000001";
-      fallbackSessionState.thread = { id: fallbackSessionState.selectedId, backend: "claude", instanceId: "claude:local" };
-      fallbackSending = true;
+      mainSessionState.creating = false;
+      mainSessionState.selectedId = "claude-00000000-0000-0000-0000-000000000001";
+      mainSessionState.thread = { id: mainSessionState.selectedId, backend: "claude", instanceId: "claude:local" };
+      mainComposerState.sending = true;
       assert.equal(schedMod.evaluateMainScheduleGuard().code, ACTION_GUARD_CODES.BUSY);
-      fallbackSending = false;
-      fallbackStopping = true;
+      mainComposerState.sending = false;
+      mainComposerState.stopping = true;
       assert.equal(schedMod.evaluateMainScheduleGuard().code, ACTION_GUARD_CODES.STOPPING);
-      fallbackStopping = false;
+      mainComposerState.stopping = false;
       assert.equal(schedMod.evaluateMainScheduleGuard().allowed, true);
     },
     { globals: { document: { hidden: false } } }
@@ -3006,16 +2892,7 @@ test("[P2-5] UI-010 四入口 instanceEnabled 三态边界（undefined/null/true
         selectThread: async () => {},
         updateComposer() {}
       },
-      // 将 action-guards 判定函数置为 undefined，迫使 composer.js / scheduled-message.js / session-aux-controller.js / session-menu-controller.js
-      // 全部真实进入兜底分支，实测三态口径
-      "core/action-guards.js": {
-        ACTION_GUARD_CODES,
-        canScheduleMessage: undefined,
-        canSendMessage: undefined,
-        canStartGoal: undefined,
-        canSteerRunningTurn: undefined,
-        evaluateComposerGuards: undefined
-      },
+      // 直接使用真实 core/action-guards.js 单源门禁验证四入口三态口径（仅 === false 视为停用）
       "core/lazy-page.js": { loadDeferredModule: async () => ({}) },
       "core/overlay-coordinator.js": {
         closeOverlaysForOwner() {},

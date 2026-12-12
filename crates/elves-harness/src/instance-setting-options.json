@@ -12,14 +12,14 @@
     "description": "写入 agents.max_concurrent_threads_per_session，与 V2 模式开关独立生效。"
   },
   {
-    "backend": "codex", "section": "models", "id": "reasoningSummary",
+    "backend": "codex", "section": "general", "id": "reasoningSummary",
     "path": ["model_reasoning_summary"], "kind": "enum",
     "options": [{"value": "auto", "label": "自动"}, {"value": "concise", "label": "简洁"}, {"value": "detailed", "label": "详细"}, {"value": "none", "label": "不生成"}],
     "group": "连接与模型推理", "label": "思考摘要",
     "description": ""
   },
   {
-    "backend": "codex", "section": "models", "id": "defaultServiceTier",
+    "backend": "codex", "section": "general", "id": "defaultServiceTier",
     "path": ["service_tier"], "kind": "enum",
     "options": [{"value": "default", "label": "标准"}, {"value": "priority", "label": "优先（Fast）"}, {"value": "flex", "label": "Flex"}],
     "group": "连接与模型推理", "label": "默认服务档位",

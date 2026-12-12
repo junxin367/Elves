@@ -480,7 +480,7 @@ async fn automatic_checkpoint_live_projection_is_scoped_idempotent_and_survives_
         1_000
     );
     assert_eq!(
-        Antigravity::new(dir.path())
+        Antigravity::open_for_test(dir.path())
             .unwrap()
             .conversation(id)
             .await
@@ -1026,7 +1026,7 @@ async fn agy_quota_terminal_error_is_persisted_without_retry_or_unknown_receipt(
         c.goal.is_null(),
         "单轮目标失败结束时应自动清空，不伪造 paused"
     );
-    let reopened = Antigravity::new(dir.path()).unwrap();
+    let reopened = Antigravity::open_for_test(dir.path()).unwrap();
     let history = reopened
         .history_authorized(&json!({"threadId":"antigravity-audit"}), None)
         .await
@@ -1127,7 +1127,7 @@ async fn agy_compaction_failure_preserves_native_error_and_history() {
     assert_eq!(c.turns[0]["error"]["source"], "antigravity");
     assert_eq!(c.turns[0]["error"]["nativeMessage"], raw);
     assert_eq!(c.turns[0]["error"]["nativeDetails"], json!([detail]));
-    let reopened = Antigravity::new(dir.path()).unwrap();
+    let reopened = Antigravity::open_for_test(dir.path()).unwrap();
     let history = reopened
         .history_authorized(&json!({"threadId":"antigravity-audit"}), None)
         .await
@@ -1793,7 +1793,7 @@ async fn history_turn_items_scope_returns_single_turn_and_validates_cursor() {
 async fn finish_turn_preserves_last_context_usage_instead_of_overwriting_with_turn_cumulative_prompt_usage()
  {
     let dir = tempfile::tempdir().unwrap();
-    let ag = Antigravity::new(dir.path()).unwrap();
+    let ag = Antigravity::open_for_test(dir.path()).unwrap();
     let id = "antigravity-context-preserve-1";
     let turn_id = "agy-turn-1";
     let cfg = EnvConfig {
@@ -1919,7 +1919,7 @@ async fn session_metrics_syncs_context_usage_when_idle_and_skips_when_active_or_
     )
     .unwrap();
 
-    let ag = Antigravity::new(dir.path()).unwrap();
+    let ag = Antigravity::open_for_test(dir.path()).unwrap();
     let id = "antigravity-context-poll-sync-1";
     let cfg = EnvConfig {
         distribution: String::new(),
@@ -2051,7 +2051,7 @@ async fn session_metrics_syncs_context_usage_when_idle_and_skips_when_active_or_
 #[tokio::test]
 async fn agy_displayed_turn_projects_real_timestamps_and_skips_streaming_or_replay() {
     let dir = tempfile::tempdir().unwrap();
-    let ag = Antigravity::new(dir.path()).unwrap();
+    let ag = Antigravity::open_for_test(dir.path()).unwrap();
     let id = "antigravity-ts-display";
     {
         let mut saved = ag.saved.lock().await;
@@ -2176,7 +2176,7 @@ async fn agy_displayed_turn_projects_real_timestamps_and_skips_streaming_or_repl
 #[tokio::test]
 async fn antigravity_detail_history_fingerprint_and_page_limit() {
     let dir = tempfile::tempdir().unwrap();
-    let ag = Antigravity::new(dir.path()).unwrap();
+    let ag = Antigravity::open_for_test(dir.path()).unwrap();
     // 隔离宿主机真实 ~/.gemini 目录，避免测试触及开发者本机数据。
     *ag.test_gemini_root.lock().unwrap() = Some(dir.path().to_path_buf());
     let id = "agy-12345678-1234-4123-8123-123456789abc";
@@ -2257,6 +2257,7 @@ async fn antigravity_detail_history_fingerprint_and_page_limit() {
                 turns: turns.into(),
             },
         );
+        ag.persist_locked(&mut saved, Some(id)).await.unwrap();
     }
 
     // 1) detail_authorized 返回与展示出口对齐的完整 historyFingerprint（含 UTF-16 长度与非终态计数）
@@ -2482,7 +2483,7 @@ async fn mark_read_short_circuits_when_already_read_and_shared_turns_cow() {
 
     // 2) 已读会话 markRead 幂等短路：不写盘也不广播 remote/sidebarChanged。
     let dir = tempfile::tempdir().unwrap();
-    let ag = Antigravity::new(dir.path()).unwrap();
+    let ag = Antigravity::open_for_test(dir.path()).unwrap();
     *ag.test_gemini_root.lock().unwrap() = Some(dir.path().to_path_buf());
     let (_auth_dir, auth) = crate::tests::service_dispatch_fixture().await;
     let id = "agy-mark-read-idempotent";

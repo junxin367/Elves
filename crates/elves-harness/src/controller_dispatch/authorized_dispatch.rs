@@ -341,7 +341,7 @@ impl HarnessController {
                 .engines
                 .antigravity()
                 .command_action(
-                    action::CommandAction::SetPermissions,
+                    elves_protocol_types::action::CommandAction::SetPermissions,
                     &json!({"threadId":id,"permissionMode":mode}),
                     authorization,
                 )
@@ -682,7 +682,7 @@ impl HarnessController {
         Ok(value)
     }
 
-    /// 【向后兼容惰性导入（计划保留至 `v0.3.0` 或正式发版满 90 天后评估切换为主存储并移除旧 `{id}.json` 兼容读；
+    /// 【向后兼容惰性导入（计划退役：v0.4.0 或 2027-06-30 前评估移除旧 `{id}.json` 兼容读；
     /// 已登记于 `docs/待跟进/架构优化方向索引.md`）】
     ///
     /// 当升级前的旧 Claude / Antigravity 会话首次访问规范化只读端点且尚未落入 `session-store.db` 时，

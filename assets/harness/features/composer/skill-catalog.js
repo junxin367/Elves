@@ -31,7 +31,7 @@ let catalogRefreshTimer = null;
 export function setCatalogRefreshTimer(value) { return catalogRefreshTimer = value; }
 export function setSelectedSkills(value) {
   const next = Array.isArray(value) ? value : [];
-  const st = typeof getMainPaneComposer === "function" ? getMainPaneComposer()?.state : null;
+  const st = getMainPaneComposer()?.state;
   if (st) st.selectedSkills = next;
   return next;
 }
@@ -118,11 +118,9 @@ function resolveSkillScopeCwd(baseScope) {
     const id = baseScope.slice(7);
     const mainState = readMainSessionState();
     if (mainState.thread?.id === id && mainState.thread.cwd) return mainState.thread.cwd;
-    if (typeof getConversationPanesForThread === "function") {
-      const paneCwd = getConversationPanesForThread(id)
-        .find(pane => pane?.state?.thread?.id === id && pane.state.thread.cwd)?.state.thread.cwd;
-      if (paneCwd) return paneCwd;
-    }
+    const paneCwd = getConversationPanesForThread(id)
+      .find(pane => pane?.state?.thread?.id === id && pane.state.thread.cwd)?.state.thread.cwd;
+    if (paneCwd) return paneCwd;
     return [...(getSidebar()?.recent || []), ...(getSidebar()?.pinnedThreads || []),
       ...(getSidebar()?.projects || []).flatMap(project => project.threads || [])].find(item => item.id === id)?.cwd || "";
   }

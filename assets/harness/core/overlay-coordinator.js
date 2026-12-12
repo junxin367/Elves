@@ -47,12 +47,11 @@ export function pathMatchesSelector(path, selector, fallbackTarget = null) {
 }
 
 export function resolveOverlayOwnerPaneId(triggerNode) {
-  if (!triggerNode || typeof conversationPaneFromNode !== "function") return null;
+  if (!triggerNode) return null;
   return conversationPaneFromNode(triggerNode)?.id || null;
 }
 
 export function resolvePaneFromEvent(event) {
-  if (typeof conversationPaneFromNode !== "function") return null;
   const path = eventPathNodes(event);
   for (const node of path) {
     const found = conversationPaneFromNode(node);
@@ -73,7 +72,7 @@ export function resolvePaneFromEvent(event) {
     if (typeof overlay.containsPath !== "function" || !overlay.containsPath(path, event?.target)) continue;
     const ownerId = overlayOwnerId(overlay);
     if (!ownerId) continue;
-    const matched = getAllRegisteredConversationPanes?.().find(p => p && p.id === ownerId);
+    const matched = getAllRegisteredConversationPanes().find(p => p && p.id === ownerId);
     if (matched) return matched;
   }
   return null;

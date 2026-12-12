@@ -196,8 +196,8 @@ export function pruneLiveThreadStores(scope = null, protectedThreadId = null) {
     for (const id of protectedThreadId) if (typeof id === "string" && id) protectedIds.add(id);
   }
   const isProtected = store => protectedIds.has(store.threadId)
-    || (typeof isProtectedLiveThread === "function" && isProtectedLiveThread(store.threadId))
-    || (typeof getSessionLeaseCount === "function" && getSessionLeaseCount(store.scope, store.threadId) > 0);
+    || (isProtectedLiveThread(store.threadId))
+    || (getSessionLeaseCount(store.scope, store.threadId) > 0);
   let totalIdle = 0;
   const evictableIdleKeys = [];
   for (const [key, store] of stores) {

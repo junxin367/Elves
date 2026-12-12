@@ -29,9 +29,8 @@ import { syncReceiptSelection } from "../conversation/receipt-registry.js";
 import { setSelectedGoal } from "../goal/state.js";
 import { closeQuotePreviewPopover } from "../quotes/render.js";
 import { dismissQuoteSelectionOverlays } from "../quotes/toolbar.js";
-import { backendAvailable, isAntigravity, isClaude } from "../session/capabilities.js";
-import { stream } from "../session/connection-state.js";
-import { setConnection, syncConnectionForActiveBackend } from "../session/connection.js";
+import { isAntigravity, isClaude } from "../session/capabilities.js";
+import { syncConnectionForActiveBackend } from "../session/connection.js";
 import { availableSessionInstances, creationLocationText, newChatBackendOptions, sessionInstanceEnabled } from "../session/instances.js";
 import { sessionTools } from "../shell-state.js";
 
@@ -40,8 +39,8 @@ export function changeCreationProject() {
   const project = getMainPaneRef("projectSelect")?.value || "";
   if (!readMainSessionState().creating || project === creationProject) { void refreshNewChatBranch(); return; }
   rememberDraft();
-  if (typeof closeQuotePreviewPopover === "function") closeQuotePreviewPopover({ immediate: true });
-  if (typeof dismissQuoteSelectionOverlays === "function") dismissQuoteSelectionOverlays();
+  closeQuotePreviewPopover({ immediate: true });
+  dismissQuoteSelectionOverlays();
   // 用户要求对齐 Codex App（方案 B）：新建会话全局单一草稿 `$new`，切项目时不切草稿槽位、不清空正文、图片、附件、`@file` 与工作区引用；
   // 同实例内保留当前模型选择，仅刷新项目分支、Codex 项目默认值与 Skill 目录（目录就绪后由 syncPmSkillMentions 原地同步有效/灰态降级）。
   setCreationProject(project);
@@ -49,7 +48,7 @@ export function changeCreationProject() {
   syncReceiptSelection();
   void refreshNewChatBranch();
   sessionTools?.updateContext();
-  if (typeof getPromptPmView === "function") getPromptPmView(getMainPaneRef("prompt"))?.refreshFileMentionDisplays?.();
+  getPromptPmView(getMainPaneRef("prompt"))?.refreshFileMentionDisplays?.();
   resetComposerOptions({ preserveModelChoice: true });
   updateComposer();
 }
@@ -66,8 +65,8 @@ export function setCreationBackend(instanceId) {
   const backendChanged = previousBackend !== instance.backend;
   const draft = snapshotDraft();
   rememberDraft(); closePopup(); closeComposerMenus();
-  if (typeof closeQuotePreviewPopover === "function") closeQuotePreviewPopover({ immediate: true });
-  if (typeof dismissQuoteSelectionOverlays === "function") dismissQuoteSelectionOverlays();
+  closeQuotePreviewPopover({ immediate: true });
+  dismissQuoteSelectionOverlays();
   assignCreationBackend(instance.backend); setCreationInstanceId(instance.id);
   getMainConversationPane()?.bumpBinding?.();
   syncReceiptSelection();
@@ -93,12 +92,11 @@ export function setCreationBackend(instanceId) {
   if (select) setSelectOptions(select, newChatBackendOptions(), instance.id);
   // 用户要求切换新建会话实例时即时更新顶部本机/WSL 创建说明，与 startNewChat 及 shell.js 保持同步。
   const pathNode = $("#thread-path");
-  if (pathNode && typeof creationLocationText === "function") pathNode.textContent = creationLocationText(instance.id);
+  if (pathNode) pathNode.textContent = creationLocationText(instance.id);
   renderMessages();
-  if (typeof syncConnectionForActiveBackend === "function") syncConnectionForActiveBackend();
-  else setConnection(backendAvailable() && stream?.readyState === EventSource.OPEN);
+  syncConnectionForActiveBackend();
   updateComposer(); renderApprovals();
-  if (typeof ensureAntigravityCommandCatalog === "function") ensureAntigravityCommandCatalog();
+  ensureAntigravityCommandCatalog();
 }
 
 export function resetComposerOptions({ preserveModelChoice = false } = {}) {
@@ -114,6 +112,6 @@ export function resetComposerOptions({ preserveModelChoice = false } = {}) {
   setAppliedSkillCatalog(setAppliedGlobalSkills(null));
   closeComposerMenus();
   scheduleCatalogRefresh();
-  if (readMainSessionState().creating && isAntigravity() && typeof ensureAntigravityCommandCatalog === "function")
+  if (readMainSessionState().creating && isAntigravity())
     ensureAntigravityCommandCatalog();
 }

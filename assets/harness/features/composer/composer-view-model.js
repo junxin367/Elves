@@ -67,7 +67,7 @@ function hasBackgroundTasksNow(ctx) {
   if (capabilities?.backgroundTasksIndicator !== true) return false;
   const id = getThreadId();
   const t = activeThread();
-  const paneOnline = typeof pane !== "undefined" && !pane.primaryMain && typeof backendConnected === "function"
+  const paneOnline = typeof pane !== "undefined" && !pane.primaryMain
     ? backendConnected(activePaneBackend()) : getConnected();
   if (isCreating() || !paneOnline || !id || t?.id !== id) return false;
   if (typeof sessionMenu !== "undefined" && typeof sessionMenu?.hasBackgroundTasks === "function") {
@@ -99,7 +99,7 @@ function prepareComposerPass(ctx, { followEnd = false } = {}) {
   const preThread = activeThread();
   const preActivity = preId
     ? receiptActivityForThread(preId)
-    : (preCreating && typeof receiptActivityForPayload === "function"
+    : (preCreating
       ? receiptActivityForPayload({ backend: activePaneBackend(), instanceId: activePaneInstanceId(), projectId: creationProject })
       : null);
   const preSubmission = state.sendingSubmission || preActivity?.sending || null;
@@ -167,7 +167,7 @@ function prepareComposerPass(ctx, { followEnd = false } = {}) {
   const active = pane.isActiveThread();
   const readCurrentActivity = () => (id
     ? receiptActivityForThread(id)
-    : (creating && typeof receiptActivityForPayload === "function"
+    : (creating
       ? receiptActivityForPayload({ backend, instanceId, projectId: creationProject })
       : null));
   let activity = readCurrentActivity();
@@ -215,9 +215,7 @@ export function deriveComposerSnapshot(ctx, prepared) {
     backend, instanceId, active, activity, activeSubmission
   } = prepared;
 
-  const sessionTypeEnabled = typeof actionGuards.resolveInstanceEnabledFlag === "function"
-    ? actionGuards.resolveInstanceEnabledFlag(instanceId, sessionInstanceEnabled)
-    : sessionInstanceEnabled(instanceId) !== false;
+  const sessionTypeEnabled = actionGuards.resolveInstanceEnabledFlag(instanceId, sessionInstanceEnabled);
   // 切换会话/新建会话时 onRebind 会清空面板级 state.sending；切回仍在发送/同步中的原会话或同一新建目标时，
   // 由按归属隔离的 activeSubmission 驱动“发送中…”/“同步中…”与加载按钮展示，绝不跨会话串态。
   const busySending = state.sending || Boolean(activeSubmission) || !!activity?.busy;
@@ -278,9 +276,7 @@ export function deriveComposerSnapshot(ctx, prepared) {
   // 仅真实 goalMode（含选中目标按钮与允许目标模式下手打 `/goal` / Codex·Claude `/gooal` 前缀）或非 goalMode 下最终序列化文本
   // effectivePrompt 精确命中 `/goal`（isGoalSlashPrompt）时拦截，与后端 quote_refs::is_goal_slash_prompt 及队列/消息编辑 100% 一致。
   // 同步核对：session-send-controller.js、queued-edit.js、message-edit.js、quotes/model.js 与 crates/elves-harness/src/quote_refs.rs。
-  const isGoalPrompt = value => (typeof isGoalSlashPrompt === "function"
-    ? isGoalSlashPrompt(value)
-    : /^\/goal(?=\s|$)/i.test(String(value ?? "").trimStart()));
+  const isGoalPrompt = value => (isGoalSlashPrompt(value));
   const hasGoalSlashConflict = goalMode || isGoalPrompt(effectivePrompt);
   const quoteConflictReason = hasQuotes && hasGoalSlashConflict
     ? "目标模式暂不支持附带引用，请先清空引用或取消目标模式。"
@@ -433,24 +429,22 @@ export function deriveComposerSnapshot(ctx, prepared) {
   if (unsupportedProjectless) sendTitle = "当前服务版本尚不支持无项目会话，请先更新程序或选择已有项目";
   const sendAriaBusy = String(busySending || busyStopping || receiptSending);
 
-  const paneOnline = typeof pane !== "undefined" && !pane.primaryMain && typeof backendConnected === "function"
+  const paneOnline = typeof pane !== "undefined" && !pane.primaryMain
     ? backendConnected(backend) : getConnected();
-  const paneCatalog = fixedThread && typeof readModelCatalogForInstance === "function"
+  const paneCatalog = fixedThread
     ? readModelCatalogForInstance(instanceId)
     : { models, defaults: modelDefaults, loadedAt: modelsLoadedAt, retryAt: 0, error: modelLoadError, promise: modelsPromise };
   // 跨后端/跨实例侧边面板打开且已确认实例归属后，按本实例上下文静默拉取或后台 SWR 刷新模型目录（不覆盖主面板目录）：
   // - 历史 Claude 侧边面板无缓存时保持只读（避免每 60s 反复发送必返 catalogComplete:false 的无效请求，留待点开菜单时传 includeAvailable:true）；
   // - 已有缓存且需后台核对/过期时（含 Claude），带 includeAvailable:true 与 background:true 后台刷新，绝不污染错误提示。
-  const sideInstanceConfirmed = !id || typeof threadInstanceConfirmed !== "function"
-    || threadInstanceConfirmed(id, backend, t);
+  const sideInstanceConfirmed = !id || threadInstanceConfirmed(id, backend, t);
   const sideStaleCatalog = paneCatalog.loadedAt > 0
     && (paneCatalog.needsRevalidate === true
-      || (typeof catalogNeedsRefresh === "function" && catalogNeedsRefresh({ loadedAt: paneCatalog.loadedAt })));
+      || (catalogNeedsRefresh({ loadedAt: paneCatalog.loadedAt })));
   const sideNeedsCatalog = sideStaleCatalog || (!paneCatalog.loadedAt && backend !== "claude");
   const shouldLoadSideCatalog = Boolean(
     fixedThread && paneOnline && sessionTypeEnabled && sideInstanceConfirmed && sideNeedsCatalog
-    && !paneCatalog.promise && Date.now() >= (paneCatalog.retryAt || 0)
-    && typeof loadModels === "function" && instanceId
+    && !paneCatalog.promise && Date.now() >= (paneCatalog.retryAt || 0) && instanceId
   );
 
   // applyComposerSnapshot 触发 inlineStagedImages 时会同步置位 attachments.isLoading()；
@@ -507,20 +501,16 @@ export function deriveComposerSnapshot(ctx, prepared) {
     permissionsSaving: permissionsBtn?.dataset?.saving === "true",
     fastSaving: Boolean(sendController.isFastWriting())
   };
-  const blockedGuardSnapshot = typeof actionGuards.buildComposerGuardSnapshot === "function"
-    ? actionGuards.buildComposerGuardSnapshot(rawBlockedGuardSnapshot)
-    : rawBlockedGuardSnapshot;
-  const blockedState = typeof actionGuards.resolveComposerBlockedState === "function"
-    ? actionGuards.resolveComposerBlockedState(blockedGuardSnapshot, {
-        action,
-        compactionBlockedState,
-        unsupportedImages: Boolean(unsupportedImages),
-        unsupportedFiles: Boolean(unsupportedFiles),
-        unsupportedProjectless: Boolean(unsupportedProjectless),
-        goalBlocked: Boolean(goalReason),
-        allowQueuedEditSubmit: Boolean(editingQueued && editingQueued.state !== "starting" && !editingQueued.hydrating)
-      })
-    : { blockedBy: "ready", guard: null };
+  const blockedGuardSnapshot = actionGuards.buildComposerGuardSnapshot(rawBlockedGuardSnapshot);
+  const blockedState = actionGuards.resolveComposerBlockedState(blockedGuardSnapshot, {
+    action,
+    compactionBlockedState,
+    unsupportedImages: Boolean(unsupportedImages),
+    unsupportedFiles: Boolean(unsupportedFiles),
+    unsupportedProjectless: Boolean(unsupportedProjectless),
+    goalBlocked: Boolean(goalReason),
+    allowQueuedEditSubmit: Boolean(editingQueued && editingQueued.state !== "starting" && !editingQueued.hydrating)
+  });
   const blockedBy = blockedState.blockedBy;
 
   if (blockedBy === "quotes-conflict") sendTitle = typeof activeQuoteConflict === "string" ? activeQuoteConflict : "";
@@ -719,7 +709,7 @@ function applyComposerSnapshot(ctx, snap) {
   }
 
   prompt.disabled = snap.promptDisabled;
-  if (typeof getPromptPmView === "function") getPromptPmView(prompt)?.syncEditable?.();
+  getPromptPmView(prompt)?.syncEditable?.();
 
   modelBtn.disabled = snap.modelBtnDisabled;
   if (backendSelect) {

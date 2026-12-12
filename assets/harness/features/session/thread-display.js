@@ -153,8 +153,7 @@ export async function prefetchReadViews(value) {
   const scope = privateInputScope(value);
   if (!scope) return null;
   // 读盘前采样 L1 驱逐代次与软失效水印，防止异步读盘窗口内发生硬驱逐/软失效后旧磁盘记录复活或吞掉待核对标记。
-  const modelRestoreState = typeof captureModelCatalogRestoreState === "function"
-    ? captureModelCatalogRestoreState(scope) : null;
+  const modelRestoreState = captureModelCatalogRestoreState(scope);
   const load = (async () => {
     await readCache.activate(scope);
     const [savedSidebar, view, modelCatalogEntries, globalSkills] = await Promise.all([
@@ -202,7 +201,7 @@ export async function restoreReadViews(value, { prefetched = null } = {}) {
     if (!entry || typeof entry.id !== "string" || !validModelCatalogSnapshot(entry.value)) continue;
     const contextKey = entry.id === "global" ? "codex" : entry.id;
     let restored = entry.value;
-    if (typeof restoreCachedModelCatalogEntry === "function" && modelRestoreState) {
+    if (modelRestoreState) {
       restored = restoreCachedModelCatalogEntry(scope, contextKey, entry.value, modelRestoreState);
       if (!restored) continue;
     } else {

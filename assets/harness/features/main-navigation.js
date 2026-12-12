@@ -62,7 +62,7 @@ export function mountMainNavigation({ workspace, openSettings, openScheduledTask
   }
   let settingsFrom = "conversation", disposeSettings = null, disposeScheduled = null, disposeRemoteAccess = null;
   // ARCH-003：主导航挂载时将当前激活视图路由真实同步至 coreStateStore。
-  coreState.setActiveRoute?.(current, "main-navigation-init");
+  coreState.setActiveRoute(current, "main-navigation-init");
   const desktopHost = isElvesClient() && coreState.session?.transport === "desktop";
   const items = mainNavigationItems.filter(item => {
     if (item.id === "conversation") return true;
@@ -101,7 +101,7 @@ export function mountMainNavigation({ workspace, openSettings, openScheduledTask
     if (current === id || !canChoose(id)) return;
     cancelPendingWorkspaceHide();
     closePopup();
-    if (typeof closeAllApprovalDeckOverlays === "function") closeAllApprovalDeckOverlays();
+    closeAllApprovalDeckOverlays();
     if (current === "settings") {
       // 数值框失焦时保存有效值；主动切页时先失焦，再卸载设置，不能吞掉最后一次编辑。
       if (settingsPage.contains(document.activeElement)) document.activeElement.blur();
@@ -119,8 +119,8 @@ export function mountMainNavigation({ workspace, openSettings, openScheduledTask
     const prevWasConversation = current === "conversation";
     const nextIsConversation = id === "conversation";
     if (prevWasConversation) {
-      if (typeof cancelAllQuestionAutoAdvance === "function") cancelAllQuestionAutoAdvance();
-      if (typeof restoreAllComposerFocusApprovalDecks === "function") restoreAllComposerFocusApprovalDecks();
+      cancelAllQuestionAutoAdvance();
+      restoreAllComposerFocusApprovalDecks();
       if (typeof onConversationVisibility === "function") {
         // 先趁会话工作区仍可见、scrollTop 尚未被 display:none 清零前广播隐藏事件，
         // 由各主/侧面板统一保存阅读锚点并清零收缩缓冲，避免旧版裸写 #messages.scrollTop 冲掉流式新增或新切会话。
@@ -134,7 +134,7 @@ export function mountMainNavigation({ workspace, openSettings, openScheduledTask
     }
     if (id === "settings") settingsFrom = current;
     current = id;
-    coreState.setActiveRoute?.(current, "main-navigation");
+    coreState.setActiveRoute(current, "main-navigation");
     for (const [page, control] of controls) {
       control.classList.toggle("selected", page === current);
       if (page === current) control.setAttribute("aria-current", "page");

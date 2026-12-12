@@ -146,10 +146,7 @@ function paneHasActivityForItem(targetPane, container, messageId) {
 
 function revealCollapsedActivityForItem(targetPane, container, messageId, existingEl = null) {
   if (!container) return false;
-  if (typeof revealActivityItem === "function") {
-    return revealActivityItem(paneActivitiesMap(targetPane), container, messageId, existingEl);
-  }
-  return false;
+  return revealActivityItem(paneActivitiesMap(targetPane), container, messageId, existingEl);
 }
 
 function revealAndPulseTarget(container, targetEl) {

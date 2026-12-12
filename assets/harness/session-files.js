@@ -740,7 +740,7 @@ export function mountSessionFiles({
   searchSpinner.setAttribute("aria-hidden", "true");
   searchSpinner.hidden = true;
   const searchComet = node("span", "ui-mini-spinner");
-  if (typeof icon === "function") searchComet.append(icon("sessionActive"));
+  searchComet.append(icon("sessionActive"));
   searchSpinner.append(searchComet);
   // 插在清除按钮之前作为 Flex 槽位：既保留清除按钮 :last-child 右侧圆角，又避免长搜索词穿过旋转环重叠。
   if (typeof searchControl.clearButton?.before === "function") searchControl.clearButton.before(searchSpinner);
@@ -899,7 +899,7 @@ export function mountSessionFiles({
       let wsFallbackOrigin = null;
       // 工作区文件树与预览（默认走 requestRemote 或经 shell.js 显式标记 readOverWs 时）优先复用已连通的 /api/events/ws 快车道，
       // 避免与发消息 POST 及视频分片抢占 HTTP/1.1 6 并发池；断连/429/413/次通道异常时平滑回落 HTTP。
-      if ((request === requestRemote || request?.readOverWs === true) && typeof requestReadOverWs === "function") {
+      if ((request === requestRemote || request?.readOverWs === true)) {
         try {
           const rpc = await requestReadOverWs(endpoint.slice("/api/".length), payloadObject, controller.signal);
           if (rpc) {
@@ -931,7 +931,7 @@ export function mountSessionFiles({
       }
       if (value === null) {
         if (!current()) throw new DOMException("已取消", "AbortError");
-        const httpMeasurements = wsFallbackOrigin && typeof measurementsExcludingOrigin === "function"
+        const httpMeasurements = wsFallbackOrigin
           ? measurementsExcludingOrigin(wsFallbackOrigin) : undefined;
         value = await request(endpoint, {
           method: "POST", credentials: "same-origin", redirect: "error", signal: controller.signal,
@@ -1354,9 +1354,8 @@ export function mountSessionFiles({
     const isOwned = trigger => !!trigger && screens.some(screen => screen?.contains?.(trigger));
     const pendingTrigger = typeof pendingPopup !== "undefined" ? pendingPopup?.trigger : null;
     const pendingOwned = isOwned(pendingTrigger);
-    if (pendingOwned && typeof cancelPendingPopup === "function") cancelPendingPopup();
-    if (typeof activePopup !== "undefined" && isOwned(activePopup?.trigger)
-        && typeof closePopup === "function") {
+    if (pendingOwned) cancelPendingPopup();
+    if (typeof activePopup !== "undefined" && isOwned(activePopup?.trigger)) {
       closePopup(false, pendingOwned || !pendingTrigger ? undefined : { exceptTrigger: pendingTrigger });
     }
   }
@@ -1757,7 +1756,7 @@ export function mountSessionFiles({
       if (typeof activePopup !== "undefined" && activePopup) return;
       // OPT-011：划词浮动条、移动端选区条或活跃引用预览浮层打开时，礼让全局 Esc 仲裁先关闭浮层，不直接退出文件全屏页（均排除 120ms .is-closing 淡出态防吞键）。
       if (document.querySelector(".quote-preview-popover:not(.is-closing), .quote-selection-toolbar:not([hidden]):not(.is-closing), .quote-mobile-bar:not([hidden])")) return;
-      if (typeof cancelPendingPopup === "function" && cancelPendingPopup()) {
+      if (cancelPendingPopup()) {
         event.preventDefault(); event.stopImmediatePropagation(); return;
       }
       event.preventDefault(); event.stopImmediatePropagation(); back();

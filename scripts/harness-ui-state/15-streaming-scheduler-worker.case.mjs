@@ -2893,7 +2893,7 @@ test("Antigravity 被动异步唤醒时末轮 completed 轮次可联动运行态
   );
   assert.match(
     selectionSrc,
-    /!initialSide && typeof setPendingOpenReadVersion === "function"[\s\S]*setPendingOpenReadVersion\(version\)/,
+    /!initialSide[\s\S]*setPendingOpenReadVersion\(version\)/,
     "selectThread 冷切发起读取前必须登记 pendingOpenReadVersion"
   );
   assert.match(

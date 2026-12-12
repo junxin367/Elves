@@ -8,9 +8,7 @@ import {
   WORKSPACE_READER_SELECTOR, dismissOverlaysOutside, dismissUnfocusedOverlays, eventPathNodes,
   handleOverlayEscape, pathMatchesSelector, resolvePaneFromEvent
 } from "../core/overlay-coordinator.js";
-import {
-  conversationPaneFromNode, getFocusedConversationPane, getMainConversationPane, setFocusedConversationPane, readMainSessionState
-} from "../core/pane-registry.js";
+import { getFocusedConversationPane, getMainConversationPane, setFocusedConversationPane, readMainSessionState } from "../core/pane-registry.js";
 import { finishQueueDrag } from "./queue/queue.js";
 import { queueDrag } from "./queue/state.js";
 import {
@@ -81,18 +79,14 @@ export function installGlobalInputHandlers() {
   document.addEventListener("pointerdown", markPointerModality, { capture: true });
   document.addEventListener("pointerdown", event => {
     document.documentElement.dataset.inputModality = "pointer";
-    const targetPane = typeof resolvePaneFromEvent === "function"
-      ? resolvePaneFromEvent(event)
-      : (typeof conversationPaneFromNode === "function" ? conversationPaneFromNode(event.target) : null);
-    if (typeof setFocusedConversationPane === "function") setFocusedConversationPane(targetPane);
+    const targetPane = resolvePaneFromEvent(event);
+    setFocusedConversationPane(targetPane);
     dismissOverlaysOutside(event, { kinds: ["popup", "datetime", "tooltip", "model-menu", "skill-menu", "file-mention-menu"] });
     dismissOverlaysOutside(event, { kinds: ["quote-preview"] });
   });
   document.addEventListener("focusin", event => {
-    const targetPane = typeof resolvePaneFromEvent === "function"
-      ? resolvePaneFromEvent(event)
-      : (typeof conversationPaneFromNode === "function" ? conversationPaneFromNode(event.target) : null);
-    if (typeof setFocusedConversationPane === "function") setFocusedConversationPane(targetPane);
+    const targetPane = resolvePaneFromEvent(event);
+    setFocusedConversationPane(targetPane);
     dismissOverlaysOutside(event, { kinds: ["popup", "datetime", "tooltip", "model-menu"] });
     dismissOverlaysOutside(event, { kinds: ["quote-preview"] });
   });
@@ -117,11 +111,7 @@ export function installGlobalInputHandlers() {
     if (event.key === "Escape") {
       const path = eventPathNodes(event);
       if (queueDrag) { event.preventDefault(); finishQueueDrag(); return; }
-      const focusedPane = typeof resolvePaneFromEvent === "function"
-        ? (resolvePaneFromEvent(event) || (typeof getFocusedConversationPane === "function" ? getFocusedConversationPane() : null))
-        : (typeof conversationPaneFromNode === "function"
-          ? (conversationPaneFromNode(event.target) || (typeof getFocusedConversationPane === "function" ? getFocusedConversationPane() : null))
-          : null);
+      const focusedPane = (resolvePaneFromEvent(event) || (getFocusedConversationPane()));
       // 单一 Esc 仲裁入口：按 overlay-coordinator 注册优先级（tooltip 10 -> popup 20 -> datetime 30 -> model 40 -> skill 45）
       // 逐层消费，同级优先当前焦点所属面板，彻底消除主/侧两套重复 Esc 顺序。
       if (handleOverlayEscape(event, { preferredOwnerPaneId: focusedPane?.id || null })) return;
@@ -131,7 +121,7 @@ export function installGlobalInputHandlers() {
       }
       // 用户要求右侧侧边会话与子智能体标签不再响应 Esc 关闭/隐藏，也不能借机触发主会话中断或返回；菜单关闭和弹窗原生取消保持原样。
       if ((focusedPane && focusedPane.mode !== "main") || pathMatchesSelector(path, WORKSPACE_READER_SELECTOR, event.target)) return;
-      const mainPane = typeof getMainConversationPane === "function" ? getMainConversationPane() : null;
+      const mainPane = getMainConversationPane();
       if (!event.defaultPrevented && !relatedSessionView
           && (!mainPane || mainPane.capabilities?.escComputerUseStop !== false)
           && isComputerUseActive() && !document.querySelector("dialog[open]")) {

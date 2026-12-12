@@ -511,12 +511,9 @@ impl EngineRegistry {
             state_dir,
         )?);
         let harness = codex::CodexHarness::new(state_dir)?;
-        let claude =
-            claude::Claude::new_with_session_store(state_dir, Some(session_store.clone()))?;
-        let antigravity = antigravity::Antigravity::new_with_session_store(
-            state_dir,
-            Some(session_store.clone()),
-        )?;
+        let claude = claude::Claude::new_with_session_store(state_dir, session_store.clone())?;
+        let antigravity =
+            antigravity::Antigravity::new_with_session_store(state_dir, session_store.clone())?;
         let permissions = permissions::SessionPermissions::open(state_dir)?;
         // 用户要求 Codex 实例仅保留服务模式；旧设备模式文件不再读取，也不能恢复桌面注入路由。
         harness.enabled.store(true, Ordering::Release);

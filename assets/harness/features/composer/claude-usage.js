@@ -32,7 +32,7 @@ function claudeUsageContext() {
       ...(getSidebar()?.projects || []).flatMap(project => project.threads || [])].find(item => item.id === readMainSessionState().selectedId) : null);
   // 用户要求切换时先显示目标实例的缓存；详情未到时只认目标会话缓存/侧栏明确提供的实例，不借用旧会话或默认实例。
   const instanceId = readMainSessionState().creating || current ? activeInstanceId() : display?.instanceId;
-  const antigravityActive = typeof isAntigravity === "function" && isAntigravity();
+  const antigravityActive = isAntigravity();
   const backend = readMainSessionState().creating || current ? (isClaude() ? "claude" : antigravityActive ? "antigravity" : "")
     : ["claude", "antigravity"].includes(display?.backend) ? display.backend : "";
   const supported = backend === "claude" ? session?.capabilities?.claudeSubscriptionUsage === true
@@ -454,9 +454,8 @@ function resetClaudeUsageBarNumbers(state) {
   if (trigger) delete trigger.dataset.usage;
 }
 function claudeUsageRollingNumber(container, key, value, format) {
-  // 用户要求编辑底部额度与弹层额度预测变化时复用编辑器底部数字滚动效果；测试未装配滚动组件时退回普通文本节点。
-  if (typeof composerMetricNumber === "function") return composerMetricNumber(container, key, value, format);
-  return element("span", "", format(value));
+  // 用户要求编辑底部额度与弹层额度预测变化时复用编辑器底部数字滚动效果。
+  return composerMetricNumber(container, key, value, format);
 }
 function syncClaudeUsageMetricItem(tip, view, slot, data, estimated, localLabel, usedKeys) {
   const prefix = `${view.detailKey}:${slot}`;

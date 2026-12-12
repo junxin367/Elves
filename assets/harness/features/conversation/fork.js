@@ -35,25 +35,22 @@ export function forkAvailable(id = readMainSessionState().selectedId) {
   const hasPendingRequests = isAntigravity
     ? (Array.isArray(thread?.requests) && thread.requests.length > 0)
     : false;
-  if (typeof actionGuards.canForkOrRewind === "function") {
-    return actionGuards.canForkOrRewind({
-      thread,
-      threadId: id || null,
-      connected: Boolean(getConnected()),
-      readOnly: Boolean(session?.readOnly === true || thread?.readOnly === true),
-      creating: false,
-      hasThread: Boolean(id),
-      supportsFork: true,
-      hasForkTarget: true,
-      running,
-      compacting,
-      hasPendingRequests,
-      busySending: Boolean(getBusy()),
-      busyStopping: Boolean(getStopping()),
-      pendingReceipt: Boolean(pending)
-    }).allowed;
-  }
-  return Boolean(getConnected() && !getBusy() && !getStopping() && !pending && !running && !compacting && !hasPendingRequests);
+  return actionGuards.canForkOrRewind({
+    thread,
+    threadId: id || null,
+    connected: Boolean(getConnected()),
+    readOnly: Boolean(session?.readOnly === true || thread?.readOnly === true),
+    creating: false,
+    hasThread: Boolean(id),
+    supportsFork: true,
+    hasForkTarget: true,
+    running,
+    compacting,
+    hasPendingRequests,
+    busySending: Boolean(getBusy()),
+    busyStopping: Boolean(getStopping()),
+    pendingReceipt: Boolean(pending)
+  }).allowed;
 }
 export function validForkResult(result, sourceId) {
   return result?.ok === true && result.status === "created" && result.sourceThreadId === sourceId

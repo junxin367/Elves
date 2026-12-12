@@ -4,7 +4,7 @@ import { getMainPaneComposer } from "../../core/pane-registry.js";
 
 export function setSelectedScheduledAt(value) {
   const next = Number.isSafeInteger(value) && value > 0 ? value : null;
-  const st = typeof getMainPaneComposer === "function" ? getMainPaneComposer()?.state : null;
+  const st = getMainPaneComposer()?.state;
   if (st) st.selectedScheduledAt = next;
   return next;
 }

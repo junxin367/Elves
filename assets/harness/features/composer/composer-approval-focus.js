@@ -78,7 +78,7 @@ export function createComposerApprovalFocusController({
     // 可见/可编辑/无弹窗/非审批紧凑态由 isComposerReady() 与上方判断校验，等待期间的新交互由 cancelPendingFocus() 取消。
     if (focusPromptEnd(prompt, { allowEmpty: true })
         || focusPromptEditor(prompt, { intent: "passive-restore", requireFocusGuard: false, requireActiveAfterFocus: true })) {
-      if (typeof setFocusedConversationPane === "function") setFocusedConversationPane(pane);
+      setFocusedConversationPane(pane);
     }
   }
 
@@ -211,8 +211,7 @@ export function createComposerApprovalFocusController({
   // 将点击输入框触发的收起态（composer-focus）接入统一 overlay-coordinator Esc 仲裁（escPriority: 55，
   // 严格排在 tooltip 10 / approval-menu 15 / popup 20 / datetime 30 / model 40 / skill 45 之后、主会话中断/返回之前），
   // 无论焦点在编辑框还是工具栏按钮上均能按层级单次消费 Esc 恢复弹窗展开，同时礼让模态框 dialog[open]。
-  const unregisterComposerFocusOverlay = typeof registerOverlay === "function"
-    ? registerOverlay({
+  const unregisterComposerFocusOverlay = registerOverlay({
       id: `approval-composer-focus-${pane.id || randomId()}`,
       kind: "approval-composer-focus",
       escPriority: 55,
@@ -243,8 +242,7 @@ export function createComposerApprovalFocusController({
         setApprovalPanelMode(approvalArea, "card");
         return true;
       },
-    })
-    : () => {};
+    });
 
   // 点击或用户主动键盘导航聚焦输入框时，若当前有展开的问答/审核弹窗（card），自动恢复编辑区高度并收起弹窗（composer-focus）；
   // 手动收起态（manual-collapse）保持手动锁定，不改为自动弹回态；程序性自动聚焦不误收起弹窗。
@@ -282,7 +280,7 @@ export function createComposerApprovalFocusController({
       if (!clickedInsidePrompt && !target?.closest?.("button, a, input, select, textarea, [role='button'], [role='menuitem'], [role='option'], .composer-toolbar")) {
         event.preventDefault();
         focusPromptEditor(prompt, { intent: "user-edit", requireFocusGuard: false });
-        if (typeof setFocusedConversationPane === "function") setFocusedConversationPane(pane);
+        setFocusedConversationPane(pane);
       } else if (clickedInsidePrompt && document.activeElement === prompt) {
         const sel = typeof window !== "undefined" ? window.getSelection?.() : null;
         if (!sel || sel.rangeCount === 0 || !sel.anchorNode || !prompt.contains?.(sel.anchorNode)) {

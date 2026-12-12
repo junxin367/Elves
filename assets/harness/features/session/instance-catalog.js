@@ -34,9 +34,7 @@ function applySessionCatalog(result) {
   }
   applySessionPreferences.migratedFromFallback = false;
   applySessionPreferences();
-  if (typeof warmCachedModelCatalogs === "function") {
-    warmCachedModelCatalogs(availableSessionInstances().filter(instance => sessionInstanceEnabled(instance.id)).map(instance => instance.id));
-  }
+  warmCachedModelCatalogs(availableSessionInstances().filter(instance => sessionInstanceEnabled(instance.id)).map(instance => instance.id));
   renderSessionInstances();
   if (getMainPaneRef("form")) { renderSidebar(); updateComposer(); }
 }

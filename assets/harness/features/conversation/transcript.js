@@ -31,10 +31,10 @@ import { composerScroll } from "../shell-state.js";
 import { threadDeleted } from "../sidebar/deletion-state.js";
 
 export function resetMessages() {
-  if (typeof refreshTimer !== "undefined" && typeof setRefreshTimer === "function") {
+  if (typeof refreshTimer !== "undefined") {
     clearTimeout(refreshTimer); setRefreshTimer(null);
   }
-  if (typeof abortMessageImageRefreshes === "function") abortMessageImageRefreshes({ mainOnly: true });
+  abortMessageImageRefreshes({ mainOnly: true });
   clearPendingFeedbackTimer();
   composerScroll?.expand({ recheckFollow: false });
   stopActivityTimer();
@@ -42,14 +42,14 @@ export function resetMessages() {
   selectionController?.abort(); setSelectionController(null);
   cancelAnimationFrame(historyLoadFrame); setHistoryLoadFrame(null);
   cancelAnimationFrame(messageFrame); setMessageFrame(null);
-  const mainPane = typeof getMainConversationPane === "function" ? getMainConversationPane() : null;
+  const mainPane = getMainConversationPane();
   if (mainPane) {
     mainPane.resetTranscriptState();
-  } else if (typeof clearStreamPacer === "function") {
+  } else {
     clearStreamPacer();
   }
   setRecentHistoryPage(null);
-  if (typeof resetNotifiedPassiveState === "function") resetNotifiedPassiveState();
+  resetNotifiedPassiveState();
   mainPane?.resetNotifiedSnapshots?.({ bumpQueueVersion: true, clearQueueTracking: true });
 }
 const pendingTranscriptPersists = new Map();
@@ -72,11 +72,10 @@ export function cancelPendingTranscriptPersist(threadId = null) {
     pendingTranscriptPersists.delete(key);
   }
 }
-if (typeof registerTranscriptPersistCanceler === "function")
-  registerTranscriptPersistCanceler(cancelPendingTranscriptPersist);
+registerTranscriptPersistCanceler(cancelPendingTranscriptPersist);
 
 export function rememberTranscript({ retainView = false, retainRelatedParent = false, markFresh = false, finishingHistoryRead = false, deferPersist = false } = {}) {
-  const mainPane = typeof getMainConversationPane === "function" ? getMainConversationPane() : null;
+  const mainPane = getMainConversationPane();
   // ARCH-004 Phase 4（P0-1）：分离历史窗口仅包含历史中间片段，严禁覆写 liveStore、transcriptCache 与离线持久化缓存。
   if (mainPane?.windowController?.mode === WINDOW_MODES.DETACHED) {
     return;
@@ -104,7 +103,7 @@ export function rememberTranscript({ retainView = false, retainRelatedParent = f
   const recentTurns = recentStart >= 0 ? currentTurns.slice(recentStart) : null;
   const recentIds = new Set(recentTurns?.map(turn => turn.id));
   const plan = Array.isArray(sessionPlan) ? { sessionPlan } : {};
-  const historyOrder = typeof currentClaudeHistoryOrder === "function" ? currentClaudeHistoryOrder() : null;
+  const historyOrder = currentClaudeHistoryOrder();
   const recentWindow = recentTurns ? { ...recentHistoryPage, ...plan, turns: recentTurns,
     transcriptEvents: events.filter(event => recentIds.has(event.turnId)) } : recentHistoryPage;
   // 单次采样阅读位置并复用至快照与 rememberReadingPosition，避免同一切会话帧触发两次全量 getBoundingClientRect reflow。
@@ -135,9 +134,9 @@ export function rememberTranscript({ retainView = false, retainRelatedParent = f
   // 将当前已初始化会话写入多会话实时状态池（Per-Thread Live Store）：
   // 1. 只写入真实原生 turns Map（不混入 sentMessageDisplays 虚拟轮次），防止污染 knownTurnCount 或留幽灵空轮；
   // 2. 切走后继续在后台接收实时事件增量更新纯数据，切回时直接零加载显示最新内容；正在执行的会话永不淘汰。
-  const managedByLiveStore = typeof putLiveThreadStore === "function" && !!scope;
+  const managedByLiveStore = !!scope;
   if (managedByLiveStore) {
-    const active = typeof isActiveThread === "function" ? isActiveThread() : false;
+    const active = isActiveThread();
     const realTurns = [...turns.values()];
     let knownTurnCount;
     if (olderCursor == null) {
@@ -151,7 +150,7 @@ export function rememberTranscript({ retainView = false, retainRelatedParent = f
     } else if (Number.isInteger(thread?.historyFingerprint?.turnCount)) {
       knownTurnCount = thread.historyFingerprint.turnCount;
     }
-    const existingLive = typeof getLiveThreadStore === "function" ? getLiveThreadStore(scope, selectedId) : null;
+    const existingLive = getLiveThreadStore(scope, selectedId);
     const readState = mainPane?.getInFlightReadState?.() || null;
     const historyInFlight = readState
       ? ((markFresh || finishingHistoryRead) ? readState.historyLatestPending === true : readState.historyInFlight === true)
@@ -230,7 +229,7 @@ export function rememberTranscript({ retainView = false, retainRelatedParent = f
   // 切换会话且已进入 live-store 内存池（容量 > 1 防止立即连切淘汰）时，将离线快照的序列化与 IDB readwrite 写盘延后到 50ms 新会话读窗之后，
   // 消除切走长会话点击帧的同步卡顿，并避免大写事务阻塞紧随其后的目标会话 readCache.get。
   const canDeferPersist = deferPersist && managedByLiveStore && persistQueue && typeof setTimeout === "function"
-    && (typeof currentLiveThreadLimit !== "function" || currentLiveThreadLimit() > 1);
+    && (currentLiveThreadLimit() > 1);
   if (canDeferPersist) {
     const entry = {
       threadId: targetId,

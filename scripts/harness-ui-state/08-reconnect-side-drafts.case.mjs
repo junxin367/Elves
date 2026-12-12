@@ -1339,7 +1339,6 @@ function createCommonBaseMocks({
       effortLabels: {}, skillIdentity: s => s?.name || "", sameSkills: (l, r) => JSON.stringify(l) === JSON.stringify(r),
       skillNodeKey: s => s?.name || "", skillVisibleName: s => s?.name || "",
       promptDomText: p => p?.value || "", promptPlainText: p => p?.value || "",
-      forgetPromptCanonicalText: noop, restorePromptCanonicalContent: noop,
       syncPromptTrailingBreak: noop, promptBoundaryOffset: () => 0,
       resolvePromptSelectionRange: () => null, promptSelection: () => ({ start: 0, end: 0 }),
       promptTokensBeforeBoundary: () => [], setPromptSelection: noop,
@@ -2621,27 +2620,50 @@ async function sideCreationNavigationHarness() {
   };
 }
 
-// ======================== 夹具 3：approvalAreaHarness（原生 ESM） ========================
+// ======================== 夹具 3：approvalAreaHarness（原生 ESM，文档流 .composer-dock-stage） ========================
 
-async function approvalAreaHarness(preceding = [], viewport = { offsetTop: 0, height: 900 }, question = true) {
+async function approvalAreaHarness({
+  queueContext = null,
+  anchorHeight = 84,
+  viewport = { offsetTop: 0, height: 900 },
+  qaOverlap = true,
+  inDockStage = true,
+} = {}) {
   const styles = new Map();
-  const anchor = {
-    previousElementSibling: null,
-    getBoundingClientRect: () => ({ top: 735 }),
+  const stageClasses = new Set();
+  if (inDockStage) stageClasses.add("composer-dock-stage");
+  if (qaOverlap) stageClasses.add("is-qa-overlap");
+  const queueEl = queueContext
+    ? {
+        hidden: queueContext.hidden === true,
+        getBoundingClientRect: () => ({ height: queueContext.height ?? 0 }),
+      }
+    : null;
+  const anchorEl = {
+    getBoundingClientRect: () => ({ height: anchorHeight }),
   };
-  for (const box of preceding) {
-    anchor.previousElementSibling = {
-      hidden: box.hidden === true,
-      previousElementSibling: anchor.previousElementSibling,
-      getBoundingClientRect: () => box,
-    };
-  }
+  const composerArea = {
+    querySelector: selector => (selector === ".composer-anchor" ? anchorEl : null),
+  };
+  const stage = {
+    classList: {
+      contains: cls => stageClasses.has(cls),
+      add: cls => stageClasses.add(cls),
+      remove: cls => stageClasses.delete(cls),
+      toggle: (cls, force) => {
+        const next = force === undefined ? !stageClasses.has(cls) : Boolean(force);
+        if (next) stageClasses.add(cls);
+        else stageClasses.delete(cls);
+        return next;
+      },
+    },
+    closest: selector => (selector === ".composer-area" ? composerArea : null),
+    querySelector: selector => (selector === ".composer-context" ? queueEl : null),
+  };
   const root = {
     isConnected: true,
-    parentElement: anchor,
+    parentElement: stage,
     childElementCount: 1,
-    questionCard: question,
-    querySelector: selector => (selector === ".question-card" && root.questionCard ? {} : null),
     style: {
       setProperty: (key, value) => styles.set(key, value),
       removeProperty: key => styles.delete(key),
@@ -2669,10 +2691,11 @@ async function approvalAreaHarness(preceding = [], viewport = { offsetTop: 0, he
   return {
     context: { window: win },
     root,
-    anchor,
+    stage,
+    queueEl,
+    anchorEl,
     styles,
     fit: () => fitApprovalArea(),
-    bottom: () => anchor.getBoundingClientRect().top - 3 - parseFloat(styles.get("--approval-lift")),
   };
 }
 
@@ -5506,91 +5529,84 @@ test("离开创建父会话仅清理本页本记录的历史键，不删除其�
 });
 
 
-test("问答卡紧贴输入栏上沿并覆盖队列，不再为队列菜单抬升", async () => {
-  // 用户要求（2026-12-07）：输入栏 top=735，卡片保留 3px 间隔，允许叠在队列 top=701 上方。
-  const queueContext = { top: 701, width: 760, height: 36 };
-  const h = await approvalAreaHarness([queueContext]);
+test("文档流 .composer-dock-stage 问答覆盖态（is-qa-overlap）忽略队列高度且 --approval-lift 固定 0px", async () => {
+  const h = await approvalAreaHarness({ queueContext: { height: 36, hidden: false }, qaOverlap: true });
   h.fit();
+  // visibleHeight=900, reserve=min(180, round(900*0.34))=180, available=900-84-0-180-40=596
   assert.equal(h.styles.get("--approval-lift"), "0px");
-  assert.equal(h.styles.get("--approval-available-height"), "724px");
-  assert.equal(h.bottom(), 732);
-  assert.ok(h.bottom() > queueContext.top, "问答弹层覆盖排队区域，不能抬到队列上方");
+  assert.equal(h.styles.get("--approval-available-height"), "596px");
 });
 
 
-test("问答卡不因目标、pending 条或项目选择抬升，普通权限审批仍避让", async () => {
-  for (const preceding of [
-    [{ top: 560, width: 760, height: 100 }, { top: 660, width: 760, height: 30 }],
-    [{ top: 640, width: 760, height: 40, childElementCount: 0 }],
-    [{ top: 610, width: 760, height: 80 }],
-  ]) {
-    const h = await approvalAreaHarness(preceding);
-    h.fit();
-    assert.equal(h.bottom(), 732);
-    assert.equal(h.styles.get("--approval-available-height"), "724px");
-    h.root.questionCard = false; h.fit();
-    assert.equal(h.bottom(), preceding[0].top - 3);
-    assert.equal(h.styles.get("--approval-available-height"), `${preceding[0].top - 11}px`);
-  }
+test("文档流 .composer-dock-stage 普通权限审批避让可见队列高度，隐藏或零高度队列不扣减", async () => {
+  const h = await approvalAreaHarness({ queueContext: { height: 60, hidden: false }, qaOverlap: false });
+  h.fit();
+  assert.equal(h.styles.get("--approval-lift"), "0px");
+  assert.equal(h.styles.get("--approval-available-height"), "536px");
+  h.queueEl.hidden = true;
+  h.fit();
+  assert.equal(h.styles.get("--approval-available-height"), "596px");
+  h.queueEl.hidden = false;
+  h.queueEl.getBoundingClientRect = () => ({ height: 0 });
+  h.fit();
+  assert.equal(h.styles.get("--approval-available-height"), "596px");
 });
 
 
-test("无前置内容、空容器或隐藏元素保留原问答卡位置与视口高度限制", async () => {
-  const hidden = [
-    { top: 400, width: 760, height: 60, hidden: true },
-    { top: 500, width: 760, height: 0 },
-    { top: 600, width: 0, height: 34 },
-    { top: 0, width: 0, height: 0 },
-  ];
-  for (const preceding of [[], hidden]) {
-    const h = await approvalAreaHarness(preceding);
-    h.fit();
-    assert.equal(h.styles.get("--approval-lift"), "0px");
-    assert.equal(h.styles.get("--approval-available-height"), "724px");
-    h.context.window.visualViewport = { offsetTop: 120, height: 400 };
-    h.fit();
-    assert.equal(h.bottom(), 512);
-    assert.equal(h.styles.get("--approval-available-height"), "384px");
-    h.context.window.visualViewport = null;
-    h.context.window.innerHeight = 600;
-    h.fit();
-    assert.equal(h.bottom(), 592);
-    assert.equal(h.styles.get("--approval-available-height"), "584px");
-  }
+test("文档流 .composer-dock-stage 随 visualViewport 与 innerHeight 动态收窄并保留正文阅读空间", async () => {
+  const h = await approvalAreaHarness({ queueContext: null, qaOverlap: true });
+  h.fit();
+  assert.equal(h.styles.get("--approval-lift"), "0px");
+  assert.equal(h.styles.get("--approval-available-height"), "596px");
+  h.context.window.visualViewport = { offsetTop: 120, height: 400 };
+  h.fit();
+  // visibleHeight=400, reserve=min(180, round(400*0.34))=136, available=max(120, 400-84-0-136-40)=140
+  assert.equal(h.styles.get("--approval-lift"), "0px");
+  assert.equal(h.styles.get("--approval-available-height"), "140px");
+  h.context.window.visualViewport = null;
+  h.context.window.innerHeight = 600;
+  h.fit();
+  // visibleHeight=600, reserve=min(180, round(600*0.34))=180, available=600-84-0-180-40=296
+  assert.equal(h.styles.get("--approval-lift"), "0px");
+  assert.equal(h.styles.get("--approval-available-height"), "296px");
 });
 
 
-test("权限审批切换为问答后清理旧抬升，队列目标展开或收起都贴住输入栏", async () => {
-  const content = { top: 701, width: 760, height: 36 }, h = await approvalAreaHarness([content], undefined, false);
-  h.fit();
-  assert.equal(h.styles.get("--approval-lift"), "34px");
-  content.top = 560; content.height = 177;
-  h.fit();
-  assert.equal(h.styles.get("--approval-lift"), "175px");
-  h.root.questionCard = true; h.fit();
-  assert.equal(h.styles.get("--approval-lift"), "0px");
-  assert.equal(h.bottom(), 732);
-  content.height = 0;
+test("权限审批切换为问答覆盖态后立刻释放队列扣减，队列增高时仅普通审批继续扣减", async () => {
+  const queueBox = { height: 36 };
+  const h = await approvalAreaHarness({ queueContext: queueBox, qaOverlap: false });
+  h.queueEl.getBoundingClientRect = () => queueBox;
   h.fit();
   assert.equal(h.styles.get("--approval-lift"), "0px");
-  h.anchor.previousElementSibling.hidden = true;
-  content.height = 177;
+  assert.equal(h.styles.get("--approval-available-height"), "560px");
+  queueBox.height = 177;
+  h.fit();
+  assert.equal(h.styles.get("--approval-available-height"), "419px");
+  h.stage.classList.add("is-qa-overlap");
   h.fit();
   assert.equal(h.styles.get("--approval-lift"), "0px");
-  assert.equal(h.styles.get("--approval-available-height"), "724px");
+  assert.equal(h.styles.get("--approval-available-height"), "596px");
 });
 
 
-test("问答卡无内容或没有定位锚点时不写布局，无可用视口空间时高度为零", async () => {
-  const h = await approvalAreaHarness([{ top: 100, width: 760, height: 80 }], { offsetTop: 200, height: 300 });
-  h.anchor.getBoundingClientRect = () => ({ top: 203 });
+test("无内容、无父节点或非 .composer-dock-stage 宿主时不写布局，极小视口保持 120px 最小可用高度", async () => {
+  const h = await approvalAreaHarness({
+    queueContext: { height: 80, hidden: false },
+    viewport: { offsetTop: 200, height: 220 },
+    qaOverlap: false,
+  });
   h.fit();
-  assert.equal(h.styles.get("--approval-available-height"), "0px");
-  assert.equal(h.bottom(), 200);
-  h.styles.clear(); h.root.childElementCount = 0;
+  assert.equal(h.styles.get("--approval-available-height"), "120px");
+  assert.equal(h.styles.get("--approval-lift"), "0px");
+  h.styles.clear();
+  h.root.childElementCount = 0;
   h.fit();
   assert.equal(h.styles.size, 0);
-  h.root.childElementCount = 1; h.root.parentElement = null;
+  h.root.childElementCount = 1;
+  h.root.parentElement = null;
+  h.fit();
+  assert.equal(h.styles.size, 0);
+  h.root.parentElement = { classList: { contains: () => false } };
   h.fit();
   assert.equal(h.styles.size, 0);
 });

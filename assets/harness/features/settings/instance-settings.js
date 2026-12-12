@@ -36,7 +36,7 @@ import { mountInstanceApiSettings } from "./instance-api-settings.js";
 import { notice } from "../../ui/notice.js";
 
 const sections = {
-  general: "会话实例", models: "模型与思考", skills: "Skills", mcp: "MCP", hooks: "钩子"
+  general: "会话实例", skills: "Skills", mcp: "MCP", hooks: "钩子"
 };
 const settingsInstanceIdPattern = /^[a-z][a-z0-9:_-]{0,159}$/;
 const rememberedSettingsInstances = new Map();
@@ -812,7 +812,7 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
         logoutButton.setAttribute("aria-busy", "true");
         const logoutSpinner = element("span", "instance-version-tag-spinner");
         logoutSpinner.setAttribute("aria-hidden", "true");
-        if (typeof icon === "function") logoutSpinner.append(icon("sessionActive"));
+        logoutSpinner.append(icon("sessionActive"));
         logoutButton.append(logoutSpinner, element("span", "", "正在退出…"));
         logoutButton.settingsUnsupported = true;
       } else {
@@ -917,7 +917,7 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
           loginButton.setAttribute("aria-busy", "true");
           const loginSpinner = element("span", "instance-version-tag-spinner");
           loginSpinner.setAttribute("aria-hidden", "true");
-          if (typeof icon === "function") loginSpinner.append(icon("sessionActive"));
+          loginSpinner.append(icon("sessionActive"));
           loginButton.append(loginSpinner, element("span", "", "正在打开…"));
           loginButton.settingsUnsupported = true;
         } else {
@@ -1478,7 +1478,6 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
   }
 
   function openUpgradeLogDialog(title, errorMessage, output, returnFocusEl) {
-    if (typeof createModalDialog !== "function") return;
     upgradeLogDialog?.close?.();
     const modal = createModalDialog({
       id: "instance-upgrade-log-dialog",
@@ -1496,7 +1495,6 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
       accessibleLabel: "复制升级输出日志",
       variant: "secondary",
       onClick: async () => {
-        if (typeof copyText !== "function") return;
         const copied = await copyText(output || errorMessage || "", { silent: true });
         if (copied) notice("已复制升级日志");
       },
@@ -1835,7 +1833,7 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
       busyTag.setAttribute("aria-busy", "true");
       const spinner = element("span", "instance-version-tag-spinner");
       spinner.setAttribute("aria-hidden", "true");
-      if (typeof icon === "function") spinner.append(icon("sessionActive"));
+      spinner.append(icon("sessionActive"));
       busyTag.append(spinner, document.createTextNode(busyText));
       versionControl.append(busyTag);
     } else if (isUninstalled) {
@@ -1912,7 +1910,6 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
       pathValue.append(element("span", "instance-path-tail", tail));
       let copyResetTimer = null;
       const copyBtn = button("", "复制程序路径", async () => {
-        if (typeof copyText !== "function") return;
         const copied = await copyText(runtime.path, { silent: true });
         if (!copied || !copyBtn.isConnected) return;
         notice("已复制程序路径");
@@ -2149,14 +2146,12 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
       group.append(card);
       content.append(group);
     };
-    if (name === "general" || name === "models") {
-      if (name === "general") {
-        appendSkeletonCard("72px", [
-          { title: "58px", sub: "168px", kind: "version", rowClass: "instance-version-row" },
-          { title: "58px", sub: "124px", kind: "path", rowClass: "instance-path-row" },
-          { title: "86px", sub: "228px", kind: "switch" },
-        ]);
-      }
+    if (name === "general") {
+      appendSkeletonCard("72px", [
+        { title: "58px", sub: "168px", kind: "version", rowClass: "instance-version-row" },
+        { title: "58px", sub: "124px", kind: "path", rowClass: "instance-path-row" },
+        { title: "86px", sub: "228px", kind: "switch" },
+      ]);
       appendSkeletonCard("58px", [
         { title: "140px", sub: "220px", ctrl: "210px", rowClass: "instance-model-visibility-row" },
       ]);
@@ -2211,11 +2206,6 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
           });
           content.append(element("p", "appearance-hint", "项目设置、启动参数和组织策略仍按原生优先级生效。"));
         }
-      }
-      else if (name === "models") {
-        renderModelVisibility();
-        renderCodexConnectionAndReasoning();
-        renderExtraSettings({ excludeGroups: ["连接与模型推理"] });
       }
       else {
         renderInventory();
@@ -2321,7 +2311,7 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
           && typeof values.disableAutoUpdate !== "boolean")
         throw new Error("禁用自动升级开关字段无效，请重新读取。");
     }
-    if (name === "models" || name === "general" && result.models != null) {
+    if (name === "general" && result.models != null) {
       if (!Array.isArray(result.models) || result.models.some(model => !model || typeof model.model !== "string"
             || model.hiddenByInstance != null && typeof model.hiddenByInstance !== "boolean"
             || model.displayName != null && typeof model.displayName !== "string"
@@ -2558,17 +2548,15 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
       if (cachedInstanceSettings(id, name)?.blocked) {
         needsRead = true; externalRefresh = true;
       }
-      if (name === "models" || name === "general"
+      if (name === "general"
           && ["ultraReasoningEnabled", "defaultServiceTier", "hiddenModelIds"]
             .some(key => Object.hasOwn(settings, key))) {
         if (id === activeInstanceId() && record.backend === "codex" && record.settings.ultraReasoningEnabled === false) {
           // 关闭 Ultra 后清理所有已挂载面板（主会话与侧边会话）尚未提交的 Ultra 选择，避免下一次发送继续携带禁用等级；已有原生会话深度保持原值。
           if (readMainComposerState().selectedEffort === "ultra") setSelectedEffort("");
-          if (typeof getAllRegisteredConversationPanes === "function") {
-            for (const pane of getAllRegisteredConversationPanes()) {
-              if (pane?.composer?.state?.selectedEffort === "ultra" && pane.backend !== "claude") {
-                pane.composer.state.selectedEffort = "";
-              }
+          for (const pane of getAllRegisteredConversationPanes()) {
+            if (pane?.composer?.state?.selectedEffort === "ultra" && pane.backend !== "claude") {
+              pane.composer.state.selectedEffort = "";
             }
           }
         }

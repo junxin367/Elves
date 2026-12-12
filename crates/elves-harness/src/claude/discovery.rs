@@ -167,7 +167,7 @@ impl Claude {
                         && (c.turns.has_any_content(
                             &service.directory,
                             &c.id,
-                            service.session_store.get().map(Arc::as_ref),
+                            &service.session_store,
                         ) || busy_ids.contains(&c.id))
                         && rows.iter().any(|row| {
                             row["nativeId"] == c.native_id
@@ -193,7 +193,7 @@ impl Claude {
                             && !c.turns.has_any_content(
                                 &service.directory,
                                 &c.id,
-                                service.session_store.get().map(Arc::as_ref),
+                                &service.session_store,
                             )
                     })
                     .map(|c| c.id.clone()),
@@ -1173,11 +1173,17 @@ impl Claude {
         }
         self.sync_discovered(id, authorization).await?;
         let c = self.conversation(id).await?;
-        if let Some(bridge) = self.session_store.get() {
-            return self
-                .history_via_session_store(bridge, &c, id, payload)
-                .await;
-        }
+        self.history_via_session_store(&self.session_store, &c, id, payload)
+            .await
+    }
+
+    /// 仅测试用：返回不拆离 `deferOutput` 的内联全量历史投影，供 SQLite 补水逐字段等价断言对照。
+    #[cfg(test)]
+    pub(crate) async fn history_inline_for_test(&self, payload: &Value) -> anyhow::Result<Value> {
+        let id = payload["threadId"]
+            .as_str()
+            .context("缺少 Claude 会话 ID")?;
+        let c = self.conversation(id).await?;
         self.history_from_memory_turns(&c, id, payload, false)
     }
 
@@ -1284,6 +1290,7 @@ impl Claude {
         }))
     }
 
+    #[cfg(test)]
     fn history_from_memory_turns(
         &self,
         c: &Conversation,

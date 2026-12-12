@@ -8,7 +8,7 @@ import { activePopup, closePopup, fitPopup, openPopup, renderPopup, togglePopup 
 import { setSelectOptions } from "../../ui/select.js";
 import { mutate, reloadThread, selectThread } from "../../core/actions.js";
 import { getMainConversationPane, getMainPaneRef, readMainSessionState } from "../../core/pane-registry.js";
-import { getConnected, getPageLeaving, session, setSidebar, getSidebar } from "../../core/state.js";
+import { getPageLeaving, session, setSidebar, getSidebar } from "../../core/state.js";
 import { randomId } from "../../core/util.js";
 import { api, promoteReadPriority } from "../api.js";
 import { appearance } from "../appearance/theme.js";
@@ -212,7 +212,7 @@ function sameSidebarValue(a, b) {
 export async function loadSidebar(cursor = null, { fresh = false, resourcePriority = "foreground", _clearableBackoff = false } = {}) {
   if (getPageLeaving()) return;
   if (document.hidden) {
-    if (typeof cancelSidebarClearableRetry === "function") cancelSidebarClearableRetry();
+    cancelSidebarClearableRetry();
     return refreshClientUnreadBadge();
   }
   const clearableRetry = typeof sidebarClearableRetryState !== "undefined"
@@ -244,7 +244,7 @@ export async function loadSidebar(cursor = null, { fresh = false, resourcePriori
     sidebarReadRefreshSuppressions.clear();
     sidebarReadRefreshSuppressions._tokens?.clear();
     if (typeof sidebarDeferredReadRefreshIds !== "undefined") sidebarDeferredReadRefreshIds.clear();
-    if (typeof cancelSidebarClearableRetry === "function") cancelSidebarClearableRetry();
+    cancelSidebarClearableRetry();
     if (typeof sidebarPriorityRefreshSuppressions !== "undefined") sidebarPriorityRefreshSuppressions.clear();
     sidebarSideActiveQueues.clear();
     projectVisibleThreadCounts.clear(); collapsedSidebarSections.clear();
@@ -311,8 +311,8 @@ export async function loadSidebar(cursor = null, { fresh = false, resourcePriori
             const item = nextThreadsById.get(id);
             if (!item || item.statusUnverified === true || item.requestsKnown === false) return false;
             const isClaudeOrAgy = item.backend === "claude" || item.backend === "antigravity"
-              || (typeof claudeThreadId === "function" && claudeThreadId(id))
-              || (typeof antigravityThreadId === "function" && antigravityThreadId(id));
+              || (claudeThreadId(id))
+              || (antigravityThreadId(id));
             if (!isClaudeOrAgy && result.sideThreadsComplete === false) return false;
             return typeof isRecentPriorityPendingState === "function"
               ? !isRecentPriorityPendingState(item)
@@ -410,7 +410,7 @@ function restoreSidebarPopup(state) {
 }
 
 async function clearRecentPriority(ids, scope, { single = false } = {}) {
-  const globalOnline = typeof anyBackendConnected === "function" ? anyBackendConnected() : getConnected();
+  const globalOnline = anyBackendConnected();
   if (!scope || scope !== privateInputScope(session) || session.readOnly || !globalOnline
       || priorityClearRequest?.scope === scope || !ids.length) return;
   const request = { scope };
@@ -420,7 +420,7 @@ async function clearRecentPriority(ids, scope, { single = false } = {}) {
   let needsBlockingRefresh = true;
   let needsBackgroundRefresh = false;
   const submittedIds = ids.slice(0, 4096);
-  const receiptId = typeof randomId === "function" ? randomId() : null;
+  const receiptId = randomId();
   const suppressionKey = receiptId ? `req:${receiptId}` : null;
   const versionBefore = typeof sidebarVersion === "number" ? sidebarVersion : null;
   if (suppressionKey && typeof sidebarPriorityRefreshSuppressions !== "undefined") {
@@ -475,19 +475,17 @@ async function clearRecentPriority(ids, scope, { single = false } = {}) {
             getSidebar().recentPriorityClearableIds = getSidebar().recentPriorityClearableIds
               .filter(id => remainingIds.has(id) && !removedIds.has(id));
           }
-          if (typeof setSidebarVersion === "function" && typeof sidebarVersion === "number") {
+          if (typeof sidebarVersion === "number") {
             setSidebarVersion(sidebarVersion + 1);
           }
           if (typeof sidebarRequest !== "undefined" && sidebarRequest
               && sidebarRequest.deviceId === session?.device.id) {
             // 主动中止被作废的在途侧栏请求并转后台重拉，避免后续刷新合并进旧请求被静默丢弃或漏同步其他变化。
             sidebarRequest.controller?.abort?.();
-            if (typeof setSidebarRequest === "function") setSidebarRequest(null);
+            setSidebarRequest(null);
             needsBackgroundRefresh = true;
           }
-          if (typeof cacheDisplayData === "function" && typeof sidebarSnapshot === "function") {
-            cacheDisplayData("sidebar", "main", sidebarSnapshot(getSidebar()));
-          }
+          cacheDisplayData("sidebar", "main", sidebarSnapshot(getSidebar()));
           if (epochChanged) needsBackgroundRefresh = true;
         }
       } else if (getSidebar().recentPriorityClearableComplete === false) {
@@ -558,7 +556,7 @@ function focusedRecentPriorityThreadId() {
       ? document.body.querySelector(".workspace")
       : null;
   if (workspace?.hidden === true) return null;
-  const mainState = typeof readMainSessionState === "function" ? readMainSessionState() : null;
+  const mainState = readMainSessionState();
   if (mainState?.creating === true) return null;
   // 手机/整页进入当前主会话的侧边会话或子智能体时，仍视为正在处理所属主会话，避免误触发主会话切离下沉。
   const related = typeof relatedSessionView !== "undefined" ? relatedSessionView : null;
@@ -568,7 +566,7 @@ function focusedRecentPriorityThreadId() {
 }
 
 function isPriorityDemotionBlocked() {
-  const root = typeof $ === "function" ? $("#sidebar-content") : null;
+  const root = $("#sidebar-content");
   if (!root) return false;
   if (root._sidebarPressGuard?.active === true) return true;
   if (root._priorityHoverGuard?.hovering === true) return true;
@@ -593,7 +591,7 @@ function schedulePriorityDemotionPopupRecheck() {
 
 function triggerPriorityDemotionCheck() {
   if (sidebarFilters.prioritySort !== "status" || !getSidebar()) return;
-  const root = typeof $ === "function" ? $("#sidebar-content") : null;
+  const root = $("#sidebar-content");
   if (!root || !root.isConnected) return;
   if (!hasExpiredPriorityDemotion()) return;
   if (isPriorityDemotionBlocked()) {
@@ -678,7 +676,7 @@ function resolveEffectivePriorityPending(scope, previous, baseIds, pendingById) 
       continue;
     }
     if (existing.mode === "focus-hold") {
-      const hasDraft = typeof threadHasUnsentDraft === "function" && threadHasUnsentDraft(id);
+      const hasDraft = threadHasUnsentDraft(id);
       const delay = hasDraft ? PRIORITY_DEMOTION_DRAFT_LEAVE_DELAY_MS : PRIORITY_DEMOTION_LEAVE_DELAY_MS;
       existing.mode = "grace";
       existing.dueAt = now + delay;
@@ -692,7 +690,7 @@ function resolveEffectivePriorityPending(scope, previous, baseIds, pendingById) 
       continue;
     }
     if (blocked) {
-      const root = typeof $ === "function" ? $("#sidebar-content") : null;
+      const root = $("#sidebar-content");
       if (root?._sidebarPressGuard?.active !== true && root?._priorityHoverGuard?.hovering !== true) {
         needsPopupRecheck = true;
       }
@@ -1241,7 +1239,7 @@ export function renderSidebar() {
   const rootChildren = [];
   // 与 shell.js 中 .row-menu-button 的禁用条件保持完全一致：仅受设备级只读、侧栏忙态及全局连接态控制，
   // 绝不因主面板停留在只读子智能体、缺失会话、外部占用或已过期临时侧边而连坐禁用侧栏所有健康会话的行菜单。
-  const globalOnline = typeof anyBackendConnected === "function" ? anyBackendConnected() : getConnected();
+  const globalOnline = anyBackendConnected();
   const menuDisabled = !!session?.readOnly
     || (typeof sidebarBusy === "boolean" && sidebarBusy) || !globalOnline;
   const reuseLoadMore = (key, label, className, action) => {
@@ -1430,9 +1428,8 @@ export function renderSidebar() {
         rename: () => renameSidebarThread(item),
         deleteThread: () => deleting ? checkThreadDeletion(deletion) : deleteSidebarThread(item)
       });
-      const lazyMenu = typeof setLazyRowMenuOptions === "function";
       if (!entry.menu) {
-        const menu = rowMenu(domId("thread-menu", rowKey), menuLabel, lazyMenu ? buildOptions : buildOptions());
+        const menu = rowMenu(domId("thread-menu", rowKey), menuLabel, buildOptions);
         menu.popupClassName = "thread-row-popup";
         // 与 Codex 参考菜单一致保留图标列和子菜单箭头；宽度与 style.css 中的紧凑会话菜单同步核对。
         menu.popupWidth = 224;
@@ -1440,8 +1437,7 @@ export function renderSidebar() {
         entry.menu = menu;
         bindSidebarRowMenu(container, menu);
       } else {
-        if (lazyMenu) setLazyRowMenuOptions(entry.menu, buildOptions);
-        else entry.menu.menuOptions = buildOptions();
+        setLazyRowMenuOptions(entry.menu, buildOptions);
         if (entry.menu.title !== menuLabel) entry.menu.title = menuLabel;
         if (entry.menu.getAttribute("aria-label") !== menuLabel) entry.menu.setAttribute("aria-label", menuLabel);
         entry.menu.disabled = menuDisabled;
@@ -1545,7 +1541,7 @@ export function renderSidebar() {
     if (!readOnly) {
       const menuLabel = `${project.name} 的项目菜单`;
       const buildOptions = () => {
-        const openInExplorer = typeof projectOpenInExplorer === "function" ? projectOpenInExplorer(project) : null;
+        const openInExplorer = projectOpenInExplorer(project);
         return typeof projectMenuOptions === "function"
           ? projectMenuOptions(project, {
               openInExplorer,
@@ -1558,10 +1554,9 @@ export function renderSidebar() {
                 action: () => changeSidebar({ projectId: project.id, pinned: !project.pinned }) }
             ];
       };
-      const lazyMenu = typeof setLazyRowMenuOptions === "function";
       const { header } = entry;
       if (!entry.menu) {
-        const projectMenu = rowMenu(domId("project-menu", project.id), menuLabel, lazyMenu ? buildOptions : buildOptions());
+        const projectMenu = rowMenu(domId("project-menu", project.id), menuLabel, buildOptions);
         projectMenu.popupClassName = "thread-row-popup";
         // 按方案 B 统一紧凑右键下限 112px（COMPACT_CONTEXT_MENU_MIN_WIDTH）并随内容自适应。
         projectMenu.popupWidth = 112;
@@ -1571,8 +1566,7 @@ export function renderSidebar() {
         // 项目行右键、触屏长按、ContextMenu/Shift+F10 与“…”按钮共用同一项目菜单。
         bindSidebarRowMenu(header, projectMenu);
       } else {
-        if (lazyMenu) setLazyRowMenuOptions(entry.menu, buildOptions);
-        else entry.menu.menuOptions = buildOptions();
+        setLazyRowMenuOptions(entry.menu, buildOptions);
         if (entry.menu.title !== menuLabel) entry.menu.title = menuLabel;
         if (entry.menu.getAttribute("aria-label") !== menuLabel) entry.menu.setAttribute("aria-label", menuLabel);
         entry.menu.disabled = menuDisabled;
@@ -1660,7 +1654,7 @@ export function renderSidebar() {
         ? statusEffectivePending.get(item.id) === true
         : (priorityDemotionState.scope === scope && priorityDemotionState.entries.has(item.id)));
     const knownClearable = new Set(getSidebar().recentPriorityClearableIds || []);
-    const priorityOnline = typeof anyBackendConnected === "function" ? anyBackendConnected() : getConnected();
+    const priorityOnline = anyBackendConnected();
     if (demotedPriorityIds?.size && scope && priorityOnline
         && !getPageLeaving() && !document.hidden) {
       let needsClearableRefresh = false;
@@ -1715,19 +1709,18 @@ export function renderSidebar() {
       : (sharedSettingsKnown && !sharedPreferencesReady)
         ? (sharedSettingsState.error || "共享设置尚未就绪，暂不可修改")
       : "";
-    const allowPendingSortSwitch = () => typeof hasPendingRecentPrioritySort === "function"
-      && hasPendingRecentPrioritySort(scope);
+    const allowPendingSortSwitch = () => hasPendingRecentPrioritySort(scope);
     options.menuOptions = recentPriorityMenuOptions(
       preferences.showPinned,
       () => {
-        const liveOnline = typeof anyBackendConnected === "function" ? anyBackendConnected() : getConnected();
+        const liveOnline = anyBackendConnected();
         if (!scope || scope !== privateInputScope(session) || !liveOnline || session.readOnly
             || (sharedSettingsKnown && !sharedPreferencesReady)) return;
         toggleRecentPinnedVisible();
       },
       preferences.prioritySort,
       nextSort => {
-        const liveOnline = typeof anyBackendConnected === "function" ? anyBackendConnected() : getConnected();
+        const liveOnline = anyBackendConnected();
         if (!scope || scope !== privateInputScope(session) || !liveOnline || session.readOnly
             || (sharedSettingsKnown && !sharedPreferencesReady)) return;
         setRecentPrioritySort(nextSort);

@@ -38,7 +38,6 @@ export function createComposerQuotesMentionsController({
 
   function syncQuotesBar(disabled = lastQuotesDisabled) {
     lastQuotesDisabled = Boolean(disabled);
-    if (typeof renderComposerQuotesBar !== "function") return;
     const isCompactForApproval = form.classList?.contains?.("is-compact-for-approval") === true;
     renderComposerQuotesBar(quotesBar, state.quotedReferences, {
       disabled: lastQuotesDisabled,
@@ -61,7 +60,7 @@ export function createComposerQuotesMentionsController({
     }
     if (prompt.disabled) return false;
     const ok = focusPromptEditor(prompt, { intent: "user-edit", requireFocusGuard: false, syncPmSelection: true });
-    if (ok && typeof setFocusedConversationPane === "function") setFocusedConversationPane(pane);
+    if (ok) setFocusedConversationPane(pane);
     return ok;
   }
 
@@ -73,7 +72,7 @@ export function createComposerQuotesMentionsController({
     if (!canAddQuote()) {
       return { ok: false, quotes: state.quotedReferences, duplicate: false, error: "当前会话暂不可添加引用" };
     }
-    const normalized = typeof normalizeQuoteInput === "function" ? normalizeQuoteInput(raw) : null;
+    const normalized = normalizeQuoteInput(raw);
     if (!normalized) {
       return { ok: false, quotes: state.quotedReferences, duplicate: false, error: "所选内容为空或不支持引用" };
     }
@@ -96,9 +95,7 @@ export function createComposerQuotesMentionsController({
         expandComposerForApprovalEditing(approvalArea);
       }
       composerScroll?.expand?.();
-      const inserted = typeof insertPmInlineQuoteAtCaret === "function"
-        ? insertPmInlineQuoteAtCaret(prompt, normalized)
-        : null;
+      const inserted = insertPmInlineQuoteAtCaret(prompt, normalized);
       if (inserted?.limitReached) {
         return { ok: false, quotes: state.quotedReferences, duplicate: false, error: `单条消息最多插入 ${MAX_INLINE_QUOTES} 处行内短引用` };
       }
@@ -130,9 +127,7 @@ export function createComposerQuotesMentionsController({
       };
     }
 
-    const result = typeof addQuoteToList === "function"
-      ? addQuoteToList(state.quotedReferences, normalized, { extraUsedChars: usedInlineChars })
-      : { ok: false, quotes: state.quotedReferences, duplicate: false, error: "引用模块未就绪" };
+    const result = addQuoteToList(state.quotedReferences, normalized, { extraUsedChars: usedInlineChars });
     if (!result.ok) return result;
     state.quotedReferences = result.quotes;
     if (remember) rememberDraft();
@@ -152,7 +147,7 @@ export function createComposerQuotesMentionsController({
     state.quotedReferences = next;
     if (remember) rememberDraft();
     updateSessionComposer();
-    if (typeof syncMobileQuoteDock === "function") syncMobileQuoteDock(pane);
+    syncMobileQuoteDock(pane);
     return true;
   }
 
@@ -163,17 +158,17 @@ export function createComposerQuotesMentionsController({
     state.quotedReferences = [];
     if (remember) rememberDraft();
     updateSessionComposer();
-    if (typeof syncMobileQuoteDock === "function") syncMobileQuoteDock(pane);
+    syncMobileQuoteDock(pane);
     return true;
   }
 
   function setQuotes(list, { remember = false } = {}) {
     state.quotedReferences = Array.isArray(list)
-      ? list.map(entry => (typeof normalizeQuoteInput === "function" ? normalizeQuoteInput(entry) : entry)).filter(Boolean)
+      ? list.map(entry => (normalizeQuoteInput(entry))).filter(Boolean)
       : [];
     if (remember) rememberDraft();
     updateSessionComposer();
-    if (typeof syncMobileQuoteDock === "function") syncMobileQuoteDock(pane);
+    syncMobileQuoteDock(pane);
   }
 
   function setSelectedFileMentions(value) {
@@ -210,9 +205,7 @@ export function createComposerQuotesMentionsController({
       expandComposerForApprovalEditing(approvalArea);
     }
     composerScroll?.expand?.();
-    const inserted = typeof insertPmFileMentionAtCaret === "function"
-      ? insertPmFileMentionAtCaret(prompt, { path: normalizedPath, isDir, ...(mentionProjectId ? { projectId: mentionProjectId } : {}) })
-      : null;
+    const inserted = insertPmFileMentionAtCaret(prompt, { path: normalizedPath, isDir, ...(mentionProjectId ? { projectId: mentionProjectId } : {}) });
     if (inserted?.limitReached) {
       return { ok: false, limitReached: true, error: `单条消息最多提及 ${MAX_FILE_MENTIONS} 个工作区文件或目录` };
     }

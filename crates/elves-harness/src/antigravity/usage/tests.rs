@@ -55,7 +55,7 @@ async fn quota_identity_recovers_dual_channel_email_and_tier_without_deadlock() 
             .into_owned(),
         ..Default::default()
     };
-    let service = Antigravity::new(root).unwrap();
+    let service = Antigravity::open_for_test(root).unwrap();
 
     // 1. 复现线上事故链路：登出后先经无 stderr 邮箱的 ACP 拿到 Ultra，再由 TUI statusLine 确认邮箱，两者必须同时保留。
     let initial = service.quota_identity(&cfg).await;
@@ -164,7 +164,7 @@ async fn quota_identity_recovers_dual_channel_email_and_tier_without_deadlock() 
         },
     )
     .unwrap();
-    let stuck_service = Antigravity::new(stuck_root).unwrap();
+    let stuck_service = Antigravity::open_for_test(stuck_root).unwrap();
     let loaded = stuck_service.quota_identity(&cfg).await;
     assert_eq!(loaded.scope, "stuck-scope-1");
     let after_acp = stuck_service
@@ -228,7 +228,7 @@ async fn quota_identity_recovers_dual_channel_email_and_tier_without_deadlock() 
         },
     )
     .unwrap();
-    let aged_service = Antigravity::new(aged_root).unwrap();
+    let aged_service = Antigravity::open_for_test(aged_root).unwrap();
     let aged_identity = aged_service.quota_identity(&wsl_cfg).await;
     assert_eq!(
         aged_identity.email.as_deref(),
@@ -247,7 +247,7 @@ async fn quota_identity_recovers_dual_channel_email_and_tier_without_deadlock() 
         ),
         "只读读取超过 72 小时的持久化账号与版本仍应直接复用展示"
     );
-    let restarted_aged = Antigravity::new(aged_root).unwrap();
+    let restarted_aged = Antigravity::open_for_test(aged_root).unwrap();
     assert_eq!(
         restarted_aged
             .account_profile_for_settings(&wsl_cfg, false)
@@ -357,7 +357,7 @@ while ($true) {
         executable: cli.to_string_lossy().into_owned(),
         ..Default::default()
     };
-    let service = Antigravity::new(root).unwrap();
+    let service = Antigravity::open_for_test(root).unwrap();
     // 未使用会话，直接打开设置页：先立即返回已知桌面邮箱，后台触发双通道补齐版本标签。
     let first = service.account_profile_for_settings(&cfg, true).await;
     assert_eq!(first, (Some("settings.user@example.test".to_owned()), None));
@@ -483,7 +483,7 @@ while ($true) {
         executable: cli.to_string_lossy().into_owned(),
         ..Default::default()
     };
-    let service = Antigravity::new(root).unwrap();
+    let service = Antigravity::open_for_test(root).unwrap();
     let query = || service.subscription_usage(cfg.clone(), true, false, false);
     let wait_settled = || {
         let service = service.clone();
@@ -806,7 +806,7 @@ async fn live_real_local_agy_dual_channel_quota_email_and_tier() {
         },
     )
     .unwrap();
-    let service = Antigravity::new(dir.path()).unwrap();
+    let service = Antigravity::open_for_test(dir.path()).unwrap();
     let res = service
         .subscription_usage(cfg.clone(), true, false, false)
         .await
@@ -871,7 +871,7 @@ async fn live_real_wsl_agy_dual_channel_quota_email_and_tier() {
         },
     )
     .unwrap();
-    let service = Antigravity::new(dir.path()).unwrap();
+    let service = Antigravity::open_for_test(dir.path()).unwrap();
     let res = service
         .subscription_usage(cfg.clone(), true, false, false)
         .await
@@ -1236,7 +1236,7 @@ async fn subscription_usage_for_rechecks_cache_under_lock_and_avoids_blocking_af
             .into_owned(),
         ..Default::default()
     };
-    let service = Antigravity::new(root).unwrap();
+    let service = Antigravity::open_for_test(root).unwrap();
     let initial = service.quota_identity(&cfg).await;
     let instance = cfg.instance_id();
 
@@ -1341,7 +1341,7 @@ async fn explicit_logout_clears_persisted_quota_snapshot_and_switch_back_refresh
         ..Default::default()
     };
     let binding = crate::quota_snapshot::binding("antigravity", &cfg);
-    let service = Antigravity::new(root).unwrap();
+    let service = Antigravity::open_for_test(root).unwrap();
 
     // 1. 账号 A 登录并写入 SQLite 持久化完整额度快照。
     set_user("alice@example.test");
@@ -1519,7 +1519,7 @@ async fn local_quota_cache_hits_when_five_hour_expired_and_seven_day_active() {
             .into_owned(),
         ..Default::default()
     };
-    let service = Antigravity::new(root).unwrap();
+    let service = Antigravity::open_for_test(root).unwrap();
     let mut owner = service.quota_identity(&cfg).await;
     let now = now_ms();
     owner.changed_at = now.saturating_sub(8 * 24 * 60 * 60 * 1000);
@@ -1825,7 +1825,7 @@ while ($true) {
         executable: cli.to_string_lossy().into_owned(),
         ..Default::default()
     };
-    let service = Antigravity::new(root).unwrap();
+    let service = Antigravity::open_for_test(root).unwrap();
     let wait_settled = || {
         let service = service.clone();
         let cfg = cfg.clone();
@@ -2137,7 +2137,7 @@ while ($true) {
         executable: cli.to_string_lossy().into_owned(),
         ..Default::default()
     };
-    let service = Antigravity::new(root).unwrap();
+    let service = Antigravity::open_for_test(root).unwrap();
     let wait_settled = || {
         let service = service.clone();
         let cfg = cfg.clone();
@@ -2249,7 +2249,7 @@ while ($true) {
 #[tokio::test]
 async fn token_001_first_email_discovery_keeps_changed_at_zero_while_real_switch_updates() {
     let dir = tempfile::tempdir().unwrap();
-    let ag = Antigravity::new(dir.path()).unwrap();
+    let ag = Antigravity::open_for_test(dir.path()).unwrap();
     let cfg = EnvConfig {
         distribution: "wsl-test".into(),
         user: "tester".into(),
@@ -2573,7 +2573,7 @@ async fn agy_006_changed_reason_persists_and_legacy_single_wsl_profile_heals_wit
         },
     )
     .unwrap();
-    let legacy_service = Antigravity::new(legacy_dir.path()).unwrap();
+    let legacy_service = Antigravity::open_for_test(legacy_dir.path()).unwrap();
     let healed = legacy_service.quota_identity(&wsl_cfg).await;
     assert_eq!(healed.email.as_deref(), Some("only@example.test"));
     assert_eq!(
@@ -2732,7 +2732,7 @@ async fn agy_006_changed_reason_persists_and_legacy_single_wsl_profile_heals_wit
         },
     )
     .unwrap();
-    let multi_service = Antigravity::new(multi_dir.path()).unwrap();
+    let multi_service = Antigravity::open_for_test(multi_dir.path()).unwrap();
     let kept_multi = multi_service.quota_identity(&wsl_cfg).await;
     assert_eq!(
         kept_multi.changed_at, legacy_changed_at,
@@ -2773,7 +2773,7 @@ async fn agy_006_changed_reason_persists_and_legacy_single_wsl_profile_heals_wit
         },
     )
     .unwrap();
-    let logout_service = Antigravity::new(logout_dir.path()).unwrap();
+    let logout_service = Antigravity::open_for_test(logout_dir.path()).unwrap();
     let kept_logout = logout_service.quota_identity(&wsl_cfg).await;
     assert_eq!(
         kept_logout.changed_at, legacy_changed_at,
@@ -2834,7 +2834,7 @@ async fn agy_006_changed_reason_persists_and_legacy_single_wsl_profile_heals_wit
         }),
     )
     .unwrap();
-    let so_service = Antigravity::new(legacy_signed_out_dir.path()).unwrap();
+    let so_service = Antigravity::open_for_test(legacy_signed_out_dir.path()).unwrap();
     let so_loaded = so_service.quota_identity(&wsl_cfg).await;
     assert!(so_loaded.signed_out);
     assert_eq!(so_loaded.changed_at, old_logout_at);
@@ -2878,7 +2878,7 @@ async fn agy_006_changed_reason_persists_and_legacy_single_wsl_profile_heals_wit
     );
     so_service.release().await;
 
-    let so_restarted = Antigravity::new(legacy_signed_out_dir.path()).unwrap();
+    let so_restarted = Antigravity::open_for_test(legacy_signed_out_dir.path()).unwrap();
     let so_after_restart = so_restarted.quota_identity(&wsl_cfg).await;
     assert_eq!(
         so_after_restart.changed_at, so_confirmed.changed_at,
@@ -2909,7 +2909,7 @@ async fn agy_006_refreshing_skips_stale_local_scan_and_new_snapshot_invalidates_
         user: "junes".into(),
         executable: "/home/junes/.local/bin/agy".into(),
     };
-    let service = Antigravity::new(root).unwrap();
+    let service = Antigravity::open_for_test(root).unwrap();
     *service.test_gemini_root.lock().unwrap() = Some(gemini.clone());
     let initial = service.quota_identity(&cfg).await;
     let owner = service
@@ -3110,7 +3110,7 @@ async fn agy_006_local_scan_transient_failure_uses_short_backoff_instead_of_60s(
         user: "junes".into(),
         executable: "/home/junes/.local/bin/agy".into(),
     };
-    let service = Antigravity::new(root).unwrap();
+    let service = Antigravity::open_for_test(root).unwrap();
     *service.test_gemini_root.lock().unwrap() = Some(gemini.clone());
     let initial = service.quota_identity(&cfg).await;
     let owner = service
@@ -3456,7 +3456,7 @@ fn redact_stderr_tokens_handles_nested_go_percent_q_escaped_quotes() {
 #[tokio::test]
 async fn observe_quota_identity_reports_scope_mismatch_after_concurrent_switch() {
     let tmp = tempfile::tempdir().unwrap();
-    let service = Antigravity::new(tmp.path()).unwrap();
+    let service = Antigravity::open_for_test(tmp.path()).unwrap();
     let config = EnvConfig {
         executable: tmp.path().join("agy.exe").to_string_lossy().into_owned(),
         ..Default::default()
@@ -3527,7 +3527,7 @@ fn please_sign_in_stderr_is_classified_as_unauthenticated() {
 #[tokio::test]
 async fn login_watch_clears_auth_and_usage_cooldowns_and_debounces_tier_reprobe() {
     let tmp = tempfile::tempdir().unwrap();
-    let service = Antigravity::new(tmp.path()).unwrap();
+    let service = Antigravity::open_for_test(tmp.path()).unwrap();
     let config = EnvConfig {
         executable: tmp.path().join("agy.exe").to_string_lossy().into_owned(),
         ..Default::default()
@@ -3595,7 +3595,7 @@ async fn login_watch_clears_auth_and_usage_cooldowns_and_debounces_tier_reprobe(
 #[tokio::test]
 async fn unattributed_login_recovery_rotates_scope_and_blocks_stale_prelogin_401() {
     let tmp = tempfile::tempdir().unwrap();
-    let service = Antigravity::new(tmp.path()).unwrap();
+    let service = Antigravity::open_for_test(tmp.path()).unwrap();
     let config = EnvConfig {
         executable: tmp.path().join("agy.exe").to_string_lossy().into_owned(),
         ..Default::default()
@@ -3633,7 +3633,7 @@ async fn unattributed_login_recovery_rotates_scope_and_blocks_stale_prelogin_401
 #[tokio::test]
 async fn cli_account_switch_back_restores_original_stored_scope() {
     let tmp = tempfile::tempdir().unwrap();
-    let service = Antigravity::new(tmp.path()).unwrap();
+    let service = Antigravity::open_for_test(tmp.path()).unwrap();
     let config = EnvConfig {
         distribution: "wsl-cc-us".into(),
         user: "junes".into(),
@@ -3683,7 +3683,7 @@ async fn cli_account_switch_back_restores_original_stored_scope() {
 #[tokio::test]
 async fn unattributed_tier_change_does_not_pollute_existing_account_archive() {
     let tmp = tempfile::tempdir().unwrap();
-    let service = Antigravity::new(tmp.path()).unwrap();
+    let service = Antigravity::open_for_test(tmp.path()).unwrap();
     let config = EnvConfig {
         executable: tmp.path().join("agy.exe").to_string_lossy().into_owned(),
         ..Default::default()
@@ -3720,7 +3720,7 @@ async fn unattributed_tier_change_does_not_pollute_existing_account_archive() {
 #[tokio::test]
 async fn email_stale_for_checks_five_minute_window_for_manual_quota_open() {
     let tmp = tempfile::tempdir().unwrap();
-    let service = Antigravity::new(tmp.path()).unwrap();
+    let service = Antigravity::open_for_test(tmp.path()).unwrap();
     let config = EnvConfig {
         executable: tmp.path().join("agy.exe").to_string_lossy().into_owned(),
         ..Default::default()
@@ -3763,7 +3763,7 @@ async fn same_email_relogin_via_unattributed_recovery_and_restart_restores_scope
             .unwrap()
             .to_rfc3339();
 
-    let service = Antigravity::new(dir.path()).unwrap();
+    let service = Antigravity::open_for_test(dir.path()).unwrap();
     let init = service.quota_identity(&cfg).await;
     let alice = service
         .update_quota_identity(
@@ -3813,7 +3813,7 @@ async fn same_email_relogin_via_unattributed_recovery_and_restart_restores_scope
     );
     service.release().await;
 
-    let restarted = Antigravity::new(dir.path()).unwrap();
+    let restarted = Antigravity::open_for_test(dir.path()).unwrap();
     let loaded = restarted.quota_identity(&cfg).await;
     assert!(loaded.signed_out);
 
@@ -3901,7 +3901,7 @@ async fn fresh_official_snapshot_with_force_tui_email_allows_immediate_local_sca
         user: "junes".into(),
         executable: "/home/junes/.local/bin/agy".into(),
     };
-    let service = Antigravity::new(root).unwrap();
+    let service = Antigravity::open_for_test(root).unwrap();
     *service.test_gemini_root.lock().unwrap() = Some(gemini);
     let instance = cfg.instance_id();
     let binding = crate::quota_snapshot::binding("antigravity", &cfg);

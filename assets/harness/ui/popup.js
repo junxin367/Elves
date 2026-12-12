@@ -163,12 +163,7 @@ export function closePopup(restoreFocus = false, { exceptTrigger = null, immedia
   }
   dismiss?.remove();
   // 用户要求（OPT-002）：菜单关闭统一呈现 120ms 淡出；逻辑态与焦点恢复立即完成，视觉节点淡出后回收。
-  if (typeof dismissMenuNode === "function") {
-    dismissMenuNode(node, { immediate, trigger });
-  } else {
-    if (node.hasAttribute("popover") && node.matches(":popover-open")) node.hidePopover();
-    node.remove();
-  }
+  dismissMenuNode(node, { immediate, trigger });
   if (restoreFocus && restoreFocusOnClose !== false && trigger.isConnected && !trigger.disabled) trigger.focus();
 }
 function isPointerActivation(event) {
@@ -225,7 +220,7 @@ export function openPopup(trigger, {
 } = {}) {
   if (trigger.disabled || !trigger.isConnected || trigger.hidden
       || trigger.closest?.("[hidden]") || trigger.closest?.("[inert]")) return;
-  if (typeof flushClosingMenus === "function") flushClosingMenus(trigger);
+  flushClosingMenus(trigger);
   closePopup(false, { exceptTrigger: trigger, immediate: activePopup?.trigger === trigger }); closeAppMenus();
   const node = createMenuSurface(`ui-popup${trigger.popupClassName ? ` ${trigger.popupClassName}` : ""}`);
   node.id = "active-popup";
@@ -666,12 +661,7 @@ function closePopupSubmenu(restoreFocus = false, { immediate = false } = {}) {
   submenu.source.setAttribute("aria-expanded", "false");
   submenu.source.removeAttribute("aria-controls");
   popup.node.classList.remove("has-submenu");
-  if (typeof dismissMenuNode === "function") {
-    dismissMenuNode(submenu.node, { immediate, trigger: submenu.source });
-  } else {
-    if (submenu.node.hasAttribute("popover") && submenu.node.matches(":popover-open")) submenu.node.hidePopover();
-    submenu.node.remove();
-  }
+  dismissMenuNode(submenu.node, { immediate, trigger: submenu.source });
   if (restoreFocus && submenu.source.isConnected) submenu.source.focus({ preventScroll: true });
 }
 
@@ -761,7 +751,7 @@ function openPopupSubmenu(source, option, focus = false) {
     return;
   }
   if (popup.submenu) closePopupSubmenu(false, { immediate: true });
-  if (typeof flushClosingMenus === "function") flushClosingMenus(source);
+  flushClosingMenus(source);
   const node = createMenuSurface(`ui-popup popup-submenu${popup.trigger.popupClassName ? ` ${popup.trigger.popupClassName}` : ""}${option.submenuClassName ? ` ${option.submenuClassName}` : ""}`);
   node.id = `${popup.node.id}-submenu`; node.setAttribute("aria-label", option.label);
   const list = createMenuGroup("", "popup-list");

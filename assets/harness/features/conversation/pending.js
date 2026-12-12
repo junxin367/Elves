@@ -32,9 +32,7 @@ import { applyQueueReorderResult, confirmQueuedSteerDisplay, reloadQueue } from 
 import { checkQueuedMessageEdit } from "../queue/queued-edit-recovery.js";
 import { applyWithdrawnQueuedMessageDraft, completeQueuedEditAction, finishQueuedMessageEdit } from "../queue/queued-edit.js";
 import { clearSentMessageDisplays, confirmSendDisplay } from "../queue/sent-display.js";
-import {
-  pendingSteer, queuedEditActions, queuedEditById, queuedEdits, setPendingSteer
-} from "../queue/state.js";
+import { pendingSteer, queuedEditActions, queuedEditById, setPendingSteer } from "../queue/state.js";
 import { antigravityThreadId, claudeThreadId, privateInputScope, threadActionReadOnly } from "../session/capabilities.js";
 
 function retainsInlineAgyOnboardingEdit(action, payload, errorCode) {
@@ -53,22 +51,18 @@ async function dispatchReceiptEvent(threadId, receiptEvent) {
   if (!targetId) return;
   const eventName = `receipt.${receiptEvent?.kind || "resolved"}`;
   const asyncTasks = [];
-  if (typeof dispatchToSubscribedPanes === "function") {
-    dispatchToSubscribedPanes(
-      targetId,
-      pane => {
-        const result = pane.handleReceiptResult?.(receiptEvent);
-        if (result && typeof result.then === "function") {
-          asyncTasks.push(Promise.resolve(result).catch(error => {
-            if (typeof reportPaneHandlerError === "function") {
-              reportPaneHandlerError(eventName, pane, error, { async: true });
-            }
-          }));
-        }
-      },
-      { includeMain: true, eventName }
-    );
-  }
+  dispatchToSubscribedPanes(
+    targetId,
+    pane => {
+      const result = pane.handleReceiptResult?.(receiptEvent);
+      if (result && typeof result.then === "function") {
+        asyncTasks.push(Promise.resolve(result).catch(error => {
+          reportPaneHandlerError(eventName, pane, error, { async: true });
+        }));
+      }
+    },
+    { includeMain: true, eventName }
+  );
   if (asyncTasks.length) await Promise.all(asyncTasks);
 }
 
@@ -78,7 +72,7 @@ export async function mutate(action, payload, { reliable = false, receiptId = nu
   const queueAction = ["steerQueued", "removeQueued", "pauseQueued", "resumeQueued"].includes(action);
   const trackedOperation = queueAction || ["deleteThread", "createSideThread", "closeSideThread", "forkThread","stopBackgroundTask", "withdrawScheduledMessage"].includes(action);
   const version = readMainSessionState().selectionVersion;
-  const createOriginOwner = action === "create" && typeof captureReceiptOwner === "function"
+  const createOriginOwner = action === "create"
     ? captureReceiptOwner(payload) : null;
   const deviceId = session?.device.id, generation = recoveryGeneration;
   const operationScope = privateInputScope(session);
@@ -94,7 +88,7 @@ export async function mutate(action, payload, { reliable = false, receiptId = nu
     if (!release) throw Object.assign(new Error(queueAction ? "队列操作仍待确认，请先查询原回执，不要重复提交。"
       : "此会话还有待确认的操作，请勿重复提交。"), { notSubmitted: true });
     try {
-      const paneBindingTokens = payload?.threadId && typeof getSubscribedConversationPanes === "function"
+      const paneBindingTokens = payload?.threadId
         ? Object.fromEntries(getSubscribedConversationPanes(payload.threadId, { includeMain: true })
           .filter(pane => pane?.id && pane.state?.bindingToken)
           .map(pane => [pane.id, pane.state.bindingToken]))
@@ -324,7 +318,7 @@ export async function mutate(action, payload, { reliable = false, receiptId = nu
   if (result.state === "failed") {
     // 切走再切回原新建页时 selectionVersion 会递增；改为按归属键 receiptInView 判定是否仍在原新建页，
     // 避免已建出 threadId 时因旧版本号跳过切入而滞留空白新建页。
-    const stillOnCreateOrigin = createOriginOwner && typeof receiptInView === "function"
+    const stillOnCreateOrigin = createOriginOwner
       ? receiptInView(createOriginOwner)
       : readMainSessionState().selectionVersion === version;
     if (action === "create" && result.result?.threadId && readMainSessionState().creating && stillOnCreateOrigin) {
@@ -375,10 +369,9 @@ async function checkOriginalReceipt(current) {
   const deviceId = session.device.id;
   const queueAction = ["steerQueued", "removeQueued", "pauseQueued", "resumeQueued"].includes(current.action);
   const operationScope = privateInputScope(session), generation = recoveryGeneration;
-  const version = readMainSessionState().selectionVersion;
   const targetThreadId = current.payload?.threadId || null;
   const paneQueueReadMeta = new Map();
-  if (targetThreadId && typeof getSubscribedConversationPanes === "function") {
+  if (targetThreadId) {
     for (const pane of getSubscribedConversationPanes(targetThreadId, { includeMain: true })) {
       if (pane?.state) {
         paneQueueReadMeta.set(pane, {
@@ -452,8 +445,7 @@ async function checkOriginalReceipt(current) {
     if (receipt.state === "failed") {
       markReceiptFeedback(current, "failed", receipt.result);
       if (current.action === "editMessage") {
-        const revertRecorded = typeof noteLocalMessageEditFailed === "function"
-          ? noteLocalMessageEditFailed(current.payload?.threadId, current.payload?.clientUserMessageId) : false;
+        const revertRecorded = noteLocalMessageEditFailed(current.payload?.threadId, current.payload?.clientUserMessageId);
         if (revertRecorded
             || (editingMessage?.threadId === current.payload?.threadId && editingMessage.reverted === true)
             || /历史已回退/.test(String(receipt.result?.message || ""))) {
@@ -461,8 +453,7 @@ async function checkOriginalReceipt(current) {
         }
         editFailedAfterRevert = current._editRevertedBeforeFail === true;
         if (!editFailedAfterRevert
-            && retainsInlineAgyOnboardingEdit(current.action, current.payload, receipt.result?.errorCode)
-            && typeof applyAgyOnboardingFailure === "function") {
+            && retainsInlineAgyOnboardingEdit(current.action, current.payload, receipt.result?.errorCode)) {
           // 断线转入待核对回执后确认因首次 CLI 引导失败且原行内编辑器仍在：
           // 先保留原编辑框且不写入冗余失败恢复横幅，待下方 `savePending(null, current)` 清除 `pending` 后
           // 再调用 `applyAgyOnboardingFailure` 当场挂载引导区并解锁编辑器。
@@ -536,7 +527,7 @@ async function checkOriginalReceipt(current) {
           paneQueueReadMeta,
           submitSelectionToken: current.selectionToken || null,
           submitBindingTokens: current.paneBindingTokens || null,
-          confirmSendDisplay: typeof confirmSendDisplay === "function" ? confirmSendDisplay : null,
+          confirmSendDisplay: confirmSendDisplay,
           onRefreshError
         });
       } else {
@@ -558,8 +549,7 @@ async function checkOriginalReceipt(current) {
         applyQueueReorderResult(current.payload.threadId, receipt.result,
           current.selectionToken === readMainSessionState().selectionToken ? queueReadVersion : -1);
       } else {
-        const subscribed = typeof getSubscribedConversationPanes === "function"
-          ? getSubscribedConversationPanes(current.payload.threadId, { includeMain: true }) : [];
+        const subscribed = getSubscribedConversationPanes(current.payload.threadId, { includeMain: true });
         if (subscribed.length) {
           for (const targetPane of subscribed) void reloadQueue(targetPane).catch(error => notice(error.message, true));
         } else if (readMainSessionState().selectedId === current.payload.threadId) {
@@ -578,12 +568,7 @@ async function checkOriginalReceipt(current) {
       } else {
         if (current.action === "beginQueuedEdit") {
           // 严格按 editId 精确匹配；若目标编辑已不在栈中绝不回退误杀同会话另一条正在编辑的消息。
-          const target = typeof queuedEditById === "function"
-            ? queuedEditById(current.payload.threadId, current.payload.editId)
-            : (() => {
-              const head = queuedEdits.get(current.payload.threadId);
-              return head?.editId === current.payload.editId ? head : null;
-            })();
+          const target = queuedEditById(current.payload.threadId, current.payload.editId);
           if (target) finishQueuedMessageEdit(target);
         }
         notice(receipt.result?.message || "队列编辑操作未完成，草稿已保留", true);
@@ -598,27 +583,19 @@ async function checkOriginalReceipt(current) {
     if (receipt.state === "completed") {
       if (current.action === "editMessage") {
         // 用户要求（2026-12-03）：回执核对确认编辑送达后同样执行原位原子接替，不走 selectThread(force: true) 清屏。
-        if (typeof applyAcceptedMessageEdit === "function") {
-          editHandoff = applyAcceptedMessageEdit({
-            threadId: current.payload.threadId,
-            turnId: current.payload.turnId,
-            messageId: current.payload.messageId,
-            prompt: current.payload.prompt,
-            quotes: current.payload.quotes ?? current.draft?.quotes ?? null,
-            clientUserMessageId: current.payload.clientUserMessageId ?? current.confirmationClientUserMessageId,
-            result: receipt.result
-          });
-        } else {
-          clearSentMessageDisplays(current.payload.threadId, { retire: true });
-          if (editingMessage?.threadId === current.payload.threadId) cancelMessageEdit({ focus: false });
-        }
+        editHandoff = applyAcceptedMessageEdit({
+          threadId: current.payload.threadId,
+          turnId: current.payload.turnId,
+          messageId: current.payload.messageId,
+          prompt: current.payload.prompt,
+          quotes: current.payload.quotes ?? current.draft?.quotes ?? null,
+          clientUserMessageId: current.payload.clientUserMessageId ?? current.confirmationClientUserMessageId,
+          result: receipt.result
+        });
       } else {
         // 按当前视图归属（receiptInView）判定是否清空主面板输入框与新建自动跳转，
         // 使发送中切去其他会话再切回原会话/原新建页等待慢回执结案时，仍能正确清空已发草稿并自动进入新会话。
-        const ownsCurrentView = typeof receiptInView === "function"
-          ? receiptInView(current)
-          : ((readMainSessionState().selectedId === current.payload.threadId || (readMainSessionState().creating && current.action === "create"))
-            && current.selectionToken === readMainSessionState().selectionToken);
+        const ownsCurrentView = receiptInView(current);
         clearSubmittedDraft(current.payload, ownsCurrentView);
       }
     } else if (!handledAgyOnboardingInline) {
@@ -627,13 +604,11 @@ async function checkOriginalReceipt(current) {
     const createdThreadId = receipt.result?.threadId || receipt.result?.conversationId || null;
     // 在途查询回执期间若用户切走又切回原新建页，bindingEpoch/selectionVersion 已自增；
     // 只要 receiptInView(current) 确认当前仍处于原新建目标，即应照常自动切入已创建会话，避免清完草稿后滞留空白新建页。
-    const stillOnCreatedOrigin = typeof receiptInView === "function"
-      ? receiptInView(current)
-      : (current.selectionToken === readMainSessionState().selectionToken && version === readMainSessionState().selectionVersion);
+    const stillOnCreatedOrigin = receiptInView(current);
     if (current.action === "create" && createdThreadId && readMainSessionState().creating
         && stillOnCreatedOrigin) {
       // 慢回执新建完成切入会话时同样衔接“同步中…”，并支持实时回复/执行到达后提前释放。
-      const finishSync = typeof beginReceiptActivity === "function" ? (() => {
+      const finishSync = (() => {
         const syncSubmission = {
           payload: { threadId: createdThreadId }, phase: "syncing",
           threadId: createdThreadId, turnId: receipt.result?.turnId || null,
@@ -642,11 +617,11 @@ async function checkOriginalReceipt(current) {
         const finish = beginReceiptActivity(syncSubmission.payload, "send", syncSubmission);
         syncSubmission.release = finish;
         return finish;
-      })() : null;
+      })();
       try { await selectCreatedThread(createdThreadId); }
       finally {
         finishSync?.();
-        if (readMainSessionState().selectedId === createdThreadId && typeof scheduleMessages === "function") {
+        if (readMainSessionState().selectedId === createdThreadId) {
           scheduleMessages();
         }
       }
@@ -660,7 +635,7 @@ async function checkOriginalReceipt(current) {
         result: receipt.result,
         editHandoff,
         editFailedAfterRevert,
-        confirmSendDisplay: typeof confirmSendDisplay === "function" ? confirmSendDisplay : null
+        confirmSendDisplay: confirmSendDisplay
       });
     }
     updateComposer();
@@ -731,8 +706,7 @@ async function checkOriginalReceipt(current) {
         const confirmed = await confirmPendingSend(current).catch(() => null);
         if (confirmed?.ok === false && stillCurrent()) {
           if (isEdit) {
-            const revertRecorded = typeof noteLocalMessageEditFailed === "function"
-              ? noteLocalMessageEditFailed(current.payload?.threadId, current.payload?.clientUserMessageId) : false;
+            const revertRecorded = noteLocalMessageEditFailed(current.payload?.threadId, current.payload?.clientUserMessageId);
             if (revertRecorded
                 || (editingMessage?.threadId === current.payload?.threadId && editingMessage.reverted === true)
                 || /历史已回退/.test(String(confirmed.message || ""))) {
@@ -751,8 +725,7 @@ async function checkOriginalReceipt(current) {
         } else if (confirmed && stillCurrent()) {
           savePending(null, current);
           if (isEdit) {
-            const editHandoff = typeof applyAcceptedMessageEdit === "function"
-              ? applyAcceptedMessageEdit({
+            const editHandoff = applyAcceptedMessageEdit({
                   threadId: current.payload.threadId,
                   turnId: current.payload.turnId,
                   messageId: current.payload.messageId,
@@ -760,8 +733,7 @@ async function checkOriginalReceipt(current) {
                   quotes: current.payload.quotes ?? current.draft?.quotes ?? null,
                   clientUserMessageId: current.payload.clientUserMessageId ?? current.confirmationClientUserMessageId,
                   result: confirmed
-                })
-              : null;
+                });
             if (!editHandoff) {
               clearSentMessageDisplays(current.payload.threadId, { retire: true });
               if (editingMessage?.threadId === current.payload.threadId) cancelMessageEdit({ focus: false });
@@ -778,9 +750,7 @@ async function checkOriginalReceipt(current) {
             applyQueuedSendResult(current.payload.threadId, confirmed,
               current.selectionToken === readMainSessionState().selectionToken ? queueReadVersion : -1, current.payload);
             clearSubmittedDraft(current.payload,
-              typeof receiptInView === "function"
-                ? receiptInView(current)
-                : (readMainSessionState().selectedId === current.payload.threadId && current.selectionToken === readMainSessionState().selectionToken));
+              receiptInView(current));
             updateComposer();
             await dispatchReceiptEvent(current.payload?.threadId, {
               kind: "send_404_confirmed",
@@ -788,13 +758,13 @@ async function checkOriginalReceipt(current) {
               deliveryState: confirmed.deliveryState,
               payload: current.payload,
               confirmed,
-              confirmSendDisplay: typeof confirmSendDisplay === "function" ? confirmSendDisplay : null
+              confirmSendDisplay: confirmSendDisplay
             });
           }
         } else if (stillCurrent()) {
           // 回执已丢失时同样只认服务端按原生证据的结案；否则继续只读核对。
           if (await sendNotDelivered(current).catch(() => false) && stillCurrent()) {
-            if (isEdit && typeof noteLocalMessageEditFailed === "function")
+            if (isEdit)
               noteLocalMessageEditFailed(current.payload?.threadId, current.payload?.clientUserMessageId);
             closeInlineEditForRecovery();
             try { await recoverFailedInput(current); }

@@ -183,7 +183,7 @@ async fn passive_wakeup_stop_sends_session_cancel_and_disconnect_finalizes_non_s
     let cancel_marker = dir.path().join("cancel-called.txt");
     let marker_js = serde_json::to_string(&cancel_marker.to_string_lossy().into_owned()).unwrap();
     let (_auth_dir, auth) = crate::tests::service_dispatch_fixture().await;
-    let ag = Antigravity::new(dir.path()).unwrap();
+    let ag = Antigravity::open_for_test(dir.path()).unwrap();
     let mut command = crate::process::hidden_tokio_command("node");
     command
         .args([
@@ -317,7 +317,7 @@ async fn passive_wakeup_round1_regressions_failed_turn_permission_stale_done_aft
     let cancel_log = dir.path().join("rpc-log.jsonl");
     let log_js = serde_json::to_string(&cancel_log.to_string_lossy().into_owned()).unwrap();
     let (_auth_dir, auth) = crate::tests::service_dispatch_fixture().await;
-    let ag = Antigravity::new(dir.path()).unwrap();
+    let ag = Antigravity::open_for_test(dir.path()).unwrap();
     let gemini_root = dir.path().join("gemini-r1");
     let logs_dir = gemini_root
         .join("antigravity-cli")
@@ -590,7 +590,7 @@ async fn passive_wakeup_round1_regressions_failed_turn_permission_stale_done_aft
         }));
         ag.persist_locked(&mut saved, Some(tid)).await.unwrap();
     }
-    let reloaded = Antigravity::new(dir.path()).unwrap();
+    let reloaded = Antigravity::open_for_test(dir.path()).unwrap();
     let recovered = reloaded.conversation(tid).await.unwrap();
     let rec_items = recovered.turns[0]["items"].as_array().unwrap();
     assert_eq!(
@@ -745,7 +745,7 @@ async fn passive_wakeup_round2_regressions_cross_channel_request_cooldown_merge_
     );
     assert_eq!(msg_items[0]["text"], "残余分片合并");
     assert_eq!(msg_items[0]["status"], "completed");
-    let reloaded = Antigravity::new(_dir.path()).unwrap();
+    let reloaded = Antigravity::open_for_test(_dir.path()).unwrap();
     let persisted_msg = reloaded.conversation(tid).await.unwrap().turns[0]["items"]
         .as_array()
         .unwrap()
@@ -1301,7 +1301,7 @@ async fn passive_wakeup_round5_regressions_abnormal_settle_pause_approve_gen_and
             }));
         ag.persist_locked(&mut saved, Some(tid)).await.unwrap();
     }
-    let reloaded = Antigravity::new(_dir.path()).unwrap();
+    let reloaded = Antigravity::open_for_test(_dir.path()).unwrap();
     let rec = reloaded.conversation(tid).await.unwrap();
     assert!(
         rec.remote_queue.paused,

@@ -228,7 +228,7 @@ export function createModalDialog({
     if (expectedEpoch === 0 || closedEpoch >= expectedEpoch) return;
     closedEpoch = expectedEpoch;
     if (typeof activePopup !== "undefined" && activePopup?.trigger?.closest?.("dialog") === dialog) {
-      if (typeof closePopup === "function") closePopup();
+      closePopup();
     }
     if (nativeBack && typeof window !== "undefined") {
       window.removeEventListener?.("elves-native-back", onNativeBack);
@@ -290,7 +290,7 @@ export function createModalDialog({
   dialog.oncancel = event => {
     event.preventDefault();
     if (typeof activePopup !== "undefined" && activePopup?.trigger?.closest?.("dialog") === dialog) {
-      if (typeof closePopup === "function") closePopup(true);
+      closePopup(true);
       return;
     }
     requestClose("escape");
@@ -326,7 +326,7 @@ export function createModalDialog({
     if (closingDialogs.has(dialog)) closingDialogs.get(dialog).finish({ flushSync: true });
     else cancelDialogCloseMotion(dialog);
     if (closeMenusOnOpen) {
-      if (typeof closePopup === "function") closePopup();
+      closePopup();
       if (typeof closeAppMenus === "function") closeAppMenus();
     }
     const active = typeof document !== "undefined" ? document.activeElement : null;

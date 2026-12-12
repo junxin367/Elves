@@ -105,7 +105,7 @@ export function computeAndroidSystemBarLights(background, image = $("#remote-bac
 }
 
 function syncCurrentAndroidSystemBars(background = appearance.colors[appearance.theme]?.background) {
-  if (typeof syncAndroidSystemBars !== "function" || typeof background !== "string") return false;
+  if (typeof background !== "string") return false;
   return syncAndroidSystemBars(background, computeAndroidSystemBarLights(background));
 }
 
@@ -379,7 +379,7 @@ export function applyAppearance(save = false) {
   if (!unchanged) {
     for (const [name, value] of Object.entries(values)) root.style.setProperty(`--${name}`, value);
     root.__elvesLastAppearanceSignature = signature;
-    if (typeof invalidateEditorHeightCache === "function") invalidateEditorHeightCache();
+    invalidateEditorHeightCache();
   }
   if (themeChanged || appearanceTransition) settleAppearanceTransition(root);
   $('meta[name="theme-color"]')?.setAttribute("content", background);
@@ -394,7 +394,7 @@ export function applyAppearance(save = false) {
     resizeComposerInput();
     resizeEditorInput(editingMessage?.input);
     refitComposerMenus();
-    if (typeof notifySidePanesThemeOrLayoutChanged === "function") notifySidePanesThemeOrLayoutChanged();
+    notifySidePanesThemeOrLayoutChanged();
     if ($("#messages")) scheduleMermaidBlocks();
   }
 }

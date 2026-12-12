@@ -57,22 +57,22 @@ export function compactionLocked(id = readMainSessionState().selectedId) {
   return ["pending", "running", "unknown"].includes(currentCompaction(id).state);
 }
 export function compactionInProgress(value = currentCompaction(), id = value?.threadId || readMainSessionState().selectedId) {
-  const targetThread = id && id !== readMainSessionState().selectedId && typeof getConversationPanesForThread === "function"
+  const targetThread = id && id !== readMainSessionState().selectedId
     ? getConversationPanesForThread(id).find(pane => pane?.state?.thread?.id === id)?.state.thread || null
     : null;
   const targetClaude = targetThread ? targetThread.backend === "claude"
-    : (id && id !== readMainSessionState().selectedId && typeof claudeThreadId === "function" ? claudeThreadId(id) : isClaude());
+    : (id && id !== readMainSessionState().selectedId ? claudeThreadId(id) : isClaude());
   if (targetClaude) return value.state === "running";
   // 用户要求压缩时显示可用的停止按钮；未确认送达或结果未知的压缩不能凭本地锁定状态发起停止。
   return value.state === "running" || value.state === "pending" && (value.acknowledged || value.nativeConfirmed);
 }
 export function compactionQueueSendReason(id = readMainSessionState().selectedId) {
   // Claude 普通发送继续由原生实际执行状态决定是否排队；压缩回执不能阻塞聊天主流程。
-  const targetThread = id && id !== readMainSessionState().selectedId && typeof getConversationPanesForThread === "function"
+  const targetThread = id && id !== readMainSessionState().selectedId
     ? getConversationPanesForThread(id).find(pane => pane?.state?.thread?.id === id)?.state.thread || null
     : (typeof readMainSessionState().thread !== "undefined" && readMainSessionState().thread?.id === id ? readMainSessionState().thread : null);
   const targetClaude = targetThread ? targetThread.backend === "claude"
-    : (id && id !== readMainSessionState().selectedId && typeof claudeThreadId === "function" ? claudeThreadId(id) : isClaude());
+    : (id && id !== readMainSessionState().selectedId ? claudeThreadId(id) : isClaude());
   if (targetClaude && (targetThread ? targetThread.capabilities?.queue === true : claudeNativeQueue())) return "";
   // 用户要求主会话与临时侧边在已确认压缩期间均可排队；只保留回执、授权及服务能力校验。
   const current = currentCompaction(id);
@@ -105,7 +105,6 @@ export function persistCompactions(required = false) {
 }
 function applyCompactionToPanes(id, value) {
   const normalized = normalizeCompaction(value);
-  if (typeof getConversationPanesForThread !== "function") return;
   for (const pane of getConversationPanesForThread(id, { includeMain: true })) {
     pane.applyCompaction?.(normalized, { threadId: id });
   }
@@ -186,7 +185,7 @@ export function renderCompactionBanner(root, id, compaction, options = null) {
       : "";
   if (!message) return;
   const compactButtons = options?.compactButtons === true;
-  const targetOnline = typeof backendConnected === "function" ? backendConnected(id) : getConnected();
+  const targetOnline = backendConnected(id);
   const box = element("div", "pending-banner", message);
   if (!unavailable && compaction.receiptId && ["pending", "unknown"].includes(compaction.state)) {
     const check = createButton({
@@ -214,8 +213,8 @@ export function renderCompactionBanner(root, id, compaction, options = null) {
             && compactions.get(id) === current) {
           setCompactionState(id, { state: "idle", turnId: current?.turnId, itemId: current?.itemId });
           updateComposer();
-          if (readMainSessionState().selectedId === id && typeof scheduleMessages === "function") scheduleMessages();
-          if (typeof notifySidePanesCompactionChanged === "function") notifySidePanesCompactionChanged(id);
+          if (readMainSessionState().selectedId === id) scheduleMessages();
+          notifySidePanesCompactionChanged(id);
           options?.onUnlocked?.();
         }
       },
@@ -239,15 +238,13 @@ async function applyCompactionReceipt(id, receiptId, receipt) {
           notice(`压缩回执已确认，但会话状态读取失败：${error.message}`, true);
       }
     }
-    if (typeof getConversationPanesForThread === "function") {
-      for (const pane of getConversationPanesForThread(id)) {
-        if (!pane.disposed && pane.visible) void pane.reloadThread?.().catch(() => {});
-      }
+    for (const pane of getConversationPanesForThread(id)) {
+      if (!pane.disposed && pane.visible) void pane.reloadThread?.().catch(() => {});
     }
   };
   const syncUi = () => {
     updateComposer();
-    if (typeof notifySidePanesCompactionChanged === "function") notifySidePanesCompactionChanged(id);
+    notifySidePanesCompactionChanged(id);
   };
   if (receipt.state === "pending") {
     current.checkPendingReceipt = true;
@@ -262,11 +259,7 @@ async function applyCompactionReceipt(id, receiptId, receipt) {
     return;
   }
   const notifyCompactionError = message => {
-    if (typeof receiptNotice === "function" && typeof captureReceiptOwner === "function") {
-      receiptNotice(captureReceiptOwner({ threadId: id }), message, true);
-    } else {
-      notice(message, true);
-    }
+    receiptNotice(captureReceiptOwner({ threadId: id }), message, true);
   };
   if (receipt.state === "failed") {
     setCompactionState(id, { state: "idle", turnId: current.turnId, itemId: current.itemId });
@@ -329,7 +322,7 @@ export function checkPendingCompactionReceipt(id) {
 }
 export async function resolveCompactionReceipt(id, { background = false } = {}) {
   const current = compactions.get(id);
-  const targetOnline = typeof backendConnected === "function" ? backendConnected(id) : getConnected();
+  const targetOnline = backendConnected(id);
   if (!current?.receiptId || !session || !targetOnline) return;
   if (current.deviceId && current.deviceId !== session.device.id) {
     notice("压缩回执属于旧设备授权。请在本机核对后人工解除锁定。", true);
@@ -341,27 +334,25 @@ export async function resolveCompactionReceipt(id, { background = false } = {}) 
   try {
     const receipt = await api(`/api/receipts/${current.receiptId}`, undefined, undefined, undefined,
       background ? { resourcePriority: "background" } : undefined);
-    const hasSidePane = typeof getConversationPanesForThread === "function"
-      && getConversationPanesForThread(id).some(pane => !pane.disposed);
+    const hasSidePane = getConversationPanesForThread(id).some(pane => !pane.disposed);
     if (privateInputScope(session) !== scope || background && readMainSessionState().selectedId !== id && !hasSidePane) return;
     await applyCompactionReceipt(id, current.receiptId, receipt);
   } catch (error) {
     const latest = compactions.get(id);
-    const hasSidePane = typeof getConversationPanesForThread === "function"
-      && getConversationPanesForThread(id).some(pane => !pane.disposed);
+    const hasSidePane = getConversationPanesForThread(id).some(pane => !pane.disposed);
     if (privateInputScope(session) !== scope || latest?.receiptId !== current.receiptId
         || background && (readMainSessionState().selectedId !== id && !hasSidePane || latest.state !== "pending" || latest.acknowledged || latest.nativeConfirmed)) return;
     if (latest.state === "pending" && !latest.acknowledged && !latest.nativeConfirmed)
       setCompactionState(id, { ...latest, state: "unknown" });
     if (readMainSessionState().selectedId === id) updateComposer();
-    if (typeof notifySidePanesCompactionChanged === "function") notifySidePanesCompactionChanged(id);
+    notifySidePanesCompactionChanged(id);
     // 真正未知由原压缩区域提示一次，读取失败不再叠加一条“请查回执”通知。
   } finally { compactionReceiptChecks.delete(current.receiptId); }
 }
 async function recoverCompaction(id) {
   if (!getConnected() || readMainSessionState().selectedId !== id) return;
   const scope = privateInputScope(session);
-  const owner = typeof captureReceiptOwner === "function" ? captureReceiptOwner({ threadId: id }) : null;
+  const owner = captureReceiptOwner({ threadId: id });
   try {
     await reloadThread();
     // 切换会话或更换授权后不再弹出原会话的压缩状态提示，防止跨会话串显。
@@ -370,12 +361,12 @@ async function recoverCompaction(id) {
     const message = compactionLocked(id)
       ? reason || "压缩尚未结束，可继续编辑并发送普通消息到原生队列，压缩完成后执行。"
       : "已确认压缩结束，可以继续发送消息。";
-    if (owner && typeof receiptNotice === "function") receiptNotice(owner, message, !!reason);
+    if (owner) receiptNotice(owner, message, !!reason);
     else notice(message, !!reason);
   } catch (error) {
     if (error?.name === "AbortError" || privateInputScope(session) !== scope) return;
     const message = `重新读取压缩状态失败：${error.message}`;
-    if (owner && typeof receiptNotice === "function") receiptNotice(owner, message, true);
+    if (owner) receiptNotice(owner, message, true);
     else if (readMainSessionState().selectedId === id) notice(message, true);
   }
   if (readMainSessionState().selectedId === id) updateComposer();
@@ -391,7 +382,7 @@ export function compactionModelChoice({
   selectedModel: chosenModel = undefined,
   selectedEffort: chosenEffort = undefined
 } = {}) {
-  const effectiveBackend = backend || (isClaude() ? "claude" : (typeof isAntigravity === "function" && isAntigravity()) ? "antigravity" : "codex");
+  const effectiveBackend = backend || (isClaude() ? "claude" : (isAntigravity()) ? "antigravity" : "codex");
   if (effectiveBackend !== "claude" && effectiveBackend !== "antigravity") return null;
   const targetDisplay = display || currentThreadDisplay();
   const composerState = readMainComposerState();
@@ -405,7 +396,7 @@ export function compactionModelChoice({
 // 统一会话面板压缩入口：完全接入 compaction.js 独立压缩状态机与 elves-compact-pending 持久化，
 // 支持主会话与侧边会话共用，回传 onAccepted 供面板按模型选择版本清理本地覆盖并同步 AGY 原生模型/深度。
 export async function compactContextForThread(id, targetThread, { choice = null, onAccepted = null } = {}) {
-  const targetOnline = typeof backendConnected === "function" ? backendConnected(targetThread || id) : getConnected();
+  const targetOnline = backendConnected(targetThread || id);
   if (!id || !targetThread || targetThread.id !== id || threadReadOnly(id) || !targetOnline || compactionLocked(id)) return;
   const scope = privateInputScope(session);
   if (!scope) return;
@@ -420,7 +411,7 @@ export async function compactContextForThread(id, targetThread, { choice = null,
     return;
   }
   if (readMainSessionState().selectedId === id) updateComposer();
-  if (typeof notifySidePanesCompactionChanged === "function") notifySidePanesCompactionChanged(id);
+  notifySidePanesCompactionChanged(id);
   try {
     const receipt = await api("/api/action/compact", {
       threadId: id,
@@ -439,18 +430,14 @@ export async function compactContextForThread(id, targetThread, { choice = null,
     if (operationErrorState(error) === "failed") {
       setCompactionState(id, { state: "idle", turnId: current.turnId, itemId: current.itemId });
       // 绑定会话归属再提示，避免切去其他会话后弹出原会话的压缩失败提示；切回原会话时由 receiptNotice 补显。
-      if (typeof receiptNotice === "function" && typeof captureReceiptOwner === "function") {
-        receiptNotice(captureReceiptOwner({ threadId: id }), error.message, true);
-      } else {
-        notice(error.message, true);
-      }
+      receiptNotice(captureReceiptOwner({ threadId: id }), error.message, true);
     } else {
       if (current.state === "running" && current.liveItemId && current.liveItemId === current.itemId) return;
       setCompactionState(id, { ...current, state: "unknown" });
     }
   } finally {
     if (readMainSessionState().selectedId === id) updateComposer();
-    if (typeof notifySidePanesCompactionChanged === "function") notifySidePanesCompactionChanged(id);
+    notifySidePanesCompactionChanged(id);
   }
 }
 function compactionEventMatches(current, item, turnId, completed = false) {
@@ -504,17 +491,13 @@ export function receiveCompactionLifecycle(event, params) {
     // 轮次内早先已完成的自动/手动压缩项（如 AGY 自动压缩后同轮因 ACP 退出失败）不得因整轮失败误报“上下文压缩失败”。
     if (params.turn?.status === "failed") failed = true;
   }
-  if (changed && typeof notifySidePanesCompactionChanged === "function") notifySidePanesCompactionChanged(id);
+  if (changed) notifySidePanesCompactionChanged(id);
   if (changed && readMainSessionState().selectedId === id) {
     updateComposer();
   }
   if (changed && completed && failed) {
     // 实时事件与回执保持一致：成功结束静默更新，失败按线程归属提示，不串显到其他会话。
-    if (typeof receiptNotice === "function" && typeof captureReceiptOwner === "function") {
-      receiptNotice(captureReceiptOwner({ threadId: id }), "上下文压缩失败，请查看原生会话。", true);
-    } else if (readMainSessionState().selectedId === id) {
-      notice("上下文压缩失败，请查看原生会话。", true);
-    }
+    receiptNotice(captureReceiptOwner({ threadId: id }), "上下文压缩失败，请查看原生会话。", true);
   }
 }
 export async function manuallyUnlockCompaction(id) {
@@ -529,7 +512,7 @@ export async function manuallyUnlockCompaction(id) {
   if (compactions.get(id) !== current) return false;
   setCompactionState(id, { state: "idle", turnId: current?.turnId, itemId: current?.itemId });
   updateComposer();
-  if (readMainSessionState().selectedId === id && typeof scheduleMessages === "function") scheduleMessages();
-  if (typeof notifySidePanesCompactionChanged === "function") notifySidePanesCompactionChanged(id);
+  if (readMainSessionState().selectedId === id) scheduleMessages();
+  notifySidePanesCompactionChanged(id);
   return true;
 }

@@ -47,7 +47,7 @@ pub(in super::super) async fn audit_fixture(
     Arc<ActiveRuntime>,
 ) {
     let (dir, auth) = crate::tests::service_dispatch_fixture().await;
-    let ag = Antigravity::new(dir.path()).unwrap();
+    let ag = Antigravity::open_for_test(dir.path()).unwrap();
     let mut command = crate::process::hidden_tokio_command("node");
     command
         .args(["-e", &format!(

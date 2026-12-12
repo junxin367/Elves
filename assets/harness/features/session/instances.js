@@ -82,7 +82,7 @@ export function conversationInstanceId(value) {
 }
 export function activeInstanceId() {
   const current = readMainSessionState().thread?.id === readMainSessionState().selectedId ? readMainSessionState().thread : null;
-  const cached = typeof currentThreadDisplay === "function" ? currentThreadDisplay() : null;
+  const cached = currentThreadDisplay();
   const display = current || (cached?.id === readMainSessionState().selectedId ? cached : null) || sidebarSummaryForId(readMainSessionState().selectedId);
   return readMainSessionState().creating ? creationInstanceId : conversationInstanceId(display || { id: readMainSessionState().selectedId });
 }
@@ -91,7 +91,7 @@ export function threadInstanceConfirmed(id, backend, paneThread = null) {
   const current = paneThread?.id === id ? paneThread
     : readMainSessionState().thread?.id === id ? readMainSessionState().thread : null;
   if (current?.instanceId || current?.wslDistribution) return true;
-  const cached = typeof currentThreadDisplay === "function" ? currentThreadDisplay() : null;
+  const cached = currentThreadDisplay();
   if (cached?.id === id && (cached.instanceId || cached.wslDistribution)) return true;
   const summary = sidebarSummaryForId(id);
   if (summary?.instanceId || summary?.wslDistribution) return true;

@@ -5,10 +5,10 @@ import { formatReasoningEffortLabel } from "../display-labels.js";
 import { confirmAction } from "../ui/dialog.js";
 import { element } from "../ui/dom.js";
 import { icon } from "../ui/icons.js";
-import { createActionInput, createTextarea, createTextInput } from "../ui/input.js";
+import { createActionInput, createTextarea } from "../ui/input.js";
 import { notice } from "../ui/notice.js";
 import { getMainPaneRef, notifySidePanesApprovalChanged, readMainSessionState } from "../core/pane-registry.js";
-import { getConnected, session } from "../core/state.js";
+import { session } from "../core/state.js";
 import { reloadThread, renderQueueArea, renderSidebar, updateComposer } from "../core/actions.js";
 import { recoverQuestionReceipts, submitAsyncQuestion, submitBlockingRequest } from "./approval-requests.js";
 import { applyCompactApprovalDeck, collectExistingApprovalCards } from "./approval-deck.js";
@@ -39,56 +39,45 @@ import { resolvePendingFileReferencesInRoot, setMarkdown } from "./messages/medi
 import { approvalsAllowed, backendConnected, isAntigravity, isClaude, threadReadOnly } from "./session/capabilities.js";
 
 function createSecretQuestionControl({ ariaLabel, value, placeholder, onInput }) {
-  if (typeof createActionInput === "function" && typeof icon === "function") {
-    let visible = false;
-    const toggle = element("button", "ui-input-action-btn");
-    toggle.type = "button";
-    toggle.setAttribute("aria-label", "显示内容");
-    toggle.setAttribute("aria-pressed", "false");
-    toggle.title = "显示内容";
-    toggle.append(icon("eye"));
-    const { wrap, input } = createActionInput({
-      type: "password",
-      ariaLabel,
-      value,
-      placeholder,
-      autocomplete: "off",
-      spellcheck: false,
-      className: "question-secret-wrap",
-      inputClassName: "question-input",
-      actions: [toggle],
-    });
-    const flip = () => {
-      if (input.disabled) return;
-      visible = !visible;
-      input.type = visible ? "text" : "password";
-      const label = visible ? "隐藏内容" : "显示内容";
-      toggle.setAttribute("aria-label", label);
-      toggle.setAttribute("aria-pressed", String(visible));
-      toggle.title = label;
-      if (typeof toggle.replaceChildren === "function") toggle.replaceChildren(icon(visible ? "eyeOff" : "eye"));
-    };
-    if (typeof toggle.addEventListener === "function") toggle.addEventListener("click", flip);
-    else toggle.onclick = flip;
-    input.oninput = onInput;
-    return { control: wrap, input };
-  }
-  const input = createTextInput({
+  let visible = false;
+  const toggle = element("button", "ui-input-action-btn");
+  toggle.type = "button";
+  toggle.setAttribute("aria-label", "显示内容");
+  toggle.setAttribute("aria-pressed", "false");
+  toggle.title = "显示内容";
+  toggle.append(icon("eye"));
+  const { wrap, input } = createActionInput({
     type: "password",
     ariaLabel,
     value,
     placeholder,
-    className: "question-input",
+    autocomplete: "off",
+    spellcheck: false,
+    className: "question-secret-wrap",
+    inputClassName: "question-input",
+    actions: [toggle],
   });
+  const flip = () => {
+    if (input.disabled) return;
+    visible = !visible;
+    input.type = visible ? "text" : "password";
+    const label = visible ? "隐藏内容" : "显示内容";
+    toggle.setAttribute("aria-label", label);
+    toggle.setAttribute("aria-pressed", String(visible));
+    toggle.title = label;
+    if (typeof toggle.replaceChildren === "function") toggle.replaceChildren(icon(visible ? "eyeOff" : "eye"));
+  };
+  if (typeof toggle.addEventListener === "function") toggle.addEventListener("click", flip);
+  else toggle.onclick = flip;
   input.oninput = onInput;
-  return { control: input, input };
+  return { control: wrap, input };
 }
 
 function renderAsyncQuestion(card, request, requestThreadId, target = null) {
   const key = JSON.stringify([session.device.id, requestThreadId, request.id]);
   const receipt = questionReplyReceipts.get(key);
   const submissionState = receipt?.state || request.params?.submissionState;
-  const targetOnline = typeof backendConnected === "function" ? backendConnected(target?.thread || requestThreadId) : getConnected();
+  const targetOnline = backendConnected(target?.thread || requestThreadId);
   const allowed = !threadReadOnly(requestThreadId) && approvalsAllowed(target?.thread || requestThreadId) && targetOnline;
   const draft = questionDrafts.get(key) || new Map();
   questionDrafts.set(key, draft);
@@ -181,7 +170,7 @@ function renderAsyncQuestion(card, request, requestThreadId, target = null) {
           compact: true,
           disabled: !targetOnline,
           onClick: () => {
-            if (typeof recoverQuestionReceipts === "function") void recoverQuestionReceipts();
+            void recoverQuestionReceipts();
           },
         }));
         actions.append(createButton({
@@ -191,7 +180,6 @@ function renderAsyncQuestion(card, request, requestThreadId, target = null) {
           size: "sm",
           compact: true,
           onClick: async () => {
-            if (typeof confirmAction !== "function") return;
             const deviceId = session?.device?.id;
             const ok = await confirmAction(
               "解除问答提交锁定",
@@ -200,21 +188,17 @@ function renderAsyncQuestion(card, request, requestThreadId, target = null) {
               true
             );
             if (!ok || session?.device?.id !== deviceId || questionReplyReceipts.get(key) !== receipt) return;
-            if (typeof setQuestionReceipt === "function") {
-              try { setQuestionReceipt(key, null); } catch { questionReplyReceipts.delete(key); }
-            } else {
-              questionReplyReceipts.delete(key);
-            }
+            try { setQuestionReceipt(key, null); } catch { questionReplyReceipts.delete(key); }
             // 主/侧同时打开同一会话时，侧边解锁须同步刷新主面板与侧边面板审批区，避免主面板滞留失效锁卡片。
-            if (typeof setApprovalSignature === "function") setApprovalSignature(null);
+            setApprovalSignature(null);
             renderApprovals();
             target?.onRefresh?.();
-            if (typeof renderSidebar === "function") renderSidebar();
-            if (typeof notifySidePanesApprovalChanged === "function") notifySidePanesApprovalChanged(requestThreadId);
-            const liveOnline = typeof backendConnected === "function" ? backendConnected(target?.thread || requestThreadId) : getConnected();
+            renderSidebar();
+            notifySidePanesApprovalChanged(requestThreadId);
+            const liveOnline = backendConnected(target?.thread || requestThreadId);
             if (liveOnline) {
               if (target?.onReload) void target.onReload().catch(() => {});
-              if (typeof reloadThread === "function" && readMainSessionState().selectedId === requestThreadId) {
+              if (readMainSessionState().selectedId === requestThreadId) {
                 void reloadThread().catch(() => {});
               }
             }
@@ -250,7 +234,7 @@ export function renderApprovals() {
   const activeThreadId = activeThread?.id || null;
   const readOnly = activeThreadId ? threadReadOnly(activeThreadId) : threadReadOnly();
   const requests = activeThread?.requests || [];
-  const targetOnline = typeof backendConnected === "function" ? backendConnected(activeThread || activeThreadId) : getConnected();
+  const targetOnline = backendConnected(activeThread || activeThreadId);
   const signature = JSON.stringify([session?.device.id, activeThreadId, requests, readOnly, approvalsAllowed(activeThread || activeThreadId), targetOnline,
     activeThreadId ? [blockingRequestState(activeThreadId).epoch, blockingRequestState(activeThreadId).sourceVersion] : null,
     [...approvalReplies].filter(([, reply]) => reply.deviceId === session?.device.id && reply.threadId === activeThreadId)
@@ -259,9 +243,7 @@ export function renderApprovals() {
       .map(([key, reply]) => [key, reply.state, Boolean(reply.receiptMissing), pendingFeedbackReady(reply)])]);
   const prevSig = root._paneApprovalSignature ?? null;
   if (signature === prevSig) {
-    if (typeof resolvePendingFileReferencesInRoot === "function") {
-      resolvePendingFileReferencesInRoot(root, custom && target?.fileActions ? { fileActions: target.fileActions } : null);
-    }
+    resolvePendingFileReferencesInRoot(root, custom && target?.fileActions ? { fileActions: target.fileActions } : null);
     return;
   }
   const hadSignature = prevSig !== null;
@@ -277,7 +259,7 @@ export function renderApprovals() {
     if (sidebarNeedsUpdate) {
       renderSidebar();
       // OPT-003：审批/问答经 HTTP 快照或侧边面板到达/结案时同步刷新主面板编辑区（按钮图标、占位符与悬停气泡）。
-      if (typeof updateComposer === "function") updateComposer();
+      updateComposer();
     }
   }
   disconnectApprovalResizeObserver(root);
@@ -304,7 +286,7 @@ function renderApprovalCards(root, activeThread, target = null) {
     const requestThreadId = activeThread.id;
     const asyncQuestion = request.method === "remote/requestUserInputAsync";
     const questionKey = asyncQuestion ? JSON.stringify([session.device.id, requestThreadId, request.id]) : null;
-    const targetOnline = typeof backendConnected === "function" ? backendConnected(activeThread || requestThreadId) : getConnected();
+    const targetOnline = backendConnected(activeThread || requestThreadId);
     const requestSignature = JSON.stringify([blockingApprovalIdentity(requestThreadId, request),
       request.params?.nativeQuestion ? request.params.questions?.map(question => question.multiSelect === true) : null,
       readOnly, approvalsAllowed(activeThread || requestThreadId), targetOnline,
@@ -762,15 +744,11 @@ function renderApprovalCards(root, activeThread, target = null) {
     onFit: triggerFit,
     onCardActivated: () => {
       observeApprovalCommands(root);
-      if (typeof resolvePendingFileReferencesInRoot === "function") {
-        resolvePendingFileReferencesInRoot(root, approvalMarkdownOptions);
-      }
+      resolvePendingFileReferencesInRoot(root, approvalMarkdownOptions);
     },
   });
   root.scrollTop = scrollTop;
   observeApprovalCommands(root);
-  if (typeof resolvePendingFileReferencesInRoot === "function") {
-    resolvePendingFileReferencesInRoot(root, approvalMarkdownOptions);
-  }
+  resolvePendingFileReferencesInRoot(root, approvalMarkdownOptions);
   triggerFit();
 }

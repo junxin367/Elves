@@ -209,7 +209,7 @@ impl Claude {
         authorization: &HarnessAuthorization,
     ) -> anyhow::Result<Value> {
         self.command_inner(
-            crate::action::HarnessAction::parse(action).as_command(),
+            elves_protocol_types::action::HarnessAction::parse(action).as_command(),
             payload,
             authorization,
         )
@@ -218,7 +218,7 @@ impl Claude {
 
     pub(crate) async fn command_action(
         self: &Arc<Self>,
-        action: crate::action::CommandAction,
+        action: elves_protocol_types::action::CommandAction,
         payload: &Value,
         authorization: &HarnessAuthorization,
     ) -> anyhow::Result<Value> {
@@ -228,11 +228,11 @@ impl Claude {
 
     pub(super) async fn command_inner(
         self: &Arc<Self>,
-        action: Option<crate::action::CommandAction>,
+        action: Option<elves_protocol_types::action::CommandAction>,
         payload: &Value,
         authorization: &HarnessAuthorization,
     ) -> anyhow::Result<Value> {
-        use crate::action::CommandAction;
+        use elves_protocol_types::action::CommandAction;
 
         let _lifecycle = self.lifecycle_gate.read().await;
         anyhow::ensure!(self.accepting(), "远程服务正在关闭，Claude 操作尚未派发");

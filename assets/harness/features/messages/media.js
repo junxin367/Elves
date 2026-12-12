@@ -112,7 +112,7 @@ function bindMessageImages(node, mediaVersion = 0) {
     if (source && !image.getAttribute("src")) loadAttachmentThumbnail(image, source);
     prepareMessageImage(image);
     const updateLayout = change => {
-      const pane = typeof conversationPaneFromNode === "function" ? conversationPaneFromNode(image) : null;
+      const pane = conversationPaneFromNode(image);
       const root = pane ? pane.refs?.messages : $("#messages");
       const visibleRoot = !!(root?.isConnected && image.isConnected && root.contains(image)
         && (!pane || pane.visible) && root.clientHeight > 0);
@@ -266,7 +266,7 @@ function unwrapStreamFadeSpans(root) {
 // 用户确认（D2 / D4）：仅对尾部活动块的新增词元执行 0.35s 纯 opacity 渐显；
 // 跳过代码块 <pre>、按钮与系统减少动态效果模式，并在单帧新增段过多时退化为整段单 span 防低端机 DOM 膨胀。
 function applyStreamWordFadeIn(root, prevPlainLen) {
-  const reduced = typeof prefersReducedMotion === "function" && prefersReducedMotion();
+  const reduced = prefersReducedMotion();
   const hidden = typeof document !== "undefined" && document.hidden === true;
   if (!root || reduced || hidden || typeof document.createTreeWalker !== "function") return false;
   if (root.matches?.(".code-block") || root.querySelector?.("pre")) return false;
@@ -479,7 +479,7 @@ function enqueueSettledPendingNodes(nodes, verdictOf, fileActions, { ownerKey = 
     return;
   }
   for (const entry of work) {
-    const pane = typeof conversationPaneFromNode === "function" ? conversationPaneFromNode(entry.el) : null;
+    const pane = conversationPaneFromNode(entry.el);
     const candidateScrollRoot = pane ? pane.refs?.messages : $("#messages");
     // 仅当节点确实位于消息滚动容器内时才归入滚动稳定桶；审批卡片等非 .messages 区域独立成桶，避免与消息区混桶干扰滚动锚定。
     const scrollRoot = candidateScrollRoot?.contains?.(entry.el) ? candidateScrollRoot : null;
@@ -728,7 +728,7 @@ function bindMarkdownSubtree(container, mediaVersion, options = null, { fileActi
       : (typeof actions?.openFile === "function" ? actions.openFile : null);
     if (skill.dataset?.skillOpenable === "true" && skillOpener
         && typeof skill.addEventListener === "function") {
-      const targetPath = typeof normalizeSkillFilePath === "function" ? normalizeSkillFilePath(rawPath) : rawPath;
+      const targetPath = normalizeSkillFilePath(rawPath);
       skill.dataset.skillInteractive = "true";
       let pointerDown = null;
       skill.addEventListener("pointerdown", event => {
@@ -761,10 +761,9 @@ function bindMarkdownSubtree(container, mediaVersion, options = null, { fileActi
 }
 
 function renderMarkdownBlocksIncremental(node, text, remoteImages, options, mediaVersion, streaming) {
-  if (typeof markdownBlocks !== "function") return false;
   const fileActions = resolveFileActions(options);
   const renderOptions = buildMarkdownRenderOptions(options, fileActions);
-  const displaySource = streaming && typeof stabilizeStreamingMarkdown === "function"
+  const displaySource = streaming
     ? stabilizeStreamingMarkdown(text) : String(text ?? "");
   const plan = markdownBlocks(displaySource, remoteImages, renderOptions);
   if (!plan) return false;
@@ -916,7 +915,7 @@ export function setMarkdown(node, text, remoteImages = [], options = {}) {
     (remoteImages || []).map(img => [img?.source || "", img?.url || ""]),
     (renderOptions?.remoteVideos || []).map(video => [video?.source || "", video?.url || ""])
   ]);
-  const rendererReady = typeof isMarkdownRendererReady !== "function" || isMarkdownRendererReady();
+  const rendererReady = isMarkdownRendererReady();
   const finalizedKey = rendererReady && !options?.inline && !options?.userMessage
     ? JSON.stringify([String(text ?? ""), mediaVersion, markdownRenderVersion, finalizedOptionsKey]) : null;
   const staticSourceKey = rendererReady && !options?.inline && !streaming
@@ -938,7 +937,7 @@ export function setMarkdown(node, text, remoteImages = [], options = {}) {
   node._streamBlockCache = null;
   node._finalizedStreamKey = null;
   node._renderedSourceKey = null;
-  const fallbackSource = streaming && typeof stabilizeStreamingMarkdown === "function"
+  const fallbackSource = streaming
     ? stabilizeStreamingMarkdown(text) : text;
   const html = markdown(fallbackSource, remoteImages, renderOptions).trim();
   if (node.markdownHtml === html && !hasStaleRetryPlaceholder) {
@@ -972,7 +971,7 @@ function refreshMarkdownContainer(container) {
 }
 function refreshMarkdown() {
   setMarkdownRenderVersion(markdownRenderVersion + 1);
-  const mainPane = typeof getMainConversationPane === "function" ? getMainConversationPane() : null;
+  const mainPane = getMainConversationPane();
   const mainState = readMainSessionState();
   const root = mainPane?.refs?.messages || $("#messages");
   const refreshMain = () => {
@@ -998,20 +997,16 @@ function refreshMarkdown() {
     refreshMain();
   }
   // 侧边与子智能体面板各自在自身 .messages 容器上执行 withStableMessageLayout，避免全局扫描破坏其贴底/锚点位置。
-  if (typeof notifySidePanesMarkdownRefresh === "function") {
-    notifySidePanesMarkdownRefresh(refreshMarkdownContainer);
-  }
+  notifySidePanesMarkdownRefresh(refreshMarkdownContainer);
   // 刷新非消息滚动区内的 Markdown 节点（含各面板 approvalArea 计划审批卡、文件预览、定时任务详情等），
   // 仅跳过已由主/侧面板各自 withStableMessageLayout 处理过的 .messages 滚动容器子树。
   for (const node of document.querySelectorAll(".markdown,.markdown-inline")) {
     if (root?.contains?.(node)) continue;
-    const owner = typeof conversationPaneFromNode === "function" ? conversationPaneFromNode(node) : null;
+    const owner = conversationPaneFromNode(node);
     if (owner?.refs?.messages?.contains?.(node)) continue;
     refreshMarkdownNode(node);
   }
-  if (root || typeof notifySidePanesMarkdownRefresh === "function") {
-    scheduleMermaidBlocks();
-  }
+  scheduleMermaidBlocks();
 }
 // Markdown 渲染库就绪后重新渲染已显示的消息。
 export function installMarkdownRefresh() {

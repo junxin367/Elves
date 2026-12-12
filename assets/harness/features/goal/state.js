@@ -4,7 +4,7 @@ import { $ } from "../../ui/dom.js";
 import { notice } from "../../ui/notice.js";
 import { formatDuration, formatExactTokenCount, formatTokenCount } from "../../format.js";
 import { getMainPaneComposer, isWorkspaceVisible, readMainSessionState } from "../../core/pane-registry.js";
-import { getConnected, getPageLeaving, session } from "../../core/state.js";
+import { getPageLeaving, session } from "../../core/state.js";
 import { SLASH_COMMAND_ALIASES, scoreSlashCandidate } from "../composer/composer-rules.js";
 import { backendConnected, isAntigravity } from "../session/capabilities.js";
 
@@ -115,7 +115,7 @@ export function stopGoalLiveTimerFor(root) {
   syncGoalLiveTimer();
 }
 function goalTimerOnline(target = null) {
-  return typeof backendConnected === "function" ? backendConnected(target) : getConnected();
+  return backendConnected(target);
 }
 function clearGoalLiveInterval() {
   clearInterval(goalLiveTimer);
@@ -131,7 +131,7 @@ export function unregisterGoalLiveTimer(root) {
 }
 export function syncGoalLiveTimer() {
   if (!session || getPageLeaving() || document.hidden
-      || (typeof isWorkspaceVisible === "function" && !isWorkspaceVisible())) {
+      || (!isWorkspaceVisible())) {
     clearGoalLiveInterval();
     return;
   }
@@ -199,7 +199,7 @@ export const goalEditPollTimers = new Map();
 export let goalEditPending = goalEditPendings.values().next().value || null;
 export let goalEditReceiptRequest = null, goalEditPollTimer = null, goalEditDraft = null;
 function syncGoalEditCompatMirrors() {
-  const activeId = typeof readMainSessionState === "function" ? readMainSessionState().selectedId : null;
+  const activeId = readMainSessionState().selectedId;
   goalEditPending = (activeId && goalEditPendings.get(activeId)) || goalEditPendings.values().next().value || null;
   goalEditDraft = (activeId && goalEditDrafts.get(activeId)) || goalEditDrafts.values().next().value || null;
   goalEditReceiptRequest = (activeId && goalEditReceiptRequests.get(activeId)) || goalEditReceiptRequests.values().next().value || null;
@@ -251,7 +251,7 @@ export function setGoalEditDraftFor(threadId, value) {
 }
 export function setGoalEditDraft(value, threadId = null) {
   const targetId = threadId || value?.threadId
-    || (typeof readMainSessionState === "function" ? readMainSessionState().selectedId : null);
+    || (readMainSessionState().selectedId);
   return setGoalEditDraftFor(targetId, value);
 }
 export function setGoalEditReceiptRequestFor(threadId, value) {
@@ -263,7 +263,7 @@ export function setGoalEditReceiptRequestFor(threadId, value) {
   return value || null;
 }
 export function setGoalEditReceiptRequest(value, threadId = null) {
-  const targetId = threadId || (typeof readMainSessionState === "function" ? readMainSessionState().selectedId : null);
+  const targetId = threadId || (readMainSessionState().selectedId);
   return setGoalEditReceiptRequestFor(targetId, value);
 }
 export function setGoalEditPollTimerFor(threadId, value) {
@@ -276,7 +276,7 @@ export function setGoalEditPollTimerFor(threadId, value) {
   return value ?? null;
 }
 export function setGoalEditPollTimer(value, threadId = null) {
-  const targetId = threadId || (typeof readMainSessionState === "function" ? readMainSessionState().selectedId : null);
+  const targetId = threadId || (readMainSessionState().selectedId);
   return setGoalEditPollTimerFor(targetId, value);
 }
 export function setGoalEditPendingFor(threadId, value, required = false) {
@@ -310,7 +310,7 @@ export function setGoalEditPendingFor(threadId, value, required = false) {
 }
 export function setGoalEditPending(value, required = false, threadId = null) {
   const targetId = threadId || value?.payload?.threadId
-    || (typeof readMainSessionState === "function" ? readMainSessionState().selectedId : null);
+    || (readMainSessionState().selectedId);
   return setGoalEditPendingFor(targetId, value, required);
 }
 export function goalEditBaseline(goal) {
@@ -401,7 +401,7 @@ export function updateGoalLiveView(root, goal, { syncTimer = true } = {}) {
 }
 
 export function setSelectedGoal(value) {
-  const st = typeof getMainPaneComposer === "function" ? getMainPaneComposer()?.state : null;
+  const st = getMainPaneComposer()?.state;
   if (st) st.selectedGoal = value;
   return value;
 }

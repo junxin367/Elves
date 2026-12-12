@@ -15,10 +15,7 @@ function joinSwitchClasses(existing = "", tokens = []) {
 }
 
 function createSwitchNode(tag, className = "") {
-  if (typeof element === "function") return element(tag, className);
-  const node = document.createElement(tag);
-  if (className) node.className = className;
-  return node;
+  return element(tag, className);
 }
 
 function setSwitchAttr(node, name, value) {

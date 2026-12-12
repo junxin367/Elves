@@ -279,7 +279,7 @@ export function openVideoPreview(trigger, source, poster, name, prepareAccess = 
   const loadingSpinner = document.createElement("span");
   loadingSpinner.className = "file-video-loading-spinner";
   loadingSpinner.setAttribute("aria-hidden", "true");
-  if (typeof icon === "function") loadingSpinner.append(icon("sessionActive"));
+  loadingSpinner.append(icon("sessionActive"));
   const loadingText = document.createElement("span");
   loadingText.className = "file-video-loading-text";
   loadingText.textContent = "正在加载…";
@@ -748,9 +748,7 @@ export function loadAttachmentThumbnail(image, source, mime = "") {
     // 统一暂存路径支持桌面与远程双线路：缩略图走后端 Lanczos3 + PreviewCache + ETag，异常时自动回退原图。
     image.crossOrigin = "anonymous";
     image.setAttribute?.("data-remote-media", source);
-    const candidates = typeof remoteMediaCandidates === "function"
-      ? [...remoteMediaCandidates(thumbPath), ...remoteMediaCandidates(source)]
-      : [thumbPath, source];
+    const candidates = [...remoteMediaCandidates(thumbPath), ...remoteMediaCandidates(source)];
     image.attachmentRecovery = { source, candidates: [...new Set(candidates)], attempted: new Set(), failed: false };
     image.onerror = () => {
       if (!retryOriginalImage(image) && image.attachmentRecovery) image.attachmentRecovery.failed = true;
@@ -805,7 +803,7 @@ function attachmentStableId(entry) {
 }
 
 function copyQueuedStagedSlot(slot) {
-  if (typeof validStagedSingleSlot === "function" && validStagedSingleSlot(slot)) {
+  if (validStagedSingleSlot(slot)) {
     return { id: slot.id, index: slot.index, entries: slot.entries };
   }
   if (slot && typeof slot.id === "string"
@@ -1241,13 +1239,10 @@ export async function attachmentsFromQueuedMessage(message) {
 
 // 用户要求文件与文件夹附件图标与工作区文件树保持一致，按扩展名显示对应格式彩色图标及统一文件夹图标。
 function attachmentFileIcon(pathOrName, folder = false) {
-  if (typeof applyWorkspaceFileIcon === "function") {
-    const node = document.createElement("span");
-    node.className = "ui-icon";
-    applyWorkspaceFileIcon(node, pathOrName, { folder });
-    return node;
-  }
-  return icon(folder ? "folderClosed" : "document");
+  const node = document.createElement("span");
+  node.className = "ui-icon";
+  applyWorkspaceFileIcon(node, pathOrName, { folder });
+  return node;
 }
 
 export function renderQueuedMessageAttachments(message) {
@@ -1408,7 +1403,7 @@ export function createComposerAttachmentsController({
   const canStageImages = () => isUnified() || allowDesktop();
   const isVideo = entry => (entry?.kind === "file" || entry?.kind === "remote-file")
     && !!entry.staged && allowVideoPreview()
-    && typeof stagedVideoUrl === "function" && !!stagedVideoUrl(entry);
+    && !!stagedVideoUrl(entry);
 
   const root = typeof document !== "undefined" ? document.createElement("div") : null;
   if (root) {

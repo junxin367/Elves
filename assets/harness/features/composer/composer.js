@@ -67,7 +67,7 @@ export function buildMainComposerGuardSnapshot(overrides = {}) {
   const sessionState = readMainSessionState();
   const mainComposer = getMainPaneComposer();
   const composerState = mainComposer?.state
-    || (typeof readMainComposerState === "function" ? readMainComposerState() : {});
+    || (readMainComposerState());
   const creating = sessionState.creating === true;
   const selectedId = creating ? "" : (sessionState.selectedId || "");
   const thread = !creating && sessionState.thread && (!selectedId || sessionState.thread.id === selectedId)
@@ -77,36 +77,32 @@ export function buildMainComposerGuardSnapshot(overrides = {}) {
   // 并短路 activeInstanceId()，导致停用 codex:local 后新建 Claude/Antigravity 会话被误判为实例停用；
   // 须优先解析 activeBackend() 与 activeInstanceId()，仅在不可用或返回空字符串时回退。
   const backend = creating
-    ? ((typeof activeBackend === "function" ? activeBackend() : "")
-      || (typeof conversationBackend === "function" ? conversationBackend(null) : "codex"))
+    ? ((activeBackend())
+      || (conversationBackend(null)))
     : (thread?.backend
       || (selectedId && claudeThreadId(selectedId) ? "claude"
         : selectedId && antigravityThreadId(selectedId) ? "antigravity"
         : "codex"));
-  const instanceId = (typeof activeInstanceId === "function" ? activeInstanceId() : "")
-    || (typeof conversationInstanceId === "function"
-      ? conversationInstanceId(thread || (selectedId ? { id: selectedId } : (creating && backend ? { backend } : null)))
-      : "");
-  const instanceEnabled = typeof actionGuards.resolveInstanceEnabledFlag === "function"
-    ? actionGuards.resolveInstanceEnabledFlag(instanceId, sessionInstanceEnabled)
-    : (!instanceId || typeof sessionInstanceEnabled !== "function" || sessionInstanceEnabled(instanceId) !== false);
+  const instanceId = (activeInstanceId())
+    || (conversationInstanceId(thread || (selectedId ? { id: selectedId } : (creating && backend ? { backend } : null))));
+  const instanceEnabled = actionGuards.resolveInstanceEnabledFlag(instanceId, sessionInstanceEnabled);
   const deleting = !creating && Boolean(selectedId && (
-    (typeof threadDeletionLocked === "function" && threadDeletionLocked(selectedId))
-    || (typeof threadDeleted === "function" && threadDeleted(selectedId))
+    (threadDeletionLocked(selectedId))
+    || (threadDeleted(selectedId))
   ));
-  const activity = !creating && selectedId && typeof receiptActivityForThread === "function"
+  const activity = !creating && selectedId
     ? receiptActivityForThread(selectedId)
     : null;
   const readOnly = Boolean(
     session?.readOnly === true
     || thread?.readOnly === true
-    || (typeof threadReadOnly === "function" && threadReadOnly(selectedId))
+    || (threadReadOnly(selectedId))
   );
   const ownedElsewhere = Boolean(
-    thread && typeof isThreadOwnedElsewhere === "function" && isThreadOwnedElsewhere(thread)
+    thread && isThreadOwnedElsewhere(thread)
   );
   const compacting = !creating && Boolean(
-    selectedId && typeof compactionLocked === "function" && compactionLocked(selectedId)
+    selectedId && compactionLocked(selectedId)
   );
   const selectedScheduledAt = !composerState.selectedGoal
     && Number.isSafeInteger(composerState.selectedScheduledAt)
@@ -157,57 +153,23 @@ export function buildMainComposerGuardSnapshot(overrides = {}) {
     supportsScheduled: session?.capabilities?.scheduledMessages === true,
     supportsSendMode: session?.capabilities?.sessionSendMode === true
   };
-  return typeof actionGuards.buildComposerGuardSnapshot === "function"
-    ? actionGuards.buildComposerGuardSnapshot(rawSnapshot, overrides)
-    : { ...rawSnapshot, ...overrides };
+  return actionGuards.buildComposerGuardSnapshot(rawSnapshot, overrides);
 }
 
 export function evaluateMainComposerGuards(overrides = {}) {
-  if (typeof actionGuards.evaluateComposerGuards !== "function") return null;
   return actionGuards.evaluateComposerGuards(buildMainComposerGuardSnapshot(overrides));
 }
 
 export function canScheduleMainComposerMessage(overrides = {}) {
-  const snapshot = buildMainComposerGuardSnapshot(overrides);
-  if (typeof actionGuards.canScheduleMessage === "function") {
-    return actionGuards.canScheduleMessage(snapshot);
-  }
-  // 【向后兼容过渡（计划退役：v0.3.0 或 2026-06-30 前随局部 mock 测试收口至真实 core/action-guards.js 后移除，已在架构优化方向索引退役清理台账登记）】
-  return {
-    // 与 core/action-guards.js:408 保持三态口径一致：仅明确为 false 时视为实例停用。
-    allowed: Boolean(snapshot.supportsScheduled && snapshot.instanceEnabled !== false && snapshot.connected
-      && !snapshot.deleting && !snapshot.readOnly
-      && !snapshot.creating && snapshot.hasThread && !snapshot.goalMode
-      && !snapshot.editingMessage && !snapshot.editingQueued && !snapshot.editingQueuedLoading
-      && !snapshot.busySending && !snapshot.busyStopping),
-    code: "allowed",
-    reason: ""
-  };
+  return actionGuards.canScheduleMessage(buildMainComposerGuardSnapshot(overrides));
 }
 
 export function canSendMainComposerMessage(overrides = {}) {
-  const snapshot = buildMainComposerGuardSnapshot(overrides);
-  if (typeof actionGuards.canSendMessage === "function") {
-    return actionGuards.canSendMessage(snapshot);
-  }
-  return {
-    allowed: Boolean(snapshot.connected && !snapshot.readOnly && (snapshot.creating || snapshot.hasThread)),
-    code: "allowed",
-    reason: ""
-  };
+  return actionGuards.canSendMessage(buildMainComposerGuardSnapshot(overrides));
 }
 
 export function canStartMainComposerGoal(overrides = {}) {
-  const snapshot = buildMainComposerGuardSnapshot(overrides);
-  if (typeof actionGuards.canStartGoal === "function") {
-    return actionGuards.canStartGoal(snapshot);
-  }
-  return {
-    allowed: Boolean(snapshot.connected && !snapshot.readOnly && !snapshot.scheduling
-      && !snapshot.editingMessage && !snapshot.editingQueued && !snapshot.editingQueuedLoading),
-    code: "allowed",
-    reason: ""
-  };
+  return actionGuards.canStartGoal(buildMainComposerGuardSnapshot(overrides));
 }
 
 export function mountComposerScroll(refs = null) {

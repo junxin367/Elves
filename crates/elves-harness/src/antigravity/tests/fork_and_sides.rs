@@ -1406,7 +1406,7 @@ readline.createInterface({{ input: process.stdin }}).on('line', line => {{
     for rt in ag.runtimes.lock().await.drain().map(|(_, rt)| rt) {
         rt.client.close().await;
     }
-    let ag_restarted = Antigravity::new(dir.path()).unwrap();
+    let ag_restarted = Antigravity::open_for_test(dir.path()).unwrap();
     *ag_restarted.test_gemini_root.lock().unwrap() = Some(fake_gemini.path().to_path_buf());
     let rel_after_restart = ag_restarted.related_threads(tid).await.unwrap();
     let side_ids_after: Vec<&str> = rel_after_restart["sideThreads"]
@@ -1671,7 +1671,7 @@ async fn closed_ephemeral_side_atomically_finalizes_turns_and_blocks_steering_wr
     assert!(snap_after_close.remote_queue.messages.is_empty());
 
     // 2) 验证收敛后的 turns 已落盘（重新打开 storage 读取仍为 interrupted）且 active_session_count 不再被阻塞。
-    let reloaded = Antigravity::new(dir.path()).unwrap();
+    let reloaded = Antigravity::open_for_test(dir.path()).unwrap();
     let persisted_side = reloaded
         .saved
         .read_snapshot()

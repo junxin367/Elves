@@ -27,11 +27,7 @@ function joinUnitClasses(existing = "", tokens = []) {
 }
 
 function createUnitNode(tag, className = "", text = undefined) {
-  if (typeof element === "function") return element(tag, className, text);
-  const node = document.createElement(tag);
-  if (className) node.className = className;
-  if (text != null) node.textContent = text;
-  return node;
+  return element(tag, className, text);
 }
 
 function setUnitAttr(node, name, value) {
@@ -484,7 +480,7 @@ export function applySearchInput(wrap, {
     if (!clearButton.title) clearButton.title = resolvedClearLabel;
   }
   const hasChildren = (clearButton.children?.length || 0) > 0 || (clearButton.childNodes?.length || 0) > 0;
-  if (!hasChildren && typeof icon === "function") clearButton.append(icon("close"));
+  if (!hasChildren) clearButton.append(icon("close"));
 
   let clearing = false;
   const sync = () => {
@@ -599,7 +595,7 @@ export function createSearchInput({
     setUnitAttr(clearButton, "aria-label", clearLabel);
     clearButton.title = clearLabel;
   }
-  if (typeof icon === "function") clearButton.append(icon("close"));
+  clearButton.append(icon("close"));
   wrap.append(input, clearButton);
   return applySearchInput(wrap, {
     size,

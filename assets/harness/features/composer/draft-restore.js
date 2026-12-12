@@ -65,9 +65,9 @@ import {
 } from "../sidebar/deletion-state.js";
 
 export function clearPrivateInputs({ persisted = true } = {}) {
-  if (typeof getPromptOptimizationSettingsDialog === "function") getPromptOptimizationSettingsDialog()?.close();
+  getPromptOptimizationSettingsDialog()?.close();
   // 切换授权或登出时仅本地丢弃所有待完成与已完成的提示词优化记录，不得携带新凭据取消旧设备请求。
-  if (typeof clearPromptOptimizations === "function") clearPromptOptimizations({ notifyServer: false });
+  clearPromptOptimizations({ notifyServer: false });
   resetComposerMetrics();
   clearPendingFeedbackTimer();
   let previousScope = recoveryScope || privateInputScope(session);
@@ -76,13 +76,11 @@ export function clearPrivateInputs({ persisted = true } = {}) {
   setSelectedDraftFast(false);
   setRemoteFastState(setRemoteFastWriting(null));
   remoteFastWrites.clear();
-  if (typeof getSubscribedConversationPanes === "function") {
-    for (const pane of getSubscribedConversationPanes(null, { includeMain: true })) {
-      pane.applyFastMode?.(undefined, { bumpVersion: true });
-    }
+  for (const pane of getSubscribedConversationPanes(null, { includeMain: true })) {
+    pane.applyFastMode?.(undefined, { bumpVersion: true });
   }
   draftPermissionChoices.clear(); draftPermissionBackends.clear(); permissionSelections.clear(); permissionWrites.clear();
-  if (typeof clearModelCatalogEntries === "function") clearModelCatalogEntries();
+  clearModelCatalogEntries();
   for (const operation of instancePermissionReads.values()) operation?.controller?.abort();
   instancePermissionCatalogs.clear(); instancePermissionReads.clear();
   setSessionInstances([]); setSessionInstanceRequest(null);
@@ -96,22 +94,20 @@ export function clearPrivateInputs({ persisted = true } = {}) {
   queuedEdits.clear(); questionDrafts.clear(); questionReplyReceipts.clear(); questionReceiptChecks.clear(); compactions.clear();
   sentMessageDisplays.clear();
   blockingRequestStates.clear(); approvalReplies.clear(); approvalDrafts.clear();
-  if (typeof clearAllThreadDeletionPolls === "function") clearAllThreadDeletionPolls();
+  clearAllThreadDeletionPolls();
   threadDeletions.clear();
   clearReceiptRegistry(); clearReceiptActivity(); setPendingSendRequest(null); setEditingQueuedMessage(null); clearPaneEditingQueuedMessages(); clearQueueReorders(); setEditingMessage(null);
   clearAllGoalEditState();
   setSelectedSkills([]); setSelectedGoal(null); setSelectedScheduledAt(null); transcriptCache.clear();
-  if (typeof clearAllPaneAttachments === "function") clearAllPaneAttachments();
-  if (typeof getSubscribedConversationPanes === "function") {
-    for (const pane of getSubscribedConversationPanes(null, { includeMain: true })) {
-      pane.composer?.setSelectedFileMentions?.([]);
-      pane.composer?.setSelectedInlineQuotes?.([]);
-      pane.composer?.clearQuotes?.({ remember: false });
-    }
+  clearAllPaneAttachments();
+  for (const pane of getSubscribedConversationPanes(null, { includeMain: true })) {
+    pane.composer?.setSelectedFileMentions?.([]);
+    pane.composer?.setSelectedInlineQuotes?.([]);
+    pane.composer?.clearQuotes?.({ remember: false });
   }
-  if (typeof closeQuotePreviewPopover === "function") closeQuotePreviewPopover({ immediate: true });
-  if (typeof dismissQuoteSelectionOverlays === "function") dismissQuoteSelectionOverlays();
-  if (typeof clearLiveThreadStores === "function") clearLiveThreadStores();
+  closeQuotePreviewPopover({ immediate: true });
+  dismissQuoteSelectionOverlays();
+  clearLiveThreadStores();
   void clearReadViews();
   clearStoredReceipts(previousScope);
   for (const key of ["elves-input-owner",
@@ -247,7 +243,7 @@ export async function restorePrivateInputs(
     attachmentDrafts.set(id, persistedDraft.attachments);
     if (typeof quoteDrafts !== "undefined" && Array.isArray(persistedDraft.quotes) && persistedDraft.quotes.length) {
       const validQuotes = persistedDraft.quotes
-        .map(entry => (typeof normalizeQuoteInput === "function" ? normalizeQuoteInput(entry) : entry))
+        .map(entry => (normalizeQuoteInput(entry)))
         .filter(Boolean);
       if (validQuotes.length) quoteDrafts.set(id, validQuotes);
     }
@@ -263,9 +259,7 @@ export async function restorePrivateInputs(
       scheduledMessageDrafts.set(id, persistedDraft.scheduledMessage);
     }
     if (hasVisibleDraftContent && typeof queueAnchorDrafts !== "undefined") {
-      const normalizedAnchors = typeof normalizeQueueInsertBeforeIds === "function"
-        ? normalizeQueueInsertBeforeIds(persistedDraft.queueInsertBeforeIds)
-        : null;
+      const normalizedAnchors = normalizeQueueInsertBeforeIds(persistedDraft.queueInsertBeforeIds);
       if (normalizedAnchors) queueAnchorDrafts.set(id, normalizedAnchors);
     }
     if (isNewDraftKey(id) && normalizedPermissionBackend && typeof persistedDraft.permissionMode === "string"
@@ -322,9 +316,7 @@ export async function recoverFailedInput(record) {
   const fallbackTopQuotes = Array.isArray(record.payload?.composerDraft?.quotes)
     ? record.payload.composerDraft.quotes.map(entry => ({ ...entry }))
     : splitQuotesByPlacement(Array.isArray(record.payload?.quotes) ? record.payload.quotes : []).topQuotes.map(entry => ({ ...entry }));
-  const fallbackQueueInsertBeforeIds = typeof normalizeQueueInsertBeforeIds === "function"
-    ? normalizeQueueInsertBeforeIds(record.payload?.queueInsertBeforeIds)
-    : null;
+  const fallbackQueueInsertBeforeIds = normalizeQueueInsertBeforeIds(record.payload?.queueInsertBeforeIds);
   const draft = record.draft || {
     text: fallbackText,
     skills: (record.payload.skills || []).map(skill => ({ ...skill })),
@@ -348,8 +340,8 @@ export async function recoverFailedInput(record) {
   failedInputRecoveries.set(record.id, recovery);
   // 拥有该草稿的面板接收之前，绝不先写全局草稿或 IDB：先向所有绑定该 key 的面板（含主面板与侧边面板）做干跑仲裁，
   // 任一面板正在读取附件、处于编辑态或存在非空非匹配草稿时直接拒收，仅通知面板展示失败恢复横幅。
-  const mainPane = typeof getMainConversationPane === "function" ? getMainConversationPane() : null;
-  const sidePanes = typeof getConversationPanesForThread === "function" ? getConversationPanesForThread(key) : [];
+  const mainPane = getMainConversationPane();
+  const sidePanes = getConversationPanesForThread(key);
   const mainOwnsKey = Boolean(mainPane && !mainPane.disposed && (mainPane.draftKey?.() || draftKey()) === key);
   const owningPanes = [
     ...(mainOwnsKey && !sidePanes.includes(mainPane) ? [mainPane] : []),
@@ -392,7 +384,7 @@ export async function recoverFailedInput(record) {
   for (const pane of owningPanes) pane.handleReceiptChanged?.();
 }
 export function restoreDraft(key) {
-  const composer = typeof getMainPaneComposer === "function" ? getMainPaneComposer() : null;
+  const composer = getMainPaneComposer();
   if (composer && typeof composer.restoreDraft === "function") {
     composer.restoreDraft(key);
     return;
@@ -400,10 +392,8 @@ export function restoreDraft(key) {
   const promptEl = getMainPaneRef("prompt");
   if (promptEl) promptEl.value = drafts.get(key) || "";
   setSelectedSkills((skillDrafts.get(key) || []).map(skill => ({ ...skill })));
-  if (typeof getMainPaneComposer === "function") {
-    getMainPaneComposer()?.setSelectedFileMentions?.((fileMentionDrafts.get(key) || []).map(item => ({ ...item })));
-    getMainPaneComposer()?.setSelectedInlineQuotes?.((inlineQuoteDrafts.get(key) || []).map(item => ({ ...item })));
-  }
+  getMainPaneComposer()?.setSelectedFileMentions?.((fileMentionDrafts.get(key) || []).map(item => ({ ...item })));
+  getMainPaneComposer()?.setSelectedInlineQuotes?.((inlineQuoteDrafts.get(key) || []).map(item => ({ ...item })));
   setSelectedGoal(goalDrafts.get(key) || null);
   setSelectedScheduledAt(scheduledAtDrafts.get(key) || null);
   const scheduled = scheduledMessageDrafts.get(key);
@@ -413,7 +403,7 @@ export function restoreDraft(key) {
     setSelectedEffort(scheduled.reasoningEffort || "");
   }
   getMainPaneAttachments()?.setAttachments?.(attachmentDrafts.get(key) || []);
-  if (typeof getMainPaneComposer === "function" && typeof quoteDrafts !== "undefined") {
+  if (typeof quoteDrafts !== "undefined") {
     getMainPaneComposer()?.setQuotes?.(quoteDrafts.get(key) || [], { remember: false });
   }
   renderSelectedSkills(null, { resetHistory: true });
@@ -463,10 +453,8 @@ export function restoreQueuedMessageEdit({ preserveModelVersion = false, pane = 
   const promptEl = getMainPaneRef("prompt");
   if (promptEl) promptEl.value = display?.text || "";
   setSelectedSkills((display?.skills || []).map(skill => ({ ...skill })));
-  if (typeof getMainPaneComposer === "function") {
-    getMainPaneComposer()?.setSelectedFileMentions?.((display?.fileMentions || []).map(item => ({ ...item })));
-    getMainPaneComposer()?.setSelectedInlineQuotes?.((display?.inlineQuotes || []).map(item => ({ ...item })));
-  }
+  getMainPaneComposer()?.setSelectedFileMentions?.((display?.fileMentions || []).map(item => ({ ...item })));
+  getMainPaneComposer()?.setSelectedInlineQuotes?.((display?.inlineQuotes || []).map(item => ({ ...item })));
   setSelectedGoal(active.state === "editing" || active.previousEdit ? null : active.backup.goalMode || null);
   setSelectedScheduledAt(active.state === "editing" || active.previousEdit ? null : active.backup.scheduledAtMs || null);
   // 模型选择属于后续发送，不存入队列消息；每次恢复编辑时记录当前选择版本，结束编辑不能覆盖后来选择。
@@ -475,9 +463,7 @@ export function restoreQueuedMessageEdit({ preserveModelVersion = false, pane = 
   getMainPaneAttachments()?.setAttachments?.(display?.attachments || [],
     { readOnly: !!activeEdit && activeEdit.imageEditing !== true,
       removableRemote: !!activeEdit && activeEdit.imageRemoval === true });
-  if (typeof getMainPaneComposer === "function") {
-    getMainPaneComposer()?.setQuotes?.(Array.isArray(display?.quotes) ? display.quotes : [], { remember: false });
-  }
+  getMainPaneComposer()?.setQuotes?.(Array.isArray(display?.quotes) ? display.quotes : [], { remember: false });
   renderSelectedSkills(null, { resetHistory: true });
 }
 export function clearSubmittedDraft(payload, current = true) {
@@ -505,20 +491,18 @@ export function clearSubmittedDraft(payload, current = true) {
   if (current && getMainPaneAttachments()?.isLoading?.() === true) return;
   // 新建会话清理前先固定当前编辑器快照；显式权限与撤回定时草稿均属于匹配字段，deleteDraft 会同步删除对应记录。
   const currentDraft = current ? snapshotDraft() : null;
-  const sidePanes = payload?.threadId && typeof getConversationPanesForThread === "function"
+  const sidePanes = payload?.threadId
     ? getConversationPanesForThread(payload.threadId) : [];
   const sideDrafts = new Map(sidePanes.map(pane => [pane, pane?.composer?.draftSnapshot?.() || null]));
   if (matchingDraft(storedDraft(key), payload)) {
     deleteDraft(key);
-    if (typeof cancelPromptOptimizationForScope === "function" && typeof promptOptimizationScopeKey === "function") {
-      cancelPromptOptimizationForScope(promptOptimizationScopeKey(privateInputScope(session), key, null), {
-        notifyServer: true,
-        clearOptimized: true
-      });
-    }
+    cancelPromptOptimizationForScope(promptOptimizationScopeKey(privateInputScope(session), key, null), {
+      notifyServer: true,
+      clearOptimized: true
+    });
   }
   if (currentDraft && matchingDraft(currentDraft, payload)) {
-    const composer = typeof getMainPaneComposer === "function" ? getMainPaneComposer() : null;
+    const composer = getMainPaneComposer();
     if (composer && typeof composer.clearSubmittedInput === "function") {
       // 主面板模型重置已由本函数顶部统一判定完毕，传递 allowModelReset: false 避免下游重复清理或绕过守卫；
       // 同时透传 deleteDraft 前固定的 currentDraft，防止下游重采样丢失已删除的显式权限/撤回定时草稿字段。
@@ -528,15 +512,13 @@ export function clearSubmittedDraft(payload, current = true) {
       if (promptEl) promptEl.value = "";
       setSelectedSkills([]); setSelectedGoal(null); setSelectedScheduledAt(null);
       getMainPaneAttachments()?.clear?.();
-      if (typeof getMainPaneComposer === "function") {
-        getMainPaneComposer()?.setSelectedFileMentions?.([]);
-        getMainPaneComposer()?.setSelectedInlineQuotes?.([]);
-        getMainPaneComposer()?.clearQuotes?.({ remember: false });
-      }
+      getMainPaneComposer()?.setSelectedFileMentions?.([]);
+      getMainPaneComposer()?.setSelectedInlineQuotes?.([]);
+      getMainPaneComposer()?.clearQuotes?.({ remember: false });
       renderSelectedSkills();
     }
   }
-  if (payload?.threadId && typeof getConversationPanesForThread === "function") {
+  if (payload?.threadId) {
     for (const pane of sidePanes) {
       const sideDraft = sideDrafts.get(pane);
       if (sideDraft) pane.clearSubmittedInput?.(payload, { currentDraft: sideDraft });
@@ -544,6 +526,4 @@ export function clearSubmittedDraft(payload, current = true) {
     }
   }
 }
-if (typeof registerMessageEditRecovery === "function") {
-  registerMessageEditRecovery(recoverFailedInput);
-}
+registerMessageEditRecovery(recoverFailedInput);

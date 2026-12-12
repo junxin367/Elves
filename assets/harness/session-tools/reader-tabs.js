@@ -28,23 +28,15 @@ export function mountWorkspaceSideCreation(workspace) {
   status.setAttribute("role", "status");
   const spinner = node("span", "spinner"), message = node("p", "", "正在创建侧边会话…");
   spinner.setAttribute("aria-hidden", "true");
-  if (typeof icon === "function") spinner.append(icon("sessionActive"));
+  spinner.append(icon("sessionActive"));
   let clearAction = null;
-  const clearBtn = typeof createButton === "function"
-    ? createButton({
+  const clearBtn = createButton({
       label: "已核对，解除锁定",
       ariaLabel: "确认已核对关联会话列表并解除新建锁定",
       variant: "secondary",
       size: "sm",
       onClick: () => clearAction?.()
-    })
-    : (() => {
-      const btn = node("button", "ghost-button", "已核对，解除锁定");
-      btn.type = "button";
-      btn.setAttribute("aria-label", "确认已核对关联会话列表并解除新建锁定");
-      btn.onclick = () => clearAction?.();
-      return btn;
-    })();
+    });
   clearBtn.hidden = true;
   status.append(spinner, message, clearBtn); workspace.append(status);
   return {
@@ -97,12 +89,12 @@ export function createReaderTabs({
       && (trigger.workspaceReaderTabMenu === owner || dock.contains?.(trigger) === true);
     const pendingTrigger = typeof pendingPopup !== "undefined" ? pendingPopup?.trigger : null;
     const pendingOwned = isOwnedTrigger(pendingTrigger) && (!target || pendingTrigger === target);
-    if (pendingOwned && typeof cancelPendingPopup === "function") {
+    if (pendingOwned) {
       cancelPendingPopup();
     }
     const popupTrigger = typeof activePopup !== "undefined" ? activePopup?.trigger : null;
     if (!isOwnedTrigger(popupTrigger)) return;
-    if ((!target || popupTrigger === target) && typeof closePopup === "function") {
+    if ((!target || popupTrigger === target)) {
       closePopup(false, pendingOwned || !pendingTrigger ? undefined : { exceptTrigger: pendingTrigger });
     }
   }
@@ -113,9 +105,9 @@ export function createReaderTabs({
       record.tab === trigger || record.tab?.contains?.(trigger) === true || record.view?.contains?.(trigger) === true);
     const pendingTrigger = typeof pendingPopup !== "undefined" ? pendingPopup?.trigger : null;
     const pendingOwned = ownsTrigger(pendingTrigger);
-    if (pendingOwned && typeof cancelPendingPopup === "function") cancelPendingPopup();
+    if (pendingOwned) cancelPendingPopup();
     const popupTrigger = typeof activePopup !== "undefined" ? activePopup?.trigger : null;
-    if (ownsTrigger(popupTrigger) && typeof closePopup === "function") {
+    if (ownsTrigger(popupTrigger)) {
       closePopup(false, pendingOwned || !pendingTrigger ? undefined : { exceptTrigger: pendingTrigger });
     }
   }

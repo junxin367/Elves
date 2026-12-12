@@ -377,7 +377,7 @@ fn extra_codex_settings_preserve_unrelated_data_comments_and_encoding() {
     .unwrap();
     let after = updated_native(
         "codex",
-        "models",
+        "general",
         &second,
         &json!({"reasoningSummary":"detailed","defaultServiceTier":"priority"}),
     )
@@ -442,12 +442,12 @@ fn codex_memories_allow_tools_maps_official_disable_flag_and_cleans_legacy_key()
 fn extra_settings_validate_native_capabilities_sections_and_scalar_types() {
     let legacy = json!({"service_tier":"fast"});
     let mut values = json!({});
-    options::append_view("codex", "models", &legacy, &mut values, &json!({}));
+    options::append_view("codex", "general", &legacy, &mut values, &json!({}));
     assert_eq!(values["defaultServiceTier"], "priority");
     assert_eq!(legacy["service_tier"], "fast");
     let untouched = updated_native(
         "codex",
-        "models",
+        "general",
         "service_tier = \"fast\"\n",
         &json!({"reasoningSummary":"detailed"}),
     )
@@ -497,7 +497,7 @@ fn extra_settings_validate_native_capabilities_sections_and_scalar_types() {
     assert!(
         updated_native(
             "codex",
-            "models",
+            "general",
             "",
             &json!({"reasoningSummary":"invalid"})
         )
@@ -507,6 +507,15 @@ fn extra_settings_validate_native_capabilities_sections_and_scalar_types() {
         updated_native(
             "codex",
             "models",
+            "",
+            &json!({"reasoningSummary":"detailed"})
+        )
+        .is_err()
+    );
+    assert!(
+        updated_native(
+            "codex",
+            "general",
             "",
             &json!({"autoCompactTokenLimit":900000})
         )
@@ -595,17 +604,15 @@ fn claude_deprecated_diagnostics_are_omitted_and_secrets_redacted() {
         rows.iter().all(|row| row["group"] == "高级选项"),
         "Claude 全部额外开关均归入「高级选项」，不再输出「原生配置诊断」"
     );
-    let models = options::append_view("claude", "models", &document, &mut values, &json!({}));
-    assert!(models.is_empty(), "已废弃逐模型只读诊断项");
     assert!(
-        !serde_json::to_string(&json!({"values":values,"rows":rows,"models":models}))
+        !serde_json::to_string(&json!({"values":values,"rows":rows}))
             .unwrap()
             .contains("fixture-secret")
     );
     assert!(
         updated_native(
             "claude",
-            "models",
+            "general",
             "{}",
             &json!({"nativeModelEffort:claude-fixture":"max"})
         )

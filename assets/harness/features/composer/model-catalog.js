@@ -49,7 +49,7 @@ export function syncBackendModels() {
     && Date.now() >= modelsRetryAt && !!privateInputScope(session);
   if (!scopeChanged && !needsNewChatCatalog) return;
   if (scopeChanged) {
-    if (modelsLoadedAt > 0 && typeof syncMainModelCatalogMirror === "function") {
+    if (modelsLoadedAt > 0) {
       syncMainModelCatalogMirror(modelsScope);
     }
     // 架构收敛：在途请求归属于各自实例槽位（entry.promise），主面板切走时仅切换主面板投影指针，
@@ -60,22 +60,22 @@ export function syncBackendModels() {
       setModels(savedEntry.models);
       setModelDefaults(savedEntry.defaults);
       setModelsLoadedAt(savedEntry.loadedAt);
-      if (typeof setModelsNeedsRevalidate === "function") setModelsNeedsRevalidate(savedEntry.needsRevalidate === true);
+      setModelsNeedsRevalidate(savedEntry.needsRevalidate === true);
       setModelsRetryAt(savedEntry.retryAt || 0);
       setModelLoadError(savedEntry.error || "");
       setModelsPromise(savedEntry.promise || null);
     } else {
       setModels([]); setModelsLoadedAt(0); setModelsRetryAt(0); setModelsPromise(null);
-      if (typeof setModelsNeedsRevalidate === "function") setModelsNeedsRevalidate(false);
+      setModelsNeedsRevalidate(false);
       setModelDefaults({ model: "", reasoningEffort: "" }); setModelLoadError("");
     }
   }
   // 用户要求（OPT-001）：切换实例或进入新建会话时先同步命中内存热缓存，避免首帧闪现“模型信息暂不可用”或“正在读取模型…”。
-  if (!modelsLoadedAt && typeof peekCachedModelCatalog === "function") {
+  if (!modelsLoadedAt) {
     const memoryCached = peekCachedModelCatalog(key);
     if (memoryCached) {
       applyCachedModelCatalog(memoryCached);
-      if (typeof notifySidePanesModelsUpdated === "function") notifySidePanesModelsUpdated();
+      notifySidePanesModelsUpdated();
     }
   }
   void loadModels(false, { syncFromComposer: true }).catch(() => {});
@@ -96,7 +96,7 @@ export function readModelCatalogForInstance(instanceId = null) {
     };
   }
   const entry = ensureModelCatalogEntry(key);
-  if (!entry.loadedAt && typeof peekCachedModelCatalog === "function") {
+  if (!entry.loadedAt) {
     const memoryCached = peekCachedModelCatalog(key);
     if (memoryCached) {
       entry.models = Array.isArray(memoryCached.models) ? memoryCached.models : [];
@@ -128,7 +128,7 @@ export function rememberRemoteFastPreference(id, enabled, { bumpVersion = true, 
   // SSE thread/settings/updated 已由 session-reader 单源递增 fastModeVersion，调用方传 bumpVersion:false 防双重递增。
   const targetPanes = pane
     ? [pane]
-    : (typeof getConversationPanesForThread === "function" ? getConversationPanesForThread(id, { includeMain: true }) : []);
+    : (getConversationPanesForThread(id, { includeMain: true }));
   for (const targetPane of targetPanes) {
     targetPane.applyFastMode?.(enabled, {
       threadId: id,

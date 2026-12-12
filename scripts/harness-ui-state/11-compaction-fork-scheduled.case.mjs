@@ -2340,7 +2340,6 @@ async function createQueuedReceiptHarness({ disk = createMemoryStorage(), refres
         ensureScheduledPromptSpacing: () => 0,
         focusPromptEditor: node => node?.focus?.(),
         focusPromptEnd: noop,
-        forgetPromptCanonicalText: noop,
         insertPmFileMentionAtRange: noop,
         insertPmGoalAtSlash: noop,
         insertPmSkillAtSlash: noop,
@@ -2353,7 +2352,6 @@ async function createQueuedReceiptHarness({ disk = createMemoryStorage(), refres
         requestPromptEndFocus: noop,
         resizeComposerInput: noop,
         resizeEditorInput: noop,
-        restorePromptCanonicalContent: noop,
         sameSkills: () => true,
         serializeComposerPromptParts: text => String(text || ""),
         serializePromptSelectionForClipboard: () => "",
@@ -3988,6 +3986,8 @@ async function scheduledMessageHarness(overrides = {}) {
     renderPopup: noop,
   });
 
+  let stateModRef = null;
+  let pendingStateModRef = null;
   const mainMocks = {
     "attachments.js": { closeActiveMediaPreviews: noop },
     "diagnostics.js": createDiagnosticsMock(),
@@ -4011,7 +4011,37 @@ async function scheduledMessageHarness(overrides = {}) {
     "core/pane-registry.js": paneRegMock,
     "core/stores.js": { recoveryStore: recoveryStoreObj },
     "features/api.js": createApiMock(apiFn),
-    "features/composer/composer.js": { buildMainComposerGuardSnapshot: undefined },
+    "features/composer/composer.js": {
+      buildMainComposerGuardSnapshot: (snapshotOverrides = {}) => {
+        const creating = mainState.creating === true;
+        const selectedId = creating ? "" : (mainState.selectedId || "");
+        const thread = !creating && mainState.thread && (!selectedId || mainState.thread.id === selectedId)
+          ? mainState.thread
+          : null;
+        return {
+          thread,
+          threadId: selectedId || null,
+          connected: Boolean(stateModRef ? stateModRef.getConnected() : true),
+          instanceEnabled: true,
+          readOnly: Boolean(overrides.threadReadOnly?.(selectedId)),
+          deleting: false,
+          creating,
+          hasThread: Boolean(selectedId && thread),
+          backend: thread?.backend || "codex",
+          quotaLimited: Boolean(thread?.quotaLimited),
+          goalMode: Boolean(mainState.selectedGoal),
+          editingMessage: false,
+          editingQueued: false,
+          editingQueuedLoading: false,
+          busySending: Boolean(stateModRef ? stateModRef.getBusy() : false),
+          busyStopping: Boolean(stateModRef ? stateModRef.getStopping() : false),
+          pendingReceipt: Boolean(pendingStateModRef?.pending),
+          attachmentsLoading: Boolean(overrides.composerAttachmentsLoading?.()),
+          supportsScheduled: stateModRef?.session?.capabilities?.scheduledMessages === true,
+          ...snapshotOverrides,
+        };
+      },
+    },
     "features/composer/drafts.js": {
       failedInputRecoveries,
       inputDraftEmpty: helperDraftsMod.inputDraftEmpty,
@@ -4184,6 +4214,8 @@ async function scheduledMessageHarness(overrides = {}) {
     loader.importModule("features/composer/scheduled-state.js"),
     loader.importModule("features/composer/scheduled-message.js"),
   ]);
+  stateModRef = stateMod;
+  pendingStateModRef = pendingStateMod;
   scheduledStateModRef = scheduledStateMod;
   const lifecycleMod = overrides.withLifecycle
     ? await loader.importModule("features/session/lifecycle.js")
@@ -4796,7 +4828,7 @@ test("Antigravity 无需点击自动刷新，5h/7d 分组一起展示并支持�
           return d.promise;
         }),
         "features/composer/metrics.js": {
-          composerMetricNumber: undefined,
+          composerMetricNumber: (_c, _k, value, format = String) => domMock.element("span", "", format(value)),
           fitComposerMetrics: noop,
         },
         "features/composer/options-state.js": { modelDefaults: { model: initialModel } },

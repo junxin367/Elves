@@ -48,18 +48,15 @@ import {
   setSuppressAutomaticNewChat, syncNewChatHash, syncThreadHash, welcomeNode
 } from "./selection-state.js";
 import { rememberTranscript, resetMessages } from "./transcript.js";
-import { setSelectedGoal, stopGoalLiveTimer, stopGoalLiveTimerFor } from "../goal/state.js";
+import { setSelectedGoal, stopGoalLiveTimerFor } from "../goal/state.js";
 import { cancelMessageEdit } from "../messages/message-edit.js";
 import { markVisibleThreadRead } from "../messages/user-content.js";
 import { applyQueueRead } from "../queue/queue.js";
 import { settleSentMessageDisplays } from "../queue/sent-display.js";
 import { setEditingQueuedMessage, setPendingSteer } from "../queue/state.js";
-import {
-  antigravityThreadId, anyBackendConnected, backendAvailable, claudeThreadId, isActiveThread, normalizeRelatedView,
-  privateInputScope, validRelatedThreadId
-} from "../session/capabilities.js";
+import { antigravityThreadId, anyBackendConnected, claudeThreadId, isActiveThread, normalizeRelatedView, privateInputScope, validRelatedThreadId } from "../session/capabilities.js";
 import { stream, streamBackoff, streamRetry } from "../session/connection-state.js";
-import { setConnection, syncConnectionForActiveBackend } from "../session/connection.js";
+import { syncConnectionForActiveBackend } from "../session/connection.js";
 import { creationLocationText, newChatBackendOptions, threadLocation } from "../session/instances.js";
 import {
   relatedMenuTimer, relatedNavigationOwner, relatedSessionView, setRelatedBackPending,
@@ -90,16 +87,16 @@ export async function startNewChat(projectId, { focus = true, closeSidebar = tru
   if (projectId === undefined && readMainSessionState().selectedId && !getSidebar()) {
     const version = readMainSessionState().selectionVersion, id = readMainSessionState().selectedId, deviceId = session.device.id;
     try { await loadSidebar(); } catch {}
-    const globalOnline = typeof anyBackendConnected === "function" ? anyBackendConnected() : getConnected();
+    const globalOnline = anyBackendConnected();
     if (version !== readMainSessionState().selectionVersion || readMainSessionState().selectedId !== id || session?.device.id !== deviceId
         || session.readOnly || !globalOnline) return;
   }
   const project = projectId === undefined ? selectedThreadProjectId() : projectId;
   closePopup();
-  if (typeof closeQuotePreviewPopover === "function") closeQuotePreviewPopover({ immediate: true });
-  if (typeof dismissQuoteSelectionOverlays === "function") dismissQuoteSelectionOverlays();
+  closeQuotePreviewPopover({ immediate: true });
+  dismissQuoteSelectionOverlays();
   if (readMainSessionState().selectedId || readMainSessionState().creating) { rememberDraft(); rememberTranscript({ retainView: true }); }
-  if (readMainSessionState().selectedId && typeof clearThreadInlineError === "function") clearThreadInlineError(readMainSessionState().selectedId);
+  if (readMainSessionState().selectedId) clearThreadInlineError(readMainSessionState().selectedId);
   resetMessages();
   if (typeof messagesWidthAnchor !== "undefined") messagesWidthAnchor?.invalidate();
   setEditingQueuedMessage(null);
@@ -118,14 +115,11 @@ export async function startNewChat(projectId, { focus = true, closeSidebar = tru
   syncNewChatHash();
   sessionTools?.updateContext();
   restoreDraft(draftKey()); resetComposerOptions(); renderApprovals();
-  if (typeof syncConnectionForActiveBackend === "function") syncConnectionForActiveBackend();
-  else setConnection(backendAvailable() && stream?.readyState === EventSource.OPEN);
+  syncConnectionForActiveBackend();
   // 按目标新建实例精准核对权威槽位与主面板镜像：若目标实例目录尚未完整加载（如刚看过历史 Claude 会话仅收到 catalogComplete:false、
   // 历史读取仍在途或上次读取临时失败），只清理目标实例的历史读取、退避与旧错误，绝不误杀旧会话实例的在途请求，
   // 让紧随其后的 updateComposer -> syncBackendModels 立即补读目标实例完整目录。
-  const targetModelKey = typeof modelContextKey === "function"
-    ? modelContextKey(creationInstanceId)
-    : (creationInstanceId === "codex:local" ? "codex" : creationInstanceId);
+  const targetModelKey = modelContextKey(creationInstanceId);
   const targetModelEntry = typeof modelCatalogByKey !== "undefined" ? modelCatalogByKey.get(targetModelKey) : null;
   const targetScopeMatches = typeof modelsScope === "string" ? modelsScope === targetModelKey : true;
   const targetLoadedAt = targetScopeMatches ? modelsLoadedAt : (targetModelEntry ? targetModelEntry.loadedAt : 0);
@@ -148,7 +142,7 @@ export async function startNewChat(projectId, { focus = true, closeSidebar = tru
   }
   $("#thread-title").textContent = "新建会话";
   // 用户要求新建会话顶部副标题随当前所选本机/WSL 实例动态展示，不再写死“在本机创建会话”。
-  $("#thread-path").textContent = typeof creationLocationText === "function" ? creationLocationText(creationInstanceId) : "在本机创建会话";
+  $("#thread-path").textContent = creationLocationText(creationInstanceId);
   const projectSlotEl = getMainPaneRef("projectSelectSlot");
   if (projectSlotEl) projectSlotEl.hidden = false;
   renderSidebar(); updateComposer();
@@ -194,8 +188,8 @@ export async function selectThread(id, { closeSidebar = true, force = false, rel
   const mainState = readMainSessionState();
   const switchedThread = mainState.selectedId !== id || mainState.creating;
   if (switchedThread) {
-    if (typeof closeQuotePreviewPopover === "function") closeQuotePreviewPopover({ immediate: true });
-    if (typeof dismissQuoteSelectionOverlays === "function") dismissQuoteSelectionOverlays();
+    closeQuotePreviewPopover({ immediate: true });
+    dismissQuoteSelectionOverlays();
   }
   setSuppressAutomaticNewChat(false);
   const nextRelatedView = relatedView === undefined ? relatedViewForThread(id) : normalizeRelatedView(relatedView, id);
@@ -222,8 +216,7 @@ export async function selectThread(id, { closeSidebar = true, force = false, rel
     } else if (relatedParentDeleted) {
       // 从只读子智能体/侧边整页返回已被删除的父会话时，主动退出关联视图回欢迎页，避免停留在孤立子视图。
       applyThreadDeletion(id);
-      if (typeof stopGoalLiveTimerFor === "function") stopGoalLiveTimerFor(typeof getMainPaneRef === "function" ? getMainPaneRef("goalArea") : null);
-      else stopGoalLiveTimer();
+      stopGoalLiveTimerFor(getMainPaneRef("goalArea"));
       showWelcome({ clearHash: true });
     }
     return;
@@ -247,7 +240,7 @@ export async function selectThread(id, { closeSidebar = true, force = false, rel
     syncRelatedSessionLayout(); syncThreadHash(id, { replace: replaceHistory });
     if (closeSidebar) { closePopup(); closeMobileSidebar(); }
     if (returningToParent && sessionMenu?.isSuspended()) sessionMenu.resume();
-    const activeMainPane = typeof getMainConversationPane === "function" ? getMainConversationPane() : null;
+    const activeMainPane = getMainConversationPane();
     if (selectedThreadReadIncomplete() && !selectionController && !activeMainPane?.hasInFlightRead?.())
       await reloadThread();
     if (focusRelatedInput) syncRequestedSideInput();
@@ -259,27 +252,26 @@ export async function selectThread(id, { closeSidebar = true, force = false, rel
   }
   // 仅在真正切换会话或视图时推进 relatedSelectionVersion，避免退出动画期间再次点击同会话误取消已预发的 /api/read/thread。
   const navigationVersion = setRelatedSelectionVersion(relatedSelectionVersion + 1);
-  if (typeof stopGoalLiveTimerFor === "function") stopGoalLiveTimerFor(typeof getMainPaneRef === "function" ? getMainPaneRef("goalArea") : null);
-  else stopGoalLiveTimer();
+  stopGoalLiveTimerFor(getMainPaneRef("goalArea"));
   cancelMessageEdit({ focus: false });
   closePopup();
   rememberDraft();
   if (!force) rememberTranscript({ retainView: true, deferPersist: true,
     retainRelatedParent: !!nextRelatedView
       && mainState.selectedId === (nextRelatedView.openedFromThreadId || nextRelatedView.parentThreadId) });
-  else if (typeof removeLiveThreadStore === "function") removeLiveThreadStore(privateInputScope(session), id);
+  else removeLiveThreadStore(privateInputScope(session), id);
   if (relatedReturnTranscript && id !== relatedReturnTranscript.threadId
       && (nextRelatedView?.openedFromThreadId || nextRelatedView?.parentThreadId) !== relatedReturnTranscript.threadId)
     setRelatedReturnTranscript(null);
   setRelatedBackPending(!!exitTransition);
   if (!returningToParent && nextRelatedView?.kind !== "side") sessionMenu?.close();
   clearTimeout(relatedMenuTimer); setRelatedMenuTimer(null);
-  if (mainState.selectedId && mainState.selectedId !== id && typeof clearThreadInlineError === "function") clearThreadInlineError(mainState.selectedId);
+  if (mainState.selectedId && mainState.selectedId !== id) clearThreadInlineError(mainState.selectedId);
   resetMessages();
   if (typeof messagesWidthAnchor !== "undefined") messagesWidthAnchor?.invalidate();
   setPendingSteer(null);
   setEditingQueuedMessage(null);
-  const mainPane = typeof getMainConversationPane === "function" ? getMainConversationPane() : null;
+  const mainPane = getMainConversationPane();
   const binding = mainPane?.rebind?.({
     threadId: id,
     creating: false,
@@ -304,9 +296,8 @@ export async function selectThread(id, { closeSidebar = true, force = false, rel
   // 防止旧会话残留草稿/附件在新会话 backend 下触发中间态渲染或误转换附件。
   restoreDraft(id); resetComposerOptions(); restoreQueuedMessageEdit();
   mainPane?.resetNotifiedSnapshots?.();
-  if (typeof syncConnectionForActiveBackend === "function") syncConnectionForActiveBackend();
-  else setConnection(backendAvailable() && stream?.readyState === EventSource.OPEN);
-  if (!initialSide && typeof setPendingOpenReadVersion === "function") setPendingOpenReadVersion(version);
+  syncConnectionForActiveBackend();
+  if (!initialSide) setPendingOpenReadVersion(version);
   const usageVersion = mainState.tokenUsageVersion, fastReadVersion = mainState.fastModeVersion,
     requestsReadVersion = blockingRequestState(id).generation,
     goalReadVersion = mainState.goalVersion, queueReadVersion = mainState.queueVersion;
@@ -315,7 +306,7 @@ export async function selectThread(id, { closeSidebar = true, force = false, rel
   if (projectSlotEl) projectSlotEl.hidden = true;
   const messagesRoot = $("#messages");
   messagesRoot.replaceChildren();
-  if (typeof syncMessagesEmptyState === "function") syncMessagesEmptyState(messagesRoot);
+  syncMessagesEmptyState(messagesRoot);
   let cached = force || initialSide || preparedView ? null : restoreTranscript(id);
   const liveHit = cached?._fromLiveStore === true;
   const liveFresh = liveHit && cached._liveSyncState === "live";
@@ -334,7 +325,7 @@ export async function selectThread(id, { closeSidebar = true, force = false, rel
     renderMessages();
   } else if (!cached) {
     messagesRoot.replaceChildren(historyPlaceholder());
-    if (typeof syncMessagesEmptyState === "function") syncMessagesEmptyState(messagesRoot);
+    syncMessagesEmptyState(messagesRoot);
   }
   const hadCachedDisplay = !!currentThreadDisplay();
   const readDisplay = !hadCachedDisplay && nextRelatedView?.kind !== "side";
@@ -365,7 +356,7 @@ export async function selectThread(id, { closeSidebar = true, force = false, rel
   let mainReadPromise = null;
   const startCoreReads = () => {
     if (initialSide || getPageLeaving() || document.hidden || !mainPane || mainReadPromise) return;
-    if (typeof warmMarkdownRenderer === "function") void warmMarkdownRenderer();
+    void warmMarkdownRenderer();
     mainReadPromise = mainPane.reloadThread({
       skipInitialHistoryIfFresh: liveFresh,
       expectedEpoch: version,
@@ -411,7 +402,7 @@ export async function selectThread(id, { closeSidebar = true, force = false, rel
     } else if (display && !persistentThreadDisplayAllowed(id, display))
       discardPersistentThreadDisplay(id);
     if (!mainState.historyInitialized && snapshot?.turns?.length && persistentThreadDisplayAllowed(id, snapshot)) {
-      const mergedSnapshot = view?.threadId === id && typeof cachedReadingPosition === "function"
+      const mergedSnapshot = view?.threadId === id
         ? { ...snapshot, ...cachedReadingPosition(snapshot, view) }
         : snapshot;
       transcriptCache.put(session.device.id, id, mergedSnapshot);
@@ -481,8 +472,8 @@ export function showWelcome({ startNew = true, clearHash = false } = {}) {
   setSelectedSkills([]); setSelectedGoal(null); setSelectedScheduledAt(null);
   getMainPaneAttachments()?.clear?.();
   getMainPaneComposer()?.clearQuotes?.({ remember: false });
-  if (typeof closeQuotePreviewPopover === "function") closeQuotePreviewPopover({ immediate: true });
-  if (typeof dismissQuoteSelectionOverlays === "function") dismissQuoteSelectionOverlays();
+  closeQuotePreviewPopover({ immediate: true });
+  dismissQuoteSelectionOverlays();
   resetComposerOptions();
   void reloadScheduledMessages(null);
   $("#thread-title").textContent = "远程会话"; $("#thread-path").textContent = "";
@@ -490,7 +481,7 @@ export function showWelcome({ startNew = true, clearHash = false } = {}) {
   if (projectSlotEl) projectSlotEl.hidden = true;
   const messagesRoot = $("#messages");
   messagesRoot.replaceChildren(welcomeNode());
-  if (typeof syncMessagesEmptyState === "function") syncMessagesEmptyState(messagesRoot);
+  syncMessagesEmptyState(messagesRoot);
   renderSelectedSkills(); renderApprovals(); renderSidebar(); updateComposer();
   rememberReadingPosition();
 }

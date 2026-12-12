@@ -10,9 +10,7 @@ import {
 import {
   dispatchToSubscribedPanes, getMainConversationPane, getSubscribedConversationPanes, readMainSessionState
 } from "../../core/pane-registry.js";
-import {
-  getBusy, getConnected, getNativeConnectionVersion, session, setNativeConnectionVersion
-} from "../../core/state.js";
+import { getConnected, getNativeConnectionVersion, session, setNativeConnectionVersion } from "../../core/state.js";
 import { readCache, transcriptCache } from "../../core/stores.js";
 import {
   applyBlockingRequestsSnapshot, invalidateBlockingRequests, syncAsyncQuestionsInBlockingState
@@ -66,9 +64,6 @@ const reconnectMessagePattern = /^Reconnecting(?:\.{3}|…)?\s+\d+\s*\/\s*\d+$/i
 function dispatchBusEvent(threadId, packet, dispatched = null) {
   const eventName = packet?.event?.method || packet?.kind || "bus.event";
   const targetId = typeof threadId === "string" && threadId ? threadId : null;
-  if (typeof dispatchToSubscribedPanes !== "function") {
-    return { deliveredPanes: [], mainDelivered: false, errors: [] };
-  }
   return dispatchToSubscribedPanes(
     targetId,
     pane => pane.handleBusEvent?.(packet),
@@ -77,7 +72,7 @@ function dispatchBusEvent(threadId, packet, dispatched = null) {
 }
 
 function seedOptionsForThread(threadId) {
-  if (typeof threadId !== "string" || !threadId || typeof getSubscribedConversationPanes !== "function") {
+  if (typeof threadId !== "string" || !threadId) {
     return {
       ensureForActivePane: false,
       initialThread: null,
@@ -132,7 +127,7 @@ function seedOptionsForThread(threadId) {
 }
 
 function ingestForThread(scope, threadId, event, params, extra = {}) {
-  if (!scope || typeof threadId !== "string" || !threadId || typeof ingestBackgroundThreadEvent !== "function") {
+  if (!scope || typeof threadId !== "string" || !threadId) {
     return false;
   }
   const { selectedId } = readMainSessionState();
@@ -161,13 +156,11 @@ function receiveClaudeHistory(params, dispatched = null) {
   // 用户要求（2026-12-03）：Claude 权威快照已携带本次编辑确认的新消息时，立即在同一帧内原位退出编辑态、清理旧分支并接替正文：
   // 1) 未带回本次编辑确认的新消息时，暂不写入 liveStore 或刷新主面板，保住行内编辑框与分阶段进度；
   // 2) 带回确认新消息时，先退出编辑态并在共享 liveStore 上裁剪旧分支，再经单源路径合并与同帧渲染。
-  const activeEditReceipt = typeof receiptForPayload === "function" ? receiptForPayload({ threadId: id }) : null;
+  const activeEditReceipt = receiptForPayload({ threadId: id });
   const hasLocalEditor = typeof editingMessage !== "undefined" && editingMessage?.threadId === id;
   const hasEditReceipt = activeEditReceipt?.action === "editMessage" && activeEditReceipt.payload?.threadId === id;
   const localEditInFlight = !params.preview && (hasLocalEditor || hasEditReceipt) && (
-    typeof isLocalMessageEditInFlight === "function"
-      ? isLocalMessageEditInFlight(id, activeEditReceipt)
-      : (hasEditReceipt || editingMessage?.submitting || (hasLocalEditor && getBusy()))
+    isLocalMessageEditInFlight(id, activeEditReceipt)
   );
   let confirmedEditHandoff = false;
   let prunedEditTurnIds = null;
@@ -176,7 +169,6 @@ function receiveClaudeHistory(params, dispatched = null) {
       || (hasEditReceipt ? (activeEditReceipt.payload?.clientUserMessageId ?? activeEditReceipt.confirmationClientUserMessageId) : null)
       || null;
     const confirmedEditTurn = typeof activeEditClientId === "string" && activeEditClientId
-      && typeof acceptedSendItem === "function"
       ? params.turns.find(turn => acceptedSendItem(turn?.items || [], activeEditClientId))
       : null;
     if (!confirmedEditTurn) {
@@ -187,7 +179,7 @@ function receiveClaudeHistory(params, dispatched = null) {
           ? params.turnIds : params.turns.map(turn => turn?.id).filter(Boolean);
         if (!snapshotIds.includes(pendingTurnId)) {
           if (hasLocalEditor) editingMessage.reverted = true;
-          if (typeof noteLocalEditReverted === "function") noteLocalEditReverted(id, activeEditClientId);
+          noteLocalEditReverted(id, activeEditClientId);
         }
       }
       scheduleSidebarRefresh();
@@ -196,12 +188,12 @@ function receiveClaudeHistory(params, dispatched = null) {
     confirmedEditHandoff = true;
     const editedTurnId = (hasLocalEditor ? editingMessage.turnId : null)
       || (hasEditReceipt ? activeEditReceipt.payload?.turnId : null) || null;
-    if (hasLocalEditor && typeof setEditingMessage === "function") setEditingMessage(null);
-    if (typeof clearSentMessageDisplays === "function") clearSentMessageDisplays(id, { retire: true });
-    if (typeof setRecentHistoryPage === "function") setRecentHistoryPage(null);
-    if (typeof markMessageEditApplied === "function") markMessageEditApplied(id, activeEditClientId);
-    if (typeof settleLocalEditRevertAfterApply === "function") settleLocalEditRevertAfterApply(id, activeEditClientId);
-    const mainPane = typeof getMainConversationPane === "function" ? getMainConversationPane() : null;
+    if (hasLocalEditor) setEditingMessage(null);
+    clearSentMessageDisplays(id, { retire: true });
+    setRecentHistoryPage(null);
+    markMessageEditApplied(id, activeEditClientId);
+    settleLocalEditRevertAfterApply(id, activeEditClientId);
+    const mainPane = getMainConversationPane();
     mainPane?.setFollowMessages?.(true);
     if (editedTurnId) {
       const authoritativeIds = Array.isArray(params.turnIds)
@@ -212,13 +204,12 @@ function receiveClaudeHistory(params, dispatched = null) {
         for (const rid of prunedEditTurnIds) mainPane.state.turnVersions.set(rid, pruneVer);
       }
     }
-    if (hasEditReceipt && typeof resolvePending === "function") {
+    if (hasEditReceipt) {
       void resolvePending(activeEditReceipt, true);
     }
   }
 
-  if (!params.preview && !params.metadataOnly && Array.isArray(params.turns) && params.turns.length
-      && typeof clearThreadInlineError === "function") {
+  if (!params.preview && !params.metadataOnly && Array.isArray(params.turns) && params.turns.length) {
     clearThreadInlineError(id);
   }
   const ingestResult = ingestForThread(scope, id, claudeEvent, params, { prunedEditTurnIds });
@@ -248,7 +239,7 @@ function applyAnchoredCompactionsEvent(eventThreadId, entries, event, rawParams,
     }, dispatched);
     return true;
   }
-  if (typeof markLiveThreadStale === "function") markLiveThreadStale(scope, eventThreadId);
+  markLiveThreadStale(scope, eventThreadId);
   dispatchBusEvent(eventThreadId, {
     kind: "anchoredCompaction",
     event,
@@ -355,7 +346,7 @@ export function receive(event) {
   if (event.method === "remote/unauthorized") { requireAuthentication(); return; }
   if (["remote/disconnected", "remote/reconnected"].includes(event.method)) {
     const available = event.method === "remote/reconnected";
-    if (!available && typeof flushStreamPacer === "function") flushStreamPacer();
+    if (!available) flushStreamPacer();
     const serviceAvailable = event.params?.serviceConnected ?? available;
     setNativeConnectionVersion(getNativeConnectionVersion() + 1);
     if (session) {
@@ -366,17 +357,16 @@ export function receive(event) {
     // remote/disconnected 仅反映 Codex 服务连接变化，WS 传输在线时不得误把侧边 AGY/Claude 面板打成离线。
     setConnection(effectiveConnected, { transport: streamOpen });
     if (available) {
-      if (typeof clearCompletedLocalEditReverts === "function") clearCompletedLocalEditReverts();
-      if (typeof markLiveThreadStale === "function") markLiveThreadStale(privateInputScope(session));
+      clearCompletedLocalEditReverts();
+      markLiveThreadStale(privateInputScope(session));
       void withRecoveryErrorSilence(() => refreshConnectedSession()).catch(() => {});
     }
     dispatchBusEvent(null, { kind: "connection", event, connected: effectiveConnected }, dispatched);
     return;
   }
   if (event.method === "remote/resync") {
-    if (typeof clearCompletedLocalEditReverts === "function")
-      clearCompletedLocalEditReverts(typeof rawParams.threadId === "string" ? rawParams.threadId : null);
-    if (!rawParams.threadId && typeof flushStreamPacer === "function") {
+    clearCompletedLocalEditReverts(typeof rawParams.threadId === "string" ? rawParams.threadId : null);
+    if (!rawParams.threadId) {
       flushStreamPacer();
     } else if (typeof rawParams.threadId === "string") {
       for (const pane of getSubscribedConversationPanes(rawParams.threadId, { includeMain: true })) {
@@ -397,7 +387,7 @@ export function receive(event) {
         return;
       }
       // 单会话重同步标脏共享 liveStore 并通知对应订阅面板静默校准。
-      if (typeof markLiveThreadStale === "function") markLiveThreadStale(privateInputScope(session), rawParams.threadId);
+      markLiveThreadStale(privateInputScope(session), rawParams.threadId);
       scheduleSidebarRefresh();
       dispatchBusEvent(rawParams.threadId, {
         kind: "resync",
@@ -407,7 +397,7 @@ export function receive(event) {
       return;
     }
     // 全量重同步可能漏过定时消息变更，即使授权和会话不变，也要在连接核对后重新读取列表；所有后台池会话统一标脏。
-    if (typeof markLiveThreadStale === "function") markLiveThreadStale(privateInputScope(session));
+    markLiveThreadStale(privateInputScope(session));
     retireScheduledMessageRead();
     void withRecoveryErrorSilence(() => refreshConnectedSession()).catch(() => {});
     dispatchBusEvent(null, { kind: "resync", event, params: rawParams }, dispatched);
@@ -526,7 +516,7 @@ export function receive(event) {
     return;
   }
   if (event.method === "thread/deleted" && typeof eventThreadId === "string") {
-    if (typeof removeLiveThreadStore === "function") removeLiveThreadStore(privateInputScope(session), eventThreadId);
+    removeLiveThreadStore(privateInputScope(session), eventThreadId);
     dispatchBusEvent(eventThreadId, { kind: "closed", event, params }, dispatched);
     applyThreadDeletion(eventThreadId);
     void loadSidebar(null, { fresh: true }).catch(() => {});
@@ -540,7 +530,7 @@ export function receive(event) {
   }
   if (event.method === "item/started" && rawParams.item?.type === "contextCompaction" && rawParams.afterItemId) {
     if (typeof eventThreadId === "string") {
-      if (typeof abortIdleMessageEdit === "function" && editingMessage?.threadId === eventThreadId) {
+      if (editingMessage?.threadId === eventThreadId) {
         abortIdleMessageEdit(eventThreadId, { reason: "会话已开始压缩上下文" });
       }
       applyAnchoredCompactionsEvent(eventThreadId, [rawParams], event, rawParams, dispatched);
@@ -554,8 +544,7 @@ export function receive(event) {
       status: "failed",
       error: nativeError.turnError
     };
-    sidebarChanged = (typeof applySidebarThreadOutcome === "function"
-      && applySidebarThreadOutcome(eventThreadId, failedTurn, { unread: true })) || sidebarChanged;
+    sidebarChanged = (applySidebarThreadOutcome(eventThreadId, failedTurn, { unread: true })) || sidebarChanged;
   }
   if (event.method === "thread/name/updated" && typeof eventThreadId === "string"
       && typeof params.name === "string") {
@@ -573,12 +562,11 @@ export function receive(event) {
     const unread = eventThreadId !== selectedId
       || !mainState.followMessages
       || typeof document !== "undefined" && document.hidden;
-    sidebarChanged = (typeof applySidebarThreadOutcome === "function"
-      && applySidebarThreadOutcome(eventThreadId, params.turn, { unread })) || sidebarChanged;
+    sidebarChanged = (applySidebarThreadOutcome(eventThreadId, params.turn, { unread })) || sidebarChanged;
   }
   if (event.method === "turn/started" && typeof eventThreadId === "string") {
-    if (typeof clearThreadInlineError === "function") clearThreadInlineError(eventThreadId);
-    if (typeof abortIdleMessageEdit === "function" && editingMessage?.threadId === eventThreadId) {
+    clearThreadInlineError(eventThreadId);
+    if (editingMessage?.threadId === eventThreadId) {
       abortIdleMessageEdit(eventThreadId, { reason: "会话已开始新轮次" });
     }
     sidebarChanged = applySidebarThreadStarted(eventThreadId, params.turn) || sidebarChanged;
@@ -592,8 +580,7 @@ export function receive(event) {
       || !mainState.followMessages
       || typeof document !== "undefined" && document.hidden
     );
-    sidebarChanged = (typeof applySidebarThreadStatus === "function"
-      && applySidebarThreadStatus(eventThreadId, params.status, { unread })) || sidebarChanged;
+    sidebarChanged = (applySidebarThreadStatus(eventThreadId, params.status, { unread })) || sidebarChanged;
   }
   if (sidebarChanged) renderSidebar();
   if (event.method === "thread/settings/updated" && typeof params.fastMode === "boolean") {
@@ -637,7 +624,7 @@ export function receive(event) {
   const eventItems = params.item ? [params.item] : Array.isArray(params.turn?.items) ? params.turn.items : [];
   const matchedPendingItem = typeof pendingClientId === "string" && eventItems.length
     ? acceptedSendItem(eventItems, pendingClientId) : null;
-  const threadSending = params.threadId && typeof receiptActivityForThread === "function"
+  const threadSending = params.threadId
     ? receiptActivityForThread(params.threadId)?.sending : sending;
   if ((!threadSending || threadSending.payload !== pending?.payload) && ["send", "editMessage"].includes(pending?.action)
       && params.threadId === pending.payload?.threadId && matchedPendingItem)
@@ -657,8 +644,7 @@ export function receive(event) {
     : null;
   if (event.method === "remote/asyncQuestionsChanged") {
     scheduleSidebarRefresh();
-    if (typeof syncAsyncQuestionsInBlockingState === "function"
-        && typeof params.threadId === "string" && Array.isArray(params.requests)) {
+    if (typeof params.threadId === "string" && Array.isArray(params.requests)) {
       syncAsyncQuestionsInBlockingState(params.threadId, params.requests);
     }
     if (typeof params.threadId === "string") {
@@ -672,15 +658,14 @@ export function receive(event) {
     return;
   }
   if (params.item?.type === "contextCompaction" && ["item/started", "item/completed"].includes(event.method)) {
-    if (event.method === "item/started" && typeof eventThreadId === "string"
-        && typeof abortIdleMessageEdit === "function" && editingMessage?.threadId === eventThreadId) {
+    if (event.method === "item/started" && typeof eventThreadId === "string" && editingMessage?.threadId === eventThreadId) {
       abortIdleMessageEdit(eventThreadId, { reason: "会话已开始压缩上下文" });
     }
     params.item = { ...params.item, completed: event.method === "item/completed" };
   }
   if (event.method === "thread/queue/changed") {
     if (typeof params.threadId === "string") {
-      if (typeof applySidebarThreadQueue === "function" && applySidebarThreadQueue(params.threadId, params)) {
+      if (applySidebarThreadQueue(params.threadId, params)) {
         renderSidebar();
       }
       ingestForThread(privateInputScope(session), params.threadId, event, params);
@@ -698,14 +683,10 @@ export function receive(event) {
     return;
   }
   if (event.method === "remote/threadReverted" && typeof eventThreadId === "string") {
-    if (typeof clearThreadInlineError === "function") clearThreadInlineError(eventThreadId);
+    clearThreadInlineError(eventThreadId);
     if (pending?.action === "send" && pending.payload?.threadId === eventThreadId)
       retiredSendPayloads.add(pending.payload);
-    const localEditInFlight = typeof isLocalMessageEditInFlight === "function"
-      ? isLocalMessageEditInFlight(eventThreadId, pending)
-      : (pending?.action === "editMessage" && pending.payload?.threadId === eventThreadId
-        || getBusy() && editingMessage?.threadId === eventThreadId
-        || editingMessage?.threadId === eventThreadId && editingMessage.submitting);
+    const localEditInFlight = isLocalMessageEditInFlight(eventThreadId, pending);
     if (localEditInFlight && typeof editingMessage !== "undefined" && editingMessage?.threadId === eventThreadId) {
       editingMessage.reverted = true;
     }
@@ -713,16 +694,15 @@ export function receive(event) {
       ? ((typeof editingMessage !== "undefined" && editingMessage?.threadId === eventThreadId ? editingMessage.clientUserMessageId : null)
         || (pending?.action === "editMessage" && pending.payload?.threadId === eventThreadId ? pendingClientId : null))
       : null;
-    const revertEcho = typeof consumeLocalEditRevertEcho === "function"
-      ? consumeLocalEditRevertEcho(eventThreadId, { inFlight: localEditInFlight, clientUserMessageId: inFlightEditClientId }) : null;
+    const revertEcho = consumeLocalEditRevertEcho(eventThreadId, { inFlight: localEditInFlight, clientUserMessageId: inFlightEditClientId });
     clearSentMessageDisplays(eventThreadId, {
       retire: true,
       ...(revertEcho && !revertEcho.inFlight && revertEcho.clientUserMessageId
         ? { keepClientId: revertEcho.clientUserMessageId } : {}),
     });
-    if (typeof cancelPendingTranscriptPersist === "function") cancelPendingTranscriptPersist(eventThreadId);
+    cancelPendingTranscriptPersist(eventThreadId);
     transcriptCache.remove(session?.device.id, eventThreadId);
-    if (typeof removeLiveThreadStore === "function") removeLiveThreadStore(privateInputScope(session), eventThreadId);
+    removeLiveThreadStore(privateInputScope(session), eventThreadId);
     // 本页编辑在途收到 remote/threadReverted 时保留既有展示缓存（tokenUsage/sessionMetrics），
     // 等待随后 reloadThread 与新轮首步实测平滑更新，避免上下文环与底栏在回退重发过渡期短暂闪空；外部回退照常清理。
     if (!localEditInFlight) threadDisplays.delete(threadDisplayKey(eventThreadId));

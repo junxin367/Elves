@@ -92,7 +92,7 @@ export function rememberNewChatSettings(patch) {
 }
 export function codexCreationDefaultsKey() {
   // 实例模型设置变更（含单实例硬失效）后，新建默认值和在途旧读取同时失效，不能继续显示旧模型或已关闭的 Ultra。
-  const instanceVersion = typeof getModelSettingsVersion === "function" ? getModelSettingsVersion(activeInstanceId()) : 0;
+  const instanceVersion = getModelSettingsVersion(activeInstanceId());
   return readMainSessionState().creating && session?.capabilities?.codexSessionDefaults === true && !isClaude() && !isAntigravity()
     ? JSON.stringify([privateInputScope(session), getNativeConnectionVersion(), creationProject, readMainSessionState().selectionVersion, modelSettingsVersion, instanceVersion]) : "";
 }

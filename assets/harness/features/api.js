@@ -98,8 +98,8 @@ export async function api(path, body, id, signal, { resourcePriority = "foregrou
       && !workspaceReadEndpoint
       && !["/api/diagnostics", "/api/desktop/remote-access/status", "/api/desktop/remote-access/credentials"].includes(path)
       && !(path === "/api/settings/environments" && body?.force !== true);
-    if (isMutatingRequest && typeof bumpReadMutationEpoch === "function") bumpReadMutationEpoch();
-    const mutationEpoch = typeof getReadMutationEpoch === "function" ? getReadMutationEpoch() : 0;
+    if (isMutatingRequest) bumpReadMutationEpoch();
+    const mutationEpoch = getReadMutationEpoch();
     const dedupeKey = readAction && readAction !== "sidePresence"
       ? JSON.stringify([deviceId || "", deviceCreatedAtMs ?? "", mutationEpoch, path, encodedBody || "{}"]) : null;
     const wsReadAction = (() => {
@@ -120,8 +120,7 @@ export async function api(path, body, id, signal, { resourcePriority = "foregrou
       return null;
     })();
     const wsReadEligible = Boolean(wsReadAction);
-    const priority = typeof classifyApiPriority === "function"
-      ? classifyApiPriority(path, { resourcePriority }) : 0;
+    const priority = classifyApiPriority(path, { resourcePriority });
     const buildRemoteError = (status, payloadResult, contentType = "application/json") => Object.assign(
       new Error(typeof payloadResult?.message === "string" && payloadResult.message || `HTTP ${status}`), {
         code: status,
@@ -146,11 +145,9 @@ export async function api(path, body, id, signal, { resourcePriority = "foregrou
       const markWsOriginUnavailable = origin => {
         if (!origin) return;
         wsMarkedUnavailable = true;
-        if (typeof markMessageChannelUnavailable === "function") {
-          markMessageChannelUnavailable(origin, measurements);
-        }
+        markMessageChannelUnavailable(origin, measurements);
         // 回落 HTTP 必须构造最新且显式标脏故障源的测量快照，避免复用调用前旧快照再次选到刚报错/断流的次通道。
-        const latest = typeof currentChannelMeasurements === "function" ? currentChannelMeasurements() : measurements;
+        const latest = currentChannelMeasurements();
         const list = Array.isArray(latest) ? latest : [];
         let found = false;
         httpMeasurements = list.map(item => {
@@ -162,7 +159,7 @@ export async function api(path, body, id, signal, { resourcePriority = "foregrou
       };
       // 白名单只读 JSON 查询（/api/read/*、/api/workspace/* 及只读 /api/settings/*）优先走已连通的 /api/events/ws 快车道（不占用 HTTP/1.1 6 连接池）；
       // WS 未就绪、断连、429 并发满、413 超大载荷（改走 gzip HTTP）或第二通道鉴权/网关故障时自动回落 HTTP。
-      if (wsReadEligible && typeof requestReadOverWs === "function") {
+      if (wsReadEligible) {
         try {
           const rpc = await requestReadOverWs(wsReadAction, body, transportSignal);
           if (rpc) {
@@ -188,7 +185,7 @@ export async function api(path, body, id, signal, { resourcePriority = "foregrou
           }
         }
         // WS 未命中通道故障标脏而回落 HTTP（如断连/半开静默/null/429/413）时，刷新最新通道测量快照，避免沿用调用前旧 RTT 再撞已失效次通道。
-        if (!wsMarkedUnavailable && typeof currentChannelMeasurements === "function") {
+        if (!wsMarkedUnavailable) {
           httpMeasurements = currentChannelMeasurements();
         }
       }
@@ -221,18 +218,15 @@ export async function api(path, body, id, signal, { resourcePriority = "foregrou
         releaseSlot?.();
       }
     };
-    const result = typeof runScheduledRequest === "function"
-      ? await runScheduledRequest({
+    const result = await runScheduledRequest({
         priority,
         dedupeKey,
         signal: effectiveSignal,
         callerSignal: signal,
         isSidePanel,
         run: executeTransport,
-      })
-      : await executeTransport(effectiveSignal, null);
-    if ((isMutatingRequest || (path.startsWith("/api/receipts/") && result?.state && result.state !== "pending"))
-        && typeof bumpReadMutationEpoch === "function") {
+      });
+    if ((isMutatingRequest || (path.startsWith("/api/receipts/") && result?.state && result.state !== "pending"))) {
       bumpReadMutationEpoch();
     }
     if (path === "/api/session" && result?.device?.id) {
@@ -244,7 +238,7 @@ export async function api(path, body, id, signal, { resourcePriority = "foregrou
     }
     return result;
   } catch (error) {
-    if (isMutatingRequest && !error?.notSubmitted && typeof bumpReadMutationEpoch === "function") {
+    if (isMutatingRequest && !error?.notSubmitted) {
       bumpReadMutationEpoch();
     }
     // 仅真正的 Elves 设备/本机授权 401 才触发重新登录；下游模型 CLI 未登录（424 / backendAuthRequired）绝不能踢出设备会话。
@@ -271,7 +265,7 @@ export function promoteReadPriority(request, resourcePriority) {
   if (resourcePriority === "background" || request.resourcePriority !== "background") return;
   request.resourcePriority = "foreground";
   if (request.apiStarted) request.releasePriority = beginPwaForegroundWork();
-  if (typeof promoteScheduledSignal === "function" && request.controller?.signal) {
+  if (request.controller?.signal) {
     promoteScheduledSignal(
       request.controller.signal,
       typeof REQUEST_PRIORITY === "object" ? REQUEST_PRIORITY.P2 : 2

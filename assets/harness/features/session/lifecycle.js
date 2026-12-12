@@ -95,8 +95,7 @@ export function disconnect() {
   resetClaudeUsage({ clearCache: true });
   resetComposerMetrics();
   clearPendingFeedbackTimer();
-  if (typeof closeActiveMediaPreviews === "function") closeActiveMediaPreviews();
-  else $("#video-preview-dialog")?.close();
+  closeActiveMediaPreviews();
   $("#goal-edit-dialog")?.close?.("cancel");
   $("#scheduled-send-dialog")?.close?.("cancel");
   clearRemoteChannels();
@@ -105,25 +104,25 @@ export function disconnect() {
   stopCatalogRefresh();
   stopGoalLiveTimer();
   closeContextUsageTip();
-  if (typeof syncSideThreadPresence === "function") syncSideThreadPresence(true);
-  if (typeof abortAllPaneReads === "function") abortAllPaneReads("连接已断开");
+  syncSideThreadPresence(true);
+  abortAllPaneReads("连接已断开");
   disconnectApprovalResizeObserver();
   stream?.close(); setStream(null); stopConnectionPoll();
-  if (typeof clearConnectionGrace === "function") clearConnectionGrace({ render: false });
-  if (typeof cancelPendingNetworkProbeTimer === "function") cancelPendingNetworkProbeTimer();
-  if (typeof clearNetworkAuthority === "function") clearNetworkAuthority();
-  if (typeof setConnectionWasReconnectingBeforeHide === "function") setConnectionWasReconnectingBeforeHide(false);
-  if (typeof setForegroundReadsRetired === "function") setForegroundReadsRetired(false);
+  clearConnectionGrace({ render: false });
+  cancelPendingNetworkProbeTimer();
+  clearNetworkAuthority();
+  setConnectionWasReconnectingBeforeHide(false);
+  setForegroundReadsRetired(false);
   cancelConnectionProbe();
   clearTimeout(refreshTimer); clearTimeout(sidebarTimer); stopReceiptChecks();
   setRefreshTimer(null);
   clearTimeout(streamRetry); setStreamRetry(null);
-  getMainConversationPane()?.bumpBinding?.({ resetToken: false }); setSidebarVersion(sidebarVersion + 1); setConnected(false); if (typeof setTransportConnected === "function") setTransportConnected(false);
+  getMainConversationPane()?.bumpBinding?.({ resetToken: false }); setSidebarVersion(sidebarVersion + 1); setConnected(false); setTransportConnected(false);
   sidebarReadRefreshSuppressions.clear();
   sidebarReadRefreshSuppressions._tokens?.clear();
   if (typeof sidebarDeferredReadRefreshIds !== "undefined") sidebarDeferredReadRefreshIds.clear();
-  if (typeof cancelSidebarClearableRetry === "function") cancelSidebarClearableRetry();
-  if (typeof clearAllThreadInlineErrors === "function") clearAllThreadInlineErrors();
+  cancelSidebarClearableRetry();
+  clearAllThreadInlineErrors();
   resetMessages();
 }
 export async function reconnectChangedAuthorization() {
@@ -131,7 +130,7 @@ export async function reconnectChangedAuthorization() {
   setPendingNotificationOpen(null);
   if (typeof sessionTools !== "undefined") {
     sessionTools?.dispose?.({ sync: false });
-    if (typeof setSessionTools === "function") setSessionTools(null);
+    setSessionTools(null);
   }
   retireForegroundReads("授权已变更");
   // 授权变更先清理主面板绑定与租约，再统一遍历 pane-registry 销毁所有面板，释放全部附件、租约与在途读取。
@@ -185,7 +184,7 @@ function openStream({ suppressErrors = false } = {}) {
     }
     // 软重连宽限期内若保留了 ChannelEventMerger 连续游标，优先由增量 journal 无缝补齐，
     // 仅在真正硬离线/冷启动、无连续游标或当前会话不完整时才触发全量标脏与重读，避免短波动引发整页闪烁。
-    if (!wasSoftReconnecting && typeof markLiveThreadStale === "function") markLiveThreadStale(currentScope);
+    if (!wasSoftReconnecting) markLiveThreadStale(currentScope);
     try {
       const refresh = async () => {
         if (!await syncConnectionState(current, { preserveGrace: wasSoftReconnecting, reason: "stream-open" })) return;
@@ -194,13 +193,13 @@ function openStream({ suppressErrors = false } = {}) {
         const needsFullRefresh = !wasSoftReconnecting
           || retiredReads
           || current.hasContinuousCursor !== true
-          || (typeof selectedThreadReadIncomplete === "function" && selectedThreadReadIncomplete());
+          || (selectedThreadReadIncomplete());
         if (needsFullRefresh) {
-          if (typeof setForegroundReadsRetired === "function") setForegroundReadsRetired(false);
+          setForegroundReadsRetired(false);
           if (retiredReads) {
-            if (typeof notifySidePanesVisibilityChanged === "function") notifySidePanesVisibilityChanged(true);
+            notifySidePanesVisibilityChanged(true);
             const selectedId = readMainSessionState().selectedId;
-            if (selectedId && typeof reloadScheduledMessages === "function") {
+            if (selectedId) {
               void reloadScheduledMessages(selectedId, { onlyIfNeeded: false });
             }
           }
@@ -216,10 +215,8 @@ function openStream({ suppressErrors = false } = {}) {
     const graceMs = reason === "offline"
       ? (typeof CONNECTION_OFFLINE_GRACE_MS === "number" ? CONNECTION_OFFLINE_GRACE_MS : 4500)
       : (typeof CONNECTION_FLUCTUATION_GRACE_MS === "number" ? CONNECTION_FLUCTUATION_GRACE_MS : 6000);
-    if (typeof beginConnectionGrace === "function" && beginConnectionGrace({ reason, graceMs })) {
-      const networkOnline = typeof isNetworkOnline === "function"
-        ? isNetworkOnline()
-        : globalThis.navigator?.onLine !== false;
+    if (beginConnectionGrace({ reason, graceMs })) {
+      const networkOnline = isNetworkOnline();
       if (networkOnline && typeof scheduleFastRecoveryProbe === "function") {
         scheduleFastRecoveryProbe({ reason });
       }
@@ -249,15 +246,12 @@ function openStream({ suppressErrors = false } = {}) {
       ? (typeof CONNECTION_OFFLINE_GRACE_MS === "number" ? CONNECTION_OFFLINE_GRACE_MS : 4500)
       : (typeof CONNECTION_FLUCTUATION_GRACE_MS === "number" ? CONNECTION_FLUCTUATION_GRACE_MS : 6000);
     const enteredGrace = getConnected() && current.readyState !== EventSource.CLOSED
-      && typeof beginConnectionGrace === "function"
       && beginConnectionGrace({ reason, graceMs });
     if (!enteredGrace) {
       setConnection(false);
-      if (typeof markLiveThreadStale === "function") markLiveThreadStale(privateInputScope(session));
+      markLiveThreadStale(privateInputScope(session));
     } else {
-      const networkOnline = typeof isNetworkOnline === "function"
-        ? isNetworkOnline()
-        : globalThis.navigator?.onLine !== false;
+      const networkOnline = isNetworkOnline();
       if (networkOnline && typeof scheduleFastRecoveryProbe === "function") {
         scheduleFastRecoveryProbe({ reason });
       }
@@ -318,7 +312,7 @@ export function startConnectionPoll(deviceId) {
     if (getConnected()
         && !(typeof connectionReconnecting === "boolean" && connectionReconnecting)
         && wsRecentlyActive
-        && !(typeof selectedThreadReadIncomplete === "function" && selectedThreadReadIncomplete())
+        && !(selectedThreadReadIncomplete())
         && (now - lastHealthyPollAt) < ACTIVE_WS_SESSION_POLL_INTERVAL_MS) {
       return;
     }
@@ -344,10 +338,10 @@ export function startConnectionPoll(deviceId) {
         const abortedOrOfflineAfterGenChange = networkGenChanged
           && (error?.connectionProbeAborted === true
             || error?.name === "AbortError"
-            || !(typeof isNetworkOnline === "function" ? isNetworkOnline() : globalThis.navigator?.onLine !== false));
+            || !(isNetworkOnline()));
         if (isCurrent() && !abortedOrOfflineAfterGenChange) {
           // 后台 15s 轮询单次失败时不立刻将在线界面打成硬离线：先入波动宽限态并主动校验 WS 与快速复探。
-          const graced = getConnected() && typeof beginConnectionGrace === "function"
+          const graced = getConnected()
             && beginConnectionGrace({ reason: "poll", graceMs: typeof CONNECTION_FLUCTUATION_GRACE_MS === "number" ? CONNECTION_FLUCTUATION_GRACE_MS : 6000 });
           if (graced) {
             if (stream?.readyState === EventSource.OPEN) stream.noteNetworkChange?.({ reason: "poll", online: true });
@@ -364,7 +358,7 @@ export function startConnectionPoll(deviceId) {
       // 轮询请求真实发起后若网络代次已切入离线，此迟到响应属于断网前在途请求，直接丢弃，绝不闪回在线或强建 WS。
       if (effectiveNetworkGen !== undefined && typeof networkAuthority === "object" && networkAuthority
           && effectiveNetworkGen !== networkAuthority.generation
-          && (typeof isNetworkOnline === "function" ? !isNetworkOnline() : globalThis.navigator?.onLine === false)) {
+          && (!isNetworkOnline())) {
         return;
       }
       if (privateInputScope(current) !== privateInputScope(session)) { await reconnectChangedAuthorization(); return; }
@@ -372,7 +366,7 @@ export function startConnectionPoll(deviceId) {
       setSession(current);
       syncSharedSettings(current);
       const serviceOk = backendAvailable(current);
-      if (serviceOk && typeof noteHttpNetworkReachable === "function") noteHttpNetworkReachable(effectiveNetworkGen);
+      if (serviceOk) noteHttpNetworkReachable(effectiveNetworkGen);
       const streamOpen = stream?.readyState === EventSource.OPEN;
       if (serviceOk && streamOpen) lastHealthyPollAt = Date.now();
       if (serviceOk && !streamOpen) {
@@ -384,11 +378,11 @@ export function startConnectionPoll(deviceId) {
         setConnection(serviceOk && streamOpen, { transport: streamOpen });
       }
       // 轮询回写新 session 后非主面板后端的可用态可能变化，需与 syncConnectionState 对称通知侧边面板刷新连接态。
-      if (typeof notifySidePanesConnectionChanged === "function") notifySidePanesConnectionChanged(streamOpen);
+      notifySidePanesConnectionChanged(streamOpen);
       // 连接在线不等于当前会话已读完；只补失败或未完成的读取，成功后停止补读。
       if (getConnected() && (!wasConnected || selectedThreadReadIncomplete()
           && !selectionController
-          && !(typeof getMainConversationPane === "function" && getMainConversationPane()?.hasInFlightRead?.())))
+          && !(getMainConversationPane()?.hasInFlightRead?.())))
         void withRecoveryErrorSilence(() => refreshAll({ fresh: true })).catch(() => {});
       void recoverQuestionReceipts();
       renderApprovals();
@@ -401,19 +395,17 @@ export function retireForegroundReads(reason = "页面进入后台") {
   retireScheduledMessageRead();
   clearPendingFeedbackTimer();
   setForegroundReadGeneration(foregroundReadGeneration + 1);
-  if (session && (reason === "网络已切换" || reason === "网络已离线")
-      && typeof setForegroundReadsRetired === "function") {
+  if (session && (reason === "网络已切换" || reason === "网络已离线")) {
     // 标记网络切换/离线已中止在途读取（含主面板、所有侧边面板、侧栏及定时消息），恢复后必补读防止侧边空白卡死。
     setForegroundReadsRetired(true);
   }
-  const mainPane = typeof getMainConversationPane === "function" ? getMainConversationPane() : null;
+  const mainPane = getMainConversationPane();
   mainPane?.setThreadReadState?.({ bumpVersion: true });
   mainPane?.setHistoryState?.({ loading: false, loadingTurnId: null, loadingOlder: false });
   const controllers = [selectionController, sidebarRequest?.controller];
   setSelectionController(null); setRefreshRequest(null); setSidebarRequest(null);
-  if (typeof abortAllPaneReads === "function") abortAllPaneReads(reason);
-  else mainPane?.abortReads?.(reason);
-  if (typeof abortMessageImageRefreshes === "function") abortMessageImageRefreshes();
+  abortAllPaneReads(reason);
+  abortMessageImageRefreshes();
   for (const controller of controllers) controller?.abort(new DOMException(reason, "AbortError"));
   // 仅退役显示读取；保留草稿、当前内容、写请求及未知回执，不把取消当作读取失败。
   clearTimeout(refreshTimer); setRefreshTimer(null);
@@ -432,24 +424,24 @@ export function suspendPage() {
   resetClaudeUsage();
   resetComposerMetrics();
   setPageLeaving(true);
-  if (typeof cancelAllQuestionAutoAdvance === "function") cancelAllQuestionAutoAdvance();
-  if (typeof notifySidePanesVisibilityChanged === "function") notifySidePanesVisibilityChanged(false);
+  cancelAllQuestionAutoAdvance();
+  notifySidePanesVisibilityChanged(false);
   stopClientUnreadBadgePolling(true);
   retireForegroundReads();
   stopCatalogRefresh();
   stream?.close(); setStream(null);
-  if (typeof clearConnectionGrace === "function") clearConnectionGrace({ render: false });
-  if (typeof cancelPendingNetworkProbeTimer === "function") cancelPendingNetworkProbeTimer();
-  if (typeof clearNetworkAuthority === "function") clearNetworkAuthority();
-  if (typeof setConnectionWasReconnectingBeforeHide === "function") setConnectionWasReconnectingBeforeHide(false);
-  if (typeof setForegroundReadsRetired === "function") setForegroundReadsRetired(false);
-  if (typeof markLiveThreadStale === "function") markLiveThreadStale(privateInputScope(session));
+  clearConnectionGrace({ render: false });
+  cancelPendingNetworkProbeTimer();
+  clearNetworkAuthority();
+  setConnectionWasReconnectingBeforeHide(false);
+  setForegroundReadsRetired(false);
+  markLiveThreadStale(privateInputScope(session));
   stopConnectionPoll();
   cancelConnectionProbe();
   clearTimeout(streamRetry); setStreamRetry(null);
 }
 export function rememberPageInputs() {
-  if (typeof flushPendingTranscriptPersists === "function") flushPendingTranscriptPersists();
+  flushPendingTranscriptPersists();
   if (session && getMainPaneRef("prompt")) { rememberDraft(); rememberTranscript(); rememberReadingPosition(); }
 }
 export async function connect(signal) {
@@ -474,14 +466,14 @@ async function connectPage(signal) {
       throw new Error("会话读取已取消，当前授权状态已改变。");
     setSession(latest);
     readViewsPromise = null;
-    if (typeof warmMarkdownRenderer === "function") void warmMarkdownRenderer();
+    void warmMarkdownRenderer();
     try {
       // 仅在 recoveryStore.activate() 授权核对与旧 scope 清理完成后才并行启动只读预取 prefetchReadViews(latest)：
       // 预取阶段不修改任何 sidebar / location.hash / 模型 / 技能状态，确保 listMany 遇 RecoveryAuthorizationError 重试或取消时绝无跨授权串台。
       await restorePrivateInputs(latest, {
         ...observation,
         onAuthorizedScopeReady: () => {
-          if (session === latest && !signal?.aborted && typeof prefetchReadViews === "function") {
+          if (session === latest && !signal?.aborted) {
             readViewsPromise = prefetchReadViews(latest).catch(() => null);
           }
         }
@@ -527,15 +519,13 @@ async function connectPage(signal) {
   syncSharedSettings(session);
   // 用户要求（OPT-001）：重启后首次使用非本机 Codex 实例（如 Claude / Antigravity）也应直接命中历史缓存；
   // 共享设置拿到已启用实例开关后，静默把各启用实例的持久化模型目录预热进内存热缓存（不发网络、不阻塞首屏）。
-  if (typeof warmCachedModelCatalogs === "function") {
-    warmCachedModelCatalogs(availableSessionInstances().filter(instance => sessionInstanceEnabled(instance.id)).map(instance => instance.id));
-  }
+  warmCachedModelCatalogs(availableSessionInstances().filter(instance => sessionInstanceEnabled(instance.id)).map(instance => instance.id));
   setPageLeaving(false);
   applyWorkspaceWindowMode();
   installSessionWindowTitleSync();
-  setConnected(false); if (typeof setTransportConnected === "function") setTransportConnected(false); shell(); restoreGoalComposerDrafts();
+  setConnected(false); setTransportConnected(false); shell(); restoreGoalComposerDrafts();
   // 鉴权完成进入工作区后确保 Markdown 渲染器已处于预热状态（上方已在鉴权确认后并行启动，此处幂等兜底）。
-  if (typeof warmMarkdownRenderer === "function") void warmMarkdownRenderer();
+  void warmMarkdownRenderer();
   // 记录首轮 refreshAll 使用的启用实例集合：仅当 /api/settings/environments 返回了不同的启用实例列表时才补刷侧栏，
   // 消除冷启动固定连发两次 /api/read/sidebar。
   const currentEnabledInstanceKey = () => JSON.stringify(
@@ -579,9 +569,7 @@ async function connectPage(signal) {
 // 800ms -> 1600ms -> 2600ms 最多补探 3 次（仍严格遵守服务端 429/Retry-After），避免被迫干等 15s 定期轮询。
 const FAST_RECOVERY_PROBE_DELAYS = [800, 1600, 2600];
 export function scheduleFastRecoveryProbe({ reason = "route-change", reset = false } = {}) {
-  const networkOnline = typeof isNetworkOnline === "function"
-    ? isNetworkOnline()
-    : globalThis.navigator?.onLine !== false;
+  const networkOnline = isNetworkOnline();
   if (getPageLeaving() || document.hidden || !session || initialAuthenticationRequired || !networkOnline) return;
   if (!(typeof connectionReconnecting === "boolean" && connectionReconnecting)) return;
   if (reset) {
@@ -596,9 +584,7 @@ export function scheduleFastRecoveryProbe({ reason = "route-change", reset = fal
   const expectedScope = privateInputScope(session);
   setConnectionFastProbeTimer(setTimeout(() => {
     setConnectionFastProbeTimer(null);
-    const stillOnline = typeof isNetworkOnline === "function"
-      ? isNetworkOnline()
-      : globalThis.navigator?.onLine !== false;
+    const stillOnline = isNetworkOnline();
     if (getPageLeaving() || document.hidden || !session || initialAuthenticationRequired
         || !stillOnline
         || expectedScope !== privateInputScope(session)
@@ -674,7 +660,7 @@ export function probeConnectionRecovery({ quiet = false, preserveGrace = false, 
     // 对真实网络恢复/切网，通知内层流清旧离线态并验活；
     // 对手动点击（reason==="manual"）：仅当当前权威在线、无待处理离线（不在 1.2s 离线防抖期内）且流已 OPEN 时才触发探测前 ping 验活；
     // 否则绝不在 HTTP 证实可达前碰底层流，避免离线防抖期或飞行模式手点重连按钮写脏 explicitOnlineOverride / 撤销防抖引发无限 WS 重连。
-    const onlineAndNotPendingOffline = (typeof isNetworkOnline === "function" ? isNetworkOnline() : globalThis.navigator?.onLine !== false)
+    const onlineAndNotPendingOffline = (isNetworkOnline())
       && !(typeof connectionOfflinePending === "boolean" && connectionOfflinePending);
     const shouldPreProbeNotify = reason !== "manual"
       || (stream?.readyState === EventSource.OPEN && onlineAndNotPendingOffline);
@@ -687,9 +673,7 @@ export function probeConnectionRecovery({ quiet = false, preserveGrace = false, 
     } catch (error) {
       // 硬离线或切网首次 HTTP 探测撞 DNS 预热失败时，不能因上方 deferOpen:true 让底层流永久停在无重试态：
       // 仅对真实网络恢复/切网（非手动探测失败）且权威网络在线、底层流未 OPEN 时，幂等补调 resume-open 启动内层 500ms 退避重连。
-      const stillOnline = typeof isNetworkOnline === "function"
-        ? isNetworkOnline()
-        : globalThis.navigator?.onLine !== false;
+      const stillOnline = isNetworkOnline();
       if (reason !== "manual" && stillOnline && !getPageLeaving() && !document.hidden && scope === privateInputScope(session)
           && stream?.readyState !== EventSource.OPEN) {
         stream?.noteNetworkChange?.({ reason: "resume-open", online: true });
@@ -710,22 +694,20 @@ export function probeConnectionRecovery({ quiet = false, preserveGrace = false, 
       refreshCachedCatalogs({ deferMs: 1200 });
       void recoverQuestionReceipts();
       // 若并发探测退役了 current.onopen 的读取，接管后仍须核对挂起写回执并按游标/退役态补读全量与侧边面板。
-      if (typeof allReceipts === "function" && typeof resolvePending === "function") {
-        for (const record of allReceipts()) void resolvePending(record);
-      }
+      for (const record of allReceipts()) void resolvePending(record);
       const retiredReads = typeof foregroundReadsRetired === "boolean" && foregroundReadsRetired;
       const needsRefresh = wasHardDisconnected
         || request.forceRefresh
         || !preserveGrace
         || retiredReads
         || stream?.hasContinuousCursor !== true
-        || (typeof selectedThreadReadIncomplete === "function" && selectedThreadReadIncomplete());
+        || (selectedThreadReadIncomplete());
       if (needsRefresh) {
-        if (typeof setForegroundReadsRetired === "function") setForegroundReadsRetired(false);
+        setForegroundReadsRetired(false);
         if (retiredReads) {
-          if (typeof notifySidePanesVisibilityChanged === "function") notifySidePanesVisibilityChanged(true);
+          notifySidePanesVisibilityChanged(true);
           const selectedId = readMainSessionState().selectedId;
-          if (selectedId && typeof reloadScheduledMessages === "function") {
+          if (selectedId) {
             void reloadScheduledMessages(selectedId, { onlyIfNeeded: false });
           }
         }

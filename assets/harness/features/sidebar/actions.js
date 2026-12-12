@@ -291,7 +291,7 @@ export async function changeSidebar(payload) {
   const deviceId = session.device.id;
   const focus = $("#sidebar-content").contains(document.activeElement) ? document.activeElement : null;
   const focusedThread = focus?.closest(".thread-row")?.dataset.threadId;
-  if (session.readOnly || !(typeof anyBackendConnected === "function" ? anyBackendConnected() : getConnected())) return;
+  if (session.readOnly || !(anyBackendConnected())) return;
   sidebarBusy = true; renderSidebar();
   try { await mutate(payload.threadId ? "pinThread" : "pinProject", payload); await loadSidebar(null, { fresh: true }); }
   catch (error) {
@@ -340,17 +340,12 @@ function resolveWorkspaceFileMenuMeta(preview, context) {
   const ownerThread = resolveThreadItem();
   const ownerProject = resolveProjectItem();
   const baseDirs = [root, ownerThread?.cwd, ownerProject?.cwd].filter(Boolean);
-  const { fullPath, relativePath } = typeof resolveFileCopyPaths === "function"
-    ? resolveFileCopyPaths(target.path, {
+  const { fullPath, relativePath } = resolveFileCopyPaths(target.path, {
       baseDirs,
       workspaceRelative: true,
       repository: target.kind === "change" ? target.repository || "" : "",
       repositoryRoot
-    })
-    : {
-      fullPath: target.kind === "change" && target.repository ? `${target.repository}/${target.path}` : target.path,
-      relativePath: target.kind === "change" && target.repository ? `${target.repository}/${target.path}` : target.path
-    };
+    });
   // 变更项在嵌套子仓库或会话位于 Git 子目录时，将拼好项目/仓库根的完整路径交给后端接口，避免相对 cwd 误定位。
   const servicePath = fullPath || relativePath || target.path;
   const probePath = target.kind === "change" ? target.path : servicePath;
@@ -382,7 +377,7 @@ export function prefetchWorkspaceFileContextMenu(preview, context) {
   if (!session || !context || context.deviceId !== session.device.id
       || context.cacheScope !== privateInputScope(session)) return null;
   const meta = resolveWorkspaceFileMenuMeta(preview, context);
-  if (!meta?.probe || typeof prefetchFileMenuCapabilities !== "function") return null;
+  if (!meta?.probe) return null;
   return prefetchFileMenuCapabilities(meta.probe);
 }
 
@@ -402,12 +397,10 @@ export function openWorkspaceFileContextMenu(event, preview, context) {
 
   const isDirectory = target.kind === "directory";
   const showIndependentWindow = !isDirectory && independentWindowAvailable("openPreview");
-  const opening = typeof fileOpenInMenu === "function"
-    ? fileOpenInMenu(servicePath, {
+  const opening = fileOpenInMenu(servicePath, {
       getItem: () => owns() && target.threadId ? resolveThreadItem() : null,
       getProject: () => owns() && !target.threadId && target.projectId ? resolveProjectItem() : null
-    })
-    : null;
+    });
   const canOpenBrowser = !isDirectory && (!isAndroidContainer() || !!target.threadId);
 
   // 按方案 B 统一右键菜单规范配置 112px（COMPACT_CONTEXT_MENU_MIN_WIDTH）紧凑自适应宽度，避免整行触发器拉宽菜单；
@@ -416,8 +409,7 @@ export function openWorkspaceFileContextMenu(event, preview, context) {
   trigger.popupClassName = "workspace-file-context-popup local-file-reference-popup thread-row-popup";
   trigger.popupWidth = 112;
   trigger.popupAutoWidth = true;
-  const buildOptions = capabilities => (typeof buildFileContextMenuOptions === "function"
-    ? buildFileContextMenuOptions({
+  const buildOptions = capabilities => (buildFileContextMenuOptions({
       valid: owns(),
       path: target.path,
       kind: target.kind,
@@ -435,20 +427,20 @@ export function openWorkspaceFileContextMenu(event, preview, context) {
       },
       canOpenBrowser,
       onOpenBrowser: () => {
-        if (!owns() || !canOpenBrowser || typeof openLocalFileInBrowser !== "function") return;
+        if (!owns() || !canOpenBrowser) return;
         // Android 内置浏览器直接走 /api/workspace/view/<threadId>/<path>；文件树与变更列表的 relativePath 已相对工作区根，
         // 避免 WSL 下拼接 //wsl.localhost/... 产生前导 %2F%2F。
         const browserPath = isAndroidContainer() ? (relativePath || target.path) : servicePath;
         void openLocalFileInBrowser(browserPath, target.threadId || null, target.projectId || null);
       },
       opening,
-      canQuoteFile: Boolean(relativePath && typeof resolveTargetWritablePane === "function"
+      canQuoteFile: Boolean(relativePath
         && (() => {
           const targetPane = resolveTargetWritablePane(trigger, { sourceThreadId: target.threadId || "" });
           return Boolean(targetPane?.composer?.canInsertFileMention?.() ?? targetPane?.composer?.insertFileMention);
         })()),
       onQuoteFile: (relPath, info) => {
-        if (!owns() || typeof resolveTargetWritablePane !== "function") return;
+        if (!owns()) return;
         const targetPane = resolveTargetWritablePane(trigger, { sourceThreadId: target.threadId || "" });
         if (!targetPane?.composer?.insertFileMention) return;
         const inMobileFullScreen = Boolean(
@@ -478,36 +470,15 @@ export function openWorkspaceFileContextMenu(event, preview, context) {
       },
       fullPath,
       relativePath,
-      onCopyFullPath: value => { if (owns() && typeof copyText === "function") void copyText(value); },
-      onCopyRelativePath: value => { if (owns() && typeof copyText === "function") void copyText(value); }
-    })
-    : [
-      ...(!isDirectory ? [
-        { value: "openFile", label: "打开文件", icon: "folder", disabled: typeof openItem !== "function",
-          action: () => { if (owns()) openItem?.(); } },
-        ...(showIndependentWindow ? [{ value: "openPreviewWindow", label: "独立窗口打开", icon: "window", action: () => {
-          if (!independentWindowAvailable("openPreview") || !owns()) return;
-          openWorkspacePreviewWindow(target, session, message => notice(message, true));
-        } }] : []),
-        { value: "openBrowser", label: "浏览器打开", icon: "globe", disabled: !canOpenBrowser,
-          action: () => { if (owns() && typeof openLocalFileInBrowser === "function") void openLocalFileInBrowser(servicePath, target.threadId || null, target.projectId || null); } }
-      ] : []),
-      { value: "copyPath", label: "复制路径", icon: "copy", separatorBefore: !isDirectory, disabled: !fullPath,
-        action: () => { if (owns() && typeof copyText === "function") void copyText(fullPath); } },
-      { value: "copyRelativePath", label: "复制相对路径", icon: "copy", disabled: !relativePath,
-        action: () => { if (owns() && typeof copyText === "function") void copyText(relativePath); } }
-    ]);
+      onCopyFullPath: value => { if (owns()) void copyText(value); },
+      onCopyRelativePath: value => { if (owns()) void copyText(value); }
+    }));
   const hasPoint = Number.isFinite(event.clientX) && Number.isFinite(event.clientY)
     && event.clientX >= 0 && event.clientY >= 0 && (event.clientX > 0 || event.clientY > 0);
   const touchOrPen = (event.pointerType === "touch" || event.pointerType === "pen") && hasPoint;
   const keyboardTrigger = !touchOrPen && (event.button === -1 || event.pointerType === "" || event.pointerId === -1 || !hasPoint);
   const position = keyboardTrigger ? null : { x: event.clientX, y: event.clientY };
-  if (typeof openPopupWithFileCapabilities === "function") {
-    openPopupWithFileCapabilities({ trigger, position, owns, buildOptions, probe });
-  } else {
-    trigger.menuOptions = buildOptions(null);
-    openPopup(trigger, { position });
-  }
+  openPopupWithFileCapabilities({ trigger, position, owns, buildOptions, probe });
 }
 openWorkspaceFileContextMenu.prefetch = prefetchWorkspaceFileContextMenu;
 function independentWindowAvailable(method) {
@@ -529,7 +500,7 @@ export function openIndependentThreadWindow(item) {
   }
 }
 export function renameSidebarThread(item) {
-  if (!session || session.readOnly || !(typeof anyBackendConnected === "function" ? anyBackendConnected() : getConnected()) || sidebarBusy || !item?.id
+  if (!session || session.readOnly || !(anyBackendConnected()) || sidebarBusy || !item?.id
       || threadDeletionLocked(item.id) || threadDeleted(item.id) || $("#rename-thread-dialog")) return;
   closePopup(); closeComposerMenus();
   const scope = privateInputScope(session), generation = recoveryGeneration;
@@ -580,7 +551,7 @@ export function renameSidebarThread(item) {
     // 用户确认可主动跳过累计门槛，并可显式解除手动保护；普通“重新生成”不自动解除手动保护。
     const automatic = element("div", "thread-rename-automatic");
     const runNaming = async mode => {
-      if (saving || !currentAuthorization() || !(typeof anyBackendConnected === "function" ? anyBackendConnected() : getConnected()) || session.readOnly
+      if (saving || !currentAuthorization() || !(anyBackendConnected()) || session.readOnly
           || threadDeletionLocked(item.id) || threadDeleted(item.id)) return;
       saving = true; error.hidden = true; form.setAttribute("aria-busy", "true");
       for (const control of [input, save, cancel, closeButton, ...automaticButtons]) control.disabled = true;
@@ -613,7 +584,7 @@ export function renameSidebarThread(item) {
     if (!title || title.length > 200) {
       input.setAttribute("aria-invalid", "true"); showError("会话名称需为 1–200 个字符。"); input.focus(); return;
     }
-    if (!currentAuthorization() || session.readOnly || !(typeof anyBackendConnected === "function" ? anyBackendConnected() : getConnected()) || threadDeletionLocked(item.id) || threadDeleted(item.id)) {
+    if (!currentAuthorization() || session.readOnly || !(anyBackendConnected()) || threadDeletionLocked(item.id) || threadDeleted(item.id)) {
       showError("当前无法修改此会话名称，请检查连接和授权后重试。"); return;
     }
     if (title === item.title) { modal.close("unchanged"); return; }

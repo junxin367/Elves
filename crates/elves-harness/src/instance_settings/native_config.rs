@@ -801,7 +801,7 @@ pub(super) async fn settings_capabilities(
     let mut capabilities = json!({});
     let mut native_features = json!({});
     let mut capability_error = String::new();
-    if matches!(section, "general" | "models")
+    if section == "general"
         && let Some(config) = &target.claude_config
     {
         // 先确认 `--help` 包含 `--settings` 与 `doctor` 后再执行 `claude_option_capabilities`，
@@ -829,10 +829,7 @@ pub(super) async fn settings_capabilities(
             }
         }
     }
-    if target.backend == "codex"
-        && instance == "codex:local"
-        && ["general", "models"].contains(&section)
-    {
+    if target.backend == "codex" && instance == "codex:local" && section == "general" {
         match state
             .controller
             .engines

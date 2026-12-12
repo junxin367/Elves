@@ -86,11 +86,11 @@ export function validInlineQuoteSelection(value) {
   return value.every(entry => Boolean(normalizeInlineQuoteEntry(entry)));
 }
 export function snapshotDraft() {
-  const composer = typeof getMainPaneComposer === "function" ? getMainPaneComposer() : null;
+  const composer = getMainPaneComposer();
   if (composer && typeof composer.draftSnapshot === "function") return composer.draftSnapshot();
   syncSelectedSkillsFromPrompt();
   const promptEl = getMainPaneRef("prompt");
-  const att = typeof getMainPaneAttachments === "function" ? getMainPaneAttachments() : null;
+  const att = getMainPaneAttachments();
   const composerState = readMainComposerState();
   const text = promptEl?.value || "";
   const skills = composerState.selectedSkills.map(skill => ({ ...skill }));
@@ -317,8 +317,7 @@ export function rememberDraft() {
   // 欢迎页/只读初始页没有激活的草稿，空编辑器不能覆盖已恢复的 $new 草稿；
   // 刚永久删除/关闭的会话在异步 history.back() popstate 离开前也不得将 DOM 残留草稿回写复活。
   if (!mainState.selectedId && !mainState.creating) return;
-  if (!mainState.creating && mainState.selectedId
-      && typeof threadDeleted === "function" && threadDeleted(mainState.selectedId)) return;
+  if (!mainState.creating && mainState.selectedId && threadDeleted(mainState.selectedId)) return;
   if (editingQueuedMessage?.threadId === mainState.selectedId) { rememberQueuedMessageEdit(); return; }
   const key = draftKey(), draft = snapshotDraft(), previous = storedDraft(key);
   const orderKey = item => (Number.isSafeInteger(item?._order) && item._order >= 0 ? item._order : null);
@@ -338,9 +337,7 @@ export function rememberDraft() {
       || JSON.stringify(image.staged || null) !== JSON.stringify(previous.attachments[index]?.staged || null)
       || JSON.stringify(image.files || []) !== JSON.stringify(previous.attachments[index]?.files || [])
       || JSON.stringify(image.directories || []) !== JSON.stringify(previous.attachments[index]?.directories || []))
-    || !(typeof sameQuotesList === "function"
-      ? sameQuotesList(draft.quotes, previous.quotes)
-      : JSON.stringify(draft.quotes || []) === JSON.stringify(previous.quotes || []))
+    || !(sameQuotesList(draft.quotes, previous.quotes))
     || (draft.goalMode || null) !== (previous.goalMode || null)
     || (draft.scheduledAtMs || null) !== (previous.scheduledAtMs || null)
     || JSON.stringify(draft.scheduledMessage || null) !== JSON.stringify(previous.scheduledMessage || null)
@@ -373,8 +370,7 @@ export function persistQueuedEditDraft(edit, remove = false) {
       job.again = false;
       if (generation !== recoveryGeneration || scope !== recoveryScope) return;
       // 普通草稿和队列编辑使用不同记录；编辑文字时不能覆盖其他窗口后来保存的普通输入。
-      const strip = edit => typeof sanitizeQueuedEdit === "function" ? sanitizeQueuedEdit(edit)
-        : (({ hydrating, completing, ...rest }) => ({ ...rest, message: { ...edit.message }, backup: { ...edit.backup } }))(edit);
+      const strip = edit => sanitizeQueuedEdit(edit);
       const value = { ...strip(job.edit), recoveryScope: scope };
       if (job.remove) await recoveryStore.remove(scope, "queue-edit", edit.editId);
       else await recoveryStore.put(scope, [{ kind: "queue-edit", id: edit.editId, value }]);
@@ -392,8 +388,7 @@ export function persistQueuedEditDraft(edit, remove = false) {
 }
 export function persistQueuedEdits(required = false, threadIdOverride = null) {
   try {
-    const strip = edit => typeof sanitizeQueuedEdit === "function" ? sanitizeQueuedEdit(edit)
-      : (({ hydrating, completing, ...rest }) => rest)(edit);
+    const strip = edit => sanitizeQueuedEdit(edit);
     if (queuedEdits.size) sessionStorage.setItem("elves-queue-edits",
       JSON.stringify([...queuedEdits.values()].map(strip)));
     else sessionStorage.removeItem("elves-queue-edits");
@@ -423,7 +418,7 @@ export function rememberQueuedMessageEdit(required = false, pane = null) {
     : (readMainComposerState().selectedInlineQuotes || []);
   const att = isSidePane
     ? pane.composer?.attachments
-    : (typeof getMainPaneAttachments === "function" ? getMainPaneAttachments() : null);
+    : (getMainPaneAttachments());
   const quotes = isSidePane
     ? (pane.composer?.state?.quotedReferences || [])
     : (readMainComposerState().quotedReferences || []);
@@ -444,15 +439,11 @@ export function matchingDraft(draft, payload) {
     .filter(skill => {
       if (!skill || (skill.path !== undefined && !String(skill.path).trim())) return false;
       const path = String(skill.path || "").trim();
-      const cmdSkill = typeof isCommandSkillPath === "function"
-        ? isCommandSkillPath(path)
-        : /^(?:claude-skill|antigravity-skill):[\p{L}\p{N}\p{M}_.:-]{1,256}$/u.test(path);
+      const cmdSkill = isCommandSkillPath(path);
       return !cmdSkill && !["claude", "antigravity"].includes(skill.backend);
     });
   // 比对草稿与已提交载荷的引用时剔除随机生成的 `id`，防止回执核对因无意义临时 ID 漂移而误判为新改稿。
-  const serializeQuotes = list => (typeof serializeQuotesPayload === "function"
-    ? serializeQuotesPayload(list || [])
-    : (Array.isArray(list) ? list : [])
+  const serializeQuotes = list => (serializeQuotesPayload(list || [])
   ).map(entry => {
     if (!entry || typeof entry !== "object") return entry;
     const { id: _ignoreId, ...rest } = entry;

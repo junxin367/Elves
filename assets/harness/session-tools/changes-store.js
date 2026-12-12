@@ -256,7 +256,7 @@ export function createChangesStore({
       const wsAction = ["/api/workspace/changes", "/api/workspace/change"].includes(path)
         ? path.slice("/api/".length) : null;
       // 变更列表与差异读取（默认走 requestRemote 或经 shell.js 显式标记 readOverWs 时）优先复用 /api/events/ws 快车道，避免与聊天及媒体争抢 HTTP/1.1 连接池。
-      if (wsAction && (transport === requestRemote || transport?.readOverWs === true) && typeof requestReadOverWs === "function") {
+      if (wsAction && (transport === requestRemote || transport?.readOverWs === true)) {
         try {
           const rpc = await requestReadOverWs(wsAction, body, controller.signal);
           ensureCurrent();
@@ -288,7 +288,7 @@ export function createChangesStore({
       }
       // WS 断连或返回 null 回落 HTTP 前再次核对当前授权归属，防止切换授权瞬间沿旧上下文发起 HTTP 请求。
       ensureCurrent();
-      const httpMeasurements = wsFallbackOrigin && typeof measurementsExcludingOrigin === "function"
+      const httpMeasurements = wsFallbackOrigin
         ? measurementsExcludingOrigin(wsFallbackOrigin) : undefined;
       return await transport(path, {
         method: "POST", credentials: "same-origin", redirect: "error",

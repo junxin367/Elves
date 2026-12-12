@@ -127,7 +127,7 @@ async fn agy_elicitation_accept_emits_question_answers_and_dedups_on_tool_comple
     );
 
     // 重建服务读盘验证：确认答复气泡已实际落盘到 antigravity-session-turns/{id}.json，重启不丢失。
-    let reloaded = Antigravity::new(dir.path()).unwrap();
+    let reloaded = Antigravity::open_for_test(dir.path()).unwrap();
     let disk_conv = reloaded.conversation("antigravity-audit").await.unwrap();
     assert!(
         disk_conv.turns[0]["items"]

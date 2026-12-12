@@ -150,11 +150,7 @@ function canIncludeUnpersistedTailTurn({
 }
 
 function callReadTurnsAround(threadId, params = {}, opts = {}) {
-  if (typeof conversationApi.readTurnsAround === "function") {
-    return conversationApi.readTurnsAround(threadId, params, opts);
-  }
-  const { signal = null, ...apiOpts } = opts && typeof opts === "object" ? opts : {};
-  return conversationApi.api("/api/read/turnsAround", { threadId, ...params }, null, signal, apiOpts);
+  return conversationApi.readTurnsAround(threadId, params, opts);
 }
 function unpackTurnsAround(result) {
   return historyMod.unpackTurnsAroundResult(result);
@@ -358,7 +354,6 @@ export function createSessionDataController({
 
   function isPaneOnline() {
     if (paneMode === "main") return getConnected();
-    if (typeof backendConnected !== "function") return getConnected();
     const threadId = activeThreadId();
     return backendConnected(state.thread || (threadId ? { id: threadId } : null));
   }
@@ -1579,9 +1574,7 @@ export function createSessionDataController({
             state.turnFieldVersions.set(`${liveTurnId}:${field}`, ensureElevatedVersion());
           }
         }
-        const merged = typeof historyMod.mergeHistoryTurn === "function"
-          ? historyMod.mergeHistoryTurn(aroundSnapshot, readVersion, { state })
-          : entry.turn;
+        const merged = historyMod.mergeHistoryTurn(aroundSnapshot, readVersion, { state });
         const withSeq = Number.isInteger(aroundSnapshot?.turnSeq) && aroundSnapshot.turnSeq >= 0
           && merged?.turnSeq !== aroundSnapshot.turnSeq
           ? { ...merged, turnSeq: aroundSnapshot.turnSeq }
@@ -1671,8 +1664,6 @@ export function createSessionDataController({
       if (!Array.isArray(result?.data)) throw new Error("会话历史返回格式无效");
       if (itemsTurnId && (result.scope !== "items" || result.turnId !== itemsTurnId)) throw new Error("会话消息分页归属无效");
       if (!state.historyInitialized && latestPage && result.data.length > 0
-          && typeof isMarkdownRendererReady === "function"
-          && typeof waitForMarkdownRenderer === "function"
           && !isMarkdownRendererReady()) {
         // 本机回环等极快首屏场景下，历史页可能早于并行预热中的 Markdown 渲染器返回；
         // 最多等待 80ms 汇合以实现首帧直接输出正式排版，超时则降级纯文本且立即重检代次/取消态。

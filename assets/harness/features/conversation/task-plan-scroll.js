@@ -47,7 +47,7 @@ export function mountTaskPlanScroll(messages, { getScope = () => "", onConversat
             totalDelta: delta,
             after: actualAfter
           });
-        } else if (typeof syncTrackedUserScroll === "function") {
+        } else {
           // 任务清单内部滚轮/触摸推进后以实际落位 actualAfter 原子化同步 WeakMap 滚动状态。
           syncTrackedUserScroll(node, delta, actualAfter, limit(node), { reengageThresholdPx: 4 });
         }
@@ -55,7 +55,7 @@ export function mountTaskPlanScroll(messages, { getScope = () => "", onConversat
     } else if (node === messages && delta > 0) {
       // 任务清单与外层会话均已到达底部时，将剩余向下位移交由外层同步展开折叠输入区并尝试恢复贴底跟随。
       onConversationScroll(0, { atBottomDown: true, remaining: delta, totalDelta: delta, after: actual });
-    } else if (node !== messages && delta > 0 && typeof syncTrackedUserScroll === "function") {
+    } else if (node !== messages && delta > 0) {
       syncTrackedUserScroll(node, delta, actual, limit(node), { reengageThresholdPx: 4 });
     }
     return used;

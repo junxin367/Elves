@@ -54,7 +54,7 @@ function selectedOpenInThread(id) {
   if (readMainSessionState().thread?.id === id) return readMainSessionState().thread;
   // 用户要求切换会话时 Open in 不得先隐藏再显示：selection.js 切会话初期会先置空 thread 再异步请求 /api/read/thread，
   // 此时复用侧栏摘要与线程展示缓存保留当前会话元数据，避免按钮闪隐；无可用元数据或确认只读/子代理时再隐藏。
-  const cached = typeof currentThreadDisplay === "function" ? currentThreadDisplay() : null;
+  const cached = currentThreadDisplay();
   const cachedItem = cached?.id === id ? cached : null;
   const list = getSidebar() ? [
     ...(getSidebar().recent || []), ...(getSidebar().pinnedThreads || []),

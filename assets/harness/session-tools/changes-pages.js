@@ -385,9 +385,8 @@ export function mountSessionToolPages({
       && (panel?.contains?.(trigger) === true || detailPanel?.contains?.(trigger) === true);
     const pendingTrigger = typeof pendingPopup !== "undefined" ? pendingPopup?.trigger : null;
     const pendingOwned = isOwned(pendingTrigger);
-    if (pendingOwned && typeof cancelPendingPopup === "function") cancelPendingPopup();
-    if (typeof activePopup !== "undefined" && isOwned(activePopup?.trigger)
-        && typeof closePopup === "function") {
+    if (pendingOwned) cancelPendingPopup();
+    if (typeof activePopup !== "undefined" && isOwned(activePopup?.trigger)) {
       closePopup(false, pendingOwned || !pendingTrigger ? undefined : { exceptTrigger: pendingTrigger });
     }
   }
@@ -539,7 +538,7 @@ export function mountSessionToolPages({
       if (typeof activePopup !== "undefined" && activePopup) return;
       // OPT-011：划词浮动条、移动端选区条或活跃引用预览浮层打开时，礼让全局 Esc 仲裁先关闭浮层，不直接退出变更全屏页（均排除 120ms .is-closing 淡出态防吞键）。
       if (document.querySelector(".quote-preview-popover:not(.is-closing), .quote-selection-toolbar:not([hidden]):not(.is-closing), .quote-mobile-bar:not([hidden])")) return;
-      if (typeof cancelPendingPopup === "function" && cancelPendingPopup()) {
+      if (cancelPendingPopup()) {
         event.preventDefault(); event.stopImmediatePropagation(); return;
       }
       event.preventDefault(); event.stopImmediatePropagation(); requestBack();

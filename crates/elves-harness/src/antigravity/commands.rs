@@ -4,7 +4,7 @@
 //! 严格保持 `lifecycle_gate -> deletions.serial -> thread_lock -> discover:<inst_id> -> saved -> requests/runtimes` 锁序。
 
 use super::*;
-use crate::action::{CommandAction, HarnessAction, QueueAction};
+use elves_protocol_types::action::{CommandAction, HarnessAction, QueueAction};
 
 /// `Antigravity::command` 进入主分发后的单会话执行上下文。
 /// 锁获取顺序为 `lifecycle_gate -> deletions.serial -> thread_lock`；

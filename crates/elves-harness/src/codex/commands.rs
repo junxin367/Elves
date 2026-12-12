@@ -338,7 +338,7 @@ impl CodexHarness {
         authorization: &HarnessAuthorization,
     ) -> anyhow::Result<Value> {
         self.command_inner(
-            crate::action::HarnessAction::parse(action).as_command(),
+            elves_protocol_types::action::HarnessAction::parse(action).as_command(),
             action,
             payload,
             authorization,
@@ -348,12 +348,12 @@ impl CodexHarness {
 
     async fn command_inner(
         &self,
-        action_kind: Option<crate::action::CommandAction>,
+        action_kind: Option<elves_protocol_types::action::CommandAction>,
         raw_action: &str,
         payload: Value,
         authorization: &HarnessAuthorization,
     ) -> anyhow::Result<Value> {
-        use crate::action::CommandAction;
+        use elves_protocol_types::action::CommandAction;
 
         if action_kind == Some(CommandAction::DeleteThread) {
             return self

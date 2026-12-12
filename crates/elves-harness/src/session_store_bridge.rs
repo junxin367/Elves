@@ -462,7 +462,7 @@ impl SessionStoreBridge {
         .await
     }
 
-    /// 【向后兼容桥接（计划保留至 `v0.3.0` 或正式发版满 90 天后评估移除；已在 `docs/待跟进/架构优化方向索引.md` 登记清理项）】
+    /// 【向后兼容桥接（计划退役：v0.4.0 或 2027-06-30 前评估移除旧文件导入路径；已在 `docs/待跟进/架构优化方向索引.md` 登记清理项）】
     ///
     /// 将旧版 `{id}.json` 整会话 JSON 以单事务惰性导入 4 张规范化表，供老用户升级后平滑迁移历史。
     #[allow(dead_code)]
@@ -753,7 +753,7 @@ impl SessionStoreBridge {
 
     /// 为指定会话分配单调递增的内容镜像代次（按 `session_id` 独立隔离且跨重启不回退，纯内存 O(1)）。
     ///
-    /// 【向后兼容双写镜像（计划保留至 `v0.3.0` 或正式发版满 90 天后评估切换为主存储并移除旧 `{id}.json` 兼容读；
+    /// 【SQLite 同步镜像/主写（旧 `{id}.json` 只读惰性导入计划退役：v0.4.0 或 2027-06-30 前；
     /// 已登记于 `docs/待跟进/架构优化方向索引.md`）】
     pub(crate) fn next_mirror_generation(&self, session_id: &str) -> u64 {
         let mut guard = self
@@ -897,7 +897,7 @@ impl SessionStoreBridge {
             .cloned()
     }
 
-    /// 【向后兼容双写镜像（计划保留至 `v0.3.0` 或正式发版满 90 天后评估切换为主存储并移除旧 `{id}.json` 兼容读；
+    /// 【SQLite 同步镜像/主写（旧 `{id}.json` 只读惰性导入计划退役：v0.4.0 或 2027-06-30 前；
     /// 已登记于 `docs/待跟进/架构优化方向索引.md`）】
     ///
     /// 在 `spawn_blocking` 内前置核对内容代次、构造载荷，并在 SQLite 写锁内再次原子核对
@@ -1064,7 +1064,7 @@ impl SessionStoreBridge {
         .map_err(|err| anyhow::anyhow!("会话存储增量镜像阻塞任务异常结束：{err}"))?
     }
 
-    /// 【向后兼容双写镜像（计划保留至 `v0.3.0` 或正式发版满 90 天后评估切换为主存储并移除旧 `{id}.json` 兼容读；
+    /// 【SQLite 同步镜像/主写（旧 `{id}.json` 只读惰性导入计划退役：v0.4.0 或 2027-06-30 前；
     /// 已登记于 `docs/待跟进/架构优化方向索引.md`）】
     ///
     /// 在 SQLite 写锁内核对 `content_generation[session_id] == generation`：
@@ -1114,7 +1114,7 @@ impl SessionStoreBridge {
         .map_err(|err| anyhow::anyhow!("会话存储元数据镜像阻塞任务异常结束：{err}"))?
     }
 
-    /// 【向后兼容双写镜像（计划保留至 `v0.3.0` 或正式发版满 90 天后评估切换为主存储并移除旧 `{id}.json` 兼容读；
+    /// 【SQLite 同步镜像/主写（旧 `{id}.json` 只读惰性导入计划退役：v0.4.0 或 2027-06-30 前；
     /// 已登记于 `docs/待跟进/架构优化方向索引.md`）】
     ///
     /// 在 SQLite 写锁内核对 `content_generation[session_id] == generation` 后级联删除全部 4 张表，
@@ -1154,7 +1154,7 @@ impl SessionStoreBridge {
         .map_err(|err| anyhow::anyhow!("会话存储删除镜像阻塞任务异常结束：{err}"))?
     }
 
-    /// 【向后兼容惰性导入（计划保留至 `v0.3.0` 或正式发版满 90 天后评估切换为主存储并移除旧 `{id}.json` 兼容读；
+    /// 【向后兼容惰性导入（计划退役：v0.4.0 或 2027-06-30 前评估移除旧 `{id}.json` 兼容读；
     /// 已登记于 `docs/待跟进/架构优化方向索引.md`）】
     ///
     /// 供首次访问只读端点的老会话执行幂等按需导入：在 SQLite 写锁内同时核对
@@ -1197,7 +1197,7 @@ impl SessionStoreBridge {
         .map_err(|err| anyhow::anyhow!("会话存储惰性导入阻塞任务异常结束：{err}"))?
     }
 
-    /// 【向后兼容双写镜像（计划保留至 `v0.3.0` 或正式发版满 90 天后评估切换为主存储并移除旧 `{id}.json` 兼容读；
+    /// 【SQLite 同步镜像/主写（旧 `{id}.json` 只读惰性导入计划退役：v0.4.0 或 2027-06-30 前；
     /// 已登记于 `docs/待跟进/架构优化方向索引.md`）】
     ///
     /// 非阻塞调度会话快照镜像写入：进入按 `session_id` 合流覆盖队列并由唯一单写者后台消费，
@@ -1212,7 +1212,7 @@ impl SessionStoreBridge {
         self.schedule_mirror_snapshot_lazy(generation, meta, move || Some(legacy_payload));
     }
 
-    /// 【向后兼容双写镜像（计划保留至 `v0.3.0` 或正式发版满 90 天后评估切换为主存储并移除旧 `{id}.json` 兼容读；
+    /// 【SQLite 同步镜像/主写（旧 `{id}.json` 只读惰性导入计划退役：v0.4.0 或 2027-06-30 前；
     /// 已登记于 `docs/待跟进/架构优化方向索引.md`）】
     ///
     /// 延迟组装载荷的非阻塞合流覆盖镜像调度：
@@ -1399,7 +1399,7 @@ impl SessionStoreBridge {
         );
     }
 
-    /// 【向后兼容双写镜像（计划保留至 `v0.3.0` 或正式发版满 90 天后评估切换为主存储并移除旧 `{id}.json` 兼容读；
+    /// 【SQLite 同步镜像/主写（旧 `{id}.json` 只读惰性导入计划退役：v0.4.0 或 2027-06-30 前；
     /// 已登记于 `docs/待跟进/架构优化方向索引.md`）】
     ///
     /// 非阻塞调度会话级联删除镜像：进入合流覆盖队列后立刻淘汰同会话待执行的旧快照并释放其 `Arc`，
@@ -3220,9 +3220,9 @@ mod tests {
         )
         .unwrap();
 
-        let claude = crate::claude::Claude::new(dir.path()).unwrap();
         let bridge = Arc::new(SessionStoreBridge::open_in_dir(dir.path()).unwrap());
-        claude.attach_session_store(Arc::clone(&bridge));
+        let claude =
+            crate::claude::Claude::new_with_session_store(dir.path(), Arc::clone(&bridge)).unwrap();
 
         assert_eq!(claude.test_is_turns_loaded(&shared_id), Some(true));
         assert_eq!(
@@ -4147,8 +4147,8 @@ mod tests {
             .unwrap();
         }
 
-        let claude = crate::claude::Claude::new(dir.path()).unwrap();
-        claude.attach_session_store(bridge.clone());
+        let claude =
+            crate::claude::Claude::new_with_session_store(dir.path(), bridge.clone()).unwrap();
 
         // 首次修改并保存：触发首次建库对齐全部 12 轮。
         claude

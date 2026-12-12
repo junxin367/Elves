@@ -95,8 +95,7 @@ function sharedStream() {
   };
   // PC / WebView2 / 侧边 iframe 在 SharedWorker 模式下通过 MessagePort 复用单一 /api/events/ws 承载只读查询，
   // 断连、离线（含离线防抖期）或回落直连时立即撤销桥接并把在途请求平滑回落 HTTP。
-  const unregisterRpcBridge = typeof setReadOverWsBridge === "function"
-    ? setReadOverWsBridge((action, payload, signal) => {
+  const unregisterRpcBridge = setReadOverWsBridge((action, payload, signal) => {
       if (closed || fallback || !online || offlineTimer != null || !workerRpcSupported || readyState !== READY_STATE.OPEN) {
         return Promise.resolve(null);
       }
@@ -134,8 +133,7 @@ function sharedStream() {
           fail(error);
         }
       });
-    })
-    : () => {};
+    });
   const requestId = newDiagnosticRequestId("worker");
   const diagnostic = (name, fields = {}) => recordDiagnostic(name, {
     requestId, readyState, visible: !document.hidden, online: navigator.onLine !== false, ...fields

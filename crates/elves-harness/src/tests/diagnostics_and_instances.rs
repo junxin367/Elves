@@ -882,7 +882,7 @@ async fn claude_wsl_api_end_to_end() {
 
     // 关闭本后端启动的进程，重新加载持久记录；下一轮必须由 Claude --resume 恢复上下文。
     controller.engines.claude().release().await;
-    let restored = claude::Claude::new(directory.path()).unwrap();
+    let restored = claude::Claude::open_for_test(directory.path()).unwrap();
     let sent = restored
         .command(
             "send",

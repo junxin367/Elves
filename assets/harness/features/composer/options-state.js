@@ -16,7 +16,7 @@ export function rememberPermissionSelection(id, mode, revision = 0, pane = null)
   permissionSelections.set(id, { scope, mode, revision });
   const targetPanes = pane
     ? [pane]
-    : (typeof getConversationPanesForThread === "function" ? getConversationPanesForThread(id, { includeMain: true }) : []);
+    : (getConversationPanesForThread(id, { includeMain: true }));
   for (let i = 0; i < targetPanes.length; i++) {
     targetPanes[i].applyPermissionMode?.(mode, revision, { threadId: id, broadcast: targetPanes.length === 1 });
   }
@@ -31,17 +31,17 @@ export function rememberInstancePermissionCatalog(id, value) {
 export let modelsRetryAt = 0;
 export function setModelsRetryAt(value) { return modelsRetryAt = value; }
 export function setSelectedModel(value) {
-  const st = typeof getMainPaneComposer === "function" ? getMainPaneComposer()?.state : null;
+  const st = getMainPaneComposer()?.state;
   if (st) st.selectedModel = value;
   return value;
 }
 export function setSelectedEffort(value) {
-  const st = typeof getMainPaneComposer === "function" ? getMainPaneComposer()?.state : null;
+  const st = getMainPaneComposer()?.state;
   if (st) st.selectedEffort = value;
   return value;
 }
 export function setModelChoiceVersion(value) {
-  const st = typeof getMainPaneComposer === "function" ? getMainPaneComposer()?.state : null;
+  const st = getMainPaneComposer()?.state;
   if (st) st.modelChoiceVersion = value;
   return value;
 }

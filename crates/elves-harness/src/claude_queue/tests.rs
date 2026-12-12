@@ -688,7 +688,7 @@ async fn manual_compaction_keeps_idle_direct_and_safe_retry() {
                     "queued"
                 }
             );
-            let restored = Claude::new(directory.path()).unwrap();
+            let restored = Claude::open_for_test(directory.path()).unwrap();
             assert_eq!(
                 restored.queue(&c.id).await.unwrap()["queuedMessages"][0]["action"],
                 "compact"
@@ -1081,7 +1081,7 @@ async fn remote_queue_holds_multiple_messages_and_steers_only_selected_message()
         calls.lock().await.is_empty(),
         "执行中排队不能触碰原生输入或模型设置"
     );
-    let restored = Claude::new(directory.path()).unwrap();
+    let restored = Claude::open_for_test(directory.path()).unwrap();
     assert_eq!(
         restored.queue(&c.id).await.unwrap()["queuedMessages"]
             .as_array()
@@ -1524,7 +1524,7 @@ async fn remote_queue_unknown_survives_restart_and_never_becomes_retryable() {
             .await
             .is_err()
     );
-    let restored = Claude::new(directory.path()).unwrap();
+    let restored = Claude::open_for_test(directory.path()).unwrap();
     let message = restored.queue(&c.id).await.unwrap()["queuedMessages"][0].clone();
     assert_eq!(message["submission"]["status"], "outcome-unknown");
     assert_eq!(message["canSendNow"], false);
@@ -1736,7 +1736,7 @@ async fn new_direct_send_rejection_drops_queue_entry_but_preserves_deferred_and_
         let result = service.command("send", &input, &auth).await;
         assert_eq!(input, original, "失败不能改写原文字或图片");
         assert_eq!(calls.lock().await.len(), 1, "每次提交只投递一次");
-        let restored = Claude::new(directory.path()).unwrap();
+        let restored = Claude::open_for_test(directory.path()).unwrap();
         let queue = restored.queue(&c.id).await.unwrap();
         let state = restored.queue_send_state(&input).await.unwrap();
         if matches!(reply, Reply::ControlRejected) {
@@ -2187,7 +2187,7 @@ async fn remote_queue_edit_reorder_delete_and_recovery_preserve_position_and_ima
         .command("beginQueuedEdit", &begin, &auth)
         .await
         .unwrap();
-    let restored = Claude::new(directory.path()).unwrap();
+    let restored = Claude::open_for_test(directory.path()).unwrap();
     // 2026-12-09 重启恢复契约：不再保留旧版服务端 editing 事务，编辑态转为 canceled，
     // 编辑中消息恢复为系统 paused（manual_paused == false）并保留原位顺序与图片附件。
     let restored_edit = restored

@@ -32,34 +32,35 @@ const TURNS_DIRECTORY: &str = "claude-session-turns";
 /// 单个文件的大小上限；主存档与每个正文文件各自计算。
 pub(super) const MAX_FILE_BYTES: usize = 64 * 1024 * 1024;
 
-/// Claude 共享会话正文冷加载器（ARCH-R02 阶段 B）：
-/// 1. 若已挂载 `session_store` 且 SQLite 已导入该会话，直接从 SQLite 读回并解压还原完整原文；
-/// 2. 否则惰性回退读旧 `claude-session-turns/<id>.json`（不删除、不截断旧文件）；
+/// Claude 共享会话正文冷加载器（ARCH-R02 阶段 B / ARCH-R12）：
+/// 1. 优先从必填 `session_store` SQLite 主存储读回并解压还原完整原文；
+/// 2. SQLite 尚未入库时惰性回退只读旧 `claude-session-turns/<id>.json`（不删除、不截断旧文件；计划退役：v0.4.0 或 2027-06-30 前）；
 /// 3. 遇瞬时 IO/SQLite 占锁错误返回 `Err(())` 绝不缓存空结果，防止后续覆盖历史。
 struct ClaudeTurnLoader {
     path: PathBuf,
     conversation_id: String,
-    session_store: Arc<OnceLock<Arc<SessionStoreBridge>>>,
+    session_store: Arc<SessionStoreBridge>,
 }
 
 impl TurnLoader for ClaudeTurnLoader {
     fn load_turns(&self) -> Result<TurnLoadOutcome, ()> {
-        if let Some(bridge) = self.session_store.get() {
-            match bridge.load_session_turns_hydrated_blocking(&self.conversation_id) {
-                Ok(Some(turns)) => {
-                    return Ok(TurnLoadOutcome {
-                        turns,
-                        corrupt: false,
-                    });
-                }
-                Ok(None) => {}
-                Err(failure) => {
-                    report(
-                        "claude.store.sqlite-turns-unreadable",
-                        json!({"conversation": self.conversation_id, "error": failure.to_string()}),
-                    );
-                    return Err(());
-                }
+        match self
+            .session_store
+            .load_session_turns_hydrated_blocking(&self.conversation_id)
+        {
+            Ok(Some(turns)) => {
+                return Ok(TurnLoadOutcome {
+                    turns,
+                    corrupt: false,
+                });
+            }
+            Ok(None) => {}
+            Err(failure) => {
+                report(
+                    "claude.store.sqlite-turns-unreadable",
+                    json!({"conversation": self.conversation_id, "error": failure.to_string()}),
+                );
+                return Err(());
             }
         }
         match std::fs::read(&self.path) {
@@ -183,7 +184,7 @@ impl Turns {
         id: &str,
         path: PathBuf,
         cache: &Arc<BoundedTurnCache>,
-        session_store: &Arc<OnceLock<Arc<SessionStoreBridge>>>,
+        session_store: &Arc<SessionStoreBridge>,
     ) {
         if self.slot.is_none() {
             let loader = Arc::new(ClaudeTurnLoader {
@@ -431,11 +432,6 @@ impl Turns {
         self.try_materialize_staged().map(Arc::clone)
     }
 
-    /// 兼容原切片物化入口（仅用于无 SQLite 挂载时的老同步侧文件落盘）。
-    pub(super) fn try_materialize(&mut self) -> Result<&[Arc<Value>], ()> {
-        self.try_materialize_staged().map(|arc| arc.as_slice())
-    }
-
     pub(super) fn was_corrupt(&self) -> bool {
         self.corrupt_loaded || self.slot.as_ref().is_some_and(|slot| slot.was_corrupt())
     }
@@ -461,19 +457,17 @@ impl Turns {
     }
 
     /// 轻量判断会话是否已有正文内容：已加载看内存；未加载时优先按主键查 SQLite `session_meta.turn_count`（阶段 C 真源），
-    /// 尚未入库时才惰性回退检查旧侧文件长度是否大于空数组 `[]`（2 字节），不读盘解析 JSON。
+    /// 尚未入库时才惰性回退检查旧侧文件长度是否大于空数组 `[]`（2 字节；计划退役：v0.4.0 或 2027-06-30 前），不读盘解析 JSON。
     pub(super) fn has_any_content(
         &self,
         directory: &Path,
         id: &str,
-        session_store: Option<&SessionStoreBridge>,
+        session_store: &SessionStoreBridge,
     ) -> bool {
         if let Some(loaded) = self.loaded_arc() {
             return !loaded.is_empty();
         }
-        if let Some(turn_count) =
-            session_store.and_then(|bridge| bridge.session_turn_count_blocking(id))
-        {
+        if let Some(turn_count) = session_store.session_turn_count_blocking(id) {
             return turn_count > 0;
         }
         turns_path(directory, id)
@@ -808,7 +802,7 @@ impl Conversations {
         &mut self,
         directory: &Path,
         cache: &Arc<BoundedTurnCache>,
-        session_store: &Arc<OnceLock<Arc<SessionStoreBridge>>>,
+        session_store: &Arc<SessionStoreBridge>,
     ) -> anyhow::Result<()> {
         self.rev = 0;
         self.flushed = Some(0);
@@ -860,10 +854,13 @@ impl Conversations {
     }
 
     #[cfg(test)]
-    pub(super) fn load_turns(&mut self, directory: &Path) -> anyhow::Result<()> {
+    pub(super) fn load_turns(
+        &mut self,
+        directory: &Path,
+        session_store: &Arc<SessionStoreBridge>,
+    ) -> anyhow::Result<()> {
         let cache = BoundedTurnCache::with_configured_limit();
-        let store = Arc::new(OnceLock::new());
-        self.load_turns_with_cache(directory, &cache, &store)
+        self.load_turns_with_cache(directory, &cache, session_store)
     }
 }
 
@@ -878,21 +875,15 @@ fn report(event: &str, detail: Value) {
     super::diagnose_event(event, detail);
 }
 
-/// 已序列化、等待写入的一批文件，以及写入成功后需要更新的落盘版本。
-pub(super) struct Prepared {
-    pub(super) files: Vec<(PathBuf, Vec<u8>)>,
-    pub(super) marks: Marks,
-}
-
 pub(super) struct Marks {
     serial: u64,
     main: Option<u64>,
     turns: Vec<(String, u64)>,
 }
 
-/// ARCH-R02 阶段 C（用户拍板 D1 选项 B）SQLite 主写准备结果：
-/// 仅序列化轻量元数据记录（不含正文），正文经单一写入者直写 SQLite WAL，已停止写入旧 `{id}.json`；
-/// 旧 `{id}.json` 仅保留只读惰性导入（计划保留至 `v0.3.0` 或正式发版满 90 天后评估移除，不删除既有用户旧文件）。
+/// ARCH-R02 阶段 C / ARCH-R12 SQLite 主写准备结果：
+/// 仅序列化轻量元数据记录（不含正文），正文经单一写入者直写 SQLite WAL，已彻底移除旧 `{id}.json` 写入路径；
+/// 旧 `{id}.json` 仅保留只读惰性导入（计划退役：v0.4.0 或 2027-06-30 前，不删除既有用户旧文件）。
 pub(super) struct PreparedSqlitePrimary {
     pub(super) main_file: Option<(PathBuf, Vec<u8>)>,
     pub(super) sidecar_ids: Vec<String>,
@@ -900,14 +891,14 @@ pub(super) struct PreparedSqlitePrimary {
 }
 
 impl Saved {
-    /// ARCH-R02 阶段 C（D1 选项 B）主写准备（已挂载 `session_store` 时启用）：
+    /// ARCH-R02 阶段 C / ARCH-R12 唯一主写准备：
     /// 不再序列化或写入旧 `{id}.json`，仅校验物化与元数据一致性，正文经 SQLite 单一写入者按脏轮次原子提交。
     pub(super) fn prepare_sqlite_primary(
         &mut self,
         directory: &Path,
         only: Option<&BTreeSet<String>>,
         cache: &Arc<BoundedTurnCache>,
-        session_store: &Arc<OnceLock<Arc<SessionStoreBridge>>>,
+        session_store: &Arc<SessionStoreBridge>,
     ) -> anyhow::Result<Option<PreparedSqlitePrimary>> {
         let conversations = &mut self.conversations;
         let main_rev = conversations.rev;
@@ -990,99 +981,6 @@ impl Saved {
         Ok(Some(PreparedSqlitePrimary {
             main_file,
             sidecar_ids,
-            marks: Marks {
-                serial,
-                main: main_dirty.then_some(main_rev),
-                turns,
-            },
-        }))
-    }
-
-    /// 序列化尚未落盘的改动（仅用于未挂载 SQLite 的独立单测路径）。`only` 为 `Some` 时只写这些会话的正文，
-    /// 为 `None` 时写出全部。必须在持有会话锁时调用。
-    pub(super) fn prepare(
-        &mut self,
-        directory: &Path,
-        only: Option<&BTreeSet<String>>,
-    ) -> anyhow::Result<Option<Prepared>> {
-        let conversations = &mut self.conversations;
-        let main_rev = conversations.rev;
-        let mut main_dirty = conversations.flushed != Some(main_rev);
-        let mut files = Vec::new();
-        let mut turns = Vec::new();
-        for (key, conversation) in conversations.map.iter_mut() {
-            let path = turns_path(directory, &conversation.id).filter(|_| conversation.shared);
-            let apart = path.is_some();
-            let moved = conversation.turns.apart != apart;
-            if moved {
-                conversation.turns.apart = apart;
-                main_dirty = true;
-            }
-            if let Some(loaded) = conversation.turns.loaded_arc() {
-                let last = loaded
-                    .last()
-                    .and_then(|turn| turn["status"].as_str())
-                    .unwrap_or("");
-                if conversation.last_turn_status != last {
-                    conversation.last_turn_status = last.to_owned();
-                    main_dirty = true;
-                }
-                let outcome = crate::service_history::latest_turn_outcome(&loaded, false);
-                if conversation.last_turn_outcome != outcome {
-                    conversation.last_turn_outcome = outcome;
-                    main_dirty = true;
-                }
-            }
-            let Some(path) = path else {
-                continue;
-            };
-            let unconfirmed =
-                conversation.turns.flushed.is_none() || conversation.turns.needs_corrupt_flush();
-            let dirty = conversation.turns.flushed != Some(conversation.turns.rev);
-            let targeted = only.is_some_and(|ids| ids.contains(key));
-            if !(moved || unconfirmed || dirty && (only.is_none() || targeted)) {
-                continue;
-            }
-            let Ok(slice) = conversation.turns.try_materialize() else {
-                if moved || targeted {
-                    anyhow::bail!(
-                        "Claude 会话 {} 正文侧文件读取失败，已阻止覆盖写入以保护历史记录",
-                        conversation.id
-                    );
-                }
-                report(
-                    "claude.store.turns-flush-skipped",
-                    json!({"conversation": conversation.id}),
-                );
-                continue;
-            };
-            let bytes = serde_json::to_vec(&crate::turn_cache::SerializeTurns(slice))?;
-            anyhow::ensure!(
-                bytes.len() <= MAX_FILE_BYTES,
-                "Claude 会话正文已达 64 MiB，未截断历史"
-            );
-            files.push((path, bytes));
-            turns.push((key.clone(), conversation.turns.rev));
-        }
-        if main_dirty {
-            let bytes = serde_json::to_vec(&*self)?;
-            anyhow::ensure!(
-                bytes.len() <= MAX_FILE_BYTES,
-                "Claude 会话记录已达 64 MiB，未截断历史"
-            );
-            files.push((directory.join(MAIN_FILE), bytes));
-        }
-        if files.is_empty() {
-            return Ok(None);
-        }
-        let serial = self
-            .conversations
-            .next_write_serial
-            .checked_add(1)
-            .context("Claude 存档写入批次已达上限")?;
-        self.conversations.next_write_serial = serial;
-        Ok(Some(Prepared {
-            files,
             marks: Marks {
                 serial,
                 main: main_dirty.then_some(main_rev),
@@ -1260,8 +1158,9 @@ mod tests {
     #[test]
     fn rollback_restores_the_body_shared_with_the_undo_copy() {
         let directory = tempfile::tempdir().unwrap();
+        let env = SqliteStoreEnv::open(directory.path());
         let mut saved = state(vec![conversation(A, true, turns("inProgress"))]);
-        write_all(directory.path(), &mut saved);
+        env.write_all(directory.path(), &mut saved);
         let id = format!("claude-{A}");
         saved.conversations.begin();
         saved.conversations.get_mut(&id).unwrap().turns[0]["status"] = json!("completed");
@@ -1280,26 +1179,96 @@ mod tests {
         saved
     }
 
-    /// 与 `Claude::new` 的读取步骤一致：解析主存档，再读取侧文件。
-    fn reopen(directory: &Path) -> Saved {
-        let mut saved: Saved =
-            crate::storage::load(directory, crate::storage::Domain::Claude).unwrap();
-        saved.conversations.load_turns(directory).unwrap();
-        saved
+    struct SqliteStoreEnv {
+        cache: Arc<BoundedTurnCache>,
+        bridge: Arc<SessionStoreBridge>,
+        rt: tokio::runtime::Runtime,
     }
 
-    fn write_all(directory: &Path, saved: &mut Saved) {
-        let prepared = saved.prepare(directory, None).unwrap().unwrap();
-        write_files(&prepared.files).unwrap();
-        saved.finish(&prepared.marks, true);
+    impl SqliteStoreEnv {
+        fn open(directory: &Path) -> Self {
+            Self {
+                cache: BoundedTurnCache::with_configured_limit(),
+                bridge: Arc::new(SessionStoreBridge::open_in_dir(directory).unwrap()),
+                rt: tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap(),
+            }
+        }
+
+        fn prepare(
+            &self,
+            directory: &Path,
+            saved: &mut Saved,
+            only: Option<&BTreeSet<String>>,
+        ) -> anyhow::Result<Option<PreparedSqlitePrimary>> {
+            saved.prepare_sqlite_primary(directory, only, &self.cache, &self.bridge)
+        }
+
+        fn commit(&self, saved: &Saved, prepared: &PreparedSqlitePrimary) -> anyhow::Result<()> {
+            for id in &prepared.sidecar_ids {
+                if let Some(conv) = saved.conversations.get(id)
+                    && let Some(turns) = conv.turns.loaded_arc()
+                {
+                    let generation = self.bridge.next_mirror_generation(id);
+                    let mut dirty = TurnDirtyLog::default();
+                    dirty.mark_full();
+                    let meta = crate::session_store_bridge::SessionMetaInput::new(
+                        conv.id.clone(),
+                        if conv.backend.is_empty() {
+                            "claude"
+                        } else {
+                            conv.backend.as_str()
+                        },
+                        conv.config.instance_id(),
+                        conv.native_id.clone(),
+                        conv.title.clone(),
+                        i64::try_from(conv.created_at).unwrap_or(i64::MAX),
+                        i64::try_from(conv.updated_at).unwrap_or(i64::MAX),
+                    );
+                    self.rt.block_on(self.bridge.commit_incremental_sync(
+                        crate::session_store_bridge::IncrementalMirrorInput {
+                            content_generation: generation,
+                            meta,
+                            turns,
+                            dirty,
+                            prev_active_len: None,
+                            prev_updated_at_ms: None,
+                        },
+                    ))?;
+                }
+            }
+            if let Some(ref main_file) = prepared.main_file {
+                write_files(std::slice::from_ref(main_file))?;
+            }
+            Ok(())
+        }
+
+        fn write_all(&self, directory: &Path, saved: &mut Saved) {
+            let prepared = self.prepare(directory, saved, None).unwrap().unwrap();
+            self.commit(saved, &prepared).unwrap();
+            saved.finish(&prepared.marks, true);
+        }
+
+        /// 与 `Claude::new_with_session_store` 读取步骤一致：解析主存档，再挂载 SQLite + 旧侧文件惰性加载器。
+        fn reopen(&self, directory: &Path) -> Saved {
+            let mut saved: Saved =
+                crate::storage::load(directory, crate::storage::Domain::Claude).unwrap();
+            saved
+                .conversations
+                .load_turns(directory, &self.bridge)
+                .unwrap();
+            saved
+        }
     }
 
-    fn file_names(prepared: &Prepared) -> Vec<String> {
-        prepared
-            .files
-            .iter()
-            .map(|(path, _)| path.file_name().unwrap().to_string_lossy().into_owned())
-            .collect()
+    fn batch_targets(prepared: &PreparedSqlitePrimary) -> Vec<String> {
+        let mut names = prepared.sidecar_ids.clone();
+        if let Some((ref path, _)) = prepared.main_file {
+            names.push(path.file_name().unwrap().to_string_lossy().into_owned());
+        }
+        names
     }
 
     fn sidecar(directory: &Path, uuid: &str) -> PathBuf {
@@ -1311,21 +1280,30 @@ mod tests {
     #[test]
     fn storage_handoff_ack_older_success_does_not_regress_a_newer_confirmed_batch() {
         let directory = tempfile::tempdir().unwrap();
+        let env = SqliteStoreEnv::open(directory.path());
         let mut saved = state(vec![conversation(A, true, turns("inProgress"))]);
-        let first = saved.prepare(directory.path(), None).unwrap().unwrap();
-        write_files(&first.files).unwrap();
+        let first = env
+            .prepare(directory.path(), &mut saved, None)
+            .unwrap()
+            .unwrap();
+        env.commit(&saved, &first).unwrap();
         saved
             .conversations
             .get_mut(&format!("claude-{A}"))
             .unwrap()
             .turns[0]["status"] = json!("completed");
-        let second = saved.prepare(directory.path(), None).unwrap().unwrap();
-        write_files(&second.files).unwrap();
+        let second = env
+            .prepare(directory.path(), &mut saved, None)
+            .unwrap()
+            .unwrap();
+        env.commit(&saved, &second).unwrap();
         saved.finish(&second.marks, true);
         saved.finish(&first.marks, true);
         saved.finish(&first.marks, false);
         assert!(
-            saved.prepare(directory.path(), None).unwrap().is_none(),
+            env.prepare(directory.path(), &mut saved, None)
+                .unwrap()
+                .is_none(),
             "迟到的旧成功或失败确认都不能让已经完成的新版本再次变脏"
         );
     }
@@ -1333,32 +1311,43 @@ mod tests {
     #[test]
     fn storage_handoff_ack_tracks_each_conversation_body_independently() {
         let directory = tempfile::tempdir().unwrap();
+        let env = SqliteStoreEnv::open(directory.path());
         let mut saved = state(vec![
             conversation(A, true, turns("inProgress")),
             conversation(B, true, turns("inProgress")),
         ]);
-        write_all(directory.path(), &mut saved);
+        env.write_all(directory.path(), &mut saved);
         let a = format!("claude-{A}");
         let b = format!("claude-{B}");
         saved.conversations.get_mut(&a).unwrap().turns[0]["status"] = json!("completed");
         saved.conversations.get_mut(&b).unwrap().turns[0]["status"] = json!("failed");
-        let first = saved
-            .prepare(directory.path(), Some(&BTreeSet::from([a.clone()])))
+        let first = env
+            .prepare(
+                directory.path(),
+                &mut saved,
+                Some(&BTreeSet::from([a.clone()])),
+            )
             .unwrap()
             .unwrap();
-        write_files(&first.files).unwrap();
-        let second = saved
-            .prepare(directory.path(), Some(&BTreeSet::from([b.clone()])))
+        env.commit(&saved, &first).unwrap();
+        let second = env
+            .prepare(
+                directory.path(),
+                &mut saved,
+                Some(&BTreeSet::from([b.clone()])),
+            )
             .unwrap()
             .unwrap();
-        write_files(&second.files).unwrap();
+        env.commit(&saved, &second).unwrap();
         saved.finish(&second.marks, true);
         saved.finish(&first.marks, true);
         assert!(
-            saved.prepare(directory.path(), None).unwrap().is_none(),
+            env.prepare(directory.path(), &mut saved, None)
+                .unwrap()
+                .is_none(),
             "主存档的新确认不能丢弃其他会话正文尚未处理的有效旧确认"
         );
-        let reopened = reopen(directory.path());
+        let reopened = env.reopen(directory.path());
         assert_eq!(reopened.conversations[&a].turns[0]["status"], "completed");
         assert_eq!(reopened.conversations[&b].turns[0]["status"], "failed");
     }
@@ -1366,27 +1355,31 @@ mod tests {
     #[test]
     fn storage_handoff_ack_cannot_confirm_a_replaced_conversation_body() {
         let directory = tempfile::tempdir().unwrap();
+        let env = SqliteStoreEnv::open(directory.path());
         let mut saved = state(vec![conversation(A, true, turns("completed"))]);
-        let first = saved.prepare(directory.path(), None).unwrap().unwrap();
-        write_files(&first.files).unwrap();
+        let first = env
+            .prepare(directory.path(), &mut saved, None)
+            .unwrap()
+            .unwrap();
+        env.commit(&saved, &first).unwrap();
         let id = format!("claude-{A}");
         let mut replacement = saved.conversations[&id].clone();
         Arc::make_mut(&mut replacement.turns.untracked_arcs_mut()[0])["items"][0]["text"] =
             json!("重新读取的正文");
         saved.conversations.insert(id.clone(), replacement);
         saved.finish(&first.marks, true);
-        let pending = saved.prepare(directory.path(), None).unwrap().unwrap();
+        let pending = env
+            .prepare(directory.path(), &mut saved, None)
+            .unwrap()
+            .unwrap();
         assert!(
-            pending
-                .files
-                .iter()
-                .any(|(path, _)| path == &sidecar(directory.path(), A)),
+            pending.sidecar_ids.contains(&id),
             "相同会话 ID 和修订号不能让旧确认认证新放入的正文"
         );
-        write_files(&pending.files).unwrap();
+        env.commit(&saved, &pending).unwrap();
         saved.finish(&pending.marks, true);
         assert_eq!(
-            reopen(directory.path()).conversations[&id].turns[0]["items"][0]["text"],
+            env.reopen(directory.path()).conversations[&id].turns[0]["items"][0]["text"],
             "重新读取的正文"
         );
     }
@@ -1394,30 +1387,37 @@ mod tests {
     #[test]
     fn storage_handoff_ack_old_success_does_not_hide_a_later_partial_write_failure() {
         let directory = tempfile::tempdir().unwrap();
+        let env = SqliteStoreEnv::open(directory.path());
         let mut saved = state(vec![conversation(A, true, turns("inProgress"))]);
-        let first = saved.prepare(directory.path(), None).unwrap().unwrap();
-        write_files(&first.files).unwrap();
+        let first = env
+            .prepare(directory.path(), &mut saved, None)
+            .unwrap()
+            .unwrap();
+        env.commit(&saved, &first).unwrap();
         let id = format!("claude-{A}");
         saved.conversations.begin();
         saved.conversations.get_mut(&id).unwrap().turns[0]["status"] = json!("failed");
-        let second = saved.prepare(directory.path(), None).unwrap().unwrap();
+        let second = env
+            .prepare(directory.path(), &mut saved, None)
+            .unwrap()
+            .unwrap();
         let blocked = crate::storage::block_domain_for_tests(
             directory.path(),
             crate::storage::Domain::Claude,
         );
-        assert!(write_files(&second.files).is_err());
+        assert!(env.commit(&saved, &second).is_err());
         drop(blocked);
         saved.conversations.rollback();
         saved.finish(&second.marks, false);
         saved.finish(&first.marks, true);
-        let repair = saved
-            .prepare(directory.path(), None)
+        let repair = env
+            .prepare(directory.path(), &mut saved, None)
             .unwrap()
-            .expect("较晚批次部分写入失败后仍必须修复侧文件，旧成功回执不能解除修复标记");
-        write_files(&repair.files).unwrap();
+            .expect("较晚批次部分写入失败后仍必须修复正文，旧成功回执不能解除修复标记");
+        env.commit(&saved, &repair).unwrap();
         saved.finish(&repair.marks, true);
         assert_eq!(
-            reopen(directory.path()).conversations[&id].turns[0]["status"],
+            env.reopen(directory.path()).conversations[&id].turns[0]["status"],
             "inProgress"
         );
     }
@@ -1425,10 +1425,11 @@ mod tests {
     #[test]
     fn clean_state_and_reads_prepare_nothing() {
         let directory = tempfile::tempdir().unwrap();
+        let env = SqliteStoreEnv::open(directory.path());
         let mut saved = state(vec![conversation(A, true, turns("completed"))]);
-        write_all(directory.path(), &mut saved);
+        env.write_all(directory.path(), &mut saved);
 
-        let mut loaded = reopen(directory.path());
+        let mut loaded = env.reopen(directory.path());
         // 只读访问（遍历、取末项、长度、整体比较）不能让存档变脏。
         let id = format!("claude-{A}");
         let conversation = &loaded.conversations[&id];
@@ -1438,33 +1439,48 @@ mod tests {
             conversation.turns,
             turns("completed").as_array().unwrap().clone()
         );
-        assert!(loaded.prepare(directory.path(), None).unwrap().is_none());
+        assert!(
+            env.prepare(directory.path(), &mut loaded, None)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
     fn turns_change_writes_that_sidecar_and_main_without_shared_turns() {
         let directory = tempfile::tempdir().unwrap();
+        let env = SqliteStoreEnv::open(directory.path());
         let mut saved = state(vec![
             conversation(A, true, turns("completed")),
             conversation(B, true, turns("completed")),
         ]);
-        write_all(directory.path(), &mut saved);
-        assert!(sidecar(directory.path(), A).exists() && sidecar(directory.path(), B).exists());
+        env.write_all(directory.path(), &mut saved);
+        assert!(
+            !sidecar(directory.path(), A).exists() && !sidecar(directory.path(), B).exists(),
+            "SQLite 主存储不再写入旧 claude-session-turns/{{id}}.json"
+        );
 
         saved
             .conversations
             .get_mut(&format!("claude-{A}"))
             .unwrap()
             .turns[0]["status"] = json!("inProgress");
-        let prepared = saved.prepare(directory.path(), None).unwrap().unwrap();
+        let prepared = env
+            .prepare(directory.path(), &mut saved, None)
+            .unwrap()
+            .unwrap();
         assert_eq!(
-            file_names(&prepared),
-            [format!("claude-{A}.json"), MAIN_FILE.to_owned()],
+            batch_targets(&prepared),
+            [format!("claude-{A}"), MAIN_FILE.to_owned()],
             "只写正文有变的会话，主存档放最后"
         );
-        write_files(&prepared.files).unwrap();
+        env.commit(&saved, &prepared).unwrap();
         saved.finish(&prepared.marks, true);
-        assert!(saved.prepare(directory.path(), None).unwrap().is_none());
+        assert!(
+            env.prepare(directory.path(), &mut saved, None)
+                .unwrap()
+                .is_none()
+        );
 
         let main: Value = serde_json::from_slice(
             &crate::storage::test_read(directory.path(), crate::storage::Domain::Claude).unwrap(),
@@ -1478,7 +1494,7 @@ mod tests {
             main["conversations"][format!("claude-{A}")]["lastTurnStatus"],
             "inProgress"
         );
-        let loaded = reopen(directory.path());
+        let loaded = env.reopen(directory.path());
         assert_eq!(
             loaded.conversations[&format!("claude-{A}")].turns[0]["status"],
             "inProgress"
@@ -1492,25 +1508,30 @@ mod tests {
     #[test]
     fn metadata_change_rewrites_main_only() {
         let directory = tempfile::tempdir().unwrap();
+        let env = SqliteStoreEnv::open(directory.path());
         let mut saved = state(vec![conversation(A, true, turns("completed"))]);
-        write_all(directory.path(), &mut saved);
+        env.write_all(directory.path(), &mut saved);
         saved
             .conversations
             .get_mut(&format!("claude-{A}"))
             .unwrap()
             .pinned = true;
-        let prepared = saved.prepare(directory.path(), None).unwrap().unwrap();
-        assert_eq!(file_names(&prepared), [MAIN_FILE]);
+        let prepared = env
+            .prepare(directory.path(), &mut saved, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(batch_targets(&prepared), [MAIN_FILE]);
     }
 
     #[test]
     fn scoped_prepare_leaves_other_dirty_turns_for_the_next_flush() {
         let directory = tempfile::tempdir().unwrap();
+        let env = SqliteStoreEnv::open(directory.path());
         let mut saved = state(vec![
             conversation(A, true, turns("completed")),
             conversation(B, true, turns("completed")),
         ]);
-        write_all(directory.path(), &mut saved);
+        env.write_all(directory.path(), &mut saved);
         for uuid in [A, B] {
             saved
                 .conversations
@@ -1520,67 +1541,81 @@ mod tests {
         }
         // 持久修改只等自己触碰的会话；另一个会话的正文留给合并落盘，不拖慢这次操作。
         let only = BTreeSet::from([format!("claude-{A}")]);
-        let prepared = saved
-            .prepare(directory.path(), Some(&only))
+        let prepared = env
+            .prepare(directory.path(), &mut saved, Some(&only))
             .unwrap()
             .unwrap();
         assert_eq!(
-            file_names(&prepared),
-            [format!("claude-{A}.json"), MAIN_FILE.to_owned()]
+            batch_targets(&prepared),
+            [format!("claude-{A}"), MAIN_FILE.to_owned()]
         );
-        write_files(&prepared.files).unwrap();
+        env.commit(&saved, &prepared).unwrap();
         saved.finish(&prepared.marks, true);
 
-        let rest = saved.prepare(directory.path(), None).unwrap().unwrap();
-        assert_eq!(file_names(&rest), [format!("claude-{B}.json")]);
+        let rest = env
+            .prepare(directory.path(), &mut saved, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(batch_targets(&rest), [format!("claude-{B}")]);
     }
 
     #[test]
     fn failed_write_keeps_everything_dirty() {
         let directory = tempfile::tempdir().unwrap();
+        let env = SqliteStoreEnv::open(directory.path());
         let mut saved = state(vec![conversation(A, true, turns("completed"))]);
-        write_all(directory.path(), &mut saved);
+        env.write_all(directory.path(), &mut saved);
         saved
             .conversations
             .get_mut(&format!("claude-{A}"))
             .unwrap()
             .turns[0]["status"] = json!("failed");
-        let first = saved.prepare(directory.path(), None).unwrap().unwrap();
+        let first = env
+            .prepare(directory.path(), &mut saved, None)
+            .unwrap()
+            .unwrap();
         saved.finish(&first.marks, false);
-        let again = saved.prepare(directory.path(), None).unwrap().unwrap();
+        let again = env
+            .prepare(directory.path(), &mut saved, None)
+            .unwrap()
+            .unwrap();
         assert_eq!(
-            file_names(&first),
-            file_names(&again),
-            "写入失败后下一次必须重写同样的文件"
+            batch_targets(&first),
+            batch_targets(&again),
+            "写入失败后下一次必须重写同样的会话与主存档"
         );
     }
 
     #[test]
     fn unconfirmed_sidecars_ride_along_with_any_main_write() {
         let directory = tempfile::tempdir().unwrap();
+        let env = SqliteStoreEnv::open(directory.path());
         let mut saved = state(vec![
             conversation(A, true, turns("completed")),
             conversation(B, true, turns("completed")),
         ]);
         // 第一次整体写入失败：两个会话的正文都还没有确认落盘。
-        let failed = saved.prepare(directory.path(), None).unwrap().unwrap();
+        let failed = env
+            .prepare(directory.path(), &mut saved, None)
+            .unwrap()
+            .unwrap();
         saved.finish(&failed.marks, false);
         saved
             .conversations
             .get_mut(&format!("claude-{B}"))
             .unwrap()
             .pinned = true;
-        // 之后只触碰 B 的持久修改仍要带上 A 的正文，否则主存档会指向不存在的侧文件。
+        // 之后只触碰 B 的持久修改仍要带上 A 的正文，否则主存档会指向尚未写入 SQLite 的会话。
         let only = BTreeSet::from([format!("claude-{B}")]);
-        let prepared = saved
-            .prepare(directory.path(), Some(&only))
+        let prepared = env
+            .prepare(directory.path(), &mut saved, Some(&only))
             .unwrap()
             .unwrap();
         assert_eq!(
-            file_names(&prepared),
+            batch_targets(&prepared),
             [
-                format!("claude-{A}.json"),
-                format!("claude-{B}.json"),
+                format!("claude-{A}"),
+                format!("claude-{B}"),
                 MAIN_FILE.to_owned()
             ]
         );
@@ -1589,44 +1624,50 @@ mod tests {
     #[test]
     fn inserting_a_stale_copy_forces_its_turns_to_be_rewritten() {
         let directory = tempfile::tempdir().unwrap();
+        let env = SqliteStoreEnv::open(directory.path());
         let mut saved = state(vec![conversation(A, true, turns("completed"))]);
-        write_all(directory.path(), &mut saved);
+        env.write_all(directory.path(), &mut saved);
         let id = format!("claude-{A}");
         let stale = saved.conversations[&id].clone();
         saved.conversations.get_mut(&id).unwrap().turns[0]["status"] = json!("failed");
-        write_all(directory.path(), &mut saved);
+        env.write_all(directory.path(), &mut saved);
         // 把较早读出的副本放回去：版本号相同但内容不同，必须重写正文。
         saved.conversations.insert(id.clone(), stale);
-        let prepared = saved.prepare(directory.path(), None).unwrap().unwrap();
-        assert_eq!(
-            file_names(&prepared),
-            [format!("{id}.json"), MAIN_FILE.to_owned()]
-        );
+        let prepared = env
+            .prepare(directory.path(), &mut saved, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(batch_targets(&prepared), [id, MAIN_FILE.to_owned()]);
     }
 
     #[test]
     fn changes_made_while_a_batch_is_being_written_stay_dirty() {
         let directory = tempfile::tempdir().unwrap();
+        let env = SqliteStoreEnv::open(directory.path());
         let mut saved = state(vec![conversation(A, true, turns("completed"))]);
-        write_all(directory.path(), &mut saved);
+        env.write_all(directory.path(), &mut saved);
         let id = format!("claude-{A}");
         saved.conversations.get_mut(&id).unwrap().turns[0]["status"] = json!("failed");
-        let batch = saved.prepare(directory.path(), None).unwrap().unwrap();
+        let batch = env
+            .prepare(directory.path(), &mut saved, None)
+            .unwrap()
+            .unwrap();
         // 合并落盘等待写入时锁已放开，其间到达的新快照把正文又改了一次。
         saved.conversations.get_mut(&id).unwrap().turns[0]["status"] = json!("interrupted");
         saved.finish(&batch.marks, true);
-        let rest = saved.prepare(directory.path(), None).unwrap().unwrap();
-        assert_eq!(
-            file_names(&rest),
-            [format!("{id}.json"), MAIN_FILE.to_owned()]
-        );
+        let rest = env
+            .prepare(directory.path(), &mut saved, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(batch_targets(&rest), [id, MAIN_FILE.to_owned()]);
     }
 
     #[test]
     fn rollback_restores_conversations_new_entries_and_dirty_state() {
         let directory = tempfile::tempdir().unwrap();
+        let env = SqliteStoreEnv::open(directory.path());
         let mut saved = state(vec![conversation(A, true, turns("completed"))]);
-        write_all(directory.path(), &mut saved);
+        env.write_all(directory.path(), &mut saved);
         let id = format!("claude-{A}");
 
         saved.conversations.begin();
@@ -1646,7 +1687,9 @@ mod tests {
         assert_eq!(saved.conversations[&id].turns[0]["status"], "completed");
         assert!(!saved.conversations.contains_key(&format!("claude-{B}")));
         assert!(
-            saved.prepare(directory.path(), None).unwrap().is_none(),
+            env.prepare(directory.path(), &mut saved, None)
+                .unwrap()
+                .is_none(),
             "回滚后与磁盘一致，不应再写任何文件"
         );
     }
@@ -1654,25 +1697,27 @@ mod tests {
     #[test]
     fn non_shared_and_non_canonical_ids_keep_turns_in_main() {
         let directory = tempfile::tempdir().unwrap();
+        let env = SqliteStoreEnv::open(directory.path());
         let mut odd = conversation(A, true, turns("completed"));
         odd.id = "claude-ABCDEF00-0000-4000-8000-000000000000".into();
         let mut saved = state(vec![
             conversation(B, false, turns("completed")),
             odd.clone(),
         ]);
-        write_all(directory.path(), &mut saved);
+        env.write_all(directory.path(), &mut saved);
         assert!(!directory.path().join(TURNS_DIRECTORY).exists());
-        let loaded = reopen(directory.path());
+        let loaded = env.reopen(directory.path());
         assert_eq!(loaded.conversations[&format!("claude-{B}")].turns.len(), 1);
         assert_eq!(loaded.conversations[&odd.id].turns.len(), 1);
         let upgrade = tempfile::tempdir().unwrap();
+        let upgrade_env = SqliteStoreEnv::open(upgrade.path());
         std::fs::write(
             upgrade.path().join(MAIN_FILE),
             serde_json::to_vec(&saved).unwrap(),
         )
         .unwrap();
         crate::storage_upgrade::migrate_fixture(upgrade.path()).unwrap();
-        let migrated = reopen(upgrade.path());
+        let migrated = upgrade_env.reopen(upgrade.path());
         assert_eq!(
             migrated.conversations[&format!("claude-{B}")].turns,
             loaded.conversations[&format!("claude-{B}")].turns
@@ -1699,7 +1744,8 @@ mod tests {
         assert!(!directory.path().join(MAIN_FILE).exists());
         assert!(sidecar(directory.path(), A).is_file());
         assert!(!sidecar(directory.path(), B).exists());
-        let reloaded = reopen(directory.path());
+        let env = SqliteStoreEnv::open(directory.path());
+        let reloaded = env.reopen(directory.path());
         assert_eq!(
             reloaded.conversations[&format!("claude-{A}")].turns,
             turns("completed").as_array().unwrap().clone()
@@ -1732,7 +1778,8 @@ mod tests {
         )
         .unwrap();
         crate::storage_upgrade::migrate_fixture(directory.path()).unwrap();
-        let reloaded = reopen(directory.path());
+        let env = SqliteStoreEnv::open(directory.path());
+        let reloaded = env.reopen(directory.path());
         assert_eq!(
             reloaded.conversations[&format!("claude-{A}")].turns[0]["status"],
             "failed"
@@ -1742,15 +1789,23 @@ mod tests {
     #[test]
     fn corrupt_or_missing_sidecars_load_as_empty_and_are_rewritten() {
         let directory = tempfile::tempdir().unwrap();
+        let env = SqliteStoreEnv::open(directory.path());
+        // 模拟老版本升级前仅存主存档 + 旧侧文件（SQLite 尚未导入）：A 侧文件损坏，B 侧文件缺失。
         let mut saved = state(vec![
-            conversation(A, true, turns("completed")),
-            conversation(B, true, turns("completed")),
+            conversation(A, true, json!([])),
+            conversation(B, true, json!([])),
         ]);
-        write_all(directory.path(), &mut saved);
+        let prepared = env
+            .prepare(directory.path(), &mut saved, None)
+            .unwrap()
+            .unwrap();
+        if let Some(ref main_file) = prepared.main_file {
+            write_files(std::slice::from_ref(main_file)).unwrap();
+        }
+        std::fs::create_dir_all(directory.path().join(TURNS_DIRECTORY)).unwrap();
         std::fs::write(sidecar(directory.path(), A), b"{broken").unwrap();
-        std::fs::remove_file(sidecar(directory.path(), B)).unwrap();
 
-        let mut loaded = reopen(directory.path());
+        let mut loaded = env.reopen(directory.path());
         for uuid in [A, B] {
             assert!(
                 loaded.conversations[&format!("claude-{uuid}")]
@@ -1758,21 +1813,20 @@ mod tests {
                     .is_empty()
             );
         }
-        // 缺失的侧文件等同空正文，不必补写；损坏的侧文件在下一次落盘时用空正文覆盖，
-        // 主存档里的最后一轮状态同步更新为空（两者都会在原生历史重新投影后恢复）。
-        let prepared = loaded.prepare(directory.path(), None).unwrap().unwrap();
-        assert_eq!(
-            file_names(&prepared),
-            [format!("claude-{A}.json"), MAIN_FILE.to_owned()]
-        );
+        // 缺失的旧侧文件等同空正文，不必补写；损坏的旧侧文件在下一次落盘时仅标记该会话待写入修复，不无故重写主存档。
+        let prepared = env
+            .prepare(directory.path(), &mut loaded, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(batch_targets(&prepared), [format!("claude-{A}")]);
         loaded
             .conversations
             .get_mut(&format!("claude-{A}"))
             .unwrap()
             .turns
             .set(turns("completed").as_array().unwrap().clone());
-        write_all(directory.path(), &mut loaded);
-        let reloaded = reopen(directory.path());
+        env.write_all(directory.path(), &mut loaded);
+        let reloaded = env.reopen(directory.path());
         assert_eq!(
             reloaded.conversations[&format!("claude-{A}")].turns.len(),
             1
@@ -1782,8 +1836,10 @@ mod tests {
     #[test]
     fn oversized_turns_are_refused_per_file_instead_of_truncated() {
         let directory = tempfile::tempdir().unwrap();
+        let env = SqliteStoreEnv::open(directory.path());
+        // 非共享会话仍随主存档落盘，超过 64 MiB 限制时必须拒绝写入而不截断。
         let mut saved = state(vec![
-            conversation(A, true, json!([])),
+            conversation(A, false, json!([])),
             conversation(B, true, turns("completed")),
         ]);
         let huge = "x".repeat(MAX_FILE_BYTES + 1);
@@ -1793,19 +1849,23 @@ mod tests {
             .unwrap()
             .turns
             .push(json!({"id":"huge","text":huge}));
-        let failure = saved
-            .prepare(directory.path(), None)
+        let failure = env
+            .prepare(directory.path(), &mut saved, None)
             .err()
             .expect("超过单文件上限必须拒绝");
         assert!(failure.to_string().contains("64 MiB"), "{failure}");
-        // 只有超限的那个会话受影响；上限按文件计算，其他会话仍可保存。
+        // 清空超限会话后其他会话仍可正常保存。
         saved
             .conversations
             .get_mut(&format!("claude-{A}"))
             .unwrap()
             .turns
             .clear();
-        assert!(saved.prepare(directory.path(), None).unwrap().is_some());
+        assert!(
+            env.prepare(directory.path(), &mut saved, None)
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[tokio::test]

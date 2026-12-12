@@ -58,7 +58,7 @@ export function receiptInView(record) {
 const activities = new Set(), deferredErrors = new Map();
 function receiptInVisibleSidePane(record) {
   const threadId = record?.payload?.threadId;
-  if (typeof threadId !== "string" || !threadId || typeof getConversationPanesForThread !== "function") return false;
+  if (typeof threadId !== "string" || !threadId) return false;
   if ((record.deviceId && record.deviceId !== session?.device?.id)
       || (record.operationScope || record.recoveryScope) && (record.operationScope || record.recoveryScope) !== privateInputScope(session))
     return false;
@@ -113,7 +113,7 @@ export function syncReceiptActivity({ notifySide = true } = {}) {
   setStopping(nextStopping);
   setSending(nextSending);
   syncReceiptNotices();
-  const mainPane = typeof getMainConversationPane === "function" ? getMainConversationPane() : null;
+  const mainPane = getMainConversationPane();
   // history-view.js 的消息操作栏同时依赖 !busy && !stopping；任意写活动锁从阻塞态收敛为可用态时统一通知主面板重绘，
   // 避免队列编辑、排序、定时撤回、慢回执同步或停止收尾后编辑按钮停留在隐藏态。
   if ((prevBusy && !nextBusy) || (prevStopping && !nextStopping)) {
@@ -126,7 +126,7 @@ export function syncReceiptActivity({ notifySide = true } = {}) {
   if (notifySide && (prevBusy !== nextBusy || prevStopping !== nextStopping || prevSending !== nextSending)) {
     mainPane?.handleReceiptChanged?.();
   }
-  if (notifySide && typeof notifySidePanesReceiptChanged === "function") notifySidePanesReceiptChanged();
+  if (notifySide) notifySidePanesReceiptChanged();
 }
 export function syncReceiptNotices() {
   syncNoticeOwner();

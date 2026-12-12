@@ -199,7 +199,7 @@ async fn steering_ack_returns_on_native_input_and_preserves_later_execution_outc
         assert_eq!(current.turns[0]["_pendingPrompts"], 2);
         assert!(current.remote_queue.messages.is_empty());
         assert_eq!(current.turns[0]["items"].as_array().unwrap().len(), 1);
-        let restored = Antigravity::new(dir.path()).unwrap();
+        let restored = Antigravity::open_for_test(dir.path()).unwrap();
         let state = restored
             .queue_send_state(
                 &json!({"threadId":"antigravity-audit","clientUserMessageId":"queued-1"}),

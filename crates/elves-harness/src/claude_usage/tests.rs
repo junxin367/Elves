@@ -7,13 +7,13 @@ async fn quota_disk_reopens_after_native_claude_identity_without_waiting_for_get
     let binding = crate::quota_snapshot::binding("claude", &cfg);
     let account =
         json!({"email":"user@example.test","organizationUuid":"A","opaque":"not-for-storage"});
-    let first = Claude::new(directory.path()).unwrap();
+    let first = Claude::open_for_test(directory.path()).unwrap();
     let scope = first.bind_quota_account(&cfg, &account, None);
     let at = now_ms() - 86_400_000 * 8;
     first.quota_snapshots.publish(&binding,&scope,&json!({"source":"claude-native-usage","observedAtMs":at,
         "fiveHour":{"usedPercentage":23,"resetsAt":null},"sevenDay":{"usedPercentage":8,"resetsAt":null}}),false);
     drop(first);
-    let reopened = Claude::new(directory.path()).unwrap();
+    let reopened = Claude::open_for_test(directory.path()).unwrap();
     let (tx, mut rx) = tokio::sync::oneshot::channel();
     reopened.bind_quota_account(&cfg, &account, Some(tx));
     let response = rx.try_recv().unwrap();
@@ -204,7 +204,7 @@ async fn native_control_uses_matching_read_only_requests_and_rejects_errors() {
 #[tokio::test]
 async fn cached_usage_stays_bound_to_instance_executable_and_freshness() {
     let directory = tempfile::tempdir().unwrap();
-    let claude = Claude::new(directory.path()).unwrap();
+    let claude = Claude::open_for_test(directory.path()).unwrap();
     let config = WslConfig::default();
     let mut response = json!({"ok":true,"backend":"claude","instanceId":config.instance_id(),
         "usage":{"source":"claude-native-usage","observedAtMs":now_ms(),
@@ -453,7 +453,7 @@ fn usage_cache_refreshes_after_a_minute_and_keeps_retained_result_for_display() 
 #[tokio::test]
 async fn local_details_reuse_cache_without_scanning_and_stay_bound_to_instance_and_window() {
     let directory = tempfile::tempdir().unwrap();
-    let claude = Claude::new(directory.path()).unwrap();
+    let claude = Claude::open_for_test(directory.path()).unwrap();
     let config = WslConfig::default();
     let mut response = json!({"ok":true,"backend":"claude","instanceId":config.instance_id(),
         "usage":{"source":"claude-native-usage","observedAtMs":now_ms(),
@@ -550,7 +550,7 @@ async fn local_details_reuse_cache_without_scanning_and_stay_bound_to_instance_a
 #[tokio::test]
 async fn local_details_negative_cache_keeps_retry_backoff_without_loading_prices() {
     let directory = tempfile::tempdir().unwrap();
-    let claude = Claude::new(directory.path()).unwrap();
+    let claude = Claude::open_for_test(directory.path()).unwrap();
     let config = WslConfig::default();
     let usage = json!({"fiveHour":{"usedPercentage":24,"resetsAt":now_ms()+9000000}});
     claude.local_usage_cache.lock().await.insert(
@@ -599,7 +599,7 @@ async fn claude_account_profile_persists_multi_account_and_api_switch_across_res
     let binding = crate::quota_snapshot::binding("claude", &config);
 
     // 1. 正式表 account_profiles 与 quota_observations 持久保存，超过 72 小时重启后直接恢复邮箱、版本与冷启动额度。
-    let first = Claude::new(directory.path()).unwrap();
+    let first = Claude::open_for_test(directory.path()).unwrap();
     let account = json!({"email":"sarah@example.test","organizationUuid":"org-1"});
     let scope = first.bind_quota_account(&config, &account, None);
     let old_at = now_ms() - 8 * 24 * 60 * 60 * 1000;
@@ -635,7 +635,7 @@ async fn claude_account_profile_persists_multi_account_and_api_switch_across_res
     );
     drop(first);
 
-    let reopened = Claude::new(directory.path()).unwrap();
+    let reopened = Claude::open_for_test(directory.path()).unwrap();
     assert_eq!(
         reopened.cached_account_profile(&config).await,
         (
@@ -752,7 +752,7 @@ async fn claude_account_profile_persists_multi_account_and_api_switch_across_res
         .save_account_profile(&config, None, None, None, true)
         .await;
     drop(reopened);
-    let after_logout = Claude::new(directory.path()).unwrap();
+    let after_logout = Claude::open_for_test(directory.path()).unwrap();
     assert_eq!(
         after_logout.cached_account_profile(&config).await,
         (None, None)
@@ -779,7 +779,7 @@ async fn cold_restart_failed_refresh_rebinds_persisted_profile_and_omits_null_sc
     let binding = crate::quota_snapshot::binding("claude", &config);
 
     // 1. 预置重启前持久化的账号档案与完整 5h/7d 快照。
-    let first = Claude::new(directory.path()).unwrap();
+    let first = Claude::open_for_test(directory.path()).unwrap();
     let account = json!({"email":"persist@example.test","organizationUuid":"org-p"});
     let scope = first.bind_quota_account(&config, &account, None);
     first
@@ -811,7 +811,7 @@ async fn cold_restart_failed_refresh_rebinds_persisted_profile_and_omits_null_sc
 
     // 2. 重启后内存缓存为空，首次后台刷新在拿到 initialize 前即失败（scope=None, query_failed）：
     //    必须回退查询持久化 profile 并绑定原快照，保留原 accountScope 与完整 usage。
-    let reopened = Claude::new(directory.path()).unwrap();
+    let reopened = Claude::open_for_test(directory.path()).unwrap();
     let failed = reopened
         .finalize_account_usage(
             &config,
@@ -833,7 +833,7 @@ async fn cold_restart_failed_refresh_rebinds_persisted_profile_and_omits_null_sc
 
     // 3. 无持久化账号档案的全新实例首次查询失败时：响应不得写入 "accountScope": null。
     let fresh_dir = tempfile::tempdir().unwrap();
-    let fresh = Claude::new(fresh_dir.path()).unwrap();
+    let fresh = Claude::open_for_test(fresh_dir.path()).unwrap();
     let unknown_failed = fresh
         .finalize_account_usage(
             &config,
@@ -895,7 +895,7 @@ async fn active_local_windows_keeps_seven_day_when_five_hour_expired() {
 #[tokio::test]
 async fn auto_recheck_reports_refreshing_and_omits_retry_after_while_background_refresh_inflight() {
     let directory = tempfile::tempdir().unwrap();
-    let claude = Claude::new(directory.path()).unwrap();
+    let claude = Claude::open_for_test(directory.path()).unwrap();
     let config = WslConfig::default();
     let instance = config.instance_id();
     let account = json!({"email": "inflight@example.test", "organizationUuid": "org-i"});
@@ -966,7 +966,7 @@ async fn consecutive_cold_restart_failures_keep_profile_email_and_tier_and_ignor
     let binding = crate::quota_snapshot::binding("claude", &config);
 
     // 预置持久化账号档案（含邮箱与等级）以及磁盘完整 5h/7d 快照（刻意不含 accountEmail/subscriptionType）。
-    let first = Claude::new(directory.path()).unwrap();
+    let first = Claude::open_for_test(directory.path()).unwrap();
     let account = json!({"email": "persist2@example.test", "organizationUuid": "org-p2"});
     let scope = first.bind_quota_account(&config, &account, None);
     first
@@ -993,7 +993,7 @@ async fn consecutive_cold_restart_failures_keep_profile_email_and_tier_and_ignor
     drop(first);
 
     // 冷重启后连续两次 query_failed：两次都必须从持久化/内存账号档案补齐 accountEmail 与 subscriptionType。
-    let reopened = Claude::new(directory.path()).unwrap();
+    let reopened = Claude::open_for_test(directory.path()).unwrap();
     for attempt in 1..=2 {
         let failed = reopened
             .finalize_account_usage(

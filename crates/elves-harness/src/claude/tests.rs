@@ -110,7 +110,7 @@ pub(super) fn fixture() -> (tempfile::TempDir, Arc<Claude>, Conversation) {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../temp");
     std::fs::create_dir_all(&root).unwrap();
     let directory = tempfile::tempdir_in(root).unwrap();
-    let service = Claude::new(directory.path()).unwrap();
+    let service = Claude::open_for_test(directory.path()).unwrap();
     let c = Conversation {
         backend: claude_backend(),
         id: format!("claude-{}", uuid::Uuid::new_v4()),
@@ -771,7 +771,7 @@ async fn missing_native_history_clears_only_its_unread_and_preserves_the_read_fa
             };
             assert_eq!(failure.downcast_ref::<ApiError>().unwrap().message, message);
             assert_eq!(calls.lock().await.len(), 1, "失败不重读或重发任务");
-            let restored = Claude::new(directory.path()).unwrap();
+            let restored = Claude::open_for_test(directory.path()).unwrap();
             let current = restored.conversation(&c.id).await.unwrap();
             assert_eq!(current.unread, !clears, "{action}: {code} {message}");
             assert_eq!(current.turns, c.turns, "清除未读不能删除保留历史");
@@ -933,7 +933,7 @@ async fn native_discovery_from_empty_saved_state_reuses_projects_ids_and_deleted
         })
         .await
         .unwrap();
-    let restored = Claude::new(directory.path()).unwrap();
+    let restored = Claude::open_for_test(directory.path()).unwrap();
     restored
         .register_native_sessions(&config, &rows, &sidebar)
         .await
@@ -1233,7 +1233,7 @@ async fn native_discovered_history_without_job_is_read_only_paginated_and_keeps_
         1,
         "高频列表刷新复用发现缓存"
     );
-    let restored = Claude::new(directory.path()).unwrap();
+    let restored = Claude::open_for_test(directory.path()).unwrap();
     discovery_fixture(&restored, rows, frame.clone()).await;
     assert_eq!(
         restored.detail(id).await.unwrap()["thread"]["nativeId"],
@@ -1262,7 +1262,7 @@ async fn claude_restart_preserves_native_identity_project_and_wsl_without_replay
         })
         .await
         .unwrap();
-    let restored = Claude::new(directory.path()).unwrap();
+    let restored = Claude::open_for_test(directory.path()).unwrap();
     let identity = restored.conversation(&c.id).await.unwrap();
     assert_eq!(identity.native_id, c.native_id);
     assert_eq!(identity.project_id, "shared-project");
@@ -1860,7 +1860,7 @@ async fn shared_unread_tracks_new_content_not_previews_status_or_reconnections()
         !service.conversation(&c.id).await.unwrap().unread,
         "连接代次变化不是新消息"
     );
-    let restored = Claude::new(directory.path()).unwrap();
+    let restored = Claude::open_for_test(directory.path()).unwrap();
     restored
         .processes
         .lock()
@@ -1950,7 +1950,7 @@ async fn shared_unread_background_state_changes_remain_read_after_restart() {
         "离线补齐后台状态不能将已读历史重新标成未读"
     );
 
-    let restored = Claude::new(directory.path()).unwrap();
+    let restored = Claude::open_for_test(directory.path()).unwrap();
     assert!(!restored.conversation(&c.id).await.unwrap().unread);
     frame["native_status"]["sessionAlive"] = json!(true);
     restored
@@ -2006,7 +2006,7 @@ async fn shared_unread_background_state_changes_remain_read_after_restart() {
         })
         .await
         .unwrap();
-    let upgraded = Claude::new(directory.path()).unwrap();
+    let upgraded = Claude::open_for_test(directory.path()).unwrap();
     upgraded
         .apply_shared_snapshot(&c.id, "upgraded", &frame, json!({}), true)
         .await
@@ -2121,18 +2121,23 @@ async fn shared_preview_survives_metadata_snapshots_without_persisting_or_revivi
         &crate::storage::test_read(directory.path(), crate::storage::Domain::Claude).unwrap(),
     )
     .unwrap();
-    // 共享会话的正文在侧文件里，主存档只留空数组。
+    // 共享会话的正文在 SQLite 中，主存档只留空数组，且不再创建旧侧文件。
     assert_eq!(stored["conversations"][&c.id]["turns"], json!([]));
-    let turns: Value = serde_json::from_slice(
-        &std::fs::read(
-            directory
-                .path()
-                .join("claude-session-turns")
-                .join(format!("{}.json", c.id)),
-        )
-        .unwrap(),
-    )
-    .unwrap();
+    assert!(
+        !directory
+            .path()
+            .join("claude-session-turns")
+            .join(format!("{}.json", c.id))
+            .exists(),
+        "SQLite 主存储下不得新建旧 claude-session-turns/{{id}}.json"
+    );
+    let turns: Value = Value::Array(
+        service
+            .session_store
+            .load_session_turns_hydrated_blocking(&c.id)
+            .unwrap()
+            .expect("SQLite 应已持久化该共享会话正文"),
+    );
     assert_eq!(
         turns[0]["items"].as_array().unwrap().len(),
         1,
@@ -2153,7 +2158,7 @@ async fn shared_preview_survives_metadata_snapshots_without_persisting_or_revivi
     )
     .unwrap();
     crate::storage_upgrade::migrate_fixture(directory.path()).unwrap();
-    let reopened = Claude::new(directory.path())
+    let reopened = Claude::open_for_test(directory.path())
         .unwrap()
         .conversation(&c.id)
         .await
@@ -2436,7 +2441,7 @@ async fn shared_usage_persists_notifies_and_updates_after_compaction_without_nat
     );
     // 快照内容合并落盘；服务正常退出时 `release` 会先写完，这里用 flush 代表同一步。
     service.flush().await.unwrap();
-    let restored = Claude::new(directory.path()).unwrap();
+    let restored = Claude::open_for_test(directory.path()).unwrap();
     assert_eq!(
         restored.conversation(&c.id).await.unwrap().view()["tokenUsage"],
         usage
@@ -2769,7 +2774,7 @@ fn shared_settings_history_anchors_effective_change_and_hides_only_native_contro
 #[tokio::test]
 async fn project_trust_confirmation_requires_authorization_before_any_side_effects() {
     let directory = tempfile::tempdir().unwrap();
-    let service = Claude::new(directory.path()).unwrap();
+    let service = Claude::open_for_test(directory.path()).unwrap();
     let failure = service
         .project_trust(
             WslConfig::default(),
@@ -2790,7 +2795,7 @@ async fn project_trust_confirmation_requires_authorization_before_any_side_effec
 #[tokio::test]
 async fn project_trust_invalid_create_confirmation_does_not_spawn_or_register_a_session() {
     let directory = tempfile::tempdir().unwrap();
-    let service = Claude::new(directory.path()).unwrap();
+    let service = Claude::open_for_test(directory.path()).unwrap();
     let (_auth_directory, auth) = crate::tests::service_dispatch_fixture().await;
     for trust in [
         json!({"trustProject":"yes"}),
@@ -4027,7 +4032,7 @@ async fn history_edit_retires_old_turns_and_preserves_consumed_metrics_after_res
     assert_eq!(current.metrics()["totalTokens"], 363);
     assert_eq!(current.metrics()["turnTokens"], 220);
     assert_eq!(current.metrics()["steps"], 1);
-    let restored = Claude::new(directory.path()).unwrap();
+    let restored = Claude::open_for_test(directory.path()).unwrap();
     let restored = restored.conversation(&c.id).await.unwrap();
     assert_eq!(restored.native_id, c.native_id);
     assert_eq!(restored.metrics()["totalTokens"], 363);
@@ -4062,7 +4067,7 @@ async fn shared_queue_is_sendable_while_running_and_preserves_native_identity_on
         })
         .await
         .unwrap();
-    let restored = Claude::new(directory.path()).unwrap();
+    let restored = Claude::open_for_test(directory.path()).unwrap();
     let restored = restored.conversation(&c.id).await.unwrap();
     assert_eq!(restored.native_id, c.native_id);
     assert_eq!(restored.queued_messages, c.queued_messages);
@@ -4099,11 +4104,12 @@ async fn durable_change_does_not_rewrite_other_conversations_turns() {
         })
         .await
         .unwrap();
-    assert!(turns_file(directory.path(), &a).exists());
-    assert!(turns_file(directory.path(), &b).exists());
-
-    // 删掉 B 的侧文件：之后若被重写就会重新出现，借此确认没有整份重写。
-    std::fs::remove_file(turns_file(directory.path(), &b)).unwrap();
+    assert!(
+        !turns_file(directory.path(), &a).exists() && !turns_file(directory.path(), &b).exists(),
+        "SQLite 主存储不再写入旧侧文件"
+    );
+    let b_gen_before = service.session_store.expected_content_generation(&b.id);
+    assert!(b_gen_before > 0);
     service
         .change(|saved| {
             saved.conversations.get_mut(&a.id).unwrap().pinned = true;
@@ -4111,8 +4117,9 @@ async fn durable_change_does_not_rewrite_other_conversations_turns() {
         })
         .await
         .unwrap();
-    assert!(
-        !turns_file(directory.path(), &b).exists(),
+    assert_eq!(
+        service.session_store.expected_content_generation(&b.id),
+        b_gen_before,
         "只改 A 的元数据，不能重写 B 的正文"
     );
 
@@ -4123,9 +4130,17 @@ async fn durable_change_does_not_rewrite_other_conversations_turns() {
         })
         .await
         .unwrap();
-    let stored: Vec<Value> =
-        serde_json::from_slice(&std::fs::read(turns_file(directory.path(), &a)).unwrap()).unwrap();
+    let stored = service
+        .session_store
+        .load_session_turns_hydrated_blocking(&a.id)
+        .unwrap()
+        .expect("A 的正文应已写入 SQLite");
     assert_eq!(stored[0]["status"], "failed", "正文有变才重写该会话的正文");
+    assert_eq!(
+        service.session_store.expected_content_generation(&b.id),
+        b_gen_before,
+        "改 A 的正文也不得重写 B 的 SQLite 正文"
+    );
     assert!(!turns_file(directory.path(), &b).exists());
 }
 
@@ -4168,7 +4183,7 @@ async fn failed_durable_write_rolls_back_memory_and_reports_the_error() {
         .await
         .unwrap();
     service.flush().await.unwrap();
-    let restored = Claude::new(directory.path()).unwrap();
+    let restored = Claude::open_for_test(directory.path()).unwrap();
     let restored = restored.conversation(&a.id).await.unwrap();
     assert!(restored.pinned);
     assert_eq!(
@@ -4222,7 +4237,11 @@ async fn lazy_changes_wait_for_flush_and_flush_is_idempotent() {
         .await
         .unwrap();
     let on_disk = || -> Vec<Value> {
-        serde_json::from_slice(&std::fs::read(turns_file(directory.path(), &a)).unwrap()).unwrap()
+        service
+            .session_store
+            .load_session_turns_hydrated_blocking(&a.id)
+            .unwrap()
+            .expect("SQLite 应已有会话正文")
     };
     assert_eq!(
         on_disk()[0]["status"],
@@ -4231,17 +4250,19 @@ async fn lazy_changes_wait_for_flush_and_flush_is_idempotent() {
     );
     service.flush().await.unwrap();
     assert_eq!(on_disk()[0]["status"], "failed");
-    std::fs::remove_file(turns_file(directory.path(), &a)).unwrap();
+    assert!(!turns_file(directory.path(), &a).exists());
+    let gen_after_flush = service.session_store.expected_content_generation(&a.id);
     service.flush().await.unwrap();
-    assert!(
-        !turns_file(directory.path(), &a).exists(),
+    assert_eq!(
+        service.session_store.expected_content_generation(&a.id),
+        gen_after_flush,
         "已经落盘的内容不能再重复写"
     );
 }
 
 #[tokio::test(start_paused = true)]
 async fn lazy_changes_are_written_by_the_background_flush() {
-    let (directory, service, c) = fixture();
+    let (_directory, service, c) = fixture();
     let (a, _) = shared_pair(&c);
     service
         .change(|saved| {
@@ -4266,7 +4287,11 @@ async fn lazy_changes_are_written_by_the_background_flush() {
     }
     tokio::time::sleep(LAZY_FLUSH_MIN + Duration::from_millis(100)).await;
     let read = || -> Vec<Value> {
-        serde_json::from_slice(&std::fs::read(turns_file(directory.path(), &a)).unwrap()).unwrap()
+        service
+            .session_store
+            .load_session_turns_hydrated_blocking(&a.id)
+            .unwrap()
+            .expect("SQLite 应已有会话正文")
     };
     // 写入在阻塞线程里完成：让出调度直到后台落盘任务写出文件。
     for _ in 0..500 {
@@ -4321,7 +4346,7 @@ async fn release_writes_pending_lazy_changes() {
         .await
         .unwrap();
     service.release().await;
-    let restored = Claude::new(directory.path()).unwrap();
+    let restored = Claude::open_for_test(directory.path()).unwrap();
     let restored = restored.conversation(&a.id).await.unwrap();
     assert!(restored.unread);
     assert_eq!(restored.turns[0]["status"], "failed");
@@ -4385,7 +4410,8 @@ async fn mark_read_writes_the_archive_without_rewriting_unrelated_turns() {
         })
         .await
         .unwrap();
-    std::fs::remove_file(turns_file(directory.path(), &b)).unwrap();
+    let b_gen_before = service.session_store.expected_content_generation(&b.id);
+    assert!(!turns_file(directory.path(), &b).exists());
     let observed = service.conversation(&a.id).await.unwrap();
     service
         .clear_missing_history_unread(
@@ -4399,11 +4425,13 @@ async fn mark_read_writes_the_archive_without_rewriting_unrelated_turns() {
         .await
         .unwrap();
     assert!(!service.conversation(&a.id).await.unwrap().unread);
-    assert!(
-        !turns_file(directory.path(), &b).exists(),
+    assert_eq!(
+        service.session_store.expected_content_generation(&b.id),
+        b_gen_before,
         "已读确认只写主存档，不重写其他会话的正文"
     );
-    let restored = Claude::new(directory.path()).unwrap();
+    assert!(!turns_file(directory.path(), &b).exists());
+    let restored = Claude::open_for_test(directory.path()).unwrap();
     assert!(
         !restored.conversation(&a.id).await.unwrap().unread,
         "已读确认写盘后重启仍保持已读"

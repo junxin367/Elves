@@ -71,7 +71,7 @@ function stableCardKey(card, fallbackIndex = 0) {
 }
 
 function ensureOverlayRegistered(root, state) {
-  if (state.unregisterOverlay || typeof registerOverlay !== "function") return;
+  if (state.unregisterOverlay) return;
   state.unregisterOverlay = registerOverlay({
     id: state.id,
     kind: "approval-menu",
@@ -946,17 +946,13 @@ function enhanceApprovalSplitActions(root, state, card, request) {
 
   const openOverlayNode = ({ node, trigger, isSheet }) => {
     closeApprovalDeckOverlays(root);
-    if (typeof closePopup === "function") closePopup(false);
+    closePopup(false);
 
     let closed = false;
     const onOutsidePointer = event => {
-      const path = typeof eventPathNodes === "function" ? eventPathNodes(event) : (event?.target ? [event.target] : []);
-      const inNode = typeof pathContainsNode === "function"
-        ? pathContainsNode(path, node)
-        : Boolean(event?.target && node.contains?.(event.target));
-      const inTrigger = typeof pathContainsNode === "function"
-        ? pathContainsNode(path, trigger)
-        : Boolean(event?.target && trigger.contains?.(event.target));
+      const path = eventPathNodes(event);
+      const inNode = pathContainsNode(path, node);
+      const inTrigger = pathContainsNode(path, trigger);
       if (inNode || inTrigger) return;
       close({ restoreFocus: false });
     };
@@ -981,7 +977,7 @@ function enhanceApprovalSplitActions(root, state, card, request) {
     const close = ({ restoreFocus = false, immediate = false } = {}) => {
       if (closed) return;
       closed = true;
-      if (!isSheet && typeof dismissMenuNode === "function") {
+      if (!isSheet) {
         dismissMenuNode(node, { immediate, trigger });
       } else {
         node.remove();
@@ -1002,7 +998,7 @@ function enhanceApprovalSplitActions(root, state, card, request) {
       }
     };
 
-    if (!isSheet && typeof flushClosingMenus === "function") flushClosingMenus(trigger);
+    if (!isSheet) flushClosingMenus(trigger);
     (document.body || root).append(node);
     if (!isSheet) {
       caretBtn.setAttribute("aria-expanded", "true");

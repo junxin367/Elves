@@ -1,4 +1,4 @@
-use crate::action::{CommandAction, HarnessAction, QueueAction, ReadAction};
+use elves_protocol_types::action::{CommandAction, HarnessAction, QueueAction, ReadAction};
 
 use super::super::*;
 

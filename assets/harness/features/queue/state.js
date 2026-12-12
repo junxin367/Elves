@@ -16,7 +16,7 @@ export function setEditingQueuedMessage(value) {
   // history-view.js 的消息操作栏以 !editingQueuedMessage 门控编辑按钮；
   // 退出排队编辑（提交/撤销/取消/结案）时通知已初始化且仍有正文的主面板重绘，切会话 resetMessages 后 turns 为空不误触发。
   if (previous && !value) {
-    const mainPane = typeof getMainConversationPane === "function" ? getMainConversationPane() : null;
+    const mainPane = getMainConversationPane();
     if (mainPane?.threadId && mainPane.state?.historyInitialized && !mainPane.state?.creating
         && mainPane.state?.turns?.size > 0
         && (!previous.threadId || mainPane.threadId === previous.threadId)) {
@@ -108,7 +108,7 @@ export async function queuedEditFingerprint(action, payload) {
 }
 export function syncEditableMessageMetadata(pane = null) {
   // 任意历史编辑能力由逐条原生元数据提供；不能再用“最后一条”的单值覆盖全部消息。
-  const targetPane = pane || (typeof getMainConversationPane === "function" ? getMainConversationPane() : null);
+  const targetPane = pane || (getMainConversationPane());
   const state = targetPane?.state;
   const activeId = state ? state.threadId : readMainSessionState().selectedId;
   const activeThread = state ? state.thread : readMainSessionState().thread;

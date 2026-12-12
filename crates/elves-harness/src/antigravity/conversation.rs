@@ -232,36 +232,37 @@ pub(super) fn decode_cached_outcome(cached: &Value) -> Option<Value> {
     }
 }
 
-/// Antigravity 历史正文冷加载器（ARCH-R02 阶段 B）：
-/// 1. 若已挂载 `session_store` 且 SQLite 已导入该会话，直接从 SQLite 读回并补水还原完整原文；
-/// 2. 否则惰性回退读旧 `antigravity-session-turns/<id>.json`（不删除、不截断旧文件）；
+/// Antigravity 历史正文冷加载器（ARCH-R02 阶段 B / ARCH-R12）：
+/// 1. 优先从必填 `session_store` SQLite 主存储读回并补水还原完整原文；
+/// 2. SQLite 尚未入库时惰性回退只读旧 `antigravity-session-turns/<id>.json`（不删除、不截断旧文件；计划退役：v0.4.0 或 2027-06-30 前）；
 /// 3. 加载后统一执行幂等 `normalize_loaded_turns`（含 MEM-001 M6 终态 `dynamicToolCall` 去重）。
 struct AntigravityTurnLoader {
     session_id: String,
     path: PathBuf,
     native_id: String,
-    session_store: Arc<OnceLock<Arc<crate::session_store_bridge::SessionStoreBridge>>>,
+    session_store: Arc<crate::session_store_bridge::SessionStoreBridge>,
 }
 
 impl crate::turn_cache::TurnLoader for AntigravityTurnLoader {
     fn load_turns(&self) -> Result<crate::turn_cache::TurnLoadOutcome, ()> {
-        if let Some(bridge) = self.session_store.get() {
-            match bridge.load_session_turns_hydrated_blocking(&self.session_id) {
-                Ok(Some(mut turns)) => {
-                    let _ = normalize_loaded_turns(&mut turns, &self.native_id);
-                    return Ok(crate::turn_cache::TurnLoadOutcome {
-                        turns,
-                        corrupt: false,
-                    });
-                }
-                Ok(None) => {}
-                Err(failure) => {
-                    let _ = crate::diagnostic_log::append_diagnostic_log(
-                        "antigravity.turns.sqlite-unreadable",
-                        json!({"sessionId": self.session_id, "error": failure.to_string()}),
-                    );
-                    return Err(());
-                }
+        match self
+            .session_store
+            .load_session_turns_hydrated_blocking(&self.session_id)
+        {
+            Ok(Some(mut turns)) => {
+                let _ = normalize_loaded_turns(&mut turns, &self.native_id);
+                return Ok(crate::turn_cache::TurnLoadOutcome {
+                    turns,
+                    corrupt: false,
+                });
+            }
+            Ok(None) => {}
+            Err(failure) => {
+                let _ = crate::diagnostic_log::append_diagnostic_log(
+                    "antigravity.turns.sqlite-unreadable",
+                    json!({"sessionId": self.session_id, "error": failure.to_string()}),
+                );
+                return Err(());
             }
         }
         match std::fs::read(&self.path) {
@@ -349,7 +350,7 @@ impl SharedTurns {
         path: PathBuf,
         native_id: String,
         cache: &Arc<crate::turn_cache::BoundedTurnCache>,
-        session_store: &Arc<OnceLock<Arc<crate::session_store_bridge::SessionStoreBridge>>>,
+        session_store: &Arc<crate::session_store_bridge::SessionStoreBridge>,
     ) -> Self {
         let loader = Arc::new(AntigravityTurnLoader {
             session_id: session_id.clone(),
@@ -374,7 +375,7 @@ impl SharedTurns {
         path: PathBuf,
         native_id: String,
         cache: &Arc<crate::turn_cache::BoundedTurnCache>,
-        session_store: &Arc<OnceLock<Arc<crate::session_store_bridge::SessionStoreBridge>>>,
+        session_store: &Arc<crate::session_store_bridge::SessionStoreBridge>,
     ) {
         if self.slot.is_none() {
             let loader = Arc::new(AntigravityTurnLoader {
@@ -411,7 +412,7 @@ impl SharedTurns {
         path: PathBuf,
         native_id: String,
         cache: &Arc<crate::turn_cache::BoundedTurnCache>,
-        session_store: &Arc<OnceLock<Arc<crate::session_store_bridge::SessionStoreBridge>>>,
+        session_store: &Arc<crate::session_store_bridge::SessionStoreBridge>,
         active: bool,
     ) {
         self.ensure_slot(session_id, path, native_id, cache, session_store);

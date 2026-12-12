@@ -257,7 +257,7 @@ async fn related_detail_and_history_project_parent_children_grandchild_and_rejec
         })],
     );
 
-    let service = Antigravity::new(dir.path()).unwrap();
+    let service = Antigravity::open_for_test(dir.path()).unwrap();
     {
         let mut saved = service.saved.lock().await;
         let conv = Conversation {
@@ -695,7 +695,7 @@ async fn related_threads_reports_incomplete_on_corrupt_transcript_and_preserves_
     std::fs::create_dir_all(&logs).unwrap();
     std::fs::write(logs.join("transcript.jsonl"), "{corrupt json line\n").unwrap();
 
-    let service = Antigravity::new(dir.path()).unwrap();
+    let service = Antigravity::open_for_test(dir.path()).unwrap();
     {
         let mut saved = service.saved.lock().await;
         saved.conversations.insert(
@@ -1029,7 +1029,7 @@ async fn live_acp_without_raw_output_backfills_from_transcript_and_syncs_status_
         ],
     );
 
-    let service = Antigravity::new(dir.path()).unwrap();
+    let service = Antigravity::open_for_test(dir.path()).unwrap();
     *service.test_gemini_root.lock().unwrap() = Some(gemini_root.clone());
     {
         let mut saved = service.saved.lock().await;
@@ -1446,7 +1446,7 @@ async fn rewind_watermark_blocks_binding_and_scan_excludes_rewound_branch() {
     )
     .unwrap()
     .len();
-    let service = Antigravity::new(dir.path()).unwrap();
+    let service = Antigravity::open_for_test(dir.path()).unwrap();
     *service.test_gemini_root.lock().unwrap() = Some(gemini_root);
     {
         let mut saved = service.saved.lock().await;
@@ -1643,7 +1643,7 @@ async fn interrupted_card_excluded_and_incomplete_discovery_blocks_status_writeb
     let parent_native = "55555555-5555-4555-8555-555555555555";
     let child_native = "66666666-6666-4666-8666-666666666666";
     let parent_tid = format!("antigravity-{parent_native}");
-    let service = Antigravity::new(dir.path()).unwrap();
+    let service = Antigravity::open_for_test(dir.path()).unwrap();
     *service.test_gemini_root.lock().unwrap() = Some(empty_root.clone());
     {
         let mut saved = service.saved.lock().await;
@@ -2436,7 +2436,7 @@ async fn agy_014_default_limits_discover_63_64_65_and_100_subagents_without_trun
         }
         write_parent_spawns(&gemini_root, &parent_native, &children, false);
 
-        let service = Antigravity::new(dir.path()).unwrap();
+        let service = Antigravity::open_for_test(dir.path()).unwrap();
         {
             let mut saved = service.saved.lock().await;
             saved.conversations.insert(
@@ -2490,7 +2490,7 @@ async fn agy_014_64_completed_plus_65th_active_returns_all_with_active_visible()
     children.push((active_65.clone(), "Active Worker 65".to_owned(), 700, false));
     write_parent_spawns(&gemini_root, &parent_native, &children, false);
 
-    let service = Antigravity::new(dir.path()).unwrap();
+    let service = Antigravity::open_for_test(dir.path()).unwrap();
     {
         let mut saved = service.saved.lock().await;
         saved.conversations.insert(
@@ -2815,7 +2815,7 @@ async fn agy_014_count_guardrail_protects_active_subagent_over_older_completed_e
         children.push((live_last.clone(), "Tail Active".to_owned(), 50, false));
         write_parent_spawns(&gemini_root, &parent_native, &children, false);
 
-        let service = Antigravity::new(dir.path()).unwrap();
+        let service = Antigravity::open_for_test(dir.path()).unwrap();
         {
             let mut saved = service.saved.lock().await;
             saved.conversations.insert(
@@ -2872,7 +2872,7 @@ async fn agy_014_count_guardrail_protects_active_subagent_over_older_completed_e
             false,
         );
 
-        let service = Antigravity::new(dir.path()).unwrap();
+        let service = Antigravity::open_for_test(dir.path()).unwrap();
         {
             let mut saved = service.saved.lock().await;
             saved.conversations.insert(
@@ -2931,7 +2931,7 @@ async fn agy_014_truncated_discovery_never_caches_as_complete_and_evicts_stale_c
         false,
     );
 
-    let service = Antigravity::new(dir.path()).unwrap();
+    let service = Antigravity::open_for_test(dir.path()).unwrap();
     *service.test_gemini_root.lock().unwrap() = Some(gemini_root.clone());
     {
         let mut saved = service.saved.lock().await;

@@ -56,11 +56,7 @@ function buildClasses({ variant, size, compact, className }) {
 }
 
 function createNode(tag, className = "", text = undefined) {
-  if (typeof element === "function") return element(tag, className, text);
-  const node = document.createElement(tag);
-  if (className) node.className = className;
-  if (text != null) node.textContent = text;
-  return node;
+  return element(tag, className, text);
 }
 
 function setAttr(node, name, value) {
@@ -83,7 +79,7 @@ function resolveLoadingIcon(loadingIcon) {
 }
 
 function tryCreateLoadingGlyph(iconName) {
-  if (!iconName || typeof icon !== "function") return null;
+  if (!iconName) return null;
   try {
     return icon(iconName);
   } catch {
@@ -207,7 +203,7 @@ export function createButton({
     }
     : null;
 
-  if (typeof button === "function" && guardedClick) {
+  if (guardedClick) {
     node = button(structured ? "" : label, resolvedAria, guardedClick, classes);
     if (type && type !== "button") node.type = type;
     if (title === false) {

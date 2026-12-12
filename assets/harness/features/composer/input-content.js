@@ -13,15 +13,13 @@ import { composerPrompt, serializeComposerPromptParts } from "./prompt-editor.js
 function isCodexPayloadSkill(skill) {
   const path = String(skill?.path || "").trim();
   if (!path) return false;
-  const cmdSkill = typeof isCommandSkillPath === "function"
-    ? isCommandSkillPath(path)
-    : /^(?:claude-skill|antigravity-skill):[\p{L}\p{N}\p{M}_.:-]{1,256}$/u.test(path);
+  const cmdSkill = isCommandSkillPath(path);
   if (cmdSkill || skill?.backend === "claude" || skill?.backend === "antigravity") return false;
   return true;
 }
 
 export function composerInputContent(draft, { goalMode = false, queueEdit = false, attachments = null } = {}) {
-  const controller = attachments || (typeof getMainPaneAttachments === "function" ? getMainPaneAttachments() : null);
+  const controller = attachments || (getMainPaneAttachments());
   // 对齐 Codex App：发送载荷过滤失效/无路径 Skill（path === ""）以及 Claude/Antigravity 命令型 Skill，
   // 避免后端报缺 path 或向非 Codex 实例构造 Codex `skills` 字段；composerDraft 保留原样以支持无损恢复标签。
   const skills = (draft.skills || [])
@@ -59,10 +57,10 @@ export function composerInputContent(draft, { goalMode = false, queueEdit = fals
   // 顶层 quotes 合并顶部块级引用与带精确 promptRange 的行内短引用交由后端单一真源校验与旁路索引，
   // composerDraft 分别保存顶部 quotes 与带 _offset/_order 的 inlineQuotes 供排队/定时无损恢复。
   const rawTopQuotes = (Array.isArray(draft.quotes) ? draft.quotes : []).filter(q => q?.placement !== "inline");
-  const topQuotes = !goalMode && typeof serializeQuotesPayload === "function"
+  const topQuotes = !goalMode
     ? serializeQuotesPayload(rawTopQuotes)
     : (!goalMode ? rawTopQuotes.map(entry => ({ ...entry })) : []);
-  const inlineQuotesPayload = !goalMode && typeof serializeQuotesPayload === "function"
+  const inlineQuotesPayload = !goalMode
     ? serializeQuotesPayload(serializedPrompt.inlineQuotesWithRanges)
     : (!goalMode ? serializedPrompt.inlineQuotesWithRanges : []);
   const quotes = [...topQuotes, ...inlineQuotesPayload];
@@ -145,7 +143,7 @@ export function queuedMessageInputDraft(message) {
     ? draft.quotes
     : splitQuotesByPlacement(Array.isArray(message?.context?.quotes) ? message.context.quotes : []).topQuotes;
   const quotes = rawTopQuotes
-    .map(entry => (typeof normalizeQuoteInput === "function" ? normalizeQuoteInput(entry) : entry))
+    .map(entry => (normalizeQuoteInput(entry)))
     .filter(entry => entry && entry.placement !== "inline");
   const draftTextLen = typeof draft?.text === "string" ? draft.text.length : null;
   const fileMentions = Array.isArray(draft?.fileMentions)

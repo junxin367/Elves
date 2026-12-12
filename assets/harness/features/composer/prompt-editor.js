@@ -141,11 +141,6 @@ export function promptPlainText(prompt = getMainPaneRef("prompt")) {
   return typeof prompt.value === "string" && !prompt.childNodes ? prompt.value : promptDomText(prompt);
 }
 
-// 【向后兼容空操作导出（计划退役：v0.3.0 或 2026-06-30 前随测试桩清理后删除，已在架构优化方向索引退役清理台账登记）】
-// ProseMirror 单源文档模型下无需维护旁路 canonical 文本缓存，保留空操作导出维持调用方兼容。
-export function forgetPromptCanonicalText() {}
-export function restorePromptCanonicalContent() {}
-
 export function syncPromptTrailingBreak(prompt) {
   if (!prompt) return;
   const ctrl = getPromptPmView(prompt);
@@ -265,15 +260,15 @@ export function setPromptSelection(prompt, start, end = start, afterSkills = tru
       && active !== prompt && !prompt.contains?.(active)) {
     return;
   }
-  const promptOwner = typeof conversationPaneFromNode === "function" ? conversationPaneFromNode(prompt) : null;
-  if (promptOwner && typeof getFocusedConversationPane === "function") {
+  const promptOwner = conversationPaneFromNode(prompt);
+  if (promptOwner) {
     const focused = getFocusedConversationPane();
     if (focused && focused !== promptOwner && !focused.disposed && focused.visible && active !== prompt) {
       return;
     }
   }
   const selection = typeof window !== "undefined" ? window.getSelection?.() : null;
-  if (selection && !selection.isCollapsed && selection.rangeCount && typeof conversationPaneFromNode === "function") {
+  if (selection && !selection.isCollapsed && selection.rangeCount) {
     const selOwner = conversationPaneFromNode(selection.anchorNode);
     if (selOwner && selOwner !== promptOwner && active !== prompt) {
       return;
@@ -320,8 +315,8 @@ function shouldAutoFocusEmptyPrompt() {
   // 用户要求切换会话时即使编辑区无内容也将光标焦点放入编辑区；
   // 遵循项目跨端焦点规范：PC 端（Elves 客户端与 PC 网页含窄窗）自动聚焦，Android App 与纯触屏移动网页不因空输入框自动唤起软键盘；
   // 右侧同文档侧边会话面板拥有独立的编辑器实例与焦点调度，此处只控制主会话编辑区。
-  if (typeof isAndroidContainer === "function" && isAndroidContainer()) return false;
-  if (typeof isElvesClient === "function" && isElvesClient()) return true;
+  if (isAndroidContainer()) return false;
+  if (isElvesClient()) return true;
   if (typeof matchMedia !== "function") return true;
   return !matchMedia("(hover: none) and (pointer: coarse)")?.matches;
 }
@@ -383,7 +378,7 @@ export function syncRequestedPromptEndFocus() {
   }
   // 会话加载或队列编辑补全期间输入框短暂 disabled：保留聚焦请求等待解禁，不能提前 cancel 吞掉自动聚焦。
   if (prompt.disabled) return;
-  if (typeof canMainPaneTakeFocus === "function" && !canMainPaneTakeFocus(prompt)) {
+  if (!canMainPaneTakeFocus(prompt)) {
     request.cancel();
     return;
   }
@@ -632,7 +627,7 @@ export function composerPrompt(
     });
   }
   for (const [index, quote] of (inlineQuotes || []).entries()) {
-    if (!quote || typeof isInlineQuoteCandidate !== "function" || !isInlineQuoteCandidate(quote)) continue;
+    if (!quote || !isInlineQuoteCandidate(quote)) continue;
     ordered.push({
       kind: "inlineQuote",
       kindOrder: 2,
@@ -669,7 +664,7 @@ export function composerPrompt(
       prevAtomKind = "";
     }
     if (entry.kind === "inlineQuote") {
-      const token = typeof formatInlineQuoteToken === "function" ? formatInlineQuoteToken(entry.item) : "";
+      const token = formatInlineQuoteToken(entry.item);
       if (!token) {
         cursor = offset;
         continue;
@@ -720,9 +715,7 @@ export function composerPrompt(
         // 用户要求全实例统一行内 Skill 标签，同时保持后端原生协议：
         // Claude / Antigravity 命令型 Skill 序列化为原生 `/command`，Codex 文件型 Skill 保留 `$name` / `[$name](path)`。
         const rawPath = String(skill.path || "").trim();
-        const cmdBackend = typeof commandSkillBackendFromPath === "function"
-          ? commandSkillBackendFromPath(rawPath)
-          : (rawPath.startsWith("claude-skill:") ? "claude" : rawPath.startsWith("antigravity-skill:") ? "antigravity" : "");
+        const cmdBackend = commandSkillBackendFromPath(rawPath);
         if (cmdBackend || skill.backend === "claude" || skill.backend === "antigravity") {
           appendSegment(`/${skill.command || skill.name}`);
         } else {
@@ -852,7 +845,6 @@ export function serializePromptSelectionForClipboard(prompt = getMainPaneRef("pr
     if (!pmRange) return null;
     return serializePmRangeForClipboard(ctrl.view.state.doc, pmRange.from, pmRange.to, options);
   }
-  if (typeof serializeRichSkillSelection !== "function") return null;
   const range = resolvePromptSelectionRange(prompt, rangeOverride, { requireNonCollapsed: true });
   return range ? serializeRichSkillSelection(range) : null;
 }
@@ -879,12 +871,12 @@ export function focusPromptEditor(prompt = getMainPaneRef("prompt"), {
   if (requireFocusGuard) {
     const allowed = typeof canTakeFocus === "function"
       ? canTakeFocus(prompt)
-      : (typeof canMainPaneTakeFocus === "function" ? canMainPaneTakeFocus(prompt) : true);
+      : (canMainPaneTakeFocus(prompt));
     if (!allowed) return false;
   }
   const approvalArea = prompt.closest?.(".composer-area")?.querySelector?.(".approval-area") || null;
   if (intent === "user-edit") {
-    if (approvalArea && typeof expandComposerForApprovalEditing === "function") {
+    if (approvalArea) {
       expandComposerForApprovalEditing(approvalArea);
     }
   } else if (prompt.closest?.(".composer.is-compact-for-approval")) {
@@ -892,7 +884,7 @@ export function focusPromptEditor(prompt = getMainPaneRef("prompt"), {
   }
   // 二次校验：若受只读/隐藏等约束仍处于紧凑态，绝不把焦点塞入单行截断框
   if (prompt.closest?.(".composer.is-compact-for-approval")) return false;
-  const ctrl = typeof getPromptPmView === "function" ? getPromptPmView(prompt) : null;
+  const ctrl = getPromptPmView(prompt);
   const hasActivePm = Boolean(ctrl && !ctrl.view?.isDestroyed);
   const wasFocused = typeof document !== "undefined" && document.activeElement === prompt;
   // 用户要求（2026-12-09）：引用文件/短文本插入芯片后，焦点与可见光标必须准确落在插入芯片之后（末尾）；

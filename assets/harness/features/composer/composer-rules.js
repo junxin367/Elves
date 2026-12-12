@@ -1070,9 +1070,7 @@ function parsePastedInlineMentionsCore(html, {
       );
       const rawPathAttr = node.getAttribute?.("data-file-mention-path") || "";
       if (hasElvesFileMarker && rawPathAttr) {
-        const parsed = typeof parseFileMentionPath === "function"
-          ? parseFileMentionPath(rawPathAttr)
-          : { path: "", isDirHint: false };
+        const parsed = parseFileMentionPath(rawPathAttr);
         const visibleText = sanitizePastedDisplayName(
           node.querySelector?.(".inline-file-name")?.textContent || node.textContent || ""
         );
@@ -1111,9 +1109,7 @@ function parsePastedInlineMentionsCore(html, {
       );
       const rawPath = normalizeSkillFilePath(node.getAttribute?.("data-skill-path") || "");
       const rawName = String(node.getAttribute?.("data-skill-name") || "").trim();
-      const cmdBackend = typeof commandSkillBackendFromPath === "function"
-        ? commandSkillBackendFromPath(rawPath)
-        : (rawPath.startsWith("claude-skill:") ? "claude" : rawPath.startsWith("antigravity-skill:") ? "antigravity" : "");
+      const cmdBackend = commandSkillBackendFromPath(rawPath);
       const cmdNameRe = typeof COMMAND_SKILL_NAME_RE !== "undefined"
         ? COMMAND_SKILL_NAME_RE
         : /^[\p{L}\p{N}\p{M}_.:-]{1,256}$/u;
@@ -1412,10 +1408,8 @@ export function fitFloatingModelMenu(menu, anchor) {
 }
 
 // 审批区与主/侧输入区共享的避让与顶部约束计算：
-// 新版审批/问答已迁移至底部文档流 .composer-dock-stage（零正文遮挡），问答（展开与收起）叠在排队上方、普通审核避让排队；
-// 在文档流模式下动态依据视口与输入区高度计算可用最大高度（确保软键盘弹起仍保留足够正文阅读空间），
-// 【向后兼容过渡（计划退役：v0.3.0 或 2026-06-30 前随审批区单测迁移至 .composer-dock-stage 后移除，已在架构优化方向索引退役清理台账登记）】
-// 同时保留旧悬浮宿主（非 .composer-dock-stage）的既有计算契约以兼容单元测试。
+// 审批/问答统一挂载在底部文档流 .composer-dock-stage（零正文遮挡），问答（展开与收起）叠在排队上方、普通审核避让排队；
+// 在文档流模式下动态依据视口与输入区高度计算可用最大高度（确保软键盘弹起仍保留足够正文阅读空间）。
 export function fitFloatingApprovalArea(root, { containerTop = 0, clearWhenEmpty = false } = {}) {
   if (!root || root.isConnected === false || !root.childElementCount) {
     if (clearWhenEmpty && root) {
@@ -1425,52 +1419,33 @@ export function fitFloatingApprovalArea(root, { containerTop = 0, clearWhenEmpty
     return;
   }
   const parent = root.parentElement;
-  if (!parent) return;
+  if (!parent || !parent.classList?.contains("composer-dock-stage")) return;
   // 用户要求（2026-12-07）：问答与审批弹窗距输入栏/队列固定 3px，须与 style.css .approval-expanded-wrap / .approval-pill-wrap.is-visible / .composer-anchor>.approval-area 同步。
-  const viewport = window.visualViewport, padding = 8, gap = 3;
+  const viewport = window.visualViewport;
   const viewportTop = viewport?.offsetTop || 0, height = viewport?.height || window.innerHeight;
   const top = Math.max(viewportTop, containerTop || 0);
-  if (parent.classList?.contains("composer-dock-stage")) {
-    const composerArea = parent.closest?.(".composer-area");
-    const composerAnchor = composerArea?.querySelector?.(".composer-anchor");
-    const anchorHeight = composerAnchor ? Math.max(0, composerAnchor.getBoundingClientRect().height) : 84;
-    const isQaOverlap = parent.classList.contains("is-qa-overlap");
-    const queueContext = !isQaOverlap ? parent.querySelector?.(".composer-context") : null;
-    const queueHeight = queueContext && !queueContext.hidden ? Math.max(0, queueContext.getBoundingClientRect().height) : 0;
-    // 文档流模式下至少为上方聊天正文保留 140px 或视口 30%（取较小值）的可见阅读高度，防止软键盘弹起压没会话消息。
-    const visibleHeight = Math.max(0, viewportTop + height - top);
-    const minMessagesReserve = Math.min(180, Math.round(visibleHeight * 0.34));
-    const available = Math.max(120, Math.round(visibleHeight - anchorHeight - queueHeight - minMessagesReserve - 40));
-    root.style.removeProperty?.("max-height");
-    root.style.setProperty("--approval-available-height", `${available}px`);
-    root.style.setProperty("--approval-lift", "0px");
-    return;
-  }
-  const anchor = parent;
-  const anchorBottom = anchor.getBoundingClientRect().top - gap;
-  let contentBottom = anchorBottom;
-  if (!root.querySelector(".question-card")) {
-    for (let previous = anchor.previousElementSibling; previous; previous = previous.previousElementSibling) {
-      if (previous.hidden) continue;
-      const box = previous.getBoundingClientRect();
-      if (box.width > 0 && box.height > 0) contentBottom = Math.min(contentBottom, box.top - gap);
-    }
-  }
-  const bottom = Math.min(contentBottom, viewportTop + height - padding);
+  const composerArea = parent.closest?.(".composer-area");
+  const composerAnchor = composerArea?.querySelector?.(".composer-anchor");
+  const anchorHeight = composerAnchor ? Math.max(0, composerAnchor.getBoundingClientRect().height) : 84;
+  const isQaOverlap = parent.classList.contains("is-qa-overlap");
+  const queueContext = !isQaOverlap ? parent.querySelector?.(".composer-context") : null;
+  const queueHeight = queueContext && !queueContext.hidden ? Math.max(0, queueContext.getBoundingClientRect().height) : 0;
+  // 文档流模式下至少为上方聊天正文保留 140px 或视口 30%（取较小值）的可见阅读高度，防止软键盘弹起压没会话消息。
+  const visibleHeight = Math.max(0, viewportTop + height - top);
+  const minMessagesReserve = Math.min(180, Math.round(visibleHeight * 0.34));
+  const available = Math.max(120, Math.round(visibleHeight - anchorHeight - queueHeight - minMessagesReserve - 40));
   root.style.removeProperty?.("max-height");
-  root.style.setProperty("--approval-available-height", `${Math.max(0, bottom - top - padding)}px`);
-  root.style.setProperty("--approval-lift", `${Math.max(0, anchorBottom - bottom)}px`);
+  root.style.setProperty("--approval-available-height", `${available}px`);
+  root.style.setProperty("--approval-lift", "0px");
 }
 
 /**
  * 基于 core/action-guards.js 统一评估输入区操作门禁，供发送区、+ 菜单与定时弹窗共享同一份门禁真相源。
- * 保留 typeof 探测作为局部 mock 或未注入 core/action-guards.js 时的防御性降级兜底（计划退役：v0.3.0 或 2026-06-30 前随局部 mock 测试收口后移除）。
  *
  * @param {import("../../core/action-guards.js").ActionGuardInput | null | undefined} snapshot
  * @returns {import("../../core/action-guards.js").ComposerGuardEvaluation | null}
  */
 export function evaluateComposerActionGuards(snapshot) {
-  if (typeof evaluateComposerGuards !== "function") return null;
   return evaluateComposerGuards(snapshot);
 }
 
@@ -1544,7 +1519,7 @@ export function buildComposerAddMenuOptions({
     )
   );
   const effectiveReadOnly = Boolean(readOnly) || guardEnvLocked;
-  const fallbackScheduleGuard = !resolvedGuards && typeof canScheduleMessage === "function"
+  const fallbackScheduleGuard = !resolvedGuards
     ? canScheduleMessage({
         readOnly: effectiveReadOnly,
         supportsScheduled: Boolean(scheduledSupported),
@@ -1557,7 +1532,7 @@ export function buildComposerAddMenuOptions({
     ? Boolean(scheduledDisabled)
     : (scheduleGuard ? !scheduleGuard.allowed : (effectiveReadOnly || Boolean(selectedGoal)));
 
-  const fallbackGoalGuard = !resolvedGuards && !selectedGoal && typeof canStartGoal === "function"
+  const fallbackGoalGuard = !resolvedGuards && !selectedGoal
     ? canStartGoal({
         readOnly: effectiveReadOnly,
         supportsGoal: Boolean(goalSupported),
@@ -1817,76 +1792,32 @@ export function resolveEffectiveSessionSendMode({
   if (!serviceSupported || preferred !== "steer") {
     return { preferred, effective: "queue", restricted: false, restrictedReason: "" };
   }
-  if (typeof canSteerRunningTurn === "function") {
-    const steerGuard = canSteerRunningTurn({
-      connected: true,
-      instanceEnabled: true,
-      readOnly: false,
-      deleting: false,
-      creating: false,
-      hasThread: true,
-      backend,
-      running: Boolean(active),
-      compacting: Boolean(compacting),
-      supportsSendMode: Boolean(serviceSupported),
-      supportsSteer: !(backend === "antigravity" && thread?.capabilities?.supportsSteering === false),
-      supportsQueue: backend === "claude" ? Boolean(claudeNativeQueue) : true,
-      hasPendingRequests: Boolean(hasPendingRequests),
-      passiveActiveTurn: Boolean(backend === "antigravity" && thread?.passiveActiveTurnId && !thread?.activeTurnId),
-      requireDraftForSteer: false
-    });
-    if (steerGuard.allowed) {
-      return { preferred, effective: "steer", restricted: false, restrictedReason: "" };
-    }
-    return {
-      preferred,
-      effective: "queue",
-      restricted: true,
-      restrictedReason: steerGuard.reason
-    };
+  const steerGuard = canSteerRunningTurn({
+    connected: true,
+    instanceEnabled: true,
+    readOnly: false,
+    deleting: false,
+    creating: false,
+    hasThread: true,
+    backend,
+    running: Boolean(active),
+    compacting: Boolean(compacting),
+    supportsSendMode: Boolean(serviceSupported),
+    supportsSteer: !(backend === "antigravity" && thread?.capabilities?.supportsSteering === false),
+    supportsQueue: backend === "claude" ? Boolean(claudeNativeQueue) : true,
+    hasPendingRequests: Boolean(hasPendingRequests),
+    passiveActiveTurn: Boolean(backend === "antigravity" && thread?.passiveActiveTurnId && !thread?.activeTurnId),
+    requireDraftForSteer: false
+  });
+  if (steerGuard.allowed) {
+    return { preferred, effective: "steer", restricted: false, restrictedReason: "" };
   }
-  // 【向后兼容过渡（计划退役：v0.3.0 或 2026-06-30 前随局部 mock 测试收口后移除）】局部 mock 或未注入 core/action-guards.js 时的防御性降级兜底：保留等价受限降级规则。
-  if (compacting) {
-    return {
-      preferred,
-      effective: "queue",
-      restricted: true,
-      restrictedReason: "压缩期间暂不支持引导，发送后会先加入排队"
-    };
-  }
-  if (backend === "claude" && !claudeNativeQueue) {
-    return {
-      preferred,
-      effective: "queue",
-      restricted: true,
-      restrictedReason: "当前 Claude 模式暂不支持运行中引导"
-    };
-  }
-  if (hasPendingRequests) {
-    return {
-      preferred,
-      effective: "queue",
-      restricted: true,
-      restrictedReason: "等待回答或审批期间，发送后会先加入排队"
-    };
-  }
-  if (backend === "antigravity" && thread?.capabilities?.supportsSteering === false) {
-    return {
-      preferred,
-      effective: "queue",
-      restricted: true,
-      restrictedReason: "当前 Antigravity 版本暂不支持运行中引导，发送后会先加入排队"
-    };
-  }
-  if (backend === "antigravity" && thread?.passiveActiveTurnId && !thread?.activeTurnId) {
-    return {
-      preferred,
-      effective: "queue",
-      restricted: true,
-      restrictedReason: "当前处于异步续跑中，发送后会先加入排队"
-    };
-  }
-  return { preferred, effective: "steer", restricted: false, restrictedReason: "" };
+  return {
+    preferred,
+    effective: "queue",
+    restricted: true,
+    restrictedReason: steerGuard.reason
+  };
 }
 
 // 架构收敛（OPT-003 方案 B / R3-2）：主面板快/慢回执与侧边面板共用唯一权威模型重置判定函数，

@@ -84,7 +84,7 @@ function settleFastPathScroll(root, {
   if (hiddenByLayout) return;
   let scrollMutated = false;
   if (bottom) {
-    if (typeof settleScrollAfterContentChange === "function" && shrinkBaseline) {
+    if (shrinkBaseline) {
       scrollMutated = settleScrollAfterContentChange(root, shrinkBaseline, { follow: true, allowAbsorb: true });
     } else {
       root.scrollTop = root.scrollHeight;
@@ -158,7 +158,7 @@ export function scheduleStreamItemUpdateFor(pane, turnId, item) {
       const text = [item.summary, item.content]
         .flatMap(value => Array.isArray(value) ? value.map(entry => entry?.text || entry) : [value || ""])
         .join("\n\n");
-      if (typeof feedStreamText === "function" && feedStreamText(fullKey, text)) {
+      if (feedStreamText(fullKey, text)) {
         cached.item = item;
         if (cached.node.tagName === "DETAILS") cached.node._toolOutputItem = item;
         return;
@@ -169,11 +169,9 @@ export function scheduleStreamItemUpdateFor(pane, turnId, item) {
   }
   if (item.type === "agentMessage" || item.type === "plan") {
     const text = textContent(item);
-    const visibleText = (typeof stripGoalSentinelForDisplay === "function"
-      ? stripGoalSentinelForDisplay(text, { streaming: true })
-      : text).trim();
+    const visibleText = (stripGoalSentinelForDisplay(text, { streaming: true })).trim();
     if (!visibleText) { pane.scheduleMessages?.(); return; }
-    if (typeof feedStreamText === "function" && feedStreamText(fullKey, text)) {
+    if (feedStreamText(fullKey, text)) {
       cached.item = item;
       return;
     }
@@ -199,7 +197,7 @@ export function flushStreamingTickFor(pane, dirtyKeys) {
   const inDetachedWindow = pane.windowController?.mode === WINDOW_MODES.DETACHED;
   const followBottom = pane.followMessages && !(pane.isComposerCollapsed?.() === true) && !inDetachedWindow;
   const oldTop = root.scrollTop;
-  const shrinkBaseline = followBottom && typeof noteScrollShrinkBaseline === "function"
+  const shrinkBaseline = followBottom
     ? noteScrollShrinkBaseline(root) : null;
   const itemCtx = buildPaneFastPathItemCtx(pane, prefix);
   let needsFullRender = false;
@@ -218,8 +216,7 @@ export function flushStreamingTickFor(pane, dirtyKeys) {
       needsFullRender = true;
       break;
     }
-    const streamState = typeof streamPacerRenderState === "function"
-      ? streamPacerRenderState(fullKey) : { displayedLength: -1, active: false };
+    const streamState = streamPacerRenderState(fullKey);
     if (cached.streamDisplayedLength === streamState.displayedLength
         && cached.streamActive === streamState.active) {
       continue;
@@ -242,8 +239,7 @@ export function flushStreamingTickFor(pane, dirtyKeys) {
       needsFullRender = true;
       break;
     }
-    const nextStreamState = typeof streamPacerRenderState === "function"
-      ? streamPacerRenderState(fullKey) : { displayedLength: -1, active: false };
+    const nextStreamState = streamPacerRenderState(fullKey);
     cached.streamDisplayedLength = nextStreamState.displayedLength;
     cached.streamActive = nextStreamState.active;
     updatedAny = true;
@@ -285,7 +281,7 @@ export function flushPendingStreamItemsFor(pane, entries) {
   const inDetachedWindow = pane.windowController?.mode === WINDOW_MODES.DETACHED;
   const followBottom = pane.followMessages && !(pane.isComposerCollapsed?.() === true) && !inDetachedWindow;
   const oldTop = root.scrollTop;
-  const shrinkBaseline = followBottom && typeof noteScrollShrinkBaseline === "function"
+  const shrinkBaseline = followBottom
     ? noteScrollShrinkBaseline(root) : null;
   const itemCtx = buildPaneFastPathItemCtx(pane, prefix);
   let needsFullRender = false;
@@ -312,12 +308,10 @@ export function flushPendingStreamItemsFor(pane, entries) {
     }
     cached.item = nextItem;
     if (cached.node.tagName === "DETAILS") cached.node._toolOutputItem = nextItem;
-    if (typeof streamPacerRenderState === "function") {
-      const fullKey = prefix ? `${prefix}${key}` : key;
-      const nextStreamState = streamPacerRenderState(fullKey);
-      cached.streamDisplayedLength = nextStreamState.displayedLength;
-      cached.streamActive = nextStreamState.active;
-    }
+    const fullKey = prefix ? `${prefix}${key}` : key;
+    const nextStreamState = streamPacerRenderState(fullKey);
+    cached.streamDisplayedLength = nextStreamState.displayedLength;
+    cached.streamActive = nextStreamState.active;
     if (touchedTurnIds) {
       const turnEl = cached.node.closest?.("[data-turn-id]") || null;
       const tid = turnEl?.dataset?.turnId || "";
@@ -357,18 +351,7 @@ function historyGapIndex(turn) {
 // 用户要求会话区独占缺省态（欢迎页、空会话、历史/缺失错误 State Block）统一置于页面高度 4/6 线；
 // 通过显式类名 .ui-state-stage 控制而不依赖 :has()，兼容旧版 Android WebView；骨架屏与真实消息轮次保持顶部起排。
 export function syncMessagesEmptyState(root) {
-  if (typeof syncExclusiveEmptyStage === "function") return syncExclusiveEmptyStage(root);
-  if (!root?.classList?.toggle) return false;
-  const sole = root.children?.length === 1 ? root.children[0] : null;
-  const active = Boolean(
-    sole && (
-      sole.classList?.contains("welcome")
-      || sole.classList?.contains("empty-conversation")
-      || (sole.classList?.contains("ui-state-block") && !sole.classList?.contains("ui-state-block--compact"))
-    )
-  );
-  root.classList.toggle("ui-state-stage", active);
-  return active;
+  return syncExclusiveEmptyStage(root);
 }
 const TERMINAL_TURN_STATUSES = new Set(["completed", "failed", "interrupted", "cancelled", "canceled"]);
 const ACTIVE_ITEM_STATUSES = new Set(["inProgress", "running", "pending", "streaming"]);
@@ -383,7 +366,7 @@ function turnHasActiveStreamingItem(turn, streamKeyPrefix = "") {
         || item.pendingSteering === true) {
       return true;
     }
-    if (item.id && typeof streamPacerRenderState === "function") {
+    if (item.id) {
       const key = `${turn.id}:${item.id}`;
       const fullKey = streamKeyPrefix ? `${streamKeyPrefix}${key}` : key;
       if (streamPacerRenderState(fullKey)?.active === true) return true;
@@ -469,7 +452,7 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
     ? rawPendingJump.scroll !== false
     : true;
   const oldHeight = root.scrollHeight, oldTop = root.scrollTop;
-  const shrinkBaseline = keepScroll && bottom && typeof noteScrollShrinkBaseline === "function"
+  const shrinkBaseline = keepScroll && bottom
     ? noteScrollShrinkBaseline(root) : null;
   const prevOpenActivities = keepScroll && bottom && typeof root.querySelectorAll === "function"
     ? [...root.querySelectorAll(".activity-group[open]")] : [];
@@ -495,9 +478,7 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
   }
   const lastRealTurn = [...sorted].reverse().find(turn => activeTurns.has(turn.id));
   const currentBackend = pane.backend || "codex";
-  const { suppressedErrorTurnIds, hiddenTurnIds, continuationTurnIds } = typeof computeRetryChainState === "function"
-    ? computeRetryChainState(sorted, currentBackend)
-    : { suppressedErrorTurnIds: new Set(), hiddenTurnIds: new Set(), continuationTurnIds: new Set() };
+  const { suppressedErrorTurnIds, hiddenTurnIds, continuationTurnIds } = computeRetryChainState(sorted, currentBackend);
   const renderableTurns = sorted.filter(turn => !hiddenTurnIds.has(turn.id));
   const lastVisibleTurn = renderableTurns.length ? renderableTurns[renderableTurns.length - 1] : null;
   // Claude 通过原生轮次标记或会话级快照识别；任务展示仍以各轮次自己的 plan 快照为准。
@@ -643,7 +624,7 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
         || historyLoadButton("加载更早的过程记录", () => void pane.loadHistory(true, turn.id), turn.id);
       historyLoad.dataset.historyPage = "older";
     }
-    const nativeErrorTexts = typeof nativeTurnErrorTexts === "function" ? nativeTurnErrorTexts(turn.error) : null;
+    const nativeErrorTexts = nativeTurnErrorTexts(turn.error);
     const isDuplicateAgyErrorMessage = item => turn.error?.source === "antigravity"
       && (item?.type === "agentMessage" && !!nativeErrorTexts?.includes(textContent(item))
         || item?.type === "error" && item.source === "antigravity"
@@ -699,8 +680,7 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
       const relatedEnabled = subagentsEnabled();
       // 服务重启后内联图片重新注册的 URL 与缓存一致；mediaVersion 推进时须打破旧节点短路，重新加载失败占位图。
       const mediaVersion = itemMediaReadVersion(item);
-      const streamState = typeof streamPacerRenderState === "function"
-        ? streamPacerRenderState(streamKey) : { displayedLength: -1, active: false };
+      const streamState = streamPacerRenderState(streamKey);
       const node = cached?.item === item
         && cached.inActivity === inActivity && cached.running === running
         && cached.editing === editing && cached.skillKey === skillKey && cached.markdownVersion === markdownRenderVersion
@@ -710,8 +690,7 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
         && cached.streamActive === streamState.active
         ? cached.node
         : renderItem(item, cached?.item.type === item.type ? cached.node : null, inActivity, running, key, turnItemCtx);
-      const nextStreamState = typeof streamPacerRenderState === "function"
-        ? streamPacerRenderState(streamKey) : { displayedLength: -1, active: false };
+      const nextStreamState = streamPacerRenderState(streamKey);
       if (nextStreamState.active === true) turnHasActiveStream = true;
       node.dataset.key = key;
       if (item.type === "userMessage") {
@@ -732,7 +711,7 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
         renderedEditingNode = true;
         turnHasEditingNode = true;
         node.messageActionBinding?.dispose();
-        if (cached?.node === node && typeof updateMessageEditor === "function") updateMessageEditor();
+        if (cached?.node === node) updateMessageEditor();
       }
       else if (item.type === "userMessage" || item.type === "agentMessage") {
         const threadId = activeThreadId;
@@ -761,9 +740,7 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
           : null;
         // Antigravity ACP 1.5.28+ 声明 `forkHistory: true` 开放任意已结束历史回复的 ⋯ → 分支到新聊天；
         // 旧版 CLI 声明 `forkHistory: false`，仅在最后一条已结束回复下方渲染分支入口。
-        const forkHistoryAllowed = typeof threadForkHistoryAllowed === "function"
-          ? threadForkHistoryAllowed(threadId)
-          : activeThread?.capabilities?.forkHistory !== false;
+        const forkHistoryAllowed = threadForkHistoryAllowed(threadId);
         const isLastVisibleTurn = turn === lastVisibleTurn && turn === lastRealTurn;
         const turnForkEligible = forkHistoryAllowed || (isLastVisibleTurn && !turnInProgress);
         const forkDisabled = !allowFork
@@ -928,8 +905,7 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
         ? pane.canRetryFailedTurn(turn, lastRealTurn, currentBackend) === true
         : false;
       const retrying = canRetry && pane.isRetryingTurn?.(turn.id) === true;
-      const sig = typeof turnErrorSignature === "function"
-        ? turnErrorSignature(turn.error, { nativeTexts: nativeErrorTexts, canRetry, retrying }) : "";
+      const sig = turnErrorSignature(turn.error, { nativeTexts: nativeErrorTexts, canRetry, retrying });
       if (existingNotice && sig && existingNotice.dataset?.errorSignature === sig) {
         items.push(existingNotice);
       } else {
@@ -1061,22 +1037,18 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
     )
   );
   if (allowEdit && activeHistoryInitialized && activeThreadId
-      && editingMessage?.threadId === activeThreadId && !renderedEditingNode && !editingMessageStillInTranscript
-      && typeof isLocalMessageEditInFlight === "function" && !isLocalMessageEditInFlight(activeThreadId)
-      && typeof abortIdleMessageEdit === "function") {
+      && editingMessage?.threadId === activeThreadId && !renderedEditingNode && !editingMessageStillInTranscript && !isLocalMessageEditInFlight(activeThreadId)) {
     // 历史重读或分支变化导致承载行内编辑器的消息已不在当前记录中且并非本地编辑提交在途时，
     // 自动退出编辑并保留未提交文字，防止取消按钮消失后锁死主输入区。
     abortIdleMessageEdit(activeThreadId, { reason: "正在编辑的历史消息已不在当前记录中", reschedule: false });
   }
   // 场景 04b：已有会话发送遇到鉴权失效、未登录或 CLI 启动/退出失败时，在会话流末尾展示统一无边框错误提示。
   const inlineError = !activeCreating && activeThreadId && !isThreadRunning()
-    && typeof threadInlineError === "function"
     ? threadInlineError(activeThreadId) : null;
-  if (inlineError && typeof renderTurnErrorNotice === "function") {
+  if (inlineError) {
     const existingInlineSection = root.querySelector?.(":scope > .turn-inline-error") || null;
     const existingInlineNotice = existingInlineSection?.querySelector?.(":scope > .turn-error-notice") || null;
-    const inlineSig = typeof turnErrorSignature === "function"
-      ? turnErrorSignature(inlineError, { canRetry: false, retrying: false }) : "";
+    const inlineSig = turnErrorSignature(inlineError, { canRetry: false, retrying: false });
     if (existingInlineSection && existingInlineNotice && inlineSig && existingInlineNotice.dataset?.errorSignature === inlineSig) {
       children.push(existingInlineSection);
     } else {
@@ -1155,12 +1127,10 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
     activeRenderedItems.get(key).node?.messageActionBinding?.dispose();
     activeRenderedItems.delete(key);
   }
-  if (typeof pruneStreamPacer === "function") {
-    pruneStreamPacer(
-      streamKeyPrefix ? new Set([...itemKeys].map(key => `${streamKeyPrefix}${key}`)) : itemKeys,
-      streamKeyPrefix
-    );
-  }
+  pruneStreamPacer(
+    streamKeyPrefix ? new Set([...itemKeys].map(key => `${streamKeyPrefix}${key}`)) : itemKeys,
+    streamKeyPrefix
+  );
   for (const key of activeRenderedTurns.keys()) if (!turnKeys.has(key)) activeRenderedTurns.delete(key);
   const retiredActivities = [];
   for (const key of [...activeRenderedActivities.keys()]) if (!activityKeys.has(key)) {
@@ -1185,8 +1155,7 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
   let anchorAdjustedScroll = false;
   const activityAutoCollapsed = prevOpenActivities.some(node => node?.isConnected && !node.open);
   const hiddenByLayout = root.clientHeight === 0 && root.scrollHeight === 0;
-  if ((!sorted.length || !keepScroll || !bottom || activityAutoCollapsed)
-      && typeof clearScrollShrinkBuffer === "function") {
+  if ((!sorted.length || !keepScroll || !bottom || activityAutoCollapsed)) {
     clearScrollShrinkBuffer(root);
   }
   if (!hiddenByLayout) {
@@ -1198,7 +1167,7 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
       }
     }
     else if (keepScroll && bottom) {
-      if (typeof settleScrollAfterContentChange === "function" && shrinkBaseline) {
+      if (shrinkBaseline) {
         // 底部收缩缓冲仅用于吸收运行中/流式输出阶段的瞬时高度抖动；空闲或轮次结束后不再吸收并立即清零旧缓冲，
         // 避免无后续内容增长时在会话底部长期残留空白垫片。
         scrollMutated = settleScrollAfterContentChange(root, shrinkBaseline, {
@@ -1227,9 +1196,7 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
     pane.updateScrollControl?.();
     pane.scheduleHistoryLoad?.();
   }
-  if (typeof resolvePendingFileReferencesInRoot === "function") {
-    resolvePendingFileReferencesInRoot(root, pane?.markdownOptions || null);
-  }
+  resolvePendingFileReferencesInRoot(root, pane?.markdownOptions || null);
   pane.onRenderComplete?.({
     renderableTurns,
     windowPlan,
@@ -1244,8 +1211,7 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
     // 非贴底锚点回拉 scrollTop 后，同步对齐新视口位置周围的虚拟窗口切片，避免被 Pin 锚点四周残留空白 spacer。
     pane.scheduleWindowSyncOnScroll?.();
   }
-  if (typeof observeSendTimingMessages === "function")
-    observeSendTimingMessages(activeThreadId, root, activeRenderedItems,
+  observeSendTimingMessages(activeThreadId, root, activeRenderedItems,
       (globalThis.performance?.now?.() ?? Date.now()) - timingRenderStarted);
 }
 function restoreTranscriptViewport(mainPane, { followMessages, scrollTop, anchor }) {
@@ -1255,7 +1221,7 @@ function restoreTranscriptViewport(mainPane, { followMessages, scrollTop, anchor
   }
   const root = mainPane?.refs?.messages || $("#messages");
   if (!root) return;
-  if (typeof clearScrollShrinkBuffer === "function") clearScrollShrinkBuffer(root);
+  clearScrollShrinkBuffer(root);
   if (root.clientHeight === 0 && root.scrollHeight === 0) return;
   const beforeTop = root.scrollTop;
   root.scrollTop = followMessages ? root.scrollHeight : scrollTop || 0;
@@ -1265,27 +1231,27 @@ function restoreTranscriptViewport(mainPane, { followMessages, scrollTop, anchor
     root.scrollTop += anchorNode.getBoundingClientRect().top - root.getBoundingClientRect().top - anchor.offset;
   if (typeof messagesWidthAnchor !== "undefined") messagesWidthAnchor?.noteProgrammaticScroll?.(root, beforeTop);
   mainPane?.setHistoryScrollTop?.(root.scrollTop);
-  if (typeof restoreTrackedScrollersIn === "function") restoreTrackedScrollersIn(root, ".tool-output, .turn-plan");
+  restoreTrackedScrollersIn(root, ".tool-output, .turn-plan");
   if (!followMessages && typeof messagesWidthAnchor !== "undefined") messagesWidthAnchor?.scheduleRefresh();
 }
 export function restoreTranscript(id) {
-  const scope = typeof privateInputScope === "function" ? privateInputScope(session) : null;
+  const scope = privateInputScope(session);
   const returning = relatedReturnTranscript?.scope === scope
     && relatedReturnTranscript.threadId === id ? relatedReturnTranscript : null;
-  const liveStore = typeof getLiveThreadStore === "function" && scope
+  const liveStore = scope
     ? getLiveThreadStore(scope, id, { touch: true }) : null;
-  const mainPane = typeof getMainConversationPane === "function" ? getMainConversationPane() : null;
+  const mainPane = getMainConversationPane();
   if (liveStore?.hydrated) {
     const cachedView = normalizeRelatedView(liveStore.relatedView, id);
     if ((relatedSessionView?.kind === "side" || cachedView?.kind === "side") && liveStore.sideHistoryVersion !== 1) {
-      if (typeof removeLiveThreadStore === "function") removeLiveThreadStore(scope, id);
+      removeLiveThreadStore(scope, id);
       transcriptCache.remove(session?.device.id, id);
       if (readScope) void readCache.remove(readScope, "transcript", id).catch(() => {});
       return null;
     }
     // 命中多会话实时状态池（Per-Thread Live Store）：隔离克隆恢复最新纯数据与 DOM 视图池，实现切换会话零加载展示，
     // 同时确保主会话 turns 与 liveStore 绝不共享可变 turn.items 引用。
-    const view = returning?.view || (typeof takeLiveThreadView === "function" ? takeLiveThreadView(scope, id) : null);
+    const view = returning?.view || (takeLiveThreadView(scope, id));
     if (returning) {
       setSelectedModel(returning.selectedModel); setSelectedEffort(returning.selectedEffort);
       setRelatedReturnTranscript(null);
@@ -1308,11 +1274,11 @@ export function restoreTranscript(id) {
         for (const [key, value] of view.activities) mainPane.state.renderedActivities.set(key, value);
       }
       let restoredThread = liveStore.thread?.id === id ? { ...liveStore.thread } : undefined;
-      if (restoredThread && typeof blockingRequestState === "function") {
+      if (restoredThread) {
         const blocking = blockingRequestState(id);
         if (Array.isArray(blocking?.requests)) {
           if (blocking.includesAsyncQuestions) restoredThread.requests = [...blocking.requests];
-          else if (typeof replaceBlockingRequests === "function") replaceBlockingRequests(restoredThread, blocking.requests);
+          else replaceBlockingRequests(restoredThread, blocking.requests);
         } else if (blocking?.completed?.size && Array.isArray(restoredThread.requests)) {
           restoredThread.requests = restoredThread.requests.filter(req => !blocking.completed.has(JSON.stringify(req?.id)));
         }
@@ -1358,7 +1324,7 @@ export function restoreTranscript(id) {
     };
     setRecentHistoryPage(snapshot);
     // 切回已在后台流式输出的会话时，直接以当前已累计全文长度打底，绝不从第 0 字重播打字机。
-    if (mainPane && typeof seedStreamPacerFromTurns === "function") {
+    if (mainPane) {
       seedStreamPacerFromTurns(restoredTurns, mainPane.streamKeyPrefix || "", mainPane.state?.renderedItems || null);
     }
     renderMessages();
@@ -1411,7 +1377,7 @@ export function restoreTranscript(id) {
     });
   }
   setRecentHistoryPage(cached);
-  if (mainPane && typeof seedStreamPacerFromTurns === "function") {
+  if (mainPane) {
     seedStreamPacerFromTurns(nextTurns, mainPane.streamKeyPrefix || "", mainPane.state?.renderedItems || null);
   }
   renderMessages();

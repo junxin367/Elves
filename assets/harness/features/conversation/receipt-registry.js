@@ -26,7 +26,7 @@ export function reserveReceipt(payload) {
 function scheduleMainPaneAfterPendingClear() {
   // history-view.js 的消息操作栏以 !pending 门控编辑按钮；待确认回执从有到无时统一通知已初始化主面板重绘，
   // 覆盖人工确认、放弃等待、非重载回执结案及重读失败兜底等全部清除出口。
-  const mainPane = typeof getMainConversationPane === "function" ? getMainConversationPane() : null;
+  const mainPane = getMainConversationPane();
   if (mainPane?.threadId && mainPane.state?.historyInitialized && !mainPane.state?.creating) {
     mainPane.scheduleMessages?.();
   }
@@ -38,10 +38,10 @@ export function syncReceiptView({ notifySide = true, prevHadPending = false } = 
   setPending(nextPending);
   if (hadPending && !nextPending) scheduleMainPaneAfterPendingClear();
   if (notifySide && (prevPending !== nextPending || (hadPending && !nextPending))) {
-    const mainPane = typeof getMainConversationPane === "function" ? getMainConversationPane() : null;
+    const mainPane = getMainConversationPane();
     mainPane?.handleReceiptChanged?.();
   }
-  if (notifySide && typeof notifySidePanesReceiptChanged === "function") notifySidePanesReceiptChanged();
+  if (notifySide) notifySidePanesReceiptChanged();
 }
 export function syncReceiptSelection() {
   syncReceiptView({ notifySide: false });

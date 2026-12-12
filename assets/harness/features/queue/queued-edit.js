@@ -94,9 +94,7 @@ function collectQueueInsertBeforeIds(thread, messageId) {
   const after = messages.slice(index + 1)
     .filter(item => item && typeof item.id === "string" && item.id)
     .map(item => item.id);
-  const normalized = typeof normalizeQueueInsertBeforeIds === "function"
-    ? normalizeQueueInsertBeforeIds(after)
-    : (after.length ? after : null);
+  const normalized = normalizeQueueInsertBeforeIds(after);
   return normalized;
 }
 
@@ -104,9 +102,7 @@ function collectQueueInsertBeforeIds(thread, messageId) {
 // 过滤已取回的 removedId 与重复项；若具备本次最新队列快照，按当前队列靠前顺序排列，
 // 确保连续取回多条或与已有普通草稿合并后，重发入队仍回到最靠前的原位。
 function mergeQueueInsertBeforeIds(baseIds, incomingIds, { removedId = "", currentQueueIds = null } = {}) {
-  const normalize = list => (typeof normalizeQueueInsertBeforeIds === "function"
-    ? normalizeQueueInsertBeforeIds(list)
-    : (Array.isArray(list) && list.length ? list.filter(id => typeof id === "string" && id) : null));
+  const normalize = list => (normalizeQueueInsertBeforeIds(list));
   const base = normalize(baseIds) || [];
   const incoming = normalize(incomingIds) || [];
   const combined = [];
@@ -147,11 +143,7 @@ export function buildDraftFromQueuedPayload(source, queueInsertBeforeIds = null)
   const files = (Array.isArray(source.files) ? source.files : [])
     .filter(file => isLocalInput(file))
     .map(file => ({ ...file }));
-  const normalizedAnchors = typeof normalizeQueueInsertBeforeIds === "function"
-    ? normalizeQueueInsertBeforeIds(queueInsertBeforeIds ?? source.queueInsertBeforeIds)
-    : (Array.isArray(queueInsertBeforeIds ?? source.queueInsertBeforeIds)
-      ? (queueInsertBeforeIds ?? source.queueInsertBeforeIds)
-      : null);
+  const normalizedAnchors = normalizeQueueInsertBeforeIds(queueInsertBeforeIds ?? source.queueInsertBeforeIds);
   return {
     text: input.text || "",
     skills: Array.isArray(input.skills) ? input.skills.map(skill => ({ ...skill })) : [],
@@ -417,12 +409,10 @@ function applyRemovedQueueSnapshot(threadId, result, { pane = null, readVersion 
   const isSide = Boolean(pane && !pane.primaryMain);
   const targets = [];
   if (isSide && pane && !pane.disposed) targets.push(pane);
-  const mainPane = typeof getMainConversationPane === "function" ? getMainConversationPane() : null;
+  const mainPane = getMainConversationPane();
   if (mainPane && !targets.includes(mainPane) && mainPane.threadId === threadId) targets.push(mainPane);
-  if (typeof getConversationPanesForThread === "function") {
-    for (const candidate of getConversationPanesForThread(threadId)) {
-      if (candidate && !candidate.disposed && !targets.includes(candidate)) targets.push(candidate);
-    }
+  for (const candidate of getConversationPanesForThread(threadId)) {
+    if (candidate && !candidate.disposed && !targets.includes(candidate)) targets.push(candidate);
   }
   for (const target of targets) {
     if (Array.isArray(result?.queuedMessages)) {
@@ -464,9 +454,7 @@ export function applyWithdrawnQueuedMessageDraft(threadId, result, {
   const mainState = readMainSessionState();
   const mainShowsThread = !mainState.creating && mainState.selectedId === threadId && Boolean(getMainPaneRef("prompt"));
   const sideShowsThread = isSide && !pane.disposed && pane.threadId === threadId && Boolean(pane.composer?.refs?.prompt);
-  const sidePanes = typeof getConversationPanesForThread === "function"
-    ? getConversationPanesForThread(threadId).filter(candidate => candidate && !candidate.primaryMain && !candidate.disposed)
-    : (isSide && pane && !pane.disposed ? [pane] : []);
+  const sidePanes = getConversationPanesForThread(threadId).filter(candidate => candidate && !candidate.primaryMain && !candidate.disposed);
   if (isSide && pane && !pane.disposed && !sidePanes.includes(pane)) sidePanes.push(pane);
   const liveSidePane = sideShowsThread
     ? pane
@@ -516,7 +504,7 @@ export function applyWithdrawnQueuedMessageDraft(threadId, result, {
         // 直接交互取回按 user-edit 聚焦并定位末尾；延迟回执结案按 passive-restore 避免打断审批/问答填写。
         if (interactive) {
           focusPromptEditor(promptEl, { intent: "user-edit", selectEnd: true });
-          if (typeof resizeComposerInput === "function") resizeComposerInput({ followEnd: true });
+          resizeComposerInput({ followEnd: true });
         } else {
           focusPromptEditor(promptEl, { intent: "passive-restore" });
         }
@@ -550,13 +538,13 @@ export async function beginQueuedMessageEdit(threadId, message, pane = null) {
   const activeThreadId = () => (isSide ? (pane.threadId || "") : readMainSessionState().selectedId);
   const activeThread = () => (isSide ? (pane.state?.thread?.id === threadId ? pane.state.thread : null) : readMainSessionState().thread);
   const activeReceipt = () => (isSide
-    ? (threadId && typeof receiptForPayload === "function" ? receiptForPayload({ threadId }) : null)
+    ? (threadId ? receiptForPayload({ threadId }) : null)
     : pending);
   const isPaneBusy = () => (isSide
-    ? Boolean(pane.composer?.state?.sending || (threadId && typeof receiptActivityForThread === "function" && receiptActivityForThread(threadId)?.busy))
+    ? Boolean(pane.composer?.state?.sending || (threadId && receiptActivityForThread(threadId)?.busy))
     : getBusy());
   const isPaneStopping = () => (isSide
-    ? Boolean(pane.composer?.state?.stopping || (threadId && typeof receiptActivityForThread === "function" && receiptActivityForThread(threadId)?.stopping))
+    ? Boolean(pane.composer?.state?.stopping || (threadId && receiptActivityForThread(threadId)?.stopping))
     : getStopping());
   const activeEditingMsg = () => (isSide ? null : editingMessage);
   const promptEl = () => (isSide ? pane.composer?.refs?.prompt : getMainPaneRef("prompt"));
@@ -565,13 +553,11 @@ export async function beginQueuedMessageEdit(threadId, message, pane = null) {
     if (isSide) { if (!pane.disposed) pane.composer?.updateComposer?.(); }
     else updateComposer();
   };
-  const threadQueuedBusy = () => (typeof hasQueuedActionBusyForThread === "function"
-    ? hasQueuedActionBusyForThread(threadId)
-    : queuedActionBusy.size > 0);
-  const paneOnline = () => (isSide && typeof backendConnected === "function" ? backendConnected(activeThread() || threadId) : getConnected());
+  const threadQueuedBusy = () => (hasQueuedActionBusyForThread(threadId));
+  const paneOnline = () => (isSide ? backendConnected(activeThread() || threadId) : getConnected());
   const instanceId = isSide
     ? (conversationInstanceId(activeThread()) || activeInstanceId())
-    : (typeof activeInstanceId === "function" ? activeInstanceId() : "");
+    : (activeInstanceId());
 
   if (!threadId || !messageId || activeThreadId() !== threadId || activeThread()?.id !== threadId
       || message.action === "compact" || message.remoteDeliveryState === "accepted"
@@ -579,8 +565,8 @@ export async function beginQueuedMessageEdit(threadId, message, pane = null) {
       || (message.submission?.status && message.submission.status !== "queued")
       || threadReadOnly(threadId) || !paneOnline() || isPaneBusy() || isPaneStopping() || activeReceipt()
       || threadQueuedBusy() || att()?.isLoading?.() === true
-      || (typeof threadDeletionLocked === "function" && threadDeletionLocked(threadId))
-      || (typeof sessionInstanceEnabled === "function" && instanceId && !sessionInstanceEnabled(instanceId))) return false;
+      || (threadDeletionLocked(threadId))
+      || (instanceId && !sessionInstanceEnabled(instanceId))) return false;
   if (activeEditingMsg()) {
     focusPromptEditor(promptEl(), { intent: "user-edit" });
     return false;
@@ -641,7 +627,7 @@ export async function beginQueuedMessageEdit(threadId, message, pane = null) {
     const hasOtherBusy = Boolean(
       (isSide
         ? pane.composer?.state?.sending
-        : (typeof readMainComposerState === "function" && readMainComposerState()?.sending === true))
+        : (readMainComposerState()?.sending === true))
       || finishActivity?.hasOtherBusy?.() === true
     );
     const currentVersion = isSide ? pane.bindingEpoch : readMainSessionState().selectionVersion;
@@ -649,8 +635,8 @@ export async function beginQueuedMessageEdit(threadId, message, pane = null) {
         || session?.device?.id !== deviceId
         || (generation !== null && typeof recoveryGeneration !== "undefined" && recoveryGeneration !== generation)
         || activeEditingMsg() || hasOtherBusy || isPaneStopping() || activeReceipt()
-        || (typeof threadDeletionLocked === "function" && threadDeletionLocked(threadId))
-        || (typeof sessionInstanceEnabled === "function" && instanceId && !sessionInstanceEnabled(instanceId))
+        || (threadDeletionLocked(threadId))
+        || (instanceId && !sessionInstanceEnabled(instanceId))
         || !paneOnline() || threadReadOnly(threadId)) return false;
 
     const fallbackQueueInsertBeforeIds = collectQueueInsertBeforeIds(activeThread(), messageId);
@@ -682,7 +668,7 @@ export async function beginQueuedMessageEdit(threadId, message, pane = null) {
     reportMutationError(error, owner);
     if (!error?.notSubmitted && error?.code !== 401 && paneOnline()
         && !receiptForPayload(payload) && activeThreadId() === threadId) {
-      const targetPane = isSide ? pane : (typeof getMainConversationPane === "function" ? getMainConversationPane() : null);
+      const targetPane = isSide ? pane : (getMainConversationPane());
       void targetPane?.reloadQueue?.().catch(() => {});
     }
     return false;
@@ -706,8 +692,7 @@ export function finishQueuedMessageEdit(edit) {
       cursor = cursor.previousEdit;
     }
   }
-  const previous = typeof validQueuedMessageEdit === "function"
-    && validQueuedMessageEdit(edit.previousEdit)
+  const previous = validQueuedMessageEdit(edit.previousEdit)
     && edit.previousEdit.threadId === edit.threadId
     ? edit.previousEdit : null;
   if (isHead) {
@@ -716,17 +701,13 @@ export function finishQueuedMessageEdit(edit) {
   } else if (parent) {
     parent.previousEdit = previous;
   }
-  if (typeof cancelPromptOptimizationForScope === "function" && typeof promptOptimizationScopeKey === "function") {
-    cancelPromptOptimizationForScope(promptOptimizationScopeKey(privateInputScope(session), edit.threadId, edit.editId));
-  }
-  const sidePanes = typeof editingQueuedPanesForEdit === "function" ? editingQueuedPanesForEdit(edit) : [];
-  if (typeof persistQueuedEditDraft === "function") void persistQueuedEditDraft(edit, true).catch(() => {});
-  const mainPane = typeof getMainConversationPane === "function" ? getMainConversationPane() : null;
+  cancelPromptOptimizationForScope(promptOptimizationScopeKey(privateInputScope(session), edit.threadId, edit.editId));
+  const sidePanes = editingQueuedPanesForEdit(edit);
+  void persistQueuedEditDraft(edit, true).catch(() => {});
+  const mainPane = getMainConversationPane();
   mainPane?.removeQueuedEditFromState?.(edit.threadId, edit.editId);
-  if (typeof getConversationPanesForThread === "function") {
-    for (const candidate of getConversationPanesForThread(edit.threadId)) {
-      if (candidate !== mainPane) candidate.removeQueuedEditFromState?.(edit.threadId, edit.editId);
-    }
+  for (const candidate of getConversationPanesForThread(edit.threadId)) {
+    if (candidate !== mainPane) candidate.removeQueuedEditFromState?.(edit.threadId, edit.editId);
   }
   persistQueuedEdits(false, edit.threadId);
   if (editingQueuedMessage === edit) {
@@ -754,9 +735,7 @@ export function finishQueuedMessageEdit(edit) {
 }
 
 export function completeQueuedEditAction(_action, payload) {
-  const edit = typeof queuedEditById === "function"
-    ? queuedEditById(payload?.threadId, payload?.editId)
-    : queuedEdits.get(payload?.threadId);
+  const edit = queuedEditById(payload?.threadId, payload?.editId);
   if (edit) finishQueuedMessageEdit(edit);
 }
 
@@ -776,12 +755,12 @@ export function maybeEditLastQueuedMessageFromKeydown(pane = null) {
   const threadId = isSide ? (pane.threadId || "") : readMainSessionState().selectedId;
   const thread = isSide ? (pane.state?.thread?.id === threadId ? pane.state.thread : null) : readMainSessionState().thread;
   const creating = isSide ? false : readMainSessionState().creating;
-  const activeEdit = isSide && typeof getPaneEditingQueuedMessage === "function"
+  const activeEdit = isSide
     ? getPaneEditingQueuedMessage(pane) : editingQueuedMessage;
   const activeReceipt = isSide
-    ? (threadId && typeof receiptForPayload === "function" ? receiptForPayload({ threadId }) : null)
+    ? (threadId ? receiptForPayload({ threadId }) : null)
     : pending;
-  const activity = isSide && threadId && typeof receiptActivityForThread === "function" ? receiptActivityForThread(threadId) : null;
+  const activity = isSide && threadId ? receiptActivityForThread(threadId) : null;
   const isBusy = isSide ? Boolean(pane.composer?.state?.sending || activity?.busy) : getBusy();
   const isStopping = isSide ? Boolean(pane.composer?.state?.stopping || activity?.stopping) : getStopping();
   const activeEditingMsg = isSide ? null : editingMessage;
@@ -789,15 +768,15 @@ export function maybeEditLastQueuedMessageFromKeydown(pane = null) {
   const att = isSide ? pane.composer?.attachments : getMainPaneAttachments();
   const instanceId = isSide
     ? (conversationInstanceId(thread) || activeInstanceId())
-    : (typeof activeInstanceId === "function" ? activeInstanceId() : "");
-  const paneOnline = isSide && typeof backendConnected === "function" ? backendConnected(thread || threadId) : getConnected();
+    : (activeInstanceId());
+  const paneOnline = isSide ? backendConnected(thread || threadId) : getConnected();
   if (creating || !threadId || thread?.id !== threadId || !paneOnline || threadReadOnly(threadId)
       || isBusy || isStopping || activeReceipt || activeEditingMsg || activeEdit
-      || (typeof hasQueuedActionBusyForThread === "function" ? hasQueuedActionBusyForThread(threadId) : queuedActionBusy.size > 0)
+      || (hasQueuedActionBusyForThread(threadId))
       || promptNode?.disabled
       || att?.isLoading?.() === true
-      || (typeof threadDeletionLocked === "function" && threadDeletionLocked(threadId))
-      || (typeof sessionInstanceEnabled === "function" && instanceId && !sessionInstanceEnabled(instanceId))) return false;
+      || (threadDeletionLocked(threadId))
+      || (instanceId && !sessionInstanceEnabled(instanceId))) return false;
   if (thread.backend === "claude" && thread.capabilities?.remoteQueue !== true) return false;
   const currentDraft = isSide ? pane.composer?.draftSnapshot?.() : snapshotDraft();
   if (!inputDraftEmpty(currentDraft)) return false;

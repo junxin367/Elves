@@ -26,11 +26,7 @@ function joinBadgeClasses(existing = "", tokens = []) {
 }
 
 function createBadgeNode(tag, className = "", text = undefined) {
-  if (typeof element === "function") return element(tag, className, text);
-  const node = document.createElement(tag);
-  if (className) node.className = className;
-  if (text != null) node.textContent = text;
-  return node;
+  return element(tag, className, text);
 }
 
 /**

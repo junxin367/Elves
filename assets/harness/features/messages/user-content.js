@@ -128,8 +128,7 @@ export function messageCopyText(item) {
     return display.questionReplies.map(reply => `${reply.question.trim()}\n${reply.answer}`).join("\n\n");
   }
   // 复制整条带引用的用户消息时，按后端同构“引用在前、提问在后”纯净 Markdown 导出，保持所发即所拷。
-  if (Array.isArray(item.quotedReferences) && item.quotedReferences.length
-      && typeof extractEditableQuotesFromItem === "function" && typeof formatQuotesForCopy === "function") {
+  if (Array.isArray(item.quotedReferences) && item.quotedReferences.length) {
     const editableQuotes = extractEditableQuotesFromItem(item, textContent(item));
     if (editableQuotes.length) return formatQuotesForCopy(editableQuotes, display.text);
   }
@@ -176,23 +175,21 @@ export function userMessageSkillOptions(item, threadId = readMainSessionState().
   // - Codex 保持原有 `$name` 与 `SKILL.md` 链接解析。
   if (backend === "claude" || backend === "antigravity") {
     if (!threadId) return {};
-    const target = typeof resolveSkillTargetContext === "function"
-      ? resolveSkillTargetContext({
+    const target = resolveSkillTargetContext({
           creating: false,
           threadId,
           thread: ctx?.thread ?? ctx?.pane?.state?.thread ?? null,
           backend,
           instanceId: ctx?.instanceId || undefined,
           requireConfirmedInstance: false
-        })
-      : null;
+        });
     if (!target?.scope) return {};
     const catalog = resolveSessionSkillList(target.scope, {
       skillScope,
       skillChoices,
       skillCatalogs: typeof skillCatalogs !== "undefined" ? skillCatalogs : null,
       globalSkillChoices: [],
-      skillScopeKey: typeof skillScopeKey === "function" ? skillScopeKey : value => value
+      skillScopeKey: skillScopeKey
     });
     const prefix = `${backend}-skill:`;
     const byCommand = new Map();
@@ -217,7 +214,7 @@ export function userMessageSkillOptions(item, threadId = readMainSessionState().
     skillChoices,
     skillCatalogs: typeof skillCatalogs !== "undefined" ? skillCatalogs : null,
     globalSkillChoices: typeof globalSkillChoices !== "undefined" ? globalSkillChoices : [],
-    skillScopeKey: typeof skillScopeKey === "function" ? skillScopeKey : value => value
+    skillScopeKey: skillScopeKey
   }) : [];
   const byPath = new Map();
   for (const skill of catalog) {
@@ -265,8 +262,7 @@ export function loadMessageSkillChoices(items, options = null) {
   let payload = { threadId: targetId };
   if (isolated) {
     // Claude 与 Antigravity 历史气泡仅按各自已确认实例的隔离作用域拉取目录，绝不借用或污染 Codex 全局目录。
-    const target = typeof resolveSkillTargetContext === "function"
-      ? resolveSkillTargetContext({
+    const target = resolveSkillTargetContext({
           creating: false,
           threadId: targetId,
           thread: options?.thread ?? null,
@@ -274,21 +270,20 @@ export function loadMessageSkillChoices(items, options = null) {
           instanceId: options?.instanceId || undefined,
           requireConfirmedInstance: true,
           requireEnabledInstance: true
-        })
-      : null;
+        });
     if (!target?.scope || !target?.payload?.instanceId) return;
     scope = target.scope;
     payload = target.payload;
   }
   if (customThreadId) {
     const hasCache = skillScope === scope
-      || (typeof skillCatalogUsable === "function" && skillCatalogUsable(scope))
-      || (typeof skillCatalogs !== "undefined" && typeof skillScopeKey === "function" && skillCatalogs.has(skillScopeKey(scope)));
-    const authScope = typeof privateInputScope === "function" ? privateInputScope(session) : "";
+      || (skillCatalogUsable(scope))
+      || (typeof skillCatalogs !== "undefined" && skillCatalogs.has(skillScopeKey(scope)));
+    const authScope = privateInputScope(session);
     const loadKey = `${authScope}:${scope}`;
     if (hasCache || paneSkillLoadScopes.has(loadKey)) return;
     paneSkillLoadScopes.add(loadKey);
-    const loader = typeof loadPaneSkillChoices === "function" ? loadPaneSkillChoices : loadSkillChoices;
+    const loader = loadPaneSkillChoices;
     void loader(scope, payload).catch(() => { paneSkillLoadScopes.delete(loadKey); });
     return;
   }
@@ -301,7 +296,7 @@ export async function markVisibleThreadRead(id = readMainSessionState().selected
   // 用户要求显式进入会话后立即提交已读；opened 只由正文初始化完成的导航路径传入，
   // 绕过 followMessages，避免恢复旧阅读位置时点击会话仍残留蓝点。
   const explicitOpen = opened === true;
-  const targetPane = pane || (typeof getMainConversationPane === "function" ? getMainConversationPane() : null);
+  const targetPane = pane || (getMainConversationPane());
   // ARCH-004 Phase 4（P1-1）：分离历史窗口期间用户正在查阅旧历史而非实时尾，
   // 无论是否 opened: true，一律拦截 POST /api/action/markRead 防止误消未读红点。
   if (targetPane?.windowController?.mode === WINDOW_MODES.DETACHED) {
@@ -312,7 +307,7 @@ export async function markVisibleThreadRead(id = readMainSessionState().selected
   const activeThread = st.thread;
   if (pane && (pane.disposed || !pane.visible)) return;
   const isSidePane = Boolean(targetPane && !targetPane.primaryMain);
-  const paneOnline = isSidePane && typeof backendConnected === "function"
+  const paneOnline = isSidePane
     ? backendConnected(activeThread || id)
     : getConnected();
   if (!id || id !== activeThreadId || activeThread?.id !== id || threadActionReadOnly("markRead", id) || !paneOnline
@@ -320,9 +315,9 @@ export async function markVisibleThreadRead(id = readMainSessionState().selected
       || threadDeletionLocked(id) || threadDeleted(id) || document.hidden
       || !explicitOpen && !st.followMessages) return;
   if (readMarkRequests.has(id)) return readMarkRequests.get(id);
-  const deviceId = session?.device?.id, readVersion = st.messageVersion;
-  const readScope = typeof privateInputScope === "function" ? privateInputScope(session) : deviceId;
-  const currentReadScope = () => (typeof privateInputScope === "function" ? privateInputScope(session) : session?.device?.id);
+  const readVersion = st.messageVersion;
+  const readScope = privateInputScope(session);
+  const currentReadScope = () => (privateInputScope(session));
   const isSideThread = isSidePane || activeThread?.viewKind === "side";
   const suppressionTokens = sidebarReadRefreshSuppressions._tokens
     || (sidebarReadRefreshSuppressions._tokens = new Map());
@@ -344,7 +339,7 @@ export async function markVisibleThreadRead(id = readMainSessionState().selected
       && currentSidebar.recentPriorityIds.includes(id);
     const alreadyClearable = Array.isArray(currentSidebar?.recentPriorityClearableIds)
       && currentSidebar.recentPriorityClearableIds.includes(id);
-    if (inPriority && !alreadyClearable && typeof loadSidebar === "function") {
+    if (inPriority && !alreadyClearable) {
       void loadSidebar(null, { fresh: true, resourcePriority: "background" }).catch(() => {});
     }
   }, 5_000);

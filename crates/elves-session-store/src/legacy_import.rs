@@ -3,7 +3,7 @@
 //! 【向后兼容保留声明（强制）】
 //! - 用途：用于平滑迁移旧版 `{id}.json` 整会话文件（含 `claude-session-turns/<id>.json` 等
 //!   旧轮次侧文件及携带 `turns` / `items` 的整会话 JSON），避免老用户升级后丢失历史对话。
-//! - 计划保留期限：保留至 **`v0.3.0`（或正式发版满 90 天）** 后评估移除；
+//! - 计划保留期限：保留至 **`v0.4.0` 或 `2027-06-30` 前**评估移除；
 //!   到期核对旧格式零残留后整文件退场，不得长期固化为永久写路径。
 //! - 清理台账登记：已在 `docs/待跟进/架构优化方向索引.md` 登记对应的向后兼容清理项。
 
@@ -63,7 +63,7 @@ pub struct LegacyImportReport {
     pub deferred_blobs: usize,
 }
 
-/// 【向后兼容入口（计划保留至 `v0.3.0` 或正式发版满 90 天后评估移除；已在 `docs/待跟进/架构优化方向索引.md` 登记清理项）】
+/// 【向后兼容入口（计划保留至 `v0.4.0` 或 `2027-06-30` 前评估移除；已在 `docs/待跟进/架构优化方向索引.md` 登记清理项）】
 ///
 /// 将旧版 `{id}.json` 整会话 JSON（兼容对象形态 `{ turns }` 与裸数组形态 `[turn, ...]`）以单事务幂等拆解
 /// 导入 4 张规范化表，大输出按默认阈值自动压缩存入 `session_item_outputs`。
@@ -78,7 +78,7 @@ pub fn import_legacy_session_json(
     import_legacy_session_json_with_threshold(conn, meta, legacy_json, DEFAULT_DEFER_OUTPUT_BYTES)
 }
 
-/// 【向后兼容入口（计划保留至 `v0.3.0` 或正式发版满 90 天后评估移除；已在 `docs/待跟进/架构优化方向索引.md` 登记清理项）】
+/// 【向后兼容入口（计划保留至 `v0.4.0` 或 `2027-06-30` 前评估移除；已在 `docs/待跟进/架构优化方向索引.md` 登记清理项）】
 ///
 /// 允许自定义大输出拆离阈值的旧版 `{id}.json` 事务导入入口，便于测试与按需调参。
 pub fn import_legacy_session_json_with_threshold(

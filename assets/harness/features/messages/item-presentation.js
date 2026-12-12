@@ -388,10 +388,8 @@ export function reconcileChildren(root, children) {
   }
   while (cursor) { const next = cursor.nextSibling; cursor.remove(); cursor = next; }
   // 真实插入、跨父迁移或重排会让浏览器把子树内可滚容器 scrollTop 归零；统一在此按宿主可见态恢复或标记待恢复。
-  if (moved.length && typeof restoreTrackedScrollersIn === "function" && typeof markTrackedScrollersHiddenIn === "function") {
-    const visibleHost = typeof isElementLayoutVisible === "function"
-      ? isElementLayoutVisible(root)
-      : Boolean(root && root.isConnected !== false && root.clientHeight > 0);
+  if (moved.length) {
+    const visibleHost = isElementLayoutVisible(root);
     for (const child of moved) {
       if (visibleHost) restoreTrackedScrollersIn(child, ".tool-output, .turn-plan");
       else markTrackedScrollersHiddenIn(child, ".tool-output, .turn-plan");

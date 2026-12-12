@@ -188,9 +188,7 @@ export function mountConversationNaming(page) {
     // Antigravity 实例暂不支持作为自动命名引擎（后端 conversation_naming.rs 同步拒绝 antigravity:*）；
     // 未安装的本机默认槽位不在「会话命名」下拉中透出，已保存的旧配置单独保留为禁用项供用户核对。
     const allInstances = availableSessionInstances();
-    const installed = typeof installedSessionInstances === "function"
-      ? installedSessionInstances(allInstances)
-      : allInstances.filter(instance => instance && instance.installed !== false);
+    const installed = installedSessionInstances(allInstances);
     const choices = installed.map(instance => {
       const blocked = instance.backend === "antigravity";
       return { value: instance.id, label: blocked ? `${instance.label}（暂不可用）` : instance.label,

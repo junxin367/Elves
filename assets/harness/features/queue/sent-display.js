@@ -3,7 +3,7 @@
 import { dispatchToSubscribedPanes, readMainSessionState } from "../../core/pane-registry.js";
 import { session } from "../../core/state.js";
 import { stagedImageUrl } from "../../local-inputs.js";
-import { queueMessageDisplayPrompt, queueMessageIdentity, queueMessageQuotes, queueMessageText } from "./state.js";
+import { queueMessageDisplayPrompt, queueMessageIdentity, queueMessageQuotes } from "./state.js";
 import { normalizeQuoteInput } from "../quotes/model.js";
 import { privateInputScope } from "../session/capabilities.js";
 
@@ -103,7 +103,7 @@ export function confirmSendDisplay(payload, result, { steering = false, paneTurn
       ? payload.remoteVideos : null;
     const quotedReferences = Array.isArray(payload.quotes) && payload.quotes.length
       ? payload.quotes
-          .map(entry => (typeof normalizeQuoteInput === "function" ? normalizeQuoteInput(entry) : entry))
+          .map(entry => (normalizeQuoteInput(entry)))
           .filter(Boolean)
       : null;
     record.item = {
@@ -140,12 +140,8 @@ export function reconcileSentMessageDisplays(id, messages) {
   if (!Array.isArray(messages)) return false;
   let changed = false;
   for (const message of messages) {
-    const quotes = typeof queueMessageQuotes === "function"
-      ? queueMessageQuotes(message)
-      : (message.context?.quotes || message.context?.composerDraft?.quotes || []);
-    const prompt = typeof queueMessageDisplayPrompt === "function"
-      ? queueMessageDisplayPrompt(message)
-      : queueMessageText(message);
+    const quotes = queueMessageQuotes(message);
+    const prompt = queueMessageDisplayPrompt(message);
     const record = sentMessageDisplayFor(message, id) || rememberSendDisplay({
       threadId: id, clientUserMessageId: queueMessageIdentity(message) || message.id,
       prompt, images: message.context?.imageAttachments || message.images || [],
@@ -296,12 +292,10 @@ export function finishSendDisplay(record, failed = false) {
   if (failed && !record.confirmed) sentMessageDisplays.delete(key);
   if (record.scope === privateInputScope(session)) {
     const packet = { kind: "sentDisplayFinished" };
-    if (typeof dispatchToSubscribedPanes === "function") {
-      dispatchToSubscribedPanes(
-        record.threadId,
-        pane => pane.handleBusEvent?.(packet),
-        { includeMain: true, eventName: "sentDisplay.finished" }
-      );
-    }
+    dispatchToSubscribedPanes(
+      record.threadId,
+      pane => pane.handleBusEvent?.(packet),
+      { includeMain: true, eventName: "sentDisplay.finished" }
+    );
   }
 }

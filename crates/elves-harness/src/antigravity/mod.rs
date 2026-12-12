@@ -943,8 +943,8 @@ pub(crate) struct Antigravity {
     /// 按 `(instance_id, native_id, source)` 对 `harness.antigravity_external_occupancy` 诊断日志做 30s 节流。
     occupancy_log_throttle: std::sync::Mutex<HashMap<(String, String, &'static str), Instant>>,
     controller: OnceLock<Weak<HarnessController>>,
-    /// 独立规范化会话存储桥接（ARCH-R02 阶段 C 起为唯一主读写存储；通过 `new_with_session_store` 提前挂载）。
-    session_store: Arc<OnceLock<Arc<crate::session_store_bridge::SessionStoreBridge>>>,
+    /// 独立规范化会话存储桥接（ARCH-R02 阶段 C / ARCH-R12 起为必填唯一主读写存储）。
+    session_store: Arc<crate::session_store_bridge::SessionStoreBridge>,
     /// ARCH-R02 阶段 B/C / MEM-001 M1：Antigravity 会话正文按字节上限 LRU 有界缓存（替换不可释放的永久 `OnceLock`）。
     turn_cache: Arc<crate::turn_cache::BoundedTurnCache>,
     accepting: AtomicBool,
@@ -1099,26 +1099,26 @@ pub(super) fn normalize_loaded_turns<T: crate::turn_cache::TurnMut>(
 }
 
 impl Antigravity {
-    pub(crate) fn new(directory: &Path) -> anyhow::Result<Arc<Self>> {
-        Self::new_with_session_store(directory, None)
+    /// 仅测试用：打开独立测试目录内的真实 SQLite `SessionStoreBridge` 并构造 Antigravity 引擎（直走唯一生产构造路径）。
+    #[cfg(test)]
+    pub(crate) fn open_for_test(directory: &Path) -> anyhow::Result<Arc<Self>> {
+        let bridge =
+            Arc::new(crate::session_store_bridge::SessionStoreBridge::open_in_dir(directory)?);
+        Self::new_with_session_store(directory, bridge)
     }
 
-    /// 构造 Antigravity 引擎并提前挂载 `session_store`（ARCH-R02 阶段 C / D1 选项 B）：
-    /// 停写旧 `{id}.json` 后，重启期对活跃/排队 `eager` 会话优先从 SQLite WAL 还原最新轮次完成中断收尾，
-    /// 仅当 SQLite 尚未入库时才惰性回退只读旧 `{id}.json`（绝不删除或截断既有用户旧文件）。
+    /// 构造 Antigravity 引擎并挂载必填 `session_store`（ARCH-R02 阶段 C / ARCH-R12）：
+    /// 重启期对活跃/排队 `eager` 会话优先从 SQLite WAL 还原最新轮次完成中断收尾，
+    /// 仅当 SQLite 尚未入库时才惰性回退只读旧 `{id}.json`（绝不删除或截断既有用户旧文件；计划退役：v0.4.0 或 2027-06-30 前）。
     pub(crate) fn new_with_session_store(
         directory: &Path,
-        initial_session_store: Option<Arc<crate::session_store_bridge::SessionStoreBridge>>,
+        session_store: Arc<crate::session_store_bridge::SessionStoreBridge>,
     ) -> anyhow::Result<Arc<Self>> {
         let storage = crate::storage::Database::open(directory)?;
         let mut saved: SavedStore = storage.load(crate::storage::Domain::Antigravity)?;
         let turns_dir = directory.join(TURNS_DIR);
         let deletions = crate::session_deletion::Store::new(directory, "antigravity")?;
         let turn_cache = crate::turn_cache::BoundedTurnCache::with_configured_limit();
-        let session_store = Arc::new(OnceLock::new());
-        if let Some(bridge) = initial_session_store {
-            let _ = session_store.set(bridge);
-        }
         // ARCH-R02 阶段 C / MEM-001 M1：启动期仅对重启前活跃或含排队消息的极少数会话立即加载完成中断收尾；
         // 其余已完结历史会话一律挂载轻量 `TurnSlot`（0 字节读盘、0 字节 JSON 解析），并可随 LRU 预算自由驱逐。
         for conversation in saved.conversations.values_mut() {
@@ -1128,12 +1128,10 @@ impl Antigravity {
             let turn_file = turns_dir.join(format!("{}.json", conversation.id));
             if conversation.turns.is_empty() {
                 if eager {
-                    let from_sqlite = session_store.get().and_then(|bridge| {
-                        bridge
-                            .load_session_turns_hydrated_blocking(&conversation.id)
-                            .ok()
-                            .flatten()
-                    });
+                    let from_sqlite = session_store
+                        .load_session_turns_hydrated_blocking(&conversation.id)
+                        .ok()
+                        .flatten();
                     if let Some(turns) = from_sqlite {
                         conversation.turns = turns.into();
                     } else if turn_file.is_file()
@@ -1311,15 +1309,6 @@ impl Antigravity {
             }
         }));
         Ok(service)
-    }
-
-    /// 挂载独立规范化会话存储桥接（ARCH-R02 阶段 C 起为唯一主读写存储；保留给先调 `Antigravity::new` 的独立单测）。
-    #[allow(dead_code)]
-    pub(crate) fn attach_session_store(
-        &self,
-        bridge: Arc<crate::session_store_bridge::SessionStoreBridge>,
-    ) {
-        let _ = self.session_store.set(bridge);
     }
 
     /// 暴露有界正文缓存供诊断统计与测试验证。
@@ -1549,16 +1538,14 @@ impl Antigravity {
             if !service.is_accepting() {
                 return;
             }
-            let bridge_opt = service.session_store.get().cloned();
+            let bridge = Arc::clone(&service.session_store);
             let computed = tokio::task::spawn_blocking(move || {
                 let mut outcomes = Vec::with_capacity(missing.len());
                 for (id, native_id, path) in missing {
-                    let sqlite_turns = bridge_opt.as_ref().and_then(|bridge| {
-                        bridge
-                            .load_session_turns_hydrated_blocking(&id)
-                            .ok()
-                            .flatten()
-                    });
+                    let sqlite_turns = bridge
+                        .load_session_turns_hydrated_blocking(&id)
+                        .ok()
+                        .flatten();
                     let encoded = if let Some(mut turns) = sqlite_turns {
                         let _ = normalize_loaded_turns(&mut turns, &native_id);
                         Some(encode_cached_outcome(
@@ -2122,7 +2109,7 @@ impl Antigravity {
         // 写盘前对目标会话执行可失败物化并（按需）做 MEM-001 M6 终态工具去重：
         // 若遇单会话瞬时读错（尚未触碰磁盘/SQLite 写入），仅回滚本次未提交改动到已发布基线并返回错误，
         // 绝不置位全局 `storage_failed` 熔断其他健康会话。
-        let touched_materialized = if let Some(id) = touched_turn_id
+        if let Some(id) = touched_turn_id
             && let Some(c) = saved.conversations.get_mut(id)
         {
             if c.turns.try_materialize_arc().is_err() {
@@ -2134,11 +2121,8 @@ impl Antigravity {
                 );
             }
             Self::dedup_settled_dynamic_tools_in_conversation(c);
-            c.turns.loaded_arc().map(|arc| (id.to_owned(), arc))
-        } else {
-            None
-        };
-        let bridge_opt = self.session_store.get().cloned();
+        }
+        let bridge = Arc::clone(&self.session_store);
         let result = async {
             // 更新本次触碰会话的末轮结果摘要，同时顺带补齐任意已加载但尚未建索引的旧存档会话。
             for (id, c) in saved.conversations.iter_mut() {
@@ -2152,25 +2136,12 @@ impl Antigravity {
                 }
             }
             let metadata = serde_json::to_value(&*saved)?;
-            if let Some(bridge) = bridge_opt.as_ref() {
-                // ARCH-R02 阶段 B：已挂载 `session_store` 时先经单一写入者按脏轮次同步原子提交 SQLite WAL，
-                // 再写轻量 `harness.db` 元数据；旧 `{id}.json` 延后至提交确认后异步合流备份。
-                let prev_snapshot = self.saved.read_snapshot();
-                let commits = self.claim_session_store_commits(
-                    bridge,
-                    &prev_snapshot,
-                    saved,
-                    touched_turn_id,
-                );
-                Self::commit_session_store_sync(bridge, commits).await?;
-            } else if let Some((ref id, ref turns_arc)) = touched_materialized {
-                let path = self.directory.join(TURNS_DIR).join(format!("{id}.json"));
-                let bytes =
-                    serde_json::to_vec(&crate::turn_cache::SerializeTurns(turns_arc.as_slice()))?;
-                tokio::task::spawn_blocking(move || crate::settings::atomic_write(&path, &bytes))
-                    .await
-                    .context("Antigravity 正文写入任务异常")??;
-            }
+            // ARCH-R02 / ARCH-R12：先经单一写入者按脏轮次同步原子提交 SQLite WAL，
+            // 再写轻量 `harness.db` 元数据；已彻底移除旧 `{id}.json` 写入路径。
+            let prev_snapshot = self.saved.read_snapshot();
+            let commits =
+                self.claim_session_store_commits(&bridge, &prev_snapshot, saved, touched_turn_id);
+            Self::commit_session_store_sync(&bridge, commits).await?;
             // 使用异步 write_async 替代同步阻塞写，落盘期间不占用 Tokio worker 也不阻塞 published 只读快照。
             self.storage
                 .write_async(crate::storage::Domain::Antigravity, metadata)
@@ -2225,7 +2196,7 @@ impl Antigravity {
                 }
             }
             // ARCH-R02 阶段 C（用户拍板 D1 选项 B）：已停止写入旧 `{id}.json`，
-            // 仅保留首次访问旧会话时的只读惰性导入（计划保留至 `v0.3.0` 或正式发版满 90 天）。
+            // 仅保留首次访问旧会话时的只读惰性导入（计划退役：v0.4.0 或 2027-06-30 前）。
             self.saved.publish(saved);
         }
         result
@@ -2566,7 +2537,7 @@ impl Antigravity {
             .map(|c| c.turns.loaded_arc().is_some())
     }
 
-    /// 【向后兼容惰性导入（计划保留至 `v0.3.0` 或正式发版满 90 天后评估移除旧 `{id}.json` 兼容读；
+    /// 【向后兼容惰性导入（计划退役：v0.4.0 或 2027-06-30 前评估移除旧 `{id}.json` 兼容读；
     /// 已登记于 `docs/待跟进/架构优化方向索引.md`）】
     ///
     /// 只读导出单个存活 Antigravity 会话的规范化快照供首次访问只读端点时按需导入 `session-store.db`：
@@ -3169,24 +3140,16 @@ impl Antigravity {
         }
         self.sync_local_transcript_if_available(id).await;
         let mut c = self.conversation(id).await?;
-        let use_session_store = self.session_store.get().is_some();
         // 活跃轮次跳过整段本地转录同步，或旧缓存卡片尚未回填 ID 时，按需只读本地转录静默补齐子代理身份，
         // 避免在 reconcile_turn_subagent_cards 核对真实终态前经 SSE 抢发 active 事件；紧接着随本次 HTTP 响应返回真实终态。
-        // ARCH-R02 阶段 A：走 SQLite 读路径且会话为冷会话时绝不在此处解引用 `c.turns` 唤醒 OnceLock，
+        // ARCH-R02 阶段 A / ARCH-R12：走唯一 SQLite 读路径，会话为冷会话时绝不在此处解引用 `c.turns` 唤醒缓存槽，
         // 改由 SQLite 读出本页后按需检测本页是否存在未绑定子代理卡片再回填。
-        let should_prefill_subagents = if use_session_store {
-            c.turns.loaded_arc().is_some_and(|loaded| {
-                subagents::turns_have_completed_unbound_subagent_cards(
-                    &loaded,
-                    c.effective_active_turn_id(),
-                )
-            })
-        } else {
+        let should_prefill_subagents = c.turns.loaded_arc().is_some_and(|loaded| {
             subagents::turns_have_completed_unbound_subagent_cards(
-                c.turns.as_arcs(),
+                &loaded,
                 c.effective_active_turn_id(),
             )
-        };
+        });
         if should_prefill_subagents {
             let _ = self
                 .backfill_unbound_subagents_from_transcript(id, None, false, false)
@@ -3207,11 +3170,28 @@ impl Antigravity {
             .is_some_and(|m| !m.is_empty());
         let allow_edit = !has_waiting && !occupied && !c.is_side();
 
-        if let Some(bridge) = self.session_store.get() {
-            return self
-                .history_via_session_store(bridge, &mut c, id, payload, allow_edit)
-                .await;
-        }
+        self.history_via_session_store(&self.session_store, &mut c, id, payload, allow_edit)
+            .await
+    }
+
+    /// 仅测试用：返回不拆离 `deferOutput` 的内联全量历史投影，供 SQLite 补水逐字段等价断言对照。
+    #[cfg(test)]
+    pub(crate) async fn history_inline_for_test(
+        self: &Arc<Self>,
+        payload: &Value,
+    ) -> anyhow::Result<Value> {
+        let id = payload["threadId"]
+            .as_str()
+            .context("缺少 Antigravity 会话 ID")?;
+        let c = self.conversation(id).await?;
+        let occupied = self.is_externally_occupied_for_read(&c, "history").await;
+        let has_waiting = self
+            .requests
+            .lock()
+            .await
+            .get(id)
+            .is_some_and(|m| !m.is_empty());
+        let allow_edit = !has_waiting && !occupied && !c.is_side();
         self.history_from_turns_slice(&c, id, c.turns.as_arcs(), payload, allow_edit, false)
             .await
     }

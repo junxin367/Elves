@@ -157,7 +157,7 @@ async fn audit_rejected_send_does_not_insert_user_message() {
             .iter()
             .all(|t| c.displayed_turn(t).get("_pendingUserItem").is_none())
     );
-    let restored = Antigravity::new(_dir.path()).unwrap();
+    let restored = Antigravity::open_for_test(_dir.path()).unwrap();
     let state = restored
         .queue_send_state(&json!({"threadId":"antigravity-audit",
         "clientUserMessageId":"direct-1"}))
@@ -603,7 +603,7 @@ async fn audit_send_confirms_repeated_text_after_completed_turn_without_waiting_
 async fn audit_slow_send_without_transcript_releases_locks_for_stop_and_shutdown() {
     let spawn_hold = |cancel_replies: bool| async move {
         let (dir, auth) = crate::tests::service_dispatch_fixture().await;
-        let ag = Antigravity::new(dir.path()).unwrap();
+        let ag = Antigravity::open_for_test(dir.path()).unwrap();
         let mut command = crate::process::hidden_tokio_command("node");
         let on_cancel = if cancel_replies {
             "if(q.method==='session/cancel'&&globalThis.promptId!==undefined){console.log(JSON.stringify({id:globalThis.promptId,result:{stopReason:'cancelled'}}));return;}"

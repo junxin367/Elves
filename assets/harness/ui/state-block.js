@@ -38,11 +38,7 @@ function joinStateBlockClasses(existing = "", tokens = []) {
 }
 
 function createStateBlockNode(tag, className = "", text = undefined) {
-  if (typeof element === "function") return element(tag, className, text);
-  const node = document.createElement(tag);
-  if (className) node.className = className;
-  if (text != null) node.textContent = text;
-  return node;
+  return element(tag, className, text);
 }
 
 function setStateBlockAttr(node, name, value) {
@@ -92,7 +88,7 @@ function renderStateBlockVisual(iconWrap, kind, iconName) {
     // 用户要求全站加载指示统一采用方案 B 星轨彗星（sessionActive），替代旧 CSS 边框圆环。
     const spinner = createStateBlockNode("span", "ui-spinner");
     setStateBlockAttr(spinner, "aria-hidden", "true");
-    if (typeof icon === "function") spinner.append(icon("sessionActive"));
+    spinner.append(icon("sessionActive"));
     iconWrap.className = "ui-state-spinner-slot";
     iconWrap.replaceChildren(spinner);
     return;

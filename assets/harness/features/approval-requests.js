@@ -5,7 +5,7 @@ import { mutate, reloadThread, renderApprovals, renderSidebar } from "../core/ac
 import {
   getConversationPanesForThread, notifySidePanesApprovalChanged, readMainSessionState
 } from "../core/pane-registry.js";
-import { getConnected, getPageLeaving, session, getSidebar } from "../core/state.js";
+import { getPageLeaving, session, getSidebar } from "../core/state.js";
 import { randomId } from "../core/util.js";
 import { api, operationErrorState, receiptResultState } from "./api.js";
 import { receiptNotice } from "./conversation/receipt-context.js";
@@ -41,8 +41,7 @@ function pruneResolvedQuestionReceipts(id, activeRequests) {
     if (reply.deviceId === deviceId && reply.threadId === id
         && !activeRequests.some(request => request?.method === "remote/requestUserInputAsync" && request.id === reply.requestId)) {
       try {
-        if (typeof setQuestionReceipt === "function") setQuestionReceipt(key, null);
-        else questionReplyReceipts.delete(key);
+        setQuestionReceipt(key, null);
       } catch { questionReplyReceipts.delete(key); }
       if (typeof questionDrafts !== "undefined" && questionDrafts) questionDrafts.delete(key);
     }
@@ -84,7 +83,7 @@ export function applyBlockingRequestsSnapshot(id, requests, snapshot = null, { r
   updateSidebarRequestSnapshot(id, state);
   const targetPanes = pane
     ? [pane]
-    : (typeof getConversationPanesForThread === "function" ? getConversationPanesForThread(id, { includeMain: true }) : []);
+    : (getConversationPanesForThread(id, { includeMain: true }));
   let mainUpdated = false;
   for (const targetPane of targetPanes) {
     const applied = targetPane.applyRequestsSnapshot?.(state, {
@@ -98,7 +97,7 @@ export function applyBlockingRequestsSnapshot(id, requests, snapshot = null, { r
     if (mainUpdated) renderApprovals();
     else renderSidebar();
   }
-  if (render && typeof notifySidePanesApprovalChanged === "function") notifySidePanesApprovalChanged(id);
+  if (render) notifySidePanesApprovalChanged(id);
   return true;
 }
 export function mergeBlockingRequestsRead(id, latest, readVersion) {
@@ -140,7 +139,7 @@ export function invalidateBlockingRequests(id, requestId, resolved = false, pane
   const state = blockingRequestState(id);
   const targetPanes = pane
     ? [pane]
-    : (typeof getConversationPanesForThread === "function" ? getConversationPanesForThread(id, { includeMain: true }) : []);
+    : (getConversationPanesForThread(id, { includeMain: true }));
   if (!state.requests) {
     const paneThread = targetPanes.find(target => target?.state?.thread?.id === id)?.state.thread
       || (readMainSessionState().selectedId === id && readMainSessionState().thread?.id === id ? readMainSessionState().thread : null);
@@ -168,12 +167,12 @@ export function invalidateBlockingRequests(id, requestId, resolved = false, pane
   }
   if (mainUpdated) renderApprovals();
   else renderSidebar();
-  if (typeof notifySidePanesApprovalChanged === "function") notifySidePanesApprovalChanged(id);
+  notifySidePanesApprovalChanged(id);
 }
 export async function submitBlockingRequest(requestThreadId, request, action, value,
   identity = blockingApprovalIdentity(requestThreadId, request), options = null) {
   const activeThread = options?.thread || readMainSessionState().thread;
-  const targetOnline = typeof backendConnected === "function" ? backendConnected(activeThread || requestThreadId) : getConnected();
+  const targetOnline = backendConnected(activeThread || requestThreadId);
   if (!targetOnline || threadReadOnly(requestThreadId) || !approvalsAllowed(activeThread || requestThreadId) || activeThread?.id !== requestThreadId) return;
   const current = (activeThread.requests || []).find(value => value.id === request.id && value.method === request.method);
   if (!current || blockingApprovalIdentity(requestThreadId, current) !== identity) return;
@@ -186,7 +185,7 @@ export async function submitBlockingRequest(requestThreadId, request, action, va
   const refreshView = () => {
     if (options?.onRefresh) options.onRefresh();
     else { setApprovalSignature(null); renderApprovals(); }
-    if (typeof notifySidePanesApprovalChanged === "function") notifySidePanesApprovalChanged(requestThreadId);
+    notifySidePanesApprovalChanged(requestThreadId);
   };
   const reloadView = () => options?.onReload ? options.onReload() : (readMainSessionState().selectedId === requestThreadId ? reloadThread() : Promise.resolve());
   approvalReplies.set(key, record);
@@ -229,17 +228,14 @@ async function applyQuestionReceipt(key, receipt, options = null) {
   if (receipt.state === "completed" && receipt.result?.ok === true && !outcomeUnknown) {
     setQuestionReceipt(key, null); questionDrafts.delete(key);
     renderSidebar();
-    if (typeof blockingRequestState === "function") {
-      const blockingState = blockingRequestState(record.threadId);
-      blockingState?.completed?.add?.(JSON.stringify(record.requestId));
-      if (typeof blockingState?.generation === "number") ++blockingState.generation;
-      if (Array.isArray(blockingState?.requests)) {
-        blockingState.requests = blockingState.requests.filter(request =>
-          !(request?.method === "remote/requestUserInputAsync" && request.id === record.requestId));
-      }
+    const blockingState = blockingRequestState(record.threadId);
+    blockingState?.completed?.add?.(JSON.stringify(record.requestId));
+    if (typeof blockingState?.generation === "number") ++blockingState.generation;
+    if (Array.isArray(blockingState?.requests)) {
+      blockingState.requests = blockingState.requests.filter(request =>
+        !(request?.method === "remote/requestUserInputAsync" && request.id === record.requestId));
     }
-    const targetPanes = typeof getConversationPanesForThread === "function"
-      ? getConversationPanesForThread(record.threadId, { includeMain: true }) : [];
+    const targetPanes = getConversationPanesForThread(record.threadId, { includeMain: true });
     const panesToUpdate = options?.pane && !targetPanes.includes(options.pane)
       ? [options.pane, ...targetPanes] : targetPanes;
     for (const targetPane of panesToUpdate) {
@@ -255,19 +251,19 @@ async function applyQuestionReceipt(key, receipt, options = null) {
       options.onRefresh?.();
       await options.onReload().catch(() => {});
     }
-    if (typeof notifySidePanesApprovalChanged === "function") notifySidePanesApprovalChanged(record.threadId);
+    notifySidePanesApprovalChanged(record.threadId);
     if (receipt.result?.skipped === true) notice("问题已跳过");
   } else if (receipt.state === "failed" && !outcomeUnknown) {
     setQuestionReceipt(key, null);
     setApprovalSignature(null); renderApprovals(); renderSidebar();
     options?.onRefresh?.();
-    if (typeof notifySidePanesApprovalChanged === "function") notifySidePanesApprovalChanged(record.threadId);
+    notifySidePanesApprovalChanged(record.threadId);
     throw Object.assign(new Error(receipt.result?.message || "回答提交失败"), { operationState: "failed" });
   } else {
     setQuestionReceipt(key, { ...record, state: receipt.state === "pending" && !outcomeUnknown ? "pending" : "unknown" });
     setApprovalSignature(null); renderApprovals();
     options?.onRefresh?.();
-    if (typeof notifySidePanesApprovalChanged === "function") notifySidePanesApprovalChanged(record.threadId);
+    notifySidePanesApprovalChanged(record.threadId);
   }
 }
 export async function recoverQuestionReceipts() {
@@ -293,7 +289,7 @@ export async function recoverQuestionReceipts() {
             && questionReplyReceipts.get(key)?.id === record.id) {
           try { setQuestionReceipt(key, { ...record, state: "unknown", receiptMissing: true }); } catch {}
           setApprovalSignature(null); renderApprovals();
-          if (typeof notifySidePanesApprovalChanged === "function") notifySidePanesApprovalChanged(record.threadId);
+          notifySidePanesApprovalChanged(record.threadId);
         }
         if (scope === privateInputScope(session) && error.operationState === "failed")
           receiptNotice({ deviceId, payload: { threadId: record.threadId } }, error.message, true);
@@ -308,7 +304,7 @@ export async function recoverQuestionReceipts() {
 export async function submitAsyncQuestion(requestThreadId, request, answers,
   { skip = false, thread: targetThread = null, onRefresh = null, onReload = null } = {}) {
   const activeThread = targetThread || readMainSessionState().thread;
-  const targetOnline = typeof backendConnected === "function" ? backendConnected(activeThread || requestThreadId) : getConnected();
+  const targetOnline = backendConnected(activeThread || requestThreadId);
   if (!targetOnline || threadReadOnly(requestThreadId) || !approvalsAllowed(activeThread || requestThreadId) || activeThread?.id !== requestThreadId) return;
   const key = JSON.stringify([session.device.id, requestThreadId, request.id]);
   if (questionReplyReceipts.has(key) || request.params?.submissionState) return;
@@ -320,7 +316,7 @@ export async function submitAsyncQuestion(requestThreadId, request, answers,
   const refreshView = () => {
     if (onRefresh) onRefresh();
     else { setApprovalSignature(null); renderApprovals(); }
-    if (typeof notifySidePanesApprovalChanged === "function") notifySidePanesApprovalChanged(requestThreadId);
+    notifySidePanesApprovalChanged(requestThreadId);
   };
   refreshView();
   try {

@@ -582,9 +582,7 @@ export function createSessionPanel({
   let opened = false;
   const isPaneConnectionAvailable = () => (registerMain
     ? getConnected() === true
-    : (typeof backendConnected === "function"
-      ? backendConnected(state.thread || (state.threadId ? { id: state.threadId } : null))
-      : getConnected() === true));
+    : (backendConnected(state.thread || (state.threadId ? { id: state.threadId } : null))));
   let lastConnectionAvailable = isPaneConnectionAvailable();
   let messageFrame = null;
   let pendingStreamFrame = null;
@@ -1102,7 +1100,7 @@ export function createSessionPanel({
     // 用户要求侧边标签显示真实执行状态：沿用原生状态及等待判断，不把发送中、排队或待确认占位当成执行中。
     const paneOnline = registerMain
       ? getConnected()
-      : (typeof backendConnected === "function" ? backendConnected(state.thread || { id }) : getConnected());
+      : (backendConnected(state.thread || { id }));
     const running = paneOnline && !getPageLeaving() && !closed && !missing
       && ["active", "inProgress", "running"].includes(type)
       && attention !== "waiting";
@@ -1227,10 +1225,8 @@ export function createSessionPanel({
     onThreadLoaded: latest => {
       composerController?.onThreadLoaded?.(latest);
       // 会话详情晚于历史/审批事件返回或从无 cwd 的 stub 补全时，主动补探消息区与审批区内挂起的待校验路径。
-      if (typeof resolvePendingFileReferencesInRoot === "function") {
-        if (messagesEl?.isConnected) resolvePendingFileReferencesInRoot(messagesEl, markdownOptions);
-        if (refs.approvalArea?.isConnected) resolvePendingFileReferencesInRoot(refs.approvalArea, markdownOptions);
-      }
+      if (messagesEl?.isConnected) resolvePendingFileReferencesInRoot(messagesEl, markdownOptions);
+      if (refs.approvalArea?.isConnected) resolvePendingFileReferencesInRoot(refs.approvalArea, markdownOptions);
     },
     onUpdateComposer: () => {
       composerController?.updateComposer?.();
@@ -1595,7 +1591,7 @@ export function createSessionPanel({
     // 侧边面板按自身线程所属后端与传输在线态独立判定可用性，避免主面板切去离线后端时锁死或误解锁跨后端侧边面板；
     // 未驱动 transportConnected 的独立测试直接传 available 布尔值时仍沿用入参。
     const id = currentThreadId();
-    const next = !registerMain && typeof getTransportConnected() === "boolean" && typeof backendConnected === "function"
+    const next = !registerMain && typeof getTransportConnected() === "boolean"
       ? backendConnected(state.thread || (id ? { id } : null))
       : available === true;
     // sessionTools.updateContext() 会在主会话每次按键/updateComposer 时透传 setConnection；
@@ -2116,10 +2112,8 @@ export function createSessionPanel({
     state.thread = nextThread ?? null;
     if (state.thread && state.thread.id === currentThreadId()) {
       dataController.dispatchLifecycle({ type: "THREAD_LOADED", thread: state.thread });
-      if (typeof resolvePendingFileReferencesInRoot === "function") {
-        if (messagesEl?.isConnected) resolvePendingFileReferencesInRoot(messagesEl, markdownOptions);
-        if (refs.approvalArea?.isConnected) resolvePendingFileReferencesInRoot(refs.approvalArea, markdownOptions);
-      }
+      if (messagesEl?.isConnected) resolvePendingFileReferencesInRoot(messagesEl, markdownOptions);
+      if (refs.approvalArea?.isConnected) resolvePendingFileReferencesInRoot(refs.approvalArea, markdownOptions);
     }
     return state.thread;
   }
@@ -2621,7 +2615,7 @@ export function createSessionPanel({
     markThreadReadLocally,
     resetNotifiedSnapshots,
     abortReads: reason => {
-      if (typeof abortMessageImageRefreshes === "function") abortMessageImageRefreshes({ pane });
+      abortMessageImageRefreshes({ pane });
       dataController.abortReads(reason);
     },
     renderMessages: (keep = true) => doRenderMessages(keep),
@@ -2815,15 +2809,14 @@ export function createSessionPanel({
             schedulePaneMessages();
           }
           if (!receiptEvent.queued) {
-            const canCheckSync = receiptEvent.completed && typeof sendSyncSatisfied === "function";
+            const canCheckSync = receiptEvent.completed;
             const syncSubmission = canCheckSync ? {
               payload: receiptEvent.payload,
               phase: "syncing",
               threadId: id,
               turnId: receiptEvent.result?.turnId || null,
               clientUserMessageId: receiptEvent.payload?.clientUserMessageId || null,
-              sendDisplay: typeof sentMessageDisplayFor === "function"
-                ? sentMessageDisplayFor({ clientId: receiptEvent.payload?.clientUserMessageId }, id) : null,
+              sendDisplay: sentMessageDisplayFor({ clientId: receiptEvent.payload?.clientUserMessageId }, id),
               release: null
             } : null;
             const alreadySynced = !!(syncSubmission && sendSyncSatisfied(syncSubmission, {
@@ -2836,7 +2829,7 @@ export function createSessionPanel({
             if (alreadySynced) {
               composerController?.updateComposer?.();
               void dataController.reloadThread().catch(() => {});
-            } else if (syncSubmission && typeof beginReceiptActivity === "function") {
+            } else if (syncSubmission) {
               const finishSync = beginReceiptActivity(receiptEvent.payload, "send", syncSubmission);
               syncSubmission.release = finishSync;
               composerController?.updateComposer?.();
@@ -2926,7 +2919,7 @@ export function createSessionPanel({
       const id = currentThreadId();
       const paneOnline = registerMain
         ? getConnected()
-        : (typeof backendConnected === "function" ? backendConnected(state.thread || (id ? { id } : null)) : getConnected());
+        : (backendConnected(state.thread || (id ? { id } : null)));
       if (opened && paneOnline && !dataController.isEnded() && capabilities.poll) {
         dataController.scheduleReload(120);
         dataController.schedulePoll();
@@ -3086,7 +3079,7 @@ export function createSessionPanel({
       disposed = true;
       visible = false;
       lifecycleAbort.abort();
-      if (typeof abortMessageImageRefreshes === "function") abortMessageImageRefreshes({ pane });
+      abortMessageImageRefreshes({ pane });
       dataController.dispose();
       clearPendingStreamItems();
       clearScrollShrinkBuffer(messagesEl);

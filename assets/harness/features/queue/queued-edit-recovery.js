@@ -6,7 +6,7 @@ import { confirmAction } from "../../ui/dialog.js";
 import { element } from "../../ui/dom.js";
 import { mutate, updateComposer } from "../../core/actions.js";
 import { getMainPaneRef, readMainSessionState } from "../../core/pane-registry.js";
-import { getBusy, getConnected, session } from "../../core/state.js";
+import { getBusy, session } from "../../core/state.js";
 import { api } from "../api.js";
 import { recoveryGeneration } from "../composer/drafts.js";
 import { focusPromptEditor } from "../composer/prompt-editor.js";
@@ -25,7 +25,7 @@ import { backendConnected, privateInputScope, queueCapability, threadReadOnly } 
 export async function checkQueuedMessageEdit(threadId, editId, pane = null) {
   const isSide = Boolean(pane && !pane.primaryMain);
   const threadObj = isSide ? pane.state?.thread : undefined;
-  const targetOnline = typeof backendConnected === "function" ? backendConnected(threadObj || threadId) : getConnected();
+  const targetOnline = backendConnected(threadObj || threadId);
   if (!targetOnline || !queueCapability("queueEditRecovery", threadId, threadObj)) return null;
   const existing = queuedEditChecks.get(editId), deviceId = session.device.id;
   if (existing?.deviceId === deviceId && existing.promise) return existing.promise;
@@ -93,7 +93,7 @@ export function renderQueuedEditRecoveryControls(root, threadId, editId, pane = 
   const isBusy = isSide ? Boolean(pane.composer?.state?.sending || activity?.busy) : getBusy();
   const check = queuedEditChecks.get(editId);
   const result = check?.deviceId === session.device.id ? check.result : null;
-  const targetOnline = typeof backendConnected === "function" ? backendConnected(threadObj || threadId) : getConnected();
+  const targetOnline = backendConnected(threadObj || threadId);
   const actions = element("div", "queued-edit-recovery-actions");
   const read = createButton({
     label: check?.loading ? "核对中…" : "核对编辑状态", accessibleLabel: "只读取本机编辑状态，不会重新保存或恢复消息",
@@ -101,7 +101,7 @@ export function renderQueuedEditRecoveryControls(root, threadId, editId, pane = 
     onClick: () => void checkQueuedMessageEdit(threadId, editId, pane),
   });
   actions.append(read);
-  const edit = (typeof queuedEditById === "function" ? queuedEditById(threadId, editId) : null) || queuedEdits.get(threadId);
+  const edit = (queuedEditById(threadId, editId)) || queuedEdits.get(threadId);
   const draft = edit?.editId === editId ? edit.text : result?.draftText || "";
   if (draft) actions.append(createButton({
     label: "复制修改文字", accessibleLabel: "复制本次编辑的文字，不会发送消息",
@@ -136,12 +136,10 @@ export function renderQueuedEditRecoveryControls(root, threadId, editId, pane = 
       disabled: isBusy || threadReadOnly(threadId),
       onClick: async () => {
         const deviceId = session?.device?.id;
-        const scope = typeof privateInputScope === "function" ? privateInputScope(session) : "";
+        const scope = privateInputScope(session);
         const generation = typeof recoveryGeneration === "number" ? recoveryGeneration : 0;
         const beforeCheck = check;
-        const beforeReceipt = typeof receiptForPayload === "function"
-          ? receiptForPayload({ threadId })
-          : (!isSide ? pending : null);
+        const beforeReceipt = receiptForPayload({ threadId });
         const activeThreadId = () => (isSide ? (pane?.threadId || "") : readMainSessionState().selectedId);
         const liveBusy = () => (isSide
           ? Boolean(pane?.composer?.state?.sending || receiptActivityForThread(threadId)?.busy)
@@ -150,23 +148,21 @@ export function renderQueuedEditRecoveryControls(root, threadId, editId, pane = 
           ? "未找到该会话或编辑记录（可能已被其他端删除或服务已重启）。解除锁定不会修改队列或重发消息，需要保留的文字请先复制。"
           : "核对队列编辑状态失败。请先检查当前会话与队列状态，确认后再解除锁定；解除锁定不会修改队列或重发消息。";
         if (!await confirmAction("解除队列编辑锁定", body, "已核对，解除锁定", true)) return;
-        const afterScope = typeof privateInputScope === "function" ? privateInputScope(session) : "";
+        const afterScope = privateInputScope(session);
         const afterGeneration = typeof recoveryGeneration === "number" ? recoveryGeneration : 0;
         if ((isSide && pane?.disposed) || activeThreadId() !== threadId
             || session?.device?.id !== deviceId || afterScope !== scope || afterGeneration !== generation
             || liveBusy() || threadReadOnly(threadId)
             || queuedEditChecks.get(editId) !== beforeCheck) return;
-        const cur = typeof receiptForPayload === "function"
-          ? receiptForPayload({ threadId })
-          : (!isSide ? pending : null);
+        const cur = receiptForPayload({ threadId });
         if (beforeReceipt && cur?.id !== beforeReceipt.id) return;
         if (cur && queuedEditActions.has(cur.action)
             && cur.payload?.threadId === threadId && cur.payload?.editId === editId) {
           savePending(null, cur);
         }
-        const existingEdit = (typeof queuedEditById === "function" ? queuedEditById(threadId, editId) : null)
+        const existingEdit = (queuedEditById(threadId, editId))
           || queuedEdits.get(threadId);
-        if (existingEdit?.editId === editId && typeof finishQueuedMessageEdit === "function") {
+        if (existingEdit?.editId === editId) {
           finishQueuedMessageEdit(existingEdit);
         }
         queuedEditChecks.delete(editId);
@@ -203,7 +199,7 @@ async function resumePendingQueuedMessageEdit(threadId, editId, pane = null) {
   const result = await checkQueuedMessageEdit(threadId, editId, pane);
   const liveReceipt = isSide ? receiptForPayload({ threadId }) : pending;
   const threadObj = isSide ? pane.state?.thread : undefined;
-  const targetOnline = typeof backendConnected === "function" ? backendConnected(threadObj || threadId) : getConnected();
+  const targetOnline = backendConnected(threadObj || threadId);
   if (liveReceipt !== current || session?.device.id !== deviceId || activeThreadId() !== threadId
       || activeEdit()?.editId !== editId || !result?.canResume || !targetOnline || threadReadOnly(threadId) || isBusy()) return;
   savePending(null, current);
@@ -222,7 +218,7 @@ async function dismissQueuedMessageEdit(threadId, editId, pane = null) {
     if (isSide) { if (!pane.disposed) pane.composer?.updateComposer?.(); }
     else updateComposer();
   };
-  const targetOnline = typeof backendConnected === "function" ? backendConnected(activeThread() || threadId) : getConnected();
+  const targetOnline = backendConnected(activeThread() || threadId);
   if (!check?.result?.canDismiss || !targetOnline || threadReadOnly(threadId) || isBusy()
       || activeThreadId() !== threadId || activeThread()?.id !== threadId) return;
   const cur = activeReceipt();
@@ -233,7 +229,7 @@ async function dismissQueuedMessageEdit(threadId, editId, pane = null) {
     "先核对会话和队列、备份修改及附件。仅结束编辑并恢复编辑前草稿，不改动或重发队列消息。",
     "已核对，结束编辑", true)) return;
   const curAfter = activeReceipt();
-  const onlineAfter = typeof backendConnected === "function" ? backendConnected(activeThread() || threadId) : getConnected();
+  const onlineAfter = backendConnected(activeThread() || threadId);
   if (session?.device.id !== deviceId || activeThreadId() !== threadId || !onlineAfter || threadReadOnly(threadId) || isBusy()) return;
   if (curAfter && (!queuedEditActions.has(curAfter.action) || curAfter.payload.editId !== editId
       || curAfter.payload.threadId !== threadId || curAfter.deviceId !== deviceId)) return;

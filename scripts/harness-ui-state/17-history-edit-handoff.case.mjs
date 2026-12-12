@@ -1203,7 +1203,6 @@ async function createClaudeSlashMenuHarness() {
     mocks: {
       "attachments.js": { composerLocalInputsSupported: () => true },
       "display-labels.js": { formatReasoningEffortLabel: v => String(v || "") },
-      "core/action-guards.js": { evaluateComposerGuards: () => ({ blocked: false }) },
       "core/overlay-coordinator.js": {
         closeOverlaysForOwner() {},
         pathContainsNode: (path, node) => Array.isArray(path) && path.includes(node),

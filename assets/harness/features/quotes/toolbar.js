@@ -55,7 +55,7 @@ function hasVisibleMobileFullScreen() {
 }
 
 function isTouchMobileMode() {
-  if (typeof isAndroidContainer === "function" && isAndroidContainer()) return true;
+  if (isAndroidContainer()) return true;
   if (typeof matchMedia === "function") {
     if (matchMedia("(hover: none) and (pointer: coarse)").matches) return true;
     if (matchMedia("(max-width: 760px)").matches && matchMedia("(pointer: coarse)").matches) return true;

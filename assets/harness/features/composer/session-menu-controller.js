@@ -13,7 +13,6 @@ import { randomId } from "../../core/util.js";
 import { activeDateTimePicker, closeDateTimePicker } from "../../ui/datetime.js";
 import { element } from "../../ui/dom.js";
 import { applyWorkspaceFileIcon } from "../../ui/file-icons.js";
-import { icon } from "../../ui/icons.js";
 import {
   createMenuEmpty, createMenuGroup, createMenuItem, createMenuSearch, shouldShowMenuSearch
 } from "../../ui/menu-parts.js";
@@ -23,7 +22,7 @@ import { api } from "../api.js";
 import { compactionLocked } from "../conversation/compaction.js";
 import { receiptActivityForThread } from "../conversation/receipt-context.js";
 import { editingMessage } from "../messages/message-edit.js";
-import { editingQueuedMessage, getPaneEditingQueuedMessage } from "../queue/state.js";
+import { getPaneEditingQueuedMessage } from "../queue/state.js";
 import { antigravityCommandSupported, claudeCommandSupported, claudeCompactMenuVisible } from "../session/action-capabilities.js";
 import {
   backendConnected, claudeNativeQueue, privateInputScope, queueCapability, temporarySideThread
@@ -45,9 +44,7 @@ import {
 import { closeContextUsageTip, compactUsageDescription, contextUsage, contextUsageTip } from "./metrics.js";
 import { modelContextKey, modelForId, readModelCatalogForInstance } from "./model-catalog.js";
 import { rememberNewChatSettings } from "./new-chat-settings.js";
-import {
-  defaultModelEffort, modelLoadError, models as mainModels, modelsLoadedAt, modelsPromise
-} from "./options-state.js";
+import { defaultModelEffort, models as mainModels } from "./options-state.js";
 import {
   focusPromptEditor, insertPmFileMentionAtRange, insertPmGoalAtSlash, insertPmSkillAtSlash,
   promptPlainText, promptSelection,
@@ -133,7 +130,7 @@ export function createSessionMenuController({
     currentThreadId() ?? "",
     creatingNow() ? "creating" : "thread",
     capabilities.queuedEdit === true
-      ? ((typeof getPaneEditingQueuedMessage === "function" ? getPaneEditingQueuedMessage(pane) : editingQueuedMessage)?.editId || "")
+      ? ((getPaneEditingQueuedMessage(pane))?.editId || "")
       : ""
   ]);
 
@@ -141,7 +138,7 @@ export function createSessionMenuController({
 
   function isQueuedSkillBlocked() {
     const editingQueued = capabilities.queuedEdit === true
-      ? (typeof getPaneEditingQueuedMessage === "function" ? getPaneEditingQueuedMessage(typeof pane !== "undefined" ? pane : null) : editingQueuedMessage)
+      ? (getPaneEditingQueuedMessage(typeof pane !== "undefined" ? pane : null))
       : null;
     // 用户要求取回后复用 Skill 输入；会话操作命令仍由各自可用条件控制，不能随菜单一起放开。
     return !!editingQueued
@@ -374,7 +371,7 @@ export function createSessionMenuController({
     }
     closeSessionModelMenu();
     closeSessionSkillMenu();
-    const paneOnline = pane.primaryMain ? getConnected() : (typeof backendConnected === "function" ? backendConnected(activePaneBackend()) : getConnected());
+    const paneOnline = pane.primaryMain ? getConnected() : (backendConnected(activePaneBackend()));
     if (!keepFileMention) {
       closeSessionFileMentionMenu();
     } else if (fileMentionMenu && !fileMentionMenu.hidden && !paneOnline && fileMentionPhase === "loading") {
@@ -536,9 +533,7 @@ export function createSessionMenuController({
     const effortScroll = modelMenu.querySelector(".effort-options")?.scrollTop || 0;
     const paneBackend = activePaneBackend();
     const paneInstanceId = activePaneInstanceId();
-    const paneCatalog = typeof readModelCatalogForInstance === "function"
-      ? readModelCatalogForInstance(paneInstanceId)
-      : { models: mainModels, promise: modelsPromise, error: modelLoadError, loadedAt: modelsLoadedAt };
+    const paneCatalog = readModelCatalogForInstance(paneInstanceId);
     const models = Array.isArray(paneCatalog.models) ? paneCatalog.models : mainModels;
     const currentId = effectiveModelId();
     const currentModel = modelForId(currentId, { backend: paneBackend, modelsList: models });
@@ -675,7 +670,7 @@ export function createSessionMenuController({
     const active = document.activeElement;
     if (active && modelMenu.contains(active)) return;
     if (active && active !== document.body && active !== document.documentElement) {
-      const owner = typeof conversationPaneFromNode === "function" ? conversationPaneFromNode(active) : null;
+      const owner = conversationPaneFromNode(active);
       if (owner && owner !== pane) return;
     }
     modelMenu.querySelector('[aria-checked="true"]:not(:disabled), button.menu-item:not(:disabled)')?.focus({ preventScroll: true });
@@ -693,9 +688,7 @@ export function createSessionMenuController({
     modelQuery = "";
     const backend = activePaneBackend();
     const instanceId = activePaneInstanceId();
-    const paneCatalog = typeof readModelCatalogForInstance === "function"
-      ? readModelCatalogForInstance(instanceId)
-      : { loadedAt: modelsLoadedAt };
+    const paneCatalog = readModelCatalogForInstance(instanceId);
     const cached = !!paneCatalog.loadedAt;
     const owner = privateInputScope(session);
     const contextKey = modelContextKey(instanceId);
@@ -784,13 +777,13 @@ export function createSessionMenuController({
     const runningCompactAllowed = backend === "claude" ? claudeNativeQueue(t, backend)
       : backend === "antigravity" ? t?.capabilities?.compact !== false
       : false;
-    const paneOnline = pane.primaryMain ? getConnected() : (typeof backendConnected === "function" ? backendConnected(backend) : getConnected());
+    const paneOnline = pane.primaryMain ? getConnected() : (backendConnected(backend));
     return !!session && !creatingNow() && !!id && t?.id === id && !isReadOnly() && paneOnline
       && !state.sending && !state.stopping && !state.compactingSubmit
       && !activity?.busy && !activity?.stopping && !hasPendingReceipt()
       && (!pane.isActiveThread() || runningCompactAllowed)
       && !(capabilities.allowEdit && editingMessage)
-      && !(capabilities.queuedEdit && (typeof getPaneEditingQueuedMessage === "function" ? getPaneEditingQueuedMessage(typeof pane !== "undefined" ? pane : null) : editingQueuedMessage))
+      && !(capabilities.queuedEdit && (getPaneEditingQueuedMessage(typeof pane !== "undefined" ? pane : null)))
       && !compactionLocked(id);
   }
 
@@ -801,8 +794,7 @@ export function createSessionMenuController({
     if (session?.capabilities?.compact === false) return false;
     if (backend === "antigravity" && t?.capabilities?.compact === false) return false;
     if (backend === "claude") {
-      return typeof claudeCompactMenuVisible === "function"
-        ? claudeCompactMenuVisible(cmdCtx) : claudeCommandSupported("compact", cmdCtx);
+      return claudeCompactMenuVisible(cmdCtx);
     }
     return t?.capabilities?.compact !== false;
   }
@@ -814,17 +806,17 @@ export function createSessionMenuController({
     const cmdCtx = commandCapabilityContext();
     if (creatingNow()) {
       if (backend === "claude") return claudeCommandSupported("goal", cmdCtx);
-      if (backend === "antigravity") return typeof antigravityCommandSupported === "function" && antigravityCommandSupported("goal", cmdCtx);
+      if (backend === "antigravity") return antigravityCommandSupported("goal", cmdCtx);
       return true;
     }
     if (capabilities.fullGoalControls === true) {
       if (temporarySideThread()) return false;
       if (backend === "claude") return claudeCommandSupported("goal", cmdCtx);
-      if (backend === "antigravity") return typeof antigravityCommandSupported === "function" && antigravityCommandSupported("goal", cmdCtx);
+      if (backend === "antigravity") return antigravityCommandSupported("goal", cmdCtx);
       return true;
     }
     if (backend === "claude" && !claudeCommandSupported("goal", cmdCtx)) return false;
-    if (backend === "antigravity" && !(typeof antigravityCommandSupported === "function" && antigravityCommandSupported("goal", cmdCtx))) return false;
+    if (backend === "antigravity" && !(antigravityCommandSupported("goal", cmdCtx))) return false;
     return supportsSessionGoalComposer(t, { creating: creatingNow(), fixedThread: capabilities.fixedThread === true });
   }
 
@@ -997,11 +989,9 @@ export function createSessionMenuController({
       if (state.selectedSkills.length >= 16) { notice("最多选择 16 项 Skill", true); return; }
       // 参考 Codex App（insertMentionNodeInRange）：单条 ProseMirror 事务完成
       // 删除 /query + 插入原子 skillMention + 右侧非水平空白自动补 1 个真实空格，Ctrl+Z 一步完整撤回。
-      const inserted = typeof insertPmSkillAtSlash === "function"
-        ? insertPmSkillAtSlash(prompt, {
+      const inserted = insertPmSkillAtSlash(prompt, {
             pmFrom, pmTo, queryStart: query.start, queryEnd: query.end
-          }, entry.skill)
-        : null;
+          }, entry.skill);
       closeSessionSkillMenu();
       if (inserted) {
         focusPromptEditor(prompt, { intent: "user-edit", canTakeFocus });
@@ -1063,7 +1053,7 @@ export function createSessionMenuController({
     const queryKey = query ? `${query.start}:${String(query.raw ?? query.query ?? "").trim()}` : "";
     const catalogUsable = Boolean(skillCtx && skillCatalogUsable(skillCtx.scope));
     const catalogPending = Boolean(
-      skillCtx && typeof skillCatalogPending === "function" && skillCatalogPending(skillCtx.scope)
+      skillCtx && skillCatalogPending(skillCtx.scope)
     );
     const prevState = skillMenu.hidden === false
       ? skillMenuViewState
@@ -1325,13 +1315,8 @@ export function createSessionMenuController({
 
   function createFileMentionMenuIcon(item) {
     const holder = element("span", "menu-icon file-mention-option-icon");
-    if (typeof applyWorkspaceFileIcon === "function") {
-      applyWorkspaceFileIcon(holder, item.path, { folder: item.isDir === true, tab: true });
-      return holder;
-    }
-    const glyph = icon(item.isDir ? "folderClosed" : "document");
-    glyph.classList?.add("menu-icon");
-    return glyph;
+    applyWorkspaceFileIcon(holder, item.path, { folder: item.isDir === true, tab: true });
+    return holder;
   }
 
   function renderSessionFileMentionMenu({
@@ -1479,11 +1464,9 @@ export function createSessionMenuController({
     const liveSel = live.selection || promptSelection(prompt);
     const pmTo = Number.isInteger(liveSel?.pmFrom) ? liveSel.pmFrom : null;
     const pmFrom = Number.isInteger(pmTo) ? pmTo - (query.end - query.start) : null;
-    const inserted = typeof insertPmFileMentionAtRange === "function"
-      ? insertPmFileMentionAtRange(prompt, {
+    const inserted = insertPmFileMentionAtRange(prompt, {
           pmFrom, pmTo, queryStart: query.start, queryEnd: query.end
-        }, { path: entry.path, isDir: entry.isDir === true, ...(effectiveProjectId ? { projectId: effectiveProjectId } : {}) })
-      : null;
+        }, { path: entry.path, isDir: entry.isDir === true, ...(effectiveProjectId ? { projectId: effectiveProjectId } : {}) });
     closeSessionFileMentionMenu();
     if (inserted?.limitReached) {
       notice(`单条消息最多提及 ${MAX_FILE_MENTIONS} 个工作区文件或目录`, true);
@@ -1588,7 +1571,7 @@ export function createSessionMenuController({
       return;
     }
 
-    const paneOnline = pane.primaryMain ? getConnected() : (typeof backendConnected === "function" ? backendConnected(activePaneBackend()) : getConnected());
+    const paneOnline = pane.primaryMain ? getConnected() : (backendConnected(activePaneBackend()));
     const localItems = qStr ? [] : buildLocalEmptyQueryItems(target);
     if (!paneOnline) {
       cancelPendingFileMentionRequest();
@@ -1814,30 +1797,26 @@ export function createSessionMenuController({
     const t = activeThread();
     const creating = creatingNow();
     const deleting = !creating && !!id && (
-      (typeof threadDeletionLocked === "function" && threadDeletionLocked(id))
-      || (typeof threadDeleted === "function" && threadDeleted(id))
+      (threadDeletionLocked(id))
+      || (threadDeleted(id))
     );
     const activeQueuedEdit = capabilities.queuedEdit === true
-      ? (typeof getPaneEditingQueuedMessage === "function"
-        ? getPaneEditingQueuedMessage(typeof pane !== "undefined" ? pane : null)
-        : editingQueuedMessage)
+      ? (getPaneEditingQueuedMessage(typeof pane !== "undefined" ? pane : null))
       : null;
     const editingMsg = Boolean(capabilities.allowEdit && editingMessage);
     const editing = Boolean(editingMsg || activeQueuedEdit);
     const readOnly = Boolean(isReadOnly());
     const instanceId = activePaneInstanceId();
     // 统一经 core/action-guards.js::resolveInstanceEnabledFlag 判定三态启用，仅明确返回 false 时停用。
-    const enabled = typeof actionGuards.resolveInstanceEnabledFlag === "function"
-      ? actionGuards.resolveInstanceEnabledFlag(instanceId, sessionInstanceEnabled)
-      : (!instanceId || typeof sessionInstanceEnabled !== "function" || sessionInstanceEnabled(instanceId) !== false);
+    const enabled = actionGuards.resolveInstanceEnabledFlag(instanceId, sessionInstanceEnabled);
     const backend = activePaneBackend();
     const usage = contextUsage(t?.tokenUsage);
     const goalReason = state.selectedGoal ? "" : goalComposerReason();
     const scheduledSupported = session?.capabilities?.scheduledMessages === true;
     const paneOnline = pane.primaryMain
       ? getConnected()
-      : (typeof backendConnected === "function" ? backendConnected(backend) : getConnected());
-    const activity = !creating && id && typeof receiptActivityForThread === "function"
+      : (backendConnected(backend));
+    const activity = !creating && id
       ? receiptActivityForThread(id)
       : null;
     const busySending = Boolean(state.sending || activity?.busy);
@@ -1847,8 +1826,8 @@ export function createSessionMenuController({
       && state.selectedScheduledAt > 0
       ? state.selectedScheduledAt
       : null;
-    const ownedElsewhere = Boolean(t && typeof isThreadOwnedElsewhere === "function" && isThreadOwnedElsewhere(t));
-    const compacting = !creating && Boolean(id && typeof compactionLocked === "function" && compactionLocked(id));
+    const ownedElsewhere = Boolean(t && isThreadOwnedElsewhere(t));
+    const compacting = !creating && Boolean(id && compactionLocked(id));
     const hasQueuedMessages = Array.isArray(t?.queuedMessages) && t.queuedMessages.length > 0;
     const queuePaused = Boolean(hasQueuedMessages && t.queuedMessages.some(item => item?.paused === true || item?.manualPaused === true));
     const goalVisible = goalEntryVisible();
@@ -1863,7 +1842,7 @@ export function createSessionMenuController({
       t && (capabilities.fixedThread === true || t.serviceSide === true || typeof t.ephemeral === "boolean") && t.ephemeral !== false
     );
     const supportsQueue = backend === "claude"
-      ? Boolean(typeof claudeNativeQueue === "function" ? claudeNativeQueue(t, backend) : true)
+      ? Boolean(claudeNativeQueue(t, backend))
       : (typeof t?.capabilities?.queue === "boolean" ? t.capabilities.queue : true);
     const rawGuardSnapshot = {
       thread: t,
@@ -1898,22 +1877,16 @@ export function createSessionMenuController({
       supportsGoal: goalVisible,
       attachmentsLoading: Boolean(attachments?.isLoading?.())
     };
-    const guardSnapshot = typeof actionGuards.buildComposerGuardSnapshot === "function"
-      ? actionGuards.buildComposerGuardSnapshot(rawGuardSnapshot)
-      : rawGuardSnapshot;
+    const guardSnapshot = actionGuards.buildComposerGuardSnapshot(rawGuardSnapshot);
     const resolvedGuards = guardEvaluator
       ? guardEvaluator({ scheduledAtMs: null, supportsScheduled: scheduledSupported, supportsGoal: goalVisible })
-      : (typeof actionGuards.evaluateComposerGuards === "function" ? actionGuards.evaluateComposerGuards(guardSnapshot) : null);
-    // 【向后兼容过渡（计划退役：v0.3.0 或 2026-06-30 前随局部 mock 测试收口后移除）】局部 mock 剥离 core/action-guards.js 导出时退回等价离散判定。
-    const fallbackScheduledDisabled = resolvedGuards
-      ? null
-      : (creating || deleting || !!state.selectedGoal || editing || readOnly || !id || !paneOnline || enabled === false || busySending || busyStopping);
+      : actionGuards.evaluateComposerGuards(guardSnapshot);
     addBtn.menuOptions = buildComposerAddMenuOptions({
       readOnly: readOnly || enabled === false,
       inlineDescriptions: capabilities.allowCreating === true,
       guards: resolvedGuards,
       scheduledSupported,
-      scheduledDisabled: fallbackScheduledDisabled,
+      scheduledDisabled: null,
       selectedScheduledAt: state.selectedScheduledAt,
       scheduledLabel: state.selectedScheduledAt ? scheduledTimeLabel(state.selectedScheduledAt) : "",
       onOpenSchedule: () => openSchedulePicker(),
@@ -1952,14 +1925,14 @@ export function createSessionMenuController({
   }
 
   function refreshAntigravityCatalogForMenu() {
-    const paneOnline = pane.primaryMain ? getConnected() : (typeof backendConnected === "function" ? backendConnected(activePaneBackend()) : getConnected());
+    const paneOnline = pane.primaryMain ? getConnected() : (backendConnected(activePaneBackend()));
     if (activePaneBackend() !== "antigravity" || !session || !paneOnline || isReadOnly()) return;
     if (!capabilities.fixedThread) {
       ensureAntigravityCommandCatalog({ interactive: true });
       return;
     }
     const skillCtx = resolveSkillCatalogTarget();
-    if (skillCtx && typeof syncPaneSkills === "function") {
+    if (skillCtx) {
       syncPaneSkills(skillCtx.scope, skillCtx.payload, { interactive: true });
     }
   }
@@ -1992,7 +1965,7 @@ export function createSessionMenuController({
   // 当 Codex 新建会话切回“不在项目中工作”导致 skillCtx 为空且全局 Codex 目录已就绪时，仅保留全局 Codex Skill，项目级 Skill 立即灰态降级；
   // 发送在途或只读期间禁止静默改写草稿，避免破坏发送后 matchingDraft 比对清理。
   function syncSkillMentionsFromCatalog() {
-    if (isDisposed() || !prompt || typeof syncPmSkillMentions !== "function") return false;
+    if (isDisposed() || !prompt) return false;
     if (state.sending || hasPendingReceipt?.() || isReadOnly()) return false;
     if (!(state.selectedSkills || []).length) return false;
     const backend = activePaneBackend();
@@ -2007,7 +1980,7 @@ export function createSessionMenuController({
       skills = globals.filter(item => !String(item?.path || "").startsWith("claude-skill:") && !String(item?.path || "").startsWith("antigravity-skill:"));
     } else {
       if (!skillCatalogUsable(skillCtx.scope)) return false;
-      if (typeof skillCatalogPending === "function" && skillCatalogPending(skillCtx.scope)) return false;
+      if (skillCatalogPending(skillCtx.scope)) return false;
       const record = skillCatalogs.get(skillScopeKey(skillCtx.scope));
       if (!record || record.error) return false;
       skills = resolveSessionSkillList(skillCtx.scope, {
@@ -2028,7 +2001,7 @@ export function createSessionMenuController({
     if (!id) return;
     if (!isSkillTargetWritable({ creating: false, threadId: id, thread: activeThread(), pane, readOnly: isReadOnly() })) return;
     const skillCtx = resolveSkillCatalogTarget();
-    if (skillCtx && typeof syncPaneSkills === "function") {
+    if (skillCtx) {
       syncPaneSkills(skillCtx.scope, skillCtx.payload, { syncFromComposer });
     }
   }
@@ -2084,7 +2057,7 @@ export function createSessionMenuController({
       }
       const active = readActiveSlashState();
       if (!scope && active.query && targetScope && !skillCatalogUsable(targetScope)
-          && !(typeof skillCatalogPending === "function" && skillCatalogPending(targetScope))) {
+          && !(skillCatalogPending(targetScope))) {
         // 全局失效（如 skills/changed 或 reload:false 变更）中止旧读取后，若当前面板仍在活跃 `/query` 中，自动续拉并刷新菜单，防卡死在读取态。
         updateSessionSkillMenu();
         return;

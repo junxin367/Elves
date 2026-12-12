@@ -60,7 +60,7 @@ import { threadDeleted } from "../sidebar/deletion-state.js";
 import { sessionMenu, sessionTools } from "../shell-state.js";
 
 export async function loadHistory(older = false, version = readMainSessionState().selectionVersion, itemsTurnId = null) {
-  const mainPane = typeof getMainConversationPane === "function" ? getMainConversationPane() : null;
+  const mainPane = getMainConversationPane();
   if (!mainPane || version !== mainPane.bindingEpoch) return;
   return mainPane.loadHistory(older, itemsTurnId, { expectedEpoch: version });
 }
@@ -70,13 +70,11 @@ export async function loadHistory(older = false, version = readMainSessionState(
 // 1) 若本页已带回匹配 clientUserMessageId 的新消息：先轻量退出编辑态并裁掉旧分支（不推高新轮版本号，避免当轮 mergeHistoryTurn/orderClaudeHistoryTurns 丢弃权威数据），随后由本页正常落位并唤醒回执；
 // 2) 若尚未包含新消息：早退保持编辑前历史与行内编辑框原位不动，防止 retireNativeHistoryTurns / pruneCachedHistory 提前把编辑框蒸发出空白，也避免 Codex 分页把更早历史倒插到编辑框下方。
 function prepareMainHistoryEditHandoff({ result, threadId, latestPage, initialized }) {
-  const activeEditReceipt = latestPage && typeof receiptForPayload === "function"
+  const activeEditReceipt = latestPage
     ? receiptForPayload({ threadId }) : null;
   const hasEditReceipt = activeEditReceipt?.action === "editMessage" && activeEditReceipt.payload?.threadId === threadId;
   const localEditInFlight = latestPage && (
-    typeof isLocalMessageEditInFlight === "function"
-      ? isLocalMessageEditInFlight(threadId, activeEditReceipt)
-      : Boolean(typeof editingMessage !== "undefined" && editingMessage?.threadId === threadId && editingMessage.submitting)
+    isLocalMessageEditInFlight(threadId, activeEditReceipt)
   );
   const activeEditClientId = localEditInFlight
     ? ((typeof editingMessage !== "undefined" && editingMessage?.threadId === threadId ? editingMessage.clientUserMessageId : null)
@@ -87,11 +85,10 @@ function prepareMainHistoryEditHandoff({ result, threadId, latestPage, initializ
       || (hasEditReceipt ? activeEditReceipt.payload?.turnId : null))
     : null;
   const confirmedEditTurn = localEditInFlight && typeof activeEditClientId === "string" && activeEditClientId
-    && typeof acceptedSendItem === "function"
     ? result.data.find(turn => acceptedSendItem(turn?.items || [], activeEditClientId))
     : null;
   let wakeEditReceipt = null;
-  if (localEditInFlight && confirmedEditTurn && typeof prepareHistoryPageEditHandoff === "function") {
+  if (localEditInFlight && confirmedEditTurn) {
     const handoff = prepareHistoryPageEditHandoff({
       threadId,
       turnId: activeEditTurnId,
@@ -101,7 +98,7 @@ function prepareMainHistoryEditHandoff({ result, threadId, latestPage, initializ
       confirmedTurnId: confirmedEditTurn.id,
       confirmedTurnStatus: confirmedEditTurn.status || null,
     });
-    if (handoff?.handedOff && hasEditReceipt && typeof resolvePending === "function") {
+    if (handoff?.handedOff && hasEditReceipt) {
       wakeEditReceipt = activeEditReceipt;
     }
     return { skip: false, wakeEditReceipt };
@@ -113,7 +110,7 @@ function prepareMainHistoryEditHandoff({ result, threadId, latestPage, initializ
         && !result.data.some(turn => turn?.id === activeEditTurnId);
       if (missingFromTurnIds || missingFromCompleteData) {
         if (typeof editingMessage !== "undefined" && editingMessage?.threadId === threadId) editingMessage.reverted = true;
-        if (typeof noteLocalEditReverted === "function") noteLocalEditReverted(threadId, activeEditClientId);
+        noteLocalEditReverted(threadId, activeEditClientId);
       }
     }
     return { skip: true, wakeEditReceipt: null };
@@ -142,7 +139,7 @@ export function applyHistoryPageToState(result, {
   onLatestPageSnapshot = null
 } = {}) {
   const mainState = state ? null : readMainSessionState();
-  const mainPane = state ? null : (typeof getMainConversationPane === "function" ? getMainConversationPane() : null);
+  const mainPane = state ? null : (getMainConversationPane());
   const effectiveWindowController = windowController || (state ? null : mainPane?.windowController) || null;
   const inDetachedWindow = effectiveWindowController?.mode === WINDOW_MODES.DETACHED;
   const getTurns = () => (state ? state.turns : mainState.turns);
@@ -423,7 +420,7 @@ export function retireNativeHistoryTurns(ids, readVersion, version, native = (_k
   if (changed) {
     if (state) state.messageVersion = Math.max(state.messageVersion || 0, version);
     else {
-      const mainPane = typeof getMainConversationPane === "function" ? getMainConversationPane() : null;
+      const mainPane = getMainConversationPane();
       if (mainPane?.state) mainPane.state.messageVersion = Math.max(mainPane.state.messageVersion || 0, version);
     }
   }
@@ -446,9 +443,7 @@ export function pruneCachedHistory(snapshots, readVersion, protectedIds = null, 
   // 也不得提前删掉承载行内编辑框的轮次及其后续旧分支，避免在服务端确认前画面闪空或局部闪删。
   let protectedEditIds = protectedIds;
   if (!protectedEditIds && !state && typeof editingMessage !== "undefined" && editingMessage?.threadId === activeSelectedId
-      && (typeof isLocalMessageEditInFlight === "function"
-        ? isLocalMessageEditInFlight(activeSelectedId)
-        : Boolean(editingMessage.submitting))) {
+      && (isLocalMessageEditInFlight(activeSelectedId))) {
     const editIndex = known.findIndex(turn => turn.id === editingMessage.turnId);
     if (editIndex >= 0) protectedEditIds = new Set(known.slice(editIndex).map(turn => turn.id));
   }
@@ -464,7 +459,7 @@ export function pruneCachedHistory(snapshots, readVersion, protectedIds = null, 
     targetTurns.delete(turn.id);
     for (const [key, event] of targetTranscriptEvents) if (event.turnId === turn.id) targetTranscriptEvents.delete(key);
   }
-  if (prunedEditingTurn && typeof abortIdleMessageEdit === "function") {
+  if (prunedEditingTurn) {
     abortIdleMessageEdit(activeSelectedId, { reason: "目标历史消息已变化" });
   }
   for (const snapshot of snapshots) {
@@ -554,7 +549,7 @@ export function mergeHistoryTurn(snapshot, readVersion, { older = false, beforeI
     const previousItems = current ? new Map((current.items || []).map(item => [item.id, item])) : null;
     const withImg = withImages({ ...authoritative, items,
       itemsCursorAnchor: items.find(item => !item.remoteCompactionInput)?.id || snapshotAnchor });
-    const stableItems = typeof preserveUnchangedHistoryItems === "function" && previousItems
+    const stableItems = previousItems
       ? preserveUnchangedHistoryItems(previousItems, withImg.items) : withImg.items;
     return enrichTurnTranscriptEvents(stableItems === withImg.items ? withImg : { ...withImg, items: stableItems }, stateTranscriptEvents);
   }
@@ -725,15 +720,14 @@ export function mergeHistoryTurn(snapshot, readVersion, { older = false, beforeI
       return settled;
     });
   }
-  const stableItems = typeof preserveUnchangedHistoryItems === "function"
-    ? preserveUnchangedHistoryItems(originalItems, withImg.items) : withImg.items;
+  const stableItems = preserveUnchangedHistoryItems(originalItems, withImg.items);
   const merged = enrichTurnTranscriptEvents(stableItems === withImg.items ? withImg : { ...withImg, items: stableItems }, stateTranscriptEvents);
   reconcileConfirmedInputOrder(merged, snapshot.items, state?.threadId || stateThread?.id || mainState?.selectedId);
   return merged;
 }
 
 export async function reloadThread() {
-  const mainPane = typeof getMainConversationPane === "function" ? getMainConversationPane() : null;
+  const mainPane = getMainConversationPane();
   if (!mainPane || getPageLeaving() || document.hidden || !mainPane.threadId || threadDeleted(mainPane.threadId)) return;
   clearTimeout(refreshTimer); setRefreshTimer(null);
   return mainPane.reloadThread();
@@ -746,14 +740,14 @@ export function retireMissingEphemeralTranscript(id, error) {
       || mainState.thread?.id === id && mainState.thread.viewKind === "side"
       || /thread not loaded:/i.test(error?.message || "")) return;
   // 原生已确认不存在：使同轮回包失效，并允许重新选择同一 ID 核对原生状态。
-  const activeMainPane = typeof getMainConversationPane === "function" ? getMainConversationPane() : null;
+  const activeMainPane = getMainConversationPane();
   activeMainPane?.bumpBinding?.({ resetToken: false });
   resetMessages();
   activeMainPane?.setThread?.(null);
   threadDisplays.delete(threadDisplayKey(id));
-  if (typeof cancelPendingTranscriptPersist === "function") cancelPendingTranscriptPersist(id);
+  cancelPendingTranscriptPersist(id);
   transcriptCache.remove(session?.device.id, id);
-  if (typeof removeLiveThreadStore === "function") removeLiveThreadStore(privateInputScope(session), id);
+  removeLiveThreadStore(privateInputScope(session), id);
   discardPersistentThreadDisplay(id);
   activeMainPane?.state?.turns?.clear?.();
   activeMainPane?.state?.transcriptEvents?.clear?.();
@@ -778,14 +772,14 @@ export function historyPlaceholder() {
     node.setAttribute("role", "status");
     const spin = element("span", "spinner");
     spin.setAttribute("aria-hidden", "true");
-    if (typeof icon === "function") spin.append(icon("sessionActive"));
+    spin.append(icon("sessionActive"));
     node.append(spin, document.createTextNode(" 正在加载最新消息…"));
   }
   return node;
 }
 
 export function scheduleHistoryLoad(visibleItems = false) {
-  const mainPane = typeof getMainConversationPane === "function" ? getMainConversationPane() : null;
+  const mainPane = getMainConversationPane();
   mainPane?.scheduleHistoryLoad?.(visibleItems);
 }
 
@@ -799,8 +793,7 @@ export function createMainSessionPanelCallbacks({ ensureAntigravityCommandCatalo
     getProtectedTurnIds() {
       const mainPane = getMainConversationPane();
       const id = mainPane?.threadId || null;
-      if (!id || editingMessage?.threadId !== id || !editingMessage?.turnId
-          || typeof isLocalMessageEditInFlight !== "function" || !isLocalMessageEditInFlight(id)) {
+      if (!id || editingMessage?.threadId !== id || !editingMessage?.turnId || !isLocalMessageEditInFlight(id)) {
         return null;
       }
       const keys = [...mainPane.state.turns.keys()];
@@ -839,7 +832,7 @@ export function createMainSessionPanelCallbacks({ ensureAntigravityCommandCatalo
     },
     onAfterHistoryPage({ threadId, latestPage, wakeEditReceipt }) {
       rememberTranscript({ markFresh: latestPage, finishingHistoryRead: true });
-      if (wakeEditReceipt && typeof resolvePending === "function") void resolvePending(wakeEditReceipt, true);
+      if (wakeEditReceipt) void resolvePending(wakeEditReceipt, true);
       const mainPane = getMainConversationPane();
       const currentThread = mainPane?.state?.thread || null;
       const passiveReadPending = latestPage && currentThread?.id === threadId
@@ -848,7 +841,7 @@ export function createMainSessionPanelCallbacks({ ensureAntigravityCommandCatalo
         && !isActiveThread();
       if (passiveReadPending) {
         if (mainPane?.state) mainPane.state.passiveReadPending = false;
-        if (typeof setPendingPassiveReadThreadId === "function") setPendingPassiveReadThreadId(null);
+        setPendingPassiveReadThreadId(null);
         void markVisibleThreadRead(threadId).catch(error => notice(error.message, true));
       } else if (latestPage && sideThreadExpired(threadId) && (currentThread?.hasUnreadTurn === true
           || getSidebar()?.unreadSideThreads?.some(item => item.id === threadId))) {
@@ -1021,8 +1014,8 @@ export function createMainSessionPanelCallbacks({ ensureAntigravityCommandCatalo
           const passiveTurnId = typeof params.passiveActiveTurnId === "string" && params.passiveActiveTurnId
             ? params.passiveActiveTurnId : null;
           if (passiveTurnId) {
-            if (typeof syncEditableMessageMetadata === "function") syncEditableMessageMetadata();
-            if (typeof setPendingPassiveReadThreadId === "function") setPendingPassiveReadThreadId(null);
+            syncEditableMessageMetadata();
+            setPendingPassiveReadThreadId(null);
             if (!pane.state.historyInitialized || !pane.state.turns.has(passiveTurnId)) {
               scheduleReload();
             }
@@ -1035,7 +1028,7 @@ export function createMainSessionPanelCallbacks({ ensureAntigravityCommandCatalo
           scheduleReload();
           if (params?.passiveSettled === true && becomingIdle) {
             if (!curThread || !pane.state.historyInitialized || pane.state.historyError || pane.state.transcriptChecking) {
-              if (typeof setPendingPassiveReadThreadId === "function") setPendingPassiveReadThreadId(id);
+              setPendingPassiveReadThreadId(id);
               if (pane.state) pane.state.passiveReadPending = true;
             }
             void markVisibleThreadRead().catch(error => notice(error.message, true));
@@ -1075,7 +1068,7 @@ export function createMainSessionPanelCallbacks({ ensureAntigravityCommandCatalo
       if (turnId && pane.state.turns.has(turnId) && sending?.phase === "syncing") {
         updateComposer();
       }
-      if (editHandoff?.matchedEditItem && typeof applyAcceptedMessageEdit === "function") {
+      if (editHandoff?.matchedEditItem) {
         const handoff = applyAcceptedMessageEdit({
           threadId: id,
           turnId: editHandoff.matchedEditPayload?.turnId || editingMessage?.turnId || null,
@@ -1104,11 +1097,11 @@ export function createMainSessionPanelCallbacks({ ensureAntigravityCommandCatalo
       return null;
     },
     onUpdateContextUsage: () => {
-      if (typeof updateContextUsage === "function") updateContextUsage();
+      updateContextUsage();
     },
     onQueueSnapshotApplied({ threadId, edits, editReadinessChanged }) {
       reconcileQueuedEditRecovery(threadId, edits);
-      if (editReadinessChanged && typeof syncEditableMessageMetadata === "function") {
+      if (editReadinessChanged) {
         syncEditableMessageMetadata();
       }
       return null;

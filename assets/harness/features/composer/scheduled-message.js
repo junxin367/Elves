@@ -27,16 +27,12 @@ import { restoreDraft } from "./draft-restore.js";
 import { queuedMessageInputDraft } from "./input-content.js";
 import { ensureScheduledPromptSpacing, focusPromptEditor, promptSelection } from "./prompt-editor.js";
 import { pending, reportMutationError } from "../conversation/pending-state.js";
-import { beginReceiptActivity, captureReceiptOwner, receiptActivityForThread } from "../conversation/receipt-context.js";
+import { beginReceiptActivity, captureReceiptOwner } from "../conversation/receipt-context.js";
 import { editingMessage } from "../messages/message-edit.js";
 import { editingQueuedMessage } from "../queue/state.js";
 import { renderSelectedSkills } from "./selected-skills.js";
 import { scheduledTimeLabel, setSelectedScheduledAt } from "./scheduled-state.js";
-import {
-  activeBackend, antigravityThreadId, claudeThreadId, conversationBackend, privateInputScope, threadReadOnly
-} from "../session/capabilities.js";
-import { activeInstanceId, conversationInstanceId, sessionInstanceEnabled } from "../session/instances.js";
-import { threadDeleted, threadDeletionLocked } from "../sidebar/deletion-state.js";
+import { privateInputScope, threadReadOnly } from "../session/capabilities.js";
 
 let scheduledMessages = [], scheduledRequest = null, scheduledLoadedThread = null, scheduledLoadedScope = null;
 let scheduledReadScope = null;
@@ -66,120 +62,18 @@ export function scheduledMessagesSupported() {
   return session?.capabilities?.scheduledMessages === true;
 }
 
-// ARCH-003 / UI-010 单源门禁：主会话定时发送的打开弹窗与确认时间优先直接复用 composer.js::buildMainComposerGuardSnapshot，
+// ARCH-003 / UI-010 单源门禁：主会话定时发送的打开弹窗与确认时间直接复用 composer.js::buildMainComposerGuardSnapshot，
 // 并统一经 core/action-guards.js 的 canScheduleMessage 判定（含 deleting、instanceEnabled、activity?.busy/stopping 与完整只读态），
-// 确保在「删除锁定 / 实例停用 / 额度受限 + 存在排队消息 / 队列暂停 / 正在运行」等场景下与 + 菜单、发送控制器保持 100% 一致；
-// 【向后兼容过渡（计划退役：v0.3.0 或 2026-06-30 前随局部 mock 测试收口至真实 core/action-guards.js 后移除，已在架构优化方向索引退役清理台账登记）】
-// 保留 typeof 探测作为局部 mock 或未注入 core/action-guards.js 时的防御性降级兜底。
+// 确保在「删除锁定 / 实例停用 / 额度受限 + 存在排队消息 / 队列暂停 / 正在运行」等场景下与 + 菜单、发送控制器保持 100% 一致。
 function buildMainScheduleGuardSnapshot(overrides = {}) {
-  if (typeof buildMainComposerGuardSnapshot === "function") {
-    return buildMainComposerGuardSnapshot({
-      supportsScheduled: scheduledMessagesSupported(),
-      ...overrides
-    });
-  }
-  const sessionState = readMainSessionState();
-  const composerState = readMainComposerState();
-  const creating = sessionState.creating === true;
-  const selectedId = creating ? "" : (sessionState.selectedId || "");
-  const thread = !creating && sessionState.thread && (!selectedId || sessionState.thread.id === selectedId)
-    ? sessionState.thread
-    : null;
-  const targetId = thread?.id || selectedId;
-  // 回归防护（P1-2）：与 composer.js 保持同一解析优先级，避免 creating=true 时 conversationInstanceId(null) 短路 activeInstanceId()。
-  const backend = creating
-    ? ((typeof activeBackend === "function" ? activeBackend() : "")
-      || (typeof conversationBackend === "function" ? conversationBackend(null) : "codex"))
-    : (thread?.backend
-      || (selectedId && typeof claudeThreadId === "function" && claudeThreadId(selectedId) ? "claude"
-        : selectedId && typeof antigravityThreadId === "function" && antigravityThreadId(selectedId) ? "antigravity"
-        : (typeof conversationBackend === "function" ? conversationBackend(thread || (selectedId ? { id: selectedId } : null)) : "codex")));
-  const deleting = !creating && Boolean(targetId && (
-    (typeof threadDeletionLocked === "function" && threadDeletionLocked(targetId))
-    || (typeof threadDeleted === "function" && threadDeleted(targetId))
-  ));
-  const instanceId = (typeof activeInstanceId === "function" ? activeInstanceId() : "")
-    || (typeof conversationInstanceId === "function"
-      ? conversationInstanceId(thread || (selectedId ? { id: selectedId } : (creating && backend ? { backend } : null)))
-      : "");
-  const instanceEnabled = typeof actionGuards.resolveInstanceEnabledFlag === "function"
-    ? actionGuards.resolveInstanceEnabledFlag(instanceId, sessionInstanceEnabled)
-    : (!instanceId || typeof sessionInstanceEnabled !== "function" || sessionInstanceEnabled(instanceId) !== false);
-  const activity = !creating && targetId && typeof receiptActivityForThread === "function"
-    ? receiptActivityForThread(targetId)
-    : null;
-  const editingQueued = typeof editingQueuedMessage !== "undefined" ? editingQueuedMessage : null;
-  const editingMsg = typeof editingMessage !== "undefined" ? editingMessage : null;
-  const rawSnapshot = {
-    thread,
-    threadId: selectedId || null,
+  return buildMainComposerGuardSnapshot({
     supportsScheduled: scheduledMessagesSupported(),
-    connected: Boolean(getConnected()),
-    instanceEnabled,
-    deleting,
-    readOnly: Boolean(threadReadOnly(selectedId)),
-    creating,
-    hasThread: Boolean(selectedId && thread),
-    backend,
-    quotaLimited: Boolean(thread?.quotaLimited),
-    goalMode: Boolean(composerState?.selectedGoal),
-    editingMessage: Boolean(editingMsg),
-    editingQueued: Boolean(editingQueued),
-    editingQueuedLoading: Boolean(editingQueued?.state === "starting" || editingQueued?.hydrating),
-    // 回归防护（P2-5）：兜底分支与 composer.js 对齐，补齐 composerState.sending / composerState.stopping。
-    busySending: Boolean(composerState?.sending || getBusy() || activity?.busy),
-    busyStopping: Boolean(composerState?.stopping || getStopping() || activity?.stopping),
-    pendingReceipt: Boolean(pending),
-    attachmentsLoading: getMainPaneAttachments()?.isLoading?.() === true
-  };
-  return typeof actionGuards.buildComposerGuardSnapshot === "function"
-    ? actionGuards.buildComposerGuardSnapshot(rawSnapshot, overrides)
-    : { ...rawSnapshot, ...overrides };
+    ...overrides
+  });
 }
 
 export function evaluateMainScheduleGuard(overrides = {}) {
-  const snapshot = buildMainScheduleGuardSnapshot(overrides);
-  if (typeof actionGuards.canScheduleMessage === "function") {
-    return actionGuards.canScheduleMessage(snapshot);
-  }
-  // 【向后兼容过渡（计划退役：v0.3.0 或 2026-06-30 前）】局部 mock 或未注入 core/action-guards.js 时的防御性降级兜底（规则与 core/action-guards.js 保持一致）。
-  if (!snapshot.supportsScheduled) {
-    return { allowed: false, code: "scheduled_unsupported", reason: "当前服务暂不支持定时发送" };
-  }
-  if (snapshot.instanceEnabled === false) {
-    return { allowed: false, code: "instance_disabled", reason: "当前会话实例已在设置中停用" };
-  }
-  if (!snapshot.connected) {
-    return { allowed: false, code: "offline", reason: "连接中断，恢复连接后可设置定时发送" };
-  }
-  if (snapshot.deleting) {
-    return { allowed: false, code: "deleting", reason: "此会话正在删除或待核对删除结果" };
-  }
-  if (snapshot.readOnly) {
-    return { allowed: false, code: "read_only", reason: "当前会话仅支持只读查看" };
-  }
-  if (snapshot.creating || !snapshot.hasThread) {
-    return { allowed: false, code: "thread_required", reason: "定时发送仅支持已有会话" };
-  }
-  if (snapshot.goalMode) {
-    return { allowed: false, code: "goal_mode_conflict", reason: "目标模式不支持定时发送，请先取消目标模式" };
-  }
-  if (snapshot.editingMessage || snapshot.editingQueued || snapshot.editingQueuedLoading) {
-    return { allowed: false, code: "editing", reason: "请先完成消息或队列编辑" };
-  }
-  if (snapshot.busySending) {
-    return { allowed: false, code: "busy", reason: "正在发送中，请稍候" };
-  }
-  if (snapshot.busyStopping) {
-    return { allowed: false, code: "stopping", reason: "正在停止当前任务，请稍候" };
-  }
-  if (typeof snapshot.scheduledAtMs === "number") {
-    const now = typeof snapshot.nowMs === "number" ? snapshot.nowMs : Date.now();
-    if (!snapshot.scheduledAtMs || snapshot.scheduledAtMs <= now || snapshot.scheduledAtMs > maxScheduledAtMs(now)) {
-      return { allowed: false, code: "invalid_schedule_time", reason: "请选择未来 24 小时内的时间" };
-    }
-  }
-  return { allowed: true, code: "allowed", reason: "" };
+  return actionGuards.canScheduleMessage(buildMainScheduleGuardSnapshot(overrides));
 }
 
 function inputValueMs(value) { return scheduleInputValueMs(value); }
@@ -417,7 +311,6 @@ async function restoreScheduledWithdrawal(record, result, { interactive = true }
   const replaceable = () => inputDraftEmpty(current()) || visible() && record.selectionToken === readMainSessionState().selectionToken
     && JSON.stringify(current()) === JSON.stringify(record.draft);
   const syncSidePanesAfterWithdrawal = ({ restore = false } = {}) => {
-    if (typeof getConversationPanesForThread !== "function") return;
     for (const sidePane of getConversationPanesForThread(key)) {
       if (sidePane.primaryMain || sidePane.disposed) continue;
       if (restore) sidePane.composer?.restoreDraft?.(key);
@@ -583,7 +476,7 @@ export function renderScheduledMessages(rootOverride = null) {
       if (!entry) continue;
       entry.message = message;
       entry.menu.menuOptions = buildMenuOptions(entry, message, editBlock(message));
-      if (activePopup?.trigger === entry.menu && typeof renderPopup === "function") renderPopup({ skipUnchanged: true });
+      if (activePopup?.trigger === entry.menu) renderPopup({ skipUnchanged: true });
     }
     return;
   }
@@ -665,7 +558,7 @@ export function renderScheduledMessages(rootOverride = null) {
     entry.menu.dataset.scheduledMessageMenu = key;
     entry.menu.disabled = !getConnected() || readOnly;
     entry.menu.menuOptions = buildMenuOptions(entry, message, blocked);
-    if (activePopup?.trigger === entry.menu && typeof renderPopup === "function") renderPopup({ skipUnchanged: true });
+    if (activePopup?.trigger === entry.menu) renderPopup({ skipUnchanged: true });
     desired.push(entry.row);
   }
   for (const key of rowsCache.keys()) if (!seen.has(key)) rowsCache.delete(key);

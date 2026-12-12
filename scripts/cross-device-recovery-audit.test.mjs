@@ -727,7 +727,7 @@ test("[P1-4] 空闲历史行内编辑在目标消失或外部新轮次/压缩时
     readFile(path.join(HARNESS_ROOT, "features", "conversation", "history-view.js"), "utf8"),
     readFile(path.join(HARNESS_ROOT, "features", "conversation", "events.js"), "utf8"),
   ]);
-  assert.match(hvSrc, /if \(cached\?\.node === node && typeof updateMessageEditor === "function"\) updateMessageEditor\(\);/);
+  assert.match(hvSrc, /if \(cached\?\.node === node\) updateMessageEditor\(\);/);
   assert.match(hvSrc, /!renderedEditingNode[\s\S]*?abortIdleMessageEdit\(activeThreadId/);
   assert.match(evSrc, /event\.method === "turn\/started"[\s\S]*?abortIdleMessageEdit\(eventThreadId/);
   assert.match(evSrc, /contextCompaction[\s\S]*?abortIdleMessageEdit\(eventThreadId/);

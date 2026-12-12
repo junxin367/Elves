@@ -148,7 +148,7 @@ pub(super) async fn antigravity_settings(
     if let Some(cat) = probe.catalog {
         let decorated = decorate_antigravity_model_visibility(directory, instance, cat)?;
         response["models"] = decorated["data"].clone();
-    } else if target.installed && matches!(section, "general" | "models") {
+    } else if target.installed && section == "general" {
         response["models"] = json!([]);
     }
     if let Some(inv) = inventory {
@@ -184,7 +184,7 @@ async fn probe_antigravity_catalog_and_version(
     authorization: &HarnessAuthorization,
     force_reload: bool,
 ) -> Result<AntigravityProbe, ApiError> {
-    let model_settings = target.installed && matches!(section, "general" | "models");
+    let model_settings = target.installed && section == "general";
     let mut capability_error = String::new();
     let (catalog_result, version_result) = tokio::join!(
         async {
@@ -249,7 +249,7 @@ async fn apply_antigravity_write(
         .filter(|changes| !changes.is_empty())
         .ok_or_else(|| ApiError::new(400, "请选择需要保存的设置"))?;
     match section {
-        "general" | "models" => {
+        "general" => {
             save_antigravity_general_or_models_change(
                 state,
                 target,
@@ -519,7 +519,7 @@ fn build_antigravity_section_view(
 ) -> Result<(Value, String, String, Option<Value>, Vec<Value>), ApiError> {
     let mut extra_settings = Vec::new();
     let (values, revision, path_display, inventory) = match section {
-        "general" | "models" => {
+        "general" => {
             let (_, rev) = permissions::read_file(&target.path)?;
             let hidden = hidden_model_ids(&preference["instances"][instance]["hiddenModelIds"])?;
             let mut map = json!({

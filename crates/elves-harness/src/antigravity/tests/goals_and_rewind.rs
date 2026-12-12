@@ -285,7 +285,7 @@ async fn antigravity_native_goal_plan_a_passthrough_lifecycle_and_guardrails() {
         ag.persist_locked(&mut saved, None).await.unwrap();
     }
     rt.client.close().await;
-    let reopened = Antigravity::new(dir.path()).unwrap();
+    let reopened = Antigravity::open_for_test(dir.path()).unwrap();
     assert!(
         reopened
             .conversation("antigravity-audit")

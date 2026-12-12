@@ -1805,11 +1805,11 @@ impl CodexHarness {
 
     pub(super) async fn side_command(
         &self,
-        action: crate::action::CommandAction,
+        action: elves_protocol_types::action::CommandAction,
         payload: &Value,
         authorization: &HarnessAuthorization,
     ) -> anyhow::Result<Value> {
-        use crate::action::CommandAction;
+        use elves_protocol_types::action::CommandAction;
 
         let id = required(payload, "threadId")?;
         if matches!(

@@ -34,9 +34,7 @@ export function renderItem(item, previous, inActivity = false, running = false, 
     if (editing && editingMessage.form && node.contains(editingMessage.form)) return node;
     const display = userDisplayContent(item);
     const quotedRefs = Array.isArray(item.quotedReferences) ? item.quotedReferences : [];
-    const { topQuotes: topQuotedRefs, inlineQuotes: inlineQuotedRefs } = typeof splitQuotesByPlacement === "function"
-      ? splitQuotesByPlacement(quotedRefs)
-      : { topQuotes: quotedRefs, inlineQuotes: [] };
+    const { topQuotes: topQuotedRefs, inlineQuotes: inlineQuotedRefs } = splitQuotesByPlacement(quotedRefs);
     const bubble = $(".user-bubble", node) || element("div", "user-bubble");
     if (display.questionReplies) {
       bubble.classList.remove("markdown");
@@ -97,12 +95,12 @@ export function renderItem(item, previous, inActivity = false, running = false, 
     const rawPromptForMentionDedup = display.questionReplies ? "" : String(display.text ?? "");
     const seenFiles = new Set();
     for (const content of fileContents) if (content.type === "mention") {
-      if (quotedRefs.length && typeof isMentionOwnedByWorkspaceQuotes === "function"
+      if (quotedRefs.length
           && isMentionOwnedByWorkspaceQuotes(content.path || "", quotedRefs, activeThreadCwd)) {
         continue;
       }
       // 已由消息正文行内 `@path` 芯片呈现的 Codex 原生 UserInput::Mention 不在气泡外重复渲染文件卡片（上传暂存附件不受影响）。
-      if (rawPromptForMentionDedup && typeof isMentionOwnedByInlineFileMentions === "function"
+      if (rawPromptForMentionDedup
           && isMentionOwnedByInlineFileMentions(content.path || "", rawPromptForMentionDedup, activeThreadCwd)) {
         continue;
       }
@@ -117,7 +115,7 @@ export function renderItem(item, previous, inActivity = false, running = false, 
     // 兼顾空正文仅引用（方案 B）不产生空气泡，且编辑态由行内编辑器顶部胶囊接管不重复展示；
     // 按内容签名原位复用节点，避免流式/刷新期反复重建打断按钮焦点。
     let quotesBar = null;
-    if (!editing && topQuotedRefs.length && typeof renderMessageQuotesBar === "function") {
+    if (!editing && topQuotedRefs.length) {
       const prevQuotesBar = $(".message-quotes-bar", node);
       const quoteSig = JSON.stringify(topQuotedRefs.map(q => [
         q?.id || "", q?.kind || "", q?.role || "", q?.label || "", q?.path || "",
@@ -145,7 +143,7 @@ export function renderItem(item, previous, inActivity = false, running = false, 
     const body = $(".markdown", node) || element("div", "markdown");
     // 经由 StreamTextPacer 获取展示层游标切片（绝不改写 item.text 真源），流式期开启增量分块与 0.35s 词元渐显。
     // 展示层兜底剥离非代码块中的 <!-- GOAL_COMPLETE --> / <!-- GOAL_CANCELLED -->，避免旧缓存或流式末尾闪现裸注释。
-    const paced = streamKey && typeof syncStreamText === "function"
+    const paced = streamKey
       ? syncStreamText(streamKey, textContent(item), { running }) : { text: textContent(item), streaming: running };
     const displayText = stripGoalSentinelForDisplay(paced.text, { streaming: paced.streaming });
     setMarkdown(body, displayText, item.remoteImages, { ...(mdBase || {}), remoteVideos: item.remoteVideos, streaming: paced.streaming });

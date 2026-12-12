@@ -15,7 +15,7 @@ function skillPathInfo(value, displayName = "") {
   const path = value.trim(), normalized = path.replace(/\\/g, "/");
   const match = normalized.match(/(?:^|\/)skills\/(?:[^/]+\/)*([^/]+)\/SKILL\.md$/i);
   if (!match) return null;
-  const skills = typeof readSkillsForScope === "function" && skillScope
+  const skills = skillScope
     ? readSkillsForScope(skillScope)
     : skillChoices;
   const catalog = skills.find(skill => typeof skill?.path === "string"

@@ -72,7 +72,7 @@ function restorePromptFocus() {
       || snapshot.scope !== privateInputScope(session) || !prompt?.isConnected || prompt.disabled
       || prompt.closest?.(".composer.is-compact-for-approval")
       || prompt.closest?.("[inert]") || document.querySelector?.("dialog[open]")
-      || (typeof canMainPaneTakeFocus === "function" && !canMainPaneTakeFocus(prompt))
+      || (!canMainPaneTakeFocus(prompt))
       || active && active !== prompt && active !== document.body && active !== document.documentElement) {
     promptFocusSnapshot = null;
     return;
@@ -107,7 +107,7 @@ let resumedFromLeaveVisible = false;
 function resumePage({ fromVisibility = false } = {}) {
   const wasLeaving = getPageLeaving();
   setPageLeaving(false);
-  if (typeof setConnectionWasReconnectingBeforeHide === "function") setConnectionWasReconnectingBeforeHide(false);
+  setConnectionWasReconnectingBeforeHide(false);
   recordRuntimeDiagnostic("page.resume");
   if (!session) { retryConnectionRecovery(); return; }
   if (!wasLeaving) return;
@@ -118,33 +118,28 @@ function resumePage({ fromVisibility = false } = {}) {
   syncComposerMetrics();
   syncActivityTimer();
   syncGoalLiveTimer();
-  if (typeof notifySidePanesVisibilityChanged === "function") notifySidePanesVisibilityChanged(true);
+  notifySidePanesVisibilityChanged(true);
   scheduleRelatedSessionCheck();
   scheduleRelatedOperationCheck();
   startConnectionPoll(session.device.id);
-  const networkOnline = typeof isNetworkOnline === "function"
-    ? isNetworkOnline()
-    : globalThis.navigator?.onLine !== false;
+  const networkOnline = isNetworkOnline();
   if (!networkOnline) {
     setConnection(false);
     stream?.noteNetworkChange?.({ reason: "offline", online: false, explicit: false, immediate: true });
     return;
   }
-  if (typeof resumePendingGoalEditReceipts === "function") resumePendingGoalEditReceipts();
+  resumePendingGoalEditReceipts();
   ensureStream({ suppressErrors: wasLeaving });
   void withRecoveryErrorSilence(() => refreshConnectedSession())
     .catch(() => {}).finally(drainPendingNotificationOpen);
 }
 export function retryConnectionRecovery({ suppressStreamErrors = false, recoveryProbe = false, quiet = false, preserveGrace = false, reason = "online" } = {}) {
-  const networkOnline = typeof isNetworkOnline === "function"
-    ? isNetworkOnline()
-    : globalThis.navigator?.onLine !== false;
+  const networkOnline = isNetworkOnline();
   if (getPageLeaving() || document.hidden || !networkOnline || initialAuthenticationRequired || connecting) return;
   if (!session) { void connect().catch(handleInitialConnectionError); return; }
   if (recoveryProbe) {
     void probeConnectionRecovery({ quiet, preserveGrace, reason }).catch(() => {
-      if (preserveGrace && typeof connectionReconnecting === "boolean" && connectionReconnecting
-          && typeof scheduleFastRecoveryProbe === "function") {
+      if (preserveGrace && typeof connectionReconnecting === "boolean" && connectionReconnecting) {
         scheduleFastRecoveryProbe({ reason, reset: true });
       }
     });
@@ -173,7 +168,7 @@ function installNetworkEnvironmentListeners() {
     }
     pendingNetworkDetail = null;
   };
-  if (typeof setPendingNetworkProbeCancel === "function") setPendingNetworkProbeCancel(cancelPending);
+  setPendingNetworkProbeCancel(cancelPending);
   const readBrowserNetworkSignature = () => {
     const nav = globalThis.navigator;
     const conn = nav?.connection || nav?.mozConnection || nav?.webkitConnection;
@@ -196,10 +191,10 @@ function installNetworkEnvironmentListeners() {
     // 杜绝 300ms 前闪断快照过期 online=false 在恢复后反杀健康连接。
     const effectiveOnline = authoritative && typeof online === "boolean"
       ? online
-      : (typeof isNetworkOnline === "function" ? isNetworkOnline() : globalThis.navigator?.onLine !== false);
+      : (isNetworkOnline());
     if (!effectiveOnline) {
-      if (getConnected() && typeof beginConnectionGrace === "function") {
-        if (typeof setConnectionOfflinePending === "function") setConnectionOfflinePending(true);
+      if (getConnected()) {
+        setConnectionOfflinePending(true);
         beginConnectionGrace({
           reason: "offline",
           graceMs: typeof CONNECTION_OFFLINE_GRACE_MS === "number" ? CONNECTION_OFFLINE_GRACE_MS : 4500,
@@ -210,7 +205,7 @@ function installNetworkEnvironmentListeners() {
             setConnection(false);
           }
         });
-      } else if (typeof isTransportConnected === "function" && isTransportConnected()) {
+      } else if (isTransportConnected()) {
         // 主面板已因单后端不可用处于 connected=false，但底层传输仍为在线（例如侧边 AGY/Claude 面板在线）：
         // 确认网络离线时与 window.offline 保持对称，立即退役读取并同步关闭 transportConnected，通知侧边面板。
         stopCatalogRefresh();
@@ -231,8 +226,7 @@ function installNetworkEnvironmentListeners() {
     }
     // 断网宽限期尾段恢复在线：立刻撤销旧离线拆流处理器并刷新在线恢复宽限窗口，
     // 防止旧倒计时在 100~300ms 后到期反杀正在握手的新 WS。
-    if (getConnected() && typeof connectionReconnecting === "boolean" && connectionReconnecting
-        && typeof beginConnectionGrace === "function") {
+    if (getConnected() && typeof connectionReconnecting === "boolean" && connectionReconnecting) {
       beginConnectionGrace({
         reason,
         graceMs: typeof CONNECTION_FLUCTUATION_GRACE_MS === "number" ? CONNECTION_FLUCTUATION_GRACE_MS : 6000,
@@ -251,7 +245,7 @@ function installNetworkEnvironmentListeners() {
         reason,
         replacePending: changed
       }).catch(() => {
-        if (connectionReconnecting && typeof scheduleFastRecoveryProbe === "function") {
+        if (connectionReconnecting) {
           scheduleFastRecoveryProbe({ reason, reset: true });
         }
       });
@@ -296,19 +290,15 @@ function installNetworkEnvironmentListeners() {
     // 使紧随其后的快探、宽限到期核对与恢复探测立即可见，避免被滞后 navigator.onLine 拦截。
     const isOnline = detail.connected !== false;
     const reason = detail.reason === "offline" || !isOnline ? "offline" : "route-change";
-    const generation = typeof setNetworkAuthority === "function"
-      ? setNetworkAuthority({ online: isOnline, priority: 3, reason })
-      : null;
+    const generation = setNetworkAuthority({ online: isOnline, priority: 3, reason });
     if (isOnline && !getPageLeaving() && !document.hidden && !initialAuthenticationRequired && session) {
       // 原生恢复联网瞬间同步撤销旧离线待确认态与 onExpire 并延长恢复宽限窗口，
       // 杜绝宽限尾段 [graceEnd - 250ms, graceEnd] 内旧倒计时抢在 250ms 防抖回调前反杀打入硬离线。
-      if (typeof connectionOfflinePending === "boolean" && connectionOfflinePending
-          && typeof setConnectionOfflinePending === "function") {
+      if (typeof connectionOfflinePending === "boolean" && connectionOfflinePending) {
         setConnectionOfflinePending(false);
         retireForegroundReads("网络已切换");
       }
-      if (getConnected() && typeof connectionReconnecting === "boolean" && connectionReconnecting
-          && typeof beginConnectionGrace === "function") {
+      if (getConnected() && typeof connectionReconnecting === "boolean" && connectionReconnecting) {
         beginConnectionGrace({
           reason,
           graceMs: typeof CONNECTION_FLUCTUATION_GRACE_MS === "number" ? CONNECTION_FLUCTUATION_GRACE_MS : 6000,
@@ -333,17 +323,17 @@ export function installPageLifecycle() {
   installNetworkEnvironmentListeners();
   window.addEventListener("online", () => {
     // 浏览器 online 优先级为 2：可取消优先级 <= 2 的挂起探测，不得抹除原生保护窗内的更高优先级事件。
-    if (typeof cancelPendingNetworkProbeTimer === "function") cancelPendingNetworkProbeTimer({ minPriority: 2 });
-    if (typeof setNetworkAuthority === "function") setNetworkAuthority({ online: null, priority: 2, reason: "online" });
-    if (typeof isNetworkOnline === "function" && !isNetworkOnline()) return;
+    cancelPendingNetworkProbeTimer({ minPriority: 2 });
+    setNetworkAuthority({ online: null, priority: 2, reason: "online" });
+    if (!isNetworkOnline()) return;
     const hadPendingOffline = typeof connectionOfflinePending === "boolean" && connectionOfflinePending;
-    if (hadPendingOffline && typeof setConnectionOfflinePending === "function") {
+    if (hadPendingOffline) {
       setConnectionOfflinePending(false);
       // 经历过短暂网卡 offline 后再切回新网络时，退役可能死挂在旧网卡上的陈旧只读请求并立即在新网络无缝续读。
       retireForegroundReads("网络已切换");
     }
     const softGrace = getConnected() && typeof connectionReconnecting === "boolean" && connectionReconnecting;
-    if (softGrace && typeof beginConnectionGrace === "function") {
+    if (softGrace) {
       // 宽限期尾段收到 online 立即撤销旧离线 onExpire 并延长恢复宽限，避免反杀正在握手的新连接。
       beginConnectionGrace({
         reason: "online",
@@ -357,19 +347,18 @@ export function installPageLifecycle() {
   window.addEventListener("offline", () => {
     // 若 Android 原生权威源刚在保护窗内宣告已联网（如刚切上 5G），忽略滞后的旧 Wi-Fi window.offline，
     // 同步补写 overrideOnline 防止 1500ms 保护窗到期反转脑裂，并向底层传递 route-change(deferOpen) 撤销/拦截底层防抖。
-    if (typeof isNativeAuthorityProtected === "function" && isNativeAuthorityProtected()
-        && typeof isNetworkOnline === "function" && isNetworkOnline()) {
-      if (typeof syncNativeHoldOverride === "function") syncNativeHoldOverride();
+    if (isNativeAuthorityProtected() && isNetworkOnline()) {
+      syncNativeHoldOverride();
       stream?.noteNetworkChange?.({ reason: "route-change", online: true, deferOpen: true });
       return;
     }
-    if (typeof cancelPendingNetworkProbeTimer === "function") cancelPendingNetworkProbeTimer({ minPriority: 2 });
-    if (typeof setNetworkAuthority === "function") setNetworkAuthority({ online: null, priority: 2, reason: "offline" });
+    cancelPendingNetworkProbeTimer({ minPriority: 2 });
+    setNetworkAuthority({ online: null, priority: 2, reason: "offline" });
     if (session) {
       // 用户要求手机端 Wi-Fi 切换和短暂网络波动不直接锁死交互：
       // 已在线时先进入 4.5s 软重连宽限期，不立即中断输入、弹窗或置灰按钮；持续离线超时后再真正硬离线并退役读取。
-      if (getConnected() && typeof beginConnectionGrace === "function") {
-        if (typeof setConnectionOfflinePending === "function") setConnectionOfflinePending(true);
+      if (getConnected()) {
+        setConnectionOfflinePending(true);
         beginConnectionGrace({
           reason: "offline",
           graceMs: typeof CONNECTION_OFFLINE_GRACE_MS === "number" ? CONNECTION_OFFLINE_GRACE_MS : 4500,
@@ -399,8 +388,8 @@ export function installPageLifecycle() {
     // 解除 :root[data-page-hidden="true"] 隐藏态暂停后，在首帧绘制前按序补齐隐藏期延后的侧栏 DOM 渲染，
     // 并同步重对齐运行中星轨彗星的 startTime=0，消除暂停恢复相位漂移且避免首帧闪跳。
     if (!hidden) {
-      if (typeof flushDeferredSidebarRender === "function") flushDeferredSidebarRender();
-      if (typeof syncSessionActiveAnimations === "function") syncSessionActiveAnimations();
+      flushDeferredSidebarRender();
+      syncSessionActiveAnimations();
     }
   };
   syncPageHiddenAttribute();
@@ -413,7 +402,7 @@ export function installPageLifecycle() {
       resetClaudeUsage();
       resetComposerMetrics();
       if (session) {
-        if (typeof flushPendingTranscriptPersists === "function") flushPendingTranscriptPersists();
+        flushPendingTranscriptPersists();
         rememberTranscript();
         rememberReadingPosition();
       }
@@ -425,16 +414,14 @@ export function installPageLifecycle() {
       stopConnectionPoll();
       // 仅取消未触发的合并定时器，并在切后台前对账清理已追平的 overrideOnline（保留仍存在滞后矛盾的权威态），
       // 避免退后台期间静默追平后网络再变化引发回前台脑裂，同时保护未变网络下滞后 navigator.onLine=false 不误拆健康 5G。
-      if (typeof cancelPendingNetworkProbeTimer === "function") cancelPendingNetworkProbeTimer();
-      if (typeof syncNativeHoldOverride === "function") syncNativeHoldOverride();
-      if (typeof setConnectionWasReconnectingBeforeHide === "function") {
-        setConnectionWasReconnectingBeforeHide(typeof connectionReconnecting === "boolean" && connectionReconnecting);
-      }
-      if (typeof clearConnectionGrace === "function") clearConnectionGrace({ render: false });
+      cancelPendingNetworkProbeTimer();
+      syncNativeHoldOverride();
+      setConnectionWasReconnectingBeforeHide(typeof connectionReconnecting === "boolean" && connectionReconnecting);
+      clearConnectionGrace({ render: false });
       cancelConnectionProbe();
       clearTimeout(streamRetry); setStreamRetry(null);
-      if (typeof cancelAllQuestionAutoAdvance === "function") cancelAllQuestionAutoAdvance();
-      if (typeof notifySidePanesVisibilityChanged === "function") notifySidePanesVisibilityChanged(false);
+      cancelAllQuestionAutoAdvance();
+      notifySidePanesVisibilityChanged(false);
       startClientUnreadBadgePolling();
       return;
     }
@@ -446,24 +433,22 @@ export function installPageLifecycle() {
     if (resumedFromLeaveVisible) { resumedFromLeaveVisible = false; return; }
     const wasReconnectingBeforeHide = typeof connectionWasReconnectingBeforeHide === "boolean"
       && connectionWasReconnectingBeforeHide;
-    if (typeof setConnectionWasReconnectingBeforeHide === "function") setConnectionWasReconnectingBeforeHide(false);
+    setConnectionWasReconnectingBeforeHide(false);
     syncClaudeUsage();
     syncComposerMetrics();
     syncActivityTimer();
     syncGoalLiveTimer();
-    if (typeof notifySidePanesVisibilityChanged === "function") notifySidePanesVisibilityChanged(true);
+    notifySidePanesVisibilityChanged(true);
     scheduleRelatedSessionCheck();
     if (session) startConnectionPoll(session.device.id);
-    const networkOnline = typeof isNetworkOnline === "function"
-      ? isNetworkOnline()
-      : globalThis.navigator?.onLine !== false;
+    const networkOnline = isNetworkOnline();
     if (session && !networkOnline) {
       // 切后台期间断网回前台：先确立业务离线/宽限态，再单向驱动底层流立即拆除陈旧后台连接
       //（防止 stream.readyState 停留假 OPEN 导致切会话将硬离线复活为假在线，且不触发多余宽限闪变）。
-      if (wasReconnectingBeforeHide || !getConnected() || typeof beginConnectionGrace !== "function") {
+      if (wasReconnectingBeforeHide || !getConnected()) {
         setConnection(false);
       } else {
-        if (typeof setConnectionOfflinePending === "function") setConnectionOfflinePending(true);
+        setConnectionOfflinePending(true);
         beginConnectionGrace({
           reason: "offline",
           graceMs: typeof CONNECTION_OFFLINE_GRACE_MS === "number" ? CONNECTION_OFFLINE_GRACE_MS : 4500,
@@ -478,7 +463,7 @@ export function installPageLifecycle() {
       stream?.noteNetworkChange?.({ reason: "offline", online: false, explicit: false, immediate: true });
       return;
     }
-    if (typeof resumePendingGoalEditReceipts === "function") resumePendingGoalEditReceipts();
+    resumePendingGoalEditReceipts();
     retryConnectionRecovery({ suppressStreamErrors: true });
   });
   window.addEventListener("pagehide", () => { resumedFromLeaveVisible = false; syncPageHiddenAttribute(true); suspendPage(); });

@@ -693,7 +693,7 @@ export function mountScheduledTasksPage(root) {
       }
       const loadingSpinner = element("span", "ui-mini-spinner");
       loadingSpinner.setAttribute("aria-hidden", "true");
-      if (typeof icon === "function") loadingSpinner.append(icon("sessionActive"));
+      loadingSpinner.append(icon("sessionActive"));
       return [element("span", "select-label", "等待目录…"), loadingSpinner];
     });
   // 任务模型与聊天、设置模型使用同一自动搜索门槛及统一菜单宽度，实例与思考深度仍默认关闭。
@@ -944,13 +944,7 @@ export function mountScheduledTasksPage(root) {
   function setTimeFieldError(message = "") {
     timeFieldHint.textContent = message;
     timeFieldHint.hidden = !message;
-    if (typeof setDateTimeInvalid === "function") {
-      setDateTimeInvalid(runAtInput, Boolean(message));
-    } else if (message) {
-      runAtInput.setAttribute?.("aria-invalid", "true");
-    } else {
-      runAtInput.removeAttribute?.("aria-invalid");
-    }
+    setDateTimeInvalid(runAtInput, Boolean(message));
   }
 
   function focusInvalidTarget(target) {
@@ -1273,7 +1267,7 @@ export function mountScheduledTasksPage(root) {
     const request = api("/api/read/models", { backend, instanceId, includeAvailable: true });
     request.catch(() => {});
     let fromCache = false;
-    const cached = typeof readCachedInstanceModels === "function" ? await readCachedInstanceModels(instanceId) : null;
+    const cached = await readCachedInstanceModels(instanceId);
     if (disposed || epoch !== modelEpoch || instanceSelect.value !== instanceId) return false;
     if (cached) {
       fromCache = true;
@@ -1522,9 +1516,7 @@ export function mountScheduledTasksPage(root) {
     setFieldError(cronError, cronInput, "");
     setEditorStatus("");
 
-    if (typeof setDateTimePresets === "function") {
-      setDateTimePresets(runAtInput, scheduledTaskPresets());
-    }
+    setDateTimePresets(runAtInput, scheduledTaskPresets());
     renderProjectOptions(task?.projectId || "");
     resetEffortSelect(true);
     populateScheduleFields(task, { focusTimeReason });
@@ -1812,8 +1804,7 @@ export function mountScheduledTasksPage(root) {
   // 用户要求定时任务主列表独占缺省态（空态/无结果/错误）置于页面 4/6 线；
   // 通过显式类名 .ui-state-stage 切换而不依赖 :has()，骨架屏与任务卡片行保持顶部起排。
   function setListEmptyStage(active) {
-    if (typeof syncStateStage === "function") syncStateStage(list, active);
-    else list.classList?.toggle?.("ui-state-stage", Boolean(active));
+    syncStateStage(list, active);
   }
   function renderTasks() {
     updateSummaryAndCounts();

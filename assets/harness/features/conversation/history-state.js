@@ -27,7 +27,7 @@ export const storedTranscriptEventTypes = new Set(
 // 在当前会话末尾内联显示与终态错误一致的无边框错误提示（按授权作用域隔离，切会话/删会话/登出/新轮开始时清除）。
 const threadInlineErrors = new Map();
 function threadInlineErrorKey(threadId) {
-  const scope = typeof privateInputScope === "function" ? privateInputScope(session) || "" : "";
+  const scope = privateInputScope(session) || "";
   return `${scope}:${threadId}`;
 }
 export function threadInlineError(threadId) {
@@ -48,7 +48,7 @@ export function clearAllThreadInlineErrors() {
 const turnPlanExpansion = new Map();
 const turnPlanNodes = new Map();
 export function updateScrollControl() {
-  const mainPane = typeof getMainConversationPane === "function" ? getMainConversationPane() : null;
+  const mainPane = getMainConversationPane();
   if (mainPane) {
     mainPane.updateScrollControl();
     return;
@@ -73,7 +73,7 @@ export function updateScrollControl() {
   control.title = running ? "会话正在执行，回到最新消息" : "回到最新消息";
 }
 export function syncHistoryButtons() {
-  const mainPane = typeof getMainConversationPane === "function" ? getMainConversationPane() : null;
+  const mainPane = getMainConversationPane();
   if (mainPane) {
     mainPane.syncHistoryButtons();
     return;
@@ -125,7 +125,7 @@ export function renderTurnPlan(plan, turnId, expansionId = turnId, { threadId = 
   // 但若已展开节点此前因切会话脱离 DOM（scrollTop 已被浏览器清零），重新挂回前须标记恢复。
   if (existing && existing.planSignature === planSignature) {
     if (block.open && !block.isConnected) {
-      if (typeof markTrackedScrollHidden === "function") markTrackedScrollHidden(existing.list);
+      markTrackedScrollHidden(existing.list);
       existing.restoreScroll?.();
     }
     return block;
@@ -144,89 +144,47 @@ export function renderTurnPlan(plan, turnId, expansionId = turnId, { threadId = 
     block.append(title, list);
     // 用户要求默认看到底部待办；切换会话会让离线节点的 scrollTop 归零，因此通过 WeakMap 独立保存位置，
     // 由面板级单一事件委托追踪滚轮/触摸/滚动，并在挂载/展开/复显后按保存状态恢复，零节点常驻 ResizeObserver。
-    if (typeof initTrackedScroll === "function") {
-      initTrackedScroll(list, { initialFollow: true, reengageThresholdPx: 4 });
-      view.rememberScroll = () => {};
-      view.restoreScroll = () => {
-        if (view.restorePending || !block.open) return;
-        view.restorePending = true;
-        setTrackedScrollRestoring(list, true);
-        const restore = () => {
-          view.restorePending = false;
-          setTrackedScrollRestoring(list, false);
-          if (!block.open) return;
-          restoreTrackedScrollPosition(list, { initialFollow: true, reengageThresholdPx: 4, force: true });
-        };
-        if (typeof requestAnimationFrame === "function") requestAnimationFrame(restore);
-        else if (typeof queueMicrotask === "function") queueMicrotask(restore);
-        else restore();
+    initTrackedScroll(list, { initialFollow: true, reengageThresholdPx: 4 });
+    view.rememberScroll = () => {};
+    view.restoreScroll = () => {
+      if (view.restorePending || !block.open) return;
+      view.restorePending = true;
+      setTrackedScrollRestoring(list, true);
+      const restore = () => {
+        view.restorePending = false;
+        setTrackedScrollRestoring(list, false);
+        if (!block.open) return;
+        restoreTrackedScrollPosition(list, { initialFollow: true, reengageThresholdPx: 4, force: true });
       };
-      block.addEventListener("toggle", () => {
-        turnPlanExpansion.set(key, block.open);
-        if (block.open) {
-          // 明确展开时重新定位最新任务；仅切回会话仍沿用此前的跟随状态或手动阅读位置。
-          setTrackedScrollFollow(list, true, { reengageThresholdPx: 4 });
-          view.restoreScroll();
-        } else {
-          markTrackedScrollHidden(list);
-        }
-      });
-    } else {
-      view.rememberScroll = () => {
-        if (view.restorePending || !block.open || !list.isConnected || !(list.clientHeight > 0)) return;
-        view.scrollTop = list.scrollTop;
-        // scrollTop 可含小数，scrollHeight/clientHeight 为整数；1px 仅用于吸收尺寸舍入误差。
-        view.followLatest = list.scrollHeight - list.clientHeight - list.scrollTop <= 1;
-      };
-      view.restoreScroll = () => {
-        if (view.restorePending || !block.open) return;
-        view.restorePending = true;
-        const restore = () => {
-          view.restorePending = false;
-          if (!block.open || !list.isConnected || !(list.clientHeight > 0)) return;
-          list.scrollTop = view.followLatest ? list.scrollHeight : view.scrollTop;
-          view.scrollTop = list.scrollTop;
-        };
-        if (typeof requestAnimationFrame === "function") requestAnimationFrame(restore);
-        else if (typeof queueMicrotask === "function") queueMicrotask(restore);
-        else restore();
-      };
-      list.addEventListener("scroll", view.rememberScroll, { passive: true });
-      block.addEventListener("toggle", () => {
-        turnPlanExpansion.set(key, block.open);
-        if (block.open) {
-          // 明确展开时重新定位最新任务；仅切回会话仍沿用此前的跟随状态或手动阅读位置。
-          view.followLatest = true;
-          view.restoreScroll();
-        }
-      });
-      // 首次布局或从隐藏区域恢复可能晚于首帧；真实尺寸出现时补做定位，不在零高度时记下顶部。
-      if (typeof ResizeObserver === "function") {
-        view.resizeObserver = new ResizeObserver(() => view.restoreScroll());
-        view.resizeObserver.observe(list);
+      if (typeof requestAnimationFrame === "function") requestAnimationFrame(restore);
+      else if (typeof queueMicrotask === "function") queueMicrotask(restore);
+      else restore();
+    };
+    block.addEventListener("toggle", () => {
+      turnPlanExpansion.set(key, block.open);
+      if (block.open) {
+        // 明确展开时重新定位最新任务；仅切回会话仍沿用此前的跟随状态或手动阅读位置。
+        setTrackedScrollFollow(list, true, { reengageThresholdPx: 4 });
+        view.restoreScroll();
+      } else {
+        markTrackedScrollHidden(list);
       }
-    }
+    });
     nodesMap.set(key, view);
   }
   view.rememberScroll();
   // 更新只替换任务条目；原来贴底时继续贴底，手动上滚时保留清单自身的阅读位置。
-  if (typeof initTrackedScroll === "function") {
-    const visibleNow = block.open && isElementLayoutVisible(list);
-    if (block.open) setTrackedScrollRestoring(list, true);
-    list.replaceChildren(...plan.map(step => element("li", step.status,
-      `${step.status === "completed" ? "✓" : step.status === "inProgress" ? "◌" : "○"} ${step.step}`)));
-    if (visibleNow) {
-      // 可见节点原位更新后同步落位并释放 restoring，消除下一帧 rAF 闪跳及拖拽滚动条丢事件窗口。
-      restoreTrackedScrollPosition(list, { initialFollow: true, reengageThresholdPx: 4, force: true });
-    } else if (block.open) {
-      markTrackedScrollHidden(list);
-      view.restoreScroll();
-    }
-    return block;
-  }
+  const visibleNow = block.open && isElementLayoutVisible(list);
+  if (block.open) setTrackedScrollRestoring(list, true);
   list.replaceChildren(...plan.map(step => element("li", step.status,
     `${step.status === "completed" ? "✓" : step.status === "inProgress" ? "◌" : "○"} ${step.step}`)));
-  view.restoreScroll();
+  if (visibleNow) {
+    // 可见节点原位更新后同步落位并释放 restoring，消除下一帧 rAF 闪跳及拖拽滚动条丢事件窗口。
+    restoreTrackedScrollPosition(list, { initialFollow: true, reengageThresholdPx: 4, force: true });
+  } else if (block.open) {
+    markTrackedScrollHidden(list);
+    view.restoreScroll();
+  }
   return block;
 }
 export function legacySentDisplayTurn(turn) {
@@ -242,7 +200,7 @@ export function legacySentDisplayTurn(turn) {
 // 仅按权威顺序排列已加载轮次并保留未进入权威列表的本地实时新轮次；
 // 实时尾部的连续窗口收敛与分页游标校准统一交由 WindowedTranscript 的 LIVE_TAIL 模式执行（ARCH-R11）。
 export function orderClaudeHistoryTurns(ids, readVersion = readMainSessionState().messageVersion, { state = null } = {}) {
-  const targetState = state || (typeof getMainConversationPane === "function" ? getMainConversationPane()?.state : null);
+  const targetState = state || (getMainConversationPane()?.state);
   const targetTurns = targetState?.turns;
   if (!targetState || !targetTurns || Object.isFrozen(targetTurns)) return ids;
   if (Array.isArray(ids) && (!targetState.claudeOrder || readVersion >= (targetState.claudeOrderVersion || 0))) {

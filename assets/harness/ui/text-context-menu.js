@@ -508,7 +508,7 @@ export function installTextContextMenu({
     if (hasMeaningfulText && (keyboardTrigger || selectionContainsPoint(selection, event.clientX, event.clientY, event.target))) {
       event.preventDefault();
       // 历史用户气泡中的 .message-skill 选区经右键“复制”时同步写入 data-skill-* HTML，保证桌面端粘贴回 Codex 编辑区无损还原。
-      const richSkillCopy = selection?.rangeCount && typeof serializeRichSkillSelection === "function"
+      const richSkillCopy = selection?.rangeCount
         ? serializeRichSkillSelection(selection.getRangeAt(0))
         : null;
       const quoteAction = typeof getQuoteAction === "function" ? getQuoteAction({ selection, target, rawText }) : null;

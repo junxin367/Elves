@@ -3,9 +3,7 @@
 // 并经统一能力同步通道与面板广播更新全部会话面板；斜杠菜单渲染与命令派发统一由 session-menu-controller.js 承担。
 
 import { loadModels, scheduleMessages, updateComposer } from "../../core/actions.js";
-import {
-  notifyAllPanesSkillsUpdated, notifySidePanesSkillsUpdated, readMainSessionState
-} from "../../core/pane-registry.js";
+import { notifyAllPanesSkillsUpdated, readMainSessionState } from "../../core/pane-registry.js";
 import { getConnected, getPageLeaving, session } from "../../core/state.js";
 import { readCache } from "../../core/stores.js";
 import { randomId } from "../../core/util.js";
@@ -49,7 +47,7 @@ const skillFlight = createSingleFlightTracker({
   hydratingMap: typeof skillCatalogHydrating !== "undefined" ? skillCatalogHydrating : new Map(),
   pendingPromotionsSet: typeof skillCatalogPendingPromotions !== "undefined" ? skillCatalogPendingPromotions : new Set(),
   promotePriority: (req, priority) => {
-    if (typeof promoteReadPriority === "function") promoteReadPriority(req, priority);
+    promoteReadPriority(req, priority);
   }
 });
 
@@ -79,15 +77,14 @@ export function subscribeSkillCatalog(listener) {
 }
 
 function broadcastSkillsUpdated(scope) {
-  if (typeof notifyAllPanesSkillsUpdated === "function") notifyAllPanesSkillsUpdated(scope);
-  else if (typeof notifySidePanesSkillsUpdated === "function") notifySidePanesSkillsUpdated(scope);
+  notifyAllPanesSkillsUpdated(scope);
 }
 
 function scheduleSettledSkillsNotification(scope) {
   // 延后两拍微任务，让调用方挂载的 .catch(...) 先展示真实错误，再兜底通知未接管异常或被中止的菜单退出“正在读取 Skill…”。
   if (typeof queueMicrotask === "function") {
     queueMicrotask(() => queueMicrotask(() => {
-      if (!scope || (!skillCatalogUsable(scope) && !(typeof skillCatalogPending === "function" && skillCatalogPending(scope)))) {
+      if (!scope || (!skillCatalogUsable(scope) && !(skillCatalogPending(scope)))) {
         broadcastSkillsUpdated(scope);
       }
     }));
@@ -107,11 +104,9 @@ function activeSkillCatalogContext() {
 export function scheduleCatalogRefresh() {
   stopCatalogRefresh();
   if (!session || getPageLeaving() || document.hidden || navigator.onLine === false) return;
-  const instanceGateDefined = typeof activeInstanceId === "function" && typeof sessionInstanceEnabled === "function";
-  const currentInstanceId = instanceGateDefined ? activeInstanceId() : "";
+  const currentInstanceId = activeInstanceId();
   // 与 models.js / syncBackendSkills 保持完全一致：activeInstanceId() 为空串或实例已停用时绝不调度 0ms 刷新防死循环。
-  const currentInstanceEnabled = !instanceGateDefined || sessionInstanceEnabled(currentInstanceId);
-  if (!currentInstanceEnabled) return;
+  if (!sessionInstanceEnabled(currentInstanceId)) return;
   const online = getConnected() !== false;
   const deadlines = [], time = Date.now();
   const due = loadedAt => loadedAt + catalogCacheMs - catalogRefreshAheadMs;
@@ -121,10 +116,9 @@ export function scheduleCatalogRefresh() {
     deadlines.push(Math.max(modelDefaults.fastModeAvailability?.available === null ? time
       : modelsFreshNow ? due(modelsLoadedAt) : time, modelsRetryAt));
   }
-  const writable = typeof isSkillTargetWritable === "function" ? isSkillTargetWritable() : true;
+  const writable = isSkillTargetWritable();
   const context = online && writable ? activeSkillCatalogContext() : null;
   const instanceOk = !context?.payload?.instanceId
-    || typeof sessionInstanceEnabled !== "function"
     || sessionInstanceEnabled(context.payload.instanceId);
   const key = context && instanceOk && skillScopeKey(context.scope);
   const record = key && skillCatalogs.get(key);
@@ -168,16 +162,13 @@ function syncSkillRecordCapabilities(record, { syncFromComposer = false } = {}) 
   if (record?.backend === "antigravity" && record.nativeCapabilities) {
     // Antigravity 原生能力按当前会话/项目工作区保留在 skillCatalogs 中，不写入同实例共享的 modelDefaults，避免跨项目串味；
     // 其中 `fork`/`side` 为实例级 ACP `initialize` 能力，`goal` 按当前 `(instanceId, cwd)` 同步到所有非临时 AGY 面板（含主会话与持久侧边）。
-    const forkChanged = typeof syncAntigravityForkCapability === "function"
-      && syncAntigravityForkCapability(
+    const forkChanged = syncAntigravityForkCapability(
         record.instanceId,
         record.nativeCapabilities.fork,
         record.nativeCapabilities.forkHistory
       ) === true;
-    const sideChanged = typeof syncAntigravitySideCapability === "function"
-      && syncAntigravitySideCapability(record.instanceId, record.nativeCapabilities.side) === true;
-    const goalChanged = typeof syncAntigravityGoalCapability === "function"
-      && syncAntigravityGoalCapability(record.instanceId, record.nativeCapabilities.goal, {
+    const sideChanged = syncAntigravitySideCapability(record.instanceId, record.nativeCapabilities.side) === true;
+    const goalChanged = syncAntigravityGoalCapability(record.instanceId, record.nativeCapabilities.goal, {
         cwdKey: skillCwdKey(record.cwd),
         matchCwdKey: skillCwdKey,
         syncFromComposer
@@ -298,7 +289,7 @@ async function hydrateSkillCatalogOnly(scope, payload, { paneScope = false } = {
   if (privateInputScope(session) !== owner || revision !== skillCatalogRevision) return null;
   if (!cached) {
     // 若读取磁盘期间连接刚恢复在线，自动续热一次后台加载，避免在线态被 hydrating 窗口吞掉。
-    const targetOnline = paneScope && typeof backendConnected === "function"
+    const targetOnline = paneScope
       ? backendConnected(payload?.backend || payload?.threadId || null)
       : getConnected() !== false;
     const online = targetOnline && navigator.onLine !== false;
@@ -352,7 +343,7 @@ async function readSkillCatalog(scope, payload, force, {
     const cached = skillCatalogs.get(key);
     const effectiveForceRefreshIf = mergeForceRefreshIf(forceRefreshIf, loadingRef?.forceRefreshIf);
     const extraRefreshNeeded = typeof effectiveForceRefreshIf === "function" && effectiveForceRefreshIf(cached) === true;
-    const targetOnline = paneScope && typeof backendConnected === "function"
+    const targetOnline = paneScope
       ? backendConnected(payload?.backend || payload?.threadId || null)
       : getConnected() !== false;
     const online = targetOnline && navigator.onLine !== false;
@@ -514,7 +505,7 @@ export async function loadSkillChoices(scope, payload, { force = false, backgrou
   const version = setSkillLoadVersion(skillLoadVersion + 1), selection = readMainSessionState().selectionVersion, owner = privateInputScope(session);
   const loading = setSkillLoading({ scope, foreground: !background, forceRefreshIf });
   // 用户要求 Skill 优先展示缓存并静默更新：目标作用域在内存已有可用缓存时立即应用，不先清空为 [] 造成闪空。
-  if (typeof skillCatalogUsable === "function" && skillCatalogUsable(scope)) {
+  if (skillCatalogUsable(scope)) {
     applySkillCatalog(skillCatalogs.get(skillScopeKey(scope)), scope);
   } else if (skillScope !== scope) {
     setSkillChoices(["claude", "antigravity"].includes(payload.backend) ? [] : [...globalSkillChoices]); setSkillScope(""); setSkillRenderVersion(skillRenderVersion + 1);
@@ -528,8 +519,7 @@ export async function loadSkillChoices(scope, payload, { force = false, backgrou
           && privateInputScope(session) === owner) {
         applySkillCatalog(skillCatalogs.get(skillScopeKey(scope)) || record, scope);
         // 冷启动命中新鲜 IndexedDB 缓存时不会再触发远端响应广播，此处统一通知已挂载面板及时展开斜杠菜单。
-        if (typeof notifyAllPanesSkillsUpdated === "function") notifyAllPanesSkillsUpdated(scope);
-        else if (typeof notifySidePanesSkillsUpdated === "function") notifySidePanesSkillsUpdated(scope);
+        notifyAllPanesSkillsUpdated(scope);
       }
     } finally {
       if (skillLoading === loading) {
@@ -602,9 +592,9 @@ function syncSkillCatalogTarget(scope, payload, {
   forceRefreshIf = null
 } = {}) {
   if (!scope || !payload || !session || getPageLeaving() || document.hidden) return;
-  if (payload.instanceId && typeof sessionInstanceEnabled === "function" && !sessionInstanceEnabled(payload.instanceId)) return;
+  if (payload.instanceId && !sessionInstanceEnabled(payload.instanceId)) return;
   const key = skillScopeKey(scope);
-  const targetOnline = paneScope && typeof backendConnected === "function"
+  const targetOnline = paneScope
     ? backendConnected(payload?.backend || payload?.threadId || null)
     : getConnected() !== false;
   const online = targetOnline && navigator.onLine !== false;

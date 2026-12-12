@@ -22,7 +22,7 @@ import { composerScroll, messagesWidthAnchor } from "../shell-state.js";
 
 export const messageImageMediaReads = new WeakMap(), messageImageRefreshes = new Map();
 export function abortMessageImageRefreshes({ pane = null, mainOnly = false } = {}) {
-  const mainPane = mainOnly && typeof getMainConversationPane === "function" ? getMainConversationPane() : null;
+  const mainPane = mainOnly ? getMainConversationPane() : null;
   for (const [key, request] of [...messageImageRefreshes.entries()]) {
     const matches = pane
       ? request.pane === pane
@@ -35,13 +35,9 @@ export function abortMessageImageRefreshes({ pane = null, mainOnly = false } = {
   }
 }
 export let messageImageReadSequence = 0;
-if (typeof setVideoPreviewObserver === "function") {
-  setVideoPreviewObserver((trigger, dialog) => {
-    if (typeof conversationPaneFromNode === "function") {
-      conversationPaneFromNode(trigger)?.noteOpenedMediaPreview?.(dialog);
-    }
-  });
-}
+setVideoPreviewObserver((trigger, dialog) => {
+  conversationPaneFromNode(trigger)?.noteOpenedMediaPreview?.(dialog);
+});
 export function setMessageImageReadSequence(value) { return messageImageReadSequence = value; }
 export let markdownRenderVersion = 0;
 export function setMarkdownRenderVersion(value) { return markdownRenderVersion = value; }
@@ -63,9 +59,7 @@ export function openImagePreview(link, image) {
   rememberTransientHistory();
   const trigger = link;
   const dialog = element("dialog", "image-preview-dialog media-preview-loading");
-  if (typeof conversationPaneFromNode === "function") {
-    conversationPaneFromNode(link || image)?.noteOpenedMediaPreview?.(dialog);
-  }
+  conversationPaneFromNode(link || image)?.noteOpenedMediaPreview?.(dialog);
   dialog.id = "image-preview-dialog";
   dialog.setAttribute("aria-label", image?.alt || "图片预览");
   dialog.setAttribute("aria-busy", "true");
@@ -78,7 +72,7 @@ export function openImagePreview(link, image) {
   loadingStatus.setAttribute("role", "status");
   const loadingSpinner = element("span", "spinner");
   loadingSpinner.setAttribute("aria-hidden", "true");
-  if (typeof icon === "function") loadingSpinner.append(icon("sessionActive"));
+  loadingSpinner.append(icon("sessionActive"));
   loadingStatus.prepend(loadingSpinner);
   // 用户要求图片预览加载态不再渲染「取消」按钮（已有点击遮罩/Esc 关闭弹窗能力）；
   // 若长时间读取不到图片，由下方 15 秒超时计时器切入超时说明，避免无限转圈。
@@ -207,7 +201,7 @@ export function openImagePreview(link, image) {
 }
 export function messageImageOwner(node, url) {
   const message = node.closest("[data-key]"), turnId = message?.closest(".turn[data-turn-id]")?.dataset.turnId;
-  const pane = typeof conversationPaneFromNode === "function" ? conversationPaneFromNode(node) : null;
+  const pane = conversationPaneFromNode(node);
   if (pane) {
     const rendered = pane.state.renderedItems.get(message?.dataset.key);
     const item = pane.state.turns.get(turnId)?.items?.find(entry => entry.id === rendered?.item?.id
@@ -263,7 +257,7 @@ export function scheduleMermaidBlocks() {
     if (root?.isConnected) {
       renderMermaidBlocks(root, () => {
         if (version === readMainSessionState().selectionVersion && root === $("#messages") && root.isConnected && root.clientHeight > 0) {
-          const mainPane = typeof getMainConversationPane === "function" ? getMainConversationPane() : null;
+          const mainPane = getMainConversationPane();
           mainPane?.setHistoryScrollTop?.(root.scrollTop);
           mainPane?.updateScrollControl?.();
         }
@@ -282,29 +276,27 @@ export function scheduleMermaidBlocks() {
         }
       }, openImagePreview);
     }
-    if (typeof getSideConversationPanes === "function") {
-      for (const pane of getSideConversationPanes()) {
-        const paneRoot = pane.refs?.messages;
-        if (pane.disposed || !pane.visible || !paneRoot?.isConnected) continue;
-        renderMermaidBlocks(paneRoot, () => {
-          if (!pane.disposed && pane.visible && paneRoot.isConnected && paneRoot.clientHeight > 0) {
-            pane.setHistoryScrollTop?.(paneRoot.scrollTop);
-            pane.updateScrollControl?.();
-          }
-        }, (change, layoutOptions) => {
-          if (pane.disposed || !paneRoot.isConnected) return;
-          if (pane.visible && paneRoot.clientHeight > 0) {
-            withStableMessageLayout(paneRoot, change, {
-              follow: pane.state.followMessages && !(pane.composerScroll?.collapsed),
-              allowShrinkAbsorb: layoutOptions?.allowShrinkAbsorb !== false,
-              onScrollChange: (node, beforeTop, meta) => pane.widthAnchor?.noteProgrammaticScroll?.(node, beforeTop, meta)
-            });
-          } else {
-            // 侧边标签在解码期间切到隐藏态时仍必须执行 DOM 替换，避免切回后因 mermaidKey 命中而永久卡在“正在生成图表…”。
-            change();
-          }
-        }, openImagePreview);
-      }
+    for (const pane of getSideConversationPanes()) {
+      const paneRoot = pane.refs?.messages;
+      if (pane.disposed || !pane.visible || !paneRoot?.isConnected) continue;
+      renderMermaidBlocks(paneRoot, () => {
+        if (!pane.disposed && pane.visible && paneRoot.isConnected && paneRoot.clientHeight > 0) {
+          pane.setHistoryScrollTop?.(paneRoot.scrollTop);
+          pane.updateScrollControl?.();
+        }
+      }, (change, layoutOptions) => {
+        if (pane.disposed || !paneRoot.isConnected) return;
+        if (pane.visible && paneRoot.clientHeight > 0) {
+          withStableMessageLayout(paneRoot, change, {
+            follow: pane.state.followMessages && !(pane.composerScroll?.collapsed),
+            allowShrinkAbsorb: layoutOptions?.allowShrinkAbsorb !== false,
+            onScrollChange: (node, beforeTop, meta) => pane.widthAnchor?.noteProgrammaticScroll?.(node, beforeTop, meta)
+          });
+        } else {
+          // 侧边标签在解码期间切到隐藏态时仍必须执行 DOM 替换，避免切回后因 mermaidKey 命中而永久卡在“正在生成图表…”。
+          change();
+        }
+      }, openImagePreview);
     }
   });
 }

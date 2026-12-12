@@ -35,13 +35,11 @@ export function reportPaneHandlerError(eventName, pane, error, extra = {}) {
   if (dispatchErrors.length > MAX_DISPATCH_ERRORS) {
     dispatchErrors.splice(0, dispatchErrors.length - MAX_DISPATCH_ERRORS);
   }
-  if (typeof recordDiagnostic === "function") {
-    recordDiagnostic("pane.handler.error", {
-      ...(entry.threadId ? { threadId: entry.threadId } : {}),
-      errorType: entry.errorType,
-      reason: "native-failed"
-    });
-  }
+  recordDiagnostic("pane.handler.error", {
+    ...(entry.threadId ? { threadId: entry.threadId } : {}),
+    errorType: entry.errorType,
+    reason: "native-failed"
+  });
   return entry;
 }
 

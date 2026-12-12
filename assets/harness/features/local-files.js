@@ -179,7 +179,6 @@ export function resolveFileCopyPaths(path, {
 function independentFileWindowSupported() {
   // 用户要求仅 Elves 本机桌面客户端宽屏（>760px）显示“独立窗口打开”；远程 PC、手机、PWA 与 Android 均不展示此项。
   return session?.transport === "desktop"
-    && typeof desktopWindowBridge === "function"
     && !!desktopWindowBridge("openPreview")
     && (typeof matchMedia !== "function" || matchMedia("(min-width:761px)").matches);
 }
@@ -272,7 +271,7 @@ export function invalidateFileMenuCapabilities() {
 }
 
 export function supportsWorkspacePathsExist() {
-  return session?.capabilities?.workspacePathsExist === true && typeof api === "function";
+  return session?.capabilities?.workspacePathsExist === true;
 }
 
 function workspacePathsExistMode(includeDirectories = false) {
@@ -511,7 +510,7 @@ export function probeWorkspacePathsExist({ ownerKey = "", threadId = "", paths =
 }
 
 export function cancelPendingFileContextMenu() {
-  return typeof cancelPendingPopup === "function" ? cancelPendingPopup() : false;
+  return cancelPendingPopup();
 }
 
 export function peekFileMenuCapabilities(cacheKey) {
@@ -545,7 +544,7 @@ function raceWithAbortSignal(promise, signal) {
 export async function probeFileMenuCapabilities(payload, {
   cacheKey = "", signal = null, ownerKey = "", requestedPath = ""
 } = {}) {
-  if (session?.capabilities?.workspaceFileCapabilities !== true || typeof api !== "function" || !payload) return null;
+  if (session?.capabilities?.workspaceFileCapabilities !== true || !payload) return null;
   const cached = peekFileMenuCapabilities(cacheKey);
   if (cached) return cached;
   const existing = cacheKey ? fileMenuCapabilitiesInFlight.get(cacheKey) : null;
@@ -644,7 +643,7 @@ function expandWorkspaceBaseDirs(owner) {
 
 export function prefetchFileMenuCapabilities(probe) {
   if (!probe?.payload || !probe?.cacheKey) return null;
-  if (session?.capabilities?.workspaceFileCapabilities !== true || typeof api !== "function") return null;
+  if (session?.capabilities?.workspaceFileCapabilities !== true) return null;
   if (peekFileMenuCapabilities(probe.cacheKey)) return null;
   const existing = fileMenuCapabilitiesInFlight.get(probe.cacheKey);
   if (existing && existing.epoch === fileMenuCapabilitiesEpoch) return existing.promise;
@@ -660,12 +659,12 @@ export function openPopupWithFileCapabilities({
 } = {}) {
   if (!trigger || typeof buildOptions !== "function") return () => {};
   const canProbe = session?.capabilities?.workspaceFileCapabilities === true
-    && typeof api === "function" && !!probe?.payload;
+    && !!probe?.payload;
   const cached = canProbe ? peekFileMenuCapabilities(probe.cacheKey) : null;
   if (!canProbe || cached) {
-    if (typeof cancelPendingPopup === "function") cancelPendingPopup();
+    cancelPendingPopup();
     trigger.menuOptions = buildOptions(cached);
-    if (typeof openPopup === "function") openPopup(trigger, { position });
+    openPopup(trigger, { position });
     if (typeof activePopup === "undefined" || activePopup?.trigger === trigger) onOpen?.(trigger);
     return () => {};
   }
@@ -698,7 +697,7 @@ export function buildFileContextMenuOptions({
   status = "",
   size = null,
   capabilities = null,
-  android = typeof isAndroidContainer === "function" ? isAndroidContainer() : false,
+  android = isAndroidContainer(),
   readOnly = !!session?.readOnly,
   canOpenFile = true,
   onOpenFile = null,
@@ -740,8 +739,7 @@ export function buildFileContextMenuOptions({
       openInDisabled: Boolean(opening?.disabled),
       opening,
       canQuote: Boolean(canQuoteFile),
-      normalizeRelativePath: typeof normalizeWorkspaceRelativePath === "function"
-        ? normalizeWorkspaceRelativePath : null
+      normalizeRelativePath: normalizeWorkspaceRelativePath
     },
     {
       onOpenFile,
@@ -786,12 +784,9 @@ export function localFileReferenceActions({ openFile, getThread = null, getThrea
     if (standard) return standard;
     const abs = normalizeAbsoluteMentionPath(path);
     if (abs) return { path: abs, name: abs.split("/").at(-1) || abs, line: null };
-    if (typeof normalizeWorkspaceRelativePath === "function") {
-      const normalized = normalizeWorkspaceRelativePath(path);
-      if (normalized) return { path: normalized, name: normalized.split("/").at(-1) || normalized, line: null };
-      return null;
-    }
-    return localFileReference(path, true, true, { decode: false });
+    const normalized = normalizeWorkspaceRelativePath(path);
+    if (normalized) return { path: normalized, name: normalized.split("/").at(-1) || normalized, line: null };
+    return null;
   };
   const resolvePreviewTarget = (path, line, owner) => {
     if (!owns(owner)) return null;
@@ -864,7 +859,7 @@ export function localFileReferenceActions({ openFile, getThread = null, getThrea
         if (!resolved) return;
         // Android 内置浏览器优先传递服务端已确认的工作区相对路径（如 temp/permission-menu-preview.html），
         // 使地址栏展示简洁且 HTML 内 ../assets/... 相对资源直接对齐工作区根目录。
-        const browserTarget = typeof isAndroidContainer === "function" && isAndroidContainer()
+        const browserTarget = isAndroidContainer()
             && capabilities?.outsideWorkspace !== true && capabilities?.workspaceRelativePath
           ? capabilities.workspaceRelativePath
           : resolved.target;
@@ -874,7 +869,6 @@ export function localFileReferenceActions({ openFile, getThread = null, getThrea
       canQuoteFile: Boolean(
         capabilities?.outsideWorkspace !== true
         && (capabilities?.workspaceRelativePath || relativePath)
-        && typeof resolveTargetWritablePane === "function"
         && (() => {
           const targetPane = resolveTargetWritablePane(triggerNode, { sourceThreadId: owner?.item?.id || "" });
           if (!targetPane?.composer) return false;
@@ -887,7 +881,7 @@ export function localFileReferenceActions({ openFile, getThread = null, getThrea
       // 用户拍板（2026-12-08）：正文文件链接右键「引用此文件/目录到输入框」改为直接向编辑框光标处插入行内 `@path` 芯片，
       // 不再塞入顶部引用胶囊栏，保持与侧栏文件树/变更列表右键一致。
       onQuoteFile: (relPath, info) => {
-        if (!owns(owner) || typeof resolveTargetWritablePane !== "function") return;
+        if (!owns(owner)) return;
         const targetPane = resolveTargetWritablePane(triggerNode, { sourceThreadId: owner?.item?.id || "" });
         if (!targetPane?.composer?.insertFileMention) return;
         const inMobileFullScreen = Boolean(

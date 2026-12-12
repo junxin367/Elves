@@ -217,7 +217,7 @@ export function ingestBackgroundThreadEvent(scope, event, rawParams, {
   const threadId = params.threadId ?? params.conversationId ?? params.thread?.id ?? nativeError?.threadId;
   if (!scope || typeof threadId !== "string" || !threadId || (!allowSelected && threadId === selectedId)) return false;
   let store = getLiveThreadStore(scope, threadId);
-  if (!store && ensureForActivePane && typeof putLiveThreadStore === "function") {
+  if (!store && ensureForActivePane) {
     store = putLiveThreadStore(scope, threadId, {
       thread: initialThread?.id === threadId ? initialThread : { id: threadId },
       turns: initialTurns && typeof initialTurns.values === "function" ? initialTurns : new Map(),
@@ -370,7 +370,7 @@ export function ingestBackgroundThreadEvent(scope, event, rawParams, {
   }
   if (method === "remote/requestsChanged") {
     if (Array.isArray(params.requests) && store.thread) {
-      const blocking = typeof blockingRequestState === "function" ? blockingRequestState(threadId) : null;
+      const blocking = blockingRequestState(threadId);
       if (params.requestsEpoch && blocking?.retiredEpochs?.has(params.requestsEpoch)) return false;
       if (params.requestsEpoch && blocking?.epoch === params.requestsEpoch
           && Number.isFinite(params.requestsRevision) && Number.isFinite(blocking.revision)
@@ -637,7 +637,7 @@ export function ingestBackgroundThreadEvent(scope, event, rawParams, {
     }
     if (preservedTerminalError) { turn.error = preservedTerminalError; turn.status = "failed"; }
     if (method === "turn/completed") dedupAgyAskQuestionOnCompleted(turn);
-    if (typeof reconcileConfirmedInputOrder === "function") reconcileConfirmedInputOrder(turn, normalizedParams.turn?.items);
+    reconcileConfirmedInputOrder(turn, normalizedParams.turn?.items);
     for (const [field, value] of Object.entries(timing)) if (!Number.isFinite(turn[field])) turn[field] = value;
     if (Number.isFinite(normalizedParams.startedAtMs)) turn.turnStartedAtMs = normalizedParams.startedAtMs;
     if (Number.isFinite(normalizedParams.completedAtMs)) turn.turnCompletedAtMs = normalizedParams.completedAtMs;
@@ -757,7 +757,7 @@ export function applyAnchoredCompactionsToLiveStore(scope, threadId, entries, {
 } = {}) {
   if (!scope || typeof threadId !== "string" || !threadId || !Array.isArray(entries) || !entries.length) return false;
   let store = getLiveThreadStore(scope, threadId);
-  if (!store && ensureForActivePane && initialTurns && typeof initialTurns.values === "function" && initialTurns.size && typeof putLiveThreadStore === "function") {
+  if (!store && ensureForActivePane && initialTurns && typeof initialTurns.values === "function" && initialTurns.size) {
     store = putLiveThreadStore(scope, threadId, {
       thread: initialThread?.id === threadId ? initialThread : { id: threadId },
       turns: initialTurns,
@@ -801,7 +801,7 @@ export function pruneLiveStoreBranch(scope, threadId, editedTurnId, authoritativ
   if (!scope || typeof threadId !== "string" || !threadId || !editedTurnId) return [];
   let store = getLiveThreadStore(scope, threadId);
   if (!store && seed?.ensureForActivePane && seed.initialTurns && typeof seed.initialTurns.values === "function"
-      && seed.initialTurns.size && typeof putLiveThreadStore === "function") {
+      && seed.initialTurns.size) {
     store = putLiveThreadStore(scope, threadId, {
       thread: seed.initialThread?.id === threadId ? seed.initialThread : { id: threadId },
       turns: seed.initialTurns,

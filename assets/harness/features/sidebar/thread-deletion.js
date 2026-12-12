@@ -7,7 +7,7 @@ import {
   loadSidebar, mutate, renderApprovals, renderSidebar, showWelcome, updateComposer
 } from "../../core/actions.js";
 import { cancelPaneOptimizationsForThread, getMainPaneRef, readMainSessionState } from "../../core/pane-registry.js";
-import { getBusy, getConnected, session, getSidebar, getStopping } from "../../core/state.js";
+import { getBusy, session, getSidebar, getStopping } from "../../core/state.js";
 import { readCache, recoveryStore, transcriptCache } from "../../core/stores.js";
 import { randomId } from "../../core/util.js";
 import { api } from "../api.js";
@@ -23,11 +23,7 @@ import { removeLiveThreadStore } from "../conversation/live-store.js";
 import { allReceipts, receiptForPayload } from "../conversation/receipt-registry.js";
 import { savePending } from "../conversation/pending-store.js";
 import { persistGoalComposerRecoveries } from "../goal/composer.js";
-import {
-  goalComposerAction, goalComposerRecoveries, goalEditDraft, goalEditDraftFor, goalEditPending,
-  goalEditPendingFor, goalRecordThreadId, setGoalEditDraft, setGoalEditDraftFor,
-  setGoalEditPending, setGoalEditPendingFor, stopGoalLiveTimer, stopGoalLiveTimerFor
-} from "../goal/state.js";
+import { goalComposerAction, goalComposerRecoveries, goalEditDraftFor, goalEditPendingFor, goalRecordThreadId, setGoalEditDraftFor, setGoalEditPendingFor, stopGoalLiveTimerFor } from "../goal/state.js";
 import { readMarkRequests } from "../messages/user-content.js";
 import { clearSentMessageDisplays } from "../queue/sent-display.js";
 import { queuedActionBusy, queuedEditChain, queuedEditChecks, queuedEdits } from "../queue/state.js";
@@ -46,7 +42,7 @@ import {
 
 export function applyThreadDeletion(id, deviceId = session?.device.id) {
   transcriptCache.remove(deviceId, id);
-  if (session?.device.id === deviceId && typeof removeLiveThreadStore === "function")
+  if (session?.device.id === deviceId)
     removeLiveThreadStore(privateInputScope(session), id);
   if (session?.device.id === deviceId) threadDisplays.delete(threadDisplayKey(id));
   if (readScope && session?.device.id === deviceId) {
@@ -57,7 +53,7 @@ export function applyThreadDeletion(id, deviceId = session?.device.id) {
   setThreadDeletion(key, { ...previous, deviceId, threadId: id, state: "deleted" });
   if (session?.device.id !== deviceId) return;
   clearSentMessageDisplays(id);
-  if (typeof clearThreadInlineError === "function") clearThreadInlineError(id);
+  clearThreadInlineError(id);
   sessionMenu?.removeThread(id);
   if (typeof sessionTools !== "undefined") sessionTools?.removeThreadContext?.(id);
   if (readMainSessionState().selectedId === id) {
@@ -65,18 +61,16 @@ export function applyThreadDeletion(id, deviceId = session?.device.id) {
       && relatedSessionView?.kind === "side" && relatedSessionView.threadId === id
       ? relatedSessionView : null;
     const parentId = activeSide ? (activeSide.openedFromThreadId || activeSide.parentThreadId || "") : "";
-    if (activeSide && parentId && !threadDeleted(parentId) && typeof returnToParentSession === "function") {
+    if (activeSide && parentId && !threadDeleted(parentId)) {
       // 手机/Android 整页正在查看侧边时被关闭或单删：优先退回所属父会话并保留提示，绝不抢占跳进「新建会话」页。
       if (typeof relatedBackPending === "undefined" || !relatedBackPending) {
-        if (typeof stopGoalLiveTimerFor === "function") stopGoalLiveTimerFor(typeof getMainPaneRef === "function" ? getMainPaneRef("goalArea") : null);
-        else stopGoalLiveTimer();
-        const isAgy = typeof antigravityThreadId === "function" && antigravityThreadId(id);
+        stopGoalLiveTimerFor(getMainPaneRef("goalArea"));
+        const isAgy = antigravityThreadId(id);
         notice(isAgy ? "此侧边会话已关闭或删除" : "此侧边会话已删除");
         void returnToParentSession();
       }
     } else {
-      if (typeof stopGoalLiveTimerFor === "function") stopGoalLiveTimerFor(typeof getMainPaneRef === "function" ? getMainPaneRef("goalArea") : null);
-      else stopGoalLiveTimer();
+      stopGoalLiveTimerFor(getMainPaneRef("goalArea"));
       showWelcome();
     }
   }
@@ -93,18 +87,14 @@ export function applyThreadDeletion(id, deviceId = session?.device.id) {
   goalComposerRecoveries.delete(id);
   if (persistGoalComposerRecoveries() && removedGoalRecovery?.recoveryRef && recoveryScope)
     void recoveryStore.remove(recoveryScope, "pending", removedGoalRecovery.recoveryRef).catch(() => {});
-  if (typeof cancelPaneOptimizationsForThread === "function") cancelPaneOptimizationsForThread(id);
+  cancelPaneOptimizationsForThread(id);
   // 后台未打开面板的会话也可能存在在途提示词优化，删除会话时统一按 threadId 取消并清理。
-  if (typeof cancelPromptOptimizationsForThread === "function") cancelPromptOptimizationsForThread(id);
+  cancelPromptOptimizationsForThread(id);
   readMarkRequests.delete(id);
   const queuedEdit = queuedEdits.get(id);
   if (queuedEdit) {
     // 连续编辑栈可能在 IndexedDB 留存多层记录，删除会话时逐层彻底清理，防止重启后复活旧草稿。
-    const chain = typeof queuedEditChain === "function" ? queuedEditChain(queuedEdit) : (() => {
-      const list = [];
-      for (let node = queuedEdit, steps = 0; node && steps < 32; node = node.previousEdit, ++steps) list.push(node);
-      return list;
-    })();
+    const chain = queuedEditChain(queuedEdit);
     for (const node of chain) {
       queuedEditChecks.delete(node.editId);
       void persistQueuedEditDraft(node, true).catch(error => notice(error.message, true));
@@ -126,18 +116,14 @@ export function applyThreadDeletion(id, deviceId = session?.device.id) {
     if (draftDevice === deviceId && draftThread === id) questionDrafts.delete(entryKey);
   }
   try { sessionStorage.setItem("elves-question-receipts", JSON.stringify([...questionReplyReceipts.values()])); } catch {}
-  if (typeof goalEditDraftFor === "function" ? goalEditDraftFor(id) : goalEditDraft?.threadId === id) {
-    if (typeof setGoalEditDraftFor === "function") setGoalEditDraftFor(id, null);
-    else setGoalEditDraft(null);
+  if (goalEditDraftFor(id)) {
+    setGoalEditDraftFor(id, null);
     const goalDialog = $("#goal-edit-dialog");
     if (!goalDialog?.dataset?.threadId || goalDialog.dataset.threadId === id) goalDialog?.close();
   }
-  const threadGoalPending = typeof goalEditPendingFor === "function"
-    ? goalEditPendingFor(id)
-    : (goalEditPending?.payload?.threadId === id ? goalEditPending : null);
+  const threadGoalPending = goalEditPendingFor(id);
   if (threadGoalPending?.deviceId === deviceId) {
-    if (typeof setGoalEditPendingFor === "function") setGoalEditPendingFor(id, null);
-    else setGoalEditPending(null);
+    setGoalEditPendingFor(id, null);
   }
   for (const record of allReceipts()) if (record.deviceId === deviceId && (record.payload?.threadId === id
       || goalComposerAction(record.action, record.payload) && goalRecordThreadId(record) === id)) savePending(null, record);
@@ -155,9 +141,7 @@ export function threadDeletionConflict(id) {
   return readMainSessionState().selectedId === id && (getBusy() || getStopping()) || sidebarBusy || !!receiptForPayload({ threadId: id })
     // 用户要求取回后的普通草稿不锁住删除；取回请求尚未完成及未知回执仍保留保护。
     || compactionLocked(id) || queuedEdits.get(id)?.state === "starting"
-    || (typeof goalEditPendingFor === "function"
-      ? goalEditPendingFor(id)?.deviceId === session?.device.id
-      : goalEditPending?.deviceId === session?.device.id && goalEditPending.payload.threadId === id)
+    || (goalEditPendingFor(id)?.deviceId === session?.device.id)
     || [...queuedActionBusy].some(key => key.startsWith(`${id}:`))
     || [...approvalReplies.values()].some(reply => reply.deviceId === session?.device.id && reply.threadId === id
       && ["submitting", "pending", "unknown"].includes(reply.state))
@@ -171,7 +155,7 @@ function deletionMessage(message) {
     ? "删除结果尚未确认，请在原生客户端核对，勿重复删除。" : message;
 }
 export async function deleteSidebarThread(item, { confirmed: alreadyConfirmed = false, propagate = false } = {}) {
-  const globalOnline = typeof anyBackendConnected === "function" ? anyBackendConnected() : getConnected();
+  const globalOnline = anyBackendConnected();
   if (!session || session.readOnly || !globalOnline || threadDeletionConflict(item.id)) return;
   const deviceId = session.device.id, key = threadDeletionKey(item.id, deviceId);
   if (threadDeletions.has(key)) return;
@@ -189,7 +173,7 @@ export async function deleteSidebarThread(item, { confirmed: alreadyConfirmed = 
       "删除会话",
       `将永久删除「${record.title}」及其原生会话历史与草稿，不可恢复；项目文件不受影响。`,
       "删除会话", true);
-    const onlineAfterConfirm = typeof anyBackendConnected === "function" ? anyBackendConnected() : getConnected();
+    const onlineAfterConfirm = anyBackendConnected();
     if (!confirmed || session?.device.id !== deviceId || session.readOnly || !onlineAfterConfirm) return;
     if (threadDeletions.get(key) !== record || threadDeletionConflict(item.id)) return;
     record = { ...record, state: "submitting" };
@@ -232,11 +216,11 @@ export async function deleteSidebarThread(item, { confirmed: alreadyConfirmed = 
 }
 export async function checkThreadDeletion(record, { background = false, followPending = false, attempt = 0, fromConnection = false } = {}) {
   const key = threadDeletionKey(record.threadId, record.deviceId);
-  const receiptOnline = typeof isTransportConnected === "function" ? isTransportConnected() : getConnected();
+  const receiptOnline = isTransportConnected();
   if (!session || session.readOnly || session.device.id !== record.deviceId || !receiptOnline || threadDeletionChecks.has(key)
       || threadDeletions.get(key)?.id !== record.id || threadDeleted(record.threadId, record.deviceId)) return;
   if (fromConnection && typeof threadDeletionPollTimers !== "undefined" && threadDeletionPollTimers.has(key)) return;
-  if (typeof clearThreadDeletionPoll === "function") clearThreadDeletionPoll(key);
+  clearThreadDeletionPoll(key);
   threadDeletionChecks.add(key);
   try {
     const receipt = await api(`/api/receipts/${record.id}`, undefined, undefined, undefined,
@@ -258,7 +242,7 @@ export async function checkThreadDeletion(record, { background = false, followPe
         notice(background
           ? (result.status === "partial" ? result.message || "会话已永久删除，部分列表清理未完成。" : result.message || "会话已永久删除")
           : (result.message || "已确认会话永久删除"), result.status === "partial");
-        if (followPending && typeof loadSidebar === "function") void loadSidebar(null, { fresh: true }).catch(() => {});
+        if (followPending) void loadSidebar(null, { fresh: true }).catch(() => {});
       }
     } else if (receipt.state === "failed" && result?.outcomeUnknown !== true
         && result?.ok === false && result?.deleted !== true) {
@@ -293,7 +277,7 @@ export async function checkThreadDeletion(record, { background = false, followPe
         || session?.device.id !== record.deviceId
         || background && !followPending && readMainSessionState().selectedId !== record.threadId) return;
     if (followPending) {
-      const followOnline = typeof isTransportConnected === "function" ? isTransportConnected() : getConnected();
+      const followOnline = isTransportConnected();
       if (!followOnline || session.readOnly) return;
       if (error.code !== 404 && attempt + 1 < PENDING_DELETION_POLL_DELAYS.length) {
         schedulePendingThreadDeletionCheck(record, attempt + 1);
@@ -317,12 +301,12 @@ const PENDING_DELETION_POLL_DELAYS = [2000, 3000, 4000, 5000, 5000, 5000];
 function schedulePendingThreadDeletionCheck(record, attempt = 0) {
   if (typeof setTimeout !== "function" || attempt >= PENDING_DELETION_POLL_DELAYS.length) return;
   const key = threadDeletionKey(record.threadId, record.deviceId);
-  if (typeof clearThreadDeletionPoll === "function") clearThreadDeletionPoll(key);
+  clearThreadDeletionPoll(key);
   const timer = setTimeout(() => {
     if (typeof threadDeletionPollTimers !== "undefined" && threadDeletionPollTimers.get(key) === timer)
       threadDeletionPollTimers.delete(key);
     const current = threadDeletions.get(key);
-    const pollOnline = typeof isTransportConnected === "function" ? isTransportConnected() : getConnected();
+    const pollOnline = isTransportConnected();
     if (!session || session.readOnly || session.device.id !== record.deviceId || !pollOnline
         || threadDeleted(record.threadId, record.deviceId)
         || current?.id !== record.id || current.state !== "pending") return;

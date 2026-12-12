@@ -313,7 +313,7 @@ function renderCommandGroup(items, previous, renderMessage, running = false, his
           // 防止再次展开时带着收起前的旧游标重播打字机（命令项保留 .tool-body 以维持分页与滚动状态）。
           for (const child of panel.children) {
             const pacerKey = child.dataset?.streamKey || child.dataset?.key;
-            if (pacerKey && typeof dropStreamPacerKey === "function") {
+            if (pacerKey) {
               dropStreamPacerKey(pacerKey);
             }
             if (child.classList?.contains("reasoning-item")) {
@@ -384,8 +384,8 @@ export function renderActivity(turn, work, running, collapsible, renderMessage, 
     node.ontoggle = () => {
       if (!node.isConnected) return;
       if (node.open) {
-        if (typeof restoreTrackedScrollersIn === "function") restoreTrackedScrollersIn(body, ".tool-output");
-      } else if (typeof markTrackedScrollersHiddenIn === "function") {
+        restoreTrackedScrollersIn(body, ".tool-output");
+      } else {
         markTrackedScrollersHiddenIn(body, ".tool-output");
       }
       activity.scheduleRender();
@@ -408,11 +408,11 @@ export function renderActivity(turn, work, running, collapsible, renderMessage, 
   node.classList.toggle("activity-continuation", !showSummary);
   const open = collapsible ? activity.manualOpen ?? false : true;
   if (node.open !== open) {
-    if (!open && typeof markTrackedScrollersHiddenIn === "function") {
+    if (!open) {
       markTrackedScrollersHiddenIn(body, ".tool-output");
     }
     node.open = open;
-    if (open && typeof restoreTrackedScrollersIn === "function") {
+    if (open) {
       restoreTrackedScrollersIn(body, ".tool-output");
     }
   }

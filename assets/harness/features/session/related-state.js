@@ -10,7 +10,7 @@ import { sessionMenu, sessionTools } from "../shell-state.js";
 export let relatedSessionView = null;
 export function setRelatedSessionView(value) {
   relatedSessionView = value;
-  const mainPane = typeof getMainConversationPane === "function" ? getMainConversationPane() : null;
+  const mainPane = getMainConversationPane();
   if (mainPane?.state) mainPane.state.relatedView = value;
   return relatedSessionView;
 }

@@ -661,14 +661,14 @@ export function renderComposerMetrics() {
     sameTurn
     && matchedTurn?.id
     && activeThreadDisplay?.passiveActiveTurnId === matchedTurn.id
-    && !(typeof compactionLocked === "function" && compactionLocked())
+    && !(compactionLocked())
   );
   const passiveStartedAtMs = passiveActive ? activeThreadDisplay.passiveStartedAtMs ?? null : null;
-  const mainPane = typeof getMainConversationPane === "function" ? getMainConversationPane() : null;
+  const mainPane = getMainConversationPane();
   // 优先读取主面板权威 isActiveThread（覆盖 AGY 被动唤醒 waiting 审批态），与正文及侧边面板同口径。
   const running = typeof mainPane?.isActiveThread === "function"
     ? mainPane.isActiveThread()
-    : (typeof isActiveThread === "function" ? isActiveThread() : false);
+    : (isActiveThread());
   const turnDuration = showSnapshot
     ? composerMetricsTurnDuration(matchedTurn, metrics, {
       // 仅当展示当前轮数据时才随运行态实时读秒；过渡期展示上一轮数据时保持上一轮冻结终态耗时。

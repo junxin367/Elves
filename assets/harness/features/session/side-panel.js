@@ -91,15 +91,15 @@ export function installSidePanelMessageListener() {
   // 页面后台与外层标签隐藏都结束查看租约；失联或直接关页由服务端 90 秒租约兜底，不派发模型操作。
   document.addEventListener("visibilitychange", () => {
     syncSideThreadPresence();
-    if (typeof syncAllSidePanePresences === "function") syncAllSidePanePresences(false);
+    syncAllSidePanePresences(false);
   });
   window.addEventListener("pagehide", () => {
     syncSideThreadPresence(true);
-    if (typeof syncAllSidePanePresences === "function") syncAllSidePanePresences(true);
+    syncAllSidePanePresences(true);
   });
   window.addEventListener("pageshow", () => {
     syncSideThreadPresence();
-    if (typeof syncAllSidePanePresences === "function") syncAllSidePanePresences(false);
+    syncAllSidePanePresences(false);
   });
 }
 
@@ -165,9 +165,7 @@ export function syncPaneSidePresence(ownerId, {
     && !!threadId && currentThread?.id === threadId
     && currentThread.serviceSide === true && !currentThread.sideThreadClosed && !currentThread.sideThreadExpired
     && !(currentThread.ephemeral !== false && currentThread.sideIdleReleased === true);
-  const paneOnline = typeof backendConnected === "function"
-    ? backendConnected(currentThread || threadId)
-    : getConnected();
+  const paneOnline = backendConnected(currentThread || threadId);
   const visible = eligible && paneOnline && !leaving && !getPageLeaving() && !document.hidden && currentVisible;
   const id = eligible ? threadId : null;
   const previous = lease.record, now = Date.now();

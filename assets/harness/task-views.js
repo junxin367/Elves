@@ -22,10 +22,8 @@ const title = r => r?.name || r?.command || (/shell|bash|command/.test(r?.kind) 
 const seconds = ms => formatDurationMs(ms, { precision: "seconds", fallback: "" });
 const elapsedTime = row => Number.isFinite(row.elapsedMs)?row.elapsedMs:Number.isFinite(row.completedAtMs)&&Number.isFinite(row.startedAtMs)?row.completedAtMs-row.startedAtMs:null;
 
-// 严守仓库分层门禁（scripts/check-harness-assets.mjs 禁止 root 层反向依赖 core/）：
-// - ARCH-005 统一能力描述器优先使用由上层注入的 core/object-capabilities.js::describeTaskObject 与 buildTaskActionDescriptors；
-// - 未注入独立调用时走下方与 describeTaskObject / buildTaskActionDescriptors 语义等价的纯 root 降级实现；
-// - 退役期限（v0.3.0 或 2026-06-30 前）：待 session-tools 与 assets/harness/task-views.js 迁入 features/ 后直接静态导入 core/object-capabilities.js 并删除本降级实现（已在架构优化方向索引退役清理台账登记）。
+// ARCH-005 / ARCH-R12：task-views 必须由上层显式注入 core/object-capabilities.js 的 describeTaskObject 与 buildTaskActionDescriptors，
+// 不再在 root 层保留离线规则副本。
 function normalizeStopReceiptStateForDescriptor(row, stopState) {
   if (stopState?.label === "正在请求停止") return "requesting";
   if (stopState?.label === "已请求停止") return "requested";
@@ -43,109 +41,12 @@ function normalizeTaskInputForDescriptor(row, stopState) {
   };
 }
 
-function fallbackDescribeTaskObject(task, env) {
-  const t = task && typeof task === "object" ? task : {};
-  const e = env && typeof env === "object" ? env : {};
-  const id = typeof t.id === "string" ? t.id.trim() : "";
-  const rawStatus = typeof t.status === "string" ? t.status.trim().toLowerCase() : "unknown";
-  const isTerminal = ended(rawStatus) || rawStatus === "canceled" || rawStatus === "error" || rawStatus === "interrupted";
-  const isRunning = rawStatus === "running" || rawStatus === "inprogress" || rawStatus === "active" || rawStatus === "waiting";
-  const isUnknown = !isTerminal && !isRunning;
-  const summaryOnly = t.summaryOnly === true || id.startsWith("summary:");
-  const rawReceipt = typeof t.stopReceiptState === "string" ? t.stopReceiptState : (t.stopRequested ? "requested" : "none");
-  const stopReceiptState = isTerminal ? "none" : rawReceipt;
-  const stopOutcomeUnknown = stopReceiptState === "unknown";
-  const stopPending = stopReceiptState === "requesting" || stopReceiptState === "requested" || stopOutcomeUnknown;
-  const stopLabel = stopReceiptState === "requesting"
-    ? "正在请求停止"
-    : stopReceiptState === "requested"
-      ? "已请求停止"
-      : stopOutcomeUnknown
-        ? "结果待确认"
-        : "停止任务";
-  const readOnly = e.readOnly === true;
-  const connected = e.connected !== false;
-  const sessionAvailable = e.sessionAvailable !== false;
-  const readFailed = e.readFailed === true || Boolean(typeof e.readReason === "string" && e.readReason.trim());
-  const supportsStop = e.supportsStop !== false;
-  const hasStopToken = t.token === undefined ? true : Boolean(typeof t.token === "string" && t.token.trim());
-  const canStop = Boolean(
-    isRunning && !isTerminal && !isUnknown && !summaryOnly && !stopPending
-    && supportsStop && t.canStop === true && sessionAvailable && !readOnly && connected && !readFailed && hasStopToken
-  );
-  const canOpenDetail = Boolean(id) && !summaryOnly && e.supportsOpenDetail !== false;
-  const hasOutputText = (typeof t.output === "string" && t.output.length > 0)
-    || (typeof t.summary === "string" && t.summary.length > 0);
-  const canCopyOutput = e.supportsCopyOutput !== false && hasOutputText;
-  return {
-    id,
-    title: title(t),
-    status: rawStatus,
-    isRunning,
-    isTerminal,
-    isUnknown,
-    statusLabel: states[rawStatus] || states.unknown,
-    stopReceiptState,
-    stopLabel,
-    stopPending,
-    stopOutcomeUnknown,
-    canStop,
-    canRetry: false,
-    canOpenDetail,
-    canCopyOutput,
-    disabledReasons: {}
-  };
-}
-
-function fallbackBuildTaskActionDescriptors(task, env, handlers, describeFn = fallbackDescribeTaskObject) {
-  const t = task && typeof task === "object" ? task : {};
-  const h = handlers && typeof handlers === "object" ? handlers : {};
-  const descriptor = describeFn(t, env);
-  const includeDisabled = h.includeDisabled === true;
-  const actions = [];
-  if (typeof h.onOpenDetail === "function" && (descriptor.canOpenDetail || includeDisabled)) {
-    actions.push({
-      value: "openDetail",
-      label: "查看详情",
-      icon: "eye",
-      disabled: !descriptor.canOpenDetail,
-      action: () => h.onOpenDetail?.(t)
-    });
-  }
-  const showStop = descriptor.canStop || (!descriptor.isTerminal && descriptor.stopPending) || includeDisabled;
-  if (showStop && (typeof h.onStop === "function" || descriptor.stopPending || includeDisabled)) {
-    actions.push({
-      value: "stop",
-      label: descriptor.stopLabel,
-      icon: "stop",
-      variant: "danger-soft",
-      danger: true,
-      loading: descriptor.stopReceiptState === "requesting",
-      disabled: !descriptor.canStop,
-      ...(typeof h.onStop === "function" ? { action: () => h.onStop?.(t) } : {})
-    });
-  }
-  if (typeof h.onCopyOutput === "function" && (descriptor.canCopyOutput || includeDisabled)) {
-    const outputText = typeof t.output === "string" && t.output.length > 0
-      ? t.output
-      : (typeof t.summary === "string" ? t.summary : "");
-    actions.push({
-      value: "copyOutput",
-      label: "复制输出",
-      icon: "copy",
-      disabled: !descriptor.canCopyOutput,
-      action: () => h.onCopyOutput?.(outputText, t)
-    });
-  }
-  return actions;
-}
-
 export function resolveTaskViewActions(task, env, handlers = {}, { describeTask = null, buildTaskActions = null } = {}) {
-  const describeFn = typeof describeTask === "function" ? describeTask : fallbackDescribeTaskObject;
-  const descriptor = describeFn(task, env);
-  const actions = typeof buildTaskActions === "function"
-    ? buildTaskActions(task, env, handlers)
-    : fallbackBuildTaskActionDescriptors(task, env, handlers, describeFn);
+  if (typeof describeTask !== "function" || typeof buildTaskActions !== "function") {
+    throw new TypeError("task-views 必须显式注入 describeTask 与 buildTaskActions（core/object-capabilities.js）");
+  }
+  const descriptor = describeTask(task, env);
+  const actions = buildTaskActions(task, env, handlers);
   return { descriptor, actions };
 }
 let detailSequence=0;
@@ -373,7 +274,7 @@ export function mountTaskView(host,{item,getContext,read,stop,pending,openTask,d
     headingStatus=element("span","task-heading-status");
     headingStatus.setAttribute("aria-hidden","true");
     const headingComet=element("span","ui-mini-spinner");
-    if(typeof icon==="function")headingComet.append(icon("sessionActive"));
+    headingComet.append(icon("sessionActive"));
     headingStatus.append(headingComet);
     heading.append(element("h2","","后台任务"),headingStatus);
     section.append(heading,note,body);

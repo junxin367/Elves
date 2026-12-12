@@ -53,7 +53,7 @@ export async function applyGoalComposerReceipt(record, receipt, { allowSelection
     // Claude 回执仅确认原生命令受理；清空已提交草稿，目标栏等原生记录，正文不提前插入。
     const claudeSourceKey = record.payload.threadId
       || newDraftKey(record.payload.projectId, record.payload.backend, record.payload.instanceId);
-    const owns = (typeof receiptInView === "function" ? receiptInView(record) : record.selectionToken === readMainSessionState().selectionToken)
+    const owns = (receiptInView(record))
       && draftKey() === claudeSourceKey;
     clearSubmittedDraft(record.payload, owns);
     if (receiptById(record.id)) savePending(null, record);
@@ -62,11 +62,9 @@ export async function applyGoalComposerReceipt(record, receipt, { allowSelection
       await selectCreatedThread(result.threadId).catch(error => notice(`命令已受理，会话读取失败：${error.message}`, true));
     else if (readMainSessionState().selectedId === result.threadId)
       await reloadThread().catch(error => notice(`命令已受理，状态读取失败：${error.message}`, true));
-    if (typeof getConversationPanesForThread === "function") {
-      for (const pane of getConversationPanesForThread(result.threadId)) {
-        pane.handleReceiptChanged?.();
-        void pane.reloadThread?.().catch(() => {});
-      }
+    for (const pane of getConversationPanesForThread(result.threadId)) {
+      pane.handleReceiptChanged?.();
+      void pane.reloadThread?.().catch(() => {});
     }
     void loadSidebar(null, { fresh: true }).catch(() => {});
     updateComposer();
@@ -96,7 +94,7 @@ export async function applyGoalComposerReceipt(record, receipt, { allowSelection
     if (record.deviceId !== session?.device.id) return;
   }
   const sourceKey = record.payload.threadId || newDraftKey(record.payload.projectId, record.payload.backend, record.payload.instanceId);
-  const ownsSelection = (typeof receiptInView === "function" ? receiptInView(record) : record.selectionToken === readMainSessionState().selectionToken)
+  const ownsSelection = (receiptInView(record))
     && draftKey() === sourceKey;
   const unchangedCurrent = !ownsSelection || matchingDraft(snapshotDraft(), record.payload);
   const threadId = state?.threadId || record.payload.threadId || null;
@@ -133,7 +131,7 @@ export async function applyGoalComposerReceipt(record, receipt, { allowSelection
   }
   const targetPanes = pane
     ? [pane]
-    : (threadId && typeof getConversationPanesForThread === "function"
+    : (threadId
       ? getConversationPanesForThread(threadId, { includeMain: true }) : []);
   if (outcome === "succeeded" && result.goal) {
     for (const targetPane of targetPanes) {
@@ -168,7 +166,7 @@ export async function applyGoalComposerReceipt(record, receipt, { allowSelection
 }
 export async function manuallyResolveGoalComposer(record) {
   const id = goalRecordThreadId(record);
-  const findInstalledReceipt = () => (typeof receiptById === "function" ? receiptById(record.id) : null)
+  const findInstalledReceipt = () => (receiptById(record.id))
     || (pending?.id === record.id ? pending : null);
   const isCurrentRecord = () => Boolean(
     findInstalledReceipt()
@@ -256,7 +254,7 @@ export function renderGoalComposerRecovery(root) {
       },
     });
     // 仅同会话存在其他未结案回执时禁用本会话目标恢复核对，避免其他会话的待确认回执跨会话锁死当前目标恢复。
-    const threadReceipt = recoveryThreadId && typeof receiptForPayload === "function"
+    const threadReceipt = recoveryThreadId
       ? receiptForPayload({ threadId: recoveryThreadId })
       : pending;
     const hasOtherThreadPending = Boolean(threadReceipt && threadReceipt.id !== record.id);
@@ -264,7 +262,7 @@ export function renderGoalComposerRecovery(root) {
       label: "已人工核对", accessibleLabel: "在本机核对后解除目标设置锁定",
       variant: "text", size: "sm", disabled: !getConnected() || getBusy() || hasOtherThreadPending,
       onClick: async () => {
-        const liveReceipt = recoveryThreadId && typeof receiptForPayload === "function"
+        const liveReceipt = recoveryThreadId
           ? receiptForPayload({ threadId: recoveryThreadId })
           : pending;
         if (liveReceipt && liveReceipt.id !== record.id) { notice("请先核对当前提交回执", true); return; }

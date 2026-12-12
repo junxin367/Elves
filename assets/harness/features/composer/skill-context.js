@@ -24,13 +24,13 @@ export function isSkillTargetWritable({
 } = {}) {
   const effectiveReadOnly = typeof readOnly === "boolean"
     ? readOnly
-    : (typeof threadReadOnly === "function" ? threadReadOnly() : false);
+    : (threadReadOnly());
   if (effectiveReadOnly) return false;
   const mainState = (creating === null || threadId === null || thread === null) ? readMainSessionState() : null;
   const isCreating = creating === null ? mainState.creating === true : creating === true;
   const effectiveThreadId = threadId === null ? (mainState.selectedId || "") : (threadId || "");
   if (!isCreating && effectiveThreadId) {
-    const targetPane = pane || (typeof getMainConversationPane === "function" ? getMainConversationPane() : null);
+    const targetPane = pane || (getMainConversationPane());
     if (targetPane?.state?.threadMissing === true || targetPane?.state?.threadMissingChecking === true) return false;
     const effectiveThread = thread !== null
       ? thread
@@ -51,27 +51,27 @@ export function resolveSkillTargetContext(options = null) {
   const thread = options?.thread !== undefined ? options.thread : mainState.thread;
   const backend = options?.backend !== undefined
     ? options.backend
-    : (typeof isAntigravity === "function" && isAntigravity() ? "antigravity"
-      : typeof isClaude === "function" && isClaude() ? "claude" : "codex");
+    : (isAntigravity() ? "antigravity"
+      : isClaude() ? "claude" : "codex");
   const isolatedBackend = normalizeIsolatedBackend(backend);
   const instanceId = options?.instanceId !== undefined
     ? (options.instanceId || "")
-    : (isolatedBackend && typeof activeInstanceId === "function" ? activeInstanceId() : "");
+    : (isolatedBackend ? activeInstanceId() : "");
   const requireConfirmedInstance = options?.requireConfirmedInstance !== false;
   const requireEnabledInstance = options?.requireEnabledInstance === true;
 
-  if (requireEnabledInstance && typeof sessionInstanceEnabled === "function") {
-    const checkInstanceId = instanceId || (typeof activeInstanceId === "function" ? activeInstanceId() : "");
+  if (requireEnabledInstance) {
+    const checkInstanceId = instanceId || (activeInstanceId());
     if (checkInstanceId && !sessionInstanceEnabled(checkInstanceId)) return null;
   }
 
   if (creating || !threadId) {
-    const selectNode = typeof getMainPaneRef === "function" ? getMainPaneRef("projectSelect") : null;
+    const selectNode = getMainPaneRef("projectSelect");
     const projectId = options?.projectId !== undefined
       ? (options.projectId || "")
       : (creating ? (typeof selectNode?.value === "string" ? selectNode.value : (typeof creationProject === "string" ? creationProject : "")) : "");
     const baseScope = projectId ? `project:${projectId}`
-      : creating && typeof backendCapability === "function" && backendCapability("projectlessCreation", isolatedBackend || undefined) ? "projectless"
+      : creating && backendCapability("projectlessCreation", isolatedBackend || undefined) ? "projectless"
       : "";
     if (!baseScope) return null;
     const basePayload = { projectId };
@@ -84,7 +84,6 @@ export function resolveSkillTargetContext(options = null) {
   }
 
   if (isolatedBackend && requireConfirmedInstance
-      && typeof threadInstanceConfirmed === "function"
       && !threadInstanceConfirmed(threadId, isolatedBackend, thread)) {
     return null;
   }

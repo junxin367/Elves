@@ -11,7 +11,7 @@ import { notice } from "../../ui/notice.js";
 import { composerTooltips, installComposerTooltips, setComposerTooltips } from "../../ui/tooltip.js";
 import { isSessionMissing } from "../conversation/session-model.js";
 import { openImagePreview } from "../messages/media-state.js";
-import { editingQueuedMessage, getPaneEditingQueuedMessage, setPaneEditingQueuedMessage } from "../queue/state.js";
+import { getPaneEditingQueuedMessage, setPaneEditingQueuedMessage } from "../queue/state.js";
 import {
   activeBackend, backendConnected, conversationBackend, privateInputScope, threadReadOnly
 } from "../session/capabilities.js";
@@ -32,7 +32,7 @@ import { newDraftKey } from "./drafts.js";
 import { mountContextUsageFor, resetComposerMetrics, updateContextUsageFor } from "./metrics.js";
 import { modelForId, readModelCatalogForInstance } from "./model-catalog.js";
 import { currentEffort, currentModelId } from "./model-choice.js";
-import { defaultModelEffort, modelDefaults, models } from "./options-state.js";
+import { defaultModelEffort } from "./options-state.js";
 import { focusPromptEditor, resizeEditorInput } from "./prompt-editor.js";
 import { createSessionAuxController } from "./session-aux-controller.js";
 import { createSessionMenuController } from "./session-menu-controller.js";
@@ -122,7 +122,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
   };
   const isPaneConnected = () => (pane.primaryMain
     ? getConnected()
-    : (typeof backendConnected === "function" ? backendConnected(activePaneBackend()) : getConnected()));
+    : (backendConnected(activePaneBackend())));
   const isReadOnly = () => !isPaneConnected() || isPromptReadOnly();
 
   const { refs, dom, elements, attachAttachments } = createComposerDom({
@@ -166,7 +166,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
   attachAttachments(attachments);
 
   const activeEditingQueued = () => (capabilities?.queuedEdit === true
-    ? (typeof getPaneEditingQueuedMessage === "function" ? getPaneEditingQueuedMessage(pane) : editingQueuedMessage)
+    ? (getPaneEditingQueuedMessage(pane))
     : null);
 
   function effectiveModelId() {
@@ -175,9 +175,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     const t = activeThread();
     if (state.selectedModel) return state.selectedModel;
     if (id && !t) return "";
-    const catalog = typeof readModelCatalogForInstance === "function"
-      ? readModelCatalogForInstance(activePaneInstanceId())
-      : { models, defaults: modelDefaults };
+    const catalog = readModelCatalogForInstance(activePaneInstanceId());
     return t?.model || catalog.defaults?.model || catalog.models?.[0]?.model || "";
   }
 
@@ -187,9 +185,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     const t = activeThread();
     if (state.selectedEffort) return state.selectedEffort;
     if (id && !t) return "";
-    const catalog = typeof readModelCatalogForInstance === "function"
-      ? readModelCatalogForInstance(activePaneInstanceId())
-      : { models, defaults: modelDefaults };
+    const catalog = readModelCatalogForInstance(activePaneInstanceId());
     const model = modelForId(effectiveModelId(), { backend: activePaneBackend(), modelsList: catalog.models });
     return t?.reasoningEffort || defaultModelEffort(model, catalog.defaults?.reasoningEffort) || "";
   }

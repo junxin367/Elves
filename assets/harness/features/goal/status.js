@@ -11,18 +11,11 @@ import {
   canMainPaneTakeFocus, getConversationPanesForThread, getMainPaneComposer, getMainPaneRef,
   notifySidePanesReceiptChanged, readMainSessionState
 } from "../../core/pane-registry.js";
-import { getConnected, session } from "../../core/state.js";
+import { session } from "../../core/state.js";
 import { randomId } from "../../core/util.js";
 import { api, operationErrorState, receiptResultState } from "../api.js";
 import { pendingFeedbackReady } from "../composer/send-state.js";
-import {
-  editableGoalStatuses, fitGoalEditor, formatGoalDuration, goalDurationSeconds, goalEditBaseline,
-  goalEditDraftFor, goalEditPendingFor, goalEditPendings, goalEditPollTimers,
-  goalEditReceiptRequestFor, goalStatusView, registerGoalLiveTimer, sameGoalEditBaseline,
-  setGoalEditDraftFor, setGoalEditPendingFor, setGoalEditPollTimerFor, setGoalEditReceiptRequestFor,
-  stopGoalLiveTimer, stopGoalLiveTimerFor, updateGoalDurationView, updateGoalLiveView,
-  validGoalEditPayload
-} from "./state.js";
+import { editableGoalStatuses, fitGoalEditor, formatGoalDuration, goalDurationSeconds, goalEditBaseline, goalEditDraftFor, goalEditPendingFor, goalEditPendings, goalEditPollTimers, goalEditReceiptRequestFor, goalStatusView, registerGoalLiveTimer, sameGoalEditBaseline, setGoalEditDraftFor, setGoalEditPendingFor, setGoalEditPollTimerFor, setGoalEditReceiptRequestFor, stopGoalLiveTimerFor, updateGoalDurationView, updateGoalLiveView, validGoalEditPayload } from "./state.js";
 import { backendConnected, isClaude, threadReadOnly } from "../session/capabilities.js";
 import { currentThreadDisplay } from "../session/thread-cache.js";
 import { receiptNotice } from "../conversation/receipt-context.js";
@@ -36,17 +29,17 @@ function scheduleGoalEditReceipt(threadId = readMainSessionState().selectedId) {
     setGoalEditPollTimerFor(threadId, null);
     if (goalEditPendingFor(threadId)?.id !== record.id) return;
     // 切后台或离线时停止每 2s 空转轮询，等回前台/重连后由视图刷新重新续查。
-    const onlineNow = typeof backendConnected === "function" ? backendConnected({ id: threadId }) : getConnected();
+    const onlineNow = backendConnected({ id: threadId });
     if ((typeof document !== "undefined" && document.hidden) || !onlineNow) return;
     void resolveGoalEditReceipt(threadId).catch(error => handleBackgroundGoalEditReceiptError(record, error));
   }, 2000));
 }
 // 架构统一（2026-12-09）：主窗格目标状态彻底收归 mainPane 控制器单例，不再暴露全局 renderGoalStatus() 双轨。
 function notifyGoalStatusChanged(threadId = null) {
-  const mainComposer = typeof getMainPaneComposer === "function" ? getMainPaneComposer() : null;
+  const mainComposer = getMainPaneComposer();
   if (typeof mainComposer?.renderGoalStatus === "function") mainComposer.renderGoalStatus();
   else if (typeof globalThis.renderGoalStatus === "function") globalThis.renderGoalStatus();
-  if (threadId && typeof notifySidePanesReceiptChanged === "function") notifySidePanesReceiptChanged(threadId);
+  if (threadId) notifySidePanesReceiptChanged(threadId);
 }
 function handleBackgroundGoalEditReceiptError(record, error) {
   if (!error) return;
@@ -78,7 +71,7 @@ export function resumePendingGoalEditReceipts() {
   if (!session?.device?.id || (typeof document !== "undefined" && document.hidden)) return;
   for (const [threadId, record] of [...goalEditPendings.entries()]) {
     if (record?.state !== "pending" || record.deviceId !== session.device.id) continue;
-    const online = typeof backendConnected === "function" ? backendConnected({ id: threadId }) : getConnected();
+    const online = backendConnected({ id: threadId });
     maybeResumePendingGoalEditReceipt(threadId, record, online);
   }
 }
@@ -91,8 +84,7 @@ async function applyGoalEditReceipt(record, receipt, { pane = null, reloadPaneTh
       reloadedAny = true;
       tasks.push(Promise.resolve(reloadThread()).catch(() => {}));
     }
-    const sidePanes = typeof getConversationPanesForThread === "function"
-      ? getConversationPanesForThread(id, { includeMain: false }) : [];
+    const sidePanes = getConversationPanesForThread(id, { includeMain: false });
     for (const targetPane of sidePanes) {
       if (!targetPane || targetPane.disposed) continue;
       if (targetPane.visible === false) {
@@ -160,8 +152,7 @@ async function applyGoalEditReceipt(record, receipt, { pane = null, reloadPaneTh
     status: record.payload.expectedStatus,
     createdAt: record.payload.expectedCreatedAt
   };
-  const registeredPanes = typeof getConversationPanesForThread === "function"
-    ? getConversationPanesForThread(threadId, { includeMain: true }) : [];
+  const registeredPanes = getConversationPanesForThread(threadId, { includeMain: true });
   const targetPanes = pane && !registeredPanes.includes(pane)
     ? [...registeredPanes, pane]
     : (registeredPanes.length ? registeredPanes : (pane ? [pane] : []));
@@ -227,8 +218,7 @@ function beginGoalEdit(goal) {
     createdAt: pendingRecord.payload.expectedCreatedAt
   } : null);
   if (!baseline) { notice("当前目标不可编辑，请重新读取会话", true); return; }
-  const editOnline = typeof backendConnected === "function"
-    ? backendConnected(readMainSessionState().thread || { id }) : getConnected();
+  const editOnline = backendConnected(readMainSessionState().thread || { id });
   if (!pendingRecord && (threadReadOnly() || !editOnline)) {
     notice(threadReadOnly() ? "当前为只读访问，不能编辑目标" : "本机连接中断，不能编辑目标", true);
     return;
@@ -261,8 +251,7 @@ function cancelGoalEdit(threadId = null) {
 async function submitGoalEdit() {
   const id = readMainSessionState().selectedId;
   const draft = goalEditDraftFor(id);
-  const submitOnline = typeof backendConnected === "function"
-    ? backendConnected(readMainSessionState().thread || { id: draft?.threadId || id }) : getConnected();
+  const submitOnline = backendConnected(readMainSessionState().thread || { id: draft?.threadId || id });
   if (!draft || goalEditPendingFor(id) || threadReadOnly(draft.threadId)
       || !submitOnline
       || readMainSessionState().selectedId !== draft.threadId
@@ -285,8 +274,7 @@ async function changeGoalState(operation, goal) {
   // 用户确认方案 A（2026-12-01）：Antigravity 原生 /goal 不支持暂停、恢复或清除。
   if (goal?.source === "antigravity") return;
   const id = readMainSessionState().selectedId, baseline = goalEditBaseline(goal);
-  const isOnlineNow = () => typeof backendConnected === "function"
-    ? backendConnected(readMainSessionState().thread || { id }) : getConnected();
+  const isOnlineNow = () => backendConnected(readMainSessionState().thread || { id });
   if (!baseline || readMainSessionState().thread?.id !== id || goalEditPendingFor(id) || goalEditDraftFor(id)
       || threadReadOnly(id) || !isOnlineNow()) return;
   const payload = { threadId: id, operation, objective: baseline.objective,
@@ -429,8 +417,7 @@ function renderGoalEditor(goal, pendingRecord) {
       : baselineChanged ? "原生目标已发生变化，当前草稿未丢失；请取消后重新打开编辑。" : "";
     status.hidden = !status.textContent;
     status.classList.toggle("error-text", unavailable || baselineChanged && !record);
-    const editorOnline = typeof backendConnected === "function"
-      ? backendConnected(readMainSessionState().thread || { id: draft.threadId }) : getConnected();
+    const editorOnline = backendConnected(readMainSessionState().thread || { id: draft.threadId });
     check.hidden = !record || unavailable || !feedbackReady;
     check.disabled = !editorOnline || !!goalEditReceiptRequestFor(draft.threadId);
     unlock.hidden = !record || !unavailable && !feedbackReady;
@@ -474,7 +461,7 @@ export function createGoalStatusController({
 
   const isPaneOnline = () => {
     const target = activeBackend() || activeThread() || (getThreadId() ? { id: getThreadId() } : null);
-    return typeof backendConnected === "function" ? backendConnected(target) : getConnected();
+    return backendConnected(target);
   };
   const readCompactGoal = () => {
     const current = activeThread();
@@ -725,9 +712,7 @@ function renderFullGoalStatus(root, { syncTimer = false } = {}) {
   const mainState = readMainSessionState();
   const threadId = mainState.selectedId || mainState.thread?.id || "";
   const ready = !!mainState.thread?.id && mainState.thread.id === mainState.selectedId && Object.hasOwn(mainState.thread, "goal");
-  const online = typeof backendConnected === "function"
-    ? backendConnected(display || mainState.thread || (threadId ? { id: threadId } : null))
-    : getConnected();
+  const online = backendConnected(display || mainState.thread || (threadId ? { id: threadId } : null));
   const objective = typeof goal?.objective === "string" ? goal.objective.trim() : "";
   const status = typeof goal?.status === "string" ? goal.status : "";
   // 同时兼容 Codex("complete") 与 Claude("completed") 完成态，目标达成后立即收起顶部目标条。
@@ -762,16 +747,14 @@ function renderFullGoalStatus(root, { syncTimer = false } = {}) {
   root.replaceChildren();
   root.hidden = !hasCurrentGoal && (!pendingRecord || pendingRecord.deviceId === session?.device.id && !pendingFeedbackReady(pendingRecord));
   if (root.hidden) {
-    if (typeof stopGoalLiveTimerFor === "function") stopGoalLiveTimerFor(root);
-    else stopGoalLiveTimer(root);
+    stopGoalLiveTimerFor(root);
     renderGoalEditor(goal, pendingRecord);
     // 恢复时可能还没有目标卡，待处理回执仍走同一次只读查询，不依赖卡片可见。
     resumePending();
     return null;
   }
   if (!hasCurrentGoal && pendingRecord) {
-    if (typeof stopGoalLiveTimerFor === "function") stopGoalLiveTimerFor(root);
-    else stopGoalLiveTimer(root);
+    stopGoalLiveTimerFor(root);
     const recovery = element("div", "goal-recovery-row");
     recovery.append(icon("target"), element("span", "", "正在确认目标操作结果。"));
     const recover = createButton({ label: "核对", accessibleLabel: "核对目标操作回执", variant: "text", size: "sm", onClick: () => beginGoalEdit(null) });

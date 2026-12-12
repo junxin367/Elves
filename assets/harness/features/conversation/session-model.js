@@ -1351,13 +1351,11 @@ export function publishSessionStoreUpdate(scope, threadId, sourceOwnerId = null,
       if (subscriberErrors.length > MAX_SUBSCRIBER_ERRORS) {
         subscriberErrors.splice(0, subscriberErrors.length - MAX_SUBSCRIBER_ERRORS);
       }
-      if (typeof recordDiagnostic === "function") {
-        recordDiagnostic("session_model.subscriber.error", {
-          ...(entry.threadId ? { threadId: entry.threadId } : {}),
-          errorType: entry.errorType,
-          reason: "native-failed"
-        });
-      }
+      recordDiagnostic("session_model.subscriber.error", {
+        ...(entry.threadId ? { threadId: entry.threadId } : {}),
+        errorType: entry.errorType,
+        reason: "native-failed"
+      });
     }
   }
 }
