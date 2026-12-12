@@ -1410,14 +1410,12 @@ public final class MainActivity extends Activity {
                             ).show();
                             break;
                         case FAILED:
-                            showResourceUpdateStatus(
-                                "资源更新失败，点击重试", true, origin, pageSnapshot, generation
-                            );
+                            // 用户要求（UI-015，2026-12-12）：远程会话手机端去掉“资源更新失败，点击重试”悬浮提示；
+                            // FAILED 已由上方 native.resources 诊断日志记录，静默保持当前健康页面，
+                            // 待下次打开页面或达到 UPDATE_CHECK_INTERVAL_MS 返回前台时自动重试。
                             break;
                         case UNSUPPORTED:
-                            showResourceUpdateStatus(
-                                "新版页面需要更新应用", false, origin, pageSnapshot, generation
-                            );
+                            showResourceUpdateStatus("新版页面需要更新应用");
                             break;
                         default:
                             break;
@@ -1429,13 +1427,7 @@ public final class MainActivity extends Activity {
         });
     }
 
-    private void showResourceUpdateStatus(
-        String message,
-        boolean retry,
-        String origin,
-        ResourceStore.Snapshot pageSnapshot,
-        long generation
-    ) {
+    private void showResourceUpdateStatus(String message) {
         if (resourceStatus == null) {
             resourceStatus = text(message, 12, 0xFFB42318);
             resourceStatus.setPadding(dp(12), dp(8), dp(12), dp(8));
@@ -1455,13 +1447,6 @@ public final class MainActivity extends Activity {
         }
         resourceStatus.setText(message);
         resourceStatus.setVisibility(View.VISIBLE);
-        resourceStatus.setClickable(retry);
-        resourceStatus.setOnClickListener(retry ? ignored -> {
-            if (generation == connectionGeneration.get() && pageReady
-                && sessionStore.isAuthorized()) {
-                checkForResourceUpdate(origin, pageSnapshot, generation, true);
-            }
-        } : null);
     }
 
     private void cancelResourceWork() {
