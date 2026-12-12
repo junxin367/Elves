@@ -682,6 +682,62 @@ impl SessionStoreBridge {
         meta.map(|m| m.turn_count)
     }
 
+    /// ARCH-R02 复核补充：启动期一次性只读查询指定后端全部已提交会话的元信息及最新 1 条轮次快照，
+    /// 用于恢复“正文已提交 `session-store.db`、元数据尚未写入 `harness.db`”之间进程退出造成的不一致，
+    /// 不触发全量正文或 Blob 读取，亦不在后台定时轮询。
+    pub(crate) fn list_backend_recovery_snapshots_blocking(
+        &self,
+        backend: &str,
+    ) -> anyhow::Result<Vec<elves_session_store::SessionRecoverySnapshot>> {
+        match &self.inner.reader {
+            ReadBackend::Dedicated(reader) => {
+                let conn = reader
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("会话存储只读连接互斥锁已损坏"))?;
+                elves_session_store::list_backend_session_recovery_snapshots(&conn, backend)
+            }
+            ReadBackend::SharedWriter => {
+                let guard = self
+                    .inner
+                    .writer
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("会话存储互斥锁已损坏"))?;
+                elves_session_store::list_backend_session_recovery_snapshots(
+                    guard.store.connection(),
+                    backend,
+                )
+            }
+        }
+    }
+
+    /// ARCH-R02 复核补充：启动期中断收尾一次性同步提交。
+    /// 当进程在崩溃前向 `session-store.db` 提交了 `inProgress` 轮次（或被动未完结项），
+    /// 启动恢复将其归一化为 `interrupted` 后立即同步落盘至 `session-store.db`，
+    /// 使重启后的只读接口（`/api/read/history`、`turnsAround`、`turnIndex`）与元数据保持一致。
+    pub(crate) fn commit_startup_normalized_turns_blocking(
+        &self,
+        meta: SessionMetaInput,
+        turns: &SharedTurnVec,
+    ) -> anyhow::Result<()> {
+        let session_id = meta.session_id.clone();
+        let generation = self.next_mirror_generation(&session_id);
+        let meta_with_gen = meta.with_content_generation(generation);
+        let patch = build_full_incremental_patch(turns);
+        {
+            let mut writer_state = self
+                .inner
+                .writer
+                .lock()
+                .map_err(|_| anyhow::anyhow!("会话存储写连接互斥锁已损坏"))?;
+            writer_state
+                .store
+                .sync_turns_incremental(&meta_with_gen, &patch)?;
+            writer_state.aligned_sessions.insert(session_id.clone());
+        }
+        self.mark_content_persisted(&session_id, generation);
+        Ok(())
+    }
+
     pub(crate) fn load_session_turns_hydrated_blocking(
         &self,
         session_id: &str,

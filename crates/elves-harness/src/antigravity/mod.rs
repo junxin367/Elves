@@ -1105,6 +1105,176 @@ impl Antigravity {
         Self::new_with_session_store(directory, bridge)
     }
 
+    /// ARCH-R02 复核补充：启动期两库崩溃窗口一次性对账（`session-store.db` 已提交、`harness.db` 元数据未写之间进程退出）。
+    ///
+    /// 权威裁决规则：
+    /// 1. 已确认删除（主存档 `deleted == true` 或 `deletions` 存在有效删除屏障）的会话绝不复活，且绝不删除任何一边的数据；
+    /// 2. 其余会话的正文与最新轮次状态以已提交 `session-store.db` WAL 为准：
+    ///    - 若新建会话仅落盘 `session-store.db`、尚未写入 `harness.db`，则从 `session_meta` 与末轮快照重建元数据条目进列表；
+    ///    - 若已有会话在 `session-store.db` 拥有更新的 `updated_at_ms` 或末轮状态/结果与 `harness.db` 不一致，则同步推进
+    ///      `updated_at` 与 `last_turn_outcome`，并清空重启后失效的 `active_turn_id`；
+    ///    - 若 SQLite 末轮为 `inProgress`（或含未收敛被动项），返回需强制 `eager` 加载的会话 ID 集合，交由启动中断收尾归一化。
+    fn reconcile_saved_from_session_store(
+        saved: &mut SavedStore,
+        deletions: &crate::session_deletion::Store,
+        session_store: &crate::session_store_bridge::SessionStoreBridge,
+    ) -> (HashSet<String>, bool) {
+        let mut recovery_eager_ids = HashSet::new();
+        let mut metadata_changed = false;
+        let Ok(snapshots) = session_store.list_backend_recovery_snapshots_blocking("antigravity")
+        else {
+            return (recovery_eager_ids, false);
+        };
+        if snapshots.is_empty() {
+            return (recovery_eager_ids, false);
+        }
+        let existing_configs: HashMap<String, EnvConfig> = saved
+            .conversations
+            .values()
+            .map(|c| (c.config.instance_id(), c.config.clone()))
+            .collect();
+        for snap in snapshots {
+            let sid = snap.meta.session_id.clone();
+            if !Self::owns_id(&sid) {
+                continue;
+            }
+            let meta_updated_at = u64::try_from(snap.meta.updated_at_ms.max(0)).unwrap_or(0);
+            let meta_created_at = u64::try_from(snap.meta.created_at_ms.max(0)).unwrap_or(0);
+            let last_turn_val = snap.last_turn.as_ref().map(|t| t.as_internal_turn());
+            let last_status = last_turn_val
+                .as_ref()
+                .and_then(|t| elves_protocol_types::TurnRef::new(t).status_str())
+                .or(snap.last_turn_status.as_deref())
+                .unwrap_or("");
+            let has_lingering_passive = last_turn_val.as_ref().is_some_and(|t| {
+                t["items"].as_array().is_some_and(|items| {
+                    items.iter().any(|it| {
+                        it["status"] == "inProgress" && it["type"] != "collabAgentToolCall"
+                    })
+                })
+            });
+            let needs_interrupt_recovery = last_status == "inProgress" || has_lingering_passive;
+            let derived_outcome = last_turn_val.as_ref().map(|t| {
+                encode_cached_outcome(crate::service_history::latest_turn_outcome(
+                    std::slice::from_ref(t),
+                    false,
+                ))
+            });
+
+            if let Some(existing) = saved.conversations.get_mut(&sid) {
+                if existing.deleted {
+                    continue;
+                }
+                let inst_id = existing.config.instance_id();
+                if !existing.native_id.is_empty()
+                    && deletions.barrier(&inst_id, &existing.native_id).is_err()
+                {
+                    continue;
+                }
+                let meta_newer = meta_updated_at > existing.updated_at;
+                if meta_newer {
+                    existing.updated_at = meta_updated_at;
+                    metadata_changed = true;
+                }
+                if existing.title.is_empty() && !snap.meta.title.is_empty() {
+                    existing.title = snap.meta.title.clone();
+                    metadata_changed = true;
+                }
+                if existing.native_id.is_empty() && !snap.meta.native_id.is_empty() {
+                    existing.native_id = snap.meta.native_id.clone();
+                    metadata_changed = true;
+                }
+                if needs_interrupt_recovery {
+                    recovery_eager_ids.insert(sid);
+                } else if let Some(outcome) = derived_outcome
+                    && (meta_newer
+                        || existing.active_turn_id.is_some()
+                        || existing.last_turn_outcome != outcome)
+                {
+                    existing.last_turn_outcome = outcome;
+                    metadata_changed = true;
+                }
+            } else {
+                if !snap.meta.native_id.is_empty()
+                    && deletions
+                        .barrier(&snap.meta.instance_id, &snap.meta.native_id)
+                        .is_err()
+                {
+                    continue;
+                }
+                let config = existing_configs
+                    .get(&snap.meta.instance_id)
+                    .cloned()
+                    .unwrap_or_default();
+                let title = if snap.meta.title.is_empty() {
+                    "新会话".to_owned()
+                } else {
+                    snap.meta.title.clone()
+                };
+                if needs_interrupt_recovery {
+                    recovery_eager_ids.insert(sid.clone());
+                }
+                let recovered = Conversation {
+                    backend: antigravity_backend(),
+                    id: sid.clone(),
+                    native_id: snap.meta.native_id.clone(),
+                    project_id: Value::Null,
+                    cwd: String::new(),
+                    linux_cwd: String::new(),
+                    config,
+                    title,
+                    model: String::new(),
+                    effort: String::new(),
+                    permission_mode: Some("default".into()),
+                    permission_revision: 0,
+                    available_modes: vec![
+                        "default".into(),
+                        "accept-edits".into(),
+                        "auto".into(),
+                        "bypassPermissions".into(),
+                    ],
+                    created_at: if meta_created_at > 0 {
+                        meta_created_at
+                    } else {
+                        meta_updated_at
+                    },
+                    updated_at: meta_updated_at,
+                    pinned: false,
+                    unread: false,
+                    deleted: false,
+                    discovered: false,
+                    history_loaded: false,
+                    local_transcript_mtime_ms: 0,
+                    local_transcript_len: 0,
+                    local_projection_version: 0,
+                    observed_checkpoint_step: None,
+                    observed_usage_step: None,
+                    edit_history_head: format!("agy-head-{}", snap.meta.turn_count.max(0)),
+                    token_usage: Value::Null,
+                    goal: Value::Null,
+                    supports_native_goal: None,
+                    supports_native_fork: None,
+                    supports_native_fork_history: None,
+                    supports_native_side: None,
+                    forked_from: None,
+                    side: None,
+                    remote_queue: AntigravityQueue::default(),
+                    active_turn_id: None,
+                    passive_wakeup: PassiveWakeupState::default(),
+                    compaction: json!({ "state": "idle" }),
+                    compaction_model_restore: None,
+                    superseded_native_ids: Vec::new(),
+                    rewound_transcript_len: None,
+                    last_turn_outcome: derived_outcome.unwrap_or(Value::Null),
+                    turns: SharedTurns::default(),
+                };
+                saved.conversations.insert(sid, recovered);
+                metadata_changed = true;
+            }
+        }
+        (recovery_eager_ids, metadata_changed)
+    }
+
     /// 构造 Antigravity 引擎并挂载必填 `session_store`（ARCH-R02 阶段 C / ARCH-R12）：
     /// 重启期对活跃/排队 `eager` 会话优先从 SQLite WAL 还原最新轮次完成中断收尾，
     /// 仅当 SQLite 尚未入库时才惰性回退只读旧 `{id}.json`（绝不删除或截断既有用户旧文件；用户要求计划退役版本：v0.1.5）。
@@ -1116,13 +1286,16 @@ impl Antigravity {
         let mut saved: SavedStore = storage.load(crate::storage::Domain::Antigravity)?;
         let turns_dir = directory.join(TURNS_DIR);
         let deletions = crate::session_deletion::Store::new(directory, "antigravity")?;
+        let (recovery_eager_ids, mut metadata_changed) =
+            Self::reconcile_saved_from_session_store(&mut saved, &deletions, &session_store);
         let turn_cache = crate::turn_cache::BoundedTurnCache::with_configured_limit();
-        // ARCH-R02 阶段 C / MEM-001 M1：启动期仅对重启前活跃或含排队消息的极少数会话立即加载完成中断收尾；
+        // ARCH-R02 阶段 C / MEM-001 M1：启动期仅对重启前活跃、含排队消息或两库崩溃对账需中断收尾的极少数会话立即加载；
         // 其余已完结历史会话一律挂载轻量 `TurnSlot`（0 字节读盘、0 字节 JSON 解析），并可随 LRU 预算自由驱逐。
         for conversation in saved.conversations.values_mut() {
             conversation.remote_queue.recover();
             let eager = conversation.active_turn_id.is_some()
-                || !conversation.remote_queue.messages.is_empty();
+                || !conversation.remote_queue.messages.is_empty()
+                || recovery_eager_ids.contains(&conversation.id);
             let turn_file = turns_dir.join(format!("{}.json", conversation.id));
             if conversation.turns.is_empty() {
                 if eager {
@@ -1175,14 +1348,26 @@ impl Antigravity {
                         format!("agy-head-{}", conversation.turns.len());
                 }
                 // 对已加载会话同步补齐持久化末轮摘要索引，确保失败会话红三角与异常保护立即可用。
+                let mut keep_unmirrored = interrupted_outcome.is_some();
                 if let Some(loaded) = conversation.turns.loaded_arc() {
                     conversation.last_turn_outcome = encode_cached_outcome(
                         crate::service_history::latest_turn_outcome(&loaded, false),
                     );
+                    if interrupted_outcome.is_some() {
+                        metadata_changed = true;
+                        if session_store
+                            .commit_startup_normalized_turns_blocking(
+                                Self::build_session_store_meta(conversation),
+                                &loaded,
+                            )
+                            .is_ok()
+                        {
+                            let _ = conversation.turns.take_mirror_dirty();
+                            keep_unmirrored = false;
+                        }
+                    }
                 }
-                // 未发生重启中断改写的会话清掉未同步标记，允许立即按 LRU 预算驱逐；
-                // 发生了重启收尾改写的会话保留未同步脏标记（下一次落盘同步 SQLite，期间读路径直接命中最新内存态）。
-                if interrupted_outcome.is_none() {
+                if !keep_unmirrored {
                     let _ = conversation.turns.take_mirror_dirty();
                 }
                 conversation.turns.seed_into_slot(
@@ -1191,10 +1376,12 @@ impl Antigravity {
                     conversation.native_id.clone(),
                     &turn_cache,
                     &session_store,
-                    interrupted_outcome.is_some(),
+                    keep_unmirrored,
                 );
             }
-            conversation.active_turn_id = None;
+            if conversation.active_turn_id.take().is_some() {
+                metadata_changed = true;
+            }
             conversation.passive_wakeup.clear_active();
             conversation.compaction = json!({ "state": "idle" });
             // 用户确认方案 A（2026-12-01）：Antigravity 原生 /goal 仅在当轮执行期有效；服务重启时已中断该轮，
@@ -1222,6 +1409,10 @@ impl Antigravity {
                     conversation.remote_queue = queue::AntigravityQueue::default();
                 }
             }
+        }
+        if metadata_changed {
+            // 仅在崩溃窗口对账或启动中断收尾确实修正了元数据时，一次性将对齐后的元数据写回 `harness.db`。
+            let _ = storage.write(crate::storage::Domain::Antigravity, &saved);
         }
         let deferred_deletion_notify = Arc::new(tokio::sync::Notify::new());
         let acp_pool = acp_pool::AcpPool::new(deferred_deletion_notify.clone());

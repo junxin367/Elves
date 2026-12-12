@@ -460,3 +460,11 @@ export function createStore(initialState, options = {}) {
     getSubscriberCount
   });
 }
+
+// ARCH-R02：只读会话存储同步中（HTTP 503）统一错误码与服务端中文文案辅助。
+export const SESSION_STORE_SYNCING_ERROR_CODE = "sessionStoreSyncing";
+export const SESSION_STORE_SYNCING_DEFAULT_MESSAGE = "会话记录正在同步中，请稍后重试";
+/** @param {any} e */
+export const isSessionStoreSyncingError = e => Boolean(e && e.errorCode === SESSION_STORE_SYNCING_ERROR_CODE);
+/** @param {any} e */
+export const sessionStoreSyncingMessage = e => (typeof e?.message === "string" && e.message.trim() ? e.message.trim() : SESSION_STORE_SYNCING_DEFAULT_MESSAGE);

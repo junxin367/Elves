@@ -5,6 +5,7 @@
 import { recordDiagnostic } from "../../diagnostics.js";
 import { isMarkdownRendererReady, waitForMarkdownRenderer } from "../../markdown.js";
 import { getConnected, getPageLeaving, session } from "../../core/state.js";
+import { SESSION_STORE_SYNCING_ERROR_CODE, isSessionStoreSyncingError, sessionStoreSyncingMessage } from "../../core/store.js";
 import * as conversationApi from "../api.js";
 import { mergeBlockingRequestsRead, syncAsyncQuestionsInBlockingState } from "../approval-requests.js";
 import { blockingRequestState, replaceAsyncQuestions, replaceBlockingRequests } from "../approval-state.js";
@@ -1802,13 +1803,13 @@ export function createSessionDataController({
       state.historyAutoFailed = true;
       const initializedBefore = state.historyInitialized;
       if (!replacingDetached) {
-        const errMessage = paneMode === "main"
-          ? `最新消息加载失败：${error?.message || "读取会话历史失败"}`
-          : (error?.message || "读取会话历史失败");
+        const syncing = isSessionStoreSyncingError(error);
+        const errMessage = syncing ? sessionStoreSyncingMessage(error)
+          : (paneMode === "main" ? `最新消息加载失败：${error?.message || "读取会话历史失败"}` : (error?.message || "读取会话历史失败"));
         if (!initializedBefore || latestPage) {
-          dispatchLifecycle({ type: "HISTORY_FAILED", latestPage, message: errMessage });
+          dispatchLifecycle({ type: "HISTORY_FAILED", latestPage, message: errMessage, errorCode: syncing ? SESSION_STORE_SYNCING_ERROR_CODE : "" });
+          onRenderMessages?.(true);
         }
-        if (!initializedBefore || latestPage) onRenderMessages?.(true);
       }
       onHistoryReadFailed?.(threadId, error, { latestPage, itemsTurnId, initialized: initializedBefore });
       return { ok: false, reason: "read_failed", error };
@@ -2712,11 +2713,10 @@ export function createSessionDataController({
         totalTurns: applied.totalTurns
       };
     } catch (error) {
-      if (signal?.aborted || controller?.signal?.aborted || error?.name === "AbortError") {
-        return { ok: false, reason: "aborted" };
-      }
-      if (!isStillCurrent()) {
-        return { ok: false, reason: "aborted_or_stale" };
+      if (signal?.aborted || controller?.signal?.aborted || error?.name === "AbortError") return { ok: false, reason: "aborted" };
+      if (!isStillCurrent()) return { ok: false, reason: "aborted_or_stale" };
+      if (isSessionStoreSyncingError(error)) {
+        return { ok: false, reason: "session_store_syncing", errorCode: SESSION_STORE_SYNCING_ERROR_CODE, message: sessionStoreSyncingMessage(error), retryable: true, error };
       }
       return { ok: false, reason: "not_found_or_unavailable", error };
     } finally {

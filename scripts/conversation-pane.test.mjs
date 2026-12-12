@@ -2489,4 +2489,453 @@ test("[P2-3] 非主面板仅对明确终态/空闲状态触发轻量重读，且
   }
 });
 
+test("ARCH-R02: /api/read/history、/api/read/turnsAround、/api/read/hydrateOutput 返回 503 sessionStoreSyncing 时均展示服务端中文消息并可重试恢复", async () => {
+  const [apiMod, readerMod, modelMod, stateMod, liveStoreMod, toolOutputMod, historyViewMod, stateBlockMod, actionsMod] = await Promise.all([
+    import("../assets/harness/features/api.js"),
+    import("../assets/harness/features/conversation/session-reader.js"),
+    import("../assets/harness/features/conversation/session-model.js"),
+    import("../assets/harness/core/state.js"),
+    import("../assets/harness/features/conversation/live-store.js"),
+    import("../assets/harness/features/messages/tool-output.js"),
+    import("../assets/harness/features/conversation/history-view.js"),
+    import("../assets/harness/ui/state-block.js"),
+    import("../assets/harness/core/actions.js")
+  ]);
+
+  const prevDoc = globalThis.document;
+  const prevLocation = globalThis.location;
+  const prevHistory = globalThis.history;
+  const prevFetch = globalThis.fetch;
+  const prevSessionStorage = globalThis.sessionStorage;
+  const prevLocalStorage = globalThis.localStorage;
+  const prevSession = stateMod.session;
+  const prevConnected = stateMod.getConnected();
+
+  class SyncMiniEl {
+    constructor(tag, text = "") {
+      this.tagName = String(tag || "div").toUpperCase();
+      this.nodeType = 1;
+      this.className = "";
+      this.dataset = {};
+      this.style = {};
+      this.ownerDocument = globalThis.document;
+      this.attributes = new Map();
+      this.children = [];
+      this.hidden = false;
+      this.disabled = false;
+      this.open = false;
+      this.type = "";
+      this.title = "";
+      this.scrollTop = 0;
+      this.scrollHeight = 400;
+      this.clientHeight = 400;
+      this._text = text;
+      this.listeners = new Map();
+      this.parentElement = null;
+      this.classList = {
+        add: (...names) => {
+          const set = new Set(this.className.split(/\s+/).filter(Boolean));
+          for (const n of names) if (n) set.add(n);
+          this.className = [...set].join(" ");
+        },
+        remove: (...names) => {
+          const set = new Set(this.className.split(/\s+/).filter(Boolean));
+          for (const n of names) set.delete(n);
+          this.className = [...set].join(" ");
+        },
+        toggle: (n, force) => {
+          const set = new Set(this.className.split(/\s+/).filter(Boolean));
+          const next = force === undefined ? !set.has(n) : Boolean(force);
+          if (next) set.add(n); else set.delete(n);
+          this.className = [...set].join(" ");
+          return next;
+        },
+        contains: n => this.className.split(/\s+/).includes(n)
+      };
+    }
+    get textContent() {
+      if (this.children.length) return this.children.map(c => c.textContent).join("");
+      return this._text;
+    }
+    set textContent(v) {
+      this._text = String(v ?? "");
+      this.children = [];
+    }
+    get firstChild() { return this.children[0] || null; }
+    get lastChild() { return this.children[this.children.length - 1] || null; }
+    get nextSibling() {
+      if (!this.parentElement) return null;
+      const idx = this.parentElement.children.indexOf(this);
+      return idx >= 0 ? (this.parentElement.children[idx + 1] || null) : null;
+    }
+    setAttribute(k, v) { this.attributes.set(k, String(v)); }
+    getAttribute(k) { return this.attributes.get(k) ?? null; }
+    removeAttribute(k) { this.attributes.delete(k); }
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, []);
+      this.listeners.get(type).push(fn);
+    }
+    dispatchEvent(evt) {
+      const e = { type: evt?.type || "", target: this, preventDefault() {}, stopPropagation() {}, ...evt };
+      if (e.type === "click" && typeof this.onclick === "function") this.onclick(e);
+      for (const fn of (this.listeners.get(e.type) || [])) fn(e);
+      return true;
+    }
+    click() { this.dispatchEvent({ type: "click" }); }
+    insertBefore(node, ref) {
+      if (!node) return node;
+      if (node.parentElement) node.remove();
+      node.parentElement = this;
+      const idx = ref ? this.children.indexOf(ref) : -1;
+      if (idx >= 0) this.children.splice(idx, 0, node);
+      else this.children.push(node);
+      return node;
+    }
+    removeChild(node) {
+      const idx = this.children.indexOf(node);
+      if (idx >= 0) { this.children.splice(idx, 1); node.parentElement = null; }
+      return node;
+    }
+    contains(node) {
+      if (node === this) return true;
+      return this.children.some(c => c === node || (typeof c?.contains === "function" && c.contains(node)));
+    }
+    append(...nodes) {
+      for (const n of nodes) {
+        if (n == null || n === false) continue;
+        if (typeof n === "string") this.children.push({ nodeType: 3, textContent: n, children: [] });
+        else { n.parentElement = this; this.children.push(n); }
+      }
+    }
+    replaceChildren(...nodes) {
+      this.children = [];
+      this._text = "";
+      this.append(...nodes);
+    }
+    remove() {
+      if (this.parentElement) {
+        const idx = this.parentElement.children.indexOf(this);
+        if (idx >= 0) this.parentElement.children.splice(idx, 1);
+        this.parentElement = null;
+      }
+    }
+    querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+    querySelectorAll(sel) {
+      const clean = String(sel || "").replace(/^:scope\s*>\s*/, "");
+      if (clean.startsWith(".")) {
+        const cls = clean.slice(1).split("[")[0];
+        return this.findAll(el => el !== this && el.classList?.contains(cls));
+      }
+      if (clean === "button") return this.findAll(el => el !== this && el.tagName === "BUTTON");
+      return [];
+    }
+    findAll(pred, out = []) {
+      if (pred(this)) out.push(this);
+      for (const child of this.children) {
+        if (child && typeof child.findAll === "function") child.findAll(pred, out);
+      }
+      return out;
+    }
+  }
+
+  const makeStorage = () => {
+    const map = new Map();
+    return {
+      getItem: k => (map.has(String(k)) ? map.get(String(k)) : null),
+      setItem: (k, v) => map.set(String(k), String(v)),
+      removeItem: k => map.delete(String(k)),
+      clear: () => map.clear()
+    };
+  };
+  globalThis.sessionStorage = makeStorage();
+  globalThis.localStorage = makeStorage();
+  globalThis.document = {
+    hidden: false,
+    createElement: tag => new SyncMiniEl(tag),
+    createElementNS: (_ns, tag) => new SyncMiniEl(tag),
+    createTextNode: text => ({ nodeType: 3, textContent: String(text ?? ""), children: [] }),
+    createDocumentFragment: () => new SyncMiniEl("#fragment"),
+    getElementById: () => null,
+    querySelector: () => null,
+    querySelectorAll: () => []
+  };
+  globalThis.location = { ...(prevLocation || {}), origin: "http://127.0.0.1:45222", href: "http://127.0.0.1:45222/" };
+  globalThis.history = { state: null, replaceState() {}, pushState() {} };
+
+  const serverMsg = "会话记录正在同步中，请稍后重试";
+  const scope = JSON.stringify(["r02-sync-dev", 1]);
+  const threadId = "claude-r02-sync-test";
+  let historyFailCount = 1;
+  let aroundFailCount = 1;
+  let hydrateFailCount = 1;
+  let historyCalls = 0;
+  let aroundCalls = 0;
+  let hydrateCalls = 0;
+
+  const syncingResponse = () => new Response(JSON.stringify({
+    ok: false,
+    errorCode: "sessionStoreSyncing",
+    message: serverMsg
+  }), { status: 503, headers: { "content-type": "application/json" } });
+
+  globalThis.fetch = async (input) => {
+    const pathname = new URL(String(input), "http://127.0.0.1:45222").pathname;
+    if (pathname === "/api/read/history") {
+      historyCalls++;
+      if (historyFailCount > 0) {
+        historyFailCount--;
+        return syncingResponse();
+      }
+      return new Response(JSON.stringify({
+        data: [{ id: "t-hist-1", status: "completed", items: [{ id: "a-1", type: "agentMessage", status: "completed", text: "同步后恢复的正文" }] }],
+        nextCursor: null
+      }), { status: 200, headers: { "content-type": "application/json" } });
+    }
+    if (pathname === "/api/read/turnsAround") {
+      aroundCalls++;
+      if (aroundFailCount > 0) {
+        aroundFailCount--;
+        return syncingResponse();
+      }
+      return new Response(JSON.stringify({
+        ok: true,
+        threadId,
+        anchorTurnSeq: 2,
+        totalTurns: 5,
+        hasOlder: true,
+        hasNewer: true,
+        turns: [{ id: "t-around-2", turnSeq: 2, status: "completed", items: [{ id: "u-2", type: "userMessage", content: [{ type: "text", text: "锚点消息" }] }] }]
+      }), { status: 200, headers: { "content-type": "application/json" } });
+    }
+    if (pathname === "/api/read/hydrateOutput") {
+      hydrateCalls++;
+      if (hydrateFailCount > 0) {
+        hydrateFailCount--;
+        return syncingResponse();
+      }
+      return new Response(JSON.stringify({
+        ok: true,
+        threadId,
+        blobId: "blob-sync-1",
+        content: "完整工具输出正文（重试补水成功）"
+      }), { status: 200, headers: { "content-type": "application/json" } });
+    }
+    return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "content-type": "application/json" } });
+  };
+
+  try {
+    stateMod.setSession({ device: { id: "r02-sync-dev", createdAtMs: 1 }, capabilities: {} });
+    stateMod.setConnected(true);
+    actionsMod.registerActions({ renderItem: () => new SyncMiniEl("div", "item") });
+    const lc = modelMod.reduceSessionLifecycle(
+      modelMod.createSessionLifecycleState({ ephemeral: false }),
+      { type: "THREAD_LOADED", thread: { id: threadId, status: { type: "idle" } }, requestId: 1 }
+    ).state;
+    const paneState = {
+      threadId,
+      thread: { id: threadId, backend: "claude", status: { type: "idle" } },
+      turns: new Map(),
+      transcriptEvents: new Map(),
+      turnVersions: new Map(),
+      itemVersions: new Map(),
+      turnFieldVersions: new Map(),
+      partialItems: new Set(),
+      sessionPlan: null,
+      claudeOrder: null,
+      lifecycle: lc,
+      get historyInitialized() { return this.lifecycle.historyFetch.initialized; },
+      get historyError() { return this.lifecycle.historyFetch.error; },
+      get transcriptChecking() { return this.lifecycle.freshness === "stale"; },
+      get threadMissing() { return modelMod.isSessionMissing(this.lifecycle); },
+      get threadMissingChecking() { return modelMod.isSessionMissingChecking(this.lifecycle); },
+      historyLoading: false,
+      historyLoadingOlder: false,
+      historyLoadingTurnId: null,
+      historyLoadingVersion: -1,
+      historyAutoFailed: false,
+      latestHistoryReadFailed: false,
+      followMessages: true,
+      historyScrollTop: 0,
+      messageVersion: 1,
+      threadReadVersion: 1,
+      statusVersion: 0,
+      tokenUsageVersion: 0,
+      goalVersion: 0,
+      queueVersion: 0,
+      questionVersion: 0,
+      fastModeVersion: 0,
+      knownTurnCount: 0,
+      sideHistoryVersion: 0,
+      pendingRenderDirty: false
+    };
+
+    const controller = readerMod.createSessionDataController({
+      paneId: "main-r02-sync",
+      paneMode: "main",
+      fixedThreadId: threadId,
+      ownerScope: scope,
+      allowPoll: false,
+      recordDiagnostics: false,
+      state: paneState,
+      getMessagesEl: () => null,
+      isDisposed: () => false,
+      isVisible: () => true,
+      isScopeValid: () => true,
+      isActiveThread: () => false,
+      onSyncState: () => {},
+      onRenderMessages: () => {},
+      onScheduleMessages: () => {},
+      onStreamItemUpdate: () => {},
+      onSyncHistoryButtons: () => {},
+      onSyncTabState: () => {},
+      onSyncPresence: () => {},
+      onReleasePresence: () => {},
+      onSyncSubagentMetaBar: () => {},
+      onThreadLoaded: () => {},
+      onThreadReadError: () => false,
+      onUpdateComposer: () => {},
+      onUpdateContextUsage: () => {},
+      onRenderGoalStatus: () => {},
+      onRenderQueueArea: () => {},
+      onRequestsChanged: () => {},
+      onAsyncQuestionsChanged: () => {},
+      onScheduledMessagesChanged: () => {},
+      onMarkVisibleRead: () => {}
+    });
+
+    try {
+      // 1) /api/read/history 首次加载遇 503 sessionStoreSyncing → 保留服务端中文文案 + 提供空态重试按钮，点击重试后恢复
+      const firstHistory = await controller.loadHistory(false);
+      assert.equal(firstHistory.ok, false);
+      assert.equal(historyCalls, 1);
+      assert.equal(paneState.historyError, serverMsg, "/api/read/history 503 必须直接使用服务端中文消息");
+      assert.equal(paneState.lifecycle.historyFetch.errorCode, apiMod.SESSION_STORE_SYNCING_ERROR_CODE);
+
+      const errorBlock = stateBlockMod.createStateBlock({
+        kind: "error",
+        density: "default",
+        title: paneState.lifecycle.historyFetch.errorCode === apiMod.SESSION_STORE_SYNCING_ERROR_CODE ? "会话记录同步中" : "最新消息加载失败",
+        description: paneState.historyError,
+        actions: [{ label: "重试", variant: "secondary", onClick: () => void controller.loadHistory(false) }]
+      }).root;
+      assert.ok(errorBlock.textContent.includes(serverMsg));
+      const retryHistoryBtn = errorBlock.querySelector("button");
+      assert.ok(retryHistoryBtn && retryHistoryBtn.textContent.includes("重试"));
+      retryHistoryBtn.click();
+      await new Promise(resolve => setTimeout(resolve, 25));
+      assert.equal(historyCalls, 2, "点击空态重试按钮必须重新请求 /api/read/history");
+      assert.equal(paneState.historyError, "");
+      assert.ok(paneState.turns.has("t-hist-1"), "重试后应加载并恢复历史轮次");
+
+      // 1b) 已有消息时刷新 /api/read/history 遇 503 → 渲染带服务端中文消息的重试按钮，点击后恢复
+      historyFailCount = 1;
+      await controller.loadHistory(false);
+      assert.equal(paneState.historyError, serverMsg);
+      const messagesRoot = new SyncMiniEl("div");
+      const mockPane = {
+        mode: "main",
+        primaryMain: true,
+        visible: true,
+        root: messagesRoot,
+        threadId,
+        thread: paneState.thread,
+        turns: paneState.turns,
+        renderedItems: new Map(),
+        renderedTurns: new Map(),
+        renderedActivities: new Map(),
+        turnPlanNodes: new Map(),
+        followMessages: true,
+        olderCursor: null,
+        historyError: paneState.historyError,
+        historyErrorCode: paneState.lifecycle.historyFetch.errorCode,
+        historyInitialized: true,
+        sessionPlan: null,
+        backend: "claude",
+        windowController: null,
+        isActiveThread: () => false,
+        isReadOnly: () => false,
+        compactionLocked: () => false,
+        getSortedTurns: () => [...paneState.turns.values()],
+        loadHistory: older => controller.loadHistory(older)
+      };
+      historyViewMod.renderMessages(true, mockPane);
+      const loadedRetryBtn = messagesRoot.querySelector(".history-load");
+      assert.ok(loadedRetryBtn, "已有消息遇 503 时必须保留重试按钮");
+      assert.ok(loadedRetryBtn.textContent.includes(serverMsg), `重试按钮应含服务端中文消息，实得：${loadedRetryBtn.textContent}`);
+      loadedRetryBtn.click();
+      await new Promise(resolve => setTimeout(resolve, 25));
+      assert.equal(historyCalls, 4, "点击消息顶部重试按钮必须重发 /api/read/history");
+      assert.equal(paneState.historyError, "");
+
+      // 2) /api/read/turnsAround 遇 503 sessionStoreSyncing → 返回结构化同步中结果，重试后成功
+      const jumpFail = await controller.jumpToTurn({ turnSeq: 2, scroll: false });
+      assert.equal(aroundCalls, 1);
+      assert.equal(jumpFail.ok, false);
+      assert.equal(jumpFail.reason, "session_store_syncing");
+      assert.equal(jumpFail.errorCode, "sessionStoreSyncing");
+      assert.equal(jumpFail.message, serverMsg);
+      assert.equal(jumpFail.retryable, true);
+
+      const jumpOk = await controller.jumpToTurn({ turnSeq: 2, scroll: false });
+      assert.equal(aroundCalls, 2);
+      assert.equal(jumpOk.ok, true);
+      assert.equal(jumpOk.turnId, "t-around-2");
+
+      // 3) /api/read/hydrateOutput 遇 503 sessionStoreSyncing → tool-output 展示服务端中文文案并提供重试按钮，点击重试后成功补水
+      const details = new SyncMiniEl("details");
+      details.open = true;
+      const deferredItem = {
+        id: "cmd-sync-1",
+        type: "commandExecution",
+        status: "completed",
+        command: "cargo test",
+        aggregatedOutput: {
+          deferred: true,
+          blobId: "blob-sync-1",
+          byteLen: 128000,
+          preview: "预览片段..."
+        }
+      };
+      let hydratedText = "";
+      toolOutputMod.renderToolOutput(details, deferredItem, {
+        turnId: "t-hist-1",
+        onHydrate: async ({ blobId }) => {
+          const res = await apiMod.hydrateToolOutput(threadId, blobId);
+          hydratedText = res.content;
+          return res;
+        }
+      });
+      const hydrateBtn = details.querySelectorAll("button").find(btn => btn.textContent.includes("完整输出"));
+      assert.ok(hydrateBtn, "截断工具输出应渲染补水按钮");
+      hydrateBtn.click();
+      await new Promise(resolve => setTimeout(resolve, 25));
+
+      assert.equal(hydrateCalls, 1);
+      const errNode = details.querySelector(".tool-hydrate-error");
+      assert.ok(errNode, "503 补水失败应渲染错误提示元素");
+      assert.equal(errNode.textContent, serverMsg, "hydrateOutput 503 应原样展示服务端中文消息");
+      assert.equal(hydrateBtn.disabled, false, "503 后补水按钮必须可点击重试");
+      assert.equal(hydrateBtn.textContent, "重试加载完整输出");
+
+      hydrateBtn.click();
+      await new Promise(resolve => setTimeout(resolve, 25));
+      assert.equal(hydrateCalls, 2, "点击重试按钮必须再次请求 /api/read/hydrateOutput");
+      assert.equal(hydratedText, "完整工具输出正文（重试补水成功）");
+      assert.equal(details.querySelector(".tool-hydrate-error"), null, "重试成功后应清除错误提示");
+    } finally {
+      controller.dispose();
+    }
+  } finally {
+    liveStoreMod.clearLiveThreadStores(scope);
+    stateMod.setSession(prevSession);
+    stateMod.setConnected(prevConnected);
+    globalThis.document = prevDoc;
+    globalThis.location = prevLocation;
+    globalThis.history = prevHistory;
+    globalThis.fetch = prevFetch;
+    globalThis.sessionStorage = prevSessionStorage;
+    globalThis.localStorage = prevLocalStorage;
+  }
+});
+
 

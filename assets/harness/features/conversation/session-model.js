@@ -29,7 +29,7 @@ import { recordDiagnostic } from "../../diagnostics.js";
  * @property {boolean | null} ephemeral
  * @property {string} missingReason
  * @property {{ status: SessionFetchStatus, requestId: number, error: string }} threadFetch
- * @property {{ status: SessionFetchStatus, initialized: boolean, error: string }} historyFetch
+ * @property {{ status: SessionFetchStatus, initialized: boolean, error: string, errorCode?: string }} historyFetch
  * @property {SessionFreshness} freshness
  * @property {SessionLifecycleTraceEntry[]} trace
  */
@@ -45,6 +45,7 @@ import { recordDiagnostic } from "../../diagnostics.js";
  * @property {number} [requestId]
  * @property {boolean} [historySettled]
  * @property {string} [message]
+ * @property {string} [errorCode]
  * @property {boolean} [latestPage]
  * @property {SessionPaneMode | string} [mode]
  * @property {boolean | null} [threadEphemeral]
@@ -157,6 +158,7 @@ import { recordDiagnostic } from "../../diagnostics.js";
  * @typedef {Object} MissingThreadErrorLike
  * @property {number | string} [code]
  * @property {string} [message]
+ * @property {string} [errorCode]
  * @property {string} [reason]
  * @property {string} [readThreadId]
  * @property {string} [readThreadScope]
@@ -269,7 +271,7 @@ export function createSessionLifecycleState({ ephemeral = null } = {}) {
     ephemeral: typeof ephemeral === "boolean" ? ephemeral : null,
     missingReason: "",
     threadFetch: { status: "idle", requestId: 0, error: "" }, // "idle" | "loading" | "failed"
-    historyFetch: { status: "idle", initialized: false, error: "" },
+    historyFetch: { status: "idle", initialized: false, error: "", errorCode: "" },
     freshness: "unknown", // "unknown" | "fresh" | "stale"
     trace: []
   };
@@ -489,11 +491,7 @@ export function reduceSessionLifecycle(current, action) {
         availability: nextAvailability,
         ephemeral,
         missingReason: "",
-        historyFetch: {
-          status: "idle",
-          initialized: true,
-          error: action?.hasTurns === false ? "此侧边会话的历史暂时不可读取，请刷新重试。" : ""
-        },
+        historyFetch: { status: "idle", initialized: true, error: action?.hasTurns === false ? "此侧边会话的历史暂时不可读取，请刷新重试。" : "", errorCode: "" },
         freshness: action?.syncState === "live" ? "fresh" : "stale",
         trace: appendTrace(prev, type, nextAvailability)
       },
@@ -583,11 +581,7 @@ export function reduceSessionLifecycle(current, action) {
         ...prev,
         availability: nextAvailability,
         ephemeral,
-        historyFetch: {
-          status: "idle",
-          initialized: true,
-          error: action?.hasTurns === false ? "此侧边会话的历史暂时不可读取，请刷新重试。" : ""
-        },
+        historyFetch: { status: "idle", initialized: true, error: action?.hasTurns === false ? "此侧边会话的历史暂时不可读取，请刷新重试。" : "", errorCode: "" },
         freshness: action?.latestPage ? "fresh" : prev.freshness,
         trace: appendTrace(prev, type, nextAvailability)
       },
@@ -598,10 +592,11 @@ export function reduceSessionLifecycle(current, action) {
   if (type === "HISTORY_FAILED") {
     if (!canSessionReadHistory(prev)) return { state: prev, effects: [] };
     const message = typeof action?.message === "string" ? action.message : "读取会话历史失败";
+    const errorCode = typeof action?.errorCode === "string" ? action.errorCode : "";
     return {
       state: {
         ...prev,
-        historyFetch: { status: "failed", initialized: prev.historyFetch.initialized, error: message },
+        historyFetch: { status: "failed", initialized: prev.historyFetch.initialized, error: message, errorCode },
         trace: appendTrace(prev, type, prev.availability, message)
       },
       effects: []
@@ -613,11 +608,7 @@ export function reduceSessionLifecycle(current, action) {
     return {
       state: {
         ...prev,
-        historyFetch: {
-          status: "loading",
-          initialized: prev.historyFetch.initialized,
-          error: action?.latestPage ? "" : prev.historyFetch.error
-        }
+        historyFetch: { status: "loading", initialized: prev.historyFetch.initialized, error: action?.latestPage ? "" : prev.historyFetch.error, errorCode: action?.latestPage ? "" : (prev.historyFetch.errorCode || "") }
       },
       effects: []
     };
@@ -632,7 +623,7 @@ export function reduceSessionLifecycle(current, action) {
         availability: "missing",
         missingReason: message,
         threadFetch: { status: "idle", requestId: prev.threadFetch.requestId, error: "" },
-        historyFetch: { status: "idle", initialized: false, error: "" },
+        historyFetch: { status: "idle", initialized: false, error: "", errorCode: "" },
         freshness: "unknown",
         trace: appendTrace(prev, type, "missing", message)
       },
@@ -656,11 +647,7 @@ export function reduceSessionLifecycle(current, action) {
         ephemeral: true,
         missingReason: "",
         threadFetch: { status: "idle", requestId: prev.threadFetch.requestId, error: "" },
-        historyFetch: {
-          status: "idle",
-          initialized: true,
-          error: action?.hasTurns === false ? "此侧边会话的历史暂时不可读取，请刷新重试。" : ""
-        },
+        historyFetch: { status: "idle", initialized: true, error: action?.hasTurns === false ? "此侧边会话的历史暂时不可读取，请刷新重试。" : "", errorCode: "" },
         freshness: "fresh",
         trace: appendTrace(prev, type, "expired")
       },
@@ -694,11 +681,7 @@ export function reduceSessionLifecycle(current, action) {
         ephemeral: true,
         missingReason: "",
         threadFetch: { status: "idle", requestId: prev.threadFetch.requestId, error: "" },
-        historyFetch: {
-          status: "idle",
-          initialized: prev.historyFetch.initialized || true,
-          error: action?.hasTurns === false ? "此侧边会话的历史暂时不可读取，请刷新重试。" : ""
-        },
+        historyFetch: { status: "idle", initialized: prev.historyFetch.initialized || true, error: action?.hasTurns === false ? "此侧边会话的历史暂时不可读取，请刷新重试。" : "", errorCode: "" },
         freshness: "fresh",
         trace: appendTrace(prev, type, "idle_released")
       },

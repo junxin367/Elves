@@ -1584,3 +1584,95 @@ fn r05_phase_b_splits_internal_meta_column_and_migrates_legacy_db_schema() {
         .expect("应存在新会话");
     assert_eq!(hydrated, vec![rich_turn]);
 }
+
+#[test]
+fn list_backend_session_recovery_snapshots_returns_latest_turn_per_backend_session() {
+    let store = SessionStore::open_in_memory().expect("打开内存库失败");
+    let claude_a = SessionMeta::new(
+        "claude-11111111-1111-4111-8111-111111111111",
+        "claude",
+        "claude:local",
+        "native-cl-a",
+        "Claude 恢复会话 A",
+        1_700_000_000_000,
+        1_700_000_050_000,
+    );
+    let claude_empty = SessionMeta::new(
+        "claude-22222222-2222-4222-8222-222222222222",
+        "claude",
+        "claude:local",
+        "native-cl-empty",
+        "空轮次会话",
+        1_700_000_001_000,
+        1_700_000_002_000,
+    );
+    let agy_a = SessionMeta::new(
+        "antigravity-snap-1",
+        "antigravity",
+        "antigravity:local",
+        "native-agy-a",
+        "AGY 恢复会话 A",
+        1_700_000_003_000,
+        1_700_000_060_000,
+    );
+
+    store.upsert_session_meta(&claude_a).unwrap();
+    store
+        .upsert_turn(
+            &claude_a.session_id,
+            0,
+            &json!({ "id": "t-0", "status": "completed", "items": [] }),
+            1_700_000_010_000,
+        )
+        .unwrap();
+    store
+        .upsert_turn(
+            &claude_a.session_id,
+            1,
+            &json!({
+                "id": "t-1",
+                "status": "failed",
+                "error": { "message": "upstream 500" },
+                "items": []
+            }),
+            1_700_000_050_000,
+        )
+        .unwrap();
+    store.upsert_session_meta(&claude_empty).unwrap();
+
+    store.upsert_session_meta(&agy_a).unwrap();
+    store
+        .upsert_turn(
+            &agy_a.session_id,
+            0,
+            &json!({ "id": "agy-t-0", "status": "inProgress", "items": [] }),
+            1_700_000_060_000,
+        )
+        .unwrap();
+
+    let claude_snaps =
+        crate::list_backend_session_recovery_snapshots(store.connection(), "claude").unwrap();
+    assert_eq!(claude_snaps.len(), 2);
+    assert_eq!(claude_snaps[0].meta.session_id, claude_a.session_id);
+    assert_eq!(claude_snaps[0].meta.updated_at_ms, 1_700_000_050_000);
+    assert_eq!(claude_snaps[0].last_turn_id.as_deref(), Some("t-1"));
+    assert_eq!(claude_snaps[0].last_turn_status.as_deref(), Some("failed"));
+    let latest_turn = claude_snaps[0]
+        .last_turn
+        .as_ref()
+        .expect("应返回最新轮次快照")
+        .as_internal_turn();
+    assert_eq!(latest_turn["id"], json!("t-1"));
+    assert_eq!(latest_turn["status"], json!("failed"));
+
+    assert_eq!(claude_snaps[1].meta.session_id, claude_empty.session_id);
+    assert!(claude_snaps[1].last_turn.is_none());
+    assert!(claude_snaps[1].last_turn_status.is_none());
+
+    let agy_snaps =
+        crate::list_backend_session_recovery_snapshots(store.connection(), "antigravity").unwrap();
+    assert_eq!(agy_snaps.len(), 1);
+    assert_eq!(agy_snaps[0].meta.session_id, agy_a.session_id);
+    assert_eq!(agy_snaps[0].last_turn_id.as_deref(), Some("agy-t-0"));
+    assert_eq!(agy_snaps[0].last_turn_status.as_deref(), Some("inProgress"));
+}

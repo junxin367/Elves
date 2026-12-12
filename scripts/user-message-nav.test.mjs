@@ -2253,3 +2253,178 @@ test("回归 [ARCH-004 R1 / 项 7a & 7b]：拖扫命中已加载但虚拟卸载�
     nav.dispose();
   });
 });
+
+// ---------------------------------------------------------------------------
+// 13. ARCH-R02 复核补充：503 sessionStoreSyncing 提示与重试 + 导航失败禁显内部原因码
+// ---------------------------------------------------------------------------
+
+test("ARCH-R02: /api/read/turnIndex 返回 503 sessionStoreSyncing 时展示服务端中文消息并提供重试按钮，点击重试后恢复目录", async () => {
+  await runWithNavModule(async (mod, { doc }) => {
+    const hostEl = createMiniElement("section", doc, "conversation");
+    const messagesEl = createMiniElement("div", doc, "messages");
+    messagesEl.clientHeight = 500;
+    hostEl.append(messagesEl);
+    doc.body.append(hostEl);
+
+    const serverMsg = "会话记录正在同步中，请稍后重试";
+    const notices = [];
+    let fetchAttempt = 0;
+    const remoteEntries = Array.from({ length: 5 }, (_, i) => ({
+      turnId: `t-sync-${i}`,
+      turnSeq: i,
+      userPreview: `远端同步问题 #${i}`,
+      replyPreview: `远端回复 #${i}`
+    }));
+
+    const nav = mod.createUserMessageNav({
+      hostEl,
+      messagesEl,
+      getThreadId: () => "thread-r02-index-sync",
+      getOwnerScope: () => "local",
+      getTurns: () => [],
+      getLeftGutterPx: () => 80,
+      isDesktopMain: () => true,
+      notice: (msg, err) => notices.push({ msg, err }),
+      readTurnIndex: async () => {
+        fetchAttempt++;
+        if (fetchAttempt === 1) {
+          throw Object.assign(new Error(serverMsg), { code: 503, errorCode: "sessionStoreSyncing" });
+        }
+        return { ok: true, entries: remoteEntries };
+      }
+    });
+
+    nav.mount();
+    nav.refresh({ immediate: true });
+    await sleep(15);
+
+    const st1 = nav.getState();
+    assert.equal(fetchAttempt, 1);
+    assert.equal(st1.visible, true, "turnIndex 同步中时应展示重试提示区");
+    assert.equal(st1.turnIndexSyncError, serverMsg);
+    assert.equal(st1.syncNoticeEl.hidden, false);
+    assert.ok(st1.syncNoticeEl.textContent.includes(serverMsg), "应直接展示服务端中文消息");
+    assert.ok(notices.some(item => item.msg === serverMsg && item.err === true), "应通过 notice 弹出服务端中文提示");
+    assert.equal(st1.syncRetryBtn.disabled, false);
+
+    // 点击“重试”按钮重新请求 /api/read/turnIndex 并恢复完整目录
+    st1.syncRetryBtn.dispatchEvent({ type: "click" });
+    await sleep(15);
+
+    const st2 = nav.getState();
+    assert.equal(fetchAttempt, 2, "点击重试按钮必须再次请求 /api/read/turnIndex");
+    assert.equal(st2.turnIndexSyncError, "");
+    assert.equal(st2.syncNoticeEl.hidden, true, "重试成功后应隐藏同步提示");
+    assert.equal(st2.entryCount, 5, "重试成功后应渲染全部 5 条远端目录项");
+    nav.dispose();
+  });
+});
+
+test("ARCH-R02: /api/read/turnsAround 503 同步中支持预览卡重试恢复，且导航失败绝不显示 not_found_or_unavailable 等内部原因码", async () => {
+  await runWithNavModule(async (mod, { doc }) => {
+    const hostEl = createMiniElement("section", doc, "conversation");
+    const messagesEl = createMiniElement("div", doc, "messages");
+    messagesEl.clientHeight = 500;
+    hostEl.append(messagesEl);
+    doc.body.append(hostEl);
+
+    const serverMsg = "会话记录正在同步中，请稍后重试";
+    const remoteEntries = Array.from({ length: 5 }, (_, i) => ({
+      turnId: `t-jump-${i}`,
+      turnSeq: i,
+      userPreview: `远端问题 #${i}`,
+      replyPreview: `远端回复 #${i}`
+    }));
+    const localTurns = [
+      makeTurn(3, { id: "t-jump-3", turnSeq: 3 }),
+      makeTurn(4, { id: "t-jump-4", turnSeq: 4 })
+    ];
+    const nodeMap = attachRenderedTurnNodes(doc, messagesEl, localTurns, { spacingPx: 220, contentLeft: 80 });
+
+    const notices = [];
+    let jumpMode = "not_found";
+    let jumpCalls = 0;
+
+    const nav = mod.createUserMessageNav({
+      hostEl,
+      messagesEl,
+      getThreadId: () => "thread-r02-jump-sync",
+      getOwnerScope: () => "local",
+      getTurns: () => localTurns,
+      getTurnNode: id => nodeMap.get(id) || null,
+      readTurnIndex: async () => ({ ok: true, entries: remoteEntries }),
+      notice: (msg, err) => notices.push({ msg, err }),
+      jumpToTurn: async req => {
+        jumpCalls++;
+        if (jumpMode === "not_found") {
+          return { ok: false, reason: "not_found_or_unavailable" };
+        }
+        if (jumpMode === "syncing") {
+          return {
+            ok: false,
+            reason: "session_store_syncing",
+            errorCode: "sessionStoreSyncing",
+            message: serverMsg,
+            retryable: true
+          };
+        }
+        const loadedTurn = makeTurn(0, { id: req.turnId || "t-jump-0", turnSeq: 0 });
+        localTurns.unshift(loadedTurn);
+        const added = attachRenderedTurnNodes(doc, messagesEl, [loadedTurn], { spacingPx: 220, contentLeft: 80 });
+        for (const [k, v] of added) nodeMap.set(k, v);
+        return { ok: true, turnId: loadedTurn.id, turnSeq: 0, node: nodeMap.get(loadedTurn.id) };
+      },
+      getLeftGutterPx: () => 80,
+      isDesktopMain: () => true
+    });
+
+    nav.mount();
+    nav.refresh({ immediate: true });
+    await sleep(15);
+
+    const railEl = nav.getState().railEl;
+    const ticks = railEl.querySelectorAll(".user-msg-nav-tick");
+    assert.equal(ticks.length, 5);
+
+    // 1) 触发预览卡打开并点击未加载项（jumpToTurn 返回 { ok: false, reason: "not_found_or_unavailable" }）
+    railEl.dispatchEvent({ type: "focusin", target: ticks[0] });
+    railEl.dispatchEvent({ type: "click", target: ticks[0] });
+    await sleep(15);
+
+    const stNotFound = nav.getState();
+    assert.equal(jumpCalls, 1);
+    const notFoundReply = stNotFound.previewEl.querySelector(".user-msg-nav-preview-reply").textContent;
+    assert.ok(notFoundReply.length > 0 && /[\u4e00-\u9fff]/.test(notFoundReply), `失败提示应为可读中文，实得：${notFoundReply}`);
+    assert.ok(!notFoundReply.includes("not_found_or_unavailable"), "预览卡错误提示绝不得包含内部原因码 not_found_or_unavailable");
+    assert.ok(notices.every(n => !String(n.msg).includes("not_found_or_unavailable")), "Toast 提示绝不得包含内部原因码 not_found_or_unavailable");
+    assert.equal(stNotFound.previewRetryBtn.hidden, false, "跳转失败后预览卡应显示重试按钮");
+
+    // 2) 校验 formatNavJumpFailureMessage 对其余内部原因码一律转译为中文
+    for (const rawCode of ["not_found_or_unavailable", "aborted_or_stale", "disposed_or_unbound", "read_failed"]) {
+      const text = mod.formatNavJumpFailureMessage({ ok: false, reason: rawCode });
+      assert.ok(!text.includes(rawCode), `formatNavJumpFailureMessage 不得原样输出 ${rawCode}，实得：${text}`);
+      assert.ok(/[\u4e00-\u9fff]/.test(text), `formatNavJumpFailureMessage 应输出中文，实得：${text}`);
+    }
+
+    // 3) 切换为 503 sessionStoreSyncing 并点击预览卡“重试”按钮 → 展示服务端中文文案且继续提供重试
+    jumpMode = "syncing";
+    stNotFound.previewRetryBtn.dispatchEvent({ type: "click" });
+    await sleep(15);
+
+    assert.equal(jumpCalls, 2);
+    const syncingReply = nav.getState().previewEl.querySelector(".user-msg-nav-preview-reply").textContent;
+    assert.equal(syncingReply, serverMsg, "turnsAround 503 时预览卡必须展示服务端中文消息");
+    assert.equal(notices[notices.length - 1]?.msg, serverMsg, "turnsAround 503 时 Toast 必须展示服务端中文消息");
+    assert.equal(nav.getState().previewRetryBtn.hidden, false, "503 同步中时预览卡必须保留可点击重试按钮");
+
+    // 4) 恢复服务端成功响应，再次点击预览卡“重试”按钮 → 成功加载定位并隐藏重试按钮
+    jumpMode = "ok";
+    nav.getState().previewRetryBtn.dispatchEvent({ type: "click" });
+    await sleep(15);
+
+    assert.equal(jumpCalls, 3, "再次点击预览卡重试按钮必须重新调用 jumpToTurn");
+    assert.equal(nav.getState().previewRetryBtn.hidden, true, "重试定位成功后应隐藏重试按钮");
+    assert.equal(nav.getState().currentEntryIndex, 0, "定位成功后当前阅读索引应落在目标消息 #0");
+    nav.dispose();
+  });
+});

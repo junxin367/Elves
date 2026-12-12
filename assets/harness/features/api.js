@@ -13,13 +13,7 @@ import { threadActionReadOnly } from "./session/capabilities.js";
 import { currentChannelMeasurements, markMessageChannelUnavailable } from "./session/connection-state.js";
 import { threadDeleted, threadDeletionLocked } from "./sidebar/deletion-state.js";
 
-const THREAD_READ_ERROR_PATHS = new Set([
-  "/api/read/thread",
-  "/api/read/history",
-  "/api/read/turnIndex",
-  "/api/read/turnsAround",
-  "/api/read/hydrateOutput",
-]);
+const THREAD_READ_ERROR_PATHS = new Set(["/api/read/thread", "/api/read/history", "/api/read/turnIndex", "/api/read/turnsAround", "/api/read/hydrateOutput"]);
 
 export function operationErrorState(error) {
   // 用户要求明确失败不再出现回执确认。原生明确未知优先，HTTP 状态码不能覆盖已派发的证据。
@@ -74,30 +68,13 @@ export async function api(path, body, id, signal, { resourcePriority = "foregrou
     const effectiveSignal = controller?.signal || signal;
     const readAction = !id && body !== undefined && path.startsWith("/api/read/") ? path.slice("/api/read/".length) : null;
     const isReadOnlySettingsQuery = [
-      "/api/settings/permissions",
-      "/api/settings/instructions",
-      "/api/settings/claude-recap",
-      "/api/settings/instance",
-      "/api/settings/instance-api",
+      "/api/settings/permissions", "/api/settings/instructions", "/api/settings/claude-recap", "/api/settings/instance", "/api/settings/instance-api"
     ].includes(path) && body && typeof body === "object" && !Array.isArray(body)
-      && Object.keys(body).every(key =>
-        key === "instanceId" || key === "section" || key === "backend" || key === "scope"
-        || key === "forceReload" || (key === "operation" && body.operation === "read")
-      );
-    const isReadOnlyMcpQuery = path === "/api/settings/mcp"
-      && body && typeof body === "object" && !Array.isArray(body)
-      && (body.action === "read" || body.action === "preview");
-    const isReadOnlySkillsQuery = path === "/api/settings/skills"
-      && body && typeof body === "object" && !Array.isArray(body)
-      && (body.action === "read" || body.action === "detail");
-    isMutatingRequest = body !== undefined
-      && !path.startsWith("/api/read/")
-      && !isReadOnlySettingsQuery
-      && !isReadOnlyMcpQuery
-      && !isReadOnlySkillsQuery
-      && !workspaceReadEndpoint
-      && !["/api/diagnostics", "/api/desktop/remote-access/status", "/api/desktop/remote-access/credentials"].includes(path)
-      && !(path === "/api/settings/environments" && body?.force !== true);
+      && Object.keys(body).every(k => k === "instanceId" || k === "section" || k === "backend" || k === "scope" || k === "forceReload" || (k === "operation" && body.operation === "read"));
+    const isReadOnlyMcpQuery = path === "/api/settings/mcp" && body && typeof body === "object" && !Array.isArray(body) && (body.action === "read" || body.action === "preview");
+    const isReadOnlySkillsQuery = path === "/api/settings/skills" && body && typeof body === "object" && !Array.isArray(body) && (body.action === "read" || body.action === "detail");
+    isMutatingRequest = body !== undefined && !path.startsWith("/api/read/") && !isReadOnlySettingsQuery && !isReadOnlyMcpQuery && !isReadOnlySkillsQuery && !workspaceReadEndpoint
+      && !["/api/diagnostics", "/api/desktop/remote-access/status", "/api/desktop/remote-access/credentials"].includes(path) && !(path === "/api/settings/environments" && body?.force !== true);
     if (isMutatingRequest) bumpReadMutationEpoch();
     const mutationEpoch = getReadMutationEpoch();
     const dedupeKey = readAction && readAction !== "sidePresence"
@@ -105,38 +82,27 @@ export async function api(path, body, id, signal, { resourcePriority = "foregrou
     const wsReadAction = (() => {
       if (id) return null;
       if (readAction && readAction !== "harnessDiagnostics") return readAction;
-      if (body !== undefined && workspaceReadEndpoint) {
-        return workspaceReadEndpoint.wsAction;
-      }
-      if (body === undefined && ["/api/settings/shared", "/api/settings/conversation-naming", "/api/settings/prompt-optimization"].includes(path)) {
-        return path.slice("/api/".length);
-      }
-      if (body !== undefined && path === "/api/settings/environments") {
-        return "settings/environments";
-      }
-      if (isReadOnlySettingsQuery) {
-        return path.slice("/api/".length);
-      }
+      if (body !== undefined && workspaceReadEndpoint) return workspaceReadEndpoint.wsAction;
+      if (body === undefined && ["/api/settings/shared", "/api/settings/conversation-naming", "/api/settings/prompt-optimization"].includes(path)) return path.slice("/api/".length);
+      if (body !== undefined && path === "/api/settings/environments") return "settings/environments";
+      if (isReadOnlySettingsQuery) return path.slice("/api/".length);
       return null;
     })();
     const wsReadEligible = Boolean(wsReadAction);
     const priority = classifyApiPriority(path, { resourcePriority });
-    const buildRemoteError = (status, payloadResult, contentType = "application/json") => Object.assign(
-      new Error(typeof payloadResult?.message === "string" && payloadResult.message || `HTTP ${status}`), {
+    const buildRemoteError = (status, p, ct = "application/json") => Object.assign(
+      new Error(typeof p?.message === "string" && p.message || `HTTP ${status}`), {
         code: status,
         ...(THREAD_READ_ERROR_PATHS.has(path) && typeof body?.threadId === "string"
-          ? { readThreadId: body.threadId,
-            readThreadScope: typeof deviceId === "string" ? JSON.stringify([deviceId, deviceCreatedAtMs]) : null } : {}),
-        remoteApplicationError: payloadResult?.ok === false && typeof payloadResult.message === "string"
-          && /(?:^|\/|\+)json(?:\s*;|$)/i.test(contentType || ""),
-        ...(path.startsWith("/api/action/") && payloadResult?.notSent === true && payloadResult?.outcomeUnknown !== true
-          ? { notSubmitted: true } : {}),
-        ...(typeof payloadResult?.errorCode === "string" ? { errorCode: payloadResult.errorCode } : {}),
-        ...(typeof payloadResult?.onboardingCommand === "string" ? { onboardingCommand: payloadResult.onboardingCommand } : {}),
-        ...(typeof payloadResult?.instanceLabel === "string" ? { instanceLabel: payloadResult.instanceLabel } : {}),
-        ...(typeof payloadResult?.conflictInstanceId === "string" ? { conflictInstanceId: payloadResult.conflictInstanceId } : {}),
-        ...(payloadResult?.backendAuthRequired === true ? { backendAuthRequired: true } : {}),
-        ...(payloadResult?.outcomeUnknown === true ? { outcomeUnknown: true } : {})
+          ? { readThreadId: body.threadId, readThreadScope: typeof deviceId === "string" ? JSON.stringify([deviceId, deviceCreatedAtMs]) : null } : {}),
+        remoteApplicationError: p?.ok === false && typeof p.message === "string" && /(?:^|\/|\+)json(?:\s*;|$)/i.test(ct || ""),
+        ...(path.startsWith("/api/action/") && p?.notSent === true && p?.outcomeUnknown !== true ? { notSubmitted: true } : {}),
+        ...(typeof p?.errorCode === "string" ? { errorCode: p.errorCode } : {}),
+        ...(typeof p?.onboardingCommand === "string" ? { onboardingCommand: p.onboardingCommand } : {}),
+        ...(typeof p?.instanceLabel === "string" ? { instanceLabel: p.instanceLabel } : {}),
+        ...(typeof p?.conflictInstanceId === "string" ? { conflictInstanceId: p.conflictInstanceId } : {}),
+        ...(p?.backendAuthRequired === true ? { backendAuthRequired: true } : {}),
+        ...(p?.outcomeUnknown === true ? { outcomeUnknown: true } : {})
       }
     );
     const executeTransport = async (transportSignal, acquireHttpSlot) => {
@@ -218,23 +184,12 @@ export async function api(path, body, id, signal, { resourcePriority = "foregrou
         releaseSlot?.();
       }
     };
-    const result = await runScheduledRequest({
-        priority,
-        dedupeKey,
-        signal: effectiveSignal,
-        callerSignal: signal,
-        isSidePanel,
-        run: executeTransport,
-      });
-    if ((isMutatingRequest || (path.startsWith("/api/receipts/") && result?.state && result.state !== "pending"))) {
-      bumpReadMutationEpoch();
-    }
+    const result = await runScheduledRequest({ priority, dedupeKey, signal: effectiveSignal, callerSignal: signal, isSidePanel, run: executeTransport });
+    if (isMutatingRequest || (path.startsWith("/api/receipts/") && result?.state && result.state !== "pending")) bumpReadMutationEpoch();
     if (path === "/api/session" && result?.device?.id) {
       activateRemoteChannels(result.device.id);
       // 冷启动会建立新的事件基线，尚未完成的采集请求由原有状态轮询补达。
-      if (result.diagnosticsRequest) setTimeout(() => {
-        if (session?.device.id === result.device.id) receiveDiagnosticRequest(result.diagnosticsRequest);
-      }, 0);
+      if (result.diagnosticsRequest) setTimeout(() => { if (session?.device.id === result.device.id) receiveDiagnosticRequest(result.diagnosticsRequest); }, 0);
     }
     return result;
   } catch (error) {
@@ -273,65 +228,30 @@ export function promoteReadPriority(request, resourcePriority) {
   }
 }
 
-/**
- * 读取指定会话的轻量化轮次目录索引（走统一 Read-Over-WS + HTTP 回退与 P0 交互读优先级）。
- *
- * @param {string} threadId
- * @param {{ signal?: AbortSignal | null, resourcePriority?: string, isSidePanel?: boolean }} [opts]
- * @returns {Promise<{ ok: boolean, threadId: string, entries: unknown[] }>}
- */
-export function readTurnIndex(threadId, opts = {}) {
-  const normalizedThreadId = typeof threadId === "string" ? threadId.trim() : "";
-  if (!normalizedThreadId) {
-    return Promise.reject(Object.assign(new Error("会话 ID 无效"), { code: 400, notSubmitted: true }));
-  }
-  const { signal = null, ...apiOpts } = opts && typeof opts === "object" ? opts : {};
-  return api("/api/read/turnIndex", { threadId: normalizedThreadId }, null, signal, apiOpts);
-}
+export { SESSION_STORE_SYNCING_ERROR_CODE, SESSION_STORE_SYNCING_DEFAULT_MESSAGE, isSessionStoreSyncingError, sessionStoreSyncingMessage } from "../core/store.js";
 
-/**
- * 按 `turnSeq` 或 `turnId` 双向窗口定位轻量轮次（供虚拟列表锚点跳定位与分离窗口翻页）。
- *
- * @param {string} threadId
- * @param {{ turnSeq?: number, turnId?: string, before?: number, after?: number }} [params]
- * @param {{ signal?: AbortSignal | null, resourcePriority?: string, isSidePanel?: boolean }} [opts]
- * @returns {Promise<{ ok: boolean, threadId: string, anchorTurnSeq: number | null, turns: unknown[], hasOlder: boolean, hasNewer: boolean, totalTurns: number }>}
- */
+export function readTurnIndex(threadId, opts = {}) {
+  const id = typeof threadId === "string" ? threadId.trim() : "";
+  if (!id) return Promise.reject(Object.assign(new Error("会话 ID 无效"), { code: 400, notSubmitted: true }));
+  const { signal = null, ...apiOpts } = opts && typeof opts === "object" ? opts : {};
+  return api("/api/read/turnIndex", { threadId: id }, null, signal, apiOpts);
+}
 export function readTurnsAround(threadId, params = {}, opts = {}) {
-  const normalizedThreadId = typeof threadId === "string" ? threadId.trim() : "";
-  if (!normalizedThreadId) {
-    return Promise.reject(Object.assign(new Error("会话 ID 无效"), { code: 400, notSubmitted: true }));
-  }
-  const input = params && typeof params === "object" ? params : {};
-  const body = { threadId: normalizedThreadId };
-  if (Number.isInteger(input.turnSeq) && input.turnSeq >= 0) body.turnSeq = input.turnSeq;
-  if (typeof input.turnId === "string" && input.turnId.trim()) body.turnId = input.turnId.trim();
-  if (body.turnSeq === undefined && body.turnId === undefined) {
-    return Promise.reject(Object.assign(new Error("turnsAround 必须提供 turnSeq 或 turnId"), { code: 400, notSubmitted: true }));
-  }
-  if (Number.isInteger(input.before) && input.before >= 0) body.before = input.before;
-  if (Number.isInteger(input.after) && input.after >= 0) body.after = input.after;
+  const id = typeof threadId === "string" ? threadId.trim() : "";
+  if (!id) return Promise.reject(Object.assign(new Error("会话 ID 无效"), { code: 400, notSubmitted: true }));
+  const p = params && typeof params === "object" ? params : {}, body = { threadId: id };
+  if (Number.isInteger(p.turnSeq) && p.turnSeq >= 0) body.turnSeq = p.turnSeq;
+  if (typeof p.turnId === "string" && p.turnId.trim()) body.turnId = p.turnId.trim();
+  if (body.turnSeq === undefined && body.turnId === undefined) return Promise.reject(Object.assign(new Error("turnsAround 必须提供 turnSeq 或 turnId"), { code: 400, notSubmitted: true }));
+  if (Number.isInteger(p.before) && p.before >= 0) body.before = p.before;
+  if (Number.isInteger(p.after) && p.after >= 0) body.after = p.after;
   const { signal = null, ...apiOpts } = opts && typeof opts === "object" ? opts : {};
   return api("/api/read/turnsAround", body, null, signal, apiOpts);
 }
-
-/**
- * 按 `(threadId, blobId)` 按需解压拉取被 `deferOutput` 拆离的完整工具输出正文。
- *
- * @param {string} threadId
- * @param {string} blobId
- * @param {{ signal?: AbortSignal | null, resourcePriority?: string, isSidePanel?: boolean }} [opts]
- * @returns {Promise<{ ok: boolean, threadId: string, blobId: string, content: string }>}
- */
 export function hydrateToolOutput(threadId, blobId, opts = {}) {
-  const normalizedThreadId = typeof threadId === "string" ? threadId.trim() : "";
-  const normalizedBlobId = typeof blobId === "string" ? blobId.trim() : "";
-  if (!normalizedThreadId) {
-    return Promise.reject(Object.assign(new Error("会话 ID 无效"), { code: 400, notSubmitted: true }));
-  }
-  if (!normalizedBlobId) {
-    return Promise.reject(Object.assign(new Error("blobId 参数无效"), { code: 400, notSubmitted: true }));
-  }
+  const id = typeof threadId === "string" ? threadId.trim() : "", bid = typeof blobId === "string" ? blobId.trim() : "";
+  if (!id) return Promise.reject(Object.assign(new Error("会话 ID 无效"), { code: 400, notSubmitted: true }));
+  if (!bid) return Promise.reject(Object.assign(new Error("blobId 参数无效"), { code: 400, notSubmitted: true }));
   const { signal = null, ...apiOpts } = opts && typeof opts === "object" ? opts : {};
-  return api("/api/read/hydrateOutput", { threadId: normalizedThreadId, blobId: normalizedBlobId }, null, signal, apiOpts);
+  return api("/api/read/hydrateOutput", { threadId: id, blobId: bid }, null, signal, apiOpts);
 }

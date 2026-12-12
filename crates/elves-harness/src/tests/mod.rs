@@ -7,6 +7,7 @@ mod diagnostics_and_instances;
 mod helpers;
 mod history_and_permissions;
 mod queue_and_compaction;
+mod r02_crash_window_recovery;
 mod r02_phase_b_write_and_memory;
 mod r02_sqlite_history_read;
 mod remote_api_and_media;

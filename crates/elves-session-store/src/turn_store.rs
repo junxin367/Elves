@@ -216,6 +216,16 @@ impl DeleteSessionReport {
     }
 }
 
+/// 启动期两库崩溃窗口对账轻量快照（ARCH-R02 复核补充）：
+/// 仅包含 `session_meta` 与最新 1 条活跃轮次元数据/载荷，不加载整会话历史与大输出 Blob。
+#[derive(Clone, Debug, PartialEq)]
+pub struct SessionRecoverySnapshot {
+    pub meta: SessionMeta,
+    pub last_turn_id: Option<String>,
+    pub last_turn_status: Option<String>,
+    pub last_turn: Option<StoredTurn>,
+}
+
 /// 幂等写入或更新会话元数据。
 pub fn upsert_session_meta(conn: &Connection, meta: &SessionMeta) -> anyhow::Result<()> {
     ensure!(!meta.session_id.trim().is_empty(), "session_id 不能为空");
@@ -326,6 +336,128 @@ pub fn get_session_meta(
     )
     .optional()
     .with_context(|| format!("查询会话元数据失败：{session_id}"))
+}
+
+/// ARCH-R02 复核补充：一次性读取指定后端在 `session-store.db` 中的全部会话元信息及各自最新 1 条轮次快照，
+/// 供进程重启期对账“SQLite 已提交、元数据 `harness.db` 未写”的崩溃窗口（不触碰历史轮次与大输出 Blob）。
+pub fn list_backend_session_recovery_snapshots(
+    conn: &Connection,
+    backend: &str,
+) -> anyhow::Result<Vec<SessionRecoverySnapshot>> {
+    let mut stmt = conn.prepare(
+        "SELECT
+            m.session_id,
+            m.backend,
+            m.instance_id,
+            m.native_id,
+            m.title,
+            m.created_at_ms,
+            m.updated_at_ms,
+            m.turn_count,
+            m.legacy_source_mtime_ms,
+            m.schema_version,
+            m.content_generation,
+            idx.turn_seq,
+            idx.turn_id,
+            idx.status,
+            t.payload_json,
+            t.internal_meta_json,
+            t.updated_at_ms,
+            idx.has_deferred_output
+         FROM session_meta m
+         LEFT JOIN session_turn_index idx
+           ON idx.session_id = m.session_id
+          AND idx.turn_seq = (
+              SELECT MAX(i2.turn_seq)
+              FROM session_turn_index i2
+              WHERE i2.session_id = m.session_id
+          )
+         LEFT JOIN session_turns t
+           ON t.session_id = idx.session_id
+          AND t.turn_seq = idx.turn_seq
+         WHERE m.backend = ?1
+         ORDER BY m.session_id ASC",
+    )?;
+    let rows = stmt.query_map(params![backend], |row| {
+        let content_gen_raw: i64 = row.get(10)?;
+        let meta = SessionMeta {
+            session_id: row.get(0)?,
+            backend: row.get(1)?,
+            instance_id: row.get(2)?,
+            native_id: row.get(3)?,
+            title: row.get(4)?,
+            created_at_ms: row.get(5)?,
+            updated_at_ms: row.get(6)?,
+            turn_count: row.get(7)?,
+            legacy_source_mtime_ms: row.get(8)?,
+            schema_version: row.get(9)?,
+            content_generation: u64::try_from(content_gen_raw.max(0)).unwrap_or(0),
+        };
+        let last_turn_seq: Option<i64> = row.get(11)?;
+        let last_turn_id: Option<String> = row.get(12)?;
+        let last_turn_status: Option<String> = row.get(13)?;
+        let payload_json: Option<String> = row.get(14)?;
+        let internal_meta_json: Option<String> = row.get(15)?;
+        let turn_updated_at: Option<i64> = row.get(16)?;
+        let has_deferred: Option<i64> = row.get(17)?;
+        Ok((
+            meta,
+            last_turn_seq,
+            last_turn_id,
+            last_turn_status,
+            payload_json,
+            internal_meta_json,
+            turn_updated_at,
+            has_deferred,
+        ))
+    })?;
+
+    let mut out = Vec::new();
+    for row in rows {
+        let (
+            meta,
+            last_turn_seq,
+            last_turn_id,
+            last_turn_status,
+            payload_json,
+            internal_meta_json,
+            turn_updated_at,
+            has_deferred,
+        ) = row?;
+        let last_turn = match (
+            last_turn_seq,
+            last_turn_id.as_ref(),
+            payload_json.as_deref(),
+        ) {
+            (Some(turn_seq), Some(turn_id), Some(raw_payload)) => {
+                if let Ok(payload) = serde_json::from_str::<Value>(raw_payload) {
+                    let internal_meta = internal_meta_json
+                        .as_deref()
+                        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                        .unwrap_or(Value::Null);
+                    Some(StoredTurn {
+                        session_id: meta.session_id.clone(),
+                        turn_seq,
+                        turn_id: turn_id.clone(),
+                        payload,
+                        internal_meta,
+                        updated_at_ms: turn_updated_at.unwrap_or(meta.updated_at_ms),
+                        has_deferred_output: has_deferred.unwrap_or(0) != 0,
+                    })
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        out.push(SessionRecoverySnapshot {
+            meta,
+            last_turn_id,
+            last_turn_status,
+            last_turn,
+        });
+    }
+    Ok(out)
 }
 
 /// 读取全库既有 `session_meta.content_generation` 的最大值，用于进程重启后继续严格单调递增分配内容代次。

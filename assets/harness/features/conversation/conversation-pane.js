@@ -25,6 +25,7 @@ import {
   setFocusedConversationPane, unregisterConversationPane, unregisterMainConversationPane
 } from "../../core/pane-registry.js";
 import { getConnected, getPageLeaving, session, getTransportConnected } from "../../core/state.js";
+import { SESSION_STORE_SYNCING_ERROR_CODE } from "../../core/store.js";
 import { randomId } from "../../core/util.js";
 import { hydrateToolOutput } from "../api.js";
 import { sendSyncSatisfied } from "../composer/send-state.js";
@@ -1319,18 +1320,12 @@ export function createSessionPanel({
       }).root;
     }
     if (kind === "history_error") {
+      const syncing = state.lifecycle.historyFetch.errorCode === SESSION_STORE_SYNCING_ERROR_CODE;
       return createStateBlock({
-        kind: "error",
-        density: "default",
-        title: "最新消息加载失败",
+        kind: "error", density: "default",
+        title: syncing ? "会话记录同步中" : "最新消息加载失败",
         description: state.historyError,
-        actions: [
-          {
-            label: "重试",
-            variant: "secondary",
-            onClick: () => void dataController.loadHistory(false)
-          }
-        ]
+        actions: [{ label: "重试", variant: "secondary", onClick: () => void dataController.loadHistory(false) }]
       }).root;
     }
     return createSkeletonPlaceholder();
@@ -1499,7 +1494,7 @@ export function createSessionPanel({
       followMessages: state.followMessages,
       isComposerCollapsed: () => callbacks.isComposerCollapsed?.() === true,
       olderCursor: windowController.olderCursor,
-      historyError: state.historyError,
+      historyError: state.historyError, historyErrorCode: state.lifecycle.historyFetch.errorCode || "",
       historyInitialized: state.historyInitialized,
       sessionPlan: state.sessionPlan,
       backend: paneBackend(),

@@ -1051,6 +1051,195 @@ impl Claude {
         Self::new_with_session_store(directory, bridge)
     }
 
+    /// ARCH-R02 复核补充：启动期两库崩溃窗口一次性对账（`session-store.db` 已提交、`harness.db` 元数据未写之间进程退出）。
+    ///
+    /// 权威裁决规则：
+    /// 1. 已确认删除（主存档 `deleted == true` 或 `deletions` 存在有效删除屏障）的会话绝不复活，且绝不删除任何一边的数据；
+    /// 2. 其余会话的正文与最新轮次状态以已提交 `session-store.db` WAL 为准：
+    ///    - 若新建会话仅落盘 `session-store.db`、尚未写入 `harness.db`，则从 `session_meta` 与末轮快照重建元数据条目进列表；
+    ///    - 若已有会话的 `session-store.db` 元数据更新或末轮状态与 `harness.db` 不一致，则同步推进 `updated_at`、
+    ///      `last_turn_status` 与 `last_turn_outcome`；若 SQLite 末轮已是终态而旧元数据残留陈旧活跃 `native_status`，
+    ///      清空陈旧活跃态以免界面/接口与已完结正文冲突；末轮仍为 `inProgress` 时标为 `inProgress` 以触发启动加载/收尾。
+    fn reconcile_saved_from_session_store(
+        saved: &mut Saved,
+        deletions: &crate::session_deletion::Store,
+        session_store: &crate::session_store_bridge::SessionStoreBridge,
+        directory: &Path,
+    ) -> bool {
+        let Ok(snapshots) = session_store.list_backend_recovery_snapshots_blocking("claude") else {
+            return false;
+        };
+        if snapshots.is_empty() {
+            return false;
+        }
+        let mut metadata_changed = false;
+        let existing_configs: HashMap<String, WslConfig> = saved
+            .conversations
+            .values()
+            .map(|c| (c.config.instance_id(), c.config.clone()))
+            .collect();
+        for snap in snapshots {
+            let sid = snap.meta.session_id.clone();
+            if !Self::owns_id(&sid) {
+                continue;
+            }
+            let meta_updated_at = u64::try_from(snap.meta.updated_at_ms.max(0)).unwrap_or(0);
+            let meta_created_at = u64::try_from(snap.meta.created_at_ms.max(0)).unwrap_or(0);
+            let last_turn_val = snap.last_turn.as_ref().map(|t| t.as_internal_turn());
+            let last_status = last_turn_val
+                .as_ref()
+                .and_then(|t| elves_protocol_types::TurnRef::new(t).status_str())
+                .or(snap.last_turn_status.as_deref())
+                .unwrap_or("")
+                .to_owned();
+            let last_is_terminal =
+                matches!(last_status.as_str(), "completed" | "failed" | "interrupted");
+            let last_outcome = last_turn_val
+                .as_ref()
+                .map(|t| {
+                    crate::service_history::latest_turn_outcome(
+                        std::slice::from_ref(t),
+                        last_status == "inProgress",
+                    )
+                })
+                .unwrap_or(Value::Null);
+
+            if let Some(existing) = saved.conversations.get_mut_silent(&sid) {
+                if existing.deleted {
+                    continue;
+                }
+                let inst_id = existing.config.instance_id();
+                if !existing.native_id.is_empty()
+                    && deletions.barrier(&inst_id, &existing.native_id).is_err()
+                {
+                    continue;
+                }
+                let meta_newer = meta_updated_at > existing.updated_at;
+                let stale_active_native = last_is_terminal
+                    && (existing.native_status["tempo"] == "active"
+                        || existing.native_status["sessionStatus"] == "waiting");
+                let status_mismatch = !last_status.is_empty()
+                    && (existing.last_turn_status != last_status
+                        || (last_status != "inProgress"
+                            && existing.last_turn_outcome != last_outcome));
+                if meta_newer {
+                    existing.updated_at = meta_updated_at;
+                    metadata_changed = true;
+                }
+                if existing.title.is_empty() && !snap.meta.title.is_empty() {
+                    existing.title = snap.meta.title.clone();
+                    metadata_changed = true;
+                }
+                if existing.native_id.is_empty() && !snap.meta.native_id.is_empty() {
+                    existing.native_id = snap.meta.native_id.clone();
+                    metadata_changed = true;
+                }
+                if stale_active_native {
+                    existing.native_status = Value::Null;
+                    metadata_changed = true;
+                }
+                if meta_newer || status_mismatch || stale_active_native {
+                    if !last_status.is_empty() {
+                        existing.last_turn_status = last_status;
+                    }
+                    existing.last_turn_outcome = last_outcome;
+                    // 非共享旧会话正文内联在主存档，崩溃窗口需一并从 SQLite 补回最新正文。
+                    if !existing.shared
+                        && let Ok(Some(turns)) =
+                            session_store.load_session_turns_hydrated_blocking(&sid)
+                    {
+                        existing.turns = turns.into();
+                    }
+                    metadata_changed = true;
+                }
+            } else {
+                if !snap.meta.native_id.is_empty()
+                    && deletions
+                        .barrier(&snap.meta.instance_id, &snap.meta.native_id)
+                        .is_err()
+                {
+                    continue;
+                }
+                let config = existing_configs
+                    .get(&snap.meta.instance_id)
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        if snap.meta.instance_id == "claude:local" {
+                            WslConfig {
+                                distribution: String::new(),
+                                user: String::new(),
+                                executable: String::new(),
+                            }
+                        } else {
+                            WslConfig::default()
+                        }
+                    });
+                let title = if snap.meta.title.is_empty() {
+                    "新会话".to_owned()
+                } else {
+                    snap.meta.title.clone()
+                };
+                // 规范 `claude-<uuid>` 会话默认按共享模型恢复，由随后的 `load_turns_with_cache` 挂接 SQLite `TurnSlot`；
+                // 非规范 ID（如历史测试 ID）无法挂接侧槽，直接从 SQLite 装入正文以保证可读。
+                let is_canonical = Self::turns_sidecar_path(directory, &sid).is_some();
+                let initial_turns = if is_canonical {
+                    Turns::default()
+                } else {
+                    session_store
+                        .load_session_turns_hydrated_blocking(&sid)
+                        .ok()
+                        .flatten()
+                        .map(Turns::from)
+                        .unwrap_or_default()
+                };
+                let recovered = Conversation {
+                    backend: claude_backend(),
+                    id: sid.clone(),
+                    native_id: snap.meta.native_id.clone(),
+                    project_id: Value::Null,
+                    cwd: String::new(),
+                    linux_cwd: String::new(),
+                    config,
+                    title,
+                    model: String::new(),
+                    effort: String::new(),
+                    permission_mode: None,
+                    permission_revision: 0,
+                    created_at: if meta_created_at > 0 {
+                        meta_created_at
+                    } else {
+                        meta_updated_at
+                    },
+                    updated_at: meta_updated_at,
+                    pinned: false,
+                    unread: false,
+                    deleted: false,
+                    resumed: !snap.meta.native_id.is_empty(),
+                    turns: initial_turns,
+                    last_turn_status: last_status,
+                    shared: is_canonical,
+                    native_status: Value::Null,
+                    token_usage: Value::Null,
+                    native_control: Value::Null,
+                    native_clients: BTreeMap::new(),
+                    queued_messages: Vec::new(),
+                    remote_queue: RemoteQueue::default(),
+                    live_preview: None,
+                    compaction_anchor: None,
+                    discovered: false,
+                    native_title: String::new(),
+                    native_history_head: String::new(),
+                    spent_requests: BTreeMap::new(),
+                    compaction_model_restore: None,
+                    last_turn_outcome: last_outcome,
+                };
+                saved.conversations.insert_recovered(sid, recovered);
+                metadata_changed = true;
+            }
+        }
+        metadata_changed
+    }
+
     /// 构造 Claude 引擎并挂载必填 `session_store`（ARCH-R02 阶段 C / ARCH-R12）：
     /// 停写旧 `{id}.json` 后，确保重启期活跃/排队 `eager` 会话与 `has_any_content` 统一读取 SQLite 真源，
     /// 仅当 SQLite 尚未入库时才惰性回退只读旧 `{id}.json`（用户要求计划退役版本：v0.1.5）。
@@ -1060,6 +1249,13 @@ impl Claude {
     ) -> anyhow::Result<Arc<Self>> {
         let storage = crate::storage::Database::open(directory)?;
         let mut saved: Saved = storage.load(crate::storage::Domain::Claude)?;
+        let deletions = crate::session_deletion::Store::new(directory, "claude")?;
+        let mut metadata_changed = Self::reconcile_saved_from_session_store(
+            &mut saved,
+            &deletions,
+            &session_store,
+            directory,
+        );
         let turn_cache = crate::turn_cache::BoundedTurnCache::with_configured_limit();
         // 用户要求旧内联正文仅由安装程序迁移；启动期仅对已完结历史挂载轻量可驱逐 `TurnSlot`（0 字节读盘）。
         saved
@@ -1097,9 +1293,23 @@ impl Claude {
                 let turn = Arc::make_mut(turn_arc);
                 turn["status"] = json!("interrupted");
                 turn["error"] = json!({"message":"服务曾重启，请核对历史后继续；未自动重发消息"});
+                conversation.last_turn_status = "interrupted".into();
+                if let Some(loaded) = conversation.turns.loaded_arc() {
+                    conversation.last_turn_outcome =
+                        crate::service_history::latest_turn_outcome(&loaded, false);
+                    let _ = session_store.commit_startup_normalized_turns_blocking(
+                        Self::build_session_store_meta(conversation),
+                        &loaded,
+                    );
+                    let _ = conversation.turns.take_mirror_dirty();
+                }
+                metadata_changed = true;
             }
         }
-        let deletions = crate::session_deletion::Store::new(directory, "claude")?;
+        if metadata_changed {
+            // 仅在崩溃窗口对账或启动中断收尾确实修正了元数据时，一次性将对齐后的元数据写回 `harness.db`。
+            let _ = storage.write(crate::storage::Domain::Claude, &saved);
+        }
         let catalog_store = crate::model_catalog_cache::InstanceCatalogStore::new(
             storage.clone(),
             "claude",

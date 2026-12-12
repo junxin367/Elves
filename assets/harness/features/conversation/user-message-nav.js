@@ -10,7 +10,8 @@ import { icon } from "../../ui/icons.js";
 import * as motionModule from "../../ui/motion.js";
 import * as noticeModule from "../../ui/notice.js";
 import * as tooltipModule from "../../ui/tooltip.js";
-import * as apiModule from "../api.js";
+import { SESSION_STORE_SYNCING_DEFAULT_MESSAGE, isSessionStoreSyncingError, sessionStoreSyncingMessage } from "../../core/store.js";
+import { readTurnIndex as defaultReadTurnIndex } from "../api.js";
 import { groupNavigationEntries } from "./windowed-transcript.js";
 
 const DEFAULT_HOVER_POPUP_DELAY_MS = Number.isFinite(Number(tooltipModule?.HOVER_POPUP_DELAY_MS))
@@ -52,17 +53,34 @@ const PROXIMITY_RADIUS = 3;
 const SCRUB_DRAG_THRESHOLD_PX = 4;
 
 const UNCONFIRMED_STATUS_SET = new Set([
-  "queued",
-  "sending",
-  "pending",
-  "draft",
-  "failed",
-  "rejected",
-  "cancelled",
-  "canceled",
-  "notdelivered",
-  "not_delivered"
+  "queued", "sending", "pending", "draft", "failed", "rejected", "cancelled", "canceled", "notdelivered", "not_delivered"
 ]);
+const NAV_JUMP_FAILURE_REASON_MESSAGES = {
+  session_store_syncing: SESSION_STORE_SYNCING_DEFAULT_MESSAGE,
+  not_found_or_unavailable: "目标消息已不存在或暂不可用",
+  aborted_or_stale: "会话已切换，定位已取消",
+  aborted: "定位已取消",
+  disposed_or_unbound: "当前会话暂不可定位，请稍后重试",
+  unavailable: "当前会话暂不可定位，请稍后重试",
+  invalid_target: "目标消息标识无效",
+  read_failed: "加载目标消息失败，请稍后重试"
+};
+const INTERNAL_REASON_CODE_RE = /^[a-z0-9]+(?:[_.-][a-z0-9]+)+$/i;
+
+// ARCH-R02：导航跳转失败原因归一化，确保界面与 Toast 只显示可读中文，严禁透出 not_found_or_unavailable 等内部码。
+export function formatNavJumpFailureMessage(result, fallback = "目标消息已不存在或加载失败") {
+  if (isSessionStoreSyncingError(result) || isSessionStoreSyncingError(result?.error) || result?.reason === "session_store_syncing") {
+    return sessionStoreSyncingMessage(result?.error || result);
+  }
+  const directMsg = typeof result?.message === "string" ? result.message.trim() : "";
+  if (directMsg && !INTERNAL_REASON_CODE_RE.test(directMsg)) return directMsg;
+  const errMsg = typeof result?.error?.message === "string" ? result.error.message.trim()
+    : (typeof result?.error === "string" ? result.error.trim() : "");
+  if (errMsg && !INTERNAL_REASON_CODE_RE.test(errMsg)) return errMsg;
+  const reason = typeof result?.reason === "string" ? result.reason.trim() : "";
+  if (reason && Object.prototype.hasOwnProperty.call(NAV_JUMP_FAILURE_REASON_MESSAGES, reason)) return NAV_JUMP_FAILURE_REASON_MESSAGES[reason];
+  return fallback;
+}
 
 const UNCONFIRMED_DELIVERY_SET = new Set([
   "queued",
@@ -819,9 +837,7 @@ export function createUserMessageNav(options = {}) {
   const scrollToVirtualTurn = typeof options.scrollToVirtualTurn === "function"
     ? options.scrollToVirtualTurn
     : null;
-  const readTurnIndexFn = typeof options.readTurnIndex === "function"
-    ? options.readTurnIndex
-    : apiModule.readTurnIndex;
+  const readTurnIndexFn = typeof options.readTurnIndex === "function" ? options.readTurnIndex : defaultReadTurnIndex;
   const notifyFn = typeof options.notice === "function"
     ? options.notice
     : noticeModule.notice;
@@ -914,27 +930,13 @@ export function createUserMessageNav(options = {}) {
   let scrollSyncFrame = null;
   let flashTimer = null;
   let flashTargetNode = null;
-  let turnIndexController = null;
-  let turnIndexInFlightKey = "";
-  let jumpController = null;
-  let resizeObserver = null;
+  let turnIndexController = null, turnIndexInFlightKey = "", turnIndexSyncError = "", jumpController = null, resizeObserver = null;
 
   // 拖扫态状态机
-  let scrubPointerId = null;
-  let scrubStartY = 0;
-  let scrubMoved = false;
-  let scrubLastKey = "";
-  let suppressNextClick = false;
-  let suppressClickResetTimer = null;
+  let scrubPointerId = null, scrubStartY = 0, scrubMoved = false, scrubLastKey = "", suppressNextClick = false, suppressClickResetTimer = null;
 
   // DOM 引用
-  let rootEl = null;
-  let railEl = null;
-  let previewEl = null;
-  let previewPromptEl = null;
-  let previewBookmarkBtn = null;
-  let previewReplyEl = null;
-  let previewArtifactsEl = null;
+  let rootEl = null, railEl = null, previewEl = null, previewPromptEl = null, previewBookmarkBtn = null, previewReplyEl = null, previewRetryBtn = null, previewArtifactsEl = null, syncNoticeEl = null, syncNoticeTextEl = null, syncRetryBtn = null;
 
   function clearIdleSchedule() {
     if (idleHandle == null) return;
@@ -1142,6 +1144,10 @@ export function createUserMessageNav(options = {}) {
     }
     previewReplyEl.className = replyClass;
     previewReplyEl.textContent = replyText;
+    if (previewRetryBtn) {
+      previewRetryBtn.hidden = !errMsg || isLoading;
+      previewRetryBtn.disabled = isLoading;
+    }
 
     const artifacts = Array.isArray(entry.artifacts) ? entry.artifacts : [];
     if (!artifacts.length) {
@@ -1522,7 +1528,7 @@ export function createUserMessageNav(options = {}) {
       loadingEntryKey = "";
 
       if (result === false || (result && typeof result === "object" && result.ok === false)) {
-        reportFailure(result?.message || result?.reason || result?.error || "目标消息已不存在或加载失败");
+        reportFailure(formatNavJumpFailureMessage(result, "目标消息已不存在或加载失败"));
         return false;
       }
 
@@ -1596,7 +1602,7 @@ export function createUserMessageNav(options = {}) {
         jumpController = null;
         loadingEntryKey = "";
       }
-      reportFailure(error?.message || "定位目标历史消息失败");
+      reportFailure(formatNavJumpFailureMessage({ error }, "定位目标历史消息失败"));
       return false;
     }
   }
@@ -1719,6 +1725,26 @@ export function createUserMessageNav(options = {}) {
     }
   }
 
+  function syncTurnIndexNoticeDom() {
+    if (!syncNoticeEl || !syncNoticeTextEl) return;
+    syncNoticeTextEl.textContent = turnIndexSyncError;
+    syncNoticeEl.hidden = !turnIndexSyncError;
+    if (syncRetryBtn) syncRetryBtn.disabled = Boolean(turnIndexController);
+  }
+
+  function retryTurnIndexSync() {
+    if (disposed || !activeThreadId) return;
+    maybeFetchRemoteTurnIndex(activeOwnerScope, activeThreadId, { force: true });
+    syncTurnIndexNoticeDom();
+  }
+
+  function handlePreviewRetryClick(event) {
+    event?.stopPropagation?.();
+    if (disposed || !previewEntryKey) return;
+    const target = entries.find(item => (item.entryKey || item.id) === previewEntryKey);
+    if (target) void navigateToEntry(target, { reason: "retry" });
+  }
+
   function maybeFetchRemoteTurnIndex(scope, threadId, { force = false } = {}) {
     const id = normalizeThreadId(threadId);
     if (!id || typeof readTurnIndexFn !== "function") return;
@@ -1731,26 +1757,34 @@ export function createUserMessageNav(options = {}) {
     const controller = new AbortController();
     turnIndexController = controller;
     turnIndexInFlightKey = requestKey;
+    syncTurnIndexNoticeDom();
 
     Promise.resolve(readTurnIndexFn(id, { signal: controller.signal }))
       .then(result => {
-        if (disposed || controller.signal.aborted || requestEpoch !== sessionEpoch || turnIndexController !== controller) {
-          return;
-        }
+        if (disposed || controller.signal.aborted || requestEpoch !== sessionEpoch || turnIndexController !== controller) return;
         turnIndexController = null;
         turnIndexInFlightKey = "";
-        const remoteEntries = Array.isArray(result)
-          ? result
-          : (Array.isArray(result?.entries) ? result.entries : []);
+        turnIndexSyncError = "";
+        const remoteEntries = Array.isArray(result) ? result : (Array.isArray(result?.entries) ? result.entries : []);
         indexCache.set(scope, id, remoteEntries);
+        syncTurnIndexNoticeDom();
         rebuildAndRenderNow({ triggerIndexFetch: false });
       })
-      .catch(() => {
+      .catch(error => {
         if (turnIndexController === controller) {
           turnIndexController = null;
           turnIndexInFlightKey = "";
         }
-        // 远端轻目录失败时静默降级为纯本地已加载轮次，不阻断阅读与首屏。
+        if (disposed || controller.signal.aborted || requestEpoch !== sessionEpoch) return;
+        if (isSessionStoreSyncingError(error)) {
+          turnIndexSyncError = sessionStoreSyncingMessage(error);
+          notifyFn(turnIndexSyncError, true);
+          syncTurnIndexNoticeDom();
+          rebuildAndRenderNow({ triggerIndexFetch: false });
+          return;
+        }
+        syncTurnIndexNoticeDom();
+        // 普通远端轻目录失败时静默降级为纯本地已加载轮次，不阻断阅读与首屏。
       });
   }
 
@@ -1759,22 +1793,12 @@ export function createUserMessageNav(options = {}) {
     const nextScope = normalizeScopeKey(getOwnerScope());
     if (nextThreadId !== activeThreadId || nextScope !== activeOwnerScope) {
       sessionEpoch++;
-      abortTurnIndexRequest();
-      abortJumpRequest();
-      clearHoverOpenTimer();
-      clearPreviewCloseTimer();
-      clearFlashHighlight();
-      resetScrubState();
+      abortTurnIndexRequest(); abortJumpRequest(); clearHoverOpenTimer(); clearPreviewCloseTimer(); clearFlashHighlight(); resetScrubState();
       hidePreview({ resetProximity: true });
-      entryErrors.clear();
-      renderedGroups.clear();
-      groups = [];
-      entries = [];
-      tickNodesByIndex = [];
-      currentEntryKey = "";
-      currentEntryIndex = -1;
-      activeThreadId = nextThreadId;
-      activeOwnerScope = nextScope;
+      entryErrors.clear(); turnIndexSyncError = ""; syncTurnIndexNoticeDom(); renderedGroups.clear();
+      groups = []; entries = []; tickNodesByIndex = [];
+      currentEntryKey = ""; currentEntryIndex = -1;
+      activeThreadId = nextThreadId; activeOwnerScope = nextScope;
       return true;
     }
     return false;
@@ -1790,12 +1814,8 @@ export function createUserMessageNav(options = {}) {
 
     if (!environmentEligible) {
       // 隐藏或离开桌面主会话时立即中止在途索引与定位请求，防止旧状态泄漏。
-      abortTurnIndexRequest();
-      abortJumpRequest();
-      entries = [];
-      groups = [];
-      renderedGroups.clear();
-      tickNodesByIndex = [];
+      abortTurnIndexRequest(); abortJumpRequest(); turnIndexSyncError = ""; syncTurnIndexNoticeDom();
+      entries = []; groups = []; renderedGroups.clear(); tickNodesByIndex = [];
       railEl?.replaceChildren?.();
       setVisibleState(false);
       return;
@@ -1810,18 +1830,14 @@ export function createUserMessageNav(options = {}) {
       ? entries.find(item => (item.entryKey || item.id) === previewEntryKey) || null
       : null;
 
-    const merged = buildMergedNavigationEntries({
-      turns: getTurns(),
-      turnIndexEntries: cachedRemote || []
-    });
+    const merged = buildMergedNavigationEntries({ turns: getTurns(), turnIndexEntries: cachedRemote || [] });
     entries = merged;
+    syncTurnIndexNoticeDom();
 
     if (entries.length < USER_MSG_NAV_MIN_COUNT) {
-      groups = [];
-      renderedGroups.clear();
-      tickNodesByIndex = [];
+      groups = []; renderedGroups.clear(); tickNodesByIndex = [];
       railEl?.replaceChildren?.();
-      setVisibleState(false);
+      setVisibleState(Boolean(turnIndexSyncError));
       return;
     }
 
@@ -2248,11 +2264,18 @@ export function createUserMessageNav(options = {}) {
     header.append(previewPromptEl, previewBookmarkBtn);
 
     previewReplyEl = element("div", "user-msg-nav-preview-reply");
+    previewRetryBtn = element("button", "user-msg-nav-retry-btn", "重试");
+    previewRetryBtn.type = "button"; previewRetryBtn.hidden = true; previewRetryBtn.setAttribute("aria-label", "重试加载目标消息");
     previewArtifactsEl = element("div", "user-msg-nav-preview-artifacts");
     previewArtifactsEl.hidden = true;
-
-    previewEl.append(header, previewReplyEl, previewArtifactsEl);
-    rootEl.append(railEl, previewEl);
+    syncNoticeEl = element("div", "user-msg-nav-sync-notice");
+    syncNoticeEl.setAttribute("role", "status"); syncNoticeEl.hidden = true;
+    syncNoticeTextEl = element("span", "user-msg-nav-sync-text");
+    syncRetryBtn = element("button", "user-msg-nav-retry-btn", "重试");
+    syncRetryBtn.type = "button"; syncRetryBtn.setAttribute("aria-label", "重试加载消息目录");
+    syncNoticeEl.append(syncNoticeTextEl, syncRetryBtn);
+    previewEl.append(header, previewReplyEl, previewRetryBtn, previewArtifactsEl);
+    rootEl.append(railEl, syncNoticeEl, previewEl);
   }
 
   function mount() {
@@ -2275,6 +2298,8 @@ export function createUserMessageNav(options = {}) {
     previewEl.addEventListener("pointerenter", handlePreviewPointerEnter);
     previewEl.addEventListener("pointerleave", handlePreviewPointerLeave);
     previewBookmarkBtn.addEventListener("click", handleBookmarkClick);
+    previewRetryBtn.addEventListener("click", handlePreviewRetryClick);
+    syncRetryBtn.addEventListener("click", retryTurnIndexSync);
 
     rootEl.addEventListener("pointerdown", handleRootPointerDown);
     rootEl.addEventListener("focusout", handleRootFocusOut);
@@ -2327,8 +2352,7 @@ export function createUserMessageNav(options = {}) {
     clearFlashHighlight();
     resetScrubState();
     hidePreview({ resetProximity: true });
-    entryErrors.clear();
-    renderedGroups.clear();
+    entryErrors.clear(); turnIndexSyncError = ""; syncTurnIndexNoticeDom(); renderedGroups.clear();
     groups = [];
     entries = [];
     tickNodesByIndex = [];
@@ -2376,6 +2400,8 @@ export function createUserMessageNav(options = {}) {
     previewEl?.removeEventListener?.("pointerenter", handlePreviewPointerEnter);
     previewEl?.removeEventListener?.("pointerleave", handlePreviewPointerLeave);
     previewBookmarkBtn?.removeEventListener?.("click", handleBookmarkClick);
+    previewRetryBtn?.removeEventListener?.("click", handlePreviewRetryClick);
+    syncRetryBtn?.removeEventListener?.("click", retryTurnIndexSync);
 
     rootEl?.removeEventListener?.("pointerdown", handleRootPointerDown);
     rootEl?.removeEventListener?.("focusout", handleRootFocusOut);
@@ -2384,64 +2410,29 @@ export function createUserMessageNav(options = {}) {
     messagesEl?.removeEventListener?.("scroll", scheduleScrollSync);
     const doc = hostEl?.ownerDocument || (typeof document !== "undefined" ? document : null);
     doc?.removeEventListener?.("keydown", handleDocumentKeyDown);
-    if (typeof window !== "undefined") {
-      window.removeEventListener?.("resize", handleViewportResize);
-    }
+    if (typeof window !== "undefined") window.removeEventListener?.("resize", handleViewportResize);
     try { resizeObserver?.disconnect?.(); } catch {}
     resizeObserver = null;
 
     rootEl?.remove?.();
     hostEl?.classList?.remove?.("user-msg-nav-host");
-    renderedGroups.clear();
-    entryErrors.clear();
-    entries = [];
-    groups = [];
-    tickNodesByIndex = [];
-    rootEl = null;
-    railEl = null;
-    previewEl = null;
-    previewPromptEl = null;
-    previewBookmarkBtn = null;
-    previewReplyEl = null;
-    previewArtifactsEl = null;
-    mounted = false;
-    visible = false;
+    renderedGroups.clear(); entryErrors.clear(); turnIndexSyncError = "";
+    entries = []; groups = []; tickNodesByIndex = [];
+    rootEl = railEl = previewEl = previewPromptEl = previewBookmarkBtn = previewReplyEl = previewRetryBtn = previewArtifactsEl = syncNoticeEl = syncNoticeTextEl = syncRetryBtn = null;
+    mounted = false; visible = false;
   }
 
   function getState() {
     return {
-      mounted,
-      disposed,
-      visible,
-      threadId: activeThreadId,
-      ownerScope: activeOwnerScope,
-      entryCount: entries.length,
-      groupCount: groups.length,
-      entries: entries.slice(),
-      groups: groups.slice(),
-      currentEntryKey,
-      currentEntryIndex,
-      hoveredIndex,
-      previewOpen,
-      previewEntryKey,
-      previewIndex,
-      loadingEntryKey,
+      mounted, disposed, visible, threadId: activeThreadId, ownerScope: activeOwnerScope,
+      entryCount: entries.length, groupCount: groups.length, entries: entries.slice(), groups: groups.slice(),
+      currentEntryKey, currentEntryIndex, hoveredIndex, previewOpen, previewEntryKey, previewIndex, loadingEntryKey,
       scrubbing: scrubPointerId != null && scrubMoved,
       bookmarks: activeThreadId ? bookmarkStore.list(activeOwnerScope, activeThreadId) : [],
-      cacheSize: indexCache.size(),
-      rootEl,
-      railEl,
-      previewEl,
-      previewBookmarkBtn
+      cacheSize: indexCache.size(), turnIndexSyncError,
+      rootEl, railEl, previewEl, previewBookmarkBtn, previewRetryBtn, syncNoticeEl, syncRetryBtn
     };
   }
 
-  return {
-    mount,
-    refresh,
-    syncCurrentReading,
-    onSessionChanged,
-    dispose,
-    getState
-  };
+  return { mount, refresh, syncCurrentReading, onSessionChanged, dispose, getState };
 }

@@ -15,6 +15,7 @@ import { renderItem, selectThread } from "../../core/actions.js";
 import { describeMessageObject } from "../../core/object-capabilities.js";
 import { getMainConversationPane, readMainSessionState } from "../../core/pane-registry.js";
 import { getBusy, getConnected, session, getStopping } from "../../core/state.js";
+import { SESSION_STORE_SYNCING_ERROR_CODE } from "../../core/store.js";
 import { readCache, transcriptCache } from "../../core/stores.js";
 import { blockingRequestState, replaceBlockingRequests } from "../approval-state.js";
 import { setSelectedEffort, setSelectedModel } from "../composer/options-state.js";
@@ -601,8 +602,12 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
     thread: activeThread
   });
 
-  if (activeHistoryError && sorted.length)
-    children.push(historyLoadButton("最新记录加载失败，重试", () => void pane.loadHistory(false)));
+  if (activeHistoryError && sorted.length) {
+    const retryLabel = pane.historyErrorCode === SESSION_STORE_SYNCING_ERROR_CODE
+      ? `${activeHistoryError} · 重试`
+      : "最新记录加载失败，重试";
+    children.push(historyLoadButton(retryLabel, () => void pane.loadHistory(false)));
+  }
   if (activeOlderCursor) {
     const load = root.querySelector(":scope > .history-load[data-history-page='older']")
       || historyLoadButton("加载更早的消息", () => void pane.loadHistory(true));

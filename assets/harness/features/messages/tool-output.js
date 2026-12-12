@@ -5,6 +5,7 @@ import { copyText } from "../../ui/clipboard.js";
 import { button, element } from "../../ui/dom.js";
 import { icon } from "../../ui/icons.js";
 import { initTrackedScroll, restoreTrackedScrollPosition, withTrackedScrollUpdate } from "../../ui/scroll-follow.js";
+import { isSessionStoreSyncingError, sessionStoreSyncingMessage } from "../../core/store.js";
 import { dropStreamPacerKey, syncStreamText } from "../conversation/stream-pacer.js";
 import { describeToolOutputPipeline } from "../../core/object-capabilities.js";
 import { messageImage, setMarkdown } from "./media.js";
@@ -152,13 +153,16 @@ function bindHydrateLoadingState(deferredState, body, hydrateBtn, promise) {
       if (deferredState.disposed) return;
       deferredState.hydrating = false;
       hydrateBtn.disabled = false;
-      const restoreLabel = deferredState.hydrationActionLabel || "加载完整输出";
+      const syncing = isSessionStoreSyncingError(error);
+      const restoreLabel = syncing ? "重试加载完整输出" : (deferredState.hydrationActionLabel || "加载完整输出");
       hydrateBtn.textContent = restoreLabel;
       hydrateBtn.setAttribute?.("aria-label", restoreLabel);
       const reason = error instanceof Error && error.message
         ? error.message
         : (typeof error === "string" && error.trim() ? error.trim() : "");
-      const errorText = reason ? `加载完整输出失败：${reason}` : "加载完整输出失败，请重试。";
+      const errorText = syncing
+        ? sessionStoreSyncingMessage(error)
+        : (reason ? `加载完整输出失败：${reason}` : "加载完整输出失败，请重试。");
       if (!deferredState.errorEl) {
         deferredState.errorEl = element("p", "tool-result-empty muted tool-hydrate-error", errorText);
         body.append(deferredState.errorEl);

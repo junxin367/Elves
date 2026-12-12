@@ -758,6 +758,12 @@ impl Conversations {
         self.map.values_mut()
     }
 
+    /// ARCH-R02 复核补充：启动期两库崩溃窗口对账专用，将仅落盘于 `session-store.db` 的会话元数据
+    /// 恢复入内存列表，不强制重写已有 SQLite 正文，下次正常写入时自然同步主存档。
+    pub(super) fn insert_recovered(&mut self, id: String, conversation: Conversation) {
+        self.map.insert(id, conversation);
+    }
+
     /// 开始一次持久修改：此后被修改的会话会保存改动前副本。
     pub(super) fn begin(&mut self) {
         self.undo = Some(Undo {
