@@ -3,3 +3,6 @@
 
 # style(arch-r18): 全量格式化前端 JS 与脚本并拆分 2 处 rustfmt 放弃排版段落
 5470ff39413ce627633967108d1001ca41faa66b
+
+# style(arch-r18): 按用户确认将 Biome 行宽调整为 160 列（expand: auto）并收紧基线
+55d9062e15f541dc703e7d3e4de708be1503a55c
