@@ -14,8 +14,8 @@ trigger: always_on
 | 场景 / 改动范围 | 必须执行的验证 | 禁止擅自执行 |
 |---|---|---|
 | 仅改文档 / 规则（`docs/`、`*.md`、`.agents/`） | 免跑构建与测试；仅核对内容与路径 | 任何 `cargo`、`node` 测试或构建脚本 |
-| 仅改前端 / 脚本（`assets/harness/`、`scripts/`） | 仅运行 `node scripts/check-harness-assets.mjs` 与受影响的轻量 `node --test` | 任何 `cargo` 命令或客户端/安装包编译 |
-| 改 Rust（`crates/`、`apps/*/src-tauri/`），日常开发或修复 | 仅运行 `cargo check -p <crate>`（只校验语法与类型）；若用户说明“暂不编译 / 先改着 / 后续还有需求”，跳过 `cargo check` | `cargo test`（含 `--no-run` / `--workspace` / `--all-targets`）、`cargo clippy --tests` / `--all-targets`、`build-windows-*.ps1` |
+| 仅改前端 / 脚本（`assets/harness/`、`scripts/`） | 运行 `npm --prefix apps/elves-management run format:changed`、`node scripts/check-harness-assets.mjs` 与受影响的轻量 `node --test` | 任何 `cargo` 命令或客户端/安装包编译 |
+| 改 Rust（`crates/`、`apps/*/src-tauri/`），日常开发或修复 | 运行 `npm --prefix apps/elves-management run format:changed` 与 `cargo check -p <crate>`（只校验语法与类型）；若用户说明“暂不编译 / 先改着 / 后续还有需求”，跳过 `cargo check` | `cargo test`（含 `--no-run` / `--workspace` / `--all-targets`）、`cargo clippy --tests` / `--all-targets`、`build-windows-*.ps1` |
 | **确有必要**运行 Rust 单测（仅限：① 用户明确要求跑单测或验收；② 正在排查具体单测失败；③ 核心逻辑无法通过读码 + `cargo check` / 轻量脚本验证且遗漏风险不可接受） | 仅运行最小受影响范围的定向 `cargo test -p <crate> --lib <filter>`（或单个 `--test <name> <filter>`）；范围不明或涉及多包时先向用户确认 | 全量 `cargo test`、`cargo test --workspace`、未请求的客户端或安装包编译 |
 | 用户明确要求编译客户端 / 安装包 / Android | 仅执行 `AGENTS.md` 指定的对应专用脚本 | 未请求的平台构建、Android 构建或发布标签操作 |
 
