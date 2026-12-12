@@ -845,6 +845,127 @@ export function runRustfmtCheck(repoRoot, options = {}) {
   };
 }
 
+const BIOME_PLATFORM_BINARIES = Object.freeze({
+  win32: {
+    x64: "@biomejs/cli-win32-x64/biome.exe",
+    arm64: "@biomejs/cli-win32-arm64/biome.exe",
+  },
+  darwin: {
+    x64: "@biomejs/cli-darwin-x64/biome",
+    arm64: "@biomejs/cli-darwin-arm64/biome",
+  },
+  linux: {
+    x64: "@biomejs/cli-linux-x64/biome",
+    arm64: "@biomejs/cli-linux-arm64/biome",
+  },
+});
+
+export function resolveBiomeBinary(repoRoot, options = {}) {
+  if (options.biomeBin) return options.biomeBin;
+  const relPkg = BIOME_PLATFORM_BINARIES[process.platform]?.[process.arch];
+  const candidateRoots = [resolve(repoRoot), resolve(import.meta.dirname, "..")];
+  if (relPkg) {
+    for (const rootDir of candidateRoots) {
+      const candidate = join(rootDir, "apps/elves-management/node_modules", relPkg);
+      if (existsSync(candidate)) return candidate;
+    }
+  }
+  return null;
+}
+
+/**
+ * 运行与 `npm --prefix apps/elves-management run format:check` 相同范围的 `biome ci` 检查（ARCH-R18），
+ * 直接调用平台原生 Biome 二进制并走 `spawnHiddenSync` 无窗口执行，不自写任何格式判定逻辑。
+ */
+export function runFrontendFormatCheck(repoRoot, options = {}) {
+  if (typeof options.frontendFormatRunner === "function") {
+    return options.frontendFormatRunner(repoRoot);
+  }
+  const biomeConfigPath = join(repoRoot, "biome.json");
+  if (!existsSync(biomeConfigPath)) {
+    return {
+      ok: false,
+      toolError: `未找到 biome.json：${biomeConfigPath}`,
+      unformattedFiles: [],
+    };
+  }
+  const biomeBin = resolveBiomeBinary(repoRoot, options);
+  if (!biomeBin) {
+    return {
+      ok: false,
+      toolError: "未找到 Biome 可执行文件（请先执行 npm --prefix apps/elves-management ci）",
+      unformattedFiles: [],
+    };
+  }
+  const res = spawnHiddenSync(
+    biomeBin,
+    ["ci", "--colors=off", "--reporter=json", "--max-diagnostics=none", "--no-errors-on-unmatched", "assets/harness", "scripts"],
+    {
+      cwd: repoRoot,
+      encoding: "utf8",
+      maxBuffer: 16 * 1024 * 1024,
+    },
+  );
+  if (res.error) {
+    return {
+      ok: false,
+      toolError: `执行 biome ci 失败：${res.error.message}`,
+      unformattedFiles: [],
+    };
+  }
+  const stdout = String(res.stdout || "").trim();
+  const stderr = String(res.stderr || "").trim();
+  let parsed = null;
+  if (stdout) {
+    try {
+      parsed = JSON.parse(stdout);
+    } catch {
+      parsed = null;
+    }
+  }
+  if (!parsed || !Array.isArray(parsed.diagnostics)) {
+    if (res.status === 0) {
+      return { ok: true, toolError: null, unformattedFiles: [] };
+    }
+    return {
+      ok: false,
+      toolError: (stderr || stdout || `biome ci 异常退出（exit=${res.status}）`).trim(),
+      unformattedFiles: [],
+    };
+  }
+
+  const fileSet = new Set();
+  const toolErrors = [];
+  for (const diag of parsed.diagnostics) {
+    const rel = diag?.location?.path ? normalizeRelPath(diag.location.path) : "";
+    if (diag?.category === "format" && rel) {
+      fileSet.add(rel);
+    } else if (diag?.severity === "error" || diag?.severity === "fatal") {
+      toolErrors.push(`${rel ? `${rel}: ` : ""}${diag?.message || diag?.category || "biome 报错"}`);
+    }
+  }
+  const unformattedFiles = [...fileSet].sort(compareAscii);
+  if (toolErrors.length > 0) {
+    return {
+      ok: false,
+      toolError: toolErrors.slice(0, 5).join("；"),
+      unformattedFiles,
+    };
+  }
+  if (res.status !== 0 && unformattedFiles.length === 0) {
+    return {
+      ok: false,
+      toolError: (stderr || stdout || `biome ci 异常退出（exit=${res.status}）`).trim(),
+      unformattedFiles: [],
+    };
+  }
+  return {
+    ok: res.status === 0 && unformattedFiles.length === 0,
+    toolError: null,
+    unformattedFiles,
+  };
+}
+
 // ============================================================================
 // 零依赖 JS 词法分析器（支持注释、正则、模板插值）与前端/测试指标
 // ============================================================================
@@ -1925,8 +2046,9 @@ export function collectArchRatchetMetrics(repoRoot, options = {}) {
   const errorAdapterAllowlist = new Set((options.errorAdapterAllowlist || []).map(normalizeRelPath));
   const largeFrontendFiles = options.largeFrontendFiles || DEFAULT_LARGE_FRONTEND_FILES;
 
-  // 1) cargo fmt --all -- --check
+  // 1) cargo fmt --all -- --check 与 biome ci assets/harness scripts
   const rustfmt = runRustfmtCheck(root, options);
+  const frontendFormat = runFrontendFormatCheck(root, options);
 
   // 2~7) Rust 生产代码指标
   const rustFiles = collectRustProductionFiles(root);
@@ -2079,6 +2201,7 @@ export function collectArchRatchetMetrics(repoRoot, options = {}) {
 
   return {
     rustfmt,
+    frontendFormat,
     rustFunctionsGte500: {
       count: functionsGte500.length,
       functions: functionsGte500,
@@ -2200,6 +2323,38 @@ export function evaluateArchRatchets(metrics, baselineDoc) {
       "rustfmt",
       "cargo fmt --all -- --check",
       metrics.rustfmt.toolError ? "执行异常" : `${currentFiles.length} 个未格式化文件`,
+      `≤ ${bm.maxUnformattedFiles} 个（目标 0）`,
+      ok,
+      conclusion,
+      details,
+    );
+  }
+
+  // 1b) 前端 JS 与脚本格式化（ARCH-R18，Biome ci）
+  if (b.frontendFormat) {
+    const bm = b.frontendFormat;
+    const allowed = new Set((bm.allowedFiles || []).map(normalizeRelPath));
+    const fm = metrics.frontendFormat || { ok: false, toolError: "未采集 frontendFormat 指标", unformattedFiles: [] };
+    const currentFiles = fm.unformattedFiles || [];
+    const unexpected = currentFiles.filter(f => !allowed.has(f));
+    const details = [];
+    if (fm.toolError) {
+      details.push(fm.toolError);
+    }
+    if (unexpected.length > 0) {
+      details.push(
+        `新增未格式化文件(${unexpected.length})：${unexpected.join(", ")}（请运行 npm --prefix apps/elves-management run format:changed 修复）`,
+      );
+    }
+    if (currentFiles.length > bm.maxUnformattedFiles) {
+      details.push(`未格式化文件数上升：${currentFiles.length} > ${bm.maxUnformattedFiles}`);
+    }
+    const ok = !fm.toolError && unexpected.length === 0 && currentFiles.length <= bm.maxUnformattedFiles;
+    const conclusion = !ok ? "违规（出现未格式化回归或工具失败）" : currentFiles.length === 0 ? "通过" : "通过（未超基线；目标 0）";
+    pushItem(
+      "frontendFormat",
+      "biome ci assets/harness scripts",
+      fm.toolError ? "执行异常" : `${currentFiles.length} 个未格式化文件`,
       `≤ ${bm.maxUnformattedFiles} 个（目标 0）`,
       ok,
       conclusion,
@@ -2572,6 +2727,19 @@ export function buildTightenedBaseline(metrics, baselineDoc, meta = {}) {
     nextMetrics.rustfmt.maxUnformattedFiles = Math.min(prev.rustfmt.maxUnformattedFiles, curFmtFiles.length);
     nextMetrics.rustfmt.allowedFiles = curFmtFiles;
     changed = true;
+  }
+
+  // 1b) frontendFormat
+  if (prev.frontendFormat && metrics.frontendFormat) {
+    const curFrontendFmtFiles = [...metrics.frontendFormat.unformattedFiles].sort(compareAscii);
+    if (
+      curFrontendFmtFiles.length < prev.frontendFormat.maxUnformattedFiles ||
+      curFrontendFmtFiles.length < (prev.frontendFormat.allowedFiles || []).length
+    ) {
+      nextMetrics.frontendFormat.maxUnformattedFiles = Math.min(prev.frontendFormat.maxUnformattedFiles, curFrontendFmtFiles.length);
+      nextMetrics.frontendFormat.allowedFiles = curFrontendFmtFiles;
+      changed = true;
+    }
   }
 
   // 2) ≥500 行生产函数

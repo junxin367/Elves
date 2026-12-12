@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import "./harness-test-safety.mjs";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { spawnHiddenSync } from "./hidden-process.mjs";
@@ -27,7 +27,9 @@ import {
   isRustProductionFile,
   measureModulepreload,
   measureRustFunctions,
+  resolveBiomeBinary,
   runCli,
+  runFrontendFormatCheck,
   stripRustProductionTokens,
   tokenizeJs,
 } from "./check-arch-ratchets.mjs";
@@ -362,6 +364,7 @@ test("端到端棘轮验证：干净夹具通过、加 501 行函数非零退出
     const trackedLarge = ["assets/harness/core/a.js"];
     const initMetrics = collectArchRatchetMetrics(tempRoot, {
       rustfmtRunner: mockFmtOk,
+      frontendFormatRunner: mockFmtOk,
       largeFrontendFiles: trackedLarge,
     });
 
@@ -373,6 +376,7 @@ test("端到端棘轮验证：干净夹具通过、加 501 行函数非零退出
       measuredAt: "2026-12-11",
       metrics: {
         rustfmt: { maxUnformattedFiles: 0, allowedFiles: [], target: 0 },
+        frontendFormat: { maxUnformattedFiles: 0, allowedFiles: [], target: 0 },
         rustFunctionsGte500: { maxCount: 0, allowedFunctions: [], target: 0 },
         rustFunctionsGte300: { maxCount: 0 },
         internalUnderscoreKeys: {
@@ -405,7 +409,10 @@ test("端到端棘轮验证：干净夹具通过、加 501 行函数非零退出
     await writeText(tempRoot, "scripts/arch-ratchets.json", `${JSON.stringify(baselineDoc, null, 2)}\n`);
 
     // 1) 干净夹具应全部通过
-    const okCode = runCli(["--root", tempRoot, "--baseline", baselinePath], { rustfmtRunner: mockFmtOk });
+    const okCode = runCli(["--root", tempRoot, "--baseline", baselinePath], {
+      rustfmtRunner: mockFmtOk,
+      frontendFormatRunner: mockFmtOk,
+    });
     assert.equal(okCode, 0);
 
     // 2) 故意制造 501 行函数 + 新增未登记内部键 -> 校验失败，--update 拒绝修改基线
@@ -417,6 +424,7 @@ test("端到端棘轮验证：干净夹具通过、加 501 行函数非零退出
     );
     const badMetrics = collectArchRatchetMetrics(tempRoot, {
       rustfmtRunner: mockFmtOk,
+      frontendFormatRunner: mockFmtOk,
       largeFrontendFiles: trackedLarge,
     });
     const badEval = evaluateArchRatchets(badMetrics, baselineDoc);
@@ -426,6 +434,7 @@ test("端到端棘轮验证：干净夹具通过、加 501 行函数非零退出
 
     const rejectUpdateCode = runCli(["--root", tempRoot, "--baseline", baselinePath, "--update"], {
       rustfmtRunner: mockFmtOk,
+      frontendFormatRunner: mockFmtOk,
     });
     assert.equal(rejectUpdateCode, 1, "指标高于基线时 --update 必须拒绝写入并返回非零码");
     assert.equal(await readFile(baselinePath, "utf8"), beforeUpdateRaw, "拒绝更新后基线文件内容不得变化");
@@ -438,7 +447,7 @@ test("端到端棘轮验证：干净夹具通过、加 501 行函数非零退出
 
     const updateCode = runCli(
       ["--root", tempRoot, "--baseline", baselinePath, "--update", "--commit", "1111111111111111111111111111111111111111"],
-      { rustfmtRunner: mockFmtOk },
+      { rustfmtRunner: mockFmtOk, frontendFormatRunner: mockFmtOk },
     );
     assert.equal(updateCode, 0);
     const updatedBaseline = JSON.parse(await readFile(baselinePath, "utf8"));
@@ -453,6 +462,7 @@ test("端到端棘轮验证：干净夹具通过、加 501 行函数非零退出
     // 4) buildTightenedBaseline 再次执行在无变化时 changed=false
     const steadyMetrics = collectArchRatchetMetrics(tempRoot, {
       rustfmtRunner: mockFmtOk,
+      frontendFormatRunner: mockFmtOk,
       largeFrontendFiles: trackedLarge,
     });
     const steady = buildTightenedBaseline(steadyMetrics, updatedBaseline);
@@ -619,6 +629,84 @@ test("ARCH-R14 退役期限校验：过期日期、不高于当前版本与台�
     assert.ok(res.violations.some(v => v.source === "crates/demo/src/lib.rs" && v.reason.includes("2026-06-30")));
     assert.ok(res.violations.some(v => v.source.includes("退役台账") && v.reason.includes("2026-06-30")));
     assert.ok(res.violations.some(v => v.source.includes("退役台账") && v.reason.includes("v0.1.2")));
+  } finally {
+    await rm(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test("ARCH-R18 前端格式化门禁：写入一行多语句后 check-arch-ratchets 非零退出，格式化后恢复通过", async () => {
+  const repoRoot = resolve(import.meta.dirname, "..");
+  const tempRoot = await mkdtemp(join(tmpdir(), "elves-r18-ratchet-fmt-"));
+  try {
+    await copyFile(join(repoRoot, "biome.json"), join(tempRoot, "biome.json"));
+    await copyFile(join(repoRoot, ".gitignore"), join(tempRoot, ".gitignore"));
+    await writeText(tempRoot, "crates/elves-harness/src/runtime_contexts.rs", "pub(crate) struct AuthRuntime {}\n");
+    await writeText(tempRoot, "assets/harness/core/a.js", "export const ok = 1;\n");
+    await writeText(
+      tempRoot,
+      "assets/harness/index.html",
+      `<!doctype html><head>${MODULEPRELOAD_START_MARKER}<link rel="modulepreload" href="/core/a.js">${MODULEPRELOAD_END_MARKER}</head>\n`,
+    );
+    await writeText(tempRoot, "scripts/sample.mjs", "export const value = 42;\n");
+
+    const mockRustfmtOk = () => ({ ok: true, toolError: null, unformattedFiles: [] });
+    const trackedLarge = ["assets/harness/core/a.js"];
+    const initMetrics = collectArchRatchetMetrics(tempRoot, {
+      rustfmtRunner: mockRustfmtOk,
+      largeFrontendFiles: trackedLarge,
+    });
+    assert.equal(initMetrics.frontendFormat.ok, true);
+    assert.deepEqual(initMetrics.frontendFormat.unformattedFiles, []);
+
+    const baselinePath = join(tempRoot, "scripts/arch-ratchets.json");
+    const baselineDoc = {
+      schemaVersion: 2,
+      baselineCommit: "0000000000000000000000000000000000000000",
+      measuredOnCleanArchive: true,
+      measuredAt: "2026-12-12",
+      metrics: {
+        rustfmt: { maxUnformattedFiles: 0, allowedFiles: [], target: 0 },
+        frontendFormat: { maxUnformattedFiles: 0, allowedFiles: [], target: 0 },
+        rustFunctionsGte500: { maxCount: 0, allowedFunctions: [], target: 0 },
+        rustFunctionsGte300: { maxCount: 0 },
+        internalUnderscoreKeys: { maxOccurrences: 0, allowedKeys: [] },
+        directInternalKeyAccess: { maxCount: 0, target: 0 },
+        mutUnwrapOrExpect: { maxCount: 0, target: 0 },
+        errorTextSubstringChecks: { maxCount: 0, adapterAllowlist: [], target: 0 },
+        elvesDataDirectSqliteOpen: { maxCount: 0, target: 0 },
+        testHarnessJsSourceReads: { maxTotal: 0, maxByFile: {} },
+        frontendExportLet: { maxCount: 0 },
+        legacyWindowStateFields: { maxCount: 0, target: 0 },
+        importFallbackChecks: { maxCount: 0, target: 0 },
+        modulepreload: {
+          maxEntries: initMetrics.modulepreload.entries,
+          maxBytes: initMetrics.modulepreload.totalBytes + 128,
+        },
+        cssImportant: { maxCount: 0 },
+        frontendLargeFileLines: { maxByFile: { "assets/harness/core/a.js": 10 } },
+        runtimeContextsPubCrateFields: { maxCount: 0 },
+      },
+    };
+    await writeText(tempRoot, "scripts/arch-ratchets.json", `${JSON.stringify(baselineDoc, null, 2)}\n`);
+
+    assert.equal(runCli(["--root", tempRoot, "--baseline", baselinePath], { rustfmtRunner: mockRustfmtOk }), 0);
+
+    // 写入一行多语句，必须被真实 Biome 门禁拦下（非零退出）
+    await writeText(tempRoot, "assets/harness/core/a.js", "export const a = 1; export const b = 2;\n");
+    const badCheck = runFrontendFormatCheck(tempRoot);
+    assert.equal(badCheck.ok, false);
+    assert.deepEqual(badCheck.unformattedFiles, ["assets/harness/core/a.js"]);
+    assert.equal(runCli(["--root", tempRoot, "--baseline", baselinePath], { rustfmtRunner: mockRustfmtOk }), 1);
+
+    // 经真实 Biome 格式化后必须恢复退出码 0
+    const biomeBin = resolveBiomeBinary(tempRoot);
+    assert.ok(biomeBin, "应能定位平台原生 Biome 可执行文件");
+    const fmtRes = spawnHiddenSync(biomeBin, ["format", "--write", "assets/harness/core/a.js"], {
+      cwd: tempRoot,
+      encoding: "utf8",
+    });
+    assert.equal(fmtRes.status, 0);
+    assert.equal(runCli(["--root", tempRoot, "--baseline", baselinePath], { rustfmtRunner: mockRustfmtOk }), 0);
   } finally {
     await rm(tempRoot, { recursive: true, force: true });
   }

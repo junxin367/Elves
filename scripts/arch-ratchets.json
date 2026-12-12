@@ -10,6 +10,11 @@
       "allowedFiles": [],
       "target": 0
     },
+    "frontendFormat": {
+      "maxUnformattedFiles": 0,
+      "allowedFiles": [],
+      "target": 0
+    },
     "rustFunctionsGte500": {
       "maxCount": 0,
       "allowedFunctions": [],
