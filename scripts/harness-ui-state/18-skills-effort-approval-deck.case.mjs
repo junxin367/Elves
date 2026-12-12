@@ -5,6 +5,7 @@ import { localPage, nextTick, cleanupStack, deferred } from "./fixtures.mjs";
 import { TestElement, testNode } from "./element.mjs";
 import { readFile } from "node:fs/promises";
 import { loadHarnessCss } from "../harness-css-helper.mjs";
+import { validateStaticArchitectureContracts } from "../check-harness-assets.mjs";
 import { createHarnessModuleLoader, withHarnessMocks } from "../harness-esm-loader.mjs";
 import { localFileReference } from "../../assets/harness/file-reference.js";
 import { decodeLocalSkillUri, resolveMessageSkillPath } from "../../assets/harness/skill-path.js";
@@ -1401,10 +1402,30 @@ test("UI-004 审查排漏回归：定时任务新建无幽灵态、编辑保真�
     },
   );
 
-  // 5) check-harness-assets.mjs P1-4：双向键序与重复字典门禁正则有效性
-  const checkSrc = await readFile(new URL("../check-harness-assets.mjs", import.meta.url), "utf8");
-  assert.match(checkSrc, /duplicateEffortMapPattern/, "静态门禁必须拦截任意变量名重复定义思考深度映射字典");
-  assert.match(checkSrc, /推理等级\|推理强度\|思路深度\|思考等级/, "静态门禁必须覆盖四类旧称防回流");
+  // 5) check-harness-assets.mjs P1-4：直接调用静态架构门禁校验双向键序、任意变量名重复字典与四类旧称拦截有效性
+  const dupMapFindings = validateStaticArchitectureContracts({
+    "features/custom.js": 'const customScale = { low: "低", xhigh: "超高" };',
+  });
+  assert.ok(
+    dupMapFindings.some(msg => msg.includes("思考深度映射字典")),
+    "静态门禁必须拦截任意变量名重复定义思考深度映射字典",
+  );
+  const reverseOptionFindings = validateStaticArchitectureContracts({
+    "features/custom-opt.js": 'const opts = [{ label: "High", value: "high" }];',
+  });
+  assert.ok(
+    reverseOptionFindings.some(msg => msg.includes("英文思考深度选项表")),
+    "静态门禁必须拦截反序键的英文思考深度选项表",
+  );
+  for (const legacyTerm of ["推理等级", "推理强度", "思路深度", "思考等级"]) {
+    const legacyFindings = validateStaticArchitectureContracts({
+      "features/legacy-term.js": `const title = "${legacyTerm}";`,
+    });
+    assert.ok(
+      legacyFindings.some(msg => msg.includes("思考深度")),
+      `静态门禁必须覆盖旧称防回流：${legacyTerm}`,
+    );
+  }
 });
 
 test("Codex Skill 标签第 3 轮审查排漏回归：单气泡纯文字选区、0 字符擦边空壳、WSL 正斜杠 UNC 渲染、混斜杠路径与非 BMP 大小写 Esc 抑制", async () => {
