@@ -82,7 +82,7 @@ fn command_diagnostic_summarizes_tls_panics() {
     let diagnostic = command_diagnostic(&output);
     assert_eq!(
         diagnostic,
-        "连接 zrok 控制服务超时（TLS handshake timeout），请稍后重试"
+        "连接 zrok 控制服务超时（TLS 握手超时），请稍后重试"
     );
 }
 
@@ -138,7 +138,7 @@ async fn reserved_name_query_stops_after_second_tls_timeout() {
 
     assert_eq!(
         error.to_string(),
-        "无法读取 zrok 固定公网名称：连接 zrok 控制服务超时（TLS handshake timeout），请稍后重试"
+        "无法读取 zrok 固定公网名称：连接 zrok 控制服务超时（TLS 握手超时），请稍后重试"
     );
     commands.assert_calls(&["list", "list"]);
 }
@@ -814,7 +814,7 @@ async fn failed_start_preflight_keeps_current_process_and_origin() {
                 ("list", command_failure("panic: TLS handshake timeout")),
             ],
             vec!["status", "list", "list"],
-            "TLS handshake timeout",
+            "TLS 握手超时",
         ),
     ] {
         let commands = ScriptedCommands::new(replies);

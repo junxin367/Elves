@@ -6,6 +6,7 @@ use tokio::io::AsyncBufReadExt;
 
 use super::CodexHarness;
 use super::store::{Data, QueueGate};
+use crate::item_ref::FrameRef;
 
 const UNKNOWN_END: &str = "上次任务未确认正常结束，待发送消息已暂停；请手动重试。";
 const INTERRUPTED_END: &str = "上次任务被中断或失败，待发送消息已暂停；请手动重试。";
@@ -263,9 +264,7 @@ impl CodexHarness {
         {
             return Ok(false);
         }
-        let generation = frame[elves_protocol_types::internal_keys::KEY_GENERATION]
-            .as_str()
-            .unwrap_or("");
+        let generation = FrameRef::new(frame).generation().unwrap_or("");
         let projection = self.projection.read().await;
         if !generation.is_empty() && generation != projection.generation {
             return Ok(false);

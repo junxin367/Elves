@@ -7,7 +7,6 @@ use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
-use elves_protocol_types::internal_keys::KEY_NATIVE_PREVIEW;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, BufReader};
@@ -253,16 +252,14 @@ struct SharedPreview {
 
 impl SharedPreview {
     fn matches(&self, turn: &Value) -> bool {
+        let turn_ref = elves_protocol_types::TurnRef::new(turn);
         matches!(
             turn["status"].as_str(),
             Some("inProgress" | "pending" | "unknown")
-        ) && !elves_protocol_types::TurnRef::new(turn).native_done()
-            && turn[elves_protocol_types::internal_keys::KEY_PROCESS].as_str()
-                == Some(self.generation.as_str())
-            && elves_protocol_types::TurnRef::new(turn).native_user_id()
-                == Some(self.native_user_id.as_str())
-            && turn[elves_protocol_types::internal_keys::KEY_NATIVE_PREVIEW_BASIS].as_str()
-                == Some(self.basis.as_str())
+        ) && !turn_ref.native_done()
+            && turn_ref.process() == Some(self.generation.as_str())
+            && turn_ref.native_user_id() == Some(self.native_user_id.as_str())
+            && turn_ref.native_preview_basis() == Some(self.basis.as_str())
     }
 }
 
@@ -315,7 +312,7 @@ fn project_claude_displayed_turn(
                 "text": preview.text,
                 "status": if turn["status"] == "inProgress" { "inProgress" } else { "unknown" }
             });
-            item[KEY_NATIVE_PREVIEW] = json!(true);
+            elves_protocol_types::ItemMut::new(&mut item).set_native_preview(true);
             item
         });
     project_claude_message_timestamps(turn);
@@ -430,9 +427,11 @@ impl Conversation {
             let mut turns: Vec<Arc<Value>> = self.turns.as_arcs().to_vec();
             // 标记为已退役伪轮次：计入总消费去重，但不参与活跃分支缓存倒计时。
             let mut retired = json!({});
-            retired[elves_protocol_types::internal_keys::KEY_METRICS_RETIRED] = json!(true);
-            retired[elves_protocol_types::internal_keys::KEY_METRICS_REQUESTS] =
-                json!(self.spent_requests);
+            {
+                let mut retired_mut = elves_protocol_types::TurnMut::new(&mut retired);
+                retired_mut.set_metrics_retired(true);
+                retired_mut.set_metrics_requests(json!(self.spent_requests));
+            }
             turns.push(Arc::new(retired));
             super::session_metrics::claude_at(&turns, live_now)
         };

@@ -223,9 +223,12 @@ pub(super) fn project_compactions(
                 "itemsComplete": true,
                 "items": [item]
             });
-            turn[elves_protocol_types::internal_keys::KEY_NATIVE_USER_ID] =
-                turn["items"][0]["id"].clone();
-            elves_protocol_types::TurnMut::new(&mut turn).set_native_done(true);
+            let native_user_id = turn["items"][0]["id"].clone();
+            {
+                let mut turn_mut = elves_protocol_types::TurnMut::new(&mut turn);
+                turn_mut.set_native_user_id(native_user_id);
+                turn_mut.set_native_done(true);
+            }
             standalone.push(turn);
         }
     }

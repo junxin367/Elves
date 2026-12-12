@@ -3,6 +3,7 @@ use elves_protocol_types::internal_keys::*;
 use serde_json::{Value, json};
 
 use super::ApiError;
+use crate::item_ref::{PayloadMapMut, PayloadMapRef, PayloadRef};
 
 /// 用户选择方案 A：草稿中行内 `@` 工作区文件/目录提及上限，与后端行内提取上限保持一致。
 pub(crate) const MAX_FILE_MENTIONS: usize = 32;
@@ -69,15 +70,15 @@ pub(crate) fn prompt(payload: &Value) -> &Value {
 /// 供会话默认标题（侧边 15 字 / Claude 30 字 / AGY 36 字）使用的纯净源文本：
 /// 含引用时优先取纯提问（空正文仅引用时取首条引用脱壳摘要），避免首行 `> [AI]` 污染标题。
 pub(crate) fn title_prompt(payload: &Value) -> &Value {
-    payload
-        .get(KEY_QUOTE_TITLE_SOURCE)
+    PayloadRef::new(payload)
+        .quote_title_source_value()
         .unwrap_or_else(|| prompt(payload))
 }
 
 /// 供 AI 自动命名使用的源文本：纯提问置于最前避免被截断，末尾附极简引用出处摘要。
 pub(crate) fn naming_prompt(payload: &Value) -> &Value {
-    payload
-        .get(KEY_QUOTE_NAMING_SOURCE)
+    PayloadRef::new(payload)
+        .quote_naming_source_value()
         .unwrap_or_else(|| title_prompt(payload))
 }
 
@@ -165,8 +166,8 @@ pub(crate) fn fingerprint(action: &str, payload: &Value) -> String {
 }
 
 pub(crate) fn operation_fingerprint(action: &str, payload: &Value) -> String {
-    payload[KEY_QUEUE_EDIT_FINGERPRINT]
-        .as_str()
+    PayloadRef::new(payload)
+        .queue_edit_fingerprint()
         .map(str::to_owned)
         .unwrap_or_else(|| fingerprint(action, payload))
 }
@@ -174,7 +175,8 @@ pub(crate) fn operation_fingerprint(action: &str, payload: &Value) -> String {
 const MAX_DRAFT_ORDER: u64 = 100_000;
 
 fn has_valid_optional_order(obj: &serde_json::Map<String, Value>) -> bool {
-    obj.get(KEY_ORDER)
+    PayloadMapRef::new(obj)
+        .order_value()
         .is_none_or(|value| value.as_u64().is_some_and(|n| n <= MAX_DRAFT_ORDER))
 }
 
@@ -209,7 +211,7 @@ pub(crate) fn validate_draft(payload: &Value) -> Result<(), ApiError> {
                     || skills.iter().any(|s| {
                         s.as_object()
                             .is_none_or(|obj| !has_valid_optional_order(obj))
-                            || s[KEY_OFFSET].as_u64().is_none_or(|n| n > 128 * 1024)
+                            || PayloadRef::new(s).offset().is_none_or(|n| n > 128 * 1024)
                             || s["name"]
                                 .as_str()
                                 .is_none_or(|s| s.is_empty() || s.len() > 256)
@@ -271,9 +273,8 @@ pub(crate) fn validate_draft(payload: &Value) -> Result<(), ApiError> {
                             && !pid.chars().any(|c| c.is_control() || c == '\u{7f}')
                     }),
                 };
-                let offset_ok = obj
-                    .get(KEY_OFFSET)
-                    .and_then(Value::as_u64)
+                let offset_ok = PayloadMapRef::new(obj)
+                    .offset()
                     .is_some_and(|n| n <= 128 * 1024);
                 let order_ok = has_valid_optional_order(obj);
                 // 携带 projectId 的跨项目提及必须附带前端序列化产出的精确 promptRange，杜绝无定位信息静默落为当前工作区相对路径。
@@ -398,7 +399,7 @@ pub(crate) fn edit_content(
     let updated_obj = updated
         .as_object_mut()
         .ok_or_else(|| ApiError::new(400, "排队消息载荷必须是对象"))?;
-    updated_obj.remove(KEY_AGY_EXTERNAL_MEDIA_BLOCKS);
+    PayloadMapMut::new(updated_obj).clear_agy_external_media_blocks();
     for internal_key in [
         KEY_WORKSPACE_MENTIONS,
         KEY_QUOTE_TITLE_SOURCE,

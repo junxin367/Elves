@@ -1234,7 +1234,7 @@ async fn read_reserved_names(
         let mut output = commands
             .run(program, &["list", "names", "--json"], COMMAND_TIMEOUT)
             .await?;
-        if !output.success && command_diagnostic(&output).contains("TLS handshake timeout") {
+        if !output.success && is_tls_handshake_timeout(&output) {
             tokio::time::sleep(NAME_QUERY_RETRY_DELAY).await;
             output = commands
                 .run(program, &["list", "names", "--json"], COMMAND_TIMEOUT)
@@ -1450,6 +1450,17 @@ fn limited_text(bytes: &[u8]) -> String {
         .to_string()
 }
 
+fn is_tls_handshake_timeout(output: &CommandOutput) -> bool {
+    let text = if output.stderr.trim().is_empty() {
+        output.stdout.trim()
+    } else {
+        output.stderr.trim()
+    };
+    let diagnostic = status_without_ansi_styles(text);
+    elves_protocol_types::classify_zrok_diagnostic_output(&diagnostic)
+        == elves_protocol_types::ElvesErrorKind::TlsHandshakeTimeout
+}
+
 fn command_diagnostic(output: &CommandOutput) -> String {
     let text = if output.stderr.trim().is_empty() {
         output.stdout.trim()
@@ -1460,7 +1471,7 @@ fn command_diagnostic(output: &CommandOutput) -> String {
     if elves_protocol_types::classify_zrok_diagnostic_output(&diagnostic)
         == elves_protocol_types::ElvesErrorKind::TlsHandshakeTimeout
     {
-        return "连接 zrok 控制服务超时（TLS handshake timeout），请稍后重试".into();
+        return "连接 zrok 控制服务超时（TLS 握手超时），请稍后重试".into();
     }
     let message = diagnostic
         .lines()

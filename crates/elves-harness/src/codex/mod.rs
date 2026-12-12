@@ -58,6 +58,8 @@ use anyhow::Context;
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, mpsc};
 
+use crate::item_ref::{FrameMut, FrameRef};
+
 use super::execution;
 use super::recent_priority::RecentPriority;
 use super::{ApiError, HarnessAuthorization, HarnessController};
@@ -380,17 +382,15 @@ impl CodexHarness {
                         if matches!(
                             frame["method"].as_str(),
                             Some("harness/connected" | "harness/disconnected")
-                        ) || frame[elves_protocol_types::internal_keys::KEY_GENERATION]
-                            == service.projection.read().await.generation
+                        ) || FrameRef::new(&frame).generation()
+                            == Some(service.projection.read().await.generation.as_str())
                         {
                             service.side_idle.lock().await.observe(&frame);
                             service.idle_reclaim.lock().await.observe(&frame);
                         }
                         service.observe_open_commands(&frame).await;
                         // 加载标记只属于当前独立引擎；收到卸载事件后清除旧代次记录。
-                        let generation = frame[elves_protocol_types::internal_keys::KEY_GENERATION]
-                            .as_str()
-                            .unwrap_or("");
+                        let generation = FrameRef::new(&frame).generation().unwrap_or("");
                         if frame["method"] == "thread/deleted"
                             && generation == service.projection.read().await.generation
                         {
@@ -441,8 +441,7 @@ impl CodexHarness {
                         };
                         let affected = frame["params"]["threadId"].as_str().map(str::to_owned);
                         let generation_finished = frame["method"] == "turn/completed"
-                            && frame[elves_protocol_types::internal_keys::KEY_QUEUE_RECOVERY_CHECK]
-                                != true;
+                            && !FrameRef::new(&frame).is_queue_recovery_check();
                         let is_compaction_end = frame["method"] == "turn/completed"
                             || (frame["method"] == "item/completed"
                                 && frame["params"]["item"]["type"] == "contextCompaction");
@@ -702,10 +701,11 @@ impl CodexHarness {
             .await
             .connected(&connection.generation, connection.generation_index);
         let mut connected = json!({"method": "harness/connected"});
-        connected[elves_protocol_types::internal_keys::KEY_GENERATION] =
-            json!(connection.generation);
-        connected[elves_protocol_types::internal_keys::KEY_GENERATION_INDEX] =
-            json!(connection.generation_index);
+        {
+            let mut frame_mut = FrameMut::new(&mut connected);
+            frame_mut.set_generation(connection.generation.as_str());
+            frame_mut.set_generation_index(connection.generation_index);
+        }
         self.projection.write().await.ingest(connected);
         Ok(())
     }
@@ -1248,13 +1248,9 @@ impl CodexHarness {
     /// 保活覆盖所有未结束命令，不能把这些命令推定为产品后台任务。只接受当前连接的事件。
     async fn observe_open_commands(self: &Arc<Self>, frame: &Value) {
         let method = frame["method"].as_str().unwrap_or("");
-        let generation = frame[elves_protocol_types::internal_keys::KEY_GENERATION]
-            .as_str()
-            .unwrap_or("");
+        let generation = FrameRef::new(frame).generation().unwrap_or("");
         if method == "harness/connected" {
-            let server = frame[elves_protocol_types::internal_keys::KEY_SERVER]
-                .as_str()
-                .map(str::to_owned);
+            let server = FrameRef::new(frame).server().map(str::to_owned);
             *self.connection_identity.lock().await = (generation.to_owned(), server.clone());
             self.open_commands
                 .lock()

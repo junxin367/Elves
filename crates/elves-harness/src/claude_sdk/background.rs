@@ -150,8 +150,8 @@ impl BackgroundTasks {
                     let mut task = self.task(id);
                     task.describe(value);
                     task.started_at_ms = task.started_at_ms.or_else(|| {
-                        value[elves_protocol_types::internal_keys::KEY_ELVES_TASK_STARTED_AT_MS]
-                            .as_u64()
+                        elves_protocol_types::FrameRef::new(value)
+                            .elves_task_started_at_ms()
                             .filter(|value| *value > 0)
                     });
                     next.insert(id.to_owned(), task);
@@ -195,8 +195,8 @@ impl BackgroundTasks {
                         .and_then(|value| u64::try_from(value.timestamp_millis()).ok())
                         .filter(|value| *value > 0)
                         .or_else(|| {
-                            frame[elves_protocol_types::internal_keys::KEY_ELVES_TASK_STARTED_AT_MS]
-                                .as_u64()
+                            elves_protocol_types::FrameRef::new(frame)
+                                .elves_task_started_at_ms()
                                 .filter(|value| *value > 0)
                         })
                 });

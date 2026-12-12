@@ -1,5 +1,5 @@
 //! 引导送达与执行完成分开确认；支持原生转录落盘直认与前序 prompt 让位秒级接单（双层状态模型），不把管道写入当成送达。
-use elves_protocol_types::{TurnMut, TurnRef, internal_keys::*};
+use elves_protocol_types::{TurnMut, TurnRef};
 
 use super::*;
 
@@ -250,7 +250,7 @@ impl Antigravity {
                         .as_array()
                         .into_iter()
                         .flatten()
-                        .chain(turn.get(KEY_PENDING_USER_ITEM))
+                        .chain(TurnRef::new(turn).pending_user_item())
                         .find(|item| item["type"] == "userMessage")
                 })
                 .and_then(|item| item["content"].as_array())
@@ -1119,8 +1119,8 @@ impl Antigravity {
                     items.push(item.clone());
                 }
             }
-            if turn[KEY_SIDE_BOUNDARY_STEERING_ID].as_str() == Some(message.id.as_str()) {
-                TurnMut::new(turn).remove_field(KEY_SIDE_BOUNDARY_STEERING_ID);
+            if TurnRef::new(turn).side_boundary_steering_id() == Some(message.id.as_str()) {
+                TurnMut::new(turn).clear_side_boundary_steering_id();
             }
             c.remote_queue.confirm_sent(&message.id);
             if injected_side_boundary && let Some(side) = c.side.as_mut() {
@@ -1202,8 +1202,8 @@ impl Antigravity {
                 // 明确送达失败（原生未受理）：释放该引导持有的在途分界占位，允许重试或后续消息补发分界；
                 // outcome_unknown 时可能已被原生落盘，保留占位防止重发双分界。
                 for turn in &mut c.turns {
-                    if turn[KEY_SIDE_BOUNDARY_STEERING_ID].as_str() == Some(message_id) {
-                        TurnMut::new(turn).remove_field(KEY_SIDE_BOUNDARY_STEERING_ID);
+                    if TurnRef::new(turn).side_boundary_steering_id() == Some(message_id) {
+                        TurnMut::new(turn).clear_side_boundary_steering_id();
                         released_boundary = true;
                     }
                 }

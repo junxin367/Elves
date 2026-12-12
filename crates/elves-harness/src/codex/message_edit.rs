@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use super::commands::payload_hash;
 use super::store::Queued;
 use super::{CodexHarness, HarnessAuthorization, error, required, sent_key};
+use crate::item_ref::PayloadRef;
 
 pub(super) fn history_head(latest: Option<&Value>) -> Value {
     latest
@@ -303,9 +304,8 @@ impl CodexHarness {
         };
         let cwd_raw = identity["thread"]["cwd"].as_str().filter(|s| !s.is_empty());
         let cwd_norm = cwd_raw.map(normalize_cmp_path);
-        let mut prev_quote_targets: HashSet<String> = payload
-            [elves_protocol_types::internal_keys::KEY_PREVIOUS_QUOTE_WORKSPACE_PATHS]
-            .as_array()
+        let mut prev_quote_targets: HashSet<String> = PayloadRef::new(payload)
+            .previous_quote_workspace_paths()
             .into_iter()
             .flatten()
             .filter_map(Value::as_str)
@@ -424,8 +424,8 @@ impl CodexHarness {
             .filter_map(|item| item["path"].as_str())
             .map(normalize_cmp_path)
             .collect();
-        for mention in payload[elves_protocol_types::internal_keys::KEY_WORKSPACE_MENTIONS]
-            .as_array()
+        for mention in PayloadRef::new(payload)
+            .workspace_mentions()
             .into_iter()
             .flatten()
         {

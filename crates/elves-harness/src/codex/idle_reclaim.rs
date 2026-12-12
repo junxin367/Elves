@@ -23,6 +23,7 @@ use tokio::sync::{Mutex, OwnedMutexGuard};
 use super::side_idle::safe_status;
 use super::{CodexHarness, error};
 use crate::codex_service::{ServiceDispatchGuard, ServiceDispatchPermit};
+use crate::item_ref::FrameRef;
 
 /// 用户确认的默认空闲阈值：主会话 20 分钟无活动自动退订；私有服务全空闲且有残留子进程时热待机 10 分钟换代。
 pub(super) const MAIN_THREAD_IDLE_TIMEOUT: Duration = Duration::from_secs(20 * 60);
@@ -144,19 +145,14 @@ impl IdleReclaimState {
         let method = frame["method"].as_str().unwrap_or("");
         match method {
             "harness/connected" => {
+                let frame_ref = FrameRef::new(frame);
                 self.connected(
-                    frame[elves_protocol_types::internal_keys::KEY_GENERATION]
-                        .as_str()
-                        .unwrap_or(""),
-                    frame[elves_protocol_types::internal_keys::KEY_GENERATION_INDEX]
-                        .as_u64()
-                        .unwrap_or(0),
+                    frame_ref.generation().unwrap_or(""),
+                    frame_ref.generation_index().unwrap_or(0),
                 );
             }
             "harness/disconnected" => {
-                let generation = frame[elves_protocol_types::internal_keys::KEY_GENERATION]
-                    .as_str()
-                    .unwrap_or("");
+                let generation = FrameRef::new(frame).generation().unwrap_or("");
                 self.main_threads
                     .retain(|_, entry| entry.generation != generation);
                 self.server_idle_since = None;
@@ -232,11 +228,13 @@ impl ServiceDispatchPermit for MainIdlePermit {
 fn is_method_not_found(err: &anyhow::Error) -> bool {
     err.downcast_ref::<super::runtime::UnsupportedMethod>()
         .is_some()
-        || err
-            .downcast_ref::<super::super::ApiError>()
-            .is_some_and(|api| {
-                api.error_kind() == elves_protocol_types::ElvesErrorKind::MethodNotSupported
-            })
+        || err.chain().any(|cause| {
+            cause
+                .downcast_ref::<super::super::ApiError>()
+                .is_some_and(|api| {
+                    api.error_kind() == elves_protocol_types::ElvesErrorKind::MethodNotSupported
+                })
+        })
         || elves_protocol_types::classify_codex_rpc_error(None, None, &format!("{err:#}"))
             == elves_protocol_types::ElvesErrorKind::MethodNotSupported
 }

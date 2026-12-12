@@ -454,9 +454,9 @@ impl Ledger {
                     "id": format!("agy-local-turn-{step}"),
                     "turnStartedAtMs": at,
                 });
-                turn[elves_protocol_types::internal_keys::KEY_METRICS_USER_HASH] =
-                    json!(fingerprint);
-                elves_protocol_types::TurnMut::new(&mut turn).set_acp_usage(usage);
+                let mut tm = elves_protocol_types::TurnMut::new(&mut turn);
+                tm.set_metrics_user_hash(fingerprint.as_str());
+                tm.set_acp_usage(usage);
                 turn
             })
             .collect();

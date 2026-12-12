@@ -1,6 +1,7 @@
 use elves_protocol_types::action::{CommandAction, HarnessAction, QueueAction, ReadAction};
 
 use super::super::*;
+use crate::item_ref::{PayloadMut, PayloadRef};
 
 /// `call_backend` 入口校验并归一后的路由目标身份。
 struct BackendTarget {
@@ -22,9 +23,7 @@ impl HarnessController {
             return Err(ApiError::new(503, "远程服务正在关闭，操作尚未派发").into());
         }
         // 剥离仅限服务端内部写入的受信任多模态还原字段，防止客户端请求体伪造绕过暂存区与路径归属校验。
-        if let Some(obj) = payload.as_object_mut() {
-            obj.remove(elves_protocol_types::internal_keys::KEY_AGY_EXTERNAL_MEDIA_BLOCKS);
-        }
+        PayloadMut::new(&mut payload).clear_agy_external_media_blocks();
         let action_kind = HarnessAction::parse(action);
         let target = self
             .resolve_backend_target(&action_kind, &mut payload)
@@ -108,12 +107,12 @@ impl HarnessController {
             HarnessAction::Command(CommandAction::Queue(
                 QueueAction::Edit | QueueAction::CancelEdit
             ))
-        ) && payload
-            .get(elves_protocol_types::internal_keys::KEY_QUEUE_EDIT_FINGERPRINT)
+        ) && PayloadRef::new(payload)
+            .queue_edit_fingerprint_value()
             .is_none()
         {
-            payload[elves_protocol_types::internal_keys::KEY_QUEUE_EDIT_FINGERPRINT] =
-                json!(queue_input::fingerprint(action_kind.as_str(), payload));
+            let fingerprint = queue_input::fingerprint(action_kind.as_str(), payload);
+            PayloadMut::new(payload).set_queue_edit_fingerprint(json!(fingerprint));
         }
         let instance_id = payload
             .get("instanceId")

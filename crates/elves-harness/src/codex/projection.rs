@@ -1,11 +1,11 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
-use elves_protocol_types::internal_keys::*;
 use serde_json::{Value, json};
 
 use super::super::now_ms;
 use super::super::recent_priority::RecentPriority;
+use crate::item_ref::{FrameMut, FrameRef};
 
 const MAX_EVENTS: usize = 2048;
 const MAX_NOTIFICATIONS: usize = 256;
@@ -1061,14 +1061,14 @@ impl Projection {
     }
 
     pub fn ingest(&mut self, frame: Value) {
-        let observed_at = frame[KEY_GENERATION_OBSERVED_AT_MS]
-            .as_u64()
+        let observed_at = FrameRef::new(&frame)
+            .generation_observed_at_ms()
             .unwrap_or_else(now_ms);
         self.ingest_at(frame, observed_at);
     }
 
     fn ingest_at(&mut self, mut frame: Value, observed_at: u64) {
-        let generation = frame[KEY_GENERATION].as_str().unwrap_or("").to_owned();
+        let generation = FrameRef::new(&frame).generation().unwrap_or("").to_owned();
         if frame["method"] == "harness/connected" {
             self.ingest_connected(&frame, &generation);
             return;
@@ -1201,7 +1201,7 @@ impl Projection {
                 if let Some(mut request) =
                     async_question(&id, &frame["params"]["turnId"], &frame["params"]["item"])
                 {
-                    request[KEY_GENERATION] = json!(&generation);
+                    FrameMut::new(&mut request).set_generation(generation.as_str());
                     self.ingest(request);
                 }
             }
@@ -1295,7 +1295,7 @@ impl Projection {
     }
 
     fn ingest_connected(&mut self, frame: &Value, generation: &str) {
-        let index = frame[KEY_GENERATION_INDEX].as_u64().unwrap_or(0);
+        let index = FrameRef::new(frame).generation_index().unwrap_or(0);
         if index <= self.generation_index {
             return;
         }
@@ -1603,7 +1603,7 @@ impl Projection {
                     json!({
                         "turnId": turn_id,
                         "status": "failed",
-                        "recoveryCheck": frame[KEY_QUEUE_RECOVERY_CHECK] == true
+                        "recoveryCheck": FrameRef::new(frame).is_queue_recovery_check()
                     }),
                 );
                 if matches_active || !self.active.contains_key(id) {
@@ -1672,7 +1672,7 @@ impl Projection {
         if let Some(turn_id) = turn["id"].as_str() {
             self.last_turn_ids.insert(id.to_owned(), turn_id.to_owned());
         }
-        if frame[KEY_QUEUE_RECOVERY_CHECK] != true
+        if !FrameRef::new(frame).is_queue_recovery_check()
             && let Some(timing) = self
                 .generation_timings
                 .get_mut(id)
@@ -1779,7 +1779,7 @@ impl Projection {
                 } else {
                     frame["params"]["turn"]["status"].clone()
                 },
-                "recoveryCheck": frame[KEY_QUEUE_RECOVERY_CHECK] == true
+                "recoveryCheck": FrameRef::new(frame).is_queue_recovery_check()
             }),
         );
         if self

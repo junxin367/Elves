@@ -3,12 +3,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
-use elves_protocol_types::internal_keys::*;
 use futures_util::{StreamExt, stream};
 use serde_json::{Value, json};
 
 use super::{CodexHarness, error, required};
 use crate::codex_service::{normalize_subagent_thread, normalize_thread, subagent_parent_id};
+use crate::item_ref::{ThreadMut, ThreadRef};
 
 // 只保留当前连接的少量子智能体元数据；正文通过只读接口读取，不在服务状态文件持久化临时会话。
 const MAX_OBSERVED_CHILDREN: usize = 512;
@@ -168,7 +168,7 @@ impl SubagentState {
             .threads
             .entry(id.to_owned())
             .or_insert_with(|| json!({}));
-        entry[KEY_UNAVAILABLE] = json!(raw[KEY_UNAVAILABLE] == true);
+        ThreadMut::new(entry).set_unavailable(ThreadRef::new(raw).is_unavailable());
         for key in [
             "id",
             "cwd",
@@ -185,11 +185,13 @@ impl SubagentState {
             "updatedAt",
             "model",
             "reasoningEffort",
-            KEY_LATEST_TURN,
         ] {
             if let Some(value) = raw.get(key) {
                 entry[key] = value.clone();
             }
+        }
+        if let Some(value) = ThreadRef::new(raw).latest_turn_raw() {
+            ThreadMut::new(entry).set_latest_turn(value.clone());
         }
     }
 
@@ -235,14 +237,15 @@ impl SubagentState {
         };
         match method {
             "thread/closed" | "thread/unloaded" => {
-                thread[KEY_UNAVAILABLE] = json!(true);
+                ThreadMut::new(thread).set_unavailable(true);
                 thread["status"] = json!({"type":"notLoaded"});
             }
             "thread/status/changed" => thread["status"] = frame["params"]["status"].clone(),
             "turn/started" | "turn/completed" => {
                 let turn = &frame["params"]["turn"];
-                thread[KEY_LATEST_TURN] = json!({"id":turn["id"],"status":turn["status"],
-                    "turnStartedAtMs":turn["turnStartedAtMs"],"startedAt":turn["startedAt"]});
+                ThreadMut::new(thread)
+                    .set_latest_turn(json!({"id":turn["id"],"status":turn["status"],
+                    "turnStartedAtMs":turn["turnStartedAtMs"],"startedAt":turn["startedAt"]}));
             }
             "thread/settings/updated" => {
                 let settings = frame["params"]
@@ -631,11 +634,12 @@ impl CodexHarness {
                 Ok(result) if result["id"] == id => {
                     if normalize_subagent_thread(&result).is_ok() {
                         let mut fresh = result;
-                        if fresh[KEY_LATEST_TURN].is_null()
-                            && let Some(latest) =
-                                rows.get(&id).and_then(|row| row.get(KEY_LATEST_TURN))
+                        if ThreadRef::new(&fresh).latest_turn().is_none()
+                            && let Some(latest) = rows
+                                .get(&id)
+                                .and_then(|row| ThreadRef::new(row).latest_turn_raw())
                         {
-                            fresh[KEY_LATEST_TURN] = latest.clone();
+                            ThreadMut::new(&mut fresh).set_latest_turn(latest.clone());
                         }
                         rows.insert(id, fresh);
                     } else {
@@ -645,7 +649,7 @@ impl CodexHarness {
                 }
                 _ => {
                     if let Some(row) = rows.get_mut(&id) {
-                        row[KEY_UNAVAILABLE] = json!(true);
+                        ThreadMut::new(row).set_unavailable(true);
                     }
                     complete = false;
                 }
@@ -686,12 +690,17 @@ impl CodexHarness {
         let summaries = stream::iter(confirmed).map(|raw| async move {
             let id = required(&raw, "id")?;
             let latest = self.latest_turn_meta(id).await;
-            let turn = latest.as_ref().ok().and_then(Option::as_ref).unwrap_or(&raw[KEY_LATEST_TURN]);
+            let turn = latest
+                .as_ref()
+                .ok()
+                .and_then(Option::as_ref)
+                .or_else(|| ThreadRef::new(&raw).latest_turn_raw())
+                .unwrap_or(&Value::Null);
             let status = raw["status"].as_str().or_else(|| raw["status"]["type"].as_str()).unwrap_or("");
             let waiting = status == "waiting" || raw["status"]["activeFlags"].as_array()
                 .is_some_and(|flags| flags.iter().any(|flag| flag == "waitingOnApproval" || flag == "waitingOnUserInput"));
             let terminal = matches!(turn["status"].as_str(), Some("completed" | "failed" | "interrupted" | "cancelled" | "canceled"));
-            let state = if raw[KEY_UNAVAILABLE] == true && !terminal { "unknown" }
+            let state = if ThreadRef::new(&raw).is_unavailable() && !terminal { "unknown" }
                 else if waiting { "waiting" } else if status == "active" || turn["status"] == "inProgress" { "active" }
                 else if terminal { "done" } else { "unknown" };
             let normalized = normalize_subagent_thread(&raw)?;

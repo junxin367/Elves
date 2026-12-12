@@ -1,4 +1,4 @@
-use elves_protocol_types::{TurnMut, TurnRef, internal_keys::*};
+use elves_protocol_types::{TurnMut, TurnRef};
 
 use super::*;
 
@@ -1250,9 +1250,9 @@ impl Conversation {
                 }
                 let mut tm = TurnMut::new(turn);
                 tm.clear_pending_user_item();
-                tm.remove_field(KEY_PENDING_PROMPTS);
-                tm.remove_field(KEY_SIDE_BOUNDARY_INJECTED);
-                tm.remove_field(KEY_SIDE_BOUNDARY_STEERING_ID);
+                tm.clear_pending_prompts();
+                tm.clear_side_boundary_injected();
+                tm.clear_side_boundary_steering_id();
                 projection::finalize_turn_items(turn, false, true, now);
             }
         }

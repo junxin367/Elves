@@ -1019,8 +1019,7 @@ pub(super) fn normalize_loaded_turns<T: crate::turn_cache::TurnMut>(
     for turn_slot in turns.iter_mut() {
         let needs_cleanup = {
             let tv = turn_slot.as_value();
-            tv.get(elves_protocol_types::internal_keys::KEY_SESSION_MISSING)
-                .is_some()
+            elves_protocol_types::TurnRef::new(tv).session_missing()
                 || tv["items"]
                     .as_array()
                     .is_some_and(|items| items.iter().any(|item| item["pendingSteering"] == true))
@@ -1031,8 +1030,7 @@ pub(super) fn normalize_loaded_turns<T: crate::turn_cache::TurnMut>(
             continue;
         }
         let turn = turn_slot.as_value_mut();
-        elves_protocol_types::TurnMut::new(turn)
-            .remove_field(elves_protocol_types::internal_keys::KEY_SESSION_MISSING);
+        elves_protocol_types::TurnMut::new(turn).take_session_missing();
         if let Some(items) = turn["items"].as_array_mut() {
             for item in items.iter_mut() {
                 if item["pendingSteering"] == true

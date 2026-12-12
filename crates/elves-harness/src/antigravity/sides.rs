@@ -267,7 +267,7 @@ pub(super) fn count_prior_side_slash_user_messages<T: std::borrow::Borrow<Value>
                 .as_array()
                 .into_iter()
                 .flatten()
-                .chain(turn.get(elves_protocol_types::internal_keys::KEY_PENDING_USER_ITEM))
+                .chain(elves_protocol_types::TurnRef::new(turn).pending_user_item())
         })
         .filter(|item| item["type"] == "userMessage")
         .filter(|item| {
@@ -281,10 +281,11 @@ pub(super) fn count_prior_side_slash_user_messages<T: std::borrow::Borrow<Value>
 pub(super) fn has_in_flight_side_boundary<T: std::borrow::Borrow<Value>>(turns: &[T]) -> bool {
     turns.iter().any(|turn_item| {
         let turn = turn_item.borrow();
+        let tr = elves_protocol_types::TurnRef::new(turn);
         turn["status"] == "inProgress"
-            && (turn[elves_protocol_types::internal_keys::KEY_SIDE_BOUNDARY_INJECTED] == true
-                || turn[elves_protocol_types::internal_keys::KEY_SIDE_BOUNDARY_STEERING_ID]
-                    .as_str()
+            && (tr.side_boundary_injected()
+                || tr
+                    .side_boundary_steering_id()
                     .is_some_and(|id| !id.is_empty()))
     })
 }
@@ -558,7 +559,7 @@ pub(super) fn sanitize_side_local_turns(
                 continue;
             }
             let content_truncated = elves_protocol_types::ItemMut::new(item)
-                .remove_field(elves_protocol_types::internal_keys::KEY_AGY_CONTENT_TRUNCATED)
+                .clear_agy_content_truncated()
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
             let Some(parts) = item["content"].as_array_mut() else {

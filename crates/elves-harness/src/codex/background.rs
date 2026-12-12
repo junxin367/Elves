@@ -232,12 +232,14 @@ impl CodexHarness {
                 let unsupported = err
                     .downcast_ref::<super::runtime::UnsupportedMethod>()
                     .is_some()
-                    || err
-                        .downcast_ref::<super::super::ApiError>()
-                        .is_some_and(|api| {
-                            api.error_kind()
-                                == elves_protocol_types::ElvesErrorKind::MethodNotSupported
-                        })
+                    || err.chain().any(|cause| {
+                        cause
+                            .downcast_ref::<super::super::ApiError>()
+                            .is_some_and(|api| {
+                                api.error_kind()
+                                    == elves_protocol_types::ElvesErrorKind::MethodNotSupported
+                            })
+                    })
                     || elves_protocol_types::classify_codex_rpc_error(
                         None,
                         None,

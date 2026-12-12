@@ -3,15 +3,11 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use elves_protocol_types::internal_keys::*;
-use elves_protocol_types::{ItemMut, ItemRef, TurnRef};
+use elves_protocol_types::{ItemMapMut, ItemMut, ItemRef, PayloadRef, TurnMut, TurnRef};
 use serde_json::{Value, json};
 
 use super::super::ApiError;
 pub(crate) use super::media::PromptCapabilities;
-
-/// Antigravity ACP 原始工具输出内部键（重导出自 `elves_protocol_types::internal_keys`，单源定义）。
-pub(super) use elves_protocol_types::internal_keys::KEY_ACP_RAW_OUTPUT;
 
 fn attach_acp_tool_meta(
     item: &mut Value,
@@ -24,7 +20,7 @@ fn attach_acp_tool_meta(
     item_mut.set_acp_kind(kind);
     item_mut.set_acp_title(title);
     item_mut.set_acp_raw_input(raw_input);
-    item_mut.set_field(KEY_ACP_RAW_OUTPUT, raw_output);
+    item_mut.set_acp_raw_output(raw_output);
 }
 
 /// 若工具条目 `contentItems` 恰好为单条非空文本项 `[{"type":"text","text":T}]`，返回该文本引用。
@@ -73,7 +69,7 @@ fn dynamic_tool_item_has_redundant_settled_text(item: &Value) -> bool {
     let Some(text) = single_text_content_item(item) else {
         return false;
     };
-    let raw_dup = item.get(KEY_ACP_RAW_OUTPUT).is_some_and(|raw| {
+    let raw_dup = ItemRef::new(item).acp_raw_output().is_some_and(|raw| {
         raw.as_str() == Some(text)
             || ((raw.is_object() || raw.is_array())
                 && serde_json::to_string_pretty(raw).ok().as_deref() == Some(text))
@@ -118,12 +114,13 @@ fn dedup_settled_dynamic_tool_items(items: &mut [Value]) -> usize {
         let Some(obj) = item.as_object_mut() else {
             continue;
         };
-        let raw_dup = obj.get(KEY_ACP_RAW_OUTPUT).is_some_and(|raw| {
+        let mut item_map = ItemMapMut::new(obj);
+        let raw_dup = item_map.acp_raw_output().is_some_and(|raw| {
             raw.as_str() == Some(text.as_str())
                 || ((raw.is_object() || raw.is_array())
                     && serde_json::to_string_pretty(raw).ok().as_deref() == Some(text.as_str()))
         });
-        if raw_dup && obj.remove(KEY_ACP_RAW_OUTPUT).is_some() {
+        if raw_dup && item_map.remove_acp_raw_output().is_some() {
             removed += 1;
         }
         let result_dup = obj
@@ -682,8 +679,8 @@ fn plan_prompt_media<'a>(
         .is_some_and(|s| !s.trim().is_empty());
     let images: Vec<&Value> = payload["images"].as_array().into_iter().flatten().collect();
     let files: Vec<&Value> = payload["files"].as_array().into_iter().flatten().collect();
-    let external_entries: Vec<&Value> = payload[KEY_AGY_EXTERNAL_MEDIA_BLOCKS]
-        .as_array()
+    let external_entries: Vec<&Value> = PayloadRef::new(payload)
+        .agy_external_media_blocks()
         .into_iter()
         .flatten()
         .collect();
@@ -789,8 +786,8 @@ pub(crate) fn validate_prompt_inputs_with_caps(
 /// 从 `payload["_agyExternalMediaBlocks"]` 提取回写到 `userMessage["_agyExternalMedia"]` 的轻量元数据，
 /// 使外部音频/视频/PDF 经 `/rewind`（含 `ClearedToNewSession` 换绑）重发后仍可支持再次编辑。
 pub(crate) fn external_media_metadata_from_payload(payload: &Value) -> Vec<Value> {
-    payload[KEY_AGY_EXTERNAL_MEDIA_BLOCKS]
-        .as_array()
+    PayloadRef::new(payload)
+        .agy_external_media_blocks()
         .into_iter()
         .flatten()
         .filter_map(|entry| {
@@ -845,8 +842,8 @@ pub(crate) fn build_user_message_content(
             }));
         }
     }
-    for entry in payload[KEY_AGY_EXTERNAL_MEDIA_BLOCKS]
-        .as_array()
+    for entry in PayloadRef::new(payload)
+        .agy_external_media_blocks()
         .into_iter()
         .flatten()
     {
@@ -1028,7 +1025,7 @@ pub(crate) fn apply_session_update(turn: &mut Value, update: &Value, now_ms: u64
         .map(str::trim)
         .filter(|s| !s.is_empty() && s.len() <= 64 && !s.chars().any(char::is_control))
     {
-        turn[KEY_AGY_FORK_MESSAGE_ID] = json!(mid);
+        TurnMut::new(turn).set_agy_fork_message_id(mid);
     }
     match kind {
         "agent_message_chunk" | "agent_message" => {
@@ -1337,7 +1334,7 @@ pub(crate) fn apply_session_update_in_cooldown(
         .map(str::trim)
         .filter(|s| !s.is_empty() && s.len() <= 64 && !s.chars().any(char::is_control))
     {
-        turn[KEY_AGY_FORK_MESSAGE_ID] = json!(mid);
+        TurnMut::new(turn).set_agy_fork_message_id(mid);
     }
     match kind {
         "agent_message_chunk" | "agent_message" => {
@@ -1772,7 +1769,7 @@ fn project_tool_call(
     } else {
         existing
             .and_then(|e| {
-                e.get(KEY_ACP_RAW_OUTPUT).cloned().or_else(|| {
+                ItemRef::new(e).acp_raw_output().cloned().or_else(|| {
                     (e["type"] == "dynamicToolCall")
                         .then(|| single_text_content_item(e).map(|t| Value::String(t.to_owned())))
                         .flatten()
@@ -1904,7 +1901,7 @@ fn project_tool_call(
         });
         attach_acp_tool_meta(&mut item, kind, title, raw_input, raw_output);
         if from_content {
-            ItemMut::new(&mut item).set_field(KEY_ACP_DIFF_FROM_CONTENT, json!(true));
+            ItemMut::new(&mut item).set_acp_diff_from_content(true);
         }
         if let Some(at) = completed_at {
             item["completedAtMs"] = json!(at);
@@ -2039,12 +2036,12 @@ fn project_tool_call(
         attach_acp_tool_meta(&mut item, kind, title, raw_input, raw_output);
         if spawn_accepted && display_status == "active" {
             let mut item_mut = ItemMut::new(&mut item);
-            item_mut.set_field(KEY_AGY_SPAWN_ACCEPTED, json!(true));
+            item_mut.set_agy_spawn_accepted(true);
             let spawn_done = existing
                 .and_then(|e| ItemRef::new(e).agy_spawn_completed_at_ms())
                 .or(completed_at)
                 .unwrap_or(now_ms);
-            item_mut.set_field(KEY_AGY_SPAWN_COMPLETED_AT_MS, json!(spawn_done));
+            item_mut.set_agy_spawn_completed_at_ms(spawn_done);
         }
         if let Some(child) = child_native {
             ItemMut::new(&mut item).set_agy_subagent_native_id(child);
@@ -2081,10 +2078,10 @@ fn project_tool_call(
     // 轮次统一收尾生成的 completed 或单纯收到工具参数均不是登记回执。
     if item["tool"] == "schedule"
         && (update["status"] == "completed"
-            || existing.is_some_and(|old| old[KEY_AGY_TIMER_ACCEPTED] == true))
+            || existing.is_some_and(|old| ItemRef::new(old).agy_timer_accepted()))
         && !matches!(status, "failed" | "interrupted")
     {
-        ItemMut::new(&mut item).set_field(KEY_AGY_TIMER_ACCEPTED, json!(true));
+        ItemMut::new(&mut item).set_agy_timer_accepted(true);
     }
     let prev_confirmed_answers = existing
         .and_then(|prev| prev.get("questionAnswers"))
@@ -2092,9 +2089,9 @@ fn project_tool_call(
         .cloned();
     let effective_ask_question = tool_name == "ask_question" || prev_confirmed_answers.is_some();
     if effective_ask_question {
-        let ask_output_text = item[KEY_ACP_RAW_OUTPUT]["output"]
-            .as_str()
-            .or_else(|| item[KEY_ACP_RAW_OUTPUT]["text"].as_str())
+        let ask_output_text = ItemRef::new(&item)
+            .acp_raw_output()
+            .and_then(|raw| raw["output"].as_str().or_else(|| raw["text"].as_str()))
             .filter(|s| !s.trim().is_empty())
             .unwrap_or(&result_text);
         // 用户要求补齐 Antigravity 问答用户气泡：从原生 ask_question 完成输出解析结构化问答；
@@ -2360,7 +2357,7 @@ fn changes_have_diff(changes: &[Value]) -> bool {
 }
 
 fn existing_changes_from_content(existing: Option<&Value>) -> bool {
-    existing.is_some_and(|item| item[KEY_ACP_DIFF_FROM_CONTENT] == true)
+    existing.is_some_and(|item| ItemRef::new(item).acp_diff_from_content())
 }
 
 fn is_explicit_update_tool(tool_name: &str, raw_input: &Value) -> bool {
@@ -3638,7 +3635,7 @@ pub(crate) fn collect_replay_turns(updates: &[Value], now_ms: u64) -> Vec<Value>
                         "content": content,
                     }]
                 });
-                turn[KEY_AGY_REPLAYED_WITHOUT_TIMESTAMPS] = json!(true);
+                TurnMut::new(&mut turn).set_agy_replayed_without_timestamps(true);
                 turns.push(turn);
             }
         } else if !turns.is_empty() {
@@ -3697,11 +3694,9 @@ pub(crate) fn compute_session_metrics_with_passive<T: std::borrow::Borrow<Value>
         let turn = turn.borrow();
         // UI-002：某些轮次有数字不等于覆盖全会话。旧轮缺用量或解析出现缺口时，
         // 保留可确认的本轮明细，但累计不能跳过缺口后继续宣称完整。
-        if turn[KEY_AGY_USAGE_INCOMPLETE] == true
-            || (TurnRef::new(turn)
-                .acp_usage()
-                .is_none_or(|u| !u.is_object())
-                && turn[KEY_AGY_NO_MODEL_USAGE] != true)
+        let turn_ref = TurnRef::new(turn);
+        if turn_ref.agy_usage_incomplete()
+            || (!turn_ref.has_acp_usage() && !turn_ref.agy_no_model_usage())
         {
             cumulative_total = None;
             total_input = None;
@@ -3784,8 +3779,8 @@ pub(crate) fn compute_session_metrics_with_passive<T: std::borrow::Borrow<Value>
         .as_u64()
         .or_else(|| turn["createdAt"].as_u64())
         .filter(|&t| t > 0);
-    let historical =
-        turn[KEY_NATIVE_REQUEST_TIMESTAMPS] == true || turn_id.starts_with("agy-local-turn-");
+    let historical = TurnRef::new(turn).has_native_request_timestamps()
+        || turn_id.starts_with("agy-local-turn-");
     let first_ms = turn["firstTokenAtMs"]
         .as_u64()
         .filter(|&t| t > 0 && !historical);

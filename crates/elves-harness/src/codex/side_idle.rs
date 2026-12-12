@@ -10,6 +10,7 @@ use tokio::sync::{Mutex, OwnedMutexGuard};
 
 use super::{CodexHarness, error, required};
 use crate::HarnessAuthorization;
+use crate::item_ref::FrameRef;
 
 // 用户要求以闲置退订代替正文容量兜底：3 小时无查看且安全空闲才退订；
 // 持久侧边另保留最近 10 个未活动加载项，临时侧边不按数量提前终止。
@@ -105,17 +106,14 @@ impl SideIdle {
     pub fn observe(&mut self, frame: &Value) {
         match frame["method"].as_str() {
             Some("harness/connected") => {
+                let frame_ref = FrameRef::new(frame);
                 self.connected(
-                    frame[elves_protocol_types::internal_keys::KEY_GENERATION]
-                        .as_str()
-                        .unwrap_or(""),
-                    frame[elves_protocol_types::internal_keys::KEY_GENERATION_INDEX]
-                        .as_u64()
-                        .unwrap_or(0),
+                    frame_ref.generation().unwrap_or(""),
+                    frame_ref.generation_index().unwrap_or(0),
                 );
             }
             Some("harness/disconnected") => self.loaded.retain(|_, side| {
-                frame[elves_protocol_types::internal_keys::KEY_GENERATION] != side.generation
+                FrameRef::new(frame).generation() != Some(side.generation.as_str())
             }),
             Some("thread/closed" | "thread/unloaded" | "thread/deleted") => {
                 if let Some(id) = frame["params"]["threadId"].as_str() {

@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use elves_protocol_types::MetricsMapMut;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -167,17 +168,12 @@ impl SessionBill {
         let Some(obj) = metrics.as_object_mut() else {
             return;
         };
-        obj.remove(elves_protocol_types::internal_keys::KEY_SESSION_BILLING_PARTS);
-        obj.remove(elves_protocol_types::internal_keys::KEY_SESSION_FEE_BOOK);
-        obj.insert(
-            elves_protocol_types::internal_keys::KEY_SESSION_BILLING_COMPLETE.into(),
-            json!(complete && !self.invalid),
-        );
+        let mut map_mut = MetricsMapMut::new(obj);
+        map_mut.take_session_billing_parts();
+        map_mut.take_session_fee_book();
+        map_mut.set_session_billing_complete(complete && !self.invalid);
         if complete && !self.invalid {
-            obj.insert(
-                elves_protocol_types::internal_keys::KEY_SESSION_FEE_BOOK.into(),
-                json!(self),
-            );
+            map_mut.set_session_fee_book(json!(self));
         }
     }
 }

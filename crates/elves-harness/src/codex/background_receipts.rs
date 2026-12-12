@@ -2,8 +2,9 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use anyhow::{Context, ensure};
-use elves_protocol_types::internal_keys::*;
 use serde_json::{Value, json};
+
+use crate::item_ref::{PayloadMut, PayloadRef};
 
 // 完整读取上限 64 MiB；不能只扫尾部而漏掉任务启动证据。详情仅携带最后 64 KiB，并明确标注截取。
 pub(super) const MAX_BYTES: u64 = 64 * 1024 * 1024;
@@ -71,10 +72,16 @@ fn append_output(task: &mut Value, output: &str) {
 fn complete(task: &mut Value, event: &Value, thread: &str, with_output: bool) -> bool {
     let item = &event["item"];
     if event["thread_id"] != thread
-        || event["turn_id"] != task[KEY_TURN_ID]
+        || &event["turn_id"]
+            != PayloadRef::new(task)
+                .turn_id_value()
+                .unwrap_or(&Value::Null)
         || item["type"] != "CommandExecution"
         || item["id"] != task["id"]
-        || item["process_id"] != task[KEY_PROCESS_ID]
+        || &item["process_id"]
+            != PayloadRef::new(task)
+                .process_id_value()
+                .unwrap_or(&Value::Null)
     {
         return false;
     }
@@ -140,7 +147,7 @@ pub(super) fn parse(text: &str, thread: &str, detail: Option<&str>) -> anyhow::R
             };
             if let Some(task) = tasks.get_mut(id) {
                 if complete(task, payload, thread, detail == Some(id))
-                    && let Some(handle) = task[KEY_PROCESS_ID].as_str()
+                    && let Some(handle) = PayloadRef::new(task).process_id()
                     && handles.get(handle).is_some_and(|owner| owner == id)
                 {
                     handles.remove(handle);
@@ -157,7 +164,7 @@ pub(super) fn parse(text: &str, thread: &str, detail: Option<&str>) -> anyhow::R
                         crate::background_tasks::bounded_tail(output, OUTPUT_BYTES);
                     let tail = tail.to_owned();
                     end["item"]["aggregated_output"] = json!(tail);
-                    end[KEY_OUTPUT_TRUNCATED] = json!(truncated);
+                    PayloadMut::new(&mut end).set_output_truncated(truncated);
                 }
                 completions.insert(id.to_owned(), end);
             }
@@ -225,8 +232,11 @@ pub(super) fn parse(text: &str, thread: &str, detail: Option<&str>) -> anyhow::R
                 );
                 let mut task = json!({"id":id,"kind":"shell","name":command,"command":command,
                     "status":"unknown","canStop":false});
-                task[KEY_PROCESS_ID] = json!(handle);
-                task[KEY_TURN_ID] = json!(call.turn);
+                {
+                    let mut task_mut = PayloadMut::new(&mut task);
+                    task_mut.set_process_id(handle);
+                    task_mut.set_turn_id(call.turn);
+                }
                 if detail == Some(id) {
                     append_output(&mut task, output);
                 }
@@ -234,8 +244,10 @@ pub(super) fn parse(text: &str, thread: &str, detail: Option<&str>) -> anyhow::R
                 if let Some(end) = end
                     && complete(&mut task, &end, thread, detail == Some(id))
                 {
-                    task["outputTruncated"] =
-                        json!(task["outputTruncated"] == true || end[KEY_OUTPUT_TRUNCATED] == true);
+                    task["outputTruncated"] = json!(
+                        task["outputTruncated"] == true
+                            || PayloadRef::new(&end).is_output_truncated()
+                    );
                     handles.remove(handle);
                 }
                 tasks.insert(id.to_owned(), task);
@@ -297,7 +309,11 @@ pub(super) fn confirm_running(records: &mut [Value], terminals: &[Value], now: u
             continue;
         }
         let mut matches = terminals.iter().filter(|item| {
-            item["itemId"] == task["id"] && item["processId"] == task[KEY_PROCESS_ID]
+            item["itemId"] == task["id"]
+                && &item["processId"]
+                    == PayloadRef::new(task)
+                        .process_id_value()
+                        .unwrap_or(&Value::Null)
         });
         if let Some(current) = matches.next()
             && matches.next().is_none()

@@ -2451,11 +2451,9 @@ pub(super) fn needs_login(failure: &anyhow::Error) -> bool {
 /// 识别本机 ACP RPC 超时（仅匹配 `request_with_timeout` 产生的本地 504，不误匹配上游 `AcpRpcFailure` 504），
 /// 供 `runtime_host.rs` 在冷启动握手超时时触发杀旧进程并静默重建重试。
 pub(super) fn is_rpc_timeout(failure: &anyhow::Error) -> bool {
-    failure.downcast_ref::<ApiError>().is_some_and(|e| {
-        e.error_kind() == elves_protocol_types::ElvesErrorKind::LocalRpcTimeout
-            || elves_protocol_types::classify_antigravity_local_timeout(e.status_code(), &e.message)
-                == elves_protocol_types::ElvesErrorKind::LocalRpcTimeout
-    })
+    failure
+        .downcast_ref::<ApiError>()
+        .is_some_and(|e| e.error_kind() == elves_protocol_types::ElvesErrorKind::LocalRpcTimeout)
 }
 
 /// 识别官方 `agy acp` 返回的会话不存在错误（1.5.20/1.5.23 统一使用标准 JSON-RPC `-32002`，旧版可能返回 `trajectory not found`）。

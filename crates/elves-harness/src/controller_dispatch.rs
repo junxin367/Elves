@@ -6,6 +6,7 @@ mod cross_project;
 mod events_and_diagnostics;
 
 use super::*;
+use crate::item_ref::PayloadMut;
 pub(super) use cross_project::rewrite_cross_project_mentions_in_prompt;
 
 impl HarnessController {
@@ -30,8 +31,8 @@ impl HarnessController {
         quote_refs::strip_internal_fields(&mut payload);
         if action == "editQueued" {
             // 必须在组装引用改写 prompt/quotes 前基于客户端原始输入预计算指纹，保证与浏览器只读核对一致。
-            payload[elves_protocol_types::internal_keys::KEY_QUEUE_EDIT_FINGERPRINT] =
-                json!(queue_input::fingerprint(action, &payload));
+            let fingerprint = queue_input::fingerprint(action, &payload);
+            PayloadMut::new(&mut payload).set_queue_edit_fingerprint(json!(fingerprint));
         }
         if action == "nameConversation" {
             return self

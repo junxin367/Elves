@@ -366,7 +366,9 @@ impl Claude {
                     return Err(error(409, "原生历史已变化，请重新打开编辑"));
                 }
                 let edit = json!({
-                    "native_user_id": turn[elves_protocol_types::internal_keys::KEY_NATIVE_USER_ID],
+                    "native_user_id": elves_protocol_types::TurnRef::new(turn)
+                        .native_user_id_value()
+                        .unwrap_or(&Value::Null),
                     "history_head": c.native_history_head
                 });
                 let original = turn["items"]

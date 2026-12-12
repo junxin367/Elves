@@ -6,7 +6,6 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
-use elves_protocol_types::internal_keys::*;
 use serde_json::{Value, json};
 use tokio::io::AsyncBufReadExt;
 use tokio::sync::{Mutex, mpsc, oneshot};
@@ -14,6 +13,7 @@ use tokio::sync::{Mutex, mpsc, oneshot};
 use super::execution;
 use crate::cache::ReadCache;
 use crate::codex_service::{ServiceDispatchGuard, ServiceTransport, spawn_service};
+use crate::item_ref::FrameMut;
 use crate::service_transport::{WriteFrame, guarded_write};
 
 const TIMEOUT: Duration = Duration::from_secs(45);
@@ -251,9 +251,12 @@ impl Runtime {
         let mut connected = json!({
             "method": "harness/connected",
         });
-        connected[KEY_SERVER] = json!(server.as_ref().map(|server| server.generation.clone()));
-        connected[KEY_GENERATION] = json!(generation);
-        connected[KEY_GENERATION_INDEX] = json!(generation_index);
+        {
+            let mut frame_mut = FrameMut::new(&mut connected);
+            frame_mut.set_server(server.as_ref().map(|server| server.generation.clone()));
+            frame_mut.set_generation(generation.as_str());
+            frame_mut.set_generation_index(generation_index);
+        }
         self.events
             .send(connected)
             .await
@@ -275,7 +278,7 @@ impl Runtime {
                         continue;
                     }
                     // 在接收原生事件时固定时间，生成计时不能被后续目录刷新、队列核对或落盘等待拉长。
-                    frame[KEY_GENERATION_OBSERVED_AT_MS] = json!(crate::now_ms());
+                    FrameMut::new(&mut frame).set_generation_observed_at_ms(crate::now_ms());
                     if let Some(id) = frame["params"]["threadId"]
                         .as_str()
                         .or_else(|| frame["params"]["thread"]["id"].as_str())
@@ -296,8 +299,11 @@ impl Runtime {
                         reader_reads.invalidate("model/list").await;
                         reader_reads.invalidate("config/read").await;
                     }
-                    frame[KEY_GENERATION] = json!(&reader_generation);
-                    frame[KEY_GENERATION_INDEX] = json!(generation_index);
+                    {
+                        let mut frame_mut = FrameMut::new(&mut frame);
+                        frame_mut.set_generation(reader_generation.as_str());
+                        frame_mut.set_generation_index(generation_index);
+                    }
                     if events.send(frame).await.is_err() {
                         break;
                     }
@@ -312,8 +318,11 @@ impl Runtime {
             let _ = child.start_kill();
             let _ = child.wait().await;
             let mut disconnected = json!({"method": "harness/disconnected"});
-            disconnected[KEY_GENERATION] = json!(reader_generation);
-            disconnected[KEY_GENERATION_INDEX] = json!(generation_index);
+            {
+                let mut frame_mut = FrameMut::new(&mut disconnected);
+                frame_mut.set_generation(reader_generation);
+                frame_mut.set_generation_index(generation_index);
+            }
             let _ = events.send(disconnected).await;
         });
         let connection = Arc::new(Connection {

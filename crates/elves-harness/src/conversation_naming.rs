@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 
 use super::isolated_inference::{self, Caller, Target};
 use super::{ApiError, HarnessController, WebState};
+use crate::item_ref::ItemRef;
 
 const NAMING_TIMEOUT: Duration = Duration::from_secs(60);
 const NAMING_MAX_OUTPUT_BYTES: u64 = 256 * 1024;
@@ -1117,8 +1118,8 @@ pub(super) fn side_title_from_message(text: &str) -> String {
 }
 
 fn item_text(item: &Value) -> String {
-    item[elves_protocol_types::internal_keys::KEY_NAMING_PROMPT]
-        .as_str()
+    ItemRef::new(item)
+        .naming_prompt()
         .or_else(|| item["text"].as_str())
         .or_else(|| item["content"].as_str())
         .map(str::to_owned)

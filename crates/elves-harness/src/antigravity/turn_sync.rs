@@ -1,6 +1,5 @@
 use super::*;
-use elves_protocol_types::TurnRef;
-use elves_protocol_types::internal_keys::*;
+use elves_protocol_types::{ItemRef, TurnMut, TurnRef};
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum AgyGoalCommand {
@@ -586,14 +585,15 @@ pub(super) fn prepare_inherited_turns<T: std::borrow::Borrow<Value>>(
         .iter()
         .map(|turn| {
             let mut copy = turn.borrow().clone();
-            if let Some(obj) = copy.as_object_mut() {
-                obj.insert(KEY_AGY_INHERITED_HISTORY.into(), json!(true));
-                obj.remove(KEY_STOP_REQUESTED);
-                obj.remove(KEY_PENDING_USER_ITEM);
-                obj.remove(KEY_PENDING_PROMPTS);
-                obj.remove(KEY_SESSION_MISSING);
-                obj.remove(KEY_SIDE_BOUNDARY_INJECTED);
-                obj.remove(KEY_SIDE_BOUNDARY_STEERING_ID);
+            {
+                let mut tm = TurnMut::new(&mut copy);
+                tm.set_agy_inherited_history(true);
+                tm.clear_stop_requested();
+                tm.clear_pending_user_item();
+                tm.clear_pending_prompts();
+                tm.take_session_missing();
+                tm.clear_side_boundary_injected();
+                tm.clear_side_boundary_steering_id();
             }
             if let Some(items) = copy["items"].as_array_mut() {
                 for item in items.iter_mut() {
@@ -808,7 +808,8 @@ pub(super) fn match_saved_turn(
             }
         }
     }
-    if allow_step_fallback && let Some(last_step) = saved[KEY_ACP_USAGE]["lastStepIndex"].as_u64() {
+    if allow_step_fallback && let Some(last_step) = TurnRef::new(saved).acp_usage_last_step_index()
+    {
         return parsed_turns
             .iter()
             .rposition(|pt| parsed_turn_step_index(pt).is_some_and(|step| step <= last_step));
@@ -847,7 +848,7 @@ pub(super) fn find_external_tail_start<T: std::borrow::Borrow<Value>>(
         };
         let mut start = matched_idx + 1;
         if rev_offset == 0 {
-            if let Some(last_step) = saved[KEY_ACP_USAGE]["lastStepIndex"].as_u64() {
+            if let Some(last_step) = TurnRef::new(saved).acp_usage_last_step_index() {
                 while start < parsed_turns.len()
                     && parsed_turn_step_index(&parsed_turns[start])
                         .is_some_and(|step| step <= last_step)
@@ -948,8 +949,8 @@ pub(super) fn match_usage_turns<T: std::borrow::Borrow<Value>>(
             continue;
         }
         // 统计缓存只保留输入指纹，完整历史读取仍使用原生正文；不在 2 秒热路径长期复制用户消息。
-        let fingerprint = native[KEY_METRICS_USER_HASH]
-            .as_str()
+        let fingerprint = TurnRef::new(native)
+            .metrics_user_hash()
             .map(str::to_owned)
             .unwrap_or_else(|| {
                 let text = native["items"]
@@ -1024,7 +1025,7 @@ pub(super) fn match_usage_turns<T: std::borrow::Borrow<Value>>(
             {
                 used[slot] = true;
             }
-            if include_empty_native || native[KEY_ACP_USAGE].is_object() {
+            if include_empty_native || TurnRef::new(native).has_acp_usage() {
                 matched
                     .entry(*owners.iter().next().unwrap())
                     .or_default()
@@ -1036,7 +1037,7 @@ pub(super) fn match_usage_turns<T: std::borrow::Borrow<Value>>(
 }
 
 pub(super) fn usage_can_lead_transcript(turn: &Value) -> bool {
-    let usage = &turn[KEY_ACP_USAGE];
+    let usage = TurnRef::new(turn).acp_usage().unwrap_or(&Value::Null);
     if usage["source"] == "transcript"
         || usage["source"] == "usage-update"
         || usage["promptScope"] == "unknown"
@@ -1067,12 +1068,18 @@ pub(super) fn sync_turn_usage_from_transcript<
         let mut incoming = transcript_metrics::combine(
             &native_indices
                 .iter()
-                .map(|i| parsed_turns[*i][KEY_ACP_USAGE].clone())
+                .map(|i| {
+                    TurnRef::new(&parsed_turns[*i])
+                        .acp_usage()
+                        .cloned()
+                        .unwrap_or(Value::Null)
+                })
                 .collect::<Vec<_>>(),
         );
         {
             let turn_ro = saved_turns[index].as_value();
-            let previous = &turn_ro[KEY_ACP_USAGE];
+            let turn_ref = TurnRef::new(turn_ro);
+            let previous = turn_ref.acp_usage().unwrap_or(&Value::Null);
             if usage_can_lead_transcript(turn_ro)
                 && let Some(previous_total) = transcript_metrics::total(previous)
                 && transcript_metrics::total(&incoming).is_none_or(|total| total < previous_total)
@@ -1083,8 +1090,9 @@ pub(super) fn sync_turn_usage_from_transcript<
                 incoming["lastStepTokens"].as_u64(),
                 incoming["lastObservedAtMs"].as_u64(),
             ) {
-                if let Some(at) = turn_ro[KEY_ACP_USAGE_OBSERVATIONS]
-                    .as_array()
+                if let Some(at) = turn_ref
+                    .acp_usage_observations()
+                    .and_then(Value::as_array)
                     .into_iter()
                     .flatten()
                     .rev()
@@ -1104,7 +1112,7 @@ pub(super) fn sync_turn_usage_from_transcript<
                 continue;
             }
         }
-        saved_turns[index].as_value_mut()[KEY_ACP_USAGE] = incoming;
+        TurnMut::new(saved_turns[index].as_value_mut()).set_acp_usage(incoming);
     }
 }
 
@@ -1119,8 +1127,8 @@ pub(super) fn sync_turn_fork_message_ids_from_transcript<
     parsed_turns: &[Value],
 ) {
     let valid_fork_id = |turn: &Value| -> Option<String> {
-        turn[KEY_AGY_FORK_MESSAGE_ID]
-            .as_str()
+        TurnRef::new(turn)
+            .agy_fork_message_id()
             .map(str::trim)
             .filter(|s| !s.is_empty() && s.len() <= 64 && !s.chars().any(char::is_control))
             .map(str::to_owned)
@@ -1135,7 +1143,7 @@ pub(super) fn sync_turn_fork_message_ids_from_transcript<
             .rev()
             .find_map(|&native_idx| valid_fork_id(&parsed_turns[native_idx]))
         {
-            saved_turns[index].as_value_mut()[KEY_AGY_FORK_MESSAGE_ID] = json!(mid);
+            TurnMut::new(saved_turns[index].as_value_mut()).set_agy_fork_message_id(mid);
         }
     }
     for saved_slot in saved_turns.iter_mut() {
@@ -1149,7 +1157,7 @@ pub(super) fn sync_turn_fork_message_ids_from_transcript<
             }
         };
         if let Some(mid) = mid_opt {
-            saved_slot.as_value_mut()[KEY_AGY_FORK_MESSAGE_ID] = json!(mid);
+            TurnMut::new(saved_slot.as_value_mut()).set_agy_fork_message_id(mid);
         }
     }
 }
@@ -1249,15 +1257,17 @@ pub(super) fn reconciled_session_usage<T: std::borrow::Borrow<Value>>(
     // 纳入 USER_INPUT 已落盘但 PLANNER_RESPONSE 尚未刷盘的原生轮次，避免已确认的 PromptResponse.usage 被遗漏而出现 turnTokens > totalTokens。
     for (index, native_indices) in match_usage_turns(saved_turns, &snapshot.turns, true) {
         let saved_turn = saved_turns[index].borrow();
-        let usage = &saved_turn[KEY_ACP_USAGE];
+        let usage = TurnRef::new(saved_turn).acp_usage().unwrap_or(&Value::Null);
         if usage_can_lead_transcript(saved_turn) && transcript_metrics::total(usage).is_some() {
             replaced.extend(native_indices);
             usages.push(usage.clone());
         }
     }
     for (index, turn) in snapshot.turns.iter().enumerate() {
-        if !replaced.contains(&index) && turn[KEY_ACP_USAGE].is_object() {
-            usages.push(turn[KEY_ACP_USAGE].clone());
+        if !replaced.contains(&index)
+            && let Some(usage) = TurnRef::new(turn).acp_usage().filter(|v| v.is_object())
+        {
+            usages.push(usage.clone());
         }
     }
     if snapshot.unassigned_usage.is_object() {
@@ -1278,9 +1288,8 @@ pub(super) fn sanitize_emitted_item(mut item: Value) -> Value {
 
 /// 剥离内部投影字段并将 `_agySubagentNativeId` 装饰为前端可点击的 `agentThreadId`（同步防自引用）。
 pub(super) fn decorate_emitted_item(thread_id: &str, parent_native_id: &str, item: Value) -> Value {
-    let subagent_native = item
-        .get(KEY_AGY_SUBAGENT_NATIVE_ID)
-        .and_then(Value::as_str)
+    let subagent_native = ItemRef::new(&item)
+        .agy_subagent_native_id()
         .map(str::to_owned);
     let mut clean = sanitize_emitted_item(item);
     if let Some(child) = subagent_native

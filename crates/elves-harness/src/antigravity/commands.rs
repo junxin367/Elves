@@ -1119,9 +1119,8 @@ impl Antigravity {
         let mut edited_payload =
             crate::input_files::retain_history_files(&self.directory, original, payload)?;
         // 始终清除客户端可能传入的内部键，仅允许由下方 `resolve_external_media` 经受控 `.user_uploaded/` 校验后写入。
-        if let Some(obj) = edited_payload.as_object_mut() {
-            obj.remove(elves_protocol_types::internal_keys::KEY_AGY_EXTERNAL_MEDIA_BLOCKS);
-        }
+        elves_protocol_types::PayloadMut::new(&mut edited_payload)
+            .clear_agy_external_media_blocks();
         // 保留原消息附带媒体（含统一暂存 localImage、内联 image 与外部本地转录同步而来的图片/音频/视频/PDF；
         // 外部媒体无法安全还原时 Fail-Closed 拦截）。
         let mut preserved_images: Vec<Value> = original["content"]
@@ -1141,9 +1140,8 @@ impl Antigravity {
                 _ => None,
             })
             .collect();
-        let has_external_media = original
-            [elves_protocol_types::internal_keys::KEY_AGY_EXTERNAL_MEDIA]
-            .as_array()
+        let has_external_media = elves_protocol_types::ItemRef::new(original)
+            .agy_external_media()
             .is_some_and(|list| !list.is_empty());
         if has_external_media {
             let resolved = self.resolve_external_media(c, original).await?;
@@ -1151,9 +1149,8 @@ impl Antigravity {
                 preserved_images = resolved.images;
             }
             if !resolved.media_blocks.is_empty() {
-                edited_payload
-                    [elves_protocol_types::internal_keys::KEY_AGY_EXTERNAL_MEDIA_BLOCKS] =
-                    json!(resolved.media_blocks);
+                elves_protocol_types::PayloadMut::new(&mut edited_payload)
+                    .set_agy_external_media_blocks(json!(resolved.media_blocks));
             }
         }
         edited_payload["images"] = json!(preserved_images);

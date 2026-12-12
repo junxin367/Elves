@@ -467,7 +467,7 @@ impl UpstreamWsPool {
                 let _ = sock.close(None).await;
                 return UpstreamWsOutcome::FallbackToHttp {
                     reason: format!(
-                        "payload {} bytes exceeds host 1009 threshold",
+                        "payload {} bytes exceeds host ws-frame-size threshold",
                         send_text.len()
                     ),
                     shun_relay_host: None,
@@ -498,7 +498,7 @@ impl UpstreamWsPool {
                 TurnAttempt::TooBig(size) => {
                     self.mark_too_big(&host_key, size);
                     return UpstreamWsOutcome::FallbackToHttp {
-                        reason: format!("upstream closed 1009 message too big ({size} bytes)"),
+                        reason: format!("upstream closed due to frame size limit ({size} bytes)"),
                         shun_relay_host: None,
                     };
                 }
@@ -521,7 +521,7 @@ impl UpstreamWsPool {
         if self.is_too_big(&host_key, full_text.len()) {
             return UpstreamWsOutcome::FallbackToHttp {
                 reason: format!(
-                    "payload {} bytes exceeds host 1009 threshold",
+                    "payload {} bytes exceeds host ws-frame-size threshold",
                     full_text.len()
                 ),
                 shun_relay_host: None,
@@ -568,7 +568,7 @@ impl UpstreamWsPool {
             TurnAttempt::TooBig(size) => {
                 self.mark_too_big(&host_key, size);
                 UpstreamWsOutcome::FallbackToHttp {
-                    reason: format!("upstream closed 1009 message too big ({size} bytes)"),
+                    reason: format!("upstream closed due to frame size limit ({size} bytes)"),
                     shun_relay_host: None,
                 }
             }
@@ -1055,7 +1055,9 @@ async fn pump_ws_turn_stream(
                 WsReadOutcome::Closed(Some(CloseCode::Size)) => {
                     pool.mark_too_big(&host_owned, payload_len);
                     let _ = tx
-                        .send(Err(anyhow::anyhow!("upstream websocket closed 1009")))
+                        .send(Err(anyhow::anyhow!(
+                            "upstream websocket closed due to frame size limit"
+                        )))
                         .await;
                     return;
                 }

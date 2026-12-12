@@ -1,6 +1,6 @@
 //! Antigravity ACP 通知与反向请求泵、会话更新投影、被动唤醒收敛与审批取消。
 
-use elves_protocol_types::{ItemRef, TurnMut, TurnRef, internal_keys::*};
+use elves_protocol_types::{ItemRef, TurnMut, TurnRef};
 
 use super::*;
 
@@ -467,10 +467,8 @@ impl Antigravity {
                 // 仅当通知携带真实输入/输出 Token 明细时更新 `_acpUsage`；纯上下文窗口通知（`{used, size}`）不得将轮次 Token 置零。
                 if let Some(used) = update["used"].as_u64() {
                     let turn = &mut c.turns[idx];
-                    if !turn[KEY_ACP_USAGE_OBSERVATIONS].is_array() {
-                        turn[KEY_ACP_USAGE_OBSERVATIONS] = json!([]);
-                    }
-                    if let Some(observations) = turn[KEY_ACP_USAGE_OBSERVATIONS].as_array_mut()
+                    let mut turn_mut = TurnMut::new(turn);
+                    if let Some(observations) = turn_mut.ensure_acp_usage_observations_mut()
                         && observations
                             .last()
                             .is_none_or(|previous| previous["tokens"] != used)

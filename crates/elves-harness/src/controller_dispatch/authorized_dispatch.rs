@@ -1,5 +1,6 @@
 use super::super::*;
 use super::cross_project::rewrite_cross_project_mentions_in_prompt;
+use crate::item_ref::PayloadMut;
 
 /// `call_authorized_inner` 跨越后端调用所携带的后处理上下文，避免主分发函数堆积过多局部变量。
 pub(super) struct AuthorizedPostContext {
@@ -107,7 +108,7 @@ impl HarnessController {
                     .is_some_and(antigravity::Antigravity::owns_id))
         {
             // 只标记用户的普通输入；ACP 后续确认不能把自主目标续跑或历史编辑重放计入命名。
-            payload[elves_protocol_types::internal_keys::KEY_NAMING_INPUT] = json!(true);
+            PayloadMut::new(payload).set_naming_input(true);
         }
         let observed_priority =
             (action == "sidebar").then(|| self.engines.codex().recent_priority.revision());
@@ -452,8 +453,7 @@ impl HarnessController {
             && let Some(prev_targets) =
                 Box::pin(self.prepare_edit_previous_quote_paths(tid, authorization)).await
         {
-            payload[elves_protocol_types::internal_keys::KEY_PREVIOUS_QUOTE_WORKSPACE_PATHS] =
-                prev_targets;
+            PayloadMut::new(payload).set_previous_quote_workspace_paths(prev_targets);
         }
         let pending_quote_commit =
             Box::pin(self.prepare_quote_submission(action, payload, codex_request, authorization))

@@ -695,11 +695,8 @@ impl HostCore {
                                     .map(str::to_owned)
                                 {
                                     if let Some(&started_at) = self.task_started_at.get(&task_id) {
-                                        obj.insert(
-                                            elves_protocol_types::internal_keys::KEY_ELVES_TASK_STARTED_AT_MS
-                                                .to_owned(),
-                                            json!(started_at),
-                                        );
+                                        elves_protocol_types::FrameMapMut::new(obj)
+                                            .set_elves_task_started_at_ms(started_at);
                                     }
                                     if obj.get("ambient") != Some(&Value::Bool(true)) {
                                         live.insert(task_id);
@@ -727,13 +724,8 @@ impl HostCore {
                             self.task_started_order.push_back(task_id.clone());
                             now
                         };
-                        if let Some(obj) = frame.as_object_mut() {
-                            obj.insert(
-                                elves_protocol_types::internal_keys::KEY_ELVES_TASK_STARTED_AT_MS
-                                    .to_owned(),
-                                json!(started_at),
-                            );
-                        }
+                        elves_protocol_types::FrameMut::new(frame)
+                            .set_elves_task_started_at_ms(started_at);
                         self.started.insert(task_id, frame.clone());
                         while self.task_started_at.len() > MAX_TASK_STARTED_ENTRIES {
                             let oldest_pos = self

@@ -163,7 +163,7 @@
       "maxCount": 0
     },
     "directInternalKeyAccess": {
-      "maxCount": 352,
+      "maxCount": 0,
       "target": 0
     },
     "legacyWindowStateFields": {

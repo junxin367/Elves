@@ -17,13 +17,18 @@ pub mod public_sanitize;
 pub use action::{CommandAction, HarnessAction, QueueAction, ReadAction};
 pub use error_kind::{
     ANTHROPIC_EFFORT_ORDER, ElvesErrorKind, classify_anthropic_http_error,
-    classify_antigravity_acp_error, classify_antigravity_local_timeout,
-    classify_antigravity_tui_output, classify_claude_mcp_list_output, classify_codex_rpc_error,
+    classify_antigravity_acp_error, classify_antigravity_tui_output,
+    classify_claude_mcp_list_output, classify_cli_effort_error, classify_codex_rpc_error,
     classify_http_status, classify_jsonrpc_code, classify_websocket_error_text,
     classify_ws_close_code, classify_zrok_diagnostic_output, matches_conversation_not_found_phrase,
     step_down_anthropic_effort_from_error,
 };
-pub use item_ref::{ItemMut, ItemRef, TurnMut, TurnRef, value_status_str};
+pub use item_ref::{
+    ContentPartMut, ContentPartRef, FrameMapMut, FrameMut, FrameRef, ItemMapMut, ItemMut, ItemRef,
+    LocalIntentMut, LocalIntentRef, MetricsMapMut, MetricsMut, MetricsRef, PayloadMapMut,
+    PayloadMapRef, PayloadMut, PayloadRef, ThreadMut, ThreadRef, TurnMut, TurnRef,
+    value_status_str,
+};
 pub use public_sanitize::{
     CLAUDE_PUBLIC_UNDERSCORE_ITEM_KEYS, CLAUDE_PUBLIC_UNDERSCORE_TURN_KEYS,
     OPAQUE_TOOL_PAYLOAD_FIELDS, PROTOCOL_PUBLIC_UNDERSCORE_KEYS, SanitizeProfile,

@@ -9,6 +9,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
+use elves_protocol_types::{FrameMapMut, LocalIntentRef};
 use fs2::FileExt;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -377,11 +378,10 @@ impl NativeSession {
         if !self.compaction_event_id.is_empty() && !self.messages.is_empty() {
             let needs_anchor = self
                 .compaction_events
-                .get(&self.compaction_event_id)
+                .get_mut(&self.compaction_event_id)
                 .is_some_and(|ev| {
                     ev.get("afterUuid").is_none_or(Value::is_null)
-                        && ev.get(elves_protocol_types::internal_keys::KEY_ANCHOR_RESOLVED)
-                            != Some(&Value::Bool(true))
+                        && !FrameMapMut::new(ev).is_anchor_resolved()
                 });
             if needs_anchor {
                 let before = self
@@ -398,10 +398,7 @@ impl NativeSession {
                         "afterUuid".to_owned(),
                         anchor.map(Value::String).unwrap_or(Value::Null),
                     );
-                    ev.insert(
-                        elves_protocol_types::internal_keys::KEY_ANCHOR_RESOLVED.to_owned(),
-                        Value::Bool(true),
-                    );
+                    FrameMapMut::new(ev).set_anchor_resolved(true);
                 }
             }
         }
@@ -2558,10 +2555,7 @@ impl NativeSession {
                         if !after_delivery_intent(row, index, p) {
                             return false;
                         }
-                        let nt = p
-                            .get(elves_protocol_types::internal_keys::KEY_NATIVE_TEXT)
-                            .and_then(Value::as_str)
-                            .unwrap_or("");
+                        let nt = LocalIntentRef::new(p).native_text().unwrap_or("");
                         skill_input_key(nt) == cmd_key
                     });
                     if let Some(pos) = matched_pos {
@@ -2601,10 +2595,7 @@ impl NativeSession {
                 if !after_delivery_intent(row, index, p) {
                     return false;
                 }
-                let nt = p
-                    .get(elves_protocol_types::internal_keys::KEY_NATIVE_TEXT)
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
+                let nt = LocalIntentRef::new(p).native_text().unwrap_or("");
                 text == nt || (skill_accepted && text == skill_input_key(nt))
             });
             if let Some(pos) = matched_pos {

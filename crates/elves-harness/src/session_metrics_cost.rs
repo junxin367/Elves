@@ -1,7 +1,7 @@
 //! 本轮 Token 明细与公开价格估算；不访问账号、凭据或官方账单。
 use std::path::Path;
 
-use elves_protocol_types::internal_keys::*;
+use elves_protocol_types::{MetricsMapMut, MetricsMut, MetricsRef};
 use serde_json::{Value, json};
 
 mod book;
@@ -171,18 +171,18 @@ pub(super) fn merge_claude_parts(previous: &Value, mut next: Value) -> Value {
 }
 
 pub(super) fn attach(metrics: &mut Value, parts: Value, complete: bool) {
-    if metrics.is_object() {
-        metrics[KEY_BILLING_PARTS] = parts;
-        metrics[KEY_BILLING_COMPLETE] = json!(complete);
-    }
+    let mut metrics_mut = MetricsMut::new(metrics);
+    metrics_mut.set_billing_parts(parts);
+    metrics_mut.set_billing_complete(complete);
 }
 
 /// 附加整会话累计计费明细；由 `with_prices` 统一核算为 `billing.sessionTotalCostUsd` 并清除临时字段。
 pub(super) fn attach_session(metrics: &mut Value, parts: Value, complete: bool) {
     if let Some(obj) = metrics.as_object_mut() {
-        obj.remove(KEY_SESSION_FEE_BOOK);
-        obj.insert(KEY_SESSION_BILLING_PARTS.into(), parts);
-        obj.insert(KEY_SESSION_BILLING_COMPLETE.into(), json!(complete));
+        let mut map_mut = MetricsMapMut::new(obj);
+        map_mut.take_session_fee_book();
+        map_mut.set_session_billing_parts(parts);
+        map_mut.set_session_billing_complete(complete);
     }
 }
 
@@ -345,17 +345,19 @@ fn parts_cost_usd(prices: &Value, parts: &[Value], antigravity: bool) -> Option<
 
 pub(super) fn with_prices(mut metrics: Value, prices: &Value) -> Value {
     let antigravity = antigravity_metrics(&metrics);
-    let Some(object) = metrics.as_object_mut() else {
-        return metrics;
+    let (raw, complete, session_raw, book, session_complete) = {
+        let Some(object) = metrics.as_object_mut() else {
+            return metrics;
+        };
+        let mut map_mut = MetricsMapMut::new(object);
+        let raw = map_mut.take_billing_parts().unwrap_or(Value::Null);
+        let complete = map_mut.take_billing_complete() != Some(json!(false));
+        let session_raw = map_mut.take_session_billing_parts().unwrap_or(Value::Null);
+        let book = map_mut.take_session_fee_book();
+        // 须显式声明 _sessionBillingComplete == true 才允许核算整会话费用，避免未调用 attach_session 的空快照意外放行 0 费用。
+        let session_complete = map_mut.take_session_billing_complete() == Some(json!(true));
+        (raw, complete, session_raw, book, session_complete)
     };
-    let raw = object.remove(KEY_BILLING_PARTS).unwrap_or(Value::Null);
-    let complete = object.remove(KEY_BILLING_COMPLETE) != Some(json!(false));
-    let session_raw = object
-        .remove(KEY_SESSION_BILLING_PARTS)
-        .unwrap_or(Value::Null);
-    let book = object.remove(KEY_SESSION_FEE_BOOK);
-    // 须显式声明 _sessionBillingComplete == true 才允许核算整会话费用，避免未调用 attach_session 的空快照意外放行 0 费用。
-    let session_complete = object.remove(KEY_SESSION_BILLING_COMPLETE) == Some(json!(true));
     let parts = raw
         .as_array()
         .filter(|parts| !parts.is_empty() && parts.len() <= MAX_PARTS);
@@ -458,8 +460,9 @@ pub(super) fn enrich(metrics: Value, directory: &Path) -> Value {
     let prices = crate::public_prices::snapshot(directory);
     let antigravity = antigravity_metrics(&metrics);
     if prices.is_object() {
-        for group in metrics[KEY_SESSION_FEE_BOOK]["groups"]
-            .as_array()
+        for group in MetricsRef::new(&metrics)
+            .session_fee_book()
+            .and_then(|book| book["groups"].as_array())
             .into_iter()
             .flatten()
         {
@@ -469,15 +472,20 @@ pub(super) fn enrich(metrics: Value, directory: &Path) -> Value {
                 crate::public_prices::notify_missing(directory, model);
             }
         }
-        for key in [KEY_BILLING_PARTS, KEY_SESSION_BILLING_PARTS] {
-            if let Some(parts) = metrics[key].as_array() {
-                for part in parts {
-                    // 与计价使用同一匹配规则：AGY 服务标签变体已能按基础型号计价时，不再反复触发无效的补刷。
-                    if let Some(model) = part["model"].as_str().filter(|m| !m.is_empty())
-                        && model_price(&prices, model, antigravity).is_none()
-                    {
-                        crate::public_prices::notify_missing(directory, model);
-                    }
+        let metrics_ref = MetricsRef::new(&metrics);
+        for parts in [
+            metrics_ref.billing_parts(),
+            metrics_ref.session_billing_parts(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            for part in parts {
+                // 与计价使用同一匹配规则：AGY 服务标签变体已能按基础型号计价时，不再反复触发无效的补刷。
+                if let Some(model) = part["model"].as_str().filter(|m| !m.is_empty())
+                    && model_price(&prices, model, antigravity).is_none()
+                {
+                    crate::public_prices::notify_missing(directory, model);
                 }
             }
         }

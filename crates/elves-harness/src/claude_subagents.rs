@@ -65,7 +65,7 @@ pub(super) fn observe_result(turn: &mut Value, frame: &Value) {
                     item["type"] = json!("collabAgentToolCall");
                     item["tool"] = json!("send_message");
                 }
-                item[elves_protocol_types::internal_keys::KEY_CLAUDE_AGENT_ID] = json!(agent);
+                elves_protocol_types::ItemMut::new(item).set_claude_agent_id(agent);
                 item["model"] = result["resolvedModel"].clone();
                 let finished = result["status"] == "completed";
                 item["status"] = json!(if finished { "completed" } else { "inProgress" });

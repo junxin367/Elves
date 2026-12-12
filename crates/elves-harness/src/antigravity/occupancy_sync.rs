@@ -218,9 +218,7 @@ impl Antigravity {
         c: &Conversation,
         original: &Value,
     ) -> anyhow::Result<ResolvedExternalMedia> {
-        let Some(media) =
-            original[elves_protocol_types::internal_keys::KEY_AGY_EXTERNAL_MEDIA].as_array()
-        else {
+        let Some(media) = elves_protocol_types::ItemRef::new(original).agy_external_media() else {
             return Ok(ResolvedExternalMedia::default());
         };
         if media.is_empty() {

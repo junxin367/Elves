@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 
 use base64::Engine;
 use chrono::DateTime;
+use elves_protocol_types::LocalIntentRef;
 use serde_json::{Map, Value, json};
 
 use super::{
@@ -460,19 +461,17 @@ pub(super) fn skill_input_key(text: &str) -> String {
 }
 
 pub(super) fn after_delivery_intent(row: &Value, index: usize, intent: &Value) -> bool {
-    if let Some(after_offset) = intent
-        .get(elves_protocol_types::internal_keys::KEY_AFTER_OFFSET)
-        .and_then(Value::as_i64)
+    let intent_ref = LocalIntentRef::new(intent);
+    if let Some(after_offset) = intent_ref
+        .after_offset()
+        .and_then(|v| i64::try_from(v).ok())
     {
         row.get("nativeOffset")
             .and_then(Value::as_i64)
             .unwrap_or(-1)
             >= after_offset
     } else {
-        let after = intent
-            .get(elves_protocol_types::internal_keys::KEY_AFTER)
-            .and_then(Value::as_u64)
-            .unwrap_or(0) as usize;
+        let after = intent_ref.after().unwrap_or(0);
         index >= after
     }
 }
@@ -543,12 +542,9 @@ pub(super) fn normalize_skill_records(
             .filter(|intent| after_delivery_intent(row, index, intent))
             .collect();
         if raw_content.as_deref().is_some_and(|raw| {
-            matching_intents.iter().any(|intent| {
-                intent
-                    .get(elves_protocol_types::internal_keys::KEY_NATIVE_TEXT)
-                    .and_then(Value::as_str)
-                    == Some(raw)
-            })
+            matching_intents
+                .iter()
+                .any(|intent| LocalIntentRef::new(intent).native_text() == Some(raw))
         }) {
             if let Some(obj) = row.as_object_mut() {
                 obj.remove("nativeSkillCommand");
@@ -559,9 +555,8 @@ pub(super) fn normalize_skill_records(
             continue;
         }
         let has_intent = matching_intents.iter().any(|intent| {
-            intent
-                .get(elves_protocol_types::internal_keys::KEY_NATIVE_TEXT)
-                .and_then(Value::as_str)
+            LocalIntentRef::new(intent)
+                .native_text()
                 .is_some_and(|t| skill_input_key(t) == cmd_text)
         });
         let has_companion = row_uuid

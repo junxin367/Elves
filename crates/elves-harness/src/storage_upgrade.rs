@@ -12,6 +12,7 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
+use crate::item_ref::ItemRef;
 use crate::storage::{self, Domain};
 
 const MAX_JSON: u64 = 64 * 1024 * 1024;
@@ -885,7 +886,7 @@ fn migrate_claude(pending: &mut Pending, value: &mut Value) -> anyhow::Result<()
             for turn in turns.as_array_mut().context("Claude 正文不是轮次数组")? {
                 if let Some(items) = turn["items"].as_array_mut() {
                     items.retain(|item| {
-                        item[elves_protocol_types::internal_keys::KEY_NATIVE_PREVIEW] != true
+                        !ItemRef::new(item).is_native_preview()
                             && !item["id"]
                                 .as_str()
                                 .is_some_and(|id| id.starts_with("native-live-"))

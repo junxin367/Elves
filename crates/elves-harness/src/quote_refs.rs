@@ -18,6 +18,7 @@ use std::{
     sync::{Arc, RwLock},
 };
 
+use crate::item_ref::{PayloadMapMut, PayloadMapRef};
 use crate::{ApiError, storage};
 
 /// 用户定稿上限：单条消息顶部块级引用最多 5 条。
@@ -1252,19 +1253,21 @@ pub(crate) fn validate_draft_inline_quotes(value: &Value) -> Result<(), ApiError
         }) {
             return Err(ApiError::new(400, "输入草稿格式无效"));
         }
-        let offset_ok = obj
-            .get(KEY_OFFSET)
-            .and_then(Value::as_u64)
+        let offset_ok = PayloadMapRef::new(obj)
+            .offset()
             .is_some_and(|n| n <= MAX_ASSEMBLED_PROMPT_BYTES as u64);
-        let order_ok = obj
-            .get(KEY_ORDER)
+        let order_ok = PayloadMapRef::new(obj)
+            .order_value()
             .is_none_or(|v| v.as_u64().is_some_and(|n| n <= 100_000));
         if !(offset_ok && order_ok) {
             return Err(ApiError::new(400, "输入草稿格式无效"));
         }
         let mut stripped = obj.clone();
-        stripped.remove(KEY_OFFSET);
-        stripped.remove(KEY_ORDER);
+        {
+            let mut stripped_mut = PayloadMapMut::new(&mut stripped);
+            stripped_mut.clear_offset();
+            stripped_mut.clear_order();
+        }
         stripped.remove("preview");
         stripped.insert("placement".into(), json!("inline"));
         // 复用单条校验逻辑（用临时占位 promptRange 检查内容/类型/长度/字段合法性）。
@@ -2267,11 +2270,12 @@ pub(crate) fn set_codex_workspace_mentions(payload: &mut Value, mentions: Vec<Va
     let Some(obj) = payload.as_object_mut() else {
         return;
     };
+    let mut map_mut = PayloadMapMut::new(obj);
     if mentions.is_empty() {
-        obj.remove(KEY_WORKSPACE_MENTIONS);
+        map_mut.clear_workspace_mentions();
         return;
     }
-    obj.insert(KEY_WORKSPACE_MENTIONS.into(), Value::Array(mentions));
+    map_mut.set_workspace_mentions(Value::Array(mentions));
 }
 
 /// 统一规范化工作区物理路径用于 Codex mention 去重与历史编辑剥离比对：

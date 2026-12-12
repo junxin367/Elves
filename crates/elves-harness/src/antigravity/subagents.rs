@@ -9,8 +9,7 @@ use serde_json::{Value, json};
 
 use super::super::{ApiError, now_ms};
 use super::{Antigravity, Conversation, error, local_store};
-use crate::item_ref::{ItemRef, TurnRef};
-use elves_protocol_types::internal_keys::*;
+use crate::item_ref::{ItemMapMut, ItemMut, ItemRef, TurnRef};
 
 mod discovery;
 
@@ -812,7 +811,7 @@ fn upgrade_turn_item(
                 _ => "completed",
             });
             if let Some(child) = child_native_id {
-                item[KEY_AGY_SUBAGENT_NATIVE_ID] = json!(child);
+                ItemMut::new(item).set_agy_subagent_native_id(child);
             }
             return;
         }
@@ -850,13 +849,13 @@ pub(crate) fn decorate_turn_with_native(
         return;
     };
     for item in items.iter_mut() {
-        let child_native = item
-            .get(KEY_AGY_SUBAGENT_NATIVE_ID)
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        if let Some(obj) = item.as_object_mut() {
-            obj.remove(KEY_AGY_SUBAGENT_NATIVE_ID);
-        }
+        let child_native =
+            ItemMut::new(item)
+                .clear_agy_subagent_native_id()
+                .and_then(|v| match v {
+                    Value::String(s) => Some(s),
+                    _ => None,
+                });
         if let Some(child) = child_native
             && child != root_parent_native_id
             && let Some(tid) = child_id(root_parent_thread_id, &child)
@@ -1084,8 +1083,8 @@ fn is_unbound_managed_subagent_card(item: &Value) -> bool {
         && item_ref.source() == Some("antigravity")
         && !item_ref.is_failed_or_interrupted()
         && !matches!(item_ref.display_status(), Some("failed" | "interrupted"))
-        && item[KEY_AGY_SUBAGENT_NATIVE_ID]
-            .as_str()
+        && item_ref
+            .agy_subagent_native_id()
             .is_none_or(|s| !valid_segment(s))
         && item_ref.agent_thread_id().and_then(parse_id).is_none()
 }
@@ -1201,8 +1200,8 @@ pub(crate) fn candidates_from_parsed_turns(
             if item["type"] != "collabAgentToolCall" || item["source"] != "antigravity" {
                 continue;
             }
-            let Some(child_native) = item[KEY_AGY_SUBAGENT_NATIVE_ID]
-                .as_str()
+            let Some(child_native) = ItemRef::new(item)
+                .agy_subagent_native_id()
                 .filter(|s| valid_segment(s) && *s != parent_native_id)
                 .map(str::to_owned)
             else {
@@ -1275,8 +1274,8 @@ pub(crate) fn bind_managed_turn_subagents<T: crate::turn_cache::TurnMut>(
             continue;
         }
         for item in turn["items"].as_array().into_iter().flatten() {
-            if let Some(child) = item[KEY_AGY_SUBAGENT_NATIVE_ID]
-                .as_str()
+            if let Some(child) = ItemRef::new(item)
+                .agy_subagent_native_id()
                 .filter(|s| valid_segment(s))
             {
                 used_native_ids.insert(child.to_owned());
@@ -1350,8 +1349,8 @@ pub(crate) fn bind_managed_turn_subagents<T: crate::turn_cache::TurnMut>(
                 .or_else(|| unwrap_arg_string(&args["prompt"]))
                 .unwrap_or_default();
             // 仅取工具受理完成时间（不把 startedAtMs 冒充为 completedAtMs）。
-            let item_spawn_completed_at_ms = item[KEY_AGY_SPAWN_COMPLETED_AT_MS]
-                .as_u64()
+            let item_spawn_completed_at_ms = ItemRef::new(item)
+                .agy_spawn_completed_at_ms()
                 .or_else(|| item["completedAtMs"].as_u64())
                 .unwrap_or(0);
             unbound.push(CardMeta {
@@ -1539,7 +1538,7 @@ pub(crate) fn bind_managed_turn_subagents<T: crate::turn_cache::TurnMut>(
         else {
             continue;
         };
-        item[KEY_AGY_SUBAGENT_NATIVE_ID] = json!(cand.native_id);
+        ItemMut::new(item).set_agy_subagent_native_id(cand.native_id.as_str());
         if matches!(
             cand.display_status.as_str(),
             "completed" | "failed" | "interrupted"
@@ -1554,11 +1553,12 @@ pub(crate) fn bind_managed_turn_subagents<T: crate::turn_cache::TurnMut>(
             // 修复历史已落盘但被旧版 finalize_turn_items 写成 status=completed + displayStatus=active 的分裂状态。
             item["displayStatus"] = json!("active");
             item["status"] = json!("inProgress");
-            if let Some(obj) = item.as_object_mut() {
-                if let Some(old_done) = obj.remove("completedAtMs")
-                    && !obj.contains_key(KEY_AGY_SPAWN_COMPLETED_AT_MS)
-                {
-                    obj.insert(KEY_AGY_SPAWN_COMPLETED_AT_MS.to_owned(), old_done);
+            if let Some(obj) = item.as_object_mut()
+                && let Some(old_done) = obj.remove("completedAtMs")
+            {
+                let mut item_map = ItemMapMut::new(obj);
+                if !item_map.has_agy_spawn_completed_at_ms() {
+                    item_map.set_agy_spawn_completed_at_ms_value(old_done);
                 }
             }
         }
@@ -1640,8 +1640,8 @@ pub(crate) fn reconcile_turn_subagent_cards_with_changes<T: crate::turn_cache::T
             if item["type"] != "collabAgentToolCall" {
                 continue;
             }
-            let child_native = item[KEY_AGY_SUBAGENT_NATIVE_ID]
-                .as_str()
+            let child_native = ItemRef::new(item)
+                .agy_subagent_native_id()
                 .map(str::to_owned)
                 .or_else(|| {
                     item["agentThreadId"]
@@ -1734,8 +1734,9 @@ pub(crate) fn collect_from_turns<T: std::borrow::Borrow<Value>>(
             if item_type == "collabAgentToolCall"
                 || (item_type == "dynamicToolCall" && tool == "invoke_subagent")
             {
-                let child_native = item[KEY_AGY_SUBAGENT_NATIVE_ID]
-                    .as_str()
+                let item_ref = ItemRef::new(item);
+                let child_native = item_ref
+                    .agy_subagent_native_id()
                     .filter(|s| valid_segment(s))
                     .map(str::to_owned)
                     .or_else(|| {
@@ -1750,8 +1751,9 @@ pub(crate) fn collect_from_turns<T: std::borrow::Borrow<Value>>(
                             .and_then(extract_created_subagent_id)
                     })
                     .or_else(|| {
-                        item[super::projection::KEY_ACP_RAW_OUTPUT]
-                            .as_str()
+                        item_ref
+                            .acp_raw_output()
+                            .and_then(Value::as_str)
                             .and_then(extract_created_subagent_id)
                     })
                     .or_else(|| {
@@ -2117,8 +2119,8 @@ pub(super) fn turns_subagent_signature<T: std::borrow::Borrow<Value>>(turns: &[T
             item_ref.status_str().unwrap_or("").hash(&mut hasher);
             item_ref.display_status().unwrap_or("").hash(&mut hasher);
             item["displayName"].as_str().unwrap_or("").hash(&mut hasher);
-            item[KEY_AGY_SUBAGENT_NATIVE_ID]
-                .as_str()
+            item_ref
+                .agy_subagent_native_id()
                 .unwrap_or("")
                 .hash(&mut hasher);
             item_ref.agent_thread_id().unwrap_or("").hash(&mut hasher);
@@ -2129,8 +2131,9 @@ pub(super) fn turns_subagent_signature<T: std::borrow::Borrow<Value>>(turns: &[T
                 .or_else(|| super::projection::single_text_content_item(item))
                 .unwrap_or("")
                 .hash(&mut hasher);
-            item[super::projection::KEY_ACP_RAW_OUTPUT]
-                .as_str()
+            item_ref
+                .acp_raw_output()
+                .and_then(Value::as_str)
                 .or_else(|| super::projection::single_text_content_item(item))
                 .unwrap_or("")
                 .hash(&mut hasher);

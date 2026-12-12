@@ -1,6 +1,6 @@
 use super::*;
-use elves_protocol_types::internal_keys::*;
-use elves_protocol_types::{TurnMut as ProtoTurnMut, TurnRef};
+use elves_protocol_types::internal_keys::KEY_PROCESS;
+use elves_protocol_types::{FrameRef, TurnMut as ProtoTurnMut, TurnRef};
 
 impl Claude {
     pub(super) async fn spawn_stdio(
@@ -1009,7 +1009,7 @@ impl Claude {
                 "sentAtMs": started_at_ms
             }]
         });
-        turn[KEY_PROCESS] = json!(process.channel.generation);
+        ProtoTurnMut::new(&mut turn).set_process(process.channel.generation.as_str());
         self.change(|saved| {
             let c = saved
                 .conversations
@@ -1018,7 +1018,7 @@ impl Claude {
             let mut turn = turn.clone();
             // 原生任务清单跨轮次延续：新轮次从上一轮的最终清单开始。
             if let Some(tasks) = c.turns.last().and_then(tools::carried_tasks) {
-                turn[KEY_CLAUDE_TASK_SEED] = tasks;
+                ProtoTurnMut::new(&mut turn).set_claude_task_seed(tasks);
             }
             c.turns.push(turn);
             c.updated_at = now_ms();
@@ -1153,7 +1153,9 @@ impl Claude {
             .read_snapshot()
             .get(id)
             .and_then(|c| c.turns.last())
-            .is_some_and(|t| t["status"] == "inProgress" && t[KEY_PROCESS] == generation)
+            .is_some_and(|t| {
+                t["status"] == "inProgress" && TurnRef::new(t).process() == Some(generation)
+            })
         {
             return Ok(());
         }
@@ -1395,11 +1397,11 @@ impl Claude {
                 // 计时独立于正文：两份同源投影在比较前补同一数字，单独的耗时回执不刷新正文、侧栏和未读。
                 let receipt = &frame["api_timing"];
                 if let Some((index, ms)) = crate::session_metrics::claude_api_timing_update(&c.turns, receipt, native_id) {
-                    c.turns[index][KEY_METRICS_LLM_DURATION_MS] = json!(ms);
+                    ProtoTurnMut::new(&mut c.turns[index]).set_metrics_llm_duration_ms(ms);
                 }
                 crate::session_metrics::retain_claude_api_timings(&mut projected, &c.turns);
                 if let Some((index, ms)) = crate::session_metrics::claude_api_timing_update(&projected, receipt, native_id) {
-                    projected[index][KEY_METRICS_LLM_DURATION_MS] = json!(ms);
+                    ProtoTurnMut::new(&mut projected[index]).set_metrics_llm_duration_ms(ms);
                 }
                 let generation_receipt = &frame["generation_timings"];
                 // 仅当正文已成功加载且非空时才可变更新生成耗时，避免冷会话遇瞬时读锁错误时在无回滚的 change_lazy 中盲目触发写盘污染 rev。
@@ -1425,8 +1427,10 @@ impl Claude {
                         .iter()
                         .filter(|old| !projected.iter().any(|turn| turn["id"] == old["id"]))
                     {
-                        for (request, usage) in
-                            old[KEY_METRICS_REQUESTS].as_object().into_iter().flatten()
+                        for (request, usage) in TurnRef::new(old)
+                            .metrics_requests_map()
+                            .into_iter()
+                            .flatten()
                         {
                             merge_spent_request(&mut c.spent_requests, request, usage);
                         }
@@ -1437,11 +1441,16 @@ impl Claude {
                     .filter(|rows| !rows.is_empty())
                 {
                     let mut ledger = json!({});
-                    ledger[KEY_METRICS_REQUESTS] = json!(c.spent_requests);
+                    ProtoTurnMut::new(&mut ledger).set_metrics_requests(json!(c.spent_requests));
                     for usage in retired {
                         crate::session_metrics::observe_claude(&mut ledger, usage);
                     }
-                    c.spent_requests = serde_json::from_value(ledger[KEY_METRICS_REQUESTS].clone())?;
+                    c.spent_requests = serde_json::from_value(
+                        TurnRef::new(&ledger)
+                            .metrics_requests()
+                            .cloned()
+                            .unwrap_or(Value::Null),
+                    )?;
                 }
                 if let Some(head) = frame.get("history_head") {
                     c.native_history_head = head.as_str().unwrap_or("").into();
@@ -1458,12 +1467,12 @@ impl Claude {
                         .is_some_and(|items| items.iter().all(|item| item["type"] == "userMessage"))
                     {
                         turn["status"] = json!("completed");
+                        turn["turnCompletedAtMs"] = old["turnCompletedAtMs"].clone();
                         let mut turn_mut = ProtoTurnMut::new(turn);
                         turn_mut.set_native_done(true);
-                        turn_mut.set_field(KEY_NATIVE_ENDED_WITHOUT_REPLY, json!(true));
-                        turn_mut.set_field("turnCompletedAtMs", old["turnCompletedAtMs"].clone());
-                        if old[KEY_NATIVE_WITHDRAWN] == true {
-                            turn_mut.set_field(KEY_NATIVE_WITHDRAWN, json!(true));
+                        turn_mut.set_native_ended_without_reply(true);
+                        if TurnRef::new(old).native_withdrawn() {
+                            turn_mut.set_native_withdrawn(true);
                         }
                     }
                     if c.turns.iter().any(|old| {
@@ -1750,7 +1759,11 @@ impl Claude {
         }
         if !self.saved.read_snapshot().get(id).is_some_and(|c| {
             c.active()
-                && generation.is_none_or(|g| c.turns.last().is_some_and(|t| t[KEY_PROCESS] == g))
+                && generation.is_none_or(|g| {
+                    c.turns
+                        .last()
+                        .is_some_and(|t| TurnRef::new(t).process() == Some(g))
+                })
         }) {
             return Ok(());
         }
@@ -1762,7 +1775,9 @@ impl Claude {
                 let raw_turn = {
                     let Some(turn) = c.turns.last_mut().filter(|t| {
                         t["status"] == "inProgress"
-                            && generation.is_none_or(|generation| t[KEY_PROCESS] == generation)
+                            && generation.is_none_or(|generation| {
+                                TurnRef::new(t).process() == Some(generation)
+                            })
                     }) else {
                         return Ok(None);
                     };
@@ -1852,7 +1867,9 @@ impl Claude {
             .get(id)
             .cloned()
             .context("Claude 进程已退出")?;
-        let original = &request[KEY_CLAUDE];
+        let original = FrameRef::new(&request)
+            .claude_request()
+            .unwrap_or(&Value::Null);
         if original["nativeQuestion"].is_object()
             && original["nativeQuestion"]["state"] != "waiting"
         {

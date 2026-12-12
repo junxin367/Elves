@@ -1,6 +1,6 @@
 //! Antigravity 会话创建、轮次派发/完成、队列投递/后台排空与分叉/元数据变更。
 
-use elves_protocol_types::{TurnMut, TurnRef, internal_keys::*};
+use elves_protocol_types::{ItemMut, ItemRef, PayloadRef, TurnMut, TurnRef};
 
 use super::*;
 
@@ -473,7 +473,7 @@ impl Antigravity {
             .prepare_dispatch_receipt_and_blocks(thread_id, runtime, built.blocks, &client_msg_id)
             .await?;
         if prep.injected_side_boundary {
-            turn[KEY_SIDE_BOUNDARY_INJECTED] = json!(true);
+            TurnMut::new(&mut turn).set_side_boundary_injected(true);
         }
         let (confirmation, received) = oneshot::channel();
         self.commit_dispatched_turn(
@@ -556,18 +556,20 @@ impl Antigravity {
                 "editable": false,
             }
         });
-        if payload[KEY_NAMING_INPUT] == true {
+        let payload_ref = PayloadRef::new(payload);
+        if payload_ref.is_naming_input() {
             // 取回编辑后按本次真正派发的原文统计，不能沿用入队时的旧文字。
-            user_item[KEY_NAMING_PROMPT] = crate::queue_input::naming_prompt(payload).clone();
+            ItemMut::new(&mut user_item)
+                .set_naming_prompt(crate::queue_input::naming_prompt(payload).clone());
         }
-        if let Some(title_src) = payload.get(KEY_QUOTE_TITLE_SOURCE) {
-            user_item[KEY_QUOTE_TITLE_SOURCE] = title_src.clone();
+        if let Some(title_src) = payload_ref.quote_title_source_value() {
+            ItemMut::new(&mut user_item).set_quote_title_source(title_src.clone());
         }
         let external_media_meta = projection::external_media_metadata_from_payload(payload);
         if !external_media_meta.is_empty() {
             // 经 `/rewind` 编辑重发的外部音频/视频/PDF 须延续 `_agyExternalMedia` 元数据（展示层会剥离内部键），
             // 确保换绑新原生会话或二次 `/rewind` 编辑时不会静默丢附件。
-            user_item[KEY_AGY_EXTERNAL_MEDIA] = json!(external_media_meta);
+            ItemMut::new(&mut user_item).set_agy_external_media(json!(external_media_meta));
         }
         let mut turn = json!({
             "id": turn_id,
@@ -576,10 +578,14 @@ impl Antigravity {
             "startedAt": now,
             "items": [],
         });
-        turn[KEY_PENDING_USER_ITEM] = user_item.clone();
-        turn[KEY_PENDING_PROMPTS] = json!(1);
-        turn[KEY_GENERATION_TIMING] =
-            json!(crate::generation_metrics::GenerationTiming::new(turn_id));
+        {
+            let mut tm = TurnMut::new(&mut turn);
+            tm.set_pending_user_item(user_item.clone());
+            tm.set_pending_prompts(1);
+            tm.set_generation_timing(json!(crate::generation_metrics::GenerationTiming::new(
+                turn_id
+            )));
+        }
         (user_item, turn)
     }
 
@@ -968,7 +974,7 @@ impl Antigravity {
                 return;
             };
             let injected_side_boundary = TurnMut::new(turn)
-                .remove_field(KEY_SIDE_BOUNDARY_INJECTED)
+                .clear_side_boundary_injected()
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
             if let Some(timing) = &timing {
@@ -992,8 +998,8 @@ impl Antigravity {
             if let Some(side) = c.side.as_mut()
                 && !side.initial_title_applied
                 && c.title == sides::SIDE_DEFAULT_TITLE
-                && let Some(text) = item[KEY_QUOTE_TITLE_SOURCE]
-                    .as_str()
+                && let Some(text) = ItemRef::new(&item)
+                    .quote_title_source()
                     .filter(|s| !s.trim().is_empty())
                     .map(str::to_owned)
                     .or_else(|| sides::extract_user_item_text(&item))
@@ -1026,7 +1032,7 @@ impl Antigravity {
         }
         self.publish(json!({"method":"item/updated",
             "params":{"threadId":thread_id,"turnId":turn_id,"item":sanitize_emitted_item(item.clone())}}));
-        if let Some(prompt) = item[KEY_NAMING_PROMPT].as_str()
+        if let Some(prompt) = ItemRef::new(&item).naming_prompt()
             && let Some(controller) = self.controller.get().and_then(Weak::upgrade)
         {
             controller.engines.conversation_naming().accepted_existing(thread_id,
@@ -1147,33 +1153,30 @@ impl Antigravity {
             return None;
         };
         if session_missing_hint {
-            turn[KEY_SESSION_MISSING] = json!(true);
+            TurnMut::new(turn).set_session_missing(true);
         }
         match result {
             Ok(value) => {
+                let mut tm = TurnMut::new(turn);
                 if value["usage"].is_object() {
-                    turn[KEY_PROMPT_USAGE] = value["usage"].clone();
-                    turn[KEY_AGY_PROMPT_USAGE_RESPONSES] = json!(
-                        turn[KEY_AGY_PROMPT_USAGE_RESPONSES]
-                            .as_u64()
-                            .unwrap_or(0)
-                            .saturating_add(1)
-                    );
+                    tm.set_prompt_usage(value["usage"].clone());
+                    tm.increment_agy_prompt_usage_responses();
                 }
                 if matches!(value["stopReason"].as_str(), Some("cancelled" | "canceled")) {
-                    turn[KEY_PROMPT_STOP] = value["stopReason"].clone();
+                    tm.set_prompt_stop(value["stopReason"].clone());
                 }
             }
             // 原生最终错误连同来源一起保存，重进会话仍显示原文；不把 CLI 内部重试日志投影为失败。
             Err(err) => {
+                let mut tm = TurnMut::new(turn);
                 if acp::is_session_not_found(&err) {
-                    turn[KEY_SESSION_MISSING] = json!(true);
+                    tm.set_session_missing(true);
                 }
-                turn[KEY_PROMPT_ERROR] = acp::turn_error(&err);
+                tm.set_prompt_error(acp::turn_error(&err));
             }
         }
-        let remaining = turn[KEY_PENDING_PROMPTS]
-            .as_u64()
+        let remaining = TurnRef::new(turn)
+            .pending_prompts_opt()
             .unwrap_or(1)
             .saturating_sub(1);
         TurnMut::new(turn).set_pending_prompts(remaining);
@@ -1192,30 +1195,34 @@ impl Antigravity {
             }
             return None;
         }
-        let turn_missing_session = TurnMut::new(turn)
-            .remove_field(KEY_SESSION_MISSING)
-            .is_some_and(|v| v == true);
-        let injected_side_boundary = TurnMut::new(turn)
-            .remove_field(KEY_SIDE_BOUNDARY_INJECTED)
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        TurnMut::new(turn).remove_field(KEY_SIDE_BOUNDARY_STEERING_ID);
+        let (turn_missing_session, injected_side_boundary, pending_user) = {
+            let mut tm = TurnMut::new(turn);
+            let turn_missing_session = tm.take_session_missing().is_some_and(|v| v == true);
+            let injected_side_boundary = tm
+                .clear_side_boundary_injected()
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            tm.clear_side_boundary_steering_id();
+            let pending_user = tm.clear_pending_user_item();
+            (turn_missing_session, injected_side_boundary, pending_user)
+        };
         // 回执观察期结束后才返回原生拒绝，也要让同一条消息的只读查询结案。已经有接受证据或仅断线均不能据此判拒绝。
-        if let Some(pending) = TurnMut::new(turn).clear_pending_user_item()
-            && turn[KEY_PROMPT_ERROR]["source"] == "antigravity"
+        if let Some(pending) = pending_user
+            && TurnRef::new(turn)
+                .prompt_error()
+                .is_some_and(|err| err["source"] == "antigravity")
             && pending["clientId"].is_string()
         {
-            turn[KEY_REJECTED_INPUT_ID] = pending["clientId"].clone();
+            TurnMut::new(turn).set_rejected_input_id(pending["clientId"].clone());
         }
-        let outcome = if TurnRef::new(turn)
-            .prompt_error()
-            .is_some_and(Value::is_object)
-        {
-            Err(turn[KEY_PROMPT_ERROR].clone())
+        let turn_ref = TurnRef::new(turn);
+        let outcome = if let Some(prompt_err) = turn_ref.prompt_error().filter(|v| v.is_object()) {
+            Err(prompt_err.clone())
         } else {
-            Ok(
-                json!({"stopReason":turn[KEY_PROMPT_STOP].as_str().unwrap_or("end_turn"),"usage":turn[KEY_PROMPT_USAGE]}),
-            )
+            Ok(json!({
+                "stopReason": turn_ref.prompt_stop().unwrap_or("end_turn"),
+                "usage": turn_ref.prompt_usage().unwrap_or(&Value::Null),
+            }))
         };
         Some((outcome, turn_missing_session, injected_side_boundary))
     }
@@ -1324,7 +1331,7 @@ impl Antigravity {
             u["turnId"] = turn["id"].clone();
             // UI-002：只给已确认单次 prompt 的最终回执授予本轮覆盖，旧存量数字和
             // 多 prompt 共用轮次均不能靠取最大值冒充全轮；后者等待原生逐调用账本。
-            let single = turn[KEY_AGY_PROMPT_USAGE_RESPONSES].as_u64() == Some(1)
+            let single = TurnRef::new(turn).agy_prompt_usage_responses() == Some(1)
                 && turn["items"]
                     .as_array()
                     .into_iter()
@@ -1906,13 +1913,14 @@ impl Antigravity {
         let mut prev_pending_prompts = None;
         let active_meta = active_turn_idx.map(|idx| {
             let turn = &mut c.turns[idx];
-            let prev = turn[KEY_PENDING_PROMPTS].as_u64().unwrap_or(1);
+            let prev = TurnRef::new(turn).pending_prompts_opt().unwrap_or(1);
             prev_pending_prompts = Some((idx, prev));
-            TurnMut::new(turn).set_pending_prompts(prev + 1);
+            let mut tm = TurnMut::new(turn);
+            tm.set_pending_prompts(prev + 1);
             if steering_boundary_valid {
                 // 在持有 saved 写锁的临界区内原子登记在途分界引导 ID，
                 // 防止首条引导尚未收到回执前并发进来的第二条引导重复注入 `<side_conversation_boundary>`。
-                turn[KEY_SIDE_BOUNDARY_STEERING_ID] = json!(msg.id);
+                tm.set_side_boundary_steering_id(msg.id.as_str());
             }
             // ACP 引导与原请求共用输出通道且缺少逐请求身份；不能把交错输出合成可靠生成时长。
             crate::generation_metrics::update_turn(turn, |timing| timing.disconnect());
@@ -1927,9 +1935,9 @@ impl Antigravity {
             {
                 TurnMut::new(turn).set_pending_prompts(prev);
                 if steering_boundary_valid
-                    && turn[KEY_SIDE_BOUNDARY_STEERING_ID].as_str() == Some(msg.id.as_str())
+                    && TurnRef::new(turn).side_boundary_steering_id() == Some(msg.id.as_str())
                 {
-                    TurnMut::new(turn).remove_field(KEY_SIDE_BOUNDARY_STEERING_ID);
+                    TurnMut::new(turn).clear_side_boundary_steering_id();
                 }
                 saved.publish_now();
             }

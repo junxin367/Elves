@@ -6,6 +6,7 @@ use super::{CodexHarness, error, required, sent_key};
 use crate::codex_service::{
     attached_parent_id, normalize_session_response, normalize_thread_response,
 };
+use crate::item_ref::{PayloadMapMut, PayloadRef};
 
 #[cfg(test)]
 mod timing_tests {
@@ -2451,15 +2452,11 @@ fn apply_legacy_or_begin_queued_edit(
         queue[index].payload["prompt"] = payload["prompt"].clone();
         // 用户选择方案 A：旧版无 editId 的 editQueued 同步刷新或清理 `_workspaceMentions`，避免编辑删改 `@path` 后残留旧 mention。
         if let Some(obj) = queue[index].payload.as_object_mut() {
-            if let Some(mentions) =
-                payload.get(elves_protocol_types::internal_keys::KEY_WORKSPACE_MENTIONS)
-            {
-                obj.insert(
-                    elves_protocol_types::internal_keys::KEY_WORKSPACE_MENTIONS.into(),
-                    mentions.clone(),
-                );
+            let mut map_mut = PayloadMapMut::new(obj);
+            if let Some(mentions) = PayloadRef::new(payload).workspace_mentions_value() {
+                map_mut.set_workspace_mentions(mentions.clone());
             } else {
-                obj.remove(elves_protocol_types::internal_keys::KEY_WORKSPACE_MENTIONS);
+                map_mut.clear_workspace_mentions();
             }
         }
         queue[index].state = "queued".into();
@@ -2561,8 +2558,8 @@ pub(super) fn inputs(payload: &Value) -> anyhow::Result<Vec<Value>> {
     }
     // OPT-011 + 方案 A：工作区原位整文件引用与行内 `@path` 提及（已在 lib.rs 经工作区严格解析器核验安全范围），
     // 按规范化物理路径去重后映射为 Codex 原生 mention。
-    for mention in payload[elves_protocol_types::internal_keys::KEY_WORKSPACE_MENTIONS]
-        .as_array()
+    for mention in PayloadRef::new(payload)
+        .workspace_mentions()
         .into_iter()
         .flatten()
     {

@@ -366,7 +366,7 @@ fn serve(
         let reply = match result {
             Some(result) => json!({"jsonrpc":"2.0","id":id,"result":result}),
             None => {
-                json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"Method not found"}})
+                json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"Unknown RPC method"}})
             }
         };
         serde_json::to_writer(&mut out, &reply)?;

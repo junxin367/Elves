@@ -8,7 +8,6 @@ use std::time::{Instant, SystemTime};
 
 use super::session_metrics_cost as billing;
 use elves_core::cache_expiry::{CacheExpiry, SessionCacheExpiry, infer_cache_expiry};
-use elves_protocol_types::internal_keys::*;
 use elves_protocol_types::{TurnMut as ProtoTurnMut, TurnRef};
 use serde_json::{Value, json};
 
@@ -191,10 +190,10 @@ pub(super) fn observe_claude(turn: &mut Value, frame: &Value) {
             && ["text", "thinking", "partial_json"]
                 .iter()
                 .any(|key| delta[*key].as_str().is_some_and(|text| !text.is_empty()))
-            && turn[KEY_METRICS_FIRST_TOKEN_OBSERVED_AT_MS].is_null()
+            && !TurnRef::new(turn).has_metrics_first_token_observed_at_ms()
             && let Some(at) = timestamp(&frame["timestampMs"])
         {
-            turn[KEY_METRICS_FIRST_TOKEN_OBSERVED_AT_MS] = json!(at);
+            ProtoTurnMut::new(turn).set_metrics_first_token_observed_at_ms(at);
         }
         return;
     }
@@ -272,7 +271,9 @@ pub(super) fn observe_claude(turn: &mut Value, frame: &Value) {
     if steps == 0 || input.saturating_add(output) > SAFE_INTEGER {
         return;
     }
-    let current = &turn[KEY_METRICS_REQUESTS][id];
+    let current = TurnRef::new(turn)
+        .metrics_request(id)
+        .unwrap_or(&Value::Null);
     let unsuitable = unsuitable || current["apiTimingIneligible"] == true;
     let changed_output = count(&current["outputTokens"]).is_none_or(|n| output > n);
     input = input.max(count(&current["inputTokens"]).unwrap_or(0));
@@ -310,10 +311,13 @@ pub(super) fn observe_claude(turn: &mut Value, frame: &Value) {
             serde_json::from_value(current["cacheExpiry"].clone()).ok(),
         )
     });
-    turn[KEY_METRICS_REQUESTS][id] = json!({"inputTokens":input,"outputTokens":output,
-        "cachedInputTokens":cached_input,"steps":steps,"observedAtMs":frame["timestampMs"],
-        "cacheObservedAtMs":cache_observed,"cacheModel":message["model"],"cacheExpiry":cache_expiry,
-        "billingParts":billing_parts, "apiTimingIneligible":unsuitable});
+    ProtoTurnMut::new(turn).set_metrics_request(
+        id,
+        json!({"inputTokens":input,"outputTokens":output,
+            "cachedInputTokens":cached_input,"steps":steps,"observedAtMs":frame["timestampMs"],
+            "cacheObservedAtMs":cache_observed,"cacheModel":message["model"],"cacheExpiry":cache_expiry,
+            "billingParts":billing_parts, "apiTimingIneligible":unsuitable}),
+    );
     if changed_output && TurnRef::new(turn).metrics_llm_duration_ms().is_some() {
         ProtoTurnMut::new(turn).clear_metrics_llm_duration_ms();
     }
@@ -383,7 +387,7 @@ pub(super) fn retain_claude_api_timings<T: std::borrow::Borrow<Value>>(
                     .is_some_and(|prior| prior["outputTokens"] == req["outputTokens"])
             })
         {
-            ProtoTurnMut::new(turn).set_field(KEY_METRICS_LLM_DURATION_MS, json!(ms));
+            ProtoTurnMut::new(turn).set_metrics_llm_duration_ms(*ms);
         }
     }
 }
@@ -433,14 +437,9 @@ pub(super) fn observe_claude_generation_timings<T: crate::turn_cache::TurnMut>(
         if missing_ids.is_empty() {
             continue;
         }
-        let turn = turn_slot.as_value_mut();
-        if !turn[KEY_METRICS_GENERATION_REQUESTS].is_object() {
-            turn[KEY_METRICS_GENERATION_REQUESTS] = json!({});
-        }
+        let mut turn_mut = ProtoTurnMut::new(turn_slot.as_value_mut());
         for (id, ms) in missing_ids {
-            if turn[KEY_METRICS_GENERATION_REQUESTS][&id].is_null() {
-                turn[KEY_METRICS_GENERATION_REQUESTS][&id] = json!(ms);
-            }
+            turn_mut.insert_metrics_generation_request_if_absent(&id, ms);
         }
     }
 }
@@ -472,8 +471,7 @@ pub(super) fn retain_claude_generation_timings<T: std::borrow::Borrow<Value>>(
             .filter_map(|id| count(&old[&id]).map(|ms| (id, json!(ms))))
             .collect();
         if !timings.is_empty() {
-            ProtoTurnMut::new(turn)
-                .set_field(KEY_METRICS_GENERATION_REQUESTS, Value::Object(timings));
+            ProtoTurnMut::new(turn).set_metrics_generation_requests(timings);
         }
     }
 }
@@ -497,7 +495,8 @@ pub(super) fn claude_billing_checked(turn: &Value) -> bool {
 }
 
 pub(super) fn restore_claude_billing(turn: &mut Value, native: &Value) {
-    let Some(requests) = turn[KEY_METRICS_REQUESTS].as_object_mut() else {
+    let mut turn_mut = ProtoTurnMut::new(turn);
+    let Some(requests) = turn_mut.metrics_requests_mut() else {
         return;
     };
     for (id, req) in requests {
@@ -701,7 +700,7 @@ pub(super) fn claude_at<T: std::borrow::Borrow<Value>>(
         latest.and_then(|turn| {
             let start =
                 timestamp(&turn["turnStartedAtMs"]).or_else(|| timestamp(&turn["startedAt"]))?;
-            timestamp(&turn[KEY_METRICS_FIRST_TOKEN_OBSERVED_AT_MS])?.checked_sub(start)
+            timestamp(TurnRef::new(turn).metrics_first_token_observed_at_ms()?)?.checked_sub(start)
         }),
         (steps > 0 && cache_known).then_some(cached_input),
     );
@@ -741,7 +740,7 @@ pub(super) fn claude_at<T: std::borrow::Borrow<Value>>(
             .filter(|requests| !requests.is_empty())
     {
         if let Some(ms) = requests.keys().try_fold(0_u64, |sum, id| {
-            sum.checked_add(count(&turn[KEY_METRICS_GENERATION_REQUESTS][id])?)
+            sum.checked_add(count(TurnRef::new(turn).metrics_generation_request(id)?)?)
                 .filter(|n| *n <= SAFE_INTEGER)
         }) {
             metrics["generationDurationMs"] = json!(ms);

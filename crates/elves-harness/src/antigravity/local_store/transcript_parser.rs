@@ -1,4 +1,4 @@
-use elves_protocol_types::{TurnMut, internal_keys::*};
+use elves_protocol_types::{ItemMut, TurnMut};
 
 use super::*;
 
@@ -392,7 +392,7 @@ impl<'a> TranscriptRowParser<'a> {
                 "turnCompletedAtMs": effective_ts,
                 "items": [user_item],
             });
-            turn[KEY_NATIVE_REQUEST_TIMESTAMPS] = json!(true);
+            TurnMut::new(&mut turn).set_native_request_timestamps(true);
             self.turns.push(turn);
         }
     }
@@ -447,10 +447,10 @@ impl<'a> TranscriptRowParser<'a> {
             "content": content,
         });
         if crate::antigravity::subagents::entry_content_truncated(entry) {
-            user_item[KEY_AGY_CONTENT_TRUNCATED] = json!(true);
+            ItemMut::new(&mut user_item).set_agy_content_truncated(true);
         }
         if !external_media.is_empty() {
-            user_item[KEY_AGY_EXTERNAL_MEDIA] = json!(external_media);
+            ItemMut::new(&mut user_item).set_agy_external_media(json!(external_media));
         }
         if ts_ms > 0 {
             user_item["sentAtMs"] = json!(ts_ms);
@@ -469,9 +469,9 @@ impl<'a> TranscriptRowParser<'a> {
             "turnCompletedAtMs": ts_ms,
             "items": [user_item],
         });
-        turn[KEY_NATIVE_REQUEST_TIMESTAMPS] = json!(true);
+        TurnMut::new(&mut turn).set_native_request_timestamps(true);
         if let Some(real_step) = entry["step_index"].as_u64() {
-            turn[KEY_AGY_FORK_MESSAGE_ID] = json!(format!("step-{real_step}"));
+            TurnMut::new(&mut turn).set_agy_fork_message_id(format!("step-{real_step}"));
         }
         self.turns.push(turn);
         true
@@ -508,7 +508,7 @@ impl<'a> TranscriptRowParser<'a> {
                     "turnStartedAtMs": ts_ms,
                     "items": []
                 });
-                turn[KEY_NATIVE_REQUEST_TIMESTAMPS] = json!(true);
+                TurnMut::new(&mut turn).set_native_request_timestamps(true);
                 self.turns.push(turn);
             }
             if let Some(items) = self
@@ -567,7 +567,7 @@ impl<'a> TranscriptRowParser<'a> {
             "turnCompletedAtMs": ts_ms,
             "items": [item],
         });
-        turn[KEY_NATIVE_REQUEST_TIMESTAMPS] = json!(true);
+        TurnMut::new(&mut turn).set_native_request_timestamps(true);
         self.turns.push(turn);
         true
     }
@@ -616,7 +616,7 @@ impl<'a> TranscriptRowParser<'a> {
                 "turnCompletedAtMs": ts_ms,
                 "items": [],
             });
-            turn[KEY_NATIVE_REQUEST_TIMESTAMPS] = json!(true);
+            TurnMut::new(&mut turn).set_native_request_timestamps(true);
             self.turns.push(turn);
         }
         let turn_idx = self.turns.len() - 1;
@@ -636,7 +636,7 @@ impl<'a> TranscriptRowParser<'a> {
         // agy 1.5.28+ 按轮次 `session/fork` 使用 `step-<step_index>` 定位轮次终点，
         // 仅写入真实原生 `step_index`（绝不拿物理行号伪造）。
         if let Some(real_step) = entry["step_index"].as_u64() {
-            turn[KEY_AGY_FORK_MESSAGE_ID] = json!(format!("step-{real_step}"));
+            TurnMut::new(turn).set_agy_fork_message_id(format!("step-{real_step}"));
         }
         // agy 1.5.22 起被取消/中断的 PLANNER_RESPONSE 会直接写入转录；
         // 还原为 `interrupted`，若后续同轮出现正常 `DONE` 的 PLANNER_RESPONSE 再恢复为 `completed`。
@@ -739,7 +739,7 @@ impl<'a> TranscriptRowParser<'a> {
                 "status": "completed",
                 "items": [],
             });
-            turn[KEY_NATIVE_REQUEST_TIMESTAMPS] = json!(true);
+            TurnMut::new(&mut turn).set_native_request_timestamps(true);
             self.turns.push(turn);
         }
         let mut item = json!({
@@ -852,7 +852,7 @@ impl<'a> TranscriptRowParser<'a> {
                 "turnCompletedAtMs": ts_ms,
                 "items": [user_item],
             });
-            turn[KEY_NATIVE_REQUEST_TIMESTAMPS] = json!(true);
+            TurnMut::new(&mut turn).set_native_request_timestamps(true);
             self.turns.push(turn);
         }
     }
@@ -864,14 +864,14 @@ impl<'a> TranscriptRowParser<'a> {
             groups.entry(*owner).or_default().push(usage.clone());
         }
         for (index, turn) in self.turns.iter_mut().enumerate() {
+            let mut tm = TurnMut::new(turn);
             if let Some(usages) = groups.get(&index) {
-                TurnMut::new(turn)
-                    .set_acp_usage(crate::antigravity::transcript_metrics::combine(usages));
+                tm.set_acp_usage(crate::antigravity::transcript_metrics::combine(usages));
             } else if self.usage_complete {
-                turn[KEY_AGY_NO_MODEL_USAGE] = json!(true);
+                tm.set_agy_no_model_usage(true);
             }
             if !self.usage_complete {
-                turn[KEY_AGY_USAGE_INCOMPLETE] = json!(true);
+                tm.set_agy_usage_incomplete(true);
             }
         }
         let all = crate::antigravity::transcript_metrics::combine(

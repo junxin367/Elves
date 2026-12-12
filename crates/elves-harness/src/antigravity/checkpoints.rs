@@ -1,6 +1,6 @@
 //! AGY 自动压缩只认原生转录的完成检查点，不从上下文用量变化或消息正文猜测。
 
-use elves_protocol_types::{TurnMut, TurnRef, internal_keys::*};
+use elves_protocol_types::{TurnMut, TurnRef};
 use serde_json::{Value, json};
 
 /// AGY 原生转录 `CHECKPOINT.created_at` 为步骤开始时间；自动压缩后同轮下一步骤的 `created_at`
@@ -465,10 +465,8 @@ fn merge_evidence<'a, T: crate::turn_cache::TurnMut>(
         // 下一步 PLANNER_RESPONSE 尚未刷盘前，复用本轮已收到的同用量 ACP 观测时间戳对齐秒级结束时间，
         // 与落盘后下一步骤 created_at 差值保持一致，避免实时与重读后数字跳动。
         let observed_duration = observed_checkpoint_duration(turn, cp);
-        if !turn[KEY_AGY_CHECKPOINTS].is_array() {
-            turn[KEY_AGY_CHECKPOINTS] = json!([]);
-        }
-        let Some(events) = turn[KEY_AGY_CHECKPOINTS].as_array_mut() else {
+        let mut turn_mut = TurnMut::new(turn);
+        let Some(events) = turn_mut.ensure_agy_checkpoints_mut() else {
             continue;
         };
         if let Some(old) = events.iter_mut().find(|i| i["id"] == cp.item["id"]) {
@@ -579,7 +577,7 @@ fn insertion_index(items: &[Value], event: &Value) -> usize {
 }
 
 pub(super) fn display(turn: &mut Value) {
-    let Some(mut events) = TurnMut::new(turn).remove_field(KEY_AGY_CHECKPOINTS) else {
+    let Some(mut events) = TurnMut::new(turn).take_agy_checkpoints() else {
         return;
     };
     let (Some(events), Some(items)) = (events.as_array_mut(), turn["items"].as_array_mut()) else {

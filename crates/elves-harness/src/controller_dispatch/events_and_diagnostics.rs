@@ -1,4 +1,5 @@
 use super::super::*;
+use crate::item_ref::FrameRef;
 
 impl HarnessController {
     pub(crate) async fn fill_context_usage_missing(
@@ -409,8 +410,8 @@ impl HarnessController {
     }
 
     pub(crate) async fn event_for_device(&self, device_id: &str, mut event: Value) -> Value {
-        let suppressed = event[elves_protocol_types::internal_keys::KEY_TARGET_DEVICE]
-            .as_str()
+        let suppressed = FrameRef::new(&event)
+            .target_device()
             .is_some_and(|id| id != device_id);
         if suppressed {
             // 设备定向事件仍保留连续序号；屏蔽其他设备的内容时用空心跳占位。

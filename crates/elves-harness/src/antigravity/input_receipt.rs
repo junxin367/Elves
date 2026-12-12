@@ -238,7 +238,7 @@ pub(super) fn matchable_input<T: std::borrow::Borrow<Value>>(
             .as_array()
             .into_iter()
             .flatten()
-            .chain(turn.get(elves_protocol_types::internal_keys::KEY_PENDING_USER_ITEM))
+            .chain(tr.pending_user_item())
             .any(|item| {
                 item["type"] == "userMessage"
                     && item["content"].as_array().is_some_and(|parts| {

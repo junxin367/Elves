@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use elves_protocol_types::{ItemRef, internal_keys::*};
+use elves_protocol_types::{ItemRef, TurnMut, TurnRef};
 use serde_json::{Value, json};
 
 const LAUNCH: &str = "Tool is running as a background task with task id: ";
@@ -143,9 +143,8 @@ pub(super) fn has_pending_wait(turn: &Value, session: &str, now: u64) -> bool {
         return false;
     }
     // 计时器/并行命令在 ACP 卡片上可能没有 ID；经同一原生输入轮核对的独立回执也须保护。
-    let evidence = turn[KEY_AGY_NATIVE_WAITS]
-        .as_array()
-        .map(Vec::as_slice)
+    let evidence = TurnRef::new(turn)
+        .agy_native_waits_array()
         .unwrap_or_default();
     if evidence.iter().any(|wait| {
         wait["settled"] != true
@@ -171,7 +170,8 @@ pub(super) fn has_pending_wait(turn: &Value, session: &str, now: u64) -> bool {
             Some("commandExecution") => owned,
             Some("dynamicToolCall") if item["tool"] == "schedule" => {
                 // ACP 确认登记但可能省略任务 ID；仅保护到原生定时长度加一次收尾宽限，不把到点当成已触发。
-                if !owned && (item_task_id(item).is_some() || item[KEY_AGY_TIMER_ACCEPTED] != true)
+                if !owned
+                    && (item_task_id(item).is_some() || !ItemRef::new(item).agy_timer_accepted())
                 {
                     return false;
                 }
@@ -263,16 +263,9 @@ impl TaskNotices {
                 };
                 wait["untilMs"] = json!(until);
             }
-            if let Some(turn_obj) = turn.as_object_mut() {
-                let waits = turn_obj
-                    .entry(KEY_AGY_NATIVE_WAITS)
-                    .or_insert_with(|| json!([]));
-                if !waits.is_array() {
-                    *waits = json!([]);
-                }
-                if let Some(arr) = waits.as_array_mut() {
-                    arr.push(wait);
-                }
+            let mut turn_mut = TurnMut::new(turn);
+            if let Some(arr) = turn_mut.ensure_agy_native_waits_mut() {
+                arr.push(wait);
             }
         }
     }
@@ -629,9 +622,9 @@ fn same_timer(a: &Value, b: &Value) -> bool {
 fn sync_wait_evidence<T: crate::turn_cache::TurnMut>(saved: &mut [T], parsed: &[Value]) {
     if !saved
         .iter()
-        .any(|t| t.as_value().get(KEY_AGY_NATIVE_WAITS).is_some())
+        .any(|t| TurnRef::new(t.as_value()).has_agy_native_waits())
         && !parsed.iter().any(|t| {
-            t.get(KEY_AGY_NATIVE_WAITS).is_some()
+            TurnRef::new(t).has_agy_native_waits()
                 || t["items"]
                     .as_array()
                     .is_some_and(|a| a.iter().any(is_timer))
@@ -650,15 +643,15 @@ fn sync_wait_evidence<T: crate::turn_cache::TurnMut>(saved: &mut [T], parsed: &[
     }
     for (n, targets) in bindings {
         let [t] = targets.as_slice() else { continue };
-        if let Some(waits) = parsed[n][KEY_AGY_NATIVE_WAITS].as_array() {
+        if let Some(waits) = TurnRef::new(&parsed[n]).agy_native_waits_array() {
             // 截断、缺行、滞后快照都不是终态。只合并同轮同任务的正面证据，已结算不能重新变为等待。
-            let mut known: std::collections::BTreeMap<String, Value> = saved[*t].as_value()
-                [KEY_AGY_NATIVE_WAITS]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|w| Some((w["id"].as_str()?.to_owned(), w.clone())))
-                .collect();
+            let mut known: std::collections::BTreeMap<String, Value> =
+                TurnRef::new(saved[*t].as_value())
+                    .agy_native_waits_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|w| Some((w["id"].as_str()?.to_owned(), w.clone())))
+                    .collect();
             for wait in waits {
                 if let Some(id) = wait["id"].as_str()
                     && known.get(id).is_none_or(|w| w["settled"] != true)
@@ -667,8 +660,8 @@ fn sync_wait_evidence<T: crate::turn_cache::TurnMut>(saved: &mut [T], parsed: &[
                 }
             }
             let next_waits = Value::Array(known.into_values().collect());
-            if saved[*t].as_value()[KEY_AGY_NATIVE_WAITS] != next_waits {
-                saved[*t].as_value_mut()[KEY_AGY_NATIVE_WAITS] = next_waits;
+            if TurnRef::new(saved[*t].as_value()).agy_native_waits() != Some(&next_waits) {
+                TurnMut::new(saved[*t].as_value_mut()).set_agy_native_waits(next_waits);
             }
         }
         let Some(src) = parsed[n]["items"].as_array() else {

@@ -1,4 +1,5 @@
 use super::super::*;
+use crate::item_ref::PayloadMut;
 
 struct CrossProjectTargetContext {
     target_project_id: Option<String>,
@@ -600,9 +601,11 @@ impl HarnessController {
                 draft.remove("quotes");
             }
         }
-        payload[elves_protocol_types::internal_keys::KEY_QUOTE_TITLE_SOURCE] = json!(title_source);
-        payload[elves_protocol_types::internal_keys::KEY_QUOTE_NAMING_SOURCE] =
-            json!(naming_source);
+        {
+            let mut payload_mut = PayloadMut::new(payload);
+            payload_mut.set_quote_title_source(json!(title_source));
+            payload_mut.set_quote_naming_source(json!(naming_source));
+        }
         let target_tid = (action != "create")
             .then(|| {
                 payload["threadId"]

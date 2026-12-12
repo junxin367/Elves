@@ -345,45 +345,8 @@ pub(crate) fn cleanup_stale_dirs(state_dir: &Path) {
 /// 识别目标 CLI 或上游模型明确拒绝 `effort` / `reasoning_effort` / `output_config`（不含 `output_config.format`）的报错，
 /// 仅在明确失败后触发一次省略 `effort` 的兼容降级重试，绝不吞掉限流、鉴权、JSON Schema 报错或网络故障。
 pub(crate) fn is_unsupported_effort_error(error_text: &str) -> bool {
-    let lower = error_text.to_ascii_lowercase();
-    // 排除 Anthropic 结构化输出 schema 报错（output_config.format），避免去掉 --effort 白跑第二次。
-    if lower.contains("output_config.format") || lower.contains("json_schema") {
-        return false;
-    }
-    let mentions_effort_field = lower.contains("--effort")
-        || lower.contains("reasoning_effort")
-        || lower.contains("reasoning.effort")
-        || lower.contains("output_config.effort")
-        || lower.contains("effort level")
-        || lower.contains("effort parameter")
-        || lower.contains("effort value")
-        || lower.contains("effort option")
-        || lower.contains("'effort'")
-        || lower.contains("\"effort\"");
-    let mentions_output_config = lower.contains("output_config");
-    let effort_rejection = lower.contains("unknown option")
-        || lower.contains("unrecognized")
-        || lower.contains("unsupported")
-        || lower.contains("not support")
-        || lower.contains("does not support")
-        || lower.contains("not allowed")
-        || lower.contains("not permitted")
-        || lower.contains("invalid")
-        || lower.contains("must be one of")
-        || lower.contains("expected one of")
-        || lower.contains("allowed values")
-        || lower.contains("only supported")
-        || lower.contains("cannot be used")
-        || lower.contains("unknown parameter")
-        || lower.contains("unknown field");
-    let output_config_rejection = lower.contains("extra inputs are not permitted")
-        || lower.contains("unknown field")
-        || lower.contains("unknown parameter")
-        || lower.contains("unrecognized")
-        || lower.contains("not permitted")
-        || lower.contains("unsupported");
-    (mentions_effort_field && effort_rejection)
-        || (mentions_output_config && output_config_rejection)
+    elves_protocol_types::classify_cli_effort_error(error_text)
+        == elves_protocol_types::ElvesErrorKind::EffortUnsupported
 }
 
 pub(crate) async fn run(

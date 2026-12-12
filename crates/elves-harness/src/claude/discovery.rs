@@ -1,4 +1,4 @@
-use elves_protocol_types::{TurnRef, internal_keys::*};
+use elves_protocol_types::{TurnMut, TurnRef};
 
 use super::*;
 
@@ -1046,11 +1046,14 @@ impl Claude {
             .filter(|rows| !rows.is_empty())
             .map(|rows| {
                 let mut ledger = json!({});
-                ledger[KEY_METRICS_REQUESTS] = json!({});
+                TurnMut::new(&mut ledger).set_metrics_requests(json!({}));
                 for usage in rows {
                     crate::session_metrics::observe_claude(&mut ledger, usage);
                 }
-                ledger[KEY_METRICS_REQUESTS].clone()
+                TurnRef::new(&ledger)
+                    .metrics_requests()
+                    .cloned()
+                    .unwrap_or(Value::Null)
             });
         // 仅收录实际包含非空用量对象的轮次，避免 user 行已落盘但 assistant 用量未落盘的进行中轮次
         // 以 Value::Null 命中 by_id 并提前封顶 _metricsVersion = 2。
@@ -1109,8 +1112,11 @@ impl Claude {
             let mut readonly_turns = projected;
             if !c.spent_requests.is_empty() {
                 let mut retired = json!({});
-                retired[KEY_METRICS_RETIRED] = json!(true);
-                retired[KEY_METRICS_REQUESTS] = json!(c.spent_requests);
+                {
+                    let mut retired_mut = TurnMut::new(&mut retired);
+                    retired_mut.set_metrics_retired(true);
+                    retired_mut.set_metrics_requests(json!(c.spent_requests));
+                }
                 readonly_turns.push(retired);
             }
             return Ok(crate::session_metrics::with_cache_expiry(
@@ -1130,14 +1136,14 @@ impl Claude {
                     // 旧 v2 的原生用量仍有效；仅按同一请求身份和用量补费用，不覆盖并发实时数据。
                     crate::session_metrics::restore_claude_billing(turn, requests);
                 } else {
-                    turn[KEY_METRICS_REQUESTS] = requests.clone();
+                    TurnMut::new(turn).set_metrics_requests(requests.clone());
                 }
                 if !matches!(
                     turn["status"].as_str(),
                     Some("inProgress" | "pending" | "unknown")
                 ) || crate::session_metrics::claude_billing_checked(turn)
                 {
-                    turn[KEY_METRICS_VERSION] = json!(3);
+                    TurnMut::new(turn).set_metrics_version(3);
                 }
             } else {
                 // 仅对执行中/待定轮次（或缺少状态的末轮）保持未封顶等待日志落盘；
@@ -1147,7 +1153,7 @@ impl Claude {
                     Some("inProgress" | "pending" | "unknown")
                 ) || (idx == last_index && turn["status"].is_null());
                 if !still_pending {
-                    turn[KEY_METRICS_VERSION] = json!(3);
+                    TurnMut::new(turn).set_metrics_version(3);
                 }
             }
         }

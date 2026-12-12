@@ -10,6 +10,7 @@ use tokio::sync::{Mutex, Notify};
 use super::projection::Projection;
 use super::runtime::Runtime;
 use crate::codex_service::normalize_thread;
+use crate::item_ref::FrameRef;
 
 // 用户要求服务模式首屏及重复进入保持流畅：先给最近 100 条，完整目录后台补齐；
 // 热目录最多每 3 秒补读首页，每 60 秒完整核对删除和归档，失败后等待 5 秒再试。
@@ -316,8 +317,7 @@ impl Catalog {
             return;
         }
         let mut state = self.state.lock().await;
-        if let Some(generation) =
-            event[elves_protocol_types::internal_keys::KEY_GENERATION].as_str()
+        if let Some(generation) = FrameRef::new(event).generation()
             && generation != state.generation
         {
             return;
