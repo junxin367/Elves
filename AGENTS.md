@@ -4,6 +4,8 @@
 
 本文件适用于整个仓库，覆盖协议代理、Elves 工作区与独立 Harness、安装包构建、GitHub 发版及发布验收。
 
+本文件须控制在 22,000 字节以内：Antigravity（`agy`）每个规则文件只读前 24,000 字节，Codex 默认只读项目说明前 32 KiB，超出部分会被静默截掉。只在特定任务用到的长规则放进 `docs/agent-rules/`，约束力与本文件相同；本文件只保留硬性约束和“何时必须先读”的指引。
+
 ## 核心原则
 
 保留 Elves 项目命名、本地代理及 Elves 工作区与独立 Harness。Harness 只负责会话执行与工作区；代理设置、本地代理状态/日志和自定义上下文压缩由独立代理管理器提供。
@@ -85,7 +87,7 @@
 
 开发和维护时必须保持以下行为：
 
-- Windows 客户端及共享管理库版本号以根 `Cargo.toml` 的 `workspace.package.version` 为准。Android 版本独立维护于 `apps/elves-android/version.properties`，不随 Windows 版本号同步。普通编译不调整 Android 版本；桌面发版需要同步发布 Android 时，按下方发布规则递增 Android 独立版本和 `versionCode`，并保持现有正式签名证书。
+- Windows 客户端及共享管理库版本号以根 `Cargo.toml` 的 `workspace.package.version` 为准。Android 版本独立维护于 `apps/elves-android/version.properties`，不随 Windows 版本号同步。普通编译不调整 Android 版本；桌面发版需要同步发布 Android 时，按[构建与发布规则](docs/agent-rules/build-and-release.md)递增 Android 独立版本和 `versionCode`，并保持现有正式签名证书。
 - 默认本地协议代理端口保持 `45221`。
 - Windows 客户端关闭主窗口时收进托盘，再次启动唤回原窗口，并保持上次窗口大小、位置及显示器。
 - Elves/Harness 本机主导航固定为会话、定时任务、远程会话；网页、PWA、Android 仅显示会话入口，不开放代理设置、上下文压缩、远程会话配置、供应商/API 配置、本地代理、请求日志或相应管理接口。代理管理器使用独立窗口和 Tauri 命令桥；导航宽 52px，按钮 36px，左右各 8px，设置固定底部。
@@ -96,19 +98,8 @@
 
 ## 协议代理和模型配置约束
 
-本地协议代理（默认回环端口 `45221`）定位为**纯 API 聚合与自动协议网关**（参考 Magpie 架构），必须遵守以下设计边界：
-
-- **配置主权彻底解耦**：本地代理与独立代理管理器（`elves-manager.exe`）**不得覆写或修改任何 CLI 配置文件**（包括 `~/.codex/config.toml`、`auth.json`、`elves-model-catalog.json` 及 Claude `settings.json`）；各会话实例的 API 地址、Key 与模型目录统一由「设置 → 会话实例 → API 设置」独立维护。
-- **总开关与独立启停**：用户通过代理管理器的启用开关与“随 Elves 启动”策略控制本地代理生命周期；局域网代理开关仅放行局域网私网段访问模型代理端点。
-- **多协议统一入站**：端口 `45221` 同时接收 OpenAI `/v1/responses`、`/v1/chat/completions`、Anthropic `/v1/messages`（含 `/v1/messages/count_tokens`）与 `/v1/models`（及无 `/v1` 别名），以及 `/v1/responses` WebSocket，使 Codex 与 Claude 实例均可直接指向同一本地聚合网关。
-- **无模型列表、无逐模型显式协议表**：代理侧只维护极简上游渠道（名称、Base URL、API Key、启停、权重、可选 User-Agent 及一键协议探测结果）与聚合路由组（Failover / 会话粘性轮询 / 请求轮询 / 权重轮询）；按单一地址自动派生各协议基址（OpenAI `.../v1`、Anthropic 根路径、Gemini `.../v1beta`），后台静默缓存上游 `/v1/models` 辅助聚合选路，失败或模型不存在时在 Failover 路径自动顺延。
-- **统一 IR + 同协议透传 / 异协议翻译 + `unfit` 运行时降级**：入站与上游目标协议一致时直接零损耗透传；Claude 模型在支持 Anthropic Messages 的上游上优先走 `/v1/messages` 以保留 `cache_control` 与原生 `thinking`；异协议通过统一中间表示（IR）自动互转（`Responses ↔ Chat Completions ↔ Anthropic Messages`，并支持 Gemini 出站）。上游返回 `WrongEndpoint`、`APIRefused` 或 `NoChannel` 时按 `(上游, 模型, 协议)` 记入内存 `unfit` 表，在首字节发出前于同一次请求内无感切下一可用协议重试；`429` 限流错误原样透传给原生客户端，不私自冷却拦截。
-- **Magpie 风格双段解耦 WebSocket**：
-  - 下游接入 `/v1/responses` WS，单连接缓存最近 2 轮输入输出补全 `previous_response_id`（缺失返回 `previous_response_not_found`），每帧 `response.create` 重放进统一核心网关管线并将 SSE 实时写回 WS 帧，天然兼容聚合、Failover 与跨协议翻译；
-  - 上游出站到 Responses 协议流式请求时，传输层自动优先走按会话复用的上游 WS 连接池（上限 32 条、空闲 10 分钟 / 建连 55 分钟回收）并自动比对生成 `previous_response_id` 增量发送，保留 GPT WS 低延迟优势；具备不支持冷却（中转站 6h / 临时故障 10m）、假增量识别（24h 改全量）、1009 过长帧阈值自愈（10m 走 HTTP）、旧连接失效换新重试及应用层 Ping/Pong 死链探测（30s 安静发 Ping、20s 无 Pong 断链）。
-- **本地自定义上下文压缩**：本地代理支持按需开启自定义上下文压缩（默认关闭），覆盖传统 Codex 压缩及非 GPT/跨协议 Remote Compaction V2 降级摘要（原生 GPT Remote Compaction V2 保持直通）；支持自定义压缩提示词覆盖（留空走内置默认提示词）、按 `20,000–64,000 token` 补回最近一轮原始记录、摘要格式严格校验与单次重试，以及按模型家族（GPT / Claude / 其他）和缓存策略（`cacheMiss` / `default`）选择独立压缩模型（上游报错自动回退原会话模型、响应模型名还原）。
-- **已移除的代理旧功能**：代理侧不再提供子代理配置（`multi_agent_v2` / 并发数）、官方账号登录/混用 API Key、MCP/Skills/Plugins 上下文裁剪、逐模型协议表及模型测速。独立管理器保留三页结构（渠道管理、本地代理、上下文压缩）。
-- **思考深度与上下文默认值保留在实例侧**：GPT 类最高 `xhigh`（支持 Ultra 时另按实例开关控制），Claude 类最高 `max`，Gemini 4 Neon/Hydrogen 支持 `xhigh`，常见模型上下文大小表继续供实例 API 设置页自动补填（未命中默认 `1000000`，不覆盖手动值）。
+- 本地协议代理（默认回环端口 `45221`）定位为纯 API 聚合与自动协议网关。本地代理与独立代理管理器不得覆写或修改任何 CLI 配置文件（包括 `~/.codex/config.toml`、`auth.json`、`elves-model-catalog.json` 及 Claude `settings.json`）。
+- 修改协议代理（`crates/elves-core/` 的网关、协议转换、WebSocket 与上下文压缩）、代理管理器（`apps/elves-management/`、`apps/elves-manager/`）或实例 API 设置（思考深度、上下文大小）前，先读完[协议代理和模型配置约束](docs/agent-rules/protocol-proxy.md)。
 
 ## Claude 实例测试规则
 
@@ -117,15 +108,8 @@
 
 ## Claude 官方信息获取约束
 
-- 本项目获取、展示或缓存任何 Claude 官方信息时，包括账号状态、订阅类型与等级、额度、重置时间、限流、模型及能力、Fast 状态和官方计费信息，必须通过目标会话所属本机或 WSL 发行版、用户及配置的原生 Claude CLI 获取。新建会话尚无会话身份时，使用用户明确选中的 Claude 实例；不得跨环境借用其他本机/WSL 实例或其他用户。
-- 官方接口访问必须由该目标本机或 WSL 内的原生 Claude CLI 自行完成。禁止项目代码、脚本、SDK、浏览器自动化或第三方服务绕过 CLI，直接请求 Claude / Anthropic 的官方接口或抓取官方账号页面；即使在本机或 WSL 中执行 `curl`、Python HTTP 请求或复刻 CLI 网络请求，也属于绕过，禁止使用。
-- 禁止提取、复制或复用 Claude 的 Cookie、OAuth Token、API Key、登录缓存及其他凭据来查询官方信息。SDK 或桥接器只有在实际调用仍经过上述同一目标实例的原生 Claude CLI 时才可使用，不能以“SDK 官方提供”或“只读查询”为由绕过。
-- 通过 WSL 启动 Claude 或查询 WSL Claude 官方信息时，必须让 Claude 进程继承目标 WSL 用户的有效时区；优先使用目标发行版、用户和 Home 目录的登录环境启动，例如 `wsl.exe --distribution <distribution> --user <user> --cd "~" --exec /bin/bash -lc 'exec "$@"' -- <claude-executable> ...`，或使用等效的显式 `TZ` 传递方案。仅使用 `wsl.exe --exec <claude-executable>` 不算满足要求，因为它可能绕过 `/etc/profile` 中的时区设置。
-- 查询或展示 WSL 实例重置时间前，必须在同一发行版、同一用户、同一启动路径中核对 `TZ`、`date '+%Y-%m-%d %H:%M:%S %Z %z'` 及必要时的 `/etc/localtime`；原始 CLI 返回的 UTC/带偏移时间只能按该 WSL 的已验证时区转换，禁止使用 Windows 宿主机时区、Agent 进程时区或其他 WSL 实例的时区替代目标 WSL 时区。本机 Windows Claude 实例（`claude:local`）则使用宿主机有效时区（`hostLocal: true`；若环境中配置了合法 IANA `TZ` 则一并附带）。
-- 官方信息查询必须将工作目录固定在目标本机或 WSL 用户的 Home 目录，不得把项目目录、Hooks、MCP 或会话上下文带入查询（WSL 实例同样不得带入宿主机环境变量）；使用 `--no-session-persistence`、禁用 Hooks/MCP 等隔离参数时，仍须保留同一目标 CLI、用户和授权范围。
-- 如果目标 WSL 的有效时区无法核对，或登录环境与系统时区不一致且启动路径未明确采用哪一个，停止转换并将时区标为未知/受阻；不得默认写成 `Asia/Shanghai`、UTC 或任何固定时区。
-- CLI 不支持查询、没有返回目标字段、不可用或读取失败时，将对应信息标为未知或不可获取，并主动向用户说明缺失的信息、已确认的失败原因及功能影响；原因尚未确认时如实说明，不得静默失败、只写日志或仅显示“未知”。不得改走其他来源补齐，也不得根据使用量、百分比、文档映射或本地估算推断为官方等级、额度或计费结果。
-- 官方信息缓存只能复用同一实例、同一授权范围内且仍有效的 CLI 原始结果，保留原采集时间和额度窗口，不得通过重新缓存延长有效期。新增或修改读取逻辑时，核对实际本机或 WSL 发行版、用户、CLI 可执行文件、原生查询方法和返回字段；未完成真实 CLI 验证时，明确区分“代码已接入”与“已实际获取”。
+- 账号状态、订阅、额度、重置时间、限流、模型及能力、Fast 状态和计费等 Claude 官方信息，只能由目标本机或 WSL 实例的原生 Claude CLI 获取。禁止项目代码、脚本或在 WSL 中用 `curl` 等方式直接请求 Claude / Anthropic 官方接口，禁止提取或复用 Cookie、OAuth Token、API Key 等凭据。
+- 新增或修改 Claude 官方信息的获取、时区换算、缓存或展示前，先读完[Claude 官方信息获取约束](docs/agent-rules/claude-official-info.md)。
 
 ## Antigravity 实例协议约束（强制）
 
@@ -149,93 +133,12 @@ Harness 与工作区资源内嵌于 Elves 客户端，代理管理器单独编�
 
 工作区资源变更后递增 `assets/harness/resource-revision.txt`。共享管理页面变更后先构建前端，再构建客户端；核对程序内嵌资源与当前源码相同。远程网页入口更新与 Elves 本机入口分别验收，不能将网页可用当作本机客户端可用。
 
-### Windows 安装包编译
+### 安装包、客户端、Android 与发版
 
-- 只有用户明确要求生成或编译安装包时，才执行安装包脚本。日常修改、修复、检查、提交和推送不得自动附带安装包构建，避免重复消耗构建时间。
-- 用户只要求“编译”时，按要求构建相关程序或前端，不默认生成安装包；要求仅检查或改代码时不以“交付完整”为由额外打包。
-- 用户明确要求 Windows 安装包时执行：
-
-```powershell
-.\scripts\build-windows-installer.ps1
-```
-
-该脚本必须完整生成：
-
-- `target/release/elves.exe`
-- `target/release/elves-manager.exe`
-- `dist/windows/app/elves.exe`、`dist/windows/app/elves-manager.exe` 及打包载荷
-- `dist/windows/Elves-<version>-windows-x64-setup.exe`（`<version>` 取自根 `Cargo.toml` 的 `workspace.package.version`；不再生成或发布便携版客户端）
-
-安装包只安装 `elves.exe`（另含卸载程序），不打包 launcher、管理器或独立工具 EXE。后台与固定工具内嵌客户端，工具按需释放到用户状态目录。桌面和开始菜单只创建“Elves”程序快捷方式；完成页运行选项指向该客户端。升级清理旧程序及旧快捷方式，卸载保留设置、密钥、授权和登录缓存。
-
-不要改回手工 NSIS 命令作为默认流程。根 `build.ps1` 当前会自动调用 Android 同步构建；普通 Windows 编译使用上述专用入口，不能默认调用根 `build.ps1` 或 `scripts/sync-android-build.ps1`，以免附带构建 Android。需要修改构建流程时，优先更新 `build.ps1` 和 `scripts/build-windows-installer.ps1`。
-
-### Elves Windows 客户端
-
-- 用户只要求编译 Elves 客户端时，执行 `.\scripts\build-windows-client.ps1`，只编译 `target/<profile>/elves.exe` 并核对 PE 头，不再生成便携版副本，不附带管理器或 Android 构建。
-- 客户端使用独立窗口配置和 WebView2 缓存；启动自动准备本机 Harness，原生写入仅用于本机的 HttpOnly Cookie 后打开工作区，不出现远程连接或密钥输入。
-- 本机授权失效时通过受限原生命令恢复，仅保留本机会话页来源及服务端确认的回环地址；不得索取远程密码、清理草稿及待确认回执或重发写操作。历史远程登录标记不能阻止独立客户端启动，多窗口复用仍有效的本机凭据。
-- 独立程序最顶部使用 Rust / Win32 实现的原生应用顶栏，显示程序标题，固定为 36 个逻辑像素，随 DPI 缩放。背景、文字和分隔线逐帧跟随会话页实际配色及渐变，不在原生端另启一套动画。文件、帮助菜单及按需 AI 远程调试顶栏状态统一遵循 [Elves 原生文件与帮助菜单](docs/product-standards/core/product-behavior.md#elves-原生文件与帮助菜单)（不提供更新入口）。保留窗口拖动、缩放、最小化、最大化及还原，主窗口关闭收进托盘，独立会话窗口关闭自身，再次启动唤回原窗口。不恢复“连接”“窗口”菜单栏，刷新及退出保留在托盘，不提供连接设置。
-- “添加文件夹”只由原生系统选择器取得目录，登记到 Harness 自有项目记录；取消不写入，重复目录复用项目，不写 Codex App 状态，也不自动发送会话。网页仅接收并确认原生已登记的项目 ID，不能提供任意目录或调用选择器。
-- 应用顶栏不创建 WebView，窗口操作仅由原生控件处理；远程内容仅使用已登记的配色、未读角标、公开资源缓存、独立会话及本机拖贴接口。本机启动状态和重试仅授权内置启动页，不向管理 iframe 扩大原生命令权限。保留 `client_titlebar_theme` 命令名以兼容既有网页缓存，不恢复标题栏网页及其窗口控制授权。
-- Windows 任务栏角标按当前启用实例的未读主会话 ID 去重，置顶、最近和项目中重复出现只算一次；侧边子会话、子代理、归档会话不单独计数。搜索、折叠和快捷筛选不改变总数，读完后减少、为零时清除，超过 99 仅在图标上显示 `99+`。只由主窗口上报，不按窗口累加；后台沿用实时事件并以 15 秒只读查询补齐，发送不等待角标结果，更换授权或连接地址时清除旧计数。
-- 本机工作区加载失败时显示实际原因与重试，不回到远程地址输入页，也不把异常回执显示为已进入工作区。
-- 客户端内置公开网页包，按服务 Origin 保存经过清单及 SHA-256 校验的当前/上一版资源；完整更新只在下次导航启用，不在使用中混换资源或自动刷新。缓存不能拦截 API、上传、鉴权或原生注入脚本。接管 Service Worker 时不得清除 Cookie、localStorage 或 IndexedDB；前台会话请求优先于资源更新。
-- Elves 不保存或恢复远程连接地址；内置启动页只允许查看本机启动状态和重试，普通页面不能调用该权限。
-
-### Android 显式编译
-
-- 只有用户明确要求编译 Android，或管理端发版按下方规则判定需要同步发布 Android 时，才执行 Android 构建。
-- 普通 Windows 编译不因 Android 相关代码变化、成功构建基线缺失或旧 APK 校验失败而自动附加 Android 构建。
-- 用户明确要求编译 Android 时，执行 `.\scripts\build-android.ps1 -Configuration Release`，完成正式构建及 lint，生成 `dist/android/Elves-<androidVersion>-android.apk`。`<androidVersion>` 取自 Android 独立版本配置；仅编译不递增版本、不创建发布标签。
-- 复用既有正式签名材料；缺少签名配置时明确报告 Android 构建失败，不得创建替代证书或以 Debug APK 交付。Debug 仅用于明确的开发验证或不持有发布密钥的 PR 检查。
-- 只有正式 APK 构建及校验成功后才能更新本机 Android 构建基线；失败不得记录为已构建。
-
-### GitHub 发版与 Android 发布验收
-
-- 用户要求“发布”“发版”或“推送发布标签”时，必须分别检查桌面和 Android 的交付状态；用户明确限定发布平台时遵守指定范围。推送桌面或 Android 发布标签前，必须先按下方「发布版本说明（强制）」生成并提交对应版本说明文件。
-- 发布管理端新版本前，以上一个**已公开的桌面正式 Release 对应标签**为起点，以本次待发布的目标提交为终点，检查期间所有会影响 Android 的改动。不得用未提交差异、上次本机构建或 Actions 构建代替此版本区间；Android 独立 Release、草稿和预发布不作为桌面比较基线。
-- Android 影响检查必须覆盖：
-  - `apps/elves-android/` 下的原生源码、资源、独立版本、依赖和构建配置。
-  - APK 内置的 WebView 网页代码及资源。以 `apps/elves-android/app/build.gradle` 的 `prepareBundledWebAssets` 和 `bundledWebResources` 为准，检查源目录 `assets/harness/`，包括 `app.js`、`recovery-store.js`、页面样式、Markdown、附件及平台适配代码；这些文件会进入 APK 的 `assets/web/files/`。即使 Android 原生目录没有变化，内置网页代码变化也必须判定为影响 Android。
-  - Android 构建、签名、资源打包和发布相关脚本及工作流；共享脚本或远程接口、资源更新协议的改动，也须核对是否改变 Android 的运行或更新行为。
-  - 排除构建产物、工具链、缓存和本机私有配置；不影响上述内容的管理器专属界面或普通文档改动，不触发 Android 发布。
-- 决定跳过 Android 前，还须以上一次**已公开且 APK、更新清单校验有效的 Android Release**为基线核对 Android 相关输入，防止遗漏此前尚未发布的 Android 改动。尚无有效 Android Release、存在未发布改动，或远端附件缺失、校验失败时，按需要同步发布处理。
-- 缺少上一个桌面发布基线时，检查全部 Android 相关输入；仍无法确认是否影响 Android 时，报告缺失证据及 `失败/受阻` 状态，不得直接宣告跳过或完成。
-
-| 管理端发版检查结果 | Android 处理 |
-| --- | --- |
-| 改动影响 Android，或存在上述未完成的 Android 交付 | 递增 Android 独立版本，正式构建及 lint 后同步发布 Android 安装包 |
-| 改动不影响 Android，且既有 Android Release 及附件校验有效 | 跳过 Android 发布，说明桌面比较基线、检查范围和跳过依据 |
-
-- 需要同步发布 Android 时，首次准备本次发布须将 `versionName` 的修订号增加 `1`，即递增 `0.0.1`，例如 `0.0.1` → `0.0.2`；不得改成管理端版本号。同时将 `versionCode` 设置为“当前值与已公开 Android 版本最大值中的较大值加 `1`”，保证可覆盖升级。失败重试时复用本次已经确定的目标版本，不重复递增。
-- 按下表区分构建和发布，不得因 Actions 总体成功或桌面 Release 已发布就认定 Android 已发布：
-
-| 触发方式 | Android 实际交付 | 可报告状态 |
-| --- | --- | --- |
-| `main` 推送 Android 相关变更 | 正式签名构建、lint，上传 Actions Artifacts | 已构建未发布 |
-| 推送桌面版本标签，如 `v<desktopVersion>` | 触发桌面发布，不触发 Android 独立发布 | 单独核对 Android 状态 |
-| 手动运行 Android Release，`tag` 留空 | 仅上传 Actions Artifacts | 已构建未发布 |
-| 推送 `android-v<versionName>`，或手动运行 Release 并填写该标签 | 正式构建后执行独立 Android 发布任务 | 完成下述验收后才可报告已发布 |
-
-- 本次发布已获用户授权且 Android 需要发布时，必须完成 Android **Release** 构建、lint、既有正式签名及 APK 校验，并创建、推送对应的 `android-v<versionName>` 标签，或对已存在的正确标签触发 Release 工作流，同步发布 Android 安装包和更新清单。不得只生成本地 APK 或 Actions Artifacts 后报告已发布，也不得移动已发布标签或覆盖不同内容的已发布 APK。具体步骤遵循 `docs/android-release.md`。
-- 等待 Android 工作流结束，单独确认 `Publish independent Android Release` 任务成功；该任务为 `skipped`、失败或仍在运行时，不得报告发布完成。
-- 发布后确认对应 Android Release 已公开，包含 `Elves-<versionName>-android.apk` 和 `android-update.json`；下载两项附件，核对版本、`versionCode`、APK 大小和 SHA-256 与更新清单及本次正式构建一致，并确认桌面 Latest 标记和 `latest.json` 未被 Android 发布覆盖。
-- 最终分别报告桌面和 Android 状态：`已发布`、`已构建未发布`、`进行中`、`失败/受阻` 或 `跳过（附依据）`，并提供对应运行记录、Release 或产物位置。只要求检查、诊断或本地编译时，不得擅自创建、推送发布标签或触发远程发布；发现未发布应明确列为待完成项。
-
-### 发布版本说明（强制）
-
-- 每次准备桌面（`v<version>`）或 Android（`android-v<versionName>`）正式/预发布版本、创建或推送发布标签前，必须先编写对应的简体中文版本说明文件，并将其纳入本次发版提交（确保目标标签指向的提交已包含该文件）；禁止在缺少对应版本说明文件时直接推送发布标签，以免回退到脚本机械拼接提交日志或默认一句话模板。
-- 文件存放路径与命名必须与发布脚本读取路径完全一致：
-  - 桌面版本：`.github/release-notes/<version>.md`（`<version>` 为去除 `v`/`V` 前缀的版本号，如 `v0.1.3` 对应 `.github/release-notes/0.1.3.md`），由 `scripts/generate-release-notes.mjs` 在 `Release assets` 工作流创建 Release 时优先读取，并由 `latest-json` 同步写入 `latest.json` 的 `body`。
-  - Android 独立版本（本次需同步发布 Android 时）：`.github/release-notes/android-<versionName>.md`（如 `android-v0.1.3` 对应 `.github/release-notes/android-0.1.3.md`），由 `scripts/publish-android-release.ps1` 在创建 Android Release 时优先读取。
-- 版本说明必须以“上一个已公开的同平台正式 Release 标签”到“本次待发布目标提交”之间的实际提交历史与代码改动为依据整理，不得凭猜测编造，也不得原样照搬冗长的原始 commit 流水账或写入未提供的产物（如当前未构建的 macOS 安装包、已移除的便携版）。
-- 版本说明使用简体中文 Markdown，至少包含：
-  - 版本标题与 1 段简明更新概述（说明比较起点及是否同步发布 Android）。
-  - 按主题分组的用户视角关键变更（新增、修复、优化），过滤纯内部重构与无关噪音。
-  - 升级与兼容性说明（桌面明确当前提供 Windows x64 安装包；Android 明确 `versionCode`、原有正式签名覆盖升级及配合的桌面版本）。
-  - 准确的 GitHub 完整变更对比链接（`https://github.com/junxin367/Elves/compare/<prevTag>...<newTag>`；首个版本改用对应提交记录链接）。
-- 已有目标标签对应 Release 时，发布工作流默认保留已维护说明；若需修订已公开 Release 的说明，应先更新仓库中的对应 `.github/release-notes/*.md` 文件，再按需同步更新 GitHub Release 说明（桌面端更新后须确保 `latest.json` 与 Release 说明一致）。
+- 只有用户明确要求时才生成 Windows 安装包；只有用户明确要求，或发版判定需要同步发布 Android 时，才构建 Android。日常修改、修复、检查、提交和推送不附带这两项构建；普通 Windows 编译不调用根 `build.ps1` 或 `scripts/sync-android-build.ps1`，它们会附带 Android 构建。
+- 用户只要求编译 Elves 客户端时，执行 `.\scripts\build-windows-client.ps1`。
+- 生成 Windows 安装包、编译 Android、发版、推送发布标签、编写版本说明，或判断是否同步发布 Android 前，先读完[构建与发布规则](docs/agent-rules/build-and-release.md)。
+- 修改 Elves Windows 客户端（`apps/elves/`），或修改与它配合的网页功能（应用顶栏配色、任务栏角标、添加文件夹、本机授权恢复、内置网页包缓存）前，先读完[Elves Windows 客户端约束](docs/agent-rules/windows-client.md)。
 
 ## 共享管理前端检查入口
 

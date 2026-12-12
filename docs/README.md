@@ -27,6 +27,15 @@
 - [Harness Codex 执行](remote-service-mode.md)：独立 app-server、权限、回执及原生执行边界。
 - [协议代理压缩](context-compaction.md)、[web_search](protocol-proxy-web-search.md)：协议代理的对应行为与兼容规则。
 
+## 开发规则
+
+根目录 [AGENTS.md](../AGENTS.md) 是本仓库开发与 AI 代理的总规则。只在特定任务用到的长规则拆到 `agent-rules/`，约束力与 AGENTS.md 相同：
+
+- [构建与发布规则](agent-rules/build-and-release.md)：Windows 安装包、Android 构建、发版与版本说明。
+- [Elves Windows 客户端约束](agent-rules/windows-client.md)：原生顶栏、窗口、本机授权、任务栏角标与内置网页包。
+- [协议代理和模型配置约束](agent-rules/protocol-proxy.md)：本地协议代理、代理管理器与实例模型配置。
+- [Claude 官方信息获取约束](agent-rules/claude-official-info.md)：账号、额度、模型等官方信息的获取与展示。
+
 ## Android
 
 - [使用与构建](android.md)、[正式发布](android-release.md)。
