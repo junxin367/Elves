@@ -11,6 +11,11 @@
     "build:manager": "vite build --mode manager",
     "check": "npm run check:harness && tsc --noEmit -p tsconfig.json",
     "check:harness": "node ../../scripts/check-harness-assets.mjs",
+    "format": "cd ../.. && biome format --write assets/harness scripts",
+    "format:check": "cd ../.. && biome ci assets/harness scripts",
+    "format:staged": "cd ../.. && biome format --staged --no-errors-on-unmatched assets/harness scripts",
+    "format:files": "cd ../.. && biome format --write --no-errors-on-unmatched",
+    "format:changed": "lefthook run format-changed --no-auto-install",
     "vite:dev": "vite --host 127.0.0.1 --port 1420",
     "vite:build": "vite build"
   },
@@ -29,12 +34,14 @@
     "vite": "^6.0.0"
   },
   "devDependencies": {
+    "@biomejs/biome": "2.6.11",
     "@resvg/resvg-js": "2.6.2",
     "@tailwindcss/vite": "^4.0.0",
     "@types/node": "^22.10.0",
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",
     "@vitejs/plugin-react": "^4.3.4",
+    "lefthook": "2.3.2",
     "tailwindcss": "^4.0.0"
   }
 }

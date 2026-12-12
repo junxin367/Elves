@@ -1,0 +1,55 @@
+# Elves 提交前格式化拦截与改动文件格式化配置（ARCH-R18）
+# 用户要求：不绑定单一工具机自动改写，提交前只检查不自动修改或重新暂存（防止多会话共用工作区串带改动），
+# 发现未格式化代码直接拒绝提交并暴露具体报错与修复命令给 AI 或开发者。
+
+glob_matcher: doublestar
+
+pre-commit:
+  parallel: true
+  jobs:
+    - name: biome-format-check
+      glob:
+        - "assets/harness/**/*.js"
+        - "scripts/**/*.{js,mjs}"
+      exclude:
+        - "assets/harness/vendor/**"
+        - "assets/harness/management/**"
+      run: npm --prefix apps/elves-management run format:staged
+      fail_text: "存在未格式化的前端 JS 或脚本文件，请运行 `npm --prefix apps/elves-management run format:changed` 修复后重新暂存再提交。"
+
+    - name: rustfmt-check
+      glob: "**/*.rs"
+      run: cargo fmt --all -- --check
+      fail_text: "存在未格式化的 Rust 文件，请运行 `npm --prefix apps/elves-management run format:changed` 修复后重新暂存再提交。"
+
+format-changed:
+  jobs:
+    - name: biome-format-tracked
+      files: git diff --name-only --diff-filter=ACMR HEAD
+      glob:
+        - "assets/harness/**/*.js"
+        - "scripts/**/*.{js,mjs}"
+      exclude:
+        - "assets/harness/vendor/**"
+        - "assets/harness/management/**"
+      run: npm --prefix apps/elves-management run format:files -- {files}
+
+    - name: biome-format-untracked
+      files: git ls-files --others --exclude-standard
+      glob:
+        - "assets/harness/**/*.js"
+        - "scripts/**/*.{js,mjs}"
+      exclude:
+        - "assets/harness/vendor/**"
+        - "assets/harness/management/**"
+      run: npm --prefix apps/elves-management run format:files -- {files}
+
+    - name: rustfmt-tracked
+      files: git diff --name-only --diff-filter=ACMR HEAD
+      glob: "**/*.rs"
+      run: cargo fmt --all
+
+    - name: rustfmt-untracked
+      files: git ls-files --others --exclude-standard
+      glob: "**/*.rs"
+      run: cargo fmt --all
