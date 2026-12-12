@@ -8,7 +8,14 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { inspect } from "node:util";
 
-import { EXPECTED_STYLE_LAYERS, validateLayeredCssRules, validateStyleEntryLayerPrelude } from "./check-harness-assets.mjs";
+import {
+  collectIconExtensionClasses,
+  EXPECTED_STYLE_LAYERS,
+  validateLayeredCssRules,
+  validateSingleSourceMainSessionBoundary,
+  validateStaticArchitectureContracts,
+  validateStyleEntryLayerPrelude,
+} from "./check-harness-assets.mjs";
 import { createHarnessModuleLoader, withHarnessMocks } from "./harness-esm-loader.mjs";
 import {
   buildSafeErrorMirror,
@@ -1837,4 +1844,146 @@ test("harness-test-hygiene：TEST-001 浏览器启动收口门禁拦截绕过启
     ],
   ]);
   assert.deepEqual(safeErrors, []);
+});
+
+test("check-harness-assets（ARCH-R18 AST 门禁）：Biome 多行折行、尾逗号与超长对象展开后 8 条规则全部精准拦截且零误报", () => {
+  // 1) collectIconExtensionClasses：超 4 行间隔、折行 classList.add（含尾逗号）与折行三元 className +=，且不误收内层遮蔽变量
+  const iconClasses = collectIconExtensionClasses({
+    "features/sample.js": `
+      function buildIcon(cond) {
+        const veryLongIconEl = icon(
+          "spark",
+        );
+        const pad1 = a();
+        const pad2 = b();
+        const pad3 = c();
+        const pad4 = d();
+        veryLongIconEl.classList.add(
+          "ext-multiline-a",
+          "ext-multiline-b",
+        );
+        veryLongIconEl.className += cond
+          ? " ext-ternary-true"
+          : " ext-ternary-false";
+        {
+          const veryLongIconEl = document.createElement("div");
+          veryLongIconEl.classList.add("shadowed-not-icon");
+        }
+        return veryLongIconEl;
+      }
+    `,
+  });
+  assert.ok(iconClasses.has("ext-multiline-a"));
+  assert.ok(iconClasses.has("ext-multiline-b"));
+  assert.ok(iconClasses.has("ext-ternary-true"));
+  assert.ok(iconClasses.has("ext-ternary-false"));
+  assert.equal(iconClasses.has("shadowed-not-icon"), false);
+
+  // 2) validateSingleSourceMainSessionBoundary：跨行/注释/链式 readMainSessionState() 写入 + 折行多变量 export let
+  const boundaryFindings = validateSingleSourceMainSessionBoundary({
+    "features/bad-boundary.js": `
+      export let alphaLongVar = 1,
+        betaLongVar = fn(1, 2),
+        queueVersion = 0;
+      function mutateState() {
+        readMainSessionState()
+          // 注释保留换行
+          .nestedState
+          .flag = true;
+      }
+    `,
+    "features/bad-chain.js": `
+      function mutateViaMethod() {
+        readMainSessionState().getSub().count++;
+      }
+    `,
+    "features/safe-boundary.js": `
+      export let regularExportA = 1,
+        regularExportB = 2;
+      export function readOnlyUse() {
+        return readMainSessionState().nestedState.flag;
+      }
+    `,
+  });
+  assert.ok(boundaryFindings.some(msg => msg.includes("bad-boundary.js") && msg.includes("readMainSessionState()")));
+  assert.ok(boundaryFindings.some(msg => msg.includes("bad-boundary.js") && msg.includes("重新导出")));
+  assert.ok(boundaryFindings.some(msg => msg.includes("bad-chain.js") && msg.includes("readMainSessionState()")));
+  assert.equal(
+    boundaryFindings.some(msg => msg.includes("safe-boundary.js")),
+    false,
+  );
+
+  // 3) validateStaticArchitectureContracts：icon() 尾逗号折行、>400 字符 createMenuItem、超长多行英文选项表、>300 字符重复字典、带注释折行裸 .focus()
+  const contractFindings = validateStaticArchitectureContracts(
+    {
+      "features/bad-contracts.js": `
+        function render() {
+          const el = icon(
+            "unknown_multiline_icon",
+          );
+          const item = createMenuItem({
+            label: "Very long menu item label for UI display",
+            description: "Detailed description explaining what this menu item does when clicked by user",
+            shortcut: "Ctrl+Shift+Alt+K",
+            disabled: false,
+            active: true,
+            onSelect: () => {
+              doFirstActionWithLongName();
+              doSecondActionWithLongName();
+              doThirdActionWithLongName();
+              doFourthActionWithLongName();
+              doFifthActionWithLongName();
+            },
+            icon: "unknown_menu_icon",
+          });
+          const opts = [
+            {
+              value: "high",
+              description: "Long description text pushing label well past 80 characters after Biome wrapping",
+              disabled: false,
+              label: "High",
+            },
+          ];
+          const effortMap = {
+            minimal: "Long explanation one two three four five six seven eight nine ten eleven twelve",
+            extraA: "Extra padding one two three four five six seven eight nine ten eleven twelve",
+            extraB: "Extra padding two one two three four five six seven eight nine ten eleven twelve",
+            low: "低",
+            xhigh: "超高",
+          };
+          getMainPaneRef(
+            // 注释换行与 Biome 尾逗号
+            "prompt",
+          )?.focus();
+          return { el, item, opts, effortMap };
+        }
+      `,
+      "features/safe-contracts.js": `
+        function renderSafe() {
+          const el = icon(
+            "spark",
+          );
+          const item = createMenuItem({
+            label: "Valid",
+            icon: "spark",
+          });
+          focusPromptEditor(getMainPaneRef("prompt"), { intent: "user" });
+          return { el, item };
+        }
+      `,
+    },
+    {
+      registeredIcons: new Set(["spark"]),
+      allowedActions: new Set(["sendMessage"]),
+    },
+  );
+  assert.ok(contractFindings.some(msg => msg.includes("bad-contracts.js") && msg.includes('icon("unknown_multiline_icon")')));
+  assert.ok(contractFindings.some(msg => msg.includes("bad-contracts.js") && msg.includes('未注册图标名 "unknown_menu_icon"')));
+  assert.ok(contractFindings.some(msg => msg.includes("bad-contracts.js") && msg.includes("英文思考深度选项表")));
+  assert.ok(contractFindings.some(msg => msg.includes("bad-contracts.js") && msg.includes("思考深度映射字典")));
+  assert.ok(contractFindings.some(msg => msg.includes("bad-contracts.js") && msg.includes("裸调编辑器 .focus()")));
+  assert.equal(
+    contractFindings.some(msg => msg.includes("safe-contracts.js")),
+    false,
+  );
 });

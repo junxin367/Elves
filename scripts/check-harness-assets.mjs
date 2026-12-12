@@ -216,32 +216,209 @@ export function validateLayeredCssRules(allRules, expectedStyleLayers = EXPECTED
   return findings;
 }
 
+let cachedCheckAssetsTs = null;
+
+function getCheckAssetsTypeScript(explicitTs = null) {
+  if (explicitTs) return explicitTs;
+  const configured = process.env.HARNESS_TS_PACKAGE_JSON || "";
+  if (!configured && cachedCheckAssetsTs) return cachedCheckAssetsTs;
+  const tsPackageJson = configured || resolve(import.meta.dirname, "..", "apps/elves-management/package.json");
+  let ts = loadTypeScript(tsPackageJson);
+  if (!ts && !configured) {
+    ts = loadTypeScript(import.meta.url);
+  }
+  if (!ts) {
+    throw new Error("未找到 TypeScript，无法执行前端静态架构规则 AST 校验（请先在 apps/elves-management 执行 npm ci）。");
+  }
+  if (!configured) cachedCheckAssetsTs = ts;
+  return ts;
+}
+
+function parseHarnessJsAst(ts, fileName, sourceText) {
+  return ts.createSourceFile(fileName, sourceText, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
+}
+
+function unwrapParens(ts, node) {
+  let cur = node;
+  while (cur && ts.isParenthesizedExpression(cur)) cur = cur.expression;
+  return cur;
+}
+
+function readStaticString(ts, node) {
+  const cur = unwrapParens(ts, node);
+  if (!cur) return null;
+  if (ts.isStringLiteral(cur) || ts.isNoSubstitutionTemplateLiteral(cur)) return cur.text;
+  return null;
+}
+
+function isStringLikeLiteral(ts, node) {
+  const cur = unwrapParens(ts, node);
+  if (!cur) return false;
+  return ts.isStringLiteral(cur) || ts.isNoSubstitutionTemplateLiteral(cur) || ts.isTemplateExpression(cur);
+}
+
+function collectStringsInExpr(ts, node, out) {
+  if (!node) return;
+  const staticStr = readStaticString(ts, node);
+  if (staticStr !== null) {
+    out.push(staticStr);
+    return;
+  }
+  if (ts.isTemplateExpression(node)) {
+    if (node.head.text) out.push(node.head.text);
+    for (const span of node.templateSpans) {
+      collectStringsInExpr(ts, span.expression, out);
+      if (span.literal.text) out.push(span.literal.text);
+    }
+    return;
+  }
+  if (ts.isConditionalExpression(node)) {
+    collectStringsInExpr(ts, node.whenTrue, out);
+    collectStringsInExpr(ts, node.whenFalse, out);
+    return;
+  }
+  if (ts.isBinaryExpression(node)) {
+    collectStringsInExpr(ts, node.left, out);
+    collectStringsInExpr(ts, node.right, out);
+    return;
+  }
+  if (ts.isParenthesizedExpression(node)) {
+    collectStringsInExpr(ts, node.expression, out);
+  }
+}
+
+function getPropertyNameText(ts, nameNode) {
+  if (!nameNode) return null;
+  if (ts.isIdentifier(nameNode) || ts.isStringLiteral(nameNode) || ts.isNumericLiteral(nameNode)) {
+    return nameNode.text;
+  }
+  if (ts.isComputedPropertyName(nameNode)) {
+    return readStaticString(ts, nameNode.expression);
+  }
+  return null;
+}
+
+function hasExportModifier(ts, node) {
+  const modifiers = typeof ts.canHaveModifiers === "function" && ts.canHaveModifiers(node) ? ts.getModifiers(node) : node.modifiers;
+  return Boolean(modifiers?.some(mod => mod.kind === ts.SyntaxKind.ExportKeyword));
+}
+
+function collectBindingIdentifiers(ts, nameNode, out) {
+  if (!nameNode) return;
+  if (ts.isIdentifier(nameNode)) {
+    out.push(nameNode.text);
+    return;
+  }
+  if (ts.isObjectBindingPattern(nameNode) || ts.isArrayBindingPattern(nameNode)) {
+    for (const el of nameNode.elements) {
+      if (ts.isBindingElement(el)) collectBindingIdentifiers(ts, el.name, out);
+    }
+  }
+}
+
+function isIconCallExpression(ts, node) {
+  const cur = unwrapParens(ts, node);
+  if (!cur || !ts.isCallExpression(cur)) return false;
+  const callee = unwrapParens(ts, cur.expression);
+  return Boolean(callee && ts.isIdentifier(callee) && callee.text === "icon");
+}
+
+function isAstScopeNode(ts, node) {
+  return (
+    ts.isSourceFile(node) ||
+    ts.isBlock(node) ||
+    ts.isCaseClause(node) ||
+    ts.isDefaultClause(node) ||
+    ts.isFunctionDeclaration(node) ||
+    ts.isFunctionExpression(node) ||
+    ts.isArrowFunction(node) ||
+    ts.isMethodDeclaration(node) ||
+    ts.isConstructorDeclaration(node) ||
+    ts.isGetAccessorDeclaration(node) ||
+    ts.isSetAccessorDeclaration(node) ||
+    ts.isForStatement(node) ||
+    ts.isForInStatement(node) ||
+    ts.isForOfStatement(node)
+  );
+}
+
 // 静态架构规则（DESIGN.md 第 12.1 / 56.1 条）：
-// 收集 assets/harness 下所有附加在 icon() 节点上的扩展图标类，
+// 经 TypeScript AST 按作用域收集 assets/harness 下所有附加在 icon() 节点上的扩展图标类（不受多行折行、尾逗号或长表达式影响），
 // 供全仓 CSS 图标规范门禁禁止在 .ui-icon 及扩展图标类上使用非零 padding/margin 承担布局职责。
-export function collectIconExtensionClasses(sources) {
+export function collectIconExtensionClasses(sources, tsOverride = null) {
   const iconClasses = new Set(["ui-icon"]);
   const entries = sources instanceof Map ? sources.entries() : Object.entries(sources || {});
+  const ts = getCheckAssetsTypeScript(tsOverride);
+
   for (const [file, src] of entries) {
     if (String(file).startsWith("vendor/") || typeof src !== "string") continue;
-    for (const match of src.matchAll(/(?:const|let)\s+(\w+)\s*=\s*icon\([^)]*\)\s*;(?:[^\n]*(?:\n|$)){0,4}/g)) {
-      const varName = match[1];
-      const block = match[0];
-      const classAssignRe = new RegExp(`\\b${varName}\\.(?:classList\\.add\\(([^)]+)\\)|className\\s*\\+?=\\s*([^;\\n]+))`, "g");
-      for (const cm of block.matchAll(classAssignRe)) {
-        for (const lit of (cm[1] || cm[2] || "").matchAll(/["']([^"']+)["']/g)) {
-          for (const cls of lit[1].split(/\s+/).filter(Boolean)) iconClasses.add(cls);
+    const sf = parseHarnessJsAst(ts, String(file), src);
+    const scopeStack = [];
+
+    const lookupIconVar = name => {
+      for (let i = scopeStack.length - 1; i >= 0; i--) {
+        if (scopeStack[i].has(name)) return scopeStack[i].get(name);
+      }
+      return false;
+    };
+
+    const recordClasses = expr => {
+      const strs = [];
+      collectStringsInExpr(ts, expr, strs);
+      for (const s of strs) {
+        for (const cls of s.split(/\s+/).filter(Boolean)) iconClasses.add(cls);
+      }
+    };
+
+    const visit = node => {
+      const pushed = isAstScopeNode(ts, node);
+      if (pushed) scopeStack.push(new Map());
+
+      const currentScope = scopeStack[scopeStack.length - 1];
+      if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name)) {
+        currentScope.set(node.name.text, Boolean(node.initializer && isIconCallExpression(ts, node.initializer)));
+      } else if (ts.isBinaryExpression(node)) {
+        const op = node.operatorToken.kind;
+        const left = unwrapParens(ts, node.left);
+        if (op === ts.SyntaxKind.EqualsToken && left && ts.isIdentifier(left) && isIconCallExpression(ts, node.right)) {
+          currentScope.set(left.text, true);
+        } else if (
+          (op === ts.SyntaxKind.EqualsToken || op === ts.SyntaxKind.PlusEqualsToken) &&
+          left &&
+          ts.isPropertyAccessExpression(left) &&
+          left.name.text === "className"
+        ) {
+          const recv = unwrapParens(ts, left.expression);
+          if (recv && ts.isIdentifier(recv) && lookupIconVar(recv.text)) {
+            recordClasses(node.right);
+          }
+        }
+      } else if (ts.isCallExpression(node)) {
+        const callee = unwrapParens(ts, node.expression);
+        if (callee && ts.isPropertyAccessExpression(callee) && callee.name.text === "add") {
+          const classListExpr = unwrapParens(ts, callee.expression);
+          if (classListExpr && ts.isPropertyAccessExpression(classListExpr) && classListExpr.name.text === "classList") {
+            const recv = unwrapParens(ts, classListExpr.expression);
+            if (recv && ts.isIdentifier(recv) && lookupIconVar(recv.text)) {
+              for (const arg of node.arguments) recordClasses(arg);
+            }
+          }
         }
       }
-    }
+
+      ts.forEachChild(node, visit);
+      if (pushed) scopeStack.pop();
+    };
+
+    visit(sf);
   }
   return iconClasses;
 }
 
 // 静态架构规则（DESIGN.md 第 12.1 / 56.1 条）：
 // .ui-icon 及其扩展图标类仅按图形规格设置，禁止使用非零 padding/margin（含逻辑属性）承担布局、边距、底框或热区职责。
-export function validateIconSpacingRules(sources, sheetOrCss) {
-  const iconClasses = sources instanceof Set ? sources : collectIconExtensionClasses(sources);
+export function validateIconSpacingRules(sources, sheetOrCss, tsOverride = null) {
+  const iconClasses = sources instanceof Set ? sources : collectIconExtensionClasses(sources, tsOverride);
   const sheet = typeof sheetOrCss === "string" ? parseCss(sheetOrCss) : sheetOrCss;
   const spacingPropRe = /^(?:padding|margin)(?:-(?:top|right|bottom|left|inline(?:-(?:start|end))?|block(?:-(?:start|end))?))?$/i;
   const zeroSpacingValRe = /^0(?:[a-z%]+)?(?:\s+0(?:[a-z%]+)?)*$/i;
@@ -293,44 +470,367 @@ export function validateNoLegacyIframeSideThread(textByFile) {
   return findings;
 }
 
+const DIRECT_STATE_SETTER_IMPORTS = new Set([
+  "setSelectedId",
+  "setThread",
+  "setTurns",
+  "setSelectionVersion",
+  "setSelectionToken",
+  "setCreating",
+]);
+
+const SHELL_MAIN_STATE_IMPORTS = new Set([
+  "selectedId",
+  "thread",
+  "turns",
+  "creating",
+  "selectionVersion",
+  "selectionToken",
+  "setSelectedId",
+  "setThread",
+  "setTurns",
+  "setSelectionVersion",
+  "setSelectionToken",
+]);
+
+const LEGACY_MIRROR_EXPORT_NAMES = new Set([
+  "queueVersion",
+  "notifiedQueue",
+  "notifiedQueueEdits",
+  "queueSnapshotVersion",
+  "retiredQueueEpochs",
+  "goalVersion",
+  "notifiedGoal",
+  "questionVersion",
+  "notifiedQuestions",
+  "fastModeVersion",
+  "tokenUsageVersion",
+  "notifiedTokenUsage",
+  "statusVersion",
+  "notifiedStatus",
+  "notifiedPassiveTurnId",
+  "notifiedPassiveStartedAtMs",
+  "approvalSignature",
+  "approvalResizeObserver",
+  "selectedModel",
+  "selectedEffort",
+  "modelChoiceVersion",
+  "selectedGoal",
+  "selectedScheduledAt",
+  "selectedSkills",
+  "setQueueVersion",
+  "setNotifiedQueue",
+  "setNotifiedQueueEdits",
+  "setQueueSnapshotVersion",
+  "setGoalVersion",
+  "setNotifiedGoal",
+  "setQuestionVersion",
+  "setNotifiedQuestions",
+  "setFastModeVersion",
+  "setTokenUsageVersion",
+  "setNotifiedTokenUsage",
+  "setStatusVersion",
+  "setNotifiedStatus",
+  "setNotifiedPassiveState",
+]);
+
+function isRootedInReadMainSessionState(ts, expr) {
+  let cur = unwrapParens(ts, expr);
+  let hasMemberAccess = false;
+  while (cur) {
+    if (ts.isPropertyAccessExpression(cur) || ts.isElementAccessExpression(cur)) {
+      hasMemberAccess = true;
+      cur = unwrapParens(ts, cur.expression);
+      continue;
+    }
+    if (ts.isCallExpression(cur)) {
+      const callee = unwrapParens(ts, cur.expression);
+      if (hasMemberAccess && callee && ts.isIdentifier(callee) && callee.text === "readMainSessionState") {
+        return true;
+      }
+      if (hasMemberAccess && callee && (ts.isPropertyAccessExpression(callee) || ts.isElementAccessExpression(callee))) {
+        cur = unwrapParens(ts, callee.expression);
+        continue;
+      }
+    }
+    break;
+  }
+  return false;
+}
+
 // 静态架构规则（主会话单源与单向写边界）：
 // 1. 全仓禁止通过 readMainSessionState() 原地写入属性，也禁止回流已删除的 core/main-session-bridge.js 与旧双轨平行副本 features/conversation/pane-composer.js；
 // 2. features/ 下所有模块禁止从 core/state.js 导入主会话写接口，features/shell.js 禁止从 core/state.js 导入主会话全局状态；
 // 3. 全仓禁止重新导出已迁入面板实例的模块级主会话副本状态或镜像 setter。
-export function validateSingleSourceMainSessionBoundary(sources) {
+// 全部结构规则均走 TypeScript AST，不受多行折行、注释换行、链式调用或初始化器影响。
+export function validateSingleSourceMainSessionBoundary(sources, tsOverride = null) {
   const findings = [];
-  const readMainWriteRe = /readMainSessionState\(\)\s*\.[A-Za-z_.]+\s*(?:=[^=]|\+\+|--)/;
-  const directSetterImportRe =
-    /import\s*\{[^}]*\b(setSelectedId|setThread|setTurns|setSelectionVersion|setSelectionToken|setCreating)\b[^}]*\}\s*from\s*["'][^"']*core\/state\.js["']/;
-  const shellMainStateImportRe =
-    /import\s*\{[^}]*\b(selectedId|thread|turns|creating|selectionVersion|selectionToken|setSelectedId|setThread|setTurns|setSelectionVersion|setSelectionToken)\b[^}]*\}\s*from\s*["']\.\.\/core\/state\.js["']/;
   const legacyBridgeMarkerRe =
     /\b(isMainHost|hostMode|hostComposerDom|syncHostMirrors|syncMainSessionGlobals|syncMainGlobals|main-session-bridge|mainHandler|hasMainState|hasPaneState)\b/;
-  const legacyMirrorExportRe =
-    /\bexport\s+(?:let|const|function)\s+(?:[^;=\n]*,\s*)?(?:queueVersion|notifiedQueue|notifiedQueueEdits|queueSnapshotVersion|retiredQueueEpochs|goalVersion|notifiedGoal|questionVersion|notifiedQuestions|fastModeVersion|tokenUsageVersion|notifiedTokenUsage|statusVersion|notifiedStatus|notifiedPassiveTurnId|notifiedPassiveStartedAtMs|approvalSignature|approvalResizeObserver|selectedModel|selectedEffort|modelChoiceVersion|selectedGoal|selectedScheduledAt|selectedSkills|setQueueVersion|setNotifiedQueue|setNotifiedQueueEdits|setQueueSnapshotVersion|setGoalVersion|setNotifiedGoal|setQuestionVersion|setNotifiedQuestions|setFastModeVersion|setTokenUsageVersion|setNotifiedTokenUsage|setStatusVersion|setNotifiedStatus|setNotifiedPassiveState)\b/;
   const entries = sources instanceof Map ? sources.entries() : Object.entries(sources || {});
+  const ts = getCheckAssetsTypeScript(tsOverride);
+
   for (const [file, text] of entries) {
     const rel = String(file);
     if (rel.startsWith("vendor/") || typeof text !== "string") continue;
     if (rel === "core/main-session-bridge.js" || rel === "features/conversation/pane-composer.js") {
       findings.push(`assets/harness/${rel}: 禁止恢复已归零删除的旧主会话过渡桥接或平行副本模块`);
     }
-    if (readMainWriteRe.test(text)) {
-      findings.push(`assets/harness/${rel}: 禁止经 readMainSessionState() 原地写入只读状态属性`);
-    }
     if (legacyBridgeMarkerRe.test(text)) {
       findings.push(`assets/harness/${rel}: 禁止回流旧双轨主会话桥接、mainHandler 或镜像同步标记`);
     }
-    if (legacyMirrorExportRe.test(text)) {
+
+    const sf = parseHarnessJsAst(ts, rel, text);
+    let hasReadMainWrite = false;
+    let hasLegacyMirrorExport = false;
+    let hasDirectSetterImport = false;
+    let hasShellMainStateImport = false;
+
+    const visit = node => {
+      if (ts.isBinaryExpression(node)) {
+        const op = node.operatorToken.kind;
+        if (op >= ts.SyntaxKind.FirstAssignment && op <= ts.SyntaxKind.LastAssignment && isRootedInReadMainSessionState(ts, node.left)) {
+          hasReadMainWrite = true;
+        }
+      } else if (
+        (ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node)) &&
+        (node.operator === ts.SyntaxKind.PlusPlusToken || node.operator === ts.SyntaxKind.MinusMinusToken) &&
+        isRootedInReadMainSessionState(ts, node.operand)
+      ) {
+        hasReadMainWrite = true;
+      } else if (ts.isVariableStatement(node) && hasExportModifier(ts, node)) {
+        for (const decl of node.declarationList.declarations) {
+          const bound = [];
+          collectBindingIdentifiers(ts, decl.name, bound);
+          if (bound.some(name => LEGACY_MIRROR_EXPORT_NAMES.has(name))) {
+            hasLegacyMirrorExport = true;
+          }
+        }
+      } else if (
+        ts.isFunctionDeclaration(node) &&
+        hasExportModifier(ts, node) &&
+        node.name &&
+        LEGACY_MIRROR_EXPORT_NAMES.has(node.name.text)
+      ) {
+        hasLegacyMirrorExport = true;
+      } else if (ts.isExportDeclaration(node) && node.exportClause && ts.isNamedExports(node.exportClause)) {
+        for (const spec of node.exportClause.elements) {
+          if (LEGACY_MIRROR_EXPORT_NAMES.has(spec.name.text)) {
+            hasLegacyMirrorExport = true;
+          }
+        }
+      } else if (ts.isImportDeclaration(node) && node.importClause?.namedBindings && ts.isNamedImports(node.importClause.namedBindings)) {
+        const spec = readStaticString(ts, node.moduleSpecifier) || "";
+        if (rel.startsWith("features/") && /core\/state\.js$/.test(spec)) {
+          for (const el of node.importClause.namedBindings.elements) {
+            const importedName = el.propertyName ? el.propertyName.text : el.name.text;
+            if (DIRECT_STATE_SETTER_IMPORTS.has(importedName)) {
+              hasDirectSetterImport = true;
+            }
+          }
+        }
+        if (rel === "features/shell.js" && spec === "../core/state.js") {
+          for (const el of node.importClause.namedBindings.elements) {
+            const importedName = el.propertyName ? el.propertyName.text : el.name.text;
+            if (SHELL_MAIN_STATE_IMPORTS.has(importedName)) {
+              hasShellMainStateImport = true;
+            }
+          }
+        }
+      }
+      ts.forEachChild(node, visit);
+    };
+
+    visit(sf);
+
+    if (hasReadMainWrite) {
+      findings.push(`assets/harness/${rel}: 禁止经 readMainSessionState() 原地写入只读状态属性`);
+    }
+    if (hasLegacyMirrorExport) {
       findings.push(`assets/harness/${rel}: 禁止重新导出模块级主会话排队/目标/问答/Fast/用量/模型副本或镜像 setter`);
     }
-    if (rel.startsWith("features/") && directSetterImportRe.test(text)) {
+    if (hasDirectSetterImport) {
       findings.push(`assets/harness/${rel}: 禁止直接从 core/state.js 导入主会话写接口，须经主面板实例单源持有`);
     }
-    if (rel === "features/shell.js" && shellMainStateImportRe.test(text)) {
+    if (hasShellMainStateImport) {
       findings.push(`assets/harness/${rel}: 禁止直接从 core/state.js 导入主会话全局状态或写接口`);
     }
   }
+  return findings;
+}
+
+const ENGLISH_EFFORT_VALUES = new Set(["minimal", "low", "medium", "high", "xhigh"]);
+const ENGLISH_EFFORT_LABELS = new Set(["Minimal", "Low", "Medium", "High", "Xhigh"]);
+const DUPLICATE_EFFORT_SECONDARY_KEYS = new Set(["low", "medium", "high"]);
+const PROMPT_EDITOR_IDENT_NAMES = new Set(["prompt", "mainPrompt", "promptEl"]);
+
+function isPromptEditorFocusTarget(ts, recvNode) {
+  const recv = unwrapParens(ts, recvNode);
+  if (!recv) return false;
+  if (ts.isIdentifier(recv) && PROMPT_EDITOR_IDENT_NAMES.has(recv.text)) {
+    return true;
+  }
+  if (ts.isCallExpression(recv)) {
+    const callee = unwrapParens(ts, recv.expression);
+    if (callee && ts.isIdentifier(callee)) {
+      if (PROMPT_EDITOR_IDENT_NAMES.has(callee.text) && recv.arguments.length === 0) {
+        return true;
+      }
+      if (callee.text === "getMainPaneRef" && recv.arguments.length >= 1 && readStaticString(ts, recv.arguments[0]) === "prompt") {
+        return true;
+      }
+    }
+  }
+  if (ts.isPropertyAccessExpression(recv) && recv.name.text === "prompt") {
+    const obj = unwrapParens(ts, recv.expression);
+    if (obj && ts.isIdentifier(obj) && obj.text === "refs") {
+      return true;
+    }
+  }
+  return false;
+}
+
+// 静态架构契约门禁（AST + 字面量混合校验）：
+// 1. 全仓 icon("...") 与 createMenuItem(..., { icon: "..." }) 必须已在 ui/icons.js 注册；
+// 2. 全仓 /api/action/<name> 与 mutate("<name>") 必须在 Rust 后端 http_api.rs 写动作白名单内；
+// 3. 禁止已废弃幽灵选择器 .workspace-reader-dock 回归；
+// 4. 禁止在 display-labels.js 之外重复定义 effortLabels、英文思考深度选项表或思考深度映射字典，禁止回流旧称（UI-004）；
+// 5. 业务模块禁止绕过 focusPromptEditor 裸调编辑器 .focus()。
+// 全部结构规则经 TypeScript AST 解析，不受 Biome 多行折行、尾逗号或超长对象属性展开影响。
+export function validateStaticArchitectureContracts(
+  sources,
+  { registeredIcons = new Set(), allowedActions = new Set(), ts: tsOverride = null } = {},
+) {
+  const findings = [];
+  const entries = sources instanceof Map ? sources.entries() : Object.entries(sources || {});
+  const ts = getCheckAssetsTypeScript(tsOverride);
+
+  for (const [rawFile, text] of entries) {
+    const file = String(rawFile);
+    if (file.startsWith("vendor/") || typeof text !== "string") continue;
+    const stripped = text.replace(/\/\*[\s\S]*?\*\//g, match => match.replace(/[^\n]/g, "")).replace(/(^|[^:\\])\/\/.*$/gm, "$1");
+
+    if (allowedActions.size) {
+      for (const match of stripped.matchAll(/\/api\/action\/([a-zA-Z0-9_]+)/g)) {
+        if (!allowedActions.has(match[1])) {
+          findings.push(`assets/harness/${file}: 调用了后端 http_api.rs 白名单之外的操作 /api/action/${match[1]}`);
+        }
+      }
+    }
+    if (stripped.includes(".workspace-reader-dock")) {
+      findings.push(`assets/harness/${file}: 禁止使用不存在的幽灵选择器 .workspace-reader-dock，请统一使用 .workspace-reader`);
+    }
+    if (/推理等级|推理强度|思路深度|思考等级/.test(stripped)) {
+      findings.push(`assets/harness/${file}: 界面文案禁止使用旧称“推理等级/推理强度/思路深度/思考等级”，请统一使用“思考深度”`);
+    }
+
+    const sf = parseHarnessJsAst(ts, file, text);
+    let hasDuplicateEffortLabelsVar = false;
+    let hasEnglishEffortOption = false;
+    let hasDuplicateEffortMap = false;
+    let hasBarePromptFocus = false;
+
+    const visit = node => {
+      if (ts.isCallExpression(node)) {
+        const callee = unwrapParens(ts, node.expression);
+
+        if (registeredIcons.size && file !== "ui/icons.js") {
+          if (callee && ts.isIdentifier(callee) && callee.text === "icon" && node.arguments.length >= 1) {
+            const iconName = readStaticString(ts, node.arguments[0]);
+            if (iconName !== null && /^[A-Za-z0-9_]+$/.test(iconName) && !registeredIcons.has(iconName)) {
+              findings.push(`assets/harness/${file}: 调用了 ui/icons.js 未注册的图标名 icon("${iconName}")`);
+            }
+          }
+          const isCreateMenuItem =
+            callee &&
+            ((ts.isIdentifier(callee) && callee.text === "createMenuItem") ||
+              (ts.isPropertyAccessExpression(callee) && callee.name.text === "createMenuItem"));
+          if (isCreateMenuItem) {
+            for (const arg of node.arguments) {
+              const obj = unwrapParens(ts, arg);
+              if (!obj || !ts.isObjectLiteralExpression(obj)) continue;
+              for (const prop of obj.properties) {
+                if (!ts.isPropertyAssignment(prop)) continue;
+                if (getPropertyNameText(ts, prop.name) !== "icon") continue;
+                const iconName = readStaticString(ts, prop.initializer);
+                if (iconName !== null && /^[A-Za-z0-9_]+$/.test(iconName) && !registeredIcons.has(iconName)) {
+                  findings.push(`assets/harness/${file}: createMenuItem 使用了未注册图标名 "${iconName}"`);
+                }
+              }
+            }
+          }
+        }
+
+        if (allowedActions.size && callee && ts.isIdentifier(callee) && callee.text === "mutate" && node.arguments.length >= 1) {
+          const actionName = readStaticString(ts, node.arguments[0]);
+          if (actionName !== null && /^[a-zA-Z0-9_]+$/.test(actionName) && !allowedActions.has(actionName)) {
+            findings.push(`assets/harness/${file}: mutate("${actionName}") 不在后端 http_api.rs 白名单内`);
+          }
+        }
+
+        if (
+          file.startsWith("features/") &&
+          file !== "features/composer/prompt-editor.js" &&
+          callee &&
+          ts.isPropertyAccessExpression(callee) &&
+          callee.name.text === "focus" &&
+          isPromptEditorFocusTarget(ts, callee.expression)
+        ) {
+          hasBarePromptFocus = true;
+        }
+      } else if (file !== "display-labels.js") {
+        if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.name.text === "effortLabels" && node.initializer) {
+          hasDuplicateEffortLabelsVar = true;
+        } else if (ts.isObjectLiteralExpression(node)) {
+          let englishValue = null;
+          let englishLabel = null;
+          let hasXhighString = false;
+          let hasSecondaryEffortString = false;
+          for (const prop of node.properties) {
+            if (!ts.isPropertyAssignment(prop)) continue;
+            const key = getPropertyNameText(ts, prop.name);
+            if (!key) continue;
+            if (key === "value") {
+              const val = readStaticString(ts, prop.initializer);
+              if (val !== null && ENGLISH_EFFORT_VALUES.has(val)) englishValue = val;
+            } else if (key === "label") {
+              const val = readStaticString(ts, prop.initializer);
+              if (val !== null && ENGLISH_EFFORT_LABELS.has(val)) englishLabel = val;
+            }
+            if (key === "xhigh" && isStringLikeLiteral(ts, prop.initializer)) {
+              hasXhighString = true;
+            } else if (DUPLICATE_EFFORT_SECONDARY_KEYS.has(key) && isStringLikeLiteral(ts, prop.initializer)) {
+              hasSecondaryEffortString = true;
+            }
+          }
+          if (englishValue && englishLabel) hasEnglishEffortOption = true;
+          if (hasXhighString && hasSecondaryEffortString) hasDuplicateEffortMap = true;
+        }
+      }
+
+      ts.forEachChild(node, visit);
+    };
+
+    visit(sf);
+
+    if (hasDuplicateEffortLabelsVar) {
+      findings.push(`assets/harness/${file}: 禁止在 display-labels.js 之外重复定义 effortLabels，请直接从 display-labels.js 导入`);
+    }
+    if (hasEnglishEffortOption) {
+      findings.push(
+        `assets/harness/${file}: 禁止在页面内手写英文思考深度选项表，请统一复用 display-labels.js 的 buildReasoningEffortOptions / formatReasoningEffortLabel`,
+      );
+    }
+    if (hasDuplicateEffortMap) {
+      findings.push(`assets/harness/${file}: 禁止在 display-labels.js 之外重复定义思考深度映射字典，请统一从 display-labels.js 导入`);
+    }
+    if (hasBarePromptFocus) {
+      findings.push(
+        `assets/harness/${file}: 禁止直接裸调编辑器 .focus()，请统一使用 features/composer/prompt-editor.js 的 focusPromptEditor(prompt, { intent })`,
+      );
+    }
+  }
+
   return findings;
 }
 
@@ -516,32 +1016,30 @@ async function runCheckHarnessAssets() {
   // 链接检查只核对“导入了但对方没导出”；用了却没导入的名字要到运行时才暴露，页面里有同名 id 的元素时还会被浏览器
   // 变成同名全局变量，表现为“notice is not a function”。因此再用 TypeScript 的名称解析核对一遍（约 3 秒，不含 vendor）。
   // TypeScript 随管理端前端安装（CI 均先在 apps/elves-management 执行 npm ci）；缺少必需依赖时必须以非零状态失败，禁止静默跳过并输出“均有效”。
-  {
-    const tsPackageJson = process.env.HARNESS_TS_PACKAGE_JSON || resolve(root, "apps/elves-management/package.json");
-    const ts = loadTypeScript(tsPackageJson);
-    if (!ts) {
-      errors.push(
-        "未找到 TypeScript，无法执行网页模块的未声明名字、重复属性键、重复声明与未使用变量/导入检查（请先在 apps/elves-management 执行 npm ci）。",
-      );
-    } else {
-      const checked = new Map(
-        [...sources].filter(([file]) => !file.startsWith("vendor/")).map(([file, text]) => [resolve(assetRoot, file), text]),
-      );
-      const { undeclared, duplicates, redeclared, unused } = analyzeHarnessModules(ts, checked);
-      const fmt = finding => (finding.file.includes(":") ? finding.file : relative(root, finding.file));
-      for (const finding of undeclared) errors.push(`${fmt(finding)}:${finding.line}: 使用了没有导入也没有声明的名字 ${finding.name}`);
-      for (const finding of duplicates) errors.push(`${fmt(finding)}:${finding.line}: 对象字面量存在重复属性键 ${finding.name}`);
-      for (const finding of redeclared) errors.push(`${fmt(finding)}:${finding.line}: 存在重复声明 ${finding.name}`);
-      for (const finding of unused) errors.push(`${fmt(finding)}:${finding.line}: 存在未使用的声明或导入 ${finding.name}`);
-    }
+  const tsPackageJson = process.env.HARNESS_TS_PACKAGE_JSON || resolve(root, "apps/elves-management/package.json");
+  const loadedTs = loadTypeScript(tsPackageJson);
+  if (!loadedTs) {
+    errors.push(
+      "未找到 TypeScript，无法执行网页模块的未声明名字、重复属性键、重复声明与未使用变量/导入检查（请先在 apps/elves-management 执行 npm ci）。",
+    );
+  } else {
+    const checked = new Map(
+      [...sources].filter(([file]) => !file.startsWith("vendor/")).map(([file, text]) => [resolve(assetRoot, file), text]),
+    );
+    const { undeclared, duplicates, redeclared, unused } = analyzeHarnessModules(loadedTs, checked);
+    const fmt = finding => (finding.file.includes(":") ? finding.file : relative(root, finding.file));
+    for (const finding of undeclared) errors.push(`${fmt(finding)}:${finding.line}: 使用了没有导入也没有声明的名字 ${finding.name}`);
+    for (const finding of duplicates) errors.push(`${fmt(finding)}:${finding.line}: 对象字面量存在重复属性键 ${finding.name}`);
+    for (const finding of redeclared) errors.push(`${fmt(finding)}:${finding.line}: 存在重复声明 ${finding.name}`);
+    for (const finding of unused) errors.push(`${fmt(finding)}:${finding.line}: 存在未使用的声明或导入 ${finding.name}`);
   }
 
   // 静态架构契约门禁：
-  // 1. 全仓 icon("...") 字面量必须已在 ui/icons.js 注册，杜绝空白图标回归；
+  // 1. 全仓 icon("...") 与 createMenuItem(..., { icon: "..." }) 必须已在 ui/icons.js 注册，杜绝空白图标回归；
   // 2. 全仓 /api/action/<name> 与 mutate("<name>") 字面量必须在 Rust 后端 http_api.rs 写动作白名单内；
   // 3. 禁止已废弃幽灵选择器 .workspace-reader-dock 回归；
   // 4. 禁止在 display-labels.js 之外重复定义思考深度字典或英文思考深度选项表，禁止回流旧称“推理等级”“推理强度”“思路深度”“思考等级”（UI-004）。
-  {
+  if (loadedTs) {
     const iconsSource = sources.get("ui/icons.js") || "";
     const iconsPathsBlock = iconsSource.match(/const paths = \{([\s\S]*?)\n\s*\};/)?.[1] || iconsSource;
     const registeredIcons = new Set([...iconsPathsBlock.matchAll(/(?:^|[{,\s])([a-zA-Z0-9_]+)\s*:\s*['"`]/gm)].map(m => m[1]));
@@ -559,71 +1057,8 @@ async function runCheckHarnessAssets() {
       errors.push("未能从 crates/elves-harness/src/http_api.rs 提取 HTTP 写动作白名单，无法校验网页动作名");
     }
 
-    for (const [file, text] of sources) {
-      if (file.startsWith("vendor/")) continue;
-      const stripped = text.replace(/\/\*[\s\S]*?\*\//g, match => match.replace(/[^\n]/g, "")).replace(/(^|[^:\\])\/\/.*$/gm, "$1");
-      if (registeredIcons.size && file !== "ui/icons.js") {
-        for (const match of stripped.matchAll(/\bicon\(\s*"([A-Za-z0-9_]+)"\s*\)/g)) {
-          if (!registeredIcons.has(match[1])) {
-            errors.push(`assets/harness/${file}: 调用了 ui/icons.js 未注册的图标名 icon("${match[1]}")`);
-          }
-        }
-        for (const match of stripped.matchAll(/createMenuItem\([\s\S]{0,400}?\bicon:\s*"([A-Za-z0-9_]+)"/g)) {
-          if (!registeredIcons.has(match[1])) {
-            errors.push(`assets/harness/${file}: createMenuItem 使用了未注册图标名 "${match[1]}"`);
-          }
-        }
-      }
-      if (allowedActions.size) {
-        for (const match of stripped.matchAll(/\/api\/action\/([a-zA-Z0-9_]+)/g)) {
-          if (!allowedActions.has(match[1])) {
-            errors.push(`assets/harness/${file}: 调用了后端 http_api.rs 白名单之外的操作 /api/action/${match[1]}`);
-          }
-        }
-        for (const match of stripped.matchAll(/\bmutate\(\s*"([a-zA-Z0-9_]+)"/g)) {
-          if (!allowedActions.has(match[1])) {
-            errors.push(`assets/harness/${file}: mutate("${match[1]}") 不在后端 http_api.rs 白名单内`);
-          }
-        }
-      }
-      if (stripped.includes(".workspace-reader-dock")) {
-        errors.push(`assets/harness/${file}: 禁止使用不存在的幽灵选择器 .workspace-reader-dock，请统一使用 .workspace-reader`);
-      }
-      if (file !== "display-labels.js") {
-        if (/\b(?:const|let|var)\s+effortLabels\s*=/.test(stripped)) {
-          errors.push(`assets/harness/${file}: 禁止在 display-labels.js 之外重复定义 effortLabels，请直接从 display-labels.js 导入`);
-        }
-        // 同一对象字面量内检测 value/label 双向键序的英文思考深度选项，消除跨对象误报并防止键序反写或模板字符串绕过。
-        const englishEffortOptionPattern =
-          /\{[^{}]{0,120}(?:\bvalue\s*:\s*["'`](?:minimal|low|medium|high|xhigh)["'`][^{}]{0,80}\blabel\s*:\s*["'`](?:Minimal|Low|Medium|High|Xhigh)["'`]|\blabel\s*:\s*["'`](?:Minimal|Low|Medium|High|Xhigh)["'`][^{}]{0,80}\bvalue\s*:\s*["'`](?:minimal|low|medium|high|xhigh)["'`])[^{}]{0,40}\}/;
-        if (englishEffortOptionPattern.test(stripped)) {
-          errors.push(
-            `assets/harness/${file}: 禁止在页面内手写英文思考深度选项表，请统一复用 display-labels.js 的 buildReasoningEffortOptions / formatReasoningEffortLabel`,
-          );
-        }
-        // 同一对象字面量内同时出现 xhigh 与 low/medium/high 映射键时视为重复定义思考深度字典（无论变量名）。
-        const duplicateEffortMapPattern =
-          /\{[^{}]{0,300}\bxhigh\s*:\s*["'`][^{}]{0,300}\b(?:low|medium|high)\s*:\s*["'`]|\{[^{}]{0,300}\b(?:low|medium|high)\s*:\s*["'`][^{}]{0,300}\bxhigh\s*:\s*["'`]/;
-        if (duplicateEffortMapPattern.test(stripped)) {
-          errors.push(`assets/harness/${file}: 禁止在 display-labels.js 之外重复定义思考深度映射字典，请统一从 display-labels.js 导入`);
-        }
-      }
-      if (/推理等级|推理强度|思路深度|思考等级/.test(stripped)) {
-        errors.push(`assets/harness/${file}: 界面文案禁止使用旧称“推理等级/推理强度/思路深度/思考等级”，请统一使用“思考深度”`);
-      }
-      // 编辑器焦点架构边界门禁：所有业务模块聚焦 .prompt-editor 须统一经 features/composer/prompt-editor.js 的 focusPromptEditor，
-      // 禁止散落裸调 prompt.focus() / prompt.focus?.() 绕过审批紧凑态仲裁与后台焦点快照保护。
-      if (file.startsWith("features/") && file !== "features/composer/prompt-editor.js") {
-        if (
-          /(?:\b(?:prompt|mainPrompt|promptEl)\s*(?:\(\s*\))?|\bgetMainPaneRef\s*\(\s*["']prompt["']\s*\)|\brefs\s*\??\.\s*prompt)\s*\??\.\s*focus\s*(?:\?\.\s*)?\(/.test(
-            stripped,
-          )
-        ) {
-          errors.push(
-            `assets/harness/${file}: 禁止直接裸调编辑器 .focus()，请统一使用 features/composer/prompt-editor.js 的 focusPromptEditor(prompt, { intent })`,
-          );
-        }
-      }
+    for (const msg of validateStaticArchitectureContracts(sources, { registeredIcons, allowedActions, ts: loadedTs })) {
+      errors.push(msg);
     }
   }
 
@@ -934,8 +1369,10 @@ async function runCheckHarnessAssets() {
         errors.push(msg);
       }
       // DESIGN.md 第 12.1 / 56.1 条：全仓 .ui-icon 及 icon() 扩展图标类禁止使用非零 padding/margin 承担布局职责。
-      for (const msg of validateIconSpacingRules(sources, fullSheet)) {
-        errors.push(msg);
+      if (loadedTs) {
+        for (const msg of validateIconSpacingRules(sources, fullSheet, loadedTs)) {
+          errors.push(msg);
+        }
       }
     }
   }
@@ -957,8 +1394,10 @@ async function runCheckHarnessAssets() {
     for (const msg of validateNoLegacyIframeSideThread(staticScanFiles)) {
       errors.push(msg);
     }
-    for (const msg of validateSingleSourceMainSessionBoundary(sources)) {
-      errors.push(msg);
+    if (loadedTs) {
+      for (const msg of validateSingleSourceMainSessionBoundary(sources, loadedTs)) {
+        errors.push(msg);
+      }
     }
   }
 
