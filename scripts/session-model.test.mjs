@@ -189,11 +189,7 @@ test("单源快照合并与多面板同会话订阅广播：主/侧共享权威�
   });
   assert.deepEqual(latest.tokenUsage, { total: 99 });
   assert.equal(latest.fastMode, true);
-  assert.deepEqual(
-    latest.backgroundTaskItems,
-    [{ id: "bg-1", status: "running" }],
-    "详情响应省略 backgroundTaskItems 时必须保留同会话运行态快照",
-  );
+  assert.deepEqual(latest.backgroundTaskItems, [{ id: "bg-1", status: "running" }], "详情响应省略 backgroundTaskItems 时必须保留同会话运行态快照");
 
   const updated = mergeThreadMetaEvent(latest, "thread/settings/updated", {
     fastMode: false,
@@ -417,9 +413,7 @@ test("[A1] applyHistoryPageToState：Claude 退役旧原生轮，保留新版本
 
   const { order } = applyHistoryPageToState(
     {
-      data: [
-        { id: "claude-real-2", _nativeUserId: "u-2", status: "completed", items: [{ id: "i-2", type: "agentMessage", text: "正式" }] },
-      ],
+      data: [{ id: "claude-real-2", _nativeUserId: "u-2", status: "completed", items: [{ id: "i-2", type: "agentMessage", text: "正式" }] }],
       turnIds: ["claude-real-1", "claude-real-2"],
     },
     {
@@ -826,9 +820,7 @@ test("[M1] 单源 reloadSessionThread：失效场景迟到回包/错误静默丢
       paneMode: "main",
       threadId: "t-real-fail",
       onFetch: async ({ path }) =>
-        path === "/api/read/thread"
-          ? makeJsonReply({ ok: false, message: "当前会话读取失败" }, code)
-          : makeJsonReply({ ok: true, data: [], nextCursor: null }),
+        path === "/api/read/thread" ? makeJsonReply({ ok: false, message: "当前会话读取失败" }, code) : makeJsonReply({ ok: true, data: [], nextCursor: null }),
     });
     try {
       await assert.rejects(h.controller.reloadThread(), err => err.code === code && err.message === "当前会话读取失败");
@@ -922,12 +914,7 @@ test("[M1] 单源 abortReads：取消显示读取（详情与历史）且不干�
   });
   try {
     const writeController = new AbortController();
-    const concurrentWrite = apiMod.api(
-      "/api/action/send",
-      { threadId: "t-del", prompt: "并行写操作" },
-      "write-receipt-1",
-      writeController.signal,
-    );
+    const concurrentWrite = apiMod.api("/api/action/send", { threadId: "t-del", prompt: "并行写操作" }, "write-receipt-1", writeController.signal);
     const oldRead = h.controller.reloadThread();
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(threadReads.length, 1);
@@ -1147,34 +1134,10 @@ test("[M1] 单源侧边过期与缺失错误归属矩阵：中文404/503 119 进
   );
   for (const [label, err, mode, thread, expectedScope] of [
     ["503 中文", Object.assign(new Error("会话已关闭或不存在"), { code: 503, readThreadId: id }), "side", { id, ephemeral: true }, scopeA],
-    [
-      "503 他人ID",
-      Object.assign(new Error("thread not loaded: other-side"), { code: 503, readThreadId: id }),
-      "side",
-      { id, ephemeral: true },
-      scopeA,
-    ],
-    [
-      "403 权限",
-      Object.assign(new Error(`thread not loaded: ${id}`), { code: 403, readThreadId: id }),
-      "side",
-      { id, ephemeral: true },
-      scopeA,
-    ],
-    [
-      "404 他人ID正文",
-      Object.assign(new Error("thread not loaded: other-side"), { code: 404, readThreadId: id }),
-      "side",
-      { id, ephemeral: true },
-      scopeA,
-    ],
-    [
-      "404 错 readThreadId",
-      Object.assign(new Error("会话已关闭或不存在"), { code: 404, readThreadId: "other-side" }),
-      "side",
-      { id, ephemeral: true },
-      scopeA,
-    ],
+    ["503 他人ID", Object.assign(new Error("thread not loaded: other-side"), { code: 503, readThreadId: id }), "side", { id, ephemeral: true }, scopeA],
+    ["403 权限", Object.assign(new Error(`thread not loaded: ${id}`), { code: 403, readThreadId: id }), "side", { id, ephemeral: true }, scopeA],
+    ["404 他人ID正文", Object.assign(new Error("thread not loaded: other-side"), { code: 404, readThreadId: id }), "side", { id, ephemeral: true }, scopeA],
+    ["404 错 readThreadId", Object.assign(new Error("会话已关闭或不存在"), { code: 404, readThreadId: "other-side" }), "side", { id, ephemeral: true }, scopeA],
     ["裸 HTTP 404", Object.assign(new Error("HTTP 404"), { code: 404, readThreadId: id }), "side", { id, ephemeral: true }, scopeA],
     ["无归属 404", Object.assign(new Error("会话已关闭或不存在"), { code: 404 }), "side", { id, ephemeral: true }, scopeA],
     [
@@ -1184,20 +1147,8 @@ test("[M1] 单源侧边过期与缺失错误归属矩阵：中文404/503 119 进
       { id, ephemeral: true },
       scopeB,
     ],
-    [
-      "持久侧边 503 notLoaded",
-      Object.assign(new Error(`thread not loaded: ${id}`), { code: 503, readThreadId: id }),
-      "side",
-      { id, ephemeral: false },
-      scopeA,
-    ],
-    [
-      "主会话 503 notLoaded",
-      Object.assign(new Error(`thread not loaded: ${id}`), { code: 503, readThreadId: id }),
-      "main",
-      { id, ephemeral: true },
-      scopeA,
-    ],
+    ["持久侧边 503 notLoaded", Object.assign(new Error(`thread not loaded: ${id}`), { code: 503, readThreadId: id }), "side", { id, ephemeral: false }, scopeA],
+    ["主会话 503 notLoaded", Object.assign(new Error(`thread not loaded: ${id}`), { code: 503, readThreadId: id }), "main", { id, ephemeral: true }, scopeA],
     [
       "主会话无父归属 404 不推断过期侧边",
       Object.assign(new Error("HTTP 404"), { code: 404, readThreadId: id, readThreadScope: scopeA }),
@@ -1417,8 +1368,7 @@ test("[M1] 单源侧边过期与缺失错误归属矩阵：中文404/503 119 进
           : null,
     });
     try {
-      const run =
-        kind.endsWith("-history") && !kind.includes("after-history") ? h.controller.loadHistory(false) : h.controller.reloadThread();
+      const run = kind.endsWith("-history") && !kind.includes("after-history") ? h.controller.loadHistory(false) : h.controller.reloadThread();
       await new Promise(resolve => setImmediate(resolve));
       if (kind === "reauth-after-history") {
         // /api/read/thread 先报 404，等待历史收尾期间切授权 -> 醒来经 extra.isStillCurrent() 复核必须丢弃，不得误判新授权过期
@@ -1604,11 +1554,7 @@ test("[M1 审查回归] 4A/4B/4C P0-P1 防线：只读空容器防污染、liveS
       assert.equal(fakeMain.state.thread.fastMode, true, "面板动作必须更新 thread.fastMode");
       modelCatalog.rememberRemoteFastPreference("t-ver", true);
       assert.equal(fakeMain.state.fastModeVersion, 41, "本地保存必须精确递增一次 fastModeVersion");
-      assert.equal(
-        modelCatalog.reconcileRemoteFastPreference({ id: "t-ver", fastMode: false }, 41).fastMode,
-        false,
-        "[4C-P1-4] 同版本号快照直接采信服务端",
-      );
+      assert.equal(modelCatalog.reconcileRemoteFastPreference({ id: "t-ver", fastMode: false }, 41).fastMode, false, "[4C-P1-4] 同版本号快照直接采信服务端");
       assert.equal(
         modelCatalog.reconcileRemoteFastPreference({ id: "t-ver", fastMode: false }, 40).fastMode,
         true,
@@ -1801,11 +1747,7 @@ test("[M4 审查回归] liveStore 单调保护、claude/history/updated 队列�
       hydrated: true,
     });
     const monoStore = liveStoreMod.getLiveThreadStore(scope, "t-mono");
-    assert.deepEqual(
-      monoStore.queueSnapshotVersion,
-      { queueEpoch: "ep-2", queueRevision: 3 },
-      "[4A-P1-4] 空壳回写不得清空 liveStore.queueSnapshotVersion",
-    );
+    assert.deepEqual(monoStore.queueSnapshotVersion, { queueEpoch: "ep-2", queueRevision: 3 }, "[4A-P1-4] 空壳回写不得清空 liveStore.queueSnapshotVersion");
     assert.equal(monoStore.retiredQueueEpochs.has("ep-1"), true, "[4A-P1-4] 空壳回写不得清空 liveStore.retiredQueueEpochs");
     assert.deepEqual(
       monoStore.thread.queuedMessages.map(m => m.id),
@@ -1908,10 +1850,7 @@ test("[M4 审查回归] liveStore 单调保护、claude/history/updated 队列�
       "[4C-P1-5] 无父关系的关联视图必须被拒",
     );
     assert.equal(
-      capMod.normalizeRelatedView(
-        { scope: JSON.stringify(["old-dev", 1]), threadId: "t-old", kind: "side", parentThreadId: "t-parent" },
-        "t-old",
-      ),
+      capMod.normalizeRelatedView({ scope: JSON.stringify(["old-dev", 1]), threadId: "t-old", kind: "side", parentThreadId: "t-parent" }, "t-old"),
       null,
       "[4C-P1-5] 旧授权 scope 的关联视图必须被拒",
     );
@@ -2324,9 +2263,7 @@ test("[AGY-003] 非首次重载（initialSelection=false）历史与详情双序
 test("[AGY-003 审查回归] busy/stopping、pending 与 editingQueuedMessage 解除阻塞时自动调度主面板重绘，切会话未初始化/空正文时不误触发", async () => {
   const { registerMainConversationPane, unregisterMainConversationPane } = await import("../assets/harness/core/pane-registry.js");
   const { beginReceiptActivity, clearReceiptActivity } = await import("../assets/harness/features/conversation/receipt-context.js");
-  const { clearReceiptRegistry, installReceipt, removeReceipt } = await import(
-    "../assets/harness/features/conversation/receipt-registry.js"
-  );
+  const { clearReceiptRegistry, installReceipt, removeReceipt } = await import("../assets/harness/features/conversation/receipt-registry.js");
   const { setEditingQueuedMessage } = await import("../assets/harness/features/queue/state.js");
 
   const prevSession = stateMod.session;
@@ -2611,14 +2548,10 @@ test("[AGY 分支 R1/R2 审查回归] syncAntigravityForkCapability 经 patchThr
     assert.ok(messageSchedules > beforeSchedules, "补同步后必须调度正文重绘");
 
     // 3) nativeId 缺失（undefined）时，session-model 与 live-ingest 均不得误开 forkThread
-    const undefThread = mergeThreadMetaEvent(
-      { id: threadId, backend: "antigravity", capabilities: { forkThread: false } },
-      "thread/settings/updated",
-      {
-        threadId,
-        nativeCapabilities: { fork: true },
-      },
-    );
+    const undefThread = mergeThreadMetaEvent({ id: threadId, backend: "antigravity", capabilities: { forkThread: false } }, "thread/settings/updated", {
+      threadId,
+      nativeCapabilities: { fork: true },
+    });
     assert.equal(undefThread.capabilities.forkThread, false);
 
     // 4) R2 回归：切会话后 loadModels 命中 canReuseLoaded() 早退分支时，仍须把已就绪实例目录的 nativeCapabilities.fork 同步给新主会话。
@@ -2673,8 +2606,9 @@ test("[AGY 分支 R1/R2 审查回归] syncAntigravityForkCapability 经 patchThr
 });
 
 test("[AGY 侧边 R1 审查回归] 404 缺失识别、闲置退订收敛、持久侧边动态同步 /goal 与临时侧边 goal 隔离", async () => {
-  const { registerMainConversationPane, unregisterMainConversationPane, registerConversationPane, unregisterConversationPane } =
-    await import("../assets/harness/core/pane-registry.js");
+  const { registerMainConversationPane, unregisterMainConversationPane, registerConversationPane, unregisterConversationPane } = await import(
+    "../assets/harness/core/pane-registry.js"
+  );
   const stateMod = await import("../assets/harness/core/state.js");
   const liveStoreMod = await import("../assets/harness/features/conversation/live-store.js");
   const { ingestBackgroundThreadEvent } = await import("../assets/harness/features/conversation/live-ingest.js");

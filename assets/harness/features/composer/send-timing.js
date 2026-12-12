@@ -10,13 +10,7 @@ const roundMs = value => (Number.isFinite(value) && value >= 0 ? Math.min(864000
 const activeTimings = new Map();
 const trackedActions = new Set(["send", "create", "setGoal", "steerQueued"]);
 const identities = item =>
-  [
-    item?.id,
-    item?.clientId,
-    item?.clientUserMessageId,
-    item?.serverClientUserMessageId,
-    item?.submissionOptions?.clientUserMessageId,
-  ].filter(Boolean);
+  [item?.id, item?.clientId, item?.clientUserMessageId, item?.serverClientUserMessageId, item?.submissionOptions?.clientUserMessageId].filter(Boolean);
 
 export function detectClientSurface() {
   if (typeof globalThis.__ELVES_CLIENT__?.open === "function") return "desktop";
@@ -24,14 +18,7 @@ export function detectClientSurface() {
   return "web";
 }
 
-export function beginSendTiming({
-  action = "send",
-  backend = "codex",
-  instanceId = "",
-  threadId = "",
-  isCurrent = () => true,
-  viewRoot = null,
-} = {}) {
+export function beginSendTiming({ action = "send", backend = "codex", instanceId = "", threadId = "", isCurrent = () => true, viewRoot = null } = {}) {
   const startedAt = nowMs();
   const state = {
     startedAt,
@@ -193,20 +180,13 @@ export function beginSendTiming({
       if (viewRoot && !viewRoot.contains(root)) return;
       if (!state.threadId || state.threadId !== threadId) return;
       const messageIds = messageNodes.map(node => node.dataset.messageId);
-      if (
-        state.action === "steerQueued" &&
-        state.messageId &&
-        !messageIds.includes(state.messageId) &&
-        state.totalToQueueRemovedMs == null
-      ) {
+      if (state.action === "steerQueued" && state.messageId && !messageIds.includes(state.messageId) && state.totalToQueueRemovedMs == null) {
         state.totalToQueueRemovedMs = roundMs(nowMs() - startedAt);
         timer.markStage("queueRenderMs", durationMs);
         complete();
       } else if (state.action !== "steerQueued") {
         // 普通排队发送也要记录队列实际显示；Codex 主/侧队列使用服务端 ID，不能只按客户端消息 ID 匹配。
-        const node = messageNodes.find(node =>
-          [state.messageId, state.clientUserMessageId].some(id => id && node.dataset.messageId === id),
-        );
+        const node = messageNodes.find(node => [state.messageId, state.clientUserMessageId].some(id => id && node.dataset.messageId === id));
         // 绘制观察必须绑定本条行节点；自动派发移除它后，仍可见的兄弟队列不能替它确认显示。
         if (node) timer.observeRendered(threadId, root, node, durationMs, "queue");
       }
@@ -264,8 +244,7 @@ export function observeSendTimingMessages(threadId, root, renderedItems, duratio
     for (const { item, node } of renderedItems.values()) {
       if (item?.type !== "userMessage" || !node?.isConnected || !root.contains(node)) continue;
       const turnId = node.closest?.("[data-turn-id]")?.dataset?.turnId || "";
-      for (const timing of activeTimings.values())
-        if (timing.matches(threadId, item, turnId)) timing.observeRendered(threadId, root, node, durationMs);
+      for (const timing of activeTimings.values()) if (timing.matches(threadId, item, turnId)) timing.observeRendered(threadId, root, node, durationMs);
     }
   } catch {
     /* 诊断不能影响正文渲染。 */

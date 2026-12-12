@@ -1460,11 +1460,7 @@ async function composerPermissionHarness({ creating = false, backend = "codex", 
   if (withRealComposerBtn) {
     setSelectOptionsImpl = select.setSelectOptions;
     const { createSessionComposer } = await loader.importModule("features/composer/session-composer.js");
-    composerInstance = createSessionComposer(
-      mainPane,
-      { permissions: true, semanticIds: true },
-      { mountTarget: host, deferInitialUpdate: true },
-    );
+    composerInstance = createSessionComposer(mainPane, { permissions: true, semanticIds: true }, { mountTarget: host, deferInitialUpdate: true });
     registerCleanup(() => composerInstance.dispose?.());
     controlRef = composerInstance.refs.permissionsBtn;
     // 观察点击/键盘时真实 loadInstancePermissionCatalog 调用（通过包裹 api 调用计数，绝不 self-mock permissions.js）
@@ -1561,12 +1557,7 @@ async function composerPermissionHarness({ creating = false, backend = "codex", 
 
 // ---- 夹具 5：真实 ui/popup.js + ui/menu-parts.js + ui/input.js + features/sidebar/filters.js ----
 
-async function sessionFilterPopupHarness({
-  enabled = ["codex:local", "claude:wsl:a", "claude:wsl:b"],
-  filter = "all",
-  width = 1200,
-  height = 800,
-} = {}) {
+async function sessionFilterPopupHarness({ enabled = ["codex:local", "claude:wsl:a", "claude:wsl:b"], filter = "all", width = 1200, height = 800 } = {}) {
   const dom = createDomEnv({ width, height });
   const saved = [];
   const trigger = dom.element("button", "icon-button sidebar-type-filter");
@@ -2109,13 +2100,7 @@ test("设置强制切换新建类型时共用单一草稿保留文字图片，�
     { localStorage: storage(), matchMedia: () => ({ matches: false }), EventSource: { OPEN: 1 } },
   );
 
-  const [paneReg, themeMod, instMod, creationMod, newChatMod] = await loadModules(loader, [
-    "paneRegistry",
-    "theme",
-    "instances",
-    "creationState",
-    "newChat",
-  ]);
+  const [paneReg, themeMod, instMod, creationMod, newChatMod] = await loadModules(loader, ["paneRegistry", "theme", "instances", "creationState", "newChat"]);
   paneReg.registerMainConversationPane(mainPane);
   instMod.setSessionInstances([
     { id: "codex:local", backend: "codex", label: "Codex · 本机", ready: true, legacyDefault: true },
@@ -2564,12 +2549,7 @@ async function createSessionComposerImageHarness({
     { document: dom.document, window: dom.window, matchMedia: dom.window.matchMedia, Element: dom.MockElement },
   );
 
-  const [stateMod, paneReg, capsMod, composerMod] = await loadModules(loader, [
-    "coreState",
-    "paneRegistry",
-    "capabilities",
-    "sessionComposer",
-  ]);
+  const [stateMod, paneReg, capsMod, composerMod] = await loadModules(loader, ["coreState", "paneRegistry", "capabilities", "sessionComposer"]);
   stateMod.setSession(currentSession);
   stateMod.setConnected(true);
   paneReg.registerMainConversationPane(mainPane);
@@ -2878,10 +2858,7 @@ test("Claude 回顾开关只保存所选实例的原生配置，确认回执后�
   const pending = h.toggle(false);
   assert.equal(h.control().disabled, true);
   assert.equal(h.control().checked, true, "等待保存时保持最后确认的原生状态");
-  assert.deepEqual(requests, [
-    { instanceId: "claude-b" },
-    { instanceId: "claude-b", operation: "save", enabled: false, expectedRevision: "r1" },
-  ]);
+  assert.deepEqual(requests, [{ instanceId: "claude-b" }, { instanceId: "claude-b", operation: "save", enabled: false, expectedRevision: "r1" }]);
   save.resolve(recapRecord("claude-b", false, "r2"));
   await pending;
   assert.equal(h.control().checked, false);
@@ -2891,9 +2868,7 @@ test("Claude 回顾开关只保存所选实例的原生配置，确认回执后�
 
 test("Claude 回顾读取按实例及授权隔离，迟到回包不能覆盖另一个实例或已关闭窗口", async () => {
   const late = deferred();
-  const h = await claudeRecapHarness(async (_path, body) =>
-    body.instanceId === "claude-a" ? late.promise : recapRecord("claude-b", false),
-  );
+  const h = await claudeRecapHarness(async (_path, body) => (body.instanceId === "claude-a" ? late.promise : recapRecord("claude-b", false)));
   const pending = h.settings.show("claude-a");
   await flushMicrotasks();
   await h.settings.show("claude-b");
@@ -2901,9 +2876,7 @@ test("Claude 回顾读取按实例及授权隔离，迟到回包不能覆盖另�
   await pending;
   assert.equal(h.control().checked, false);
   const saving = deferred();
-  const revoked = await claudeRecapHarness(async (_path, body) =>
-    body.operation === "save" ? saving.promise : recapRecord(body.instanceId),
-  );
+  const revoked = await claudeRecapHarness(async (_path, body) => (body.operation === "save" ? saving.promise : recapRecord(body.instanceId)));
   await revoked.settings.show("claude-a");
   const write = revoked.toggle(false);
   revoked.revoke();
@@ -3070,9 +3043,7 @@ test("设置页默认权限模式菜单复用会话区权限菜单配置，公�
       };
     return permissionRecord(
       body.instanceId,
-      body.instanceId.startsWith("claude:")
-        ? { permissionMode: "manual" }
-        : { approvalPolicy: "on-request", sandboxMode: "workspace-write" },
+      body.instanceId.startsWith("claude:") ? { permissionMode: "manual" } : { approvalPolicy: "on-request", sandboxMode: "workspace-write" },
     );
   });
   h.instances.push({ id: "antigravity:wsl:fixture", backend: "antigravity", label: "Antigravity · fixture" });
@@ -3430,8 +3401,7 @@ test("Android 内置浏览器打开入口支持传递当前会话 threadId 并�
                 }),
               });
           } else if (msg.type === "browser-open") {
-            for (const fn of [...listeners])
-              fn({ data: JSON.stringify({ type: "browser-open-result", requestId: msg.requestId, ok: true }) });
+            for (const fn of [...listeners]) fn({ data: JSON.stringify({ type: "browser-open-result", requestId: msg.requestId, ok: true }) });
           }
           return true;
         },
@@ -3846,11 +3816,7 @@ test("权限菜单复用公共字号和选中规则，保留顶部说明边界�
       false,
       `权限菜单规则不得写死 20px 图标宽度：${rule.selectorText}`,
     );
-    assert.equal(
-      /aria-selected\s*=\s*["']?true["']?/.test(rule.selectorText),
-      false,
-      `权限菜单规则不得另写 aria-selected=true 选中态：${rule.selectorText}`,
-    );
+    assert.equal(/aria-selected\s*=\s*["']?true["']?/.test(rule.selectorText), false, `权限菜单规则不得另写 aria-selected=true 选中态：${rule.selectorText}`);
   }
   assert.ok(sheet.hasDeclaration(".menu-item", "font-size", "var(--menu-font-size)", { media: null }));
   assert.ok(sheet.hasDeclaration(".menu-description", "font-size", "var(--menu-description-font-size)", { media: null }));
@@ -3973,13 +3939,9 @@ test("触发按钮、标准按钮、输入框与工具栏字号对齐 Codex App 
   assert.ok(sheet.hasDeclaration(".instruction-content", "font-size", /^var\(--code-font-size,\s*12px\)$/, { media: null }));
   // 会话 Markdown 表格字号对齐 Codex App：max(代码字号, 正文 × 0.875)；文件查看器 .session-files-markdown 全部相对 --file-reading-font-size（默认 13px）独立缩放并对齐比例
   const markdownTableRules = sheet.findRules(".markdown table", { media: null });
-  const baseMarkdownTableRule = markdownTableRules.find(rule =>
-    rule.declarations.some(decl => decl.prop === "border-collapse" && decl.value === "collapse"),
-  );
+  const baseMarkdownTableRule = markdownTableRules.find(rule => rule.declarations.some(decl => decl.prop === "border-collapse" && decl.value === "collapse"));
   const markdownTableFallbackRule = markdownTableRules.find(rule =>
-    rule.declarations.some(
-      decl => decl.prop === "font-size" && /^max\(var\(--code-font-size,\s*12px\),\s*(?:0)?\.875em\)$/.test(decl.value),
-    ),
+    rule.declarations.some(decl => decl.prop === "font-size" && /^max\(var\(--code-font-size,\s*12px\),\s*(?:0)?\.875em\)$/.test(decl.value)),
   );
   const sessionFilesTableRule = sheet
     .findRules(".session-files-markdown table", { media: null })
@@ -3987,13 +3949,7 @@ test("触发按钮、标准按钮、输入框与工具栏字号对齐 Codex App 
   assert.ok(baseMarkdownTableRule, "须存在基础 .markdown table 规则以验证层叠顺序");
   assert.ok(markdownTableFallbackRule);
   assert.ok(sessionFilesTableRule);
-  const globalMarkdownCodeSelectors = [
-    ".markdown code",
-    ".code-block pre",
-    ".tool-output",
-    ".approval-command-code",
-    ".appearance-code-preview",
-  ];
+  const globalMarkdownCodeSelectors = [".markdown code", ".code-block pre", ".tool-output", ".approval-command-code", ".appearance-code-preview"];
   const globalMarkdownCodeRules = globalMarkdownCodeSelectors.map(selector => {
     const matched = sheet
       .findRules(selector, { media: null })
@@ -4045,10 +4001,7 @@ test("触发按钮、标准按钮、输入框与工具栏字号对齐 Codex App 
     }),
   );
   assert.ok(markdownTableFallbackRule.order > baseMarkdownTableRule.order, "会话 Markdown 表格兜底规则须覆写基础 0.85714rem 规则");
-  assert.ok(
-    markdownTableFallbackRule.order < sessionFilesTableRule.order,
-    "会话 Markdown 表格规则须位于文件查看器 .session-files-markdown table 之前",
-  );
+  assert.ok(markdownTableFallbackRule.order < sessionFilesTableRule.order, "会话 Markdown 表格规则须位于文件查看器 .session-files-markdown table 之前");
   const globalMarkdownCodeMaxOrder = Math.max(...globalMarkdownCodeRules.map(rule => rule.order));
   const sessionFilesCodeMinOrder = Math.min(...sessionFilesCodeRules.map(rule => rule.order));
   assert.ok(
@@ -4068,19 +4021,10 @@ test("触发按钮、标准按钮、输入框与工具栏字号对齐 Codex App 
     }),
   );
   assert.ok(
-    sheet.hasDeclaration(
-      ".session-related-menu-item.session-related-menu-heading-action",
-      "font-size",
-      "var(--menu-description-font-size)",
-      { media: null },
-    ),
+    sheet.hasDeclaration(".session-related-menu-item.session-related-menu-heading-action", "font-size", "var(--menu-description-font-size)", { media: null }),
   );
   assert.equal(
-    sheet.hasAnyDeclaration(
-      /\.session-related-menu-item\.session-related-menu-thread/,
-      "font-size",
-      /^calc\(var\(--font-size\)\s*-\s*1px\)$/,
-    ),
+    sheet.hasAnyDeclaration(/\.session-related-menu-item\.session-related-menu-thread/, "font-size", /^calc\(var\(--font-size\)\s*-\s*1px\)$/),
     false,
   );
   const mobileMedia = { media: "(max-width: 760px)" };
@@ -4447,12 +4391,8 @@ test("聊天、设置及定时任务的模型菜单统一最小宽度 250px 与 
           activeInstanceId: () => "codex:local",
           conversationInstanceId: () => "codex:local",
           enabledInstanceIds: () => ["codex:local"],
-          availableSessionInstances: () => [
-            { id: "codex:local", backend: "codex", label: "Codex", ready: true, installed: true, enabled: true },
-          ],
-          installedSessionInstances: () => [
-            { id: "codex:local", backend: "codex", label: "Codex", ready: true, installed: true, enabled: true },
-          ],
+          availableSessionInstances: () => [{ id: "codex:local", backend: "codex", label: "Codex", ready: true, installed: true, enabled: true }],
+          installedSessionInstances: () => [{ id: "codex:local", backend: "codex", label: "Codex", ready: true, installed: true, enabled: true }],
           sessionInstanceEnabled: () => true,
           applySessionInstances() {},
           sessionInstanceInfo: () => ({ id: "codex:local", backend: "codex", label: "Codex", ready: true }),
@@ -4460,9 +4400,7 @@ test("聊天、设置及定时任务的模型菜单统一最小宽度 250px 与 
         },
         "features/session/instance-catalog.js": {
           applySessionPreferences() {},
-          loadSessionInstances: async () => [
-            { id: "codex:local", backend: "codex", label: "Codex", ready: true, installed: true, enabled: true },
-          ],
+          loadSessionInstances: async () => [{ id: "codex:local", backend: "codex", label: "Codex", ready: true, installed: true, enabled: true }],
           setInstanceDisplay: async () => {},
           renderSessionInstances() {},
         },
@@ -4522,9 +4460,7 @@ test("聊天、设置及定时任务的模型菜单统一最小宽度 250px 与 
           },
           storeInstanceSettings() {},
           syncInstanceCatalogAndStore: async (_id, _section, value) => value,
-          settingsEnvironments: async () => [
-            { id: "codex:local", backend: "codex", label: "Codex", ready: true, installed: true, enabled: true },
-          ],
+          settingsEnvironments: async () => [{ id: "codex:local", backend: "codex", label: "Codex", ready: true, installed: true, enabled: true }],
           settingsPageCache: () => ({ get: () => null, set() {}, delete() {}, clear() {} }),
         },
         "features/settings/instance-api-settings.js": { mountInstanceApiSettings: () => ({ dispose() {} }) },
@@ -5159,8 +5095,7 @@ test("权限入口紧邻加号，手机固定图标宽度且底栏强制单行",
   const sheet = loadHarnessCss();
   const mobileMedia = { media: "(max-width: 760px)" };
   assert.ok(
-    sheet.hasDeclaration(".composer-toolbar", "gap", "6px", mobileMedia) &&
-      sheet.hasDeclaration(".composer-toolbar", "flex-wrap", "nowrap", mobileMedia),
+    sheet.hasDeclaration(".composer-toolbar", "gap", "6px", mobileMedia) && sheet.hasDeclaration(".composer-toolbar", "flex-wrap", "nowrap", mobileMedia),
   );
   assert.ok(
     sheet.hasDeclaration(".composer-toolbar > .composer-controls", "gap", "0", mobileMedia) &&
@@ -5543,11 +5478,7 @@ test("Claude 中断修复退役旧气泡并重算分页，同时保留待发送�
 
 test("自动主题浅色阈值默认10，旧设置兼容且保存值收敛至5至40", async () => {
   const disk = storage();
-  const loader = loadFixture(
-    ["diagnostics"],
-    { platform: createPlatformMock() },
-    { localStorage: disk, matchMedia: () => ({ matches: false }) },
-  );
+  const loader = loadFixture(["diagnostics"], { platform: createPlatformMock() }, { localStorage: disk, matchMedia: () => ({ matches: false }) });
   const themeMod = await loader.importModule("features/appearance/theme.js");
   for (const [saved, expected] of [
     [undefined, 10],
@@ -5740,19 +5671,7 @@ async function newChatBranchHarness() {
   };
 
   const loader = loadFixture(
-    [
-      "notice",
-      "drafts",
-      "modelCatalog",
-      "optionsState",
-      "instances",
-      "markdown",
-      "attachments",
-      "icons",
-      "fileIcons",
-      "popup",
-      "filePreview",
-    ],
+    ["notice", "drafts", "modelCatalog", "optionsState", "instances", "markdown", "attachments", "icons", "fileIcons", "popup", "filePreview"],
     {
       coreActions: createActionsMock({ saveSharedSettings: asyncNoop, selectThread: asyncNoop, updateComposer: noop }),
       coreState: createStateMock({
@@ -6227,11 +6146,7 @@ test("WSL 映射文件名只在界面还原，展开目录与打开文件仍保�
   const changeBtn = toolsWorkspace.querySelector(".session-tools-file");
   assert.ok(changeBtn);
   assert.equal(changeBtn.querySelector(".session-tools-file-name").textContent, String.raw`报告\第一版?.md`);
-  assert.equal(
-    changeBtn.querySelector(".session-tools-file-directory").textContent,
-    readableDirectory,
-    "显示用的反斜杠不能被重新拆成真实目录",
-  );
+  assert.equal(changeBtn.querySelector(".session-tools-file-directory").textContent, readableDirectory, "显示用的反斜杠不能被重新拆成真实目录");
   assert.equal(changeBtn.querySelector(".session-tools-file-copy").title, `tools/${readableDirectory}/报告\\第一版?.md`);
   changeBtn.click();
   await flushMicrotasks();
@@ -6477,8 +6392,7 @@ test("诊断快照兼容旧APK并接收一万条日志，拒绝超量和超大�
     });
     await flushMicrotasks();
     const { requestId } = h.bridgeMessages.at(-1);
-    const data =
-      kind === "count" ? snapshot(requestId, [...events, events[0]]) : snapshot(requestId, []) + " ".repeat(4 * 1024 * 1024 + 64 * 1024);
+    const data = kind === "count" ? snapshot(requestId, [...events, events[0]]) : snapshot(requestId, []) + " ".repeat(4 * 1024 * 1024 + 64 * 1024);
     h.bridgeListeners.get("message")({ data });
     await Promise.resolve();
     assert.equal(completed, false, "超限桥消息不能作为成功快照交付");
@@ -7794,12 +7708,7 @@ test("Claude 原生命令能力按实例目录读取，压缩回执未知也不�
     },
   );
 
-  const [paneReg, optStateMod, actionCapsMod, compactionMod] = await loadModules(loader, [
-    "paneRegistry",
-    "optionsState",
-    "actionCapabilities",
-    "compaction",
-  ]);
+  const [paneReg, optStateMod, actionCapsMod, compactionMod] = await loadModules(loader, ["paneRegistry", "optionsState", "actionCapabilities", "compaction"]);
   paneReg.registerMainConversationPane(mainPane);
   optStateMod.setModelsScope("claude:wsl:test");
   optStateMod.setModelDefaults({ nativeCapabilities: { goal: true, compact: false } });
@@ -7834,9 +7743,5 @@ test("目标暂停、开始、删除提交准确目标，保留计数、预算�
     h.calls.map(call => call.payload.operation),
     ["pause", "resume", "delete"],
   );
-  assert.ok(
-    h.calls.every(
-      call => call.path === "/api/action/updateGoal" && call.payload.threadId === "main" && call.payload.expectedCreatedAt === 100,
-    ),
-  );
+  assert.ok(h.calls.every(call => call.path === "/api/action/updateGoal" && call.payload.threadId === "main" && call.payload.expectedCreatedAt === 100));
 });

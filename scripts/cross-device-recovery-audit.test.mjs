@@ -1018,10 +1018,7 @@ test("[P1-4] 空闲历史行内编辑在目标消失或外部新轮次/压缩时
 
       // 目标消息从记录中消失 -> 触发 abortIdleMessageEdit
       paneCtx.turns = new Map([
-        [
-          "turn-2",
-          { id: "turn-2", status: "completed", items: [{ id: "m-other", type: "userMessage", content: [{ type: "text", text: "其他" }] }] },
-        ],
+        ["turn-2", { id: "turn-2", status: "completed", items: [{ id: "m-other", type: "userMessage", content: [{ type: "text", text: "其他" }] }] }],
       ]);
       paneCtx.renderedItems.clear();
       hvMod.renderMessages(true, paneCtx);

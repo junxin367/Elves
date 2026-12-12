@@ -121,9 +121,7 @@ function extractFailureExcerpt(stdout, stderr) {
       sections.push(excerpt);
 
       if (err) {
-        sections.push(
-          `[stderr]\n${err.length > STDERR_EXCERPT_MAX_CHARS ? `${err.slice(0, STDERR_EXCERPT_MAX_CHARS)}\n... [stderr 已截断]` : err}`,
-        );
+        sections.push(`[stderr]\n${err.length > STDERR_EXCERPT_MAX_CHARS ? `${err.slice(0, STDERR_EXCERPT_MAX_CHARS)}\n... [stderr 已截断]` : err}`);
       }
 
       if (truncated) {
@@ -133,19 +131,14 @@ function extractFailureExcerpt(stdout, stderr) {
         }
       }
     } else {
-      const head =
-        out.length > FAILURE_EXCERPT_MAX_CHARS ? `${out.slice(0, FAILURE_EXCERPT_MAX_CHARS).trimEnd()}\n... [stdout 已截断]` : out;
+      const head = out.length > FAILURE_EXCERPT_MAX_CHARS ? `${out.slice(0, FAILURE_EXCERPT_MAX_CHARS).trimEnd()}\n... [stdout 已截断]` : out;
       sections.push(head);
       if (err) {
-        sections.push(
-          `[stderr]\n${err.length > STDERR_EXCERPT_MAX_CHARS ? `${err.slice(0, STDERR_EXCERPT_MAX_CHARS)}\n... [stderr 已截断]` : err}`,
-        );
+        sections.push(`[stderr]\n${err.length > STDERR_EXCERPT_MAX_CHARS ? `${err.slice(0, STDERR_EXCERPT_MAX_CHARS)}\n... [stderr 已截断]` : err}`);
       }
     }
   } else if (err) {
-    sections.push(
-      `[stderr]\n${err.length > STDERR_EXCERPT_MAX_CHARS ? `${err.slice(0, STDERR_EXCERPT_MAX_CHARS)}\n... [stderr 已截断]` : err}`,
-    );
+    sections.push(`[stderr]\n${err.length > STDERR_EXCERPT_MAX_CHARS ? `${err.slice(0, STDERR_EXCERPT_MAX_CHARS)}\n... [stderr 已截断]` : err}`);
   }
 
   return sections.join("\n\n").trim();
@@ -192,8 +185,7 @@ if (hasInProcessFilterOrShard() || process.env.HARNESS_UI_STATE_IN_PROCESS === "
           });
         } catch (error) {
           const excerpt = extractFailureExcerpt(error?.stdout, error?.stderr);
-          const statusDetail =
-            error?.killed && error?.signal ? `被信号终止 ${error.signal}（超时或已取消）` : `退出码 ${error?.code ?? "unknown"}`;
+          const statusDetail = error?.killed && error?.signal ? `被信号终止 ${error.signal}（超时或已取消）` : `退出码 ${error?.code ?? "unknown"}`;
           throw new Error(`${fileName} 子进程测试失败（${statusDetail}）：\n${excerpt || error?.message || String(error)}`);
         }
       });

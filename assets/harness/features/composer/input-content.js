@@ -117,11 +117,7 @@ function matchesCrossProjectRewrittenPrompt(draftPrompt, serverPrompt, mentionRa
       tokEnd++;
       let closed = false;
       while (tokEnd < serverPrompt.length && serverPrompt[tokEnd] !== "\n" && serverPrompt[tokEnd] !== "\r") {
-        if (
-          serverPrompt[tokEnd] === "\\" &&
-          tokEnd + 1 < serverPrompt.length &&
-          (serverPrompt[tokEnd + 1] === '"' || serverPrompt[tokEnd + 1] === "\\")
-        ) {
+        if (serverPrompt[tokEnd] === "\\" && tokEnd + 1 < serverPrompt.length && (serverPrompt[tokEnd + 1] === '"' || serverPrompt[tokEnd + 1] === "\\")) {
           resolvedRaw += serverPrompt[tokEnd + 1];
           tokEnd += 2;
           continue;
@@ -135,10 +131,7 @@ function matchesCrossProjectRewrittenPrompt(draftPrompt, serverPrompt, mentionRa
       }
       if (!closed) return false;
     } else {
-      while (
-        tokEnd < serverPrompt.length &&
-        !/[\s`<>'",;!?\uFF08\uFF09\u3010\u3011，。、；：！？《》「」『』“”‘’]/.test(serverPrompt[tokEnd])
-      ) {
+      while (tokEnd < serverPrompt.length && !/[\s`<>'",;!?\uFF08\uFF09\u3010\u3011，。、；：！？《》「」『』“”‘’]/.test(serverPrompt[tokEnd])) {
         tokEnd++;
       }
       resolvedRaw = serverPrompt.slice(sPos + 1, tokEnd);
@@ -211,8 +204,7 @@ export function queuedMessageInputDraft(message) {
     let offset = -1,
       from = 0;
     while ((offset = text.indexOf(marker, from)) !== -1) {
-      if ((!offset || /\s/u.test(text[offset - 1])) && (offset + marker.length === text.length || /\s/u.test(text[offset + marker.length])))
-        break;
+      if ((!offset || /\s/u.test(text[offset - 1])) && (offset + marker.length === text.length || /\s/u.test(text[offset + marker.length]))) break;
       from = offset + marker.length;
     }
     if (offset < 0) continue;

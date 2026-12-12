@@ -52,10 +52,7 @@ test("独立窗口复用主 WebView2 环境且不重复清理共享 profile，�
     desktop,
     /native_cache::install\(\s*&content,\s*cache,\s*initial_url,\s*clear_service_workers,\s*sw_clear_marker,\s*cache_ready,\s*initial_navigation_claimed,?\s*\)/,
   );
-  assert.match(
-    desktop,
-    /let mut ready = state\.cache_ready\.clone\(\);[\s\S]*?wait_for\(\|done\| \*done\)[\s\S]*?Err\(_\)\s*=>\s*\{[\s\S]*?return Err\(/,
-  );
+  assert.match(desktop, /let mut ready = state\.cache_ready\.clone\(\);[\s\S]*?wait_for\(\|done\| \*done\)[\s\S]*?Err\(_\)\s*=>\s*\{[\s\S]*?return Err\(/);
   assert.match(nativeCache, /let needs_sw_clear = clear_service_workers[\s\S]*?&& sw_clear_marker/);
   assert.match(nativeCache, /if !needs_sw_clear \{/);
   assert.match(nativeCache, /ClearBrowsingData\(/);
@@ -480,11 +477,7 @@ test("关于弹窗方案 C：512×288 双栏布局、深浅主题热同步、无
   assert.match(desktop, /fn apply_native_titlebar_dark_mode\(/);
   const desktopCode = desktop.replace(/\/\*[\s\S]*?\*\/|"(?:\\.|[^"\\])*"|\/\/[^\n]*/g, match => (match.startsWith('"') ? match : ""));
   assert.doesNotMatch(desktopCode, /\bwindow\.set_theme\(/, "禁止调用 window.set_theme 污染主窗口共享 WebView2 Profile");
-  assert.match(
-    desktop,
-    /builder = builder\.with_environment\(environment\.0\);/,
-    "关于窗口应复用主 WebView2 Environment 避免冷启动独立进程树",
-  );
+  assert.match(desktop, /builder = builder\.with_environment\(environment\.0\);/, "关于窗口应复用主 WebView2 Environment 避免冷启动独立进程树");
   assert.match(desktop, /fn schedule_about_window_prewarm\(/, "主窗口就绪后应延迟静默预热隐藏的关于窗口");
   assert.match(
     desktop,
@@ -598,10 +591,7 @@ test("系统托盘移除最小化/最大化/刷新三项，顶栏帮助菜单补
 
   const helpFn = desktop.slice(desktop.indexOf("fn build_help_menu_spec("), desktop.indexOf("pub(crate) fn popup_app_menu("));
   assert.match(helpFn, /id: "help_check_update"\.into\(\)[\s\S]*?icon: MenuIcon::Update[\s\S]*?label: "检查更新"\.into\(\)/);
-  const dispatchFn = desktop.slice(
-    desktop.indexOf("pub(crate) fn dispatch_app_menu_action("),
-    desktop.indexOf("fn manager_executable_beside("),
-  );
+  const dispatchFn = desktop.slice(desktop.indexOf("pub(crate) fn dispatch_app_menu_action("), desktop.indexOf("fn manager_executable_beside("));
   assert.match(dispatchFn, /"help_check_update"\s*\|\s*"check_update"\s*=>/);
   assert.doesNotMatch(dispatchFn, /"hide"\s*=>|"maximize"\s*=>|"refresh"\s*=>/);
 });

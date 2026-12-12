@@ -107,11 +107,7 @@ test("ARCH-R18: biome.json 范围外文件（vendor/management/CSS/JSON/管理�
     // 确认 vendor 文件在 format --write 后依然原样保留
     const writeRes = runBiome(["format", "--write", "assets/harness", "scripts"], workDir);
     assert.equal(writeRes.status, 0);
-    assert.equal(
-      readFileSync(join(workDir, "assets/harness/vendor/third-party.js"), "utf8"),
-      "var x=1;var y=2;let a=1,b=2;\n",
-      "vendor 目录文件不得被改写",
-    );
+    assert.equal(readFileSync(join(workDir, "assets/harness/vendor/third-party.js"), "utf8"), "var x=1;var y=2;let a=1,b=2;\n", "vendor 目录文件不得被改写");
   } finally {
     rmSync(workDir, { recursive: true, force: true });
   }

@@ -2,12 +2,7 @@
 
 import { recoveryStorageMessage } from "../../recovery-store.js";
 import { applyQueuedSendResult, reloadThread, scheduleMessages, selectThread, updateComposer } from "../../core/actions.js";
-import {
-  dispatchToSubscribedPanes,
-  getSubscribedConversationPanes,
-  reportPaneHandlerError,
-  readMainSessionState,
-} from "../../core/pane-registry.js";
+import { dispatchToSubscribedPanes, getSubscribedConversationPanes, reportPaneHandlerError, readMainSessionState } from "../../core/pane-registry.js";
 import { session } from "../../core/state.js";
 import { recoveryStore } from "../../core/stores.js";
 import { randomId } from "../../core/util.js";
@@ -45,9 +40,7 @@ function retainsInlineAgyOnboardingEdit(action, payload, errorCode) {
     editingMessage?.threadId === payload.threadId &&
     (!payload.turnId || editingMessage.turnId === payload.turnId) &&
     (!payload.messageId || editingMessage.messageId === payload.messageId) &&
-    (!payload.clientUserMessageId ||
-      !editingMessage.clientUserMessageId ||
-      editingMessage.clientUserMessageId === payload.clientUserMessageId)
+    (!payload.clientUserMessageId || !editingMessage.clientUserMessageId || editingMessage.clientUserMessageId === payload.clientUserMessageId)
   );
 }
 
@@ -73,26 +66,18 @@ async function dispatchReceiptEvent(threadId, receiptEvent) {
   if (asyncTasks.length) await Promise.all(asyncTasks);
 }
 
-export async function mutate(
-  action,
-  payload,
-  { reliable = false, receiptId = null, recoveryData = null, recoveryDraft = null, timing = null } = {},
-) {
+export async function mutate(action, payload, { reliable = false, receiptId = null, recoveryData = null, recoveryDraft = null, timing = null } = {}) {
   if (payload?.threadId && threadActionReadOnly(action, payload.threadId))
     throw Object.assign(new Error("此会话仅供查看，不能提交操作。"), { code: 403, notSubmitted: true });
   const queueAction = ["steerQueued", "removeQueued", "pauseQueued", "resumeQueued"].includes(action);
   const trackedOperation =
-    queueAction ||
-    ["deleteThread", "createSideThread", "closeSideThread", "forkThread", "stopBackgroundTask", "withdrawScheduledMessage"].includes(
-      action,
-    );
+    queueAction || ["deleteThread", "createSideThread", "closeSideThread", "forkThread", "stopBackgroundTask", "withdrawScheduledMessage"].includes(action);
   const version = readMainSessionState().selectionVersion;
   const createOriginOwner = action === "create" ? captureReceiptOwner(payload) : null;
   const deviceId = session?.device.id,
     generation = recoveryGeneration;
   const operationScope = privateInputScope(session);
-  const currentAuthorization = () =>
-    generation === recoveryGeneration && deviceId === session?.device.id && operationScope === privateInputScope(session);
+  const currentAuthorization = () => generation === recoveryGeneration && deviceId === session?.device.id && operationScope === privateInputScope(session);
   const id = receiptId || randomId();
   const timingNow = () => timing?.now?.() ?? globalThis.performance?.now?.() ?? Date.now();
   timing?.setContext?.({ requestId: id });
@@ -101,10 +86,9 @@ export async function mutate(
     const persistStartedAt = timingNow();
     const release = reserveReceipt(payload);
     if (!release)
-      throw Object.assign(
-        new Error(queueAction ? "队列操作仍待确认，请先查询原回执，不要重复提交。" : "此会话还有待确认的操作，请勿重复提交。"),
-        { notSubmitted: true },
-      );
+      throw Object.assign(new Error(queueAction ? "队列操作仍待确认，请先查询原回执，不要重复提交。" : "此会话还有待确认的操作，请勿重复提交。"), {
+        notSubmitted: true,
+      });
     try {
       const paneBindingTokens = payload?.threadId
         ? Object.fromEntries(
@@ -124,8 +108,7 @@ export async function mutate(
         receiptSurface,
         time: Date.now(),
         // AGY 普通消息受理期间只复用发送按钮，不把“等待开始/响应”做成回执提示；传输或送达未知另行处理。
-        ...(!goalAction &&
-        ((action === "send" && antigravityThreadId(payload.threadId)) || (action === "create" && payload.backend === "antigravity"))
+        ...(!goalAction && ((action === "send" && antigravityThreadId(payload.threadId)) || (action === "create" && payload.backend === "antigravity"))
           ? { agySending: true }
           : {}),
         ...(["send", "create", "setGoal", "editMessage", "withdrawScheduledMessage"].includes(action) ||
@@ -165,8 +148,7 @@ export async function mutate(
           ]);
           record.recoveryRef = id;
         } catch (error) {
-          if (generation !== recoveryGeneration || deviceId !== session?.device.id || error.name === "RecoveryAuthorizationError")
-            throw error;
+          if (generation !== recoveryGeneration || deviceId !== session?.device.id || error.name === "RecoveryAuthorizationError") throw error;
           record.recoveryScope = currentScope;
           // 撤回会移除服务端定时任务，完整原输入必须先可靠保存，不能降级为只保留本页。
           if (action === "withdrawScheduledMessage" || !smallInputStorageRecord(record)) throw error;
@@ -324,25 +306,20 @@ export async function mutate(
         ...(goalSubmission ? { goalSubmission } : {}),
       });
     if (goalReceiptOutcome(result, action) === "succeeded") return data;
-    throw Object.assign(
-      new Error(data.message || (result.state === "pending" ? "目标提交仍在处理，请稍后查回执" : "目标未确认完成，草稿与回执已保留")),
-      {
-        goalReceipt: result,
-        receiptId: id,
-        result: data,
-        goalSubmission,
-        code: data.code,
-        ...(data.backendAuthRequired === true || data.code === 424 ? { backendAuthRequired: true } : {}),
-        outcomeUnknown: ["pending", "unknown"].includes(goalReceiptOutcome(result, action)),
-      },
-    );
+    throw Object.assign(new Error(data.message || (result.state === "pending" ? "目标提交仍在处理，请稍后查回执" : "目标未确认完成，草稿与回执已保留")), {
+      goalReceipt: result,
+      receiptId: id,
+      result: data,
+      goalSubmission,
+      code: data.code,
+      ...(data.backendAuthRequired === true || data.code === 424 ? { backendAuthRequired: true } : {}),
+      outcomeUnknown: ["pending", "unknown"].includes(goalReceiptOutcome(result, action)),
+    });
   }
   if (result.state === "pending") {
     markReceiptFeedback(own(), "pending");
     const confirmed =
-      (action === "send" || action === "editMessage") && ownsPending()
-        ? await confirmPendingSend(own(), result.result).catch(() => null)
-        : null;
+      (action === "send" || action === "editMessage") && ownsPending() ? await confirmPendingSend(own(), result.result).catch(() => null) : null;
     if (confirmed && ownsPending()) result = { state: confirmed.ok === false ? "failed" : "completed", result: confirmed };
     else {
       if (ownsPending()) void resolvePending(own());
@@ -357,9 +334,7 @@ export async function mutate(
   if (result.state === "unknown") {
     if (own()?.agySending) own().agySending = false;
     const confirmed =
-      (action === "send" || action === "editMessage") && ownsPending()
-        ? await confirmPendingSend(own(), result.result).catch(() => null)
-        : null;
+      (action === "send" || action === "editMessage") && ownsPending() ? await confirmPendingSend(own(), result.result).catch(() => null) : null;
     if (confirmed && ownsPending()) result = { state: confirmed.ok === false ? "failed" : "completed", result: confirmed };
     else {
       markReceiptFeedback(own(), "checking");
@@ -452,8 +427,7 @@ export async function resolvePending(current = pending, nativeEvidence = false) 
 const checkingReceipts = new WeakMap();
 async function checkOriginalReceipt(current) {
   const notice = (message, error = false) => receiptNotice(current, message, error);
-  if ((current.operationScope || current.recoveryScope) && (current.operationScope || current.recoveryScope) !== privateInputScope(session))
-    return;
+  if ((current.operationScope || current.recoveryScope) && (current.operationScope || current.recoveryScope) !== privateInputScope(session)) return;
   if (current.recoveryUnavailable) {
     try {
       await restorePrivateInputs(session);
@@ -486,8 +460,7 @@ async function checkOriginalReceipt(current) {
   }
   const queueReadVersion = readMainSessionState().queueVersion;
   const onRefreshError = error => {
-    if (deviceId === session?.device.id && generation === recoveryGeneration && operationScope === privateInputScope(session))
-      notice(error.message, true);
+    if (deviceId === session?.device.id && generation === recoveryGeneration && operationScope === privateInputScope(session)) notice(error.message, true);
   };
   if (current.invalid || (current.deviceId && current.deviceId !== deviceId)) {
     notice("回执记录损坏或属于旧设备授权。请先检查原生会话，再人工解除锁定；不会自动重发。", true);
@@ -503,8 +476,7 @@ async function checkOriginalReceipt(current) {
   const retry = delay => retryReceipt(current, delay, resolvePending);
   try {
     // 已有明确失败结果时，只重试本地输入恢复。存储/读取失败不能把失败重新解释为“送达未知”。
-    let receipt =
-      current.receiptState === "failed" ? { state: "failed", result: current.result } : await api(`/api/receipts/${current.id}`);
+    let receipt = current.receiptState === "failed" ? { state: "failed", result: current.result } : await api(`/api/receipts/${current.id}`);
     if (!stillCurrent()) return;
     receipt = { ...receipt, state: receiptResultState(receipt) };
     if (typeof current.agySending === "boolean") current.agySending = receipt.state === "pending";
@@ -548,11 +520,7 @@ async function checkOriginalReceipt(current) {
           const state = await checkQueuedMessageEdit(current.payload.threadId, current.payload.editId);
           if (stillCurrent() && state?.operationPending) retry(2000);
         } else notice("队列编辑结果尚未确认，请更新远程服务后核对；不会重复保存或恢复消息。", true);
-      } else if (
-        queueAction ||
-        current.action === "withdrawScheduledMessage" ||
-        (current.action === "create" && typeof current.agySending === "boolean")
-      )
+      } else if (queueAction || current.action === "withdrawScheduledMessage" || (current.action === "create" && typeof current.agySending === "boolean"))
         retry(5000);
       updateComposer();
       return;
@@ -806,10 +774,7 @@ async function checkOriginalReceipt(current) {
       if (queueAction) {
         // 旧引导可能根本未派发；不能凭 404 判断成功，只在原生历史确认已接收且队列已移除后结束等待。
         // 仅 steerQueued 可按原生历史确认引导落地，pauseQueued/resumeQueued/removeQueued 不得误判为引导成功。
-        if (
-          current.action === "steerQueued" &&
-          (claudeThreadId(current.payload.threadId) || antigravityThreadId(current.payload.threadId))
-        ) {
+        if (current.action === "steerQueued" && (claudeThreadId(current.payload.threadId) || antigravityThreadId(current.payload.threadId))) {
           const queue = await api("/api/read/queue", { threadId: current.payload.threadId }).catch(() => null);
           if (!stillCurrent()) return;
           if (
@@ -823,9 +788,7 @@ async function checkOriginalReceipt(current) {
               history?.threadId === current.payload.threadId &&
               Array.isArray(history.data) &&
               history.data.some(turn =>
-                turn.items?.some(
-                  item => item.type === "userMessage" && item.clientId === current.payload.messageId && !item.remotePendingInput,
-                ),
+                turn.items?.some(item => item.type === "userMessage" && item.clientId === current.payload.messageId && !item.remotePendingInput),
               );
             if (received) {
               savePending(null, current);
@@ -834,8 +797,7 @@ async function checkOriginalReceipt(current) {
                 threadId: current.payload.threadId,
                 messageId: current.payload.messageId,
               });
-              if (pendingSteer?.threadId === current.payload.threadId && pendingSteer.messageId === current.payload.messageId)
-                setPendingSteer(null);
+              if (pendingSteer?.threadId === current.payload.threadId && pendingSteer.messageId === current.payload.messageId) setPendingSteer(null);
               await dispatchReceiptEvent(current.payload.threadId, {
                 kind: "steer_404_confirmed",
                 action: current.action,

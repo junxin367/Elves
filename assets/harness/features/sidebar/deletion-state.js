@@ -45,10 +45,7 @@ export function setThreadDeletion(key, record, required = false) {
   else threadDeletions.delete(key);
   if (!record || record.state !== "pending") clearThreadDeletionPoll(key);
   try {
-    sessionStorage.setItem(
-      threadDeletionStorageKey,
-      JSON.stringify([...threadDeletions.values()].filter(value => value.state !== "confirming")),
-    );
+    sessionStorage.setItem(threadDeletionStorageKey, JSON.stringify([...threadDeletions.values()].filter(value => value.state !== "confirming")));
   } catch {
     if (required) {
       if (previous) threadDeletions.set(key, previous);

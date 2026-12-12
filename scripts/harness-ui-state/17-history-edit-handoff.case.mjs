@@ -525,9 +525,7 @@ async function createEditHandoffHarness({
 
   const isMapLike = v => Boolean(v && typeof v.get === "function" && typeof v.set === "function" && typeof v.entries === "function");
   const isSetLike = v =>
-    Boolean(
-      v && typeof v.add === "function" && typeof v.has === "function" && typeof v.values === "function" && typeof v.set !== "function",
-    );
+    Boolean(v && typeof v.add === "function" && typeof v.has === "function" && typeof v.values === "function" && typeof v.set !== "function");
 
   let lifecycle = sessionModelMod.createSessionLifecycleState();
   if (historyInitialized !== false) {
@@ -907,18 +905,7 @@ async function createEditHandoffHarness({
       if (syncLive) dataController.mirrorThreadMetaToLiveStore?.({ broadcast });
       return true;
     },
-    setHistoryState({
-      initialized,
-      checking,
-      error,
-      cursor,
-      loading,
-      loadingOlder,
-      loadingTurnId,
-      loadingVersion,
-      autoFailed,
-      latestReadFailed,
-    } = {}) {
+    setHistoryState({ initialized, checking, error, cursor, loading, loadingOlder, loadingTurnId, loadingVersion, autoFailed, latestReadFailed } = {}) {
       if (initialized === true) lifecycle = { ...lifecycle, historyFetch: { ...lifecycle.historyFetch, initialized: true } };
       else if (initialized === false) lifecycle = { ...lifecycle, historyFetch: { ...lifecycle.historyFetch, initialized: false } };
       if (checking === true) lifecycle = { ...lifecycle, freshness: "stale" };
@@ -1783,9 +1770,7 @@ test("历史消息编辑原位切换（Antigravity）：早到 item/updated 同�
   assert.equal(afterItemUpdated.turns[1].items[0].text, "编辑后的新问题");
   // 验证全程任何一帧从未出现“新气泡 + 旧编辑框并存”的双渲染
   const doubleRenderFrames = h.renderSnapshots.filter(
-    snap =>
-      snap.turns.some(t => t.items.some(i => i.editing)) &&
-      snap.turns.some(t => t.id === "agy-t3" && t.items.some(i => i.type === "userMessage")),
+    snap => snap.turns.some(t => t.items.some(i => i.editing)) && snap.turns.some(t => t.id === "agy-t3" && t.items.some(i => i.type === "userMessage")),
   );
   assert.equal(doubleRenderFrames.length, 0, "任何渲染帧均不得同时出现新消息气泡与旧编辑框");
 
@@ -1911,9 +1896,7 @@ test("历史消息编辑原位切换（Codex）：编辑较早轮次时 HTTP 先
   assert.equal(context.turns.has("t4"), false);
   assert.equal(context.turns.has("t5"), false);
   assert.equal(context.turns.has("t6"), false);
-  const confirmedDisplaySnap = h.renderSnapshots.find(snap =>
-    snap.turns.some(t => t.id === "t4-new" && t.items.some(i => i.remoteConfirmedInput)),
-  );
+  const confirmedDisplaySnap = h.renderSnapshots.find(snap => snap.turns.some(t => t.id === "t4-new" && t.items.some(i => i.remoteConfirmedInput)));
   assert.ok(confirmedDisplaySnap, "HTTP 200 先于原生到达时须在同一帧以已确认投影展示新发送正文");
   const confirmedItem = confirmedDisplaySnap.turns.find(t => t.id === "t4-new").items[0];
   assert.equal(confirmedItem.text, "修改后的第4轮");
@@ -2760,11 +2743,7 @@ test("历史消息编辑第 1 轮审查回归：晚到回退回声、readHistory
     },
   });
   await hOrder.context.readHistoryPage(false, hOrder.context.selectionVersion);
-  assert.deepEqual(
-    [...hOrder.context.turns.keys()],
-    ["t2", "t3", "t4-new"],
-    "firstShared < 0 时新建进行中的 t4-new 必须留在历史末尾，不得倒排到第 2 轮之前",
-  );
+  assert.deepEqual([...hOrder.context.turns.keys()], ["t2", "t3", "t4-new"], "firstShared < 0 时新建进行中的 t4-new 必须留在历史末尾，不得倒排到第 2 轮之前");
   assert.equal(hOrder.getOlderCursor(), "cursor-before-t2", "仅有未落盘尾部新轮时同样必须刷新 olderCursor");
 
   // P1-4：Claude Frame 2 接替时同步置 followMessages=true、先 renderMessages 再 rememberTranscript，且 editingMessage===null 时仍按回执护住 Frame 1 并唤醒 Frame 2
@@ -2861,11 +2840,7 @@ test("历史消息编辑第 1 轮审查回归：晚到回退回声、readHistory
   assert.equal(hFollow.pane.state.followMessages, true, "Frame 2 接替必须恢复 followMessages=true");
   assert.deepEqual(eventsOrder, ["render", "remember:true"], "Frame 2 接替须先同步 renderMessages 再 rememberTranscript");
   assert.equal(wakeCount, 1, "Frame 2 到达须立即唤醒 resolvePending");
-  assert.equal(
-    hFollow.context.currentClaudeHistoryOrder().includes("f-t2"),
-    false,
-    "缺 params.turnIds 时同样须从 claudeHistoryOrder 剔除旧轮 f-t2",
-  );
+  assert.equal(hFollow.context.currentClaudeHistoryOrder().includes("f-t2"), false, "缺 params.turnIds 时同样须从 claudeHistoryOrder 剔除旧轮 f-t2");
 });
 
 test("历史消息编辑第 2 轮审查回归：在途分页中间帧早退、窗口外 cutIndex 清理、needsFullSelect 闭环与重连回声清理", async () => {
@@ -3198,11 +3173,7 @@ test("历史消息编辑第 3 轮审查回归：Codex 窗口外护住前序、Cl
     },
   });
   await hCodexPage.context.readHistoryPage(false, hCodexPage.context.selectionVersion);
-  assert.deepEqual(
-    [...hCodexPage.context.turns.keys()],
-    ["T1", "T2-new"],
-    "Codex cutIndex < 0 时必须保留本页合法前序轮 T1 并清理不在本页的残留旧轮 T9-stale",
-  );
+  assert.deepEqual([...hCodexPage.context.turns.keys()], ["T1", "T2-new"], "Codex cutIndex < 0 时必须保留本页合法前序轮 T1 并清理不在本页的残留旧轮 T9-stale");
   assert.ok(
     hCodexPage.pane.state.messageVersion >= (hCodexPage.pane.state.turnVersions.get("T9-stale") || 0),
     "删除旧轮写入 turnVersions 后必须同步推进 messageVersion 维持全局不变量",
@@ -3459,9 +3430,7 @@ test("历史消息编辑第 3 轮审查回归：Codex 窗口外护住前序、Cl
 
 test("消息队列同时展示图片与文件芯片及多附件计数，编辑取回通过权威回执补全缺失图片并保留视频暂存预览", async () => {
   const { attachmentsFromQueuedMessage, renderQueuedMessageAttachments } = await import("../../assets/harness/attachments.js");
-  const { hasRicherQueueAttachments, hasRicherQueueEditAttachments } = await import(
-    "../../assets/harness/features/conversation/session-model.js"
-  );
+  const { hasRicherQueueAttachments, hasRicherQueueEditAttachments } = await import("../../assets/harness/features/conversation/session-model.js");
 
   // 1) 构造轻量 DOM 环境验证 renderQueuedMessageAttachments 同时展示图片缩略图、+N 计数与文件名称芯片
   const prevDocument = globalThis.document;
@@ -3642,11 +3611,7 @@ test("消息队列同时展示图片与文件芯片及多附件计数，编辑�
   assert.equal(restoredDraft.attachments.length, 3, "取回普通草稿须同时还原图片、视频与文件附件");
   assert.equal(restoredDraft.attachments[0].kind, "staged-image", "服务端重暂存图片应还原为可直接预览和普通发送的 staged-image");
   assert.equal(restoredDraft.attachments[1].kind, "file");
-  assert.equal(
-    restoredDraft.attachments[1].staged.id,
-    "22222222-2222-4222-8222-222222222222",
-    "视频保留暂存槽位用于普通草稿封面预览与播放",
-  );
+  assert.equal(restoredDraft.attachments[1].staged.id, "22222222-2222-4222-8222-222222222222", "视频保留暂存槽位用于普通草稿封面预览与播放");
   assert.equal(restoredDraft.attachments[2].name, "doc.txt");
 });
 
@@ -3905,11 +3870,7 @@ test("UI-006 审查修复回归：NBSP/越界光标/DP最优性与性能/词界/
     { query: "open item", raw: "open item", hasTrailingSpace: false, start: 5001, end: 5011 },
     "超长正文尾部 O(1) 扫描窗口仍精确命中",
   );
-  assert.equal(
-    rules.readSlashQuery(promptOf(`${"x".repeat(5000)} /${"a".repeat(81)}`)),
-    null,
-    "超长正文尾部超过 80 字符的查询必须返回 null",
-  );
+  assert.equal(rules.readSlashQuery(promptOf(`${"x".repeat(5000)} /${"a".repeat(81)}`)), null, "超长正文尾部超过 80 字符的查询必须返回 null");
 
   // 2) DP 最优性与时间复杂度（scoreOrderedTokenPrefixMatch & scoreAcronymTokenMatch）
   assert.equal(rules.scoreSlashField("a-bx-x-b-c", "a b c"), 31790, "有序多词前缀 DP 必须选出全精确解 a,b,c 而非被错误剪枝截断为 a,bx,c");
@@ -3931,10 +3892,7 @@ test("UI-006 审查修复回归：NBSP/越界光标/DP最优性与性能/词界/
   assert.equal(rules.scoreSlashField("überTest", "b"), rules.scoreSlashField("uberTest", "b"), "非 ASCII 拉丁字母后不得误判为词首");
   assert.equal(rules.scoreSlashField("open-item", "-"), 0, "纯分隔符查询不得泛化命中中间连字符");
   assert.equal(rules.scoreSlashDescription("Create a README.md file.", "."), 0, "纯分隔符查询不得泛化命中描述句号");
-  assert.ok(
-    rules.scoreSlashField("open-item-view", "op it") > rules.scoreSlashField("foo-opit", "op it"),
-    "首词起连续多词前缀必须优先于非首词紧凑子串",
-  );
+  assert.ok(rules.scoreSlashField("open-item-view", "op it") > rules.scoreSlashField("foo-opit", "op it"), "首词起连续多词前缀必须优先于非首词紧凑子串");
   const farGapTarget = `open-${"mid-".repeat(85)}item`;
   assert.ok(rules.scoreSlashField(farGapTarget, "open item") >= 2000, "超多跳词名称命中必须保底 >= 2000 严高于描述兜底");
   assert.ok(rules.scoreSlashField(farGapTarget, "oi") >= 2000, "超多跳词缩写命中必须保底 >= 2000 严高于描述兜底");
@@ -4772,11 +4730,7 @@ test("Antigravity 首次 CLI 引导失败提示：桌面端提供一键打开终
   });
   resolveSlowLaunch = null;
   for (let i = 0; i < 6; i += 1) await Promise.resolve();
-  assert.deepEqual(
-    structuredClone(launchCalls),
-    [{ threadId: id }],
-    "点击打开终端按钮须仅传 threadId 调用 /api/workspace/open-agy-onboarding",
-  );
+  assert.deepEqual(structuredClone(launchCalls), [{ threadId: id }], "点击打开终端按钮须仅传 threadId 调用 /api/workspace/open-agy-onboarding");
   assert.match(edit.onboardingText.textContent, /已在终端启动 Antigravity CLI/, "启动成功后须更新引导提示文案");
   assert.equal(edit.send.disabled, false, "终端启动请求完成后恢复发送按钮可用");
 

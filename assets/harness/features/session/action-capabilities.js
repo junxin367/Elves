@@ -15,9 +15,7 @@ export function claudeCommandSupported(name, context = null) {
   if (!creating && thread?.capabilities?.queue !== true) return false;
   const contextKey = context?.instanceId ? (context.instanceId === "codex:local" ? "codex" : context.instanceId) : modelContextKey();
   const catalog = modelsScope === contextKey ? modelDefaults.nativeCapabilities : null;
-  return typeof catalog?.[name] === "boolean"
-    ? catalog[name]
-    : !creating && thread?.capabilities?.[name === "goal" ? "goalComposer" : name] === true;
+  return typeof catalog?.[name] === "boolean" ? catalog[name] : !creating && thread?.capabilities?.[name === "goal" ? "goalComposer" : name] === true;
 }
 // 新建会话三端均不可执行压缩，统一在 + 与 / 菜单稳定展示禁用态“压缩”（与“定时发送”一致）；
 // 仅在当前 Claude 实例目录已明确返回 compact === false 时隐藏，避免目录加载前后菜单跳动。
@@ -43,8 +41,7 @@ export function antigravityCommandSupported(name, context = null) {
   // 不读取同实例跨项目共享的 modelDefaults.nativeCapabilities，避免项目 A 的探测结果污染项目 B。
   // 临时侧边禁用原生目标模式，严禁经工作区 skillCatalogs 绕过隔离误判为支持 /goal。
   if (name === "goal" && !creating && thread?.id === threadId && thread?.ephemeral === true) return false;
-  if (!creating && thread?.id === threadId && typeof thread?.nativeCapabilities?.[name] === "boolean")
-    return thread.nativeCapabilities[name];
+  if (!creating && thread?.id === threadId && typeof thread?.nativeCapabilities?.[name] === "boolean") return thread.nativeCapabilities[name];
   const record = antigravitySkillCatalogRecord(context);
   if (typeof record?.nativeCapabilities?.[name] === "boolean") return record.nativeCapabilities[name];
   return !creating && thread?.id === threadId && thread?.capabilities?.[name === "goal" ? "goalComposer" : name] === true;
@@ -61,11 +58,7 @@ export function threadSentMessageEditAllowed(id = readMainSessionState().selecte
   // 与 Claude 一样由服务端 `capabilities.messageEdit`、`messageEditReady` 及 `editableMessage` 严格门控。
   if (antigravityThreadId(id) || claudeThreadId(id) || (current?.id === id && current.capabilities?.messageEditHistory === true))
     return (
-      current?.id === id &&
-      current.capabilities?.messageEdit === true &&
-      current.messageEditReady === true &&
-      !current.requests?.length &&
-      !threadReadOnly(id)
+      current?.id === id && current.capabilities?.messageEdit === true && current.messageEditReady === true && !current.requests?.length && !threadReadOnly(id)
     );
   return true;
 }

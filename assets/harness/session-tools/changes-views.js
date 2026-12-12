@@ -22,16 +22,7 @@ import {
 
 // 变更文件列表与详情视图渲染器：负责原位复用列表渲染、60ms 悬停预热与 500ms 触屏长按菜单手势，
 // 以及差异详情加载、骨架占位、文本/图片/元数据渲染与滚动锚点保活。
-export function createChangesViews({
-  getContext,
-  openImagePreview,
-  onFileContextMenu,
-  embedded = null,
-  navigationOwner,
-  store,
-  dom,
-  hooks,
-}) {
+export function createChangesViews({ getContext, openImagePreview, onFileContextMenu, embedded = null, navigationOwner, store, dom, hooks }) {
   const {
     changesStatus,
     fileSearch,
@@ -143,8 +134,7 @@ export function createChangesViews({
       for (const key of p.groups.keys()) applyFold(p, key);
       return;
     }
-    const scrollTop =
-      !restoreScroll && store.state.project === p && store.state.displayedProject === p ? fileList.scrollTop : p.ui.scrollTop;
+    const scrollTop = !restoreScroll && store.state.project === p && store.state.displayedProject === p ? fileList.scrollTop : p.ui.scrollTop;
     const focused = [...p.buttons].find(([, button]) => button === document.activeElement)?.[0];
     const anchor =
       !restoreScroll && store.state.project === p
@@ -159,11 +149,7 @@ export function createChangesViews({
     p.groups.clear();
     const source = p.list?.files || [];
     const visible = source.filter(
-      file =>
-        !query ||
-        `${displayedPath(file)} ${displayWorkspacePath(file.oldPath)} ${file.path} ${file.oldPath || ""}`
-          .toLocaleLowerCase()
-          .includes(query),
+      file => !query || `${displayedPath(file)} ${displayWorkspacePath(file.oldPath)} ${file.path} ${file.oldPath || ""}`.toLocaleLowerCase().includes(query),
     );
     const listChildren = [];
     if (source.length && !visible.length) listChildren.push(node("p", "session-tools-empty", "没有匹配的变更文件。"));
@@ -251,14 +237,7 @@ export function createChangesViews({
         const bodyChildren = [];
         for (const file of entries) {
           const fileKey = detailKey(file);
-          const fileSig = JSON.stringify([
-            label,
-            file.path,
-            file.oldPath || "",
-            file.status || "",
-            file.section || "",
-            file.repository || "",
-          ]);
+          const fileSig = JSON.stringify([label, file.path, file.oldPath || "", file.status || "", file.section || "", file.repository || ""]);
           let button = previousButtons.get(fileKey);
           // 单个文件变动触发 revision 更新时，按 fileKey 原位复用未变动文件按钮，消除其他文件上的 hover 高亮闪烁。
           if (!button) {
@@ -382,16 +361,14 @@ export function createChangesViews({
                   window.addEventListener(
                     "scroll",
                     () => {
-                      if (!current.opened || !button.isConnected || button.closest?.("[hidden]") || button.closest?.("[inert]"))
-                        cancelPress(false);
+                      if (!current.opened || !button.isConnected || button.closest?.("[hidden]") || button.closest?.("[inert]")) cancelPress(false);
                     },
                     { capture: true, signal: controller.signal },
                   );
                 }
               });
               button.addEventListener("pointermove", event => {
-                if (press && event.pointerId === press.pointerId && Math.hypot(event.clientX - press.x, event.clientY - press.y) > 10)
-                  cancelPress(false);
+                if (press && event.pointerId === press.pointerId && Math.hypot(event.clientX - press.x, event.clientY - press.y) > 10) cancelPress(false);
               });
               button.addEventListener("pointerup", event => {
                 if (!press || event.pointerId !== press.pointerId) return;
@@ -433,12 +410,7 @@ export function createChangesViews({
             copy.title = file.oldPath ? `${displayWorkspacePath(file.oldPath)} → ${displayedPath(file)}` : displayedPath(file);
             const badge = node("span", "session-tools-file-status", statusLabel(file.status));
             badge.setAttribute("data-status", file.status);
-            button.replaceChildren(
-              node("span", "session-tools-file-icon", "▤"),
-              copy,
-              badge,
-              node("span", "session-tools-file-chevron", "›"),
-            );
+            button.replaceChildren(node("span", "session-tools-file-icon", "▤"), copy, badge, node("span", "session-tools-file-chevron", "›"));
           }
           p.buttons.set(fileKey, button);
           bodyChildren.push(button);
@@ -490,9 +462,7 @@ export function createChangesViews({
   }
 
   function restoreDetailAnchor(anchor) {
-    const candidates = [...detail.querySelectorAll(".session-tools-diff-line")].filter(
-      row => row.querySelector("code")?.textContent === anchor.text,
-    );
+    const candidates = [...detail.querySelectorAll(".session-tools-diff-line")].filter(row => row.querySelector("code")?.textContent === anchor.text);
     candidates.sort(
       (a, b) =>
         Math.abs(Number(a.querySelector(".session-tools-line-number")?.textContent) - anchor.number) -
@@ -533,8 +503,7 @@ export function createChangesViews({
   function scrollDiffToLine(line) {
     if (!Number.isSafeInteger(line) || line <= 0) return;
     const row =
-      detail.querySelector(`.session-tools-diff-line[data-new-line="${line}"]`) ||
-      detail.querySelector(`.session-tools-diff-line[data-old-line="${line}"]`);
+      detail.querySelector(`.session-tools-diff-line[data-new-line="${line}"]`) || detail.querySelector(`.session-tools-diff-line[data-old-line="${line}"]`);
     if (!row) return;
     row.scrollIntoView?.({ block: "center", behavior: "smooth" });
     row.classList.remove("quote-locate-pulse");
@@ -662,9 +631,7 @@ export function createChangesViews({
         node(
           "p",
           "session-tools-hint",
-          value.exists === false
-            ? `${label}：文件不存在`
-            : `${label}：${value.mime || value.type || "二进制文件"} · ${byteSize(value.size)}`,
+          value.exists === false ? `${label}：文件不存在` : `${label}：${value.mime || value.type || "二进制文件"} · ${byteSize(value.size)}`,
         ),
       );
     }
@@ -694,11 +661,7 @@ export function createChangesViews({
       else if (result.kind === "image") renderImages(result, file, view);
       else {
         view.append(
-          node(
-            "p",
-            "session-tools-status",
-            result.message || (result.kind === "binary" ? "二进制文件，无法进行文本比较。" : "该文件类型暂不支持预览。"),
-          ),
+          node("p", "session-tools-status", result.message || (result.kind === "binary" ? "二进制文件，无法进行文本比较。" : "该文件类型暂不支持预览。")),
         );
         renderMetadata(result, view);
       }
@@ -780,11 +743,7 @@ export function createChangesViews({
         section: file.section,
         ...(file.repository != null ? { repository: file.repository } : {}),
       };
-      let result = await store.request(
-        "/api/workspace/change",
-        { ...payload, ...(cached ? { ifRevision: cached.response.revision } : {}) },
-        controller.signal,
-      );
+      let result = await store.request("/api/workspace/change", { ...payload, ...(cached ? { ifRevision: cached.response.revision } : {}) }, controller.signal);
       if (!current()) return;
       store.observeLive(result);
       if (validRoot(result?.root) && result.root !== p.list?.root) {

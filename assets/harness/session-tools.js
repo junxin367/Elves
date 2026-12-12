@@ -322,8 +322,7 @@ export function mountSessionTools(options) {
         mobileSubagents = null;
       }
     }
-    for (const context of contexts.values())
-      for (const record of context.tabs.values()) record.renderer.setConnection?.(value.connected !== false);
+    for (const context of contexts.values()) for (const record of context.tabs.values()) record.renderer.setConnection?.(value.connected !== false);
     const active = currentContext.tabs.get(currentContext.active);
     if (active && ["launcher", "records", "task", "subagents"].includes(active.item.kind)) active.renderer.updateContext?.();
     mobileTasks?.updateContext();
@@ -345,9 +344,7 @@ export function mountSessionTools(options) {
     if (!["files", "changes"].includes(name)) return;
     updateContext();
     const crossProjectId =
-      typeof projectId === "string" &&
-      projectId &&
-      (currentContext?.value?.threadId || projectId !== (currentContext?.value?.projectId || ""))
+      typeof projectId === "string" && projectId && (currentContext?.value?.threadId || projectId !== (currentContext?.value?.projectId || ""))
         ? projectId
         : "";
     if (desktop()) {
@@ -511,9 +508,7 @@ export function mountSessionTools(options) {
       ...(Number.isSafeInteger(line) && line > 0 ? { line } : {}),
     };
     const crossProjectId =
-      typeof projectId === "string" &&
-      projectId &&
-      (currentContext?.value?.threadId || projectId !== (currentContext?.value?.projectId || ""))
+      typeof projectId === "string" && projectId && (currentContext?.value?.threadId || projectId !== (currentContext?.value?.projectId || ""))
         ? projectId
         : "";
     if (desktop()) {
@@ -699,9 +694,7 @@ export function mountSessionTools(options) {
     openTaskRecords: () => taskPageFor({ kind: "records" }),
     hasMobileOverlay: hasActiveMobileOverlay,
     hasSuspendedMobileSubagents: (parentThreadId = null) =>
-      !disposed &&
-      !desktop() &&
-      Boolean(mobileSubagents?.isSuspended?.() && (!parentThreadId || mobileSubagents.parentThreadId === parentThreadId)),
+      !disposed && !desktop() && Boolean(mobileSubagents?.isSuspended?.() && (!parentThreadId || mobileSubagents.parentThreadId === parentThreadId)),
     hideMobileOverlays() {
       if (disposed) return;
       ++mobileOpenChangeEpoch;
@@ -752,10 +745,7 @@ export function mountSessionTools(options) {
       // 关闭回执可能在用户切换主会话后到达，只释放原所属主会话的标签，不能借用当前上下文。
       // 原生确认关闭传 null，按会话 ID 清理当前授权下所有保留标签，不依赖菜单是否已登记父关联。
       for (const context of contexts.values())
-        if (
-          (parentThreadId === null || context.value.threadId === parentThreadId) &&
-          authorizationIdentity(context.value) === authorizationKey
-        )
+        if ((parentThreadId === null || context.value.threadId === parentThreadId) && authorizationIdentity(context.value) === authorizationKey)
           readerTabs.closeTab(tabKey({ kind, threadId }), parentThreadId !== null && context === currentContext, context);
     },
     removeThreadContext(threadId) {
@@ -801,8 +791,7 @@ export function mountSessionTools(options) {
       }
       for (const record of closed) record.item.onClose?.();
     },
-    close: () =>
-      desktop() ? readerTabs.hidePanel() : mobileSubagents ? mobileSubagents.back() : mobileTasks ? mobileTasks.back() : mobile?.close(),
+    close: () => (desktop() ? readerTabs.hidePanel() : mobileSubagents ? mobileSubagents.back() : mobileTasks ? mobileTasks.back() : mobile?.close()),
     dispose(disposeOptions = undefined) {
       if (disposed) return;
       readerLayout.finishReaderMotion({ completeExit: false });

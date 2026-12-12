@@ -554,9 +554,7 @@ async function createPopupHarness() {
     },
   };
   activeHarnesses.add(handle);
-  const [popupMod, listMod] = await runInTabEnv(env, () =>
-    Promise.all([loader.importModule("ui/popup.js"), loader.importModule("features/sidebar/list.js")]),
-  );
+  const [popupMod, listMod] = await runInTabEnv(env, () => Promise.all([loader.importModule("ui/popup.js"), loader.importModule("features/sidebar/list.js")]));
   document._wrapEvent = fn => runInTabEnv(env, fn);
   const context = {
     recentPriorityMenuOptions: (...args) => runInTabEnv(env, () => listMod.recentPriorityMenuOptions(...args)),
@@ -1007,9 +1005,7 @@ async function createPrioritySidebarHarness({
     if (!opt) return null;
     const reasonPrefix = "移出分组：";
     const disabledReason =
-      typeof opt.accessibleLabel === "string" && opt.accessibleLabel.startsWith(reasonPrefix)
-        ? opt.accessibleLabel.slice(reasonPrefix.length)
-        : undefined;
+      typeof opt.accessibleLabel === "string" && opt.accessibleLabel.startsWith(reasonPrefix) ? opt.accessibleLabel.slice(reasonPrefix.length) : undefined;
     return { ...opt, ...(disabledReason ? { disabledReason } : {}) };
   };
   const threadById = id => stateMod.getSidebar().recent.find(t => t.id === id);
@@ -1191,11 +1187,7 @@ test("需求原例与核心防挤压规则：第 3 项未读变执行中不挤�
   t2.hasUnreadTurn = false;
   t2.priority = { attentionState: "idle", active: false };
   h.context.renderSidebar();
-  assert.deepEqual(
-    h.priorityIdsRendered(),
-    ["t2", "t3", "t4", "t6", "t1", "t5"],
-    "非当前会话刚变为已读空闲时须保留 3 秒防抖宽限期，避免瞬时毛刺跳位",
-  );
+  assert.deepEqual(h.priorityIdsRendered(), ["t2", "t3", "t4", "t6", "t1", "t5"], "非当前会话刚变为已读空闲时须保留 3 秒防抖宽限期，避免瞬时毛刺跳位");
   h.advanceTime(2_999);
   assert.deepEqual(h.priorityIdsRendered(), ["t2", "t3", "t4", "t6", "t1", "t5"]);
   h.advanceTime(1);
@@ -1558,11 +1550,7 @@ test("第 1 轮审查回归（P0）：冷启动 sidebarSnapshot 剥离状态后�
   };
   cold.context.sidebar = cold.context.mergeIncompleteSidebar(cold.context.sidebar, partialFresh);
   cold.context.renderSidebar();
-  assert.deepEqual(
-    cold.priorityIdsRendered(),
-    ["t1", "t2", "t3"],
-    "mergeIncompleteSidebar 保留的未核验旧条目不得被判为已消除从而让 t3 插队",
-  );
+  assert.deepEqual(cold.priorityIdsRendered(), ["t1", "t2", "t3"], "mergeIncompleteSidebar 保留的未核验旧条目不得被判为已消除从而让 t3 插队");
 
   // 完整首读到达（t1 未读、t2 未读、t3 执行中）-> 依然严格保持 ["t1", "t2", "t3"]
   cold.context.sidebar = {
@@ -1942,11 +1930,7 @@ test("第 3 轮审查回归（P1/P2）：隐私模式 localStorage getter 抛错
   qh.threadById("t1").status = { type: "active" };
   qh.threadById("t1").priority = { attentionState: "active", active: true };
   qh.context.renderSidebar();
-  assert.deepEqual(
-    qh.priorityIdsRendered(),
-    ["t1", "t5", "t3", "t4", "t6", "t2"],
-    "配额满后连续渲染必须基于内存最新序继续演进，不得回滚到陈旧磁盘快照",
-  );
+  assert.deepEqual(qh.priorityIdsRendered(), ["t1", "t5", "t3", "t4", "t6", "t2"], "配额满后连续渲染必须基于内存最新序继续演进，不得回滚到陈旧磁盘快照");
   // 若外部标签页确实把磁盘改写成新值，本页仍能感知变化
   const storageKey = [...quotaData.keys()][0];
   quotaData.set(
@@ -2075,11 +2059,7 @@ test("第 3 轮审查回归（P1/P2）：隐私模式 localStorage getter 抛错
   pg.context.renderSidebar(); // 本页权威刷新（此时 t1 持有实时审批请求）
   pg.emitWindowEvent("pointercancel", { target: row2, pointerId: 2 });
   await new Promise(resolve => setTimeout(resolve, 25));
-  assert.deepEqual(
-    pg.priorityIdsRendered(),
-    ["t1", "t6", "t4", "t3", "t2", "t5"],
-    "混合了本页权威刷新后，松手补绘应正常把重激活的 t1 排入待处理层最前面",
-  );
+  assert.deepEqual(pg.priorityIdsRendered(), ["t1", "t6", "t4", "t3", "t2", "t5"], "混合了本页权威刷新后，松手补绘应正常把重激活的 t1 排入待处理层最前面");
   assert.equal(pgWrites, writesBeforeMixed + 1, "混合本页权威刷新后松手应落盘最新权威状态");
 });
 
@@ -2227,11 +2207,7 @@ test("排队消息处理保位：三端活跃队列 hasActiveQueue + 实时同�
   h.threadById("t2").priority = { attentionState: "idle", active: false };
   h.context.renderSidebar();
   h.advanceTime(30_000);
-  assert.deepEqual(
-    h.priorityIdsRendered(),
-    ["t2", "t3", "t4", "t6", "t1", "t5"],
-    "存在未暂停待自动派发排队消息时，两轮切换间隙绝不沉降跳位",
-  );
+  assert.deepEqual(h.priorityIdsRendered(), ["t2", "t3", "t4", "t6", "t1", "t5"], "存在未暂停待自动派发排队消息时，两轮切换间隙绝不沉降跳位");
 
   // 3) 排队消息刚出队（queuedMessages 变空）-> 1500ms 后下一轮 turn/started 到达 -> 3 秒防抖完全吸收空窗，全程原位不动
   assert.equal(h.context.applySidebarThreadQueue("t2", { queuedMessages: [], queuePaused: false }), true);
@@ -2629,11 +2605,7 @@ test("三端统一 5 秒防重复刷新抑制与到期补拉（含 Codex readSta
       const slowReadPromise = userContentMod.markVisibleThreadRead("codex-1", { opened: true });
       eventsMod.receive({ method: "turn/started", params: { threadId: "codex-1", turn: { id: "turn-new" } } });
       assert.equal(sidebarReadRefreshSuppressions.has("codex-1"), false);
-      assert.equal(
-        sidebarReadRefreshSuppressions._tokens?.has("codex-1"),
-        false,
-        "turn/started 必须同时清除 _tokens，防止在途 markRead 回执误写回待补拉集合",
-      );
+      assert.equal(sidebarReadRefreshSuppressions._tokens?.has("codex-1"), false, "turn/started 必须同时清除 _tokens，防止在途 markRead 回执误写回待补拉集合");
       resolveSlowRead({ ok: true });
       await slowReadPromise;
       assert.equal(

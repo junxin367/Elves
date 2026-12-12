@@ -6,7 +6,7 @@
 
 | 范围 | 工具 | 配置与检查方式 |
 | --- | --- | --- |
-| `assets/harness/**/*.js`（排除 `vendor/`、`management/`）、`scripts/**/*.{js,mjs}` | Biome（仅格式化，关闭 lint 与 assist） | 根目录 `biome.json`（行宽 140、2 空格、双引号、分号、LF、尾逗号 `all`、箭头函数单参 `asNeeded`） |
+| `assets/harness/**/*.js`（排除 `vendor/`、`management/`）、`scripts/**/*.{js,mjs}` | Biome（仅格式化，关闭 lint 与 assist） | 根目录 `biome.json`（行宽 160、`expand: "auto"`、2 空格、双引号、分号、LF、尾逗号 `all`、箭头函数单参 `asNeeded`） |
 | 全部 Workspace Rust crate | `rustfmt`（`cargo fmt`） | Rust 默认规则（edition 2024） |
 | 提交前拦截 | Lefthook | 根目录 `lefthook.yml` |
 | 编辑器基础约定 | EditorConfig | 根目录 `.editorconfig` |

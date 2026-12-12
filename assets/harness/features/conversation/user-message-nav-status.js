@@ -23,8 +23,7 @@ export function formatNavJumpFailureMessage(result, fallback = "目标消息已�
   }
   const directMsg = typeof result?.message === "string" ? result.message.trim() : "";
   if (directMsg && !INTERNAL_REASON_CODE_RE.test(directMsg)) return directMsg;
-  const errMsg =
-    typeof result?.error?.message === "string" ? result.error.message.trim() : typeof result?.error === "string" ? result.error.trim() : "";
+  const errMsg = typeof result?.error?.message === "string" ? result.error.message.trim() : typeof result?.error === "string" ? result.error.trim() : "";
   if (errMsg && !INTERNAL_REASON_CODE_RE.test(errMsg)) return errMsg;
   const reason = typeof result?.reason === "string" ? result.reason.trim() : "";
   if (reason && Object.prototype.hasOwnProperty.call(NAV_JUMP_FAILURE_REASON_MESSAGES, reason)) {

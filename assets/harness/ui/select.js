@@ -60,8 +60,7 @@ export function createSelectComponent({ element, icon, button, togglePopup, open
       const custom = node.selectCustomOption?.(value);
       if (custom?.value === value && !custom.disabled) node.selectOptions.push(custom);
     }
-    if (node.disabled || node.value === value || !node.selectOptions.some(option => option.value === value && !option.disabled))
-      return false;
+    if (node.disabled || node.value === value || !node.selectOptions.some(option => option.value === value && !option.disabled)) return false;
     setSelectValue(node, value);
     node.dispatchEvent(new Event("change", { bubbles: true }));
     return true;

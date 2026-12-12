@@ -34,14 +34,7 @@ export function installComposerTooltips() {
       bottom = top + (view?.height || window.innerHeight);
     // 用户要求（2026-12-10）：Token 统计弹窗已去除悬停气泡逻辑，不因会话生成自动滚动、页面其他区域滚动、
     // 视口变化或切窗失焦自行关闭；仅入口自身隐藏/不可见或移出可见区域时收起，否则跟随入口原位重定位。
-    if (
-      anchor.width <= 0 ||
-      anchor.height <= 0 ||
-      anchor.top >= bottom ||
-      anchor.bottom <= top ||
-      anchor.left >= right ||
-      anchor.left + anchor.width <= left
-    )
+    if (anchor.width <= 0 || anchor.height <= 0 || anchor.top >= bottom || anchor.bottom <= top || anchor.left >= right || anchor.left + anchor.width <= left)
       close();
     else position();
     return true;
@@ -88,10 +81,7 @@ export function installComposerTooltips() {
     // 用户要求 Token 统计弹窗仅点击/键盘触发，始终从底部统计文字左侧向右展开，主会话、手机与侧边一致。
     // 取第一组文字的位置，包含普通统计的 2px / 侧边统计的 14px 内边距；不以容器中心或鼠标点定位。
     const metricsLeft = metrics
-      ? Math.max(
-          left + 8,
-          Math.min(trigger.querySelector(".composer-metric-group")?.getBoundingClientRect().left ?? anchor.left, left + width - 8),
-        )
+      ? Math.max(left + 8, Math.min(trigger.querySelector(".composer-metric-group")?.getBoundingClientRect().left ?? anchor.left, left + width - 8))
       : null;
     if (pending.content || metrics) {
       // 从对齐位置到可视区域右边缘保留 8px；窄屏缩窄卡片，避免重新居中或向左移动而破坏对齐。
@@ -167,9 +157,7 @@ export function installComposerTooltips() {
       // Token 统计仅点击打开，关闭时不向 DOM 回写 title，防止后续悬停弹出浏览器原生提示。
       if (!isMetrics(trigger) && !trigger.hasAttribute("title")) trigger.setAttribute("title", title);
       if (pinned) trigger.setAttribute("aria-expanded", "false");
-      const descriptions = (trigger.getAttribute("aria-describedby") || "")
-        .split(/\s+/)
-        .filter(id => id && id !== "composer-hover-tooltip");
+      const descriptions = (trigger.getAttribute("aria-describedby") || "").split(/\s+/).filter(id => id && id !== "composer-hover-tooltip");
       if (descriptions.length) trigger.setAttribute("aria-describedby", descriptions.join(" "));
       else trigger.removeAttribute("aria-describedby");
     }
@@ -283,24 +271,17 @@ export function installComposerTooltips() {
     const trigger = target(event);
     if (trigger) {
       schedule(trigger, sideTooltipPoint(event, trigger));
-    } else if (
-      pending &&
-      !pending.pinned &&
-      !pending.trigger.contains(event.target) &&
-      !(pending.content && node?.contains(event.target))
-    ) {
+    } else if (pending && !pending.pinned && !pending.trigger.contains(event.target) && !(pending.content && node?.contains(event.target))) {
       // Chromium 中 disabled 按钮会抑制 pointerout；鼠标移到非触发器元素时主动关闭残留气泡。
       close();
     }
   });
   document.addEventListener("pointermove", event => {
     // 300ms 等待期间采用最后的悬停点；弹出后保留位置，避免小幅移动造成气泡抖动。
-    if (pending?.point && !node && pending.trigger.contains(event.target))
-      pending.point = sideTooltipPoint(event, pending.trigger) ?? pending.point;
+    if (pending?.point && !node && pending.trigger.contains(event.target)) pending.point = sideTooltipPoint(event, pending.trigger) ?? pending.point;
     // 按钮悬停期间变为 disabled 后指针移出矩形区域（即使移到禁用兄弟或空白处）也须及时关闭气泡。
     if (pending && !pending.pinned && pending.trigger.disabled && event.pointerType === "mouse") {
-      const insideRect = rect =>
-        rect && event.clientX >= rect.left && event.clientX <= rect.right && event.clientY >= rect.top && event.clientY <= rect.bottom;
+      const insideRect = rect => rect && event.clientX >= rect.left && event.clientX <= rect.right && event.clientY >= rect.top && event.clientY <= rect.bottom;
       const inTrigger = insideRect(pending.trigger.getBoundingClientRect());
       const inNode = pending.content && node ? insideRect(node.getBoundingClientRect()) : false;
       if (!inTrigger && !inNode) close();
@@ -382,10 +363,7 @@ export function installComposerTooltips() {
         const scroller = event.target;
         if (
           scroller &&
-          (scroller === document ||
-            scroller === document.documentElement ||
-            scroller === document.body ||
-            scroller.contains?.(pending.trigger))
+          (scroller === document || scroller === document.documentElement || scroller === document.body || scroller.contains?.(pending.trigger))
         ) {
           repositionMetricsTooltip();
         }

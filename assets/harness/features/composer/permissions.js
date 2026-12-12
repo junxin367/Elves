@@ -89,10 +89,7 @@ export function updateComposerPermissions() {
   if (!control) return;
   const display = currentThreadDisplay();
   // 用户要求侧边继承创建时的主会话权限且不显示权限按钮；加载中也按关联视图隐藏，避免短暂闪出入口。
-  if (
-    !readMainSessionState().creating &&
-    (relatedSessionView?.kind === "side" || display?.viewKind === "side" || display?.serviceSide === true)
-  ) {
+  if (!readMainSessionState().creating && (relatedSessionView?.kind === "side" || display?.viewKind === "side" || display?.serviceSide === true)) {
     control.hidden = true;
     control.disabled = true;
     control.dataset.saving = "false";
@@ -106,23 +103,14 @@ export function updateComposerPermissions() {
   const nativeDefaultsEnabled = codex && readMainSessionState().creating && session?.capabilities?.codexSessionDefaults === true;
   if (nativeDefaultsEnabled) syncCodexCreationDefaults();
   const rawDraftChoice = readMainSessionState().creating ? draftPermissionChoices.get(draftKey()) : undefined;
-  const rawDraftBackend =
-    readMainSessionState().creating && typeof draftPermissionBackends !== "undefined" ? draftPermissionBackends.get(draftKey()) : "";
+  const rawDraftBackend = readMainSessionState().creating && typeof draftPermissionBackends !== "undefined" ? draftPermissionBackends.get(draftKey()) : "";
   const draftChoice =
-    typeof rawDraftChoice === "string" &&
-    (!rawDraftBackend || rawDraftBackend === activeBackend()) &&
-    permissionModeKnown(activeBackend(), rawDraftChoice)
+    typeof rawDraftChoice === "string" && (!rawDraftBackend || rawDraftBackend === activeBackend()) && permissionModeKnown(activeBackend(), rawDraftChoice)
       ? rawDraftChoice
       : undefined;
   const choice = readMainSessionState().creating
     ? (draftChoice ??
-      (nativeDefaultsEnabled
-        ? newCodexPermissionMode()
-        : antigravity
-          ? newAntigravityPermissionMode()
-          : !codex
-            ? newClaudePermissionMode()
-            : undefined))
+      (nativeDefaultsEnabled ? newCodexPermissionMode() : antigravity ? newAntigravityPermissionMode() : !codex ? newClaudePermissionMode() : undefined))
     : saved?.scope === privateInputScope(session)
       ? saved.mode
       : display?.permissionMode;
@@ -176,9 +164,7 @@ export function updateComposerPermissions() {
     : antigravity
       ? options.find(option => option.value === effectiveMode)?.value || "default"
       : options.find(
-          option =>
-            option.value === effectiveMode ||
-            (["default", "manual"].includes(effectiveMode) && ["default", "manual"].includes(option.value)),
+          option => option.value === effectiveMode || (["default", "manual"].includes(effectiveMode) && ["default", "manual"].includes(option.value)),
         )?.value || "";
   const signature = JSON.stringify([activeBackend(), displayMode, options]);
   if (control.dataset.permissionSignature !== signature) {
@@ -205,18 +191,14 @@ export function updateComposerPermissions() {
     threadDeletionLocked() ||
     saving ||
     (!readMainSessionState().creating && !readMainSessionState().selectedId);
-  const label =
-    nativeDefaultsEnabled && !mode
-      ? "权限"
-      : permissionLabel(activeBackend(), codex ? choice : effectiveMode, readMainSessionState().creating);
+  const label = nativeDefaultsEnabled && !mode ? "权限" : permissionLabel(activeBackend(), codex ? choice : effectiveMode, readMainSessionState().creating);
   // 用户要求切换不能影响正常会话：选中值与 CLI 实际权限分别展示，待生效不冒充已切换，也不锁住发送。
   const permissionRecord = display?.nativeSettings?.changes?.permissionMode;
   const permissionChange = permissionRecord?.requested === mode ? permissionRecord : null;
   const nativePermission = display?.nativeSettings?.permissionMode;
   const desiredPermission = mode === "configured" ? catalog?.defaultMode : effectiveMode;
   const samePermission =
-    nativePermission === desiredPermission ||
-    (["default", "manual"].includes(nativePermission) && ["default", "manual"].includes(desiredPermission));
+    nativePermission === desiredPermission || (["default", "manual"].includes(nativePermission) && ["default", "manual"].includes(desiredPermission));
   // 用户要求未主动切换时不显示待生效；只有对应切换仍在等待且原生值尚未达到目标才说明。
   const permissionPending = isClaude() && !readMainSessionState().creating && permissionChange?.state === "pending" && !samePermission;
   const selectedLabel = permissionLabel(activeBackend(), mode || effectiveMode, readMainSessionState().creating);
@@ -290,8 +272,7 @@ export async function changeComposerPermissions() {
           : "已保存，仅本会话的后续新轮次使用所选权限。",
     );
   } catch (error) {
-    if (scope === privateInputScope(session) && (!error.pendingFeedback || operationErrorState(error) === "failed"))
-      receiptNotice(owner, error.message, true);
+    if (scope === privateInputScope(session) && (!error.pendingFeedback || operationErrorState(error) === "failed")) receiptNotice(owner, error.message, true);
   } finally {
     if (permissionWrites.get(id) === writing) permissionWrites.delete(id);
     finishPermissionWrite(saved);

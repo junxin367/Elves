@@ -63,9 +63,7 @@ export function mountRemoteSettings(dialog, { cache = null, loadInstances = load
             environment.id === value.environmentId &&
             environment.user === value.user &&
             !environment.error &&
-            (value.id === "codex:local"
-              ? !environment.executables || !!environment.executables.codex
-              : !!environment.executables?.[value.backend]),
+            (value.id === "codex:local" ? !environment.executables || !!environment.executables.codex : !!environment.executables?.[value.backend]),
         ),
     );
   const update = () => {
@@ -111,8 +109,7 @@ export function mountRemoteSettings(dialog, { cache = null, loadInstances = load
         disabled: true,
       });
     }
-    const keepOld =
-      Boolean(old) && (instanceAvailable(old) || current?.instanceId === old || instructionDrafts.has(keyFor({ instanceId: old })));
+    const keepOld = Boolean(old) && (instanceAvailable(old) || current?.instanceId === old || instructionDrafts.has(keyFor({ instanceId: old })));
     const preferred = preferredInstance();
     const fallback = options.find(option => !option.disabled)?.value || "";
     setSelectOptions(instance, options, (keepOld ? old : "") || (preferred && instanceAvailable(preferred) ? preferred : "") || fallback);
@@ -152,8 +149,7 @@ export function mountRemoteSettings(dialog, { cache = null, loadInstances = load
     if (force && alive() && instanceAvailable(instance.value)) await read({ force: true });
   }
   function receive(result, value, key, discard = false) {
-    if (typeof result.content !== "string" || typeof result.revision !== "string" || typeof result.path !== "string")
-      throw new Error("指令文件返回格式无效。");
+    if (typeof result.content !== "string" || typeof result.revision !== "string" || typeof result.path !== "string") throw new Error("指令文件返回格式无效。");
     const content = normalizeInstructionText(result.content);
     current = {
       ...value,
@@ -366,17 +362,7 @@ export function mountRemoteSettings(dialog, { cache = null, loadInstances = load
     },
   };
 }
-export function mountClaudeRecapSettings({
-  page,
-  element,
-  selectControl,
-  setSelectOptions,
-  api,
-  getInstances,
-  loadInstances,
-  readOnly,
-  authorizationScope,
-}) {
+export function mountClaudeRecapSettings({ page, element, selectControl, setSelectOptions, api, getInstances, loadInstances, readOnly, authorizationScope }) {
   const scope = authorizationScope();
   let disposed = false,
     generation = 0,
@@ -464,9 +450,7 @@ export function mountClaudeRecapSettings({
           disabled: true,
         });
       }
-      selected = choices.some(option => option.value === preferred)
-        ? preferred
-        : choices.find(option => !option.disabled)?.value || choices[0]?.value || "";
+      selected = choices.some(option => option.value === preferred) ? preferred : choices.find(option => !option.disabled)?.value || choices[0]?.value || "";
       setSelectOptions(instances, choices, selected);
       if (!selected || choices.find(option => option.value === selected)?.disabled) {
         status.textContent = selected ? "所选 Claude 实例暂不可用，请重新检测会话实例。" : "尚未检测到 Claude 会话实例。";

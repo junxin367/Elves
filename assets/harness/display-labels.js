@@ -90,12 +90,7 @@ export function formatReasoningEffortLabel(value, options) {
  * @returns {ReasoningEffortOption[]}
  */
 export function buildReasoningEffortOptions(supported, options) {
-  const {
-    exclude = [],
-    allowUltra = true,
-    emptyOption = null,
-    labels = effortLabels,
-  } = options && typeof options === "object" ? options : {};
+  const { exclude = [], allowUltra = true, emptyOption = null, labels = effortLabels } = options && typeof options === "object" ? options : {};
 
   /** @type {Set<string>} */
   const excluded = new Set();

@@ -43,16 +43,7 @@ function parseDurationMs(durationMs) {
   return DEFAULT_MOTION_ENTER_MS;
 }
 
-function computeContentLayout({
-  hostWidth,
-  viewportWidth,
-  sidebarOpen,
-  readerOpen,
-  sidebarWidth,
-  readerWidth,
-  maxContentWidth,
-  minEdgePadding,
-}) {
+function computeContentLayout({ hostWidth, viewportWidth, sidebarOpen, readerOpen, sidebarWidth, readerWidth, maxContentWidth, minEdgePadding }) {
   const sidebarW = sidebarOpen ? sidebarWidth : 0;
   const readerW = readerOpen ? readerWidth : 0;
   const mainCol = Math.max(0, hostWidth - sidebarW - readerW);

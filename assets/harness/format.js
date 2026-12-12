@@ -80,10 +80,7 @@ function sameLocalDay(left, right) {
  * @returns {number}
  */
 function localCalendarDayDiff(left, right) {
-  return (
-    (Date.UTC(left.getFullYear(), left.getMonth(), left.getDate()) - Date.UTC(right.getFullYear(), right.getMonth(), right.getDate())) /
-    MS_PER_DAY
-  );
+  return (Date.UTC(left.getFullYear(), left.getMonth(), left.getDate()) - Date.UTC(right.getFullYear(), right.getMonth(), right.getDate())) / MS_PER_DAY;
 }
 
 // 用户要求 Token 简写统一支持到 B 单位，使用 k / M / B 且至多保留 1 位小数去尾零；
@@ -253,10 +250,7 @@ function extractDateTimeParts(date, timeZone = "") {
  * @param {FormatDateTimeOptions} [options]
  * @returns {string}
  */
-export function formatDateTime(
-  value,
-  { includeSeconds = true, includeYear = true, timeZone = "", includeTimeZoneName = false, fallback = "" } = {},
-) {
+export function formatDateTime(value, { includeSeconds = true, includeYear = true, timeZone = "", includeTimeZoneName = false, fallback = "" } = {}) {
   const date = toValidDate(value);
   if (!date) return fallback;
   const parts = extractDateTimeParts(date, timeZone);

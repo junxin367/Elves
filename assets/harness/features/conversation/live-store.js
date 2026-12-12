@@ -92,8 +92,7 @@ export function cloneTurnShallow(turn) {
 
 export function cloneTurnsMap(source, filterFn = null) {
   const result = new Map();
-  const values =
-    source && typeof source.values === "function" && !Array.isArray(source) ? source.values() : Array.isArray(source) ? source : [];
+  const values = source && typeof source.values === "function" && !Array.isArray(source) ? source.values() : Array.isArray(source) ? source : [];
   for (const turn of values) {
     if (!turn || typeof turn.id !== "string") continue;
     if (filterFn && !filterFn(turn)) continue;
@@ -128,8 +127,7 @@ function reasoningPartsLen(parts) {
 // 用于检测同一 inProgress 条目流式文本继续增长但前端漏帧的场景。
 function itemVisibleContentLen(item) {
   if (!item || typeof item !== "object") return 0;
-  let total =
-    (typeof item.text === "string" ? item.text.length : 0) + (typeof item.aggregatedOutput === "string" ? item.aggregatedOutput.length : 0);
+  let total = (typeof item.text === "string" ? item.text.length : 0) + (typeof item.aggregatedOutput === "string" ? item.aggregatedOutput.length : 0);
   if (item.type === "reasoning") {
     total += reasoningPartsLen(item.summary);
     total += reasoningPartsLen(item.content);
@@ -239,12 +237,9 @@ export function getLiveThreadStore(scope, threadId, { touch = false } = {}) {
 let nextTouchEpoch = 1;
 
 function createTouchTracker(store, previous = null) {
-  const turnSeq =
-    previous?.touchedTurnSeq && typeof previous.touchedTurnSeq.entries === "function" ? new Map(previous.touchedTurnSeq) : new Map();
-  const itemSeq =
-    previous?.touchedItemSeq && typeof previous.touchedItemSeq.entries === "function" ? new Map(previous.touchedItemSeq) : new Map();
-  const fieldSeq =
-    previous?.touchedFieldSeq && typeof previous.touchedFieldSeq.entries === "function" ? new Map(previous.touchedFieldSeq) : new Map();
+  const turnSeq = previous?.touchedTurnSeq && typeof previous.touchedTurnSeq.entries === "function" ? new Map(previous.touchedTurnSeq) : new Map();
+  const itemSeq = previous?.touchedItemSeq && typeof previous.touchedItemSeq.entries === "function" ? new Map(previous.touchedItemSeq) : new Map();
+  const fieldSeq = previous?.touchedFieldSeq && typeof previous.touchedFieldSeq.entries === "function" ? new Map(previous.touchedFieldSeq) : new Map();
   const wrap = (seqMap, initial) => {
     const set = new Set(initial || []);
     const origAdd = set.add.bind(set);
@@ -306,8 +301,7 @@ export function putLiveThreadStore(
     Array.isArray(snapshot.recentWindowTurns) && snapshot.recentWindowTurns.length
       ? snapshot.recentWindowTurns.filter(t => !isVirtualSentTurn(t))
       : existing?.recentWindowTurns || null;
-  const recentWindowCursor =
-    snapshot.recentWindowCursor !== undefined ? snapshot.recentWindowCursor : (existing?.recentWindowCursor ?? undefined);
+  const recentWindowCursor = snapshot.recentWindowCursor !== undefined ? snapshot.recentWindowCursor : (existing?.recentWindowCursor ?? undefined);
 
   const partialItemsSet = new Set(snapshot.partialItems !== undefined ? snapshot.partialItems : existing?.partialItems || []);
 
@@ -419,8 +413,7 @@ export function putLiveThreadStore(
     }
     if (
       Number.isSafeInteger(existing.thread.scheduledMessageRevision) &&
-      existing.thread.scheduledMessageRevision >
-        (Number.isSafeInteger(nextThread.scheduledMessageRevision) ? nextThread.scheduledMessageRevision : -1)
+      existing.thread.scheduledMessageRevision > (Number.isSafeInteger(nextThread.scheduledMessageRevision) ? nextThread.scheduledMessageRevision : -1)
     ) {
       nextThread.scheduledMessageSummary = existing.thread.scheduledMessageSummary;
       nextThread.scheduledMessageRevision = existing.thread.scheduledMessageRevision;
@@ -602,11 +595,7 @@ export function liveThreadMatchesFingerprint(store, serverThread) {
   if (typeof fp.latestItemId === "string" && fp.latestItemId) {
     const matched = coreLocalItems.find(item => item.id === fp.latestItemId);
     if (!matched) return false;
-    if (
-      typeof fp.latestItemStatus === "string" &&
-      isTerminalStatusType(fp.latestItemStatus) &&
-      !isFingerprintItemCompleted(matched, turnTerminal)
-    )
+    if (typeof fp.latestItemStatus === "string" && isTerminalStatusType(fp.latestItemStatus) && !isFingerprintItemCompleted(matched, turnTerminal))
       return false;
     if (Number.isInteger(fp.latestItemContentLen) && fp.latestItemContentLen > itemVisibleContentLen(matched)) {
       return false;

@@ -3,10 +3,7 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { withHarnessMocks } from "./harness-esm-loader.mjs";
 
-const mainActivitySource = await readFile(
-  new URL("../apps/elves-android/app/src/main/java/com/junxin367/elves/MainActivity.java", import.meta.url),
-  "utf8",
-);
+const mainActivitySource = await readFile(new URL("../apps/elves-android/app/src/main/java/com/junxin367/elves/MainActivity.java", import.meta.url), "utf8");
 const notificationServiceSource = await readFile(
   new URL("../apps/elves-android/app/src/main/java/com/junxin367/elves/NotificationService.java", import.meta.url),
   "utf8",
@@ -1202,9 +1199,7 @@ test("硬离线时编辑框保持可编辑草稿不踢焦，仅禁用联机发�
       assert.equal(sendBtn.title, "连接中断，恢复连接后可发送");
       assert.equal(prompt.disabled, false, "硬离线时编辑框不得 disabled");
       assert.ok(
-        overlayClosures.some(
-          c => c.reason === "owner-readonly" && c.opts?.keepApprovalComposerFocus === true && c.opts?.keepContextUsage === true,
-        ),
+        overlayClosures.some(c => c.reason === "owner-readonly" && c.opts?.keepApprovalComposerFocus === true && c.opts?.keepContextUsage === true),
         "离线时 closeOwnedOverlays 必须携带 keepApprovalComposerFocus 与 keepContextUsage",
       );
     },
@@ -1579,9 +1574,7 @@ test("第 1 轮回归：在线直接切网首探失败自动入宽限态、宽�
       }
 
       // 1) 在线态直接 Wi-Fi↔5G 切网（未先入宽限态）发起 preserveGrace:true 探测失败：应自动进入宽限态而非硬离线
-      await assert.rejects(
-        connection.syncConnectionState(mockStream, { recoveryProbe: true, preserveGrace: true, reason: "route-change" }),
-      );
+      await assert.rejects(connection.syncConnectionState(mockStream, { recoveryProbe: true, preserveGrace: true, reason: "route-change" }));
       assert.equal(coreState.getConnected(), true, "在线直接切网首探失败必须自动进入宽限态，不得直接打入硬离线");
       assert.equal(connState.connectionReconnecting, true);
       assert.deepEqual(
@@ -1968,18 +1961,12 @@ test("方案 A / 第 3 轮回归：单一网络事实源消除 300ms 延迟快�
   );
 
   // 4) P0-1: 静态验证 Android NotificationStreamClient.backoff() 绝不在 synchronized (this) 块内调用 callback.active()
-  const backoffMatch = notificationStreamClientSource.match(
-    /private boolean backoff\(long delay, int observedEpoch\)\s*\{[\s\S]*?\n    \}/,
-  );
+  const backoffMatch = notificationStreamClientSource.match(/private boolean backoff\(long delay, int observedEpoch\)\s*\{[\s\S]*?\n    \}/);
   assert.ok(backoffMatch, "必须存在带 observedEpoch 的 backoff 方法");
   const syncBlockMatch = backoffMatch[0].match(/synchronized\s*\(this\)\s*\{([\s\S]*?)\n        \}/);
   assert.ok(syncBlockMatch, "backoff 必须包含 synchronized (this) 块");
   const syncCodeWithoutComments = syncBlockMatch[1].replace(/\/\/.*$/gm, "");
-  assert.doesNotMatch(
-    syncCodeWithoutComments,
-    /callback\.active\(/,
-    "严禁在 synchronized (this) 内调用 callback.active() 引发与 IDENTITY_LOCK 的 AB-BA 死锁",
-  );
+  assert.doesNotMatch(syncCodeWithoutComments, /callback\.active\(/, "严禁在 synchronized (this) 内调用 callback.active() 引发与 IDENTITY_LOCK 的 AB-BA 死锁");
   assert.match(backoffMatch[0], /return !closed && callback\.active\(\);/, "callback.active() 必须在同步块外调用");
 });
 
@@ -2093,19 +2080,7 @@ test("终审 7 项回归：宽限尾段恢复不反杀、硬离线首探失败�
         return { device: { id: "dev-r4", createdAtMs: 1 }, serviceConnected: true };
       },
     },
-    async ({
-      clock,
-      navigator,
-      document,
-      winListeners,
-      docListeners,
-      coreState,
-      connState,
-      connection,
-      lifecycle,
-      pageLifecycle,
-      setApi,
-    }) => {
+    async ({ clock, navigator, document, winListeners, docListeners, coreState, connState, connection, lifecycle, pageLifecycle, setApi }) => {
       connState.setStream(fakeStream);
       pageLifecycle.installPageLifecycle();
 
@@ -2325,11 +2300,7 @@ test("终审 7 项回归：宽限尾段恢复不反杀、硬离线首探失败�
       navigator.onLine = false;
       for (const cb of winListeners.get("offline")) cb();
       await clock.advance(1500); // 跨过 1500ms 原生保护窗
-      assert.equal(
-        connState.isNetworkOnline(),
-        true,
-        "保护窗内被拦截的滞后 window.offline 必须同步补写 overrideOnline=true，到期绝不脑裂翻为 false",
-      );
+      assert.equal(connState.isNetworkOnline(), true, "保护窗内被拦截的滞后 window.offline 必须同步补写 overrideOnline=true，到期绝不脑裂翻为 false");
       connection.syncConnectionForActiveBackend();
       assert.equal(coreState.getConnected(), true, "跨过 1500ms 后切会话不得误掉回硬离线");
       // 一旦 WebView navigator.onLine 追平回 true，isNetworkOnline() 立刻自动卸载 overrideOnline
@@ -2347,11 +2318,7 @@ test("终审 7 项回归：宽限尾段恢复不反杀、硬离线首探失败�
       navigator.onLine = true;
       for (const cb of winListeners.get("online")) cb();
       await clock.advance(1500);
-      assert.equal(
-        connState.isNetworkOnline(),
-        false,
-        "原生断网保护窗内被拦截的滞后 window.online 必须补写 overrideOnline=false，到期绝不翻回假在线",
-      );
+      assert.equal(connState.isNetworkOnline(), false, "原生断网保护窗内被拦截的滞后 window.online 必须补写 overrideOnline=false，到期绝不翻回假在线");
 
       // (7) 签收门禁最后 3 项边界回归：
       //     (7a) 纯离线/飞行模式下手动点击顶部“连接中断”失败，绝不提前调 noteNetworkChange 写脏 explicitOnlineOverride 或触发 resume-open
@@ -2449,11 +2416,7 @@ test("终审 7 项回归：宽限尾段恢复不反杀、硬离线首探失败�
         throw new TypeError("offline during debounce");
       });
       await assert.rejects(lifecycle.probeConnectionRecovery({ reason: "manual", replacePending: true }));
-      assert.equal(
-        streamCalls.length,
-        0,
-        "离线 1.2s 防抖期 stream=OPEN 时手点重连不得提前调 noteNetworkChange 撤销防抖或写脏 explicitOnlineOverride",
-      );
+      assert.equal(streamCalls.length, 0, "离线 1.2s 防抖期 stream=OPEN 时手点重连不得提前调 noteNetworkChange 撤销防抖或写脏 explicitOnlineOverride");
 
       //     (8b) 正常切 5G 或离线 4.5s 宽限期内，在途 syncConnectionState / startConnectionPoll 被跨 networkGeneration 的
       //          readConnectionSession 同步 abort() 时必须静默退役，不打硬离线、不抛错、不击穿 4.5s 宽限、不误报 poll 失败
@@ -2589,9 +2552,7 @@ test("终审 7 项回归：宽限尾段恢复不反杀、硬离线首探失败�
 
   // (6a) Bug 1: 历史成功过 recoveryProbe 后进入纯离线（navigator.onLine=false），触发 changed()/update() 绝不无限重建 WS
   await withChannelsHarness(async hPureOff => {
-    hPureOff.setFetch(
-      async () => new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "content-type": "application/json" } }),
-    );
+    hPureOff.setFetch(async () => new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "content-type": "application/json" } }));
     const sPureOff = hPureOff.channels.createChannelEventStream();
     await hPureOff.clock.flushMicrotasks();
     const wsOff0 = hPureOff.sockets[0];

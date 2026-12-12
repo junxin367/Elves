@@ -194,11 +194,7 @@ export function analyzeSendTimingLines(lines, options = {}) {
       // 用户要求可还原点击到队列消失/正文渲染：分次上报可能乱序，后到的 started/receipt 不能抹掉已采集字段。
       const previous = entry.clientRecord;
       entry.clientRecord = { ...previous, ...detail, stages: { ...previous?.stages, ...detail.stages } };
-      if (
-        previous?.outcome &&
-        ["unknown", "pending"].includes(detail.outcome) &&
-        ["completed", "queued", "failed", "aborted"].includes(previous.outcome)
-      )
+      if (previous?.outcome && ["unknown", "pending"].includes(detail.outcome) && ["completed", "queued", "failed", "aborted"].includes(previous.outcome))
         entry.clientRecord.outcome = previous.outcome;
     } else if (parsed.event === "send_timing.first_output") entry.firstOutputRecord = detail;
     else entry.checkpoints.push(detail);
@@ -207,9 +203,7 @@ export function analyzeSendTimingLines(lines, options = {}) {
   // 检查点只写身份增量；先按同一 requestId 汇集完整记录，再按阶段耗时恢复变化顺序。
   // 后到的早期检查点仍能补齐身份，不能把后续 turnId / 原生会话的变化丢掉。
   for (const entry of records.values()) {
-    const identity = Object.fromEntries(
-      identityFields.filter(field => typeof entry[field] === "string" && entry[field]).map(field => [field, entry[field]]),
-    );
+    const identity = Object.fromEntries(identityFields.filter(field => typeof entry[field] === "string" && entry[field]).map(field => [field, entry[field]]));
     entry.checkpoints.sort((a, b) => a.sinceRequestStartMs - b.sinceRequestStartMs);
     entry.checkpoints = entry.checkpoints.map(checkpoint => {
       for (const field of identityFields) if (typeof checkpoint[field] === "string") identity[field] = checkpoint[field];

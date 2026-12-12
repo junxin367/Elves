@@ -251,10 +251,7 @@ test("停止与失败队列恢复拒绝client错配、完整input变化、重复
 
   const duplicate = queueRecoverySample("failure", "automatically-accepted");
   duplicate.terminal.queueRecovery.nativeTurns[1].items.push(structuredClone(duplicate.terminal.queueRecovery.nativeTurns[1].items[0]));
-  assert.throws(
-    () => verifyQueueRecoveryTerminal(duplicate, { ...duplicate.expected, outcome: "automatically-accepted" }),
-    /且仅有一次接受/,
-  );
+  assert.throws(() => verifyQueueRecoveryTerminal(duplicate, { ...duplicate.expected, outcome: "automatically-accepted" }), /且仅有一次接受/);
 
   const wrongReply = queueRecoverySample("stop", "retained");
   wrongReply.terminal.queueRecovery.nativeTurns[1].items[1].text = "其他回复";
@@ -399,9 +396,7 @@ test("队列取消拒绝串ED、正文或隐藏输入丢失、错误位置、重
     [
       "引导不能冒充取消",
       value => {
-        value.after.nativeTurns = [
-          { items: [{ type: "steeringUserMessage", restoreMessage: { clientUserMessageId: "logical-original" } }] },
-        ];
+        value.after.nativeTurns = [{ items: [{ type: "steeringUserMessage", restoreMessage: { clientUserMessageId: "logical-original" } }] }];
       },
     ],
   ]) {
@@ -876,12 +871,7 @@ async function queueRecoveryReportFixture(t, trigger, outcome) {
     records.push(record);
     return record;
   }
-  async function driverStep(
-    driver,
-    operation,
-    record,
-    { phase, capturedAfter, expectedFacts = {}, expectations = [], stepActions = [] } = {},
-  ) {
+  async function driverStep(driver, operation, record, { phase, capturedAfter, expectedFacts = {}, expectations = [], stepActions = [] } = {}) {
     return {
       kind: "driver",
       driver,
@@ -1230,10 +1220,7 @@ test("原生文件门禁要求 FIFO 原回执身份及历史，不能仅提供 q
 
 test("引导活动轮取自可见处理状态，普通草稿改变发送按钮不能误判空闲", () => {
   const active = { id: "active-before-click", processing: true };
-  assert.equal(
-    findQueueSteeringTurn({ turns: [{ id: "old", processing: false }, active], send: { action: "queue" }, prompt: "未发送普通草稿" }),
-    active,
-  );
+  assert.equal(findQueueSteeringTurn({ turns: [{ id: "old", processing: false }, active], send: { action: "queue" }, prompt: "未发送普通草稿" }), active);
   assert.equal(findQueueSteeringTurn({ turns: [{ id: "old", processing: false }] }), null);
   assert.equal(findQueueSteeringTurn({ turns: [{ id: "pending-local", processing: true }] }), null);
   assert.equal(findQueueSteeringTurn({ turns: [active, { id: "other", processing: true }] }), null);
@@ -1486,9 +1473,7 @@ function questionRecoverySample() {
         items: [
           {
             type: "userMessage",
-            content: [
-              { type: "text", text: `<send_user_message_question_reply>\n${JSON.stringify(answers)}\n</send_user_message_question_reply>` },
-            ],
+            content: [{ type: "text", text: `<send_user_message_question_reply>\n${JSON.stringify(answers)}\n</send_user_message_question_reply>` }],
           },
           { type: "agentMessage", text: ask.expected },
         ],
@@ -1595,8 +1580,7 @@ test("问答恢复允许底层完成时刻早于响应事件派发，但两者�
   // 两个字段的取值阶段不同，不据该差值引入固定容差。
   finished.params.timestamp = response.params.timestamp - 0.001917;
   assert.equal(verifyQuestionReceiptRecoveryFacts(sample.data, sample.expected).originalReceiptId, "original-receipt");
-  const started = events.find(event => event.params.requestId === "original-get" && event.method === "Network.requestWillBeSent").params
-    .timestamp;
+  const started = events.find(event => event.params.requestId === "original-get" && event.method === "Network.requestWillBeSent").params.timestamp;
   finished.params.timestamp = started - 0.1;
   assert.throws(() => verifyQuestionReceiptRecoveryFacts(sample.data, sample.expected), /新文档没有实际 GET/);
 });
@@ -2323,13 +2307,7 @@ async function leaseReportFixture(t) {
   }
   await stage("acquire-environment-lease", "lease-acquire", -2_000, { originalState, leaseAcquired: true }, true);
   await stage("restore-environment-resource", "restore-cdp", -1_500, { resource: "cdp", restoreDisposition: "restored" }, true);
-  await stage(
-    "restore-environment-resource",
-    "restore-service",
-    -1_200,
-    { resource: "service", restoreDisposition: "already-original" },
-    true,
-  );
+  await stage("restore-environment-resource", "restore-service", -1_200, { resource: "service", restoreDisposition: "already-original" }, true);
   const inspection = await stage(
     "inspect-environment-lease",
     "lease-inspect",
@@ -2648,20 +2626,14 @@ async function runtimeFixture(t, loadedBody = "// runtime asset") {
 
 test("运行版本必须读取实际安装资产、浏览器实际脚本及版本原始文件", async t => {
   const { root, evidence } = await runtimeFixture(t);
-  assert.equal(
-    (await verifyRuntimeEvidence(evidence, baseRequest({ actions: [], expectedFacts: {}, turnIds: [] }), { baseDir: root })).length,
-    1,
-  );
+  assert.equal((await verifyRuntimeEvidence(evidence, baseRequest({ actions: [], expectedFacts: {}, turnIds: [] }), { baseDir: root })).length, 1);
   await writeFile(join(root, "installed-app.js"), "// changed runtime");
   await assert.rejects(verifyRuntimeEvidence(evidence, baseRequest({ actions: [], expectedFacts: {} }), { baseDir: root }), /SHA-256/);
 });
 
 test("版本数字相同但浏览器仍使用旧缓存脚本时必须拒绝验收", async t => {
   const { root, evidence } = await runtimeFixture(t, "// old cached runtime");
-  await assert.rejects(
-    verifyRuntimeEvidence(evidence, baseRequest({ actions: [], expectedFacts: {}, turnIds: [] }), { baseDir: root }),
-    /不同版本网页资源/,
-  );
+  await assert.rejects(verifyRuntimeEvidence(evidence, baseRequest({ actions: [], expectedFacts: {}, turnIds: [] }), { baseDir: root }), /不同版本网页资源/);
 });
 
 test("浏览器资源证据拒绝另行预取、错误请求身份或跨来源拼接", async t => {
@@ -2686,10 +2658,7 @@ test("浏览器资源证据拒绝另行预取、错误请求身份或跨来源�
     alter(capture);
     await writeFile(capturePath, JSON.stringify(capture));
     evidence.browserAssetEvidence = await createEvidenceReference(capturePath, { baseDir: root });
-    await assert.rejects(
-      verifyRuntimeEvidence(evidence, baseRequest({ actions: [], expectedFacts: {}, turnIds: [] }), { baseDir: root }),
-      /浏览器|脚本请求/,
-    );
+    await assert.rejects(verifyRuntimeEvidence(evidence, baseRequest({ actions: [], expectedFacts: {}, turnIds: [] }), { baseDir: root }), /浏览器|脚本请求/);
   }
 });
 
@@ -2921,9 +2890,7 @@ test("完整引导报告保留操作前轮次，删除该基线后不能用结�
     "steer-report.json",
   );
   report.actions = { [actionId]: action };
-  report.cases = [
-    { ...report.cases[0], id: caseId, nativeExpectations: expectations, evidence: [ui, { kind: "native", records: [record], request }] },
-  ];
+  report.cases = [{ ...report.cases[0], id: caseId, nativeExpectations: expectations, evidence: [ui, { kind: "native", records: [record], request }] }];
   options.requiredCases = [{ id: caseId, required: true }];
   options.caseContracts = { [caseId]: REMOTE_ACCESS_E2E_CONTRACTS[caseId] || {} };
   const complete = await verifyRemoteAccessReport(report, options);
@@ -3104,11 +3071,7 @@ test("同案例跨会话分阶段原生核验均须满足各自请求，最后�
     turnIds: ["turn-2"],
     model: { id: "gpt-b", protocol: "responses" },
   };
-  report.cases[0].evidence = [
-    ui,
-    { kind: "native", records: [main], request: mainRequest },
-    { kind: "native", records: [control], request: controlRequest },
-  ];
+  report.cases[0].evidence = [ui, { kind: "native", records: [main], request: mainRequest }, { kind: "native", records: [control], request: controlRequest }];
   assert.equal((await verifyRemoteAccessReport(report, options)).passed, true);
   mainRequest.expectedFacts.modelId = "gpt-b";
   const result = await verifyRemoteAccessReport(report, options);
@@ -3358,10 +3321,7 @@ function queueDequeueRaceSample(kind = "edit", baseTime = Date.now() - 30_000) {
     capturedAt: at(6_500),
     requestTrace: {
       truncated: false,
-      events: [
-        ...structuredClone(events),
-        { method: "Network.responseReceived", params: { requestId: "network-Q", response: { status: 200 } } },
-      ],
+      events: [...structuredClone(events), { method: "Network.responseReceived", params: { requestId: "network-Q", response: { status: 200 } } }],
       commands: [
         { method: "Fetch.continueRequest", params: { requestId: "fetch-Q" }, result: {}, startedAt: at(6_000), finishedAt: at(6_100) },
         {
@@ -3474,12 +3434,7 @@ test("显式旧POST序列窗口排除此前入队send，但不能排除窗口内
     const trace = sample[phase].requestTrace;
     // 真实 CDP 可以先派发 Fetch 暂停，再派发同 networkId 的 Network 请求事件。
     const [network, paused, ...rest] = trace.events;
-    const raw = [
-      prefix,
-      { ...paused, sequence: 100 },
-      { ...network, sequence: 101 },
-      ...rest.map((event, index) => ({ ...event, sequence: 102 + index })),
-    ];
+    const raw = [prefix, { ...paused, sequence: 100 }, { ...network, sequence: 101 }, ...rest.map((event, index) => ({ ...event, sequence: 102 + index }))];
     trace.events = raw.filter(event => event.sequence >= 100);
   }
   assert.equal(verifyQueueDequeueRaceFacts(sample, sample.expected).receiptId, "original-A");

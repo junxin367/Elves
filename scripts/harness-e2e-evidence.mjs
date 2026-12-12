@@ -107,9 +107,7 @@ export function verifyQueueEditCancelEditingFacts({ before, editing }, { threadI
   require(originals.length === 1, "取出前没有唯一原队列对象");
   const original = originals[0],
     index = before.queuedMessages.indexOf(original);
-  require(nonempty(original.clientUserMessageId) &&
-    Array.isArray(original.input) &&
-    original.input.length > 0, "原对象缺少逻辑身份或完整原input");
+  require(nonempty(original.clientUserMessageId) && Array.isArray(original.input) && original.input.length > 0, "原对象缺少逻辑身份或完整原input");
   require(editing.editId === editId &&
     editing.editState === "editing" &&
     editing.originalMessageId === queueId &&
@@ -150,8 +148,7 @@ export function verifyQueueEditCancelFacts({ before, editing, after }, { threadI
       );
     }), "取消后原位置或其他队列对象改变");
   require(new Set(after.queuedMessages.map(value => value.id)).size === after.queuedMessages.length &&
-    new Set(after.queuedMessages.map(value => value.clientUserMessageId)).size ===
-      after.queuedMessages.length, "恢复队列包含重复物理或逻辑对象");
+    new Set(after.queuedMessages.map(value => value.clientUserMessageId)).size === after.queuedMessages.length, "恢复队列包含重复物理或逻辑对象");
   require(after.historyComplete === true &&
     Array.isArray(after.nativeTurns) &&
     !after.nativeTurns.some(turn =>
@@ -279,8 +276,7 @@ export function classifyQueueRecoveryTransition({ before, transition, receipt },
   require(original.clientUserMessageId === expected.clientUserMessageId &&
     Array.isArray(original.input) &&
     queueRecoveryHasExpectedTextInput(original.input, expected.prompt) &&
-    (!receiptFacts.input ||
-      isDeepStrictEqual(receiptFacts.input, original.input)), "原 Q 的 client 或完整纯文本 input 与正式 queue-send 回执不一致");
+    (!receiptFacts.input || isDeepStrictEqual(receiptFacts.input, original.input)), "原 Q 的 client 或完整纯文本 input 与正式 queue-send 回执不一致");
   require(!queueRecoveryClientItems(beforeState.nativeTurns, expected.clientUserMessageId).length, "Q 在停止／失败前已经被正式接受");
   const activeBefore = beforeState.nativeTurns.filter(turn => queueRecoveryTurnId(turn) === expected.activeTurnId);
   require(activeBefore.length === 1 && activeBefore[0].status === "inProgress", "操作前原活动轮身份或状态不匹配");
@@ -383,10 +379,7 @@ function queueRaceRequest(record, expected) {
     Array.isArray(trace.commands), "缺少准确测试 tab 的完整请求事件与实际控制命令");
   const route = `/api/action/${expected.attemptedKind === "edit" ? "beginQueuedEdit" : "removeQueued"}`;
   const requests = trace.events.filter(
-    event =>
-      event.method === "Network.requestWillBeSent" &&
-      event.params?.request?.method === "POST" &&
-      new URL(event.params.request.url).pathname === route,
+    event => event.method === "Network.requestWillBeSent" && event.params?.request?.method === "POST" && new URL(event.params.request.url).pathname === route,
   );
   require(requests.length === 1, "原始队列 POST 缺失或重复派发");
   const event = requests[0],
@@ -400,9 +393,7 @@ function queueRaceRequest(record, expected) {
     body = JSON.parse(request.postData);
   } catch {}
   const receiptId = queueRaceIdempotencyKey(request);
-  require(nonempty(receiptId) &&
-    body?.threadId === expected.threadId &&
-    body.messageId === expected.queueId, "原 POST 缺少原 A 或准确 threadId/messageId");
+  require(nonempty(receiptId) && body?.threadId === expected.threadId && body.messageId === expected.queueId, "原 POST 缺少原 A 或准确 threadId/messageId");
   const pauses = trace.events.filter(value => value.method === "Fetch.requestPaused" && value.params?.networkId === networkId);
   require(pauses.length === 1 &&
     nonempty(pauses[0].params.requestId) &&
@@ -444,10 +435,7 @@ export function verifyQueueDequeueRaceConsumption({ before, held, consumed, rece
     queuedReceipt.clientUserMessageId === expected.clientUserMessageId &&
     queueRecoveryHasExpectedTextInput(original.input, expected.prompt) &&
     (!queuedReceipt.input ||
-      isDeepStrictEqual(
-        queuedReceipt.input,
-        original.input,
-      )), "server 原 Q、native 组合显示投影、正式 queued 回执、client 或完整纯文本 input 不一致");
+      isDeepStrictEqual(queuedReceipt.input, original.input)), "server 原 Q、native 组合显示投影、正式 queued 回执、client 或完整纯文本 input 不一致");
   require(!queueRecoveryClientItems(beforeState.nativeTurns, expected.clientUserMessageId).length, "操作基线的原 Q 已经被接受");
   const active = beforeState.nativeTurns.filter(turn => queueRecoveryTurnId(turn) === expected.activeTurnId);
   const ended = consumedState.nativeTurns.filter(turn => queueRecoveryTurnId(turn) === expected.activeTurnId);
@@ -491,12 +479,7 @@ export function verifyQueueDequeueRaceConsumption({ before, held, consumed, rece
     !originalRequest.trace.events.some(
       event => event.method === "Network.responseReceived" && event.params?.requestId === originalRequest.networkId,
     ), "旧 POST 在原 Q 消费前已经放行或收到回包");
-  const times = [
-    timestamp(before.capturedAt),
-    originalRequest.event.params.wallTime * 1000,
-    timestamp(held.capturedAt),
-    timestamp(consumed.capturedAt),
-  ];
+  const times = [timestamp(before.capturedAt), originalRequest.event.params.wallTime * 1000, timestamp(held.capturedAt), timestamp(consumed.capturedAt)];
   require(times.every(Number.isFinite) &&
     times.every((value, index) => !index || value > times[index - 1]) &&
     new Set([before.readId, consumed.readId]).size === 2, "原 Q 可见、旧 POST 暂缓与自然消费读取的顺序不成立");
@@ -541,11 +524,8 @@ export function verifyQueueDequeueRaceFacts(data, expected) {
     result.result.code === 409 &&
     result.result.outcomeUnknown !== true &&
     (result.result.threadId == null || result.result.threadId === expected.threadId) &&
-    (result.result.messageId == null ||
-      result.result.messageId === expected.queueId), "原 A 没有明确过期拒绝；unknown或成功清理残留均不能当作阻止出队");
-  const responses = released.trace.events.filter(
-    event => event.method === "Network.responseReceived" && event.params?.requestId === originalRequest.networkId,
-  );
+    (result.result.messageId == null || result.result.messageId === expected.queueId), "原 A 没有明确过期拒绝；unknown或成功清理残留均不能当作阻止出队");
+  const responses = released.trace.events.filter(event => event.method === "Network.responseReceived" && event.params?.requestId === originalRequest.networkId);
   require(responses.length === 1 && [200, 409].includes(responses[0].params.response?.status), "原 POST 缺少对应的真实 HTTP 响应");
   const after = queueRaceSnapshot(data.after, "after", expected);
   require(isDeepStrictEqual(after.nativeTurns, consumedState.nativeTurns) &&
@@ -570,8 +550,7 @@ export function verifyNaturalQueueHistory(history, { threadId, previousTurnId, e
   invariant(history.isComplete === true, "FIFO 历史未完整，不能证明没有遗漏或重复消费");
   invariant(Array.isArray(entries) && entries.length >= 2, "FIFO 必须至少验收两条消息");
   invariant(
-    new Set(entries.map(entry => entry.queueId)).size === entries.length &&
-      new Set(entries.map(entry => entry.clientUserMessageId)).size === entries.length,
+    new Set(entries.map(entry => entry.queueId)).size === entries.length && new Set(entries.map(entry => entry.clientUserMessageId)).size === entries.length,
     "FIFO 队列身份或逻辑消息身份重复",
   );
   const turns = history.turns;
@@ -579,10 +558,7 @@ export function verifyNaturalQueueHistory(history, { threadId, previousTurnId, e
   const previous = turns.filter(turn => turnId(turn) === previousTurnId);
   invariant(previous.length === 1 && previous[0].status === "completed" && !previous[0].error, "FIFO 基础轮没有唯一成功终态");
   const timing = turn => {
-    invariant(
-      Number.isFinite(turn.turnStartedAtMs) && Number.isFinite(turn.durationMs) && turn.durationMs >= 0,
-      "FIFO 原始轮次缺少有效起止时间",
-    );
+    invariant(Number.isFinite(turn.turnStartedAtMs) && Number.isFinite(turn.durationMs) && turn.durationMs >= 0, "FIFO 原始轮次缺少有效起止时间");
     return { startedAtMs: turn.turnStartedAtMs, completedAtMs: turn.turnStartedAtMs + turn.durationMs };
   };
   let previousEnd = timing(previous[0]).completedAtMs;
@@ -594,9 +570,7 @@ export function verifyNaturalQueueHistory(history, { threadId, previousTurnId, e
       "FIFO 缺少原消息身份或固定预期",
     );
     const matches = turns.flatMap(turn =>
-      (turn.items || [])
-        .filter(item => item.type === "userMessage" && item.clientId === entry.clientUserMessageId)
-        .map(item => ({ turn, item })),
+      (turn.items || []).filter(item => item.type === "userMessage" && item.clientId === entry.clientUserMessageId).map(item => ({ turn, item })),
     );
     invariant(matches.length === 1, "FIFO 逻辑消息未被唯一消费");
     const { turn, item } = matches[0];
@@ -658,8 +632,7 @@ function validIdentity(name, value) {
  */
 export function verifyQuestionReceiptRecoveryFacts(data, expected) {
   const { before, pendingInitial, pending, unknown, answered: answeredSnapshot, history, delivery } = data;
-  const { threadId, controlThreadId, ask, answer, questionReloadStartedAt, reloadStartedAt, reloadedUiAt, recoveredUiAt, finishedUiAt } =
-    expected;
+  const { threadId, controlThreadId, ask, answer, questionReloadStartedAt, reloadStartedAt, reloadedUiAt, recoveredUiAt, finishedUiAt } = expected;
   const require = (value, message) => invariant(value, `问答回执恢复：${message}`);
   require(nonempty(threadId) && nonempty(controlThreadId) && threadId !== controlThreadId, "缺少两个不同的测试会话");
   require(ask?.kind === "send" &&
@@ -671,9 +644,7 @@ export function verifyQuestionReceiptRecoveryFacts(data, expected) {
     nonempty(ask.prompt) &&
     nonempty(ask.marker) &&
     nonempty(ask.expected), "没有绑定唯一原提问与原回答动作");
-  require([before, pendingInitial, pending, unknown, answeredSnapshot, history, delivery].every(
-    value => value?.threadId === threadId,
-  ), "阶段证据属于其他会话");
+  require([before, pendingInitial, pending, unknown, answeredSnapshot, history, delivery].every(value => value?.threadId === threadId), "阶段证据属于其他会话");
   require(pendingInitial.requestId === pending.requestId &&
     pendingInitial.originatingTurnId === pending.originatingTurnId &&
     isDeepStrictEqual(pendingInitial.nativeQuestionStates, pending.nativeQuestionStates), "未答题刷新后身份或逐题状态改变");
@@ -695,8 +666,7 @@ export function verifyQuestionReceiptRecoveryFacts(data, expected) {
   }
   const old = before.nativeTurns,
     turns = history.nativeTurns;
-  require(turns.length === old.length + 2 &&
-    isDeepStrictEqual(turns.slice(0, old.length), old), "旧完整历史被改写，或新增轮次不是唯一提问与唯一回答");
+  require(turns.length === old.length + 2 && isDeepStrictEqual(turns.slice(0, old.length), old), "旧完整历史被改写，或新增轮次不是唯一提问与唯一回答");
   const origin = turns[old.length],
     answered = turns[old.length + 1];
   require(isDeepStrictEqual(answeredSnapshot.nativeTurns, turns), "删除锁检查前没有独立读取到与终态一致的完整已完成回答");
@@ -712,8 +682,7 @@ export function verifyQuestionReceiptRecoveryFacts(data, expected) {
   require(asks.length === 1 &&
     asks[0].turnId === originalTurnId &&
     [ask.prompt, `${ask.prompt}\n`].includes(asks[0].text), "提问没有在完整历史中唯一出现或正文不一致");
-  require((answered.items || []).filter(item => item.type === "agentMessage" && item.text === ask.expected).length ===
-    1, "实际回答轮缺少唯一准确回复");
+  require((answered.items || []).filter(item => item.type === "agentMessage" && item.text === ask.expected).length === 1, "实际回答轮缺少唯一准确回复");
   require(nonempty(pending.requestId) &&
     pending.requestId === answer.questionRequestId &&
     originalTurnId === answer.originatingTurnId &&
@@ -740,12 +709,10 @@ export function verifyQuestionReceiptRecoveryFacts(data, expected) {
       supplied.length === 1 &&
       supplied[0].question === question.title &&
       nonempty(supplied[0].answer), "提交前没有同一原题、原实体的 completed 未答事实");
-    require(pending.requestId ===
-      JSON.stringify(["async-question", originalTurnId, question.sourceItemId]), "外层原生请求没有绑定准确 turn/item");
+    require(pending.requestId === JSON.stringify(["async-question", originalTurnId, question.sourceItemId]), "外层原生请求没有绑定准确 turn/item");
     return supplied[0];
   });
-  require(Array.isArray(history.nativeQuestionStates) &&
-    history.nativeQuestionStates.length === questions.length, "回答后缺少准确逐题原生状态");
+  require(Array.isArray(history.nativeQuestionStates) && history.nativeQuestionStates.length === questions.length, "回答后缺少准确逐题原生状态");
   for (const question of questions) {
     const states = history.nativeQuestionStates.filter(value => isDeepStrictEqual(value.key, question.key));
     const expectedAnswer = expectedEntries.find(value => value.questionItemId === question.state.question.id);
@@ -767,8 +734,7 @@ export function verifyQuestionReceiptRecoveryFacts(data, expected) {
       } catch {
         require(false, "历史回答封套不是有效 JSON");
       }
-      if (Array.isArray(entries) && entries.some(entry => ids.includes(entry.questionItemId)))
-        replies.push({ turnId: item.turnId, entries });
+      if (Array.isArray(entries) && entries.some(entry => ids.includes(entry.questionItemId))) replies.push({ turnId: item.turnId, entries });
     }
   }
   require(replies.length === 1 &&
@@ -804,13 +770,10 @@ export function verifyQuestionReceiptRecoveryFacts(data, expected) {
     timestamp(delivery.networkStartedAt) <= timestamp(ask.startedAt) &&
     timestamp(delivery.networkFinishedAt) >= timestamp(finishedUiAt), "网络记录截断或未覆盖提交至最后界面核验，无法证明没有重答");
   const requests = delivery.networkEvents.filter(event => event.method === "Network.requestWillBeSent").map(event => event.params);
-  require(requests.every(
-    event => nonempty(event.requestId) && event.request && Number.isFinite(event.wallTime) && Number.isFinite(event.timestamp),
-  ) && new Set(requests.map(event => event.requestId)).size === requests.length, "网络请求记录身份不完整或重复");
+  require(requests.every(event => nonempty(event.requestId) && event.request && Number.isFinite(event.wallTime) && Number.isFinite(event.timestamp)) &&
+    new Set(requests.map(event => event.requestId)).size === requests.length, "网络请求记录身份不完整或重复");
   const requestUrl = request => new URL(request.url);
-  const answerPosts = requests.filter(
-    event => event.request.method === "POST" && requestUrl(event.request).pathname === "/api/action/answer",
-  );
+  const answerPosts = requests.filter(event => event.request.method === "POST" && requestUrl(event.request).pathname === "/api/action/answer");
   require(answerPosts.length === 1, "完整观察期间发生零次或多次回答提交");
   const asksOnWire = requests.filter(event => event.request.method === "POST" && requestUrl(event.request).pathname === "/api/action/send");
   require(asksOnWire.length === 1, "原提问请求缺失或出现额外普通消息");
@@ -849,14 +812,10 @@ export function verifyQuestionReceiptRecoveryFacts(data, expected) {
     submitted.wallTime * 1000 >= timestamp(answer.startedAt) &&
     submitted.wallTime * 1000 <= timestamp(unknown.capturedAt), "真实 POST 没有绑定原回答 ID、原题和准确答案");
   require(delivery.networkEvents.some(
-    event =>
-      event.method === "Network.loadingFailed" && event.params?.requestId === submitted.requestId && nonempty(event.params.errorText),
+    event => event.method === "Network.loadingFailed" && event.params?.requestId === submitted.requestId && nonempty(event.params.errorText),
   ), "未真实丢失原回答 HTTP 回包");
   const documents = requests.filter(
-    event =>
-      event.type === "Document" &&
-      requestUrl(event.request).origin === expected.origin &&
-      event.wallTime * 1000 >= timestamp(reloadStartedAt),
+    event => event.type === "Document" && requestUrl(event.request).origin === expected.origin && event.wallTime * 1000 >= timestamp(reloadStartedAt),
   );
   require(documents.length === 1 &&
     nonempty(documents[0].loaderId) &&
@@ -887,9 +846,7 @@ export function verifyQuestionReceiptRecoveryFacts(data, expected) {
         value.params.response?.status === 200 &&
         value.params.response.url === event.request.url,
     );
-    const finished = delivery.networkEvents.filter(
-      value => value.method === "Network.loadingFinished" && value.params?.requestId === event.requestId,
-    );
+    const finished = delivery.networkEvents.filter(value => value.method === "Network.loadingFinished" && value.params?.requestId === event.requestId);
     const bodies = delivery.responseBodies.filter(value => value.requestId === event.requestId);
     if (
       responses.length !== 1 ||
@@ -903,8 +860,7 @@ export function verifyQuestionReceiptRecoveryFacts(data, expected) {
       // Chromium 的响应事件取派发时刻，完成事件可携带更早的底层完成时刻。
       // 两者都须属于本请求，并在解锁 UI 之前出现；不能强制它们互相递增。
       finished[0].params.timestamp < event.timestamp ||
-      (event.wallTime + Math.max(responses[0].params.timestamp, finished[0].params.timestamp) - event.timestamp) * 1000 >
-        timestamp(recoveredUiAt)
+      (event.wallTime + Math.max(responses[0].params.timestamp, finished[0].params.timestamp) - event.timestamp) * 1000 > timestamp(recoveredUiAt)
     )
       return false;
     try {
@@ -930,8 +886,7 @@ function hashBytes(bytes) {
 
 function sourceInputAllowed(path) {
   if (path.startsWith("scripts/harness-e2e") && path.endsWith(".test.mjs")) return false;
-  if (/(^|\/)(?:node_modules|\.pnpm|target|dist|build|temp|test-results|\.git|\.idea|\.gradle|\.cxx|toolchains?|caches?)(\/|$)/i.test(path))
-    return false;
+  if (/(^|\/)(?:node_modules|\.pnpm|target|dist|build|temp|test-results|\.git|\.idea|\.gradle|\.cxx|toolchains?|caches?)(\/|$)/i.test(path)) return false;
   if (
     /(^|\/)(?:\.env(?:\..*)?|local\.properties|key(?:store)?\.properties|signing(?:[-.].*)?\.properties|secrets?(?:\..*)?|credentials?(?:\..*)?)$/i.test(
       path,
@@ -965,9 +920,7 @@ export async function listRemoteAccessSourceInputs({ root = repositoryRoot } = {
   // 工作区已删除但尚未提交删除的跟踪文件（如模块合并后移除的旧文件）不再属于当前源码，
   // 不能因索引中仍有记录而读取失败；必需输入被删除时仍由下方核对拒绝生成指纹。
   const deleted = new Set(await list("--deleted"));
-  const paths = [...new Set(await list("--cached", "--others", "--exclude-standard"))]
-    .filter(path => !deleted.has(path) && sourceInputAllowed(path))
-    .sort();
+  const paths = [...new Set(await list("--cached", "--others", "--exclude-standard"))].filter(path => !deleted.has(path) && sourceInputAllowed(path)).sort();
   for (const path of essentialInputs) invariant(paths.includes(path), `源码指纹缺少必需输入：${path}`);
   return paths;
 }
@@ -1005,8 +958,7 @@ export function screenshotFileType(bytes) {
   if (starts([137, 80, 78, 71, 13, 10, 26, 10])) return { extension: "png", mimeType: "image/png" };
   if (starts([255, 216, 255]) && bytes.length >= 4 && bytes[bytes.length - 2] === 255 && bytes[bytes.length - 1] === 217)
     return { extension: "jpg", mimeType: "image/jpeg" };
-  if (starts([82, 73, 70, 70]) && [87, 69, 66, 80].every((byte, index) => bytes?.[index + 8] === byte))
-    return { extension: "webp", mimeType: "image/webp" };
+  if (starts([82, 73, 70, 70]) && [87, 69, 66, 80].every((byte, index) => bytes?.[index + 8] === byte)) return { extension: "webp", mimeType: "image/webp" };
   throw new Error("截图证据不是受支持的 PNG、JPEG 或 WebP 原始文件");
 }
 
@@ -1020,8 +972,7 @@ export async function verifyEvidenceReference(reference, { baseDir = repositoryR
   const bytes = await readFile(path);
   const sha256 = hashBytes(bytes);
   invariant(sha256 === reference.sha256.toLowerCase(), `证据文件 SHA-256 不匹配：${reference.path}`);
-  if (reference.size !== undefined)
-    invariant(Number.isSafeInteger(reference.size) && reference.size === bytes.length, `证据文件大小不匹配：${reference.path}`);
+  if (reference.size !== undefined) invariant(Number.isSafeInteger(reference.size) && reference.size === bytes.length, `证据文件大小不匹配：${reference.path}`);
   invariant(bytes.length > 0, `证据文件为空：${reference.path}`);
   return { path, sha256, bytes };
 }
@@ -1141,10 +1092,8 @@ function verifyActionOutcome(record, action, request) {
     if (facts[name] !== undefined)
       invariant(facts[name] === true || (expectedRaceRejection && facts[name] === false), `动作 ${action.id} 的原始 ${name} 未成功`);
   }
-  const acknowledged =
-    successfulReceiptStates.has(facts.receiptState) || facts.success === true || facts.receiptSuccess === true || expectedRaceRejection;
-  if (["side-close", "close-side", "close-thread"].includes(action.kind))
-    invariant(facts.closed === true, `动作 ${action.id} 缺少原生 closed=true 完成事实`);
+  const acknowledged = successfulReceiptStates.has(facts.receiptState) || facts.success === true || facts.receiptSuccess === true || expectedRaceRejection;
+  if (["side-close", "close-side", "close-thread"].includes(action.kind)) invariant(facts.closed === true, `动作 ${action.id} 缺少原生 closed=true 完成事实`);
   if (createKinds.has(action.kind)) {
     const concreteCreation = facts.created === true && (action.kind !== "create-send" || nonempty(facts.turnId));
     invariant(acknowledged || concreteCreation, `动作 ${action.id} 缺少成功创建回执或 created 完成事实`);
@@ -1172,17 +1121,14 @@ function verifyActionOutcome(record, action, request) {
   );
   const concreteSend = ["send", "send-message", "submit-message"].includes(action.kind) && nonempty(facts.turnId);
   const concreteQueue = action.kind === "queue-send" && nonempty(facts.queueId);
-  const concreteCreate =
-    createKinds.has(action.kind) && facts.created === true && (action.kind !== "create-send" || nonempty(facts.turnId));
+  const concreteCreate = createKinds.has(action.kind) && facts.created === true && (action.kind !== "create-send" || nonempty(facts.turnId));
   invariant(
     acknowledged ||
       concreteSend ||
       concreteQueue ||
       concreteCreate ||
       (ownCompletion.length > 0 &&
-        ownCompletion.every(
-          expectation => Object.hasOwn(facts, expectation.fact) && expectationMatches(facts[expectation.fact], expectation),
-        )),
+        ownCompletion.every(expectation => Object.hasOwn(facts, expectation.fact) && expectationMatches(facts[expectation.fact], expectation))),
     `动作 ${action.id} 缺少成功回执或同一原始观察中的完成事实：${ownCompletion.map(value => value.fact).join(", ")}`,
   );
 }
@@ -1301,9 +1247,7 @@ export async function verifyNativeEvidence(records, request = {}, options = {}) 
       "引导固定用例的原始观察没有对应的唯一活动轮和可引导队列",
     );
     invariant(
-      Number.isFinite(timestamp(before.at)) &&
-        Number.isFinite(timestamp(action.startedAt)) &&
-        timestamp(before.at) <= timestamp(action.startedAt),
+      Number.isFinite(timestamp(before.at)) && Number.isFinite(timestamp(action.startedAt)) && timestamp(before.at) <= timestamp(action.startedAt),
       "引导固定用例的原始观察必须采集于操作开始前",
     );
     verifyFreshness({ capturedAt: before.at }, request);
@@ -1330,9 +1274,7 @@ export async function verifyNativeEvidence(records, request = {}, options = {}) 
   }
   const mandatory = requestComparisons(request);
   invariant(
-    actions.length ||
-      request.expectedReadState ||
-      mandatory.some(value => !["origin", "sourceFingerprint", "threadId", "turnId"].includes(value.fact)),
+    actions.length || request.expectedReadState || mandatory.some(value => !["origin", "sourceFingerprint", "threadId", "turnId"].includes(value.fact)),
     "原生核验缺少由 runner 定义的动作或预期语义",
   );
   const verified = [];
@@ -1358,8 +1300,7 @@ export async function verifyNativeEvidence(records, request = {}, options = {}) 
     if (request.operation !== "runtime-version" || record.threadId !== undefined || facts.threadId !== undefined)
       invariant(nonempty(record.threadId) && facts.threadId === record.threadId, "原始原生证据的 threadId 与记录不匹配");
     for (const name of identityNames) {
-      if (record[name] !== undefined)
-        invariant(validIdentity(name, record[name]) && facts[name] === record[name], `原始原生证据的 ${name} 与记录不匹配`);
+      if (record[name] !== undefined) invariant(validIdentity(name, record[name]) && facts[name] === record[name], `原始原生证据的 ${name} 与记录不匹配`);
     }
     invariant(
       [...receiptNames].some(name => validIdentity(name, record[name]) && facts[name] === record[name]),
@@ -1412,8 +1353,7 @@ export async function verifyNativeEvidence(records, request = {}, options = {}) 
       const expectedTurnId = action.turnId || action.result?.turnId;
       if (expectedTurnId) invariant(record.facts.turnId === expectedTurnId, `动作证据对应其他轮次：${action.id}`);
       const expectedReceiptId = action.receiptId ?? action.result?.receiptId;
-      if (expectedReceiptId !== undefined)
-        invariant(record.facts.receiptId === expectedReceiptId, `动作证据的原始回执不匹配：${action.id}`);
+      if (expectedReceiptId !== undefined) invariant(record.facts.receiptId === expectedReceiptId, `动作证据的原始回执不匹配：${action.id}`);
     }
     verifyCorrelatedExpectations(
       matching.map(record => record.facts),
@@ -1477,14 +1417,8 @@ export async function verifyRuntimeEvidence(evidence, request = {}, options = {}
     expectedFacts[name] = evidence[name];
   }
   // 协议 7 移除 Codex App IPC；与 remote_access/service.rs 及 Windows 构建基线同步核对。
-  invariant(
-    Number.isSafeInteger(evidence.serviceProtocolVersion) && evidence.serviceProtocolVersion >= 7,
-    "运行服务尚未提供仅服务模式的协议",
-  );
-  invariant(
-    hashPattern.test(evidence.managerExecutableSha256) && hashPattern.test(evidence.remoteAssetSha256),
-    "运行资产 SHA-256 格式无效",
-  );
+  invariant(Number.isSafeInteger(evidence.serviceProtocolVersion) && evidence.serviceProtocolVersion >= 7, "运行服务尚未提供仅服务模式的协议");
+  invariant(hashPattern.test(evidence.managerExecutableSha256) && hashPattern.test(evidence.remoteAssetSha256), "运行资产 SHA-256 格式无效");
   const manager = await verifyEvidenceReference(evidence.managerExecutable, options);
   const remoteAsset = await verifyEvidenceReference(evidence.remoteAsset, options);
   const browserAsset = await verifyEvidenceReference(evidence.browserAsset, options);
@@ -1567,11 +1501,7 @@ function caseRequest(report, entry, definition, caseContracts) {
   };
   // 一个案例可在两个会话上依次核验；最后阶段不能覆盖前一阶段的身份范围。
   const threadIds = [
-    ...new Set([
-      ...(request.threadIds || []),
-      ...stageRequests.flatMap(value => value.threadIds || []),
-      ...actions.map(actionThreadId).filter(nonempty),
-    ]),
+    ...new Set([...(request.threadIds || []), ...stageRequests.flatMap(value => value.threadIds || []), ...actions.map(actionThreadId).filter(nonempty)]),
   ];
   const turnIds = [
     ...new Set([
@@ -1712,8 +1642,7 @@ export async function verifyQueueEditCancelStage(stage, request, options = {}) {
     ui.controlAfterUi.at,
     ui.returnedUi.at,
   ].map(timestamp);
-  require(times.every(Number.isFinite) &&
-    times.every((value, index) => !index || value >= times[index - 1]), "阶段时间倒退，或取消前使用了取消后的编辑器观察");
+  require(times.every(Number.isFinite) && times.every((value, index) => !index || value >= times[index - 1]), "阶段时间倒退，或取消前使用了取消后的编辑器观察");
   return facts;
 }
 
@@ -1787,23 +1716,15 @@ export async function verifyQueueRecoveryStage(stage, request, options = {}) {
     actionThreadId(queueAction) === threadId &&
     (queueAction.queueId || queueAction.result?.queueId) === stage.queueId &&
     queueAction.prompt === stage.prompt, "缺少本轮唯一原 queue-send、client、完整消息或触发轮");
-  const queueActions = Object.values(report.actions || {}).filter(
-    action => action.caseId === request.caseId && action.kind === "queue-send",
-  );
-  require(queueActions.length === 1 &&
-    queueActions[0] === queueAction, "停止／失败案例必须只有一次原 queue-send，不能重复发送或借用旧消息");
-  require(stage.caseId === request.caseId &&
-    stage.threadId === request.threadId &&
-    stage.clientUserMessageId.trim(), "专项记录与报告案例/会话身份不匹配");
+  const queueActions = Object.values(report.actions || {}).filter(action => action.caseId === request.caseId && action.kind === "queue-send");
+  require(queueActions.length === 1 && queueActions[0] === queueAction, "停止／失败案例必须只有一次原 queue-send，不能重复发送或借用旧消息");
+  require(stage.caseId === request.caseId && stage.threadId === request.threadId && stage.clientUserMessageId.trim(), "专项记录与报告案例/会话身份不匹配");
 
   const phaseRecords = {};
   for (const phase of ["before", "transition", "terminal"]) {
     const candidates = driverStages.filter(
       ({ step }) =>
-        step.driver === "native" &&
-        step.operation === "observe-queue-boundary" &&
-        step.request.threadId === threadId &&
-        step.request.payload?.phase === phase,
+        step.driver === "native" && step.operation === "observe-queue-boundary" && step.request.threadId === threadId && step.request.payload?.phase === phase,
     );
     require(candidates.length === 1 && candidates[0].records.length === 1, `缺少唯一 ${phase} 阶段的原生队列完整读取`);
     const [verified] = await verifyNativeEvidence(
@@ -1826,8 +1747,7 @@ export async function verifyQueueRecoveryStage(stage, request, options = {}) {
     );
     phaseRecords[phase] = verified;
   }
-  require(new Set(["before", "transition", "terminal"].map(phase => sideReadKey(phaseRecords[phase]))).size ===
-    3, "停止／失败前后复用了相同原生读取");
+  require(new Set(["before", "transition", "terminal"].map(phase => sideReadKey(phaseRecords[phase]))).size === 3, "停止／失败前后复用了相同原生读取");
   const phaseTimes = ["before", "transition", "terminal"].map(phase => timestamp(phaseRecords[phase].facts.capturedAt));
   require(Number.isFinite(timestamp(queueAction.finishedAt)) &&
     timestamp(queueAction.finishedAt) <= phaseTimes[0] &&
@@ -1893,29 +1813,20 @@ export async function verifyQueueRecoveryStage(stage, request, options = {}) {
         step.driver === "environment" &&
         step.operation === "fail-active-upstream" &&
         records.some(
-          record =>
-            record.facts.threadId === threadId &&
-            record.facts.affectedTurnId === stage.activeTurnId &&
-            record.facts.realUpstreamFailure === true,
+          record => record.facts.threadId === threadId && record.facts.affectedTurnId === stage.activeTurnId && record.facts.realUpstreamFailure === true,
         ),
     );
     require(failures.length === 1, "真实上游失败证据没有绑定原活动轮");
     const failureTime = timestamp(
       failures[0].records.find(
-        record =>
-          record.facts.threadId === threadId &&
-          record.facts.affectedTurnId === stage.activeTurnId &&
-          record.facts.realUpstreamFailure === true,
+        record => record.facts.threadId === threadId && record.facts.affectedTurnId === stage.activeTurnId && record.facts.realUpstreamFailure === true,
       ).facts.capturedAt,
     );
-    require(Number.isFinite(failureTime) &&
-      phaseTimes[0] <= failureTime &&
-      failureTime <= phaseTimes[1], "真实上游失败发生时间不在原队列基线与失败后读取之间");
+    require(Number.isFinite(failureTime) && phaseTimes[0] <= failureTime && failureTime <= phaseTimes[1], "真实上游失败发生时间不在原队列基线与失败后读取之间");
   }
 
   const recoveryActions = Object.values(report.actions || {}).filter(
-    action =>
-      action.caseId === request.caseId && action.kind === "queue-steer" && action.threadId === threadId && action.queueId === stage.queueId,
+    action => action.caseId === request.caseId && action.kind === "queue-steer" && action.threadId === threadId && action.queueId === stage.queueId,
   );
   if (stage.outcome === "automatically-accepted") {
     require(stage.recoveryActionId === null && recoveryActions.length === 0, "原生已自动接受后又执行了手动引导");
@@ -1960,8 +1871,7 @@ export async function verifyQueueDequeueRaceStage(stage, request, options = {}) 
     raceAction.caseId === request.caseId &&
     raceAction.threadId === stage.threadId &&
     raceAction.queueId === stage.queueId, "专项记录缺少本轮原 Q 和唯一旧写动作");
-  require(Object.values(report.actions || {}).filter(action => action.caseId === request.caseId && action.kind === "queue-send").length ===
-    1 &&
+  require(Object.values(report.actions || {}).filter(action => action.caseId === request.caseId && action.kind === "queue-send").length === 1 &&
     Object.values(report.actions || {}).filter(action => action.caseId === request.caseId && /^queue-race-/.test(action.kind)).length ===
       1, "重复入队或派发了第二份旧写");
   const records = {};
@@ -1973,11 +1883,7 @@ export async function verifyQueueDequeueRaceStage(stage, request, options = {}) 
     ["after", "native", "observe-queue-race"],
   ]) {
     const stages = driverStages.filter(
-      ({ step }) =>
-        step.driver === driver &&
-        step.operation === operation &&
-        step.request.threadId === stage.threadId &&
-        step.request.payload?.phase === phase,
+      ({ step }) => step.driver === driver && step.operation === operation && step.request.threadId === stage.threadId && step.request.payload?.phase === phase,
     );
     require(stages.length === 1 && stages[0].records.length === 1, `缺少唯一 ${phase} 原始驱动步骤`);
     const [record] = await verifyNativeEvidence(
@@ -2062,8 +1968,7 @@ export async function verifyQuestionReceiptRecoveryStage(stage, request, options
     data[phase] = verified.facts;
   }
   invariant(
-    new Set(["before", "pendingInitial", "pending", "unknown", "answered", "history", "delivery"].map(phase => sideReadKey(stage[phase])))
-      .size === 7,
+    new Set(["before", "pendingInitial", "pending", "unknown", "answered", "history", "delivery"].map(phase => sideReadKey(stage[phase]))).size === 7,
     "问答恢复复用了阶段观察",
   );
   const ui = {};
@@ -2079,20 +1984,14 @@ export async function verifyQuestionReceiptRecoveryStage(stage, request, options
       value.threadId === (control ? controlThreadId : threadId) && !value.loading && value.promptEditable === true,
       "问答恢复 UI 未显示准确会话的可用编辑器",
     );
-    invariant(
-      value.prompt === (control ? stage.controlDraft : stage.mainDraft) && domContainsText(dom.bytes, value.prompt),
-      "问答恢复覆盖或丢失普通草稿",
-    );
+    invariant(value.prompt === (control ? stage.controlDraft : stage.mainDraft) && domContainsText(dom.bytes, value.prompt), "问答恢复覆盖或丢失普通草稿");
     ui[name] = value;
   }
   const deletion = value => (value.menuItems || []).filter(item => item.name === "删除会话" && item.visible);
   invariant(deletion(ui.unknownUi).length === 1 && deletion(ui.unknownUi)[0].enabled === false, "没有真实观察到未知回执关联的删除锁");
   invariant(!["stop", "sending"].includes(ui.unknownUi.send?.action), "不能把仍在生成期间的删除禁用当作未知回执锁");
   invariant(
-    deletion(ui.unlockedUi).length === 1 &&
-      deletion(ui.unlockedUi)[0].enabled === true &&
-      !ui.unlockedUi.confirmation &&
-      !ui.unlockedUi.approvalText,
+    deletion(ui.unlockedUi).length === 1 && deletion(ui.unlockedUi)[0].enabled === true && !ui.unlockedUi.confirmation && !ui.unlockedUi.approvalText,
     "原回执恢复后删除入口未解除或仍有原问题卡片",
   );
   invariant(!ui.reloadedUi.approvalText && !ui.reloadedUi.notice?.includes("回答已提交"), "刷新后已回答问题复活或仍显示已移除的成功提示");
@@ -2115,10 +2014,7 @@ export async function verifyQuestionReceiptRecoveryStage(stage, request, options
     data.history.capturedAt,
     data.delivery.capturedAt,
   ].map(timestamp);
-  invariant(
-    times.every(Number.isFinite) && times.every((value, index) => !index || value >= times[index - 1]),
-    "问答恢复阶段时间倒退或复用刷新前的观察",
-  );
+  invariant(times.every(Number.isFinite) && times.every((value, index) => !index || value >= times[index - 1]), "问答恢复阶段时间倒退或复用刷新前的观察");
   return verifyQuestionReceiptRecoveryFacts(data, {
     ...request,
     questionReloadStartedAt: stage.questionReloadStartedAt,
@@ -2143,9 +2039,7 @@ async function verifyQuestionReceiptRecovery(entry, report, driverStages, option
     main?.runId === report.runId && control?.runId === report.runId && stage.threadId === main.id && stage.controlThreadId === control.id,
     "问答恢复对象没有本轮归属",
   );
-  const business = Object.values(report.actions || {}).filter(
-    action => action.caseId === entry.id && ["send", "answer"].includes(action.kind),
-  );
+  const business = Object.values(report.actions || {}).filter(action => action.caseId === entry.id && ["send", "answer"].includes(action.kind));
   invariant(
     business.length === 2 && business.includes(ask) && business.includes(answer) && ask.caseId === entry.id && answer.caseId === entry.id,
     "问答恢复不能借用旧动作或重复提交",
@@ -2189,41 +2083,23 @@ function domContainsText(bytes, text) {
 
 async function verifyLocalUiRestore(restore, nativeRecords, report, options) {
   invariant(
-    nonempty(restore.threadId) &&
-      nonempty(restore.originalInput) &&
-      nonempty(restore.optimizedPrompt) &&
-      restore.originalInput !== restore.optimizedPrompt,
+    nonempty(restore.threadId) && nonempty(restore.originalInput) && nonempty(restore.optimizedPrompt) && restore.originalInput !== restore.optimizedPrompt,
     "恢复原文缺少准确会话、原输入或实际优化文本",
   );
   const before = restore.beforeUi,
     after = restore.afterUi;
   const beforeFiles = await verifyUiEvidence(before, options);
   const afterFiles = await verifyUiEvidence(after, options);
-  invariant(
-    before.observation.threadId === restore.threadId && after.observation.threadId === restore.threadId,
-    "恢复原文前后不是同一会话",
-  );
-  invariant(
-    before.observation.prompt === restore.optimizedPrompt && after.observation.prompt === restore.originalInput,
-    "恢复原文前后的 composer 文本不匹配",
-  );
+  invariant(before.observation.threadId === restore.threadId && after.observation.threadId === restore.threadId, "恢复原文前后不是同一会话");
+  invariant(before.observation.prompt === restore.optimizedPrompt && after.observation.prompt === restore.originalInput, "恢复原文前后的 composer 文本不匹配");
   invariant(
     domContainsText(beforeFiles.dom.bytes, restore.optimizedPrompt) && domContainsText(afterFiles.dom.bytes, restore.originalInput),
     "恢复原文的原始 DOM 没有对应的优化文本或原输入",
   );
-  const times = [
-    report.runStartedAt || report.startedAt,
-    before.at,
-    before.observation.at,
-    after.at,
-    after.observation.at,
-    restore.at,
-    report.finishedAt,
-  ].map(timestamp);
-  invariant(
-    times.every(Number.isFinite) && times.every((value, index) => index === 0 || value >= times[index - 1]),
-    "恢复原文的取证时间顺序无效",
+  const times = [report.runStartedAt || report.startedAt, before.at, before.observation.at, after.at, after.observation.at, restore.at, report.finishedAt].map(
+    timestamp,
   );
+  invariant(times.every(Number.isFinite) && times.every((value, index) => index === 0 || value >= times[index - 1]), "恢复原文的取证时间顺序无效");
   const optimization = nativeRecords.find(
     record =>
       record.facts.threadId === restore.threadId &&
@@ -2232,13 +2108,7 @@ async function verifyLocalUiRestore(restore, nativeRecords, report, options) {
       record.facts.optimizedPrompt === restore.optimizedPrompt,
   );
   invariant(optimization, "恢复原文没有同一原始优化回执的 originalInput/optimizedPrompt 完成事实");
-  return JSON.stringify([
-    beforeFiles.dom.sha256,
-    afterFiles.dom.sha256,
-    beforeFiles.screenshot.sha256,
-    afterFiles.screenshot.sha256,
-    optimization.sha256,
-  ]);
+  return JSON.stringify([beforeFiles.dom.sha256, afterFiles.dom.sha256, beforeFiles.screenshot.sha256, afterFiles.screenshot.sha256, optimization.sha256]);
 }
 
 function verifyEnvironmentLeaseHistory(stages, report, entry) {
@@ -2281,15 +2151,11 @@ function verifyEnvironmentLeaseHistory(stages, report, entry) {
     const captureTime = record => timestamp(record.facts.capturedAt ?? record.facts.timestamp ?? record.facts.submittedAt);
     const acquiredAt = Math.max(...group.acquisitions.map(captureTime));
     const inspectedAt = Math.max(...group.inspections.map(captureTime));
-    invariant(
-      Number.isFinite(acquiredAt) && Number.isFinite(inspectedAt) && inspectedAt >= acquiredAt,
-      "环境租约的最终原始检查早于 acquire",
-    );
+    invariant(Number.isFinite(acquiredAt) && Number.isFinite(inspectedAt) && inspectedAt >= acquiredAt, "环境租约的最终原始检查早于 acquire");
     const finalInspections = group.inspections.filter(record => captureTime(record) === inspectedAt);
     invariant(
       finalInspections.every(
-        record =>
-          isDeepStrictEqual(record.facts.originalState, originalState) && isDeepStrictEqual(record.facts.currentState, originalState),
+        record => isDeepStrictEqual(record.facts.originalState, originalState) && isDeepStrictEqual(record.facts.currentState, originalState),
       ),
       "环境租约最终 inspect 的原始 originalState/currentState 与 acquire 不一致；布尔声明不能替代状态",
     );
@@ -2300,10 +2166,7 @@ function verifyEnvironmentLeaseHistory(stages, report, entry) {
  * 离线验收。requiredCases / scriptVersion / caseContracts 必须由当前 runner 传入，
  * 不能从待验收报告本身取出后作为“预期值”。
  */
-export async function verifyRemoteAccessReport(
-  reportOrPath,
-  { requiredCases, scriptVersion, root = repositoryRoot, baseDir, caseContracts = {} } = {},
-) {
+export async function verifyRemoteAccessReport(reportOrPath, { requiredCases, scriptVersion, root = repositoryRoot, baseDir, caseContracts = {} } = {}) {
   const problems = [];
   let report;
   let reportDirectory = baseDir;
@@ -2405,10 +2268,7 @@ export async function verifyRemoteAccessReport(
       const caseContract = caseContracts[entry.id] || definition.nativeContract || {};
       for (const requiredStep of caseContract.requiredDriverSteps || []) {
         invariant(
-          nonempty(requiredStep.driver) &&
-            nonempty(requiredStep.operation) &&
-            Number.isSafeInteger(requiredStep.count) &&
-            requiredStep.count > 0,
+          nonempty(requiredStep.driver) && nonempty(requiredStep.operation) && Number.isSafeInteger(requiredStep.count) && requiredStep.count > 0,
           "源码的驱动步骤契约无效",
         );
         const matches = entry.evidence.filter(
@@ -2416,11 +2276,7 @@ export async function verifyRemoteAccessReport(
         );
         const proofKeys = matches.map(value =>
           [
-            ...new Set(
-              (value.records || []).map(record =>
-                JSON.stringify([record.sha256, record.threadId, record.receiptId, record.readId, record.eventId]),
-              ),
-            ),
+            ...new Set((value.records || []).map(record => JSON.stringify([record.sha256, record.threadId, record.receiptId, record.readId, record.eventId]))),
           ].sort(),
         );
         const uniqueSteps = new Set(proofKeys.map(value => JSON.stringify(value)));
@@ -2439,30 +2295,20 @@ export async function verifyRemoteAccessReport(
             : [],
       );
       const requiresNative =
-        request.actions.length > 0 ||
-        entry.nativeExpectations ||
-        definition.nativeContract ||
-        caseContracts[entry.id] ||
-        /^scenario\./.test(entry.id);
+        request.actions.length > 0 || entry.nativeExpectations || definition.nativeContract || caseContracts[entry.id] || /^scenario\./.test(entry.id);
       const verifiedNative = requiresNative ? await verifyNativeEvidence(native, request, options) : [];
       const restores = entry.evidence.filter(value => value.kind === "local-ui-restore");
       const restoreKeys = new Set();
       for (const restore of restores) restoreKeys.add(await verifyLocalUiRestore(restore, verifiedNative, report, options));
       if (caseContract.requiredUiRestores !== undefined) {
-        invariant(
-          Number.isSafeInteger(caseContract.requiredUiRestores) && caseContract.requiredUiRestores > 0,
-          "源码的恢复原文次数契约无效",
-        );
+        invariant(Number.isSafeInteger(caseContract.requiredUiRestores) && caseContract.requiredUiRestores > 0, "源码的恢复原文次数契约无效");
         invariant(
           restoreKeys.size >= caseContract.requiredUiRestores,
           `缺少恢复原文的真实 UI 步骤，需要 ${caseContract.requiredUiRestores} 次，实际 ${restoreKeys.size} 次`,
         );
       }
       for (const stage of entry.evidence.filter(value => value.kind === "native")) {
-        invariant(
-          stage.request && stage.request.caseId === entry.id && stage.request.runId === report.runId,
-          "原生核验阶段缺少本轮的准确请求",
-        );
+        invariant(stage.request && stage.request.caseId === entry.id && stage.request.runId === report.runId, "原生核验阶段缺少本轮的准确请求");
         await verifyNativeEvidence(
           stage.records,
           {
@@ -2493,8 +2339,7 @@ export async function verifyRemoteAccessReport(
           expectedFacts: step.request.expectedFacts || {},
           expectations: [...(step.request.expectations || []), { fact: "operation", op: "equals", value: step.operation }],
         };
-        if (fixed.capturedAfter !== undefined)
-          invariant(timestamp(fixed.capturedAfter) >= timestamp(fixed.runStartedAt), "外部驱动步骤起点早于本轮");
+        if (fixed.capturedAfter !== undefined) invariant(timestamp(fixed.capturedAfter) >= timestamp(fixed.runStartedAt), "外部驱动步骤起点早于本轮");
         const records = await verifyNativeEvidence(step.records, fixed, options);
         verifiedDriverStages.push({ step, records });
         if (["android", "files"].includes(step.driver))
@@ -2587,8 +2432,7 @@ export async function verifyRemoteAccessReport(
   // 必测以外也不能夹带送达不明、正在执行或“通过但无证据”的案例。
   for (const entry of report.cases) {
     if (entry.status === "unknown" || entry.inProgress) problems.push(`${entry.id}: 存在未结束或未知的案例状态`);
-    if (entry.status === "passed" && (!entry.stepsCompleted || !entry.evidence?.length))
-      problems.push(`${entry.id}: 通过状态缺少完成步骤或证据`);
+    if (entry.status === "passed" && (!entry.stepsCompleted || !entry.evidence?.length)) problems.push(`${entry.id}: 通过状态缺少完成步骤或证据`);
   }
   return { passed: problems.length === 0, problems, runId: report.runId };
 }

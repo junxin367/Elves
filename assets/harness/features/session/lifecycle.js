@@ -262,8 +262,7 @@ function openStream({ suppressErrors = false } = {}) {
         if (!(await syncConnectionState(current, { preserveGrace: wasSoftReconnecting, reason: "stream-open" }))) return;
         for (const record of allReceipts()) void resolvePending(record);
         const retiredReads = typeof foregroundReadsRetired === "boolean" && foregroundReadsRetired;
-        const needsFullRefresh =
-          !wasSoftReconnecting || retiredReads || current.hasContinuousCursor !== true || selectedThreadReadIncomplete();
+        const needsFullRefresh = !wasSoftReconnecting || retiredReads || current.hasContinuousCursor !== true || selectedThreadReadIncomplete();
         if (needsFullRefresh) {
           setForegroundReadsRetired(false);
           if (retiredReads) {
@@ -392,10 +391,7 @@ export function startConnectionPoll(deviceId) {
     // 将背景 /api/session 轮询从 15s 降频至 45s，显著减少移动公网后台请求与弱网抖动。
     const wsActivityAt = typeof stream?.lastActivityAt === "number" ? stream.lastActivityAt : 0;
     const wsRecentlyActive =
-      stream?.readyState === EventSource.OPEN &&
-      wsActivityAt > 0 &&
-      now >= wsActivityAt &&
-      now - wsActivityAt < ACTIVE_WS_ACTIVITY_FRESH_MS;
+      stream?.readyState === EventSource.OPEN && wsActivityAt > 0 && now >= wsActivityAt && now - wsActivityAt < ACTIVE_WS_ACTIVITY_FRESH_MS;
     if (
       getConnected() &&
       !(typeof connectionReconnecting === "boolean" && connectionReconnecting) &&
@@ -427,10 +423,7 @@ export function startConnectionPoll(deviceId) {
         // 若轮询在途期间被跨代次主动 abort 或已切入离线，静默退役旧轮询，
         // 绝不把跨代次主动取消误判为后台轮询失败并无故触发 poll 宽限或快探。
         const networkGenChanged =
-          requestNetworkGen !== undefined &&
-          typeof networkAuthority === "object" &&
-          networkAuthority &&
-          requestNetworkGen !== networkAuthority.generation;
+          requestNetworkGen !== undefined && typeof networkAuthority === "object" && networkAuthority && requestNetworkGen !== networkAuthority.generation;
         const abortedOrOfflineAfterGenChange =
           networkGenChanged && (error?.connectionProbeAborted === true || error?.name === "AbortError" || !isNetworkOnline());
         if (isCurrent() && !abortedOrOfflineAfterGenChange) {
@@ -452,8 +445,7 @@ export function startConnectionPoll(deviceId) {
       }
       if (!isCurrent()) return;
       const effectiveNetworkGen =
-        (typeof sessionRecoveryReads !== "undefined" ? sessionRecoveryReads.get(current)?.networkGeneration : undefined) ??
-        requestNetworkGen;
+        (typeof sessionRecoveryReads !== "undefined" ? sessionRecoveryReads.get(current)?.networkGeneration : undefined) ?? requestNetworkGen;
       // 轮询请求真实发起后若网络代次已切入离线，此迟到响应属于断网前在途请求，直接丢弃，绝不闪回在线或强建 WS。
       if (
         effectiveNetworkGen !== undefined &&
@@ -486,10 +478,7 @@ export function startConnectionPoll(deviceId) {
       // 轮询回写新 session 后非主面板后端的可用态可能变化，需与 syncConnectionState 对称通知侧边面板刷新连接态。
       notifySidePanesConnectionChanged(streamOpen);
       // 连接在线不等于当前会话已读完；只补失败或未完成的读取，成功后停止补读。
-      if (
-        getConnected() &&
-        (!wasConnected || (selectedThreadReadIncomplete() && !selectionController && !getMainConversationPane()?.hasInFlightRead?.()))
-      )
+      if (getConnected() && (!wasConnected || (selectedThreadReadIncomplete() && !selectionController && !getMainConversationPane()?.hasInFlightRead?.())))
         void withRecoveryErrorSilence(() => refreshAll({ fresh: true })).catch(() => {});
       void recoverQuestionReceipts();
       renderApprovals();
@@ -613,8 +602,7 @@ async function connectPage(signal) {
         throw new Error("设备授权仍在其他页面变更，请稍后重新连接；已保存的新授权草稿未被清理。");
       }
       storageError = error;
-      for (const record of allReceipts())
-        if (record.recoveryRef && !record.draft) Object.assign(record, { invalid: true, recoveryUnavailable: true });
+      for (const record of allReceipts()) if (record.recoveryRef && !record.draft) Object.assign(record, { invalid: true, recoveryUnavailable: true });
       break;
     }
   }
@@ -750,9 +738,7 @@ export function probeConnectionRecovery({ quiet = false, preserveGrace = false, 
   // 真实切网（如黑洞 Wi-Fi → 5G）或显式替换且旧探测已挂起超过 400ms 时，主动退役旧网卡上可能死等 15s 的探测；
   // 400ms 内的并发触发（如手动点击与 online 事件连发）仍合并为同一请求。
   const shouldReplaceStale =
-    connectionRecoveryRequest?.scope === scope &&
-    (replacePending || reason === "route-change") &&
-    now - (connectionRecoveryRequest.startedAt || 0) >= 400;
+    connectionRecoveryRequest?.scope === scope && (replacePending || reason === "route-change") && now - (connectionRecoveryRequest.startedAt || 0) >= 400;
   if (connectionRecoveryRequest?.scope === scope && !shouldReplaceStale) {
     // 后台静默快探进行中用户手动点击顶部指示器时，立即切为可见探测态并标记强制刷新会话。
     if (!quiet) {
@@ -848,12 +834,7 @@ export function probeConnectionRecovery({ quiet = false, preserveGrace = false, 
       for (const record of allReceipts()) void resolvePending(record);
       const retiredReads = typeof foregroundReadsRetired === "boolean" && foregroundReadsRetired;
       const needsRefresh =
-        wasHardDisconnected ||
-        request.forceRefresh ||
-        !preserveGrace ||
-        retiredReads ||
-        stream?.hasContinuousCursor !== true ||
-        selectedThreadReadIncomplete();
+        wasHardDisconnected || request.forceRefresh || !preserveGrace || retiredReads || stream?.hasContinuousCursor !== true || selectedThreadReadIncomplete();
       if (needsRefresh) {
         setForegroundReadsRetired(false);
         if (retiredReads) {
@@ -879,8 +860,7 @@ export async function refreshConnectionFromIndicator() {
   const scope = privateInputScope(session);
   try {
     const applied = await probeConnectionRecovery({ reason: "manual", replacePending: true });
-    if (applied && !getPageLeaving() && !document.hidden && scope === privateInputScope(session))
-      await Promise.all([loadModels(true), refreshSkillCatalog()]);
+    if (applied && !getPageLeaving() && !document.hidden && scope === privateInputScope(session)) await Promise.all([loadModels(true), refreshSkillCatalog()]);
   } catch (error) {
     if (!getPageLeaving() && !document.hidden && scope === privateInputScope(session)) notice(connectionErrorMessage(error), true);
   }

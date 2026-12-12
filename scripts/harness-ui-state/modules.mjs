@@ -420,10 +420,7 @@ const modules = {
       serializeFileMentionDraftEntry: value => value,
     }),
   ],
-  inputContent: [
-    "features/composer/input-content.js",
-    () => ({ queuedMessageInputDraft: () => ({}), composerInputContent: () => ({ prompt: "" }) }),
-  ],
+  inputContent: ["features/composer/input-content.js", () => ({ queuedMessageInputDraft: () => ({}), composerInputContent: () => ({ prompt: "" }) })],
   metricsView: ["features/composer/metrics-view.js"],
   metrics: [
     "features/composer/metrics.js",
@@ -738,10 +735,7 @@ const modules = {
       setSending: noop,
     }),
   ],
-  sendTiming: [
-    "features/composer/send-timing.js",
-    () => ({ beginSendTiming: noop, observeSendTimingQueue: noop, observeSendTimingMessages: noop }),
-  ],
+  sendTiming: ["features/composer/send-timing.js", () => ({ beginSendTiming: noop, observeSendTimingQueue: noop, observeSendTimingMessages: noop })],
   sessionAuxController: ["features/composer/session-aux-controller.js"],
   sessionComposer: ["features/composer/session-composer.js"],
   sessionMenuController: ["features/composer/session-menu-controller.js"],
@@ -1747,10 +1741,7 @@ const modules = {
       prefetchReadViews: asyncNoop,
     }),
   ],
-  conversationNaming: [
-    "features/settings/conversation-naming.js",
-    () => ({ mountConversationNaming: () => ({ show: noop, hide: noop, dispose: noop }) }),
-  ],
+  conversationNaming: ["features/settings/conversation-naming.js", () => ({ mountConversationNaming: () => ({ show: noop, hide: noop, dispose: noop }) })],
   settingsDialog: ["features/settings/dialog.js", () => ({ openSettingsDialog: noop })],
   instanceApiSettings: ["features/settings/instance-api-settings.js", () => ({ mountInstanceApiSettings: () => ({ dispose: noop }) })],
   instanceSettingsCache: [
@@ -1770,10 +1761,7 @@ const modules = {
     }),
   ],
   mcpSettings: ["features/settings/mcp-settings.js", () => ({ mountMcpSettings: () => ({ show: noop, hide: noop, dispose: noop }) })],
-  remoteSettings: [
-    "features/settings/remote-settings.js",
-    () => ({ mountRemoteSettings: () => ({ show: noop, hide: noop, dispose: noop }) }),
-  ],
+  remoteSettings: ["features/settings/remote-settings.js", () => ({ mountRemoteSettings: () => ({ show: noop, hide: noop, dispose: noop }) })],
   sharedState: [
     "features/settings/shared-state.js",
     () => ({
@@ -1794,10 +1782,7 @@ const modules = {
       saveSharedSettings: asyncNoop,
     }),
   ],
-  skillsSettings: [
-    "features/settings/skills-settings.js",
-    () => ({ mountSkillsSettings: () => ({ show: noop, hide: noop, dispose: noop }) }),
-  ],
+  skillsSettings: ["features/settings/skills-settings.js", () => ({ mountSkillsSettings: () => ({ show: noop, hide: noop, dispose: noop }) })],
   shellState: [
     "features/shell-state.js",
     () => ({
@@ -1935,10 +1920,7 @@ const modules = {
   readState: ["features/sidebar/read-state.js", () => ({ syncSideThreadUnread: noop, syncClientUnreadBadge: noop })],
   searchAutoClose: ["features/sidebar/search-auto-close.js"],
   searchState: ["features/sidebar/search-state.js"],
-  selectedThreadReconcile: [
-    "features/sidebar/selected-thread-reconcile.js",
-    () => ({ createSelectedThreadReconciler: () => ({ reconcile: () => {} }) }),
-  ],
+  selectedThreadReconcile: ["features/sidebar/selected-thread-reconcile.js", () => ({ createSelectedThreadReconciler: () => ({ reconcile: () => {} }) })],
   sidebar: ["features/sidebar/sidebar.js"],
   threadDeletion: [
     "features/sidebar/thread-deletion.js",
@@ -2141,10 +2123,7 @@ const modules = {
     }),
   ],
   mediaMenu: ["ui/media-menu.js", () => ({ bindImageContextMenu: noop })],
-  menuParts: [
-    "ui/menu-parts.js",
-    () => ({ COMPACT_CONTEXT_MENU_MIN_WIDTH: 112, configureModelMenuWidth: noop, shouldShowMenuSearch: () => false }),
-  ],
+  menuParts: ["ui/menu-parts.js", () => ({ COMPACT_CONTEXT_MENU_MIN_WIDTH: 112, configureModelMenuWidth: noop, shouldShowMenuSearch: () => false })],
   mobileScreen: [
     "ui/mobile-screen.js",
     () => ({

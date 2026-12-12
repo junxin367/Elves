@@ -712,12 +712,7 @@ export function createAutoFollowScroller(
     if (disposed || !isActive() || event.defaultPrevented) return;
     // 放行 Alt/Ctrl/Meta 组合快捷键（如 OPT-012 导航栏 Alt+ArrowUp/Down），避免被误判为普通方向键触发 reengage。
     if (event.altKey || event.ctrlKey || event.metaKey) return;
-    if (
-      typeof Element === "function" &&
-      event.target instanceof Element &&
-      event.target.closest("input, textarea, select, [contenteditable]")
-    )
-      return;
+    if (typeof Element === "function" && event.target instanceof Element && event.target.closest("input, textarea, select, [contenteditable]")) return;
     if (el.scrollHeight <= el.clientHeight + 1) return;
     if (event.key === "ArrowUp" || event.key === "PageUp" || event.key === "Home" || (event.key === " " && event.shiftKey)) {
       clearProgrammaticNavigation();

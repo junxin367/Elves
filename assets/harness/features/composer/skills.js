@@ -8,22 +8,9 @@ import { getConnected, getPageLeaving, session } from "../../core/state.js";
 import { readCache } from "../../core/stores.js";
 import { randomId } from "../../core/util.js";
 import { api, promoteReadPriority } from "../api.js";
-import {
-  awaitCatalogReplacement,
-  createCatalogBackoff,
-  createSingleFlightTracker,
-  createTimestampedMemoryCache,
-} from "./catalog-resource.js";
+import { awaitCatalogReplacement, createCatalogBackoff, createSingleFlightTracker, createTimestampedMemoryCache } from "./catalog-resource.js";
 import { modelContextKey } from "./model-catalog.js";
-import {
-  modelDefaults,
-  modelsLoadedAt,
-  modelsNeedsRevalidate,
-  modelsPromise,
-  modelsRetryAt,
-  modelsScope,
-  setModelDefaults,
-} from "./options-state.js";
+import { modelDefaults, modelsLoadedAt, modelsNeedsRevalidate, modelsPromise, modelsRetryAt, modelsScope, setModelDefaults } from "./options-state.js";
 import {
   appliedGlobalSkills,
   appliedSkillCatalog,
@@ -168,11 +155,8 @@ export function scheduleCatalogRefresh() {
     time = Date.now();
   const due = loadedAt => loadedAt + catalogCacheMs - catalogRefreshAheadMs;
   if (online && modelsLoadedAt && !modelsPromise) {
-    const modelsFreshNow =
-      !(typeof modelsNeedsRevalidate === "boolean" && modelsNeedsRevalidate) && catalogFresh({ loadedAt: modelsLoadedAt });
-    deadlines.push(
-      Math.max(modelDefaults.fastModeAvailability?.available === null ? time : modelsFreshNow ? due(modelsLoadedAt) : time, modelsRetryAt),
-    );
+    const modelsFreshNow = !(typeof modelsNeedsRevalidate === "boolean" && modelsNeedsRevalidate) && catalogFresh({ loadedAt: modelsLoadedAt });
+    deadlines.push(Math.max(modelDefaults.fastModeAvailability?.available === null ? time : modelsFreshNow ? due(modelsLoadedAt) : time, modelsRetryAt));
   }
   const writable = isSkillTargetWritable();
   const context = online && writable ? activeSkillCatalogContext() : null;
@@ -180,13 +164,7 @@ export function scheduleCatalogRefresh() {
   const key = context && instanceOk && skillScopeKey(context.scope);
   const record = key && skillCatalogs.get(key);
   const isolated = ["claude", "antigravity"].includes(context?.payload.backend);
-  if (
-    context &&
-    instanceOk &&
-    (record || (!isolated && globalSkillsLoadedAt)) &&
-    !skillFlight.get(key) &&
-    skillLoading?.scope !== context.scope
-  ) {
+  if (context && instanceOk && (record || (!isolated && globalSkillsLoadedAt)) && !skillFlight.get(key) && skillLoading?.scope !== context.scope) {
     const stale = !skillCatalogFresh(context.scope);
     deadlines.push(
       Math.max(
@@ -235,8 +213,7 @@ function syncSkillRecordCapabilities(record, { syncFromComposer = false } = {}) 
   if (record?.backend === "antigravity" && record.nativeCapabilities) {
     // Antigravity 原生能力按当前会话/项目工作区保留在 skillCatalogs 中，不写入同实例共享的 modelDefaults，避免跨项目串味；
     // 其中 `fork`/`side` 为实例级 ACP `initialize` 能力，`goal` 按当前 `(instanceId, cwd)` 同步到所有非临时 AGY 面板（含主会话与持久侧边）。
-    const forkChanged =
-      syncAntigravityForkCapability(record.instanceId, record.nativeCapabilities.fork, record.nativeCapabilities.forkHistory) === true;
+    const forkChanged = syncAntigravityForkCapability(record.instanceId, record.nativeCapabilities.fork, record.nativeCapabilities.forkHistory) === true;
     const sideChanged = syncAntigravitySideCapability(record.instanceId, record.nativeCapabilities.side) === true;
     const goalChanged =
       syncAntigravityGoalCapability(record.instanceId, record.nativeCapabilities.goal, {
@@ -318,8 +295,7 @@ async function hydrateSkillCatalogFromCache(scope, payload, { owner, revision })
       const legacy = await optionalCachedRead(readCache.get(owner, "skills", legacyKey), 50);
       if (legacy) {
         const legacyCwdKey = skillCwdKey(legacy.cwd);
-        const legacyResolved =
-          isolatedBackend && legacyCwdKey ? JSON.stringify([isolatedBackend, payload.instanceId, legacyCwdKey]) : legacyCwdKey;
+        const legacyResolved = isolatedBackend && legacyCwdKey ? JSON.stringify([isolatedBackend, payload.instanceId, legacyCwdKey]) : legacyCwdKey;
         if (!legacyResolved || legacyResolved === key) cached = legacy;
       }
     }
@@ -331,9 +307,7 @@ async function hydrateSkillCatalogFromCache(scope, payload, { owner, revision })
       cached.data.every(validCachedSkill) &&
       cached.globalPaths.every(path => typeof path === "string") &&
       (isolatedBackend
-        ? cached.backend === isolatedBackend &&
-          cached.instanceId === payload.instanceId &&
-          cached.data.every(skill => skill.backend === isolatedBackend)
+        ? cached.backend === isolatedBackend && cached.instanceId === payload.instanceId && cached.data.every(skill => skill.backend === isolatedBackend)
         : !["claude", "antigravity"].includes(cached.backend) && catalogUsable({ loadedAt: globalSkillsLoadedAt }))
     ) {
       // 纯 Claude/Antigravity 冷启动若尚未恢复全局失效代次，在命中持久化缓存时补读一次 epoch，防旧目录误判新鲜。
@@ -347,11 +321,7 @@ async function hydrateSkillCatalogFromCache(scope, payload, { owner, revision })
       if (!current()) return null;
       const cachedCwdKey = skillCwdKey(cached.cwd);
       const resolvedKey =
-        isolatedBackend && cachedCwdKey
-          ? JSON.stringify([isolatedBackend, payload.instanceId, cachedCwdKey])
-          : isolatedBackend
-            ? key
-            : cachedCwdKey || key;
+        isolatedBackend && cachedCwdKey ? JSON.stringify([isolatedBackend, payload.instanceId, cachedCwdKey]) : isolatedBackend ? key : cachedCwdKey || key;
       if (resolvedKey !== key && resolvedKey !== legacyKey) skillScopeAliases.set(scope, resolvedKey);
       // 委托时间戳单调缓存写入：慢盘旧回包绝不会覆盖读盘期间内存已拉回的更新鲜网络目录。
       return skillMemoryCache.put(resolvedKey, cached, {
@@ -407,12 +377,7 @@ async function hydrateSkillCatalogOnly(scope, payload, { paneScope = false } = {
   return cached;
 }
 
-async function readSkillCatalog(
-  scope,
-  payload,
-  force,
-  { paneScope = false, background = false, loadingRef = null, forceRefreshIf = null } = {},
-) {
+async function readSkillCatalog(scope, payload, force, { paneScope = false, background = false, loadingRef = null, forceRefreshIf = null } = {}) {
   const owner = privateInputScope(session),
     revision = skillCatalogRevision;
   const isolatedBackend = ["claude", "antigravity"].includes(payload.backend) ? payload.backend : "";
@@ -486,18 +451,14 @@ async function refreshSkillCatalogRecord(scope, payload, force, { paneScope = fa
       claude &&
       (result.backend !== "claude" ||
         result.instanceId !== payload.instanceId ||
-        result.data.some(
-          skill => skill.backend !== "claude" || skill.command !== skill.name || skill.path !== `claude-skill:${skill.command}`,
-        ))
+        result.data.some(skill => skill.backend !== "claude" || skill.command !== skill.name || skill.path !== `claude-skill:${skill.command}`))
     )
       throw new Error("Claude Skill 目录与当前实例不匹配");
     if (
       antigravity &&
       (result.backend !== "antigravity" ||
         result.instanceId !== payload.instanceId ||
-        result.data.some(
-          skill => skill.backend !== "antigravity" || skill.command !== skill.name || skill.path !== `antigravity-skill:${skill.command}`,
-        ))
+        result.data.some(skill => skill.backend !== "antigravity" || skill.command !== skill.name || skill.path !== `antigravity-skill:${skill.command}`))
     )
       throw new Error("Antigravity ACP 命令目录与当前实例不匹配");
     const data = result.data;
@@ -544,8 +505,7 @@ async function refreshSkillCatalogRecord(scope, payload, force, { paneScope = fa
       onEvict: oldest => skillBackoff.clear(oldest),
     });
     skillBackoff.clear([key, resolvedKey, latestKey]);
-    if (!isolated)
-      cacheDisplayData("skills", "global", { data: globalSkillChoices, loadedAt, epoch: globalSkillEpoch }, { maxAge: catalogFallbackMs });
+    if (!isolated) cacheDisplayData("skills", "global", { data: globalSkillChoices, loadedAt, epoch: globalSkillEpoch }, { maxAge: catalogFallbackMs });
     cacheDisplayData("skills", resolvedKey, record, { maxAge: catalogFallbackMs });
     // 无项目新建会话（projectless）重启前尚无后端默认 cwd，按原 context 键补写一份别名；
     // 有项目/已有会话已由 skillScopeKey 按 cwd 归一化共享，不再按每个 threadId 冗余双写挤占 64 条缓存槽位。
@@ -630,12 +590,7 @@ export async function loadSkillChoices(scope, payload, { force = false, backgrou
     let record = null;
     try {
       record = await readSkillCatalog(scope, payload, force, { background, loadingRef: loading, forceRefreshIf });
-      if (
-        record &&
-        version === skillLoadVersion &&
-        selection === readMainSessionState().selectionVersion &&
-        privateInputScope(session) === owner
-      ) {
+      if (record && version === skillLoadVersion && selection === readMainSessionState().selectionVersion && privateInputScope(session) === owner) {
         applySkillCatalog(skillCatalogs.get(skillScopeKey(scope)) || record, scope);
         // 冷启动命中新鲜 IndexedDB 缓存时不会再触发远端响应广播，此处统一通知已挂载面板及时展开斜杠菜单。
         notifyAllPanesSkillsUpdated(scope);
@@ -728,12 +683,7 @@ function syncSkillCatalogTarget(
       notifySkillRecordCapabilities(cached, scope, { syncFromComposer });
     }
     const extraRefreshNeeded = typeof forceRefreshIf === "function" && forceRefreshIf(cached) === true;
-    if (
-      online &&
-      (skillCatalogNeedsRefresh(scope) || extraRefreshNeeded) &&
-      !skillFlight.get(key) &&
-      (interactive || skillBackoff.canAutoRetry(key))
-    ) {
+    if (online && (skillCatalogNeedsRefresh(scope) || extraRefreshNeeded) && !skillFlight.get(key) && (interactive || skillBackoff.canAutoRetry(key))) {
       void refreshSkillCatalogRecord(scope, payload, true, { paneScope, background: !interactive }).catch(() => {});
     }
     if (!paneScope) scheduleCatalogRefresh();
@@ -803,8 +753,7 @@ export function ensureAntigravityCommandCatalog({ interactive = false } = {}) {
       // 升级前落盘的旧缓存缺少布尔型 fork / forkHistory / side 能力时，先沿用旧目录，再在后台受退避保护强刷补齐一次；
       // 若旧版服务端成功返回仍不携带对应字段，记录 forkProbed / forkHistoryProbed 避免每次点击 + 或切会话反复拉起探测。
       forceRefreshIf: cached =>
-        ((typeof cached?.nativeCapabilities?.fork !== "boolean" || typeof cached?.nativeCapabilities?.side !== "boolean") &&
-          cached?.forkProbed !== true) ||
+        ((typeof cached?.nativeCapabilities?.fork !== "boolean" || typeof cached?.nativeCapabilities?.side !== "boolean") && cached?.forkProbed !== true) ||
         (typeof cached?.nativeCapabilities?.forkHistory !== "boolean" && cached?.forkHistoryProbed !== true),
     });
     return;

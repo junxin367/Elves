@@ -208,8 +208,7 @@ registerOverlay({
     if (hasPendingPopup()) {
       const trigger = pendingPopup?.trigger;
       if (reason === "escape") {
-        const openDialog =
-          typeof document !== "undefined" && typeof document.querySelector === "function" ? document.querySelector("dialog[open]") : null;
+        const openDialog = typeof document !== "undefined" && typeof document.querySelector === "function" ? document.querySelector("dialog[open]") : null;
         const occludedByExternalDialog = !!openDialog && !trigger?.closest?.("dialog[open]");
         cancelPendingPopup();
         // 等待窗内按 Esc 只取消待展开菜单并消费本次事件，避免穿透收起右侧面板或退出关联会话；

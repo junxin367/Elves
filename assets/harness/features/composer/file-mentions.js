@@ -61,10 +61,7 @@ export function formatFileMentionToken(path, isDir = false) {
   if (!parsed.path) return "";
   const effectiveDir = Boolean(isDir || parsed.isDirHint);
   const displayPath = effectiveDir ? `${parsed.path}/` : parsed.path;
-  const stopRe =
-    typeof UNQUOTED_TOKEN_STOP_RE !== "undefined"
-      ? UNQUOTED_TOKEN_STOP_RE
-      : /[\s`<>'",;!?\uFF08\uFF09\u3010\u3011，。、；：！？《》「」『』“”‘’]/;
+  const stopRe = typeof UNQUOTED_TOKEN_STOP_RE !== "undefined" ? UNQUOTED_TOKEN_STOP_RE : /[\s`<>'",;!?\uFF08\uFF09\u3010\u3011，。、；：！？《》「」『』“”‘’]/;
   // 若规范路径末尾会被无引号尾标点/不配对闭合括号剥离规则改写（如 `docs/item)`、`docs/v1)/`），
   // 强制走 `@"..."` 引号输出，避免成对括号受影响的同时确保前后端扫描跨度 100% 一致。
   const basePath = parsed.path;
@@ -331,14 +328,7 @@ export function computeFileMentionDisplayMap(paths) {
     if (!normalizedPath) continue;
     const isDir =
       typeof item === "object" && item !== null
-        ? Boolean(
-            item.isDir === true ||
-              item.isDirHint === true ||
-              item.kind === "dir" ||
-              item.fileKind === "folder" ||
-              relParsed.isDirHint ||
-              isDirTail,
-          )
+        ? Boolean(item.isDir === true || item.isDirHint === true || item.kind === "dir" || item.fileKind === "folder" || relParsed.isDirHint || isDirTail)
         : Boolean(relParsed.isDirHint || isDirTail);
     const projectId = typeof item === "object" && item !== null && typeof item.projectId === "string" ? item.projectId.trim() : "";
     const projectName = typeof item === "object" && item !== null && typeof item.projectName === "string" ? item.projectName.trim() : "";
@@ -435,9 +425,7 @@ export function normalizeFileMentionEntry(entry, textLength = null) {
   if (!entry || typeof entry !== "object") return null;
   const parsed = parseFileMentionPath(entry.path);
   if (!parsed.path) return null;
-  const isDir = Boolean(
-    entry.isDir === true || entry.isDirHint === true || entry.kind === "dir" || entry.fileKind === "folder" || parsed.isDirHint,
-  );
+  const isDir = Boolean(entry.isDir === true || entry.isDirHint === true || entry.kind === "dir" || entry.fileKind === "folder" || parsed.isDirHint);
   const basename = parsed.path.split("/").at(-1) || parsed.path;
   const rawName =
     typeof entry.name === "string"
@@ -495,13 +483,7 @@ export function sameFileMentionsList(left, right) {
     const nb = normalizeFileMentionEntry(b[i]);
     if (!na && !nb) continue;
     if (!na || !nb) return false;
-    if (
-      na.path !== nb.path ||
-      na.name !== nb.name ||
-      na.isDir !== nb.isDir ||
-      (na.projectId || "") !== (nb.projectId || "") ||
-      na._offset !== nb._offset
-    ) {
+    if (na.path !== nb.path || na.name !== nb.name || na.isDir !== nb.isDir || (na.projectId || "") !== (nb.projectId || "") || na._offset !== nb._offset) {
       return false;
     }
     if (Number.isSafeInteger(na._order) && Number.isSafeInteger(nb._order) && na._order !== nb._order) {

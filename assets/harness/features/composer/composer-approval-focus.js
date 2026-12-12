@@ -228,8 +228,7 @@ export function createComposerApprovalFocusController({
       !document.querySelector?.("dialog[open]") &&
       hasActiveApprovalRequests(approvalArea) &&
       getApprovalPanelMode(approvalArea) === "composer-focus",
-    containsPath: (path, target) =>
-      Boolean(target && composerArea.contains(target)) || (Array.isArray(path) && path.includes(composerArea)),
+    containsPath: (path, target) => Boolean(target && composerArea.contains(target)) || (Array.isArray(path) && path.includes(composerArea)),
     close: (reason = "escape", event = null, options = {}) => {
       const ownerCleanup = reason === "owner-hidden" || reason === "owner-readonly";
       if (

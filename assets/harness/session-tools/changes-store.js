@@ -292,12 +292,7 @@ export function createChangesStore({
   function ownsProject(p) {
     const value = currentContext(),
       identity = targetIdentity(value);
-    return (
-      ownsAuthorization(p.owner, value) &&
-      project === p &&
-      identity !== null &&
-      p.key === JSON.stringify([value.deviceId, value.cacheScope, ...identity])
-    );
+    return ownsAuthorization(p.owner, value) && project === p && identity !== null && p.key === JSON.stringify([value.deviceId, value.cacheScope, ...identity]);
   }
 
   async function request(path, body, signal) {
@@ -341,8 +336,7 @@ export function createChangesStore({
             }
             const wsLargePayload = rpc.status === 413 && rpc.body?.wsPayloadTooLarge === true;
             const wsChannelFailure =
-              (rpc.status === 401 && rpc.secondaryChannel) ||
-              ([502, 503, 504].includes(rpc.status) && rpc.secondaryChannel && rpc.body?.ok !== false);
+              (rpc.status === 401 && rpc.secondaryChannel) || ([502, 503, 504].includes(rpc.status) && rpc.secondaryChannel && rpc.body?.ok !== false);
             if (wsChannelFailure && rpc.origin) wsFallbackOrigin = rpc.origin;
             if (rpc.status !== 429 && !wsLargePayload && !wsChannelFailure) {
               throw Object.assign(new Error(rpc.body?.message || rpc.body?.error || `请求失败（HTTP ${rpc.status}）`), {
@@ -433,11 +427,7 @@ export function createChangesStore({
           while (queue.next) {
             const next = queue.next;
             queue.next = null;
-            if (
-              next.p.scope !== currentContext().cacheScope ||
-              (next.operation === "put" && (!authorized || next.p.generation !== next.generation))
-            )
-              continue;
+            if (next.p.scope !== currentContext().cacheScope || (next.operation === "put" && (!authorized || next.p.generation !== next.generation))) continue;
             try {
               if (next.operation === "put") await cache.put(next.p.scope, next.kind, next.id, next.value);
               else await cache.remove(next.p.scope, next.kind, next.id);
@@ -579,8 +569,7 @@ export function createChangesStore({
     }
     const records = () => [...projects.values()].flatMap(p => [...p.details.entries()].map(([id, record]) => ({ p, id, record })));
     let entries = records();
-    let bytes =
-      [...projects.values()].reduce((sum, p) => sum + p.listBytes, 0) + entries.reduce((sum, entry) => sum + entry.record.bytes, 0);
+    let bytes = [...projects.values()].reduce((sum, p) => sum + p.listBytes, 0) + entries.reduce((sum, entry) => sum + entry.record.bytes, 0);
     for (const entry of entries.sort((a, b) => a.record.used - b.record.used)) {
       if (entries.length <= 20 && bytes <= memoryLimit) break;
       if (entry.record === detailRecord) continue;
@@ -756,11 +745,7 @@ export function createChangesStore({
           hooks.renderFiles(p, true);
           hooks.attachList(p);
           if (failure)
-            status(
-              changesStatus,
-              restoreData && !failure.includes("正在显示上次缓存") ? `${summary(p)}\n正在显示上次缓存：${failure}` : failure,
-              true,
-            );
+            status(changesStatus, restoreData && !failure.includes("正在显示上次缓存") ? `${summary(p)}\n正在显示上次缓存：${failure}` : failure, true);
         } else if (project !== p) hooks.renderFiles(p, true);
         else p.rendered = "";
         trimMemory();
@@ -770,11 +755,7 @@ export function createChangesStore({
   }
 
   function acceptList(p, response) {
-    if (
-      project === p &&
-      (!p.list || p.list.root === response.root) &&
-      (readingSelection(fileList) || (hooks.isDetailVisible() && readingSelection(detail)))
-    ) {
+    if (project === p && (!p.list || p.list.root === response.root) && (readingSelection(fileList) || (hooks.isDetailVisible() && readingSelection(detail)))) {
       deferredList = { p, response, generation: p.generation };
       return;
     }
@@ -813,8 +794,7 @@ export function createChangesStore({
     p.list = response;
     p.listBytes = responseBytes(response);
     p.allowRestore = true;
-    if (selectedFile && project === p)
-      selectedFile = response.files.find(file => detailKey(file) === detailKey(selectedFile)) || selectedFile;
+    if (selectedFile && project === p) selectedFile = response.files.find(file => detailKey(file) === detailKey(selectedFile)) || selectedFile;
     if (!unchanged) hooks.renderFiles(p);
     hooks.attachList(p);
     if (!unchanged) persistList(p);

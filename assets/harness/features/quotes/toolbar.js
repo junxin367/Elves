@@ -181,8 +181,7 @@ export function syncMobileQuoteDock(targetPane = lastDockTargetPane) {
 export function notifyQuoteAdded(targetPane, { inMobileFullScreen = false } = {}) {
   if (inMobileFullScreen) {
     // 用户第 7 项拍板：手机全屏文件/变更页点击「引用」后留在当前页方便连续收集，提供计数与一键返回会话。
-    const total =
-      (targetPane?.composer?.state?.quotedReferences?.length || 0) + (targetPane?.composer?.state?.selectedInlineQuotes?.length || 0) || 1;
+    const total = (targetPane?.composer?.state?.quotedReferences?.length || 0) + (targetPane?.composer?.state?.selectedInlineQuotes?.length || 0) || 1;
     notice(`已加入引用（共 ${total} 处）`);
     syncMobileQuoteDock(targetPane);
   } else {
@@ -362,8 +361,7 @@ export function installQuoteSelectionController() {
     isOpen: () => Boolean(isDesktopToolbarOpen() || (mobileBarNode && !mobileBarNode.hidden)),
     containsPath: path =>
       Boolean(
-        (isDesktopToolbarOpen() && pathContainsNode(path, toolbarNode)) ||
-          (mobileBarNode && !mobileBarNode.hidden && pathContainsNode(path, mobileBarNode)),
+        (isDesktopToolbarOpen() && pathContainsNode(path, toolbarNode)) || (mobileBarNode && !mobileBarNode.hidden && pathContainsNode(path, mobileBarNode)),
       ),
     close: (reason, event) => {
       const open = Boolean(isDesktopToolbarOpen() || (mobileBarNode && !mobileBarNode.hidden));

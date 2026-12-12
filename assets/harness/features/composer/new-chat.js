@@ -79,11 +79,8 @@ export function changeCreationBackend() {
   setCreationBackend(select.value);
 }
 export function setCreationBackend(instanceId) {
-  const instance = availableSessionInstances().find(
-    value => value.id === instanceId || (value.backend === instanceId && value.legacyDefault),
-  );
-  if (!readMainSessionState().creating || !instance?.ready || !sessionInstanceEnabled(instance.id) || instance.id === creationInstanceId)
-    return;
+  const instance = availableSessionInstances().find(value => value.id === instanceId || (value.backend === instanceId && value.legacyDefault));
+  if (!readMainSessionState().creating || !instance?.ready || !sessionInstanceEnabled(instance.id) || instance.id === creationInstanceId) return;
   const previousBackend = creationBackend;
   const backendChanged = previousBackend !== instance.backend;
   const draft = snapshotDraft();

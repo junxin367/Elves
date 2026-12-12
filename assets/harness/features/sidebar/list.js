@@ -146,9 +146,7 @@ export function threadMenuOptions(
   return [
     { value: "rename", label: "重命名", icon: "edit", disabled: !!deletion, action: rename },
     { value: "pin", label: pinned ? "取消置顶" : "置顶", icon: "pin", disabled: !!deletion, action: togglePinned },
-    ...(independentWindow
-      ? [{ value: "openWindow", label: "独立窗口打开", icon: "window", disabled: !!deletion, action: openWindow }]
-      : []),
+    ...(independentWindow ? [{ value: "openWindow", label: "独立窗口打开", icon: "window", disabled: !!deletion, action: openWindow }] : []),
     {
       value: "copy",
       label: "复制",
@@ -216,15 +214,7 @@ export function syncClientUnreadBadge(value = getSidebar()) {
   window.__ELVES_UNREAD_BADGE__.setCount(session && !initialAuthenticationRequired ? clientUnreadThreadCount(value) : 0);
 }
 async function refreshClientUnreadBadge() {
-  if (
-    !clientUnreadBadgeAvailable() ||
-    !session ||
-    getPageLeaving() ||
-    !document.hidden ||
-    initialAuthenticationRequired ||
-    navigator.onLine === false
-  )
-    return;
+  if (!clientUnreadBadgeAvailable() || !session || getPageLeaving() || !document.hidden || initialAuthenticationRequired || navigator.onLine === false) return;
   if (clientUnreadBadgeRequest) {
     clientUnreadBadgeRequest.again = true;
     return clientUnreadBadgeRequest.promise;
@@ -247,13 +237,9 @@ async function refreshClientUnreadBadge() {
         request.again = false;
         // 托盘后台未读角标轮询只需纯内存未读计数，携带 lightweight=true 让服务端跳过全部目录发现与外部占用扫描，
         // 避免窗口隐藏过夜时持续驱动 WSL 探测或扫盘。
-        const value = await api(
-          "/api/read/sidebar",
-          { cursor: null, enabledInstanceIds: instances, lightweight: true },
-          undefined,
-          request.controller.signal,
-          { resourcePriority: "background" },
-        );
+        const value = await api("/api/read/sidebar", { cursor: null, enabledInstanceIds: instances, lightweight: true }, undefined, request.controller.signal, {
+          resourcePriority: "background",
+        });
         if (!current()) return;
         filterDeletedSidebar(value);
         filterSideThreadSidebar(value);
@@ -370,13 +356,9 @@ export async function loadSidebar(cursor = null, { fresh = false, resourcePriori
       let result;
       try {
         request.apiStarted = true;
-        result = await api(
-          "/api/read/sidebar",
-          { cursor: request.cursor, enabledInstanceIds: enabledInstanceIds() },
-          undefined,
-          request.controller.signal,
-          { resourcePriority: request.resourcePriority },
-        );
+        result = await api("/api/read/sidebar", { cursor: request.cursor, enabledInstanceIds: enabledInstanceIds() }, undefined, request.controller.signal, {
+          resourcePriority: request.resourcePriority,
+        });
       } catch (error) {
         if (generation !== foregroundReadGeneration || request.controller.signal.aborted) return;
         if (request.again && deviceId === session?.device.id) continue;
@@ -401,15 +383,12 @@ export async function loadSidebar(cursor = null, { fresh = false, resourcePriori
       filterDeletedSidebar(result, deviceId);
       filterSideThreadSidebar(result);
       const freshReturnedIds =
-        result.complete === false
-          ? new Set([...(result.recent || []), ...(result.pinnedThreads || [])].map(item => item?.id).filter(Boolean))
-          : null;
+        result.complete === false ? new Set([...(result.recent || []), ...(result.pinnedThreads || [])].map(item => item?.id).filter(Boolean)) : null;
       result = mergeIncompleteSidebar(getSidebar(), result);
       filterDeletedSidebar(result, deviceId);
       if (result.projectPreferencesWarning && result.projectPreferencesWarning !== getSidebar()?.projectPreferencesWarning)
         notice(result.projectPreferencesWarning, true);
-      if (result.scheduledMessagesError && result.scheduledMessagesError !== getSidebar()?.scheduledMessagesError)
-        notice(result.scheduledMessagesError, true);
+      if (result.scheduledMessagesError && result.scheduledMessagesError !== getSidebar()?.scheduledMessagesError) notice(result.scheduledMessagesError, true);
       // 用户要求（2026-12-10）：并发执行会话推进 priorityRevision 导致 recentPriorityClearableComplete=false 时，
       // 同 priorityEpoch 下保留旧快照中仍留在优先事项且已核验非待处理的清除资格，避免已下沉会话“移出分组”瞬时闪灰；
       // 同步对齐服务端 recent_priority::clearable 边界，排除未核验条目、requestsKnown=false 及 Codex 侧边不完整场景。
@@ -433,8 +412,7 @@ export async function loadSidebar(cursor = null, { fresh = false, resourcePriori
             if (freshReturnedIds && !freshReturnedIds.has(id)) return false;
             const item = nextThreadsById.get(id);
             if (!item || item.statusUnverified === true || item.requestsKnown === false) return false;
-            const isClaudeOrAgy =
-              item.backend === "claude" || item.backend === "antigravity" || claudeThreadId(id) || antigravityThreadId(id);
+            const isClaudeOrAgy = item.backend === "claude" || item.backend === "antigravity" || claudeThreadId(id) || antigravityThreadId(id);
             if (!isClaudeOrAgy && result.sideThreadsComplete === false) return false;
             return typeof isRecentPriorityPendingState === "function"
               ? !isRecentPriorityPendingState(item)
@@ -467,11 +445,9 @@ export async function loadSidebar(cursor = null, { fresh = false, resourcePriori
         renderSidebar();
       }
       // 侧栏没有变化时，会话也可能刚完成加载或恢复连接；同时覆盖项目分组内未出现在 recent/pinned 的会话。
-      const selected = [
-        ...getSidebar().recent,
-        ...getSidebar().pinnedThreads,
-        ...(getSidebar().projects || []).flatMap(project => project.threads || []),
-      ].find(item => item.id === readMainSessionState().selectedId);
+      const selected = [...getSidebar().recent, ...getSidebar().pinnedThreads, ...(getSidebar().projects || []).flatMap(project => project.threads || [])].find(
+        item => item.id === readMainSessionState().selectedId,
+      );
       reconcileSelectedThread(selected);
       if (selected?.hasUnreadTurn && !isActiveThread()) void markVisibleThreadRead().catch(error => notice(error.message, true));
       // 若本次侧栏读取期间服务端优先事项代次并发变化导致 recentPriorityClearableIds 被保守置空，
@@ -544,15 +520,7 @@ function restoreSidebarPopup(state) {
 
 async function clearRecentPriority(ids, scope, { single = false } = {}) {
   const globalOnline = anyBackendConnected();
-  if (
-    !scope ||
-    scope !== privateInputScope(session) ||
-    session.readOnly ||
-    !globalOnline ||
-    priorityClearRequest?.scope === scope ||
-    !ids.length
-  )
-    return;
+  if (!scope || scope !== privateInputScope(session) || session.readOnly || !globalOnline || priorityClearRequest?.scope === scope || !ids.length) return;
   const request = { scope };
   const current = () => scope === privateInputScope(session);
   priorityClearRequest = request;
@@ -597,8 +565,7 @@ async function clearRecentPriority(ids, scope, { single = false } = {}) {
       const epochChanged = serverEpoch !== null && localEpoch !== null && serverEpoch !== localEpoch;
       const sameEpoch = !epochChanged && ((serverEpoch !== null && localEpoch !== null) || (serverEpoch === null && localEpoch === null));
       const staleByRev = sameEpoch && serverRev !== null && localRev !== null && serverRev <= localRev;
-      const concurrentLegacySidebar =
-        localRev === null && versionBefore !== null && typeof sidebarVersion === "number" && sidebarVersion !== versionBefore;
+      const concurrentLegacySidebar = localRev === null && versionBefore !== null && typeof sidebarVersion === "number" && sidebarVersion !== versionBefore;
       if (!staleByRev) {
         if (concurrentLegacySidebar) {
           // 旧版侧栏快照不含 priorityRevision 且请求期间已被其他读取更新：避免用旧回执倒写，改后台补拉。
@@ -610,9 +577,7 @@ async function clearRecentPriority(ids, scope, { single = false } = {}) {
           if (serverRev !== null) getSidebar().priorityRevision = serverRev;
           if (serverEpoch !== null) getSidebar().priorityEpoch = serverEpoch;
           if (Array.isArray(getSidebar().recentPriorityClearableIds)) {
-            getSidebar().recentPriorityClearableIds = getSidebar().recentPriorityClearableIds.filter(
-              id => remainingIds.has(id) && !removedIds.has(id),
-            );
+            getSidebar().recentPriorityClearableIds = getSidebar().recentPriorityClearableIds.filter(id => remainingIds.has(id) && !removedIds.has(id));
           }
           if (typeof sidebarVersion === "number") {
             setSidebarVersion(sidebarVersion + 1);
@@ -854,9 +819,7 @@ function resolveEffectivePriorityPending(scope, previous, baseIds, pendingById) 
 }
 
 function recentPriorityOrderStorageKey(scope) {
-  return typeof scope === "string" && scope && scope.length <= 1024
-    ? `${PRIORITY_STATUS_SORT_STORAGE_PREFIX}${encodeURIComponent(scope)}`
-    : null;
+  return typeof scope === "string" && scope && scope.length <= 1024 ? `${PRIORITY_STATUS_SORT_STORAGE_PREFIX}${encodeURIComponent(scope)}` : null;
 }
 
 // 严格隐私模式或受限 WebView 访问 globalThis.localStorage getter 本身即可能抛 SecurityError，
@@ -1188,8 +1151,7 @@ export function renderSidebar() {
     typeof clearTimeout === "function"
   ) {
     const controller = typeof AbortController === "function" ? new AbortController() : null;
-    const listenerOpts = (capture = false) =>
-      controller ? (capture ? { capture: true, signal: controller.signal } : { signal: controller.signal }) : capture;
+    const listenerOpts = (capture = false) => (controller ? (capture ? { capture: true, signal: controller.signal } : { signal: controller.signal }) : capture);
     pressGuard = {
       active: false,
       pointerId: null,
@@ -1656,8 +1618,7 @@ export function renderSidebar() {
         entry.stateSig = nextStateSig;
       }
       // 状态位悬停会让出给“…”按钮；占用、等待、异常、后台与定时提示同步到标题提示，鼠标仍可查看。
-      if (["occupied", "waiting", "error", "background", "scheduled"].includes(attention))
-        nextTitleTooltip = `${item.title} · ${presentation.label}`;
+      if (["occupied", "waiting", "error", "background", "scheduled"].includes(attention)) nextTitleTooltip = `${item.title} · ${presentation.label}`;
     } else {
       entry.state = null;
       entry.stateSig = "idle";
@@ -1797,8 +1758,7 @@ export function renderSidebar() {
       }
     }
     entry.projectTitle.onclick = toggleProject;
-    if (entry.projectTitle.getAttribute("aria-expanded") !== String(projectExpanded))
-      entry.projectTitle.setAttribute("aria-expanded", String(projectExpanded));
+    if (entry.projectTitle.getAttribute("aria-expanded") !== String(projectExpanded)) entry.projectTitle.setAttribute("aria-expanded", String(projectExpanded));
     if (!readOnly) {
       const menuLabel = `${project.name} 的项目菜单`;
       const buildOptions = () => {
@@ -1902,9 +1862,7 @@ export function renderSidebar() {
     // 旧服务没有名单时只显示当前待处理会话，不伪造可写的共享状态。
     const basePriorityIds = Array.isArray(getSidebar().recentPriorityIds)
       ? [...new Set(getSidebar().recentPriorityIds)]
-      : mergedRecent
-          .filter(item => item.priority?.eligible !== false && isRecentPriorityPendingState(attentionItemFor(item)))
-          .map(item => item.id);
+      : mergedRecent.filter(item => item.priority?.eligible !== false && isRecentPriorityPendingState(attentionItemFor(item))).map(item => item.id);
     const priorityIds = new Set(basePriorityIds);
     const mergedById = new Map(mergedRecent.map(item => [item.id, item]));
     const pendingById = new Map();
@@ -1919,8 +1877,7 @@ export function renderSidebar() {
         pendingById.set(id, isRecentPriorityPendingState(attentionItemFor(item)));
       }
     }
-    const useReadOnlyStatusProjection =
-      getSidebar().statusAuthoritative === false || priorityStatusStorageProjectionOnly || hasUnverifiedPriority;
+    const useReadOnlyStatusProjection = getSidebar().statusAuthoritative === false || priorityStatusStorageProjectionOnly || hasUnverifiedPriority;
     let orderedPriorityIds = basePriorityIds;
     let statusEffectivePending = null;
     let demotedPriorityIds = null;
@@ -2017,27 +1974,13 @@ export function renderSidebar() {
       preferences.showPinned,
       () => {
         const liveOnline = anyBackendConnected();
-        if (
-          !scope ||
-          scope !== privateInputScope(session) ||
-          !liveOnline ||
-          session.readOnly ||
-          (sharedSettingsKnown && !sharedPreferencesReady)
-        )
-          return;
+        if (!scope || scope !== privateInputScope(session) || !liveOnline || session.readOnly || (sharedSettingsKnown && !sharedPreferencesReady)) return;
         toggleRecentPinnedVisible();
       },
       preferences.prioritySort,
       nextSort => {
         const liveOnline = anyBackendConnected();
-        if (
-          !scope ||
-          scope !== privateInputScope(session) ||
-          !liveOnline ||
-          session.readOnly ||
-          (sharedSettingsKnown && !sharedPreferencesReady)
-        )
-          return;
+        if (!scope || scope !== privateInputScope(session) || !liveOnline || session.readOnly || (sharedSettingsKnown && !sharedPreferencesReady)) return;
         setRecentPrioritySort(nextSort);
       },
       { disabled: priorityMenuDisabled, disabledReason: priorityMenuDisabledReason, allowPendingSortSwitch },

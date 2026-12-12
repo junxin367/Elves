@@ -1634,8 +1634,7 @@ test("会话流程图与 Mermaid 图表点击放大：安全 SVG 校验、触发
   assert.ok(performance.now() - t0 < 500, "SVG 校验必须是线性复杂度，不能触发 ReDoS");
 
   // 合法内部锚点 marker-end="url(#flowchart-v2-pointEnd)" 必须放行
-  const internalUrlSvg =
-    '<svg xmlns="http://www.w3.org/2000/svg" width="120" height="40"><path marker-end="url(#flowchart-v2-pointEnd)"/></svg>';
+  const internalUrlSvg = '<svg xmlns="http://www.w3.org/2000/svg" width="120" height="40"><path marker-end="url(#flowchart-v2-pointEnd)"/></svg>';
   const internalUrl = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(internalUrlSvg)}`;
   assert.equal(safeInlineImageSource(internalUrl, { allowSvg: true }), internalUrl, "内部 # 锚点 url(#...) 必须放行");
 
@@ -1686,11 +1685,7 @@ test("会话流程图与 Mermaid 图表点击放大：安全 SVG 校验、触发
       ['<svg xmlns="http://www.w3.org/2000/svg"><rect fill="url(https://evil.example/a.svg#g)"/></svg>', "表现属性外部 url(...) 必须拦截"],
       ['<svg xmlns="http://www.w3.org/2000/svg"><meta xmlns="http://www.w3.org/1999/xhtml"/></svg>', "XHTML 异构命名空间节点必须拦截"],
     ]) {
-      assert.equal(
-        safeInlineImageSource(`data:image/svg+xml;charset=utf-8,${encodeURIComponent(bad)}`, { allowSvg: true }),
-        null,
-        `DOMParser 路径下：${msg}`,
-      );
+      assert.equal(safeInlineImageSource(`data:image/svg+xml;charset=utf-8,${encodeURIComponent(bad)}`, { allowSvg: true }), null, `DOMParser 路径下：${msg}`);
     }
   } finally {
     globalThis.DOMParser = origDOMParser;
@@ -2312,11 +2307,7 @@ test("会话流程图与 Mermaid 图表点击放大：安全 SVG 校验、触发
         assert.equal(closeMediaCalls, 1, "独立文件预览窗打开图片/流程图时应按 [open] 互斥关闭在途弹窗");
         const dlg = dom.document.querySelector("#image-preview-dialog");
         assert.ok(dlg, "独立文件预览窗应挂载 #image-preview-dialog");
-        assert.equal(
-          dlg.querySelector("img")?.classList.contains("image-preview-diagram"),
-          true,
-          "独立文件预览窗应为流程图添加 .image-preview-diagram",
-        );
+        assert.equal(dlg.querySelector("img")?.classList.contains("image-preview-diagram"), true, "独立文件预览窗应为流程图添加 .image-preview-diagram");
         assert.equal(dlg.querySelector(".image-preview-viewport")?.hasAttribute("title"), false, "独立预览窗图片视口不得设置原生 title");
         dlg.close();
       },
@@ -2355,11 +2346,7 @@ test("会话流程图与 Mermaid 图表点击放大：安全 SVG 校验、触发
     true,
     "视频预览容器顶部不再为关闭按钮单独占用 44px 行高",
   );
-  assert.equal(
-    sheet.hasDeclaration(".image-preview-close", "position", "absolute", { media: null }),
-    true,
-    "关闭按钮应以 z-index:3 叠放在预览区域右上角",
-  );
+  assert.equal(sheet.hasDeclaration(".image-preview-close", "position", "absolute", { media: null }), true, "关闭按钮应以 z-index:3 叠放在预览区域右上角");
   assert.equal(sheet.hasDeclaration(".image-preview-close", "top", "12px", { media: null }), true);
   assert.equal(sheet.hasDeclaration(".image-preview-close", "right", "16px", { media: null }), true);
   assert.equal(sheet.hasDeclaration(".image-preview-close", "z-index", "3", { media: null }), true);
@@ -2415,8 +2402,7 @@ test("Markdown 表格与正文中的无属性 <br>/<br/> 渲染为换行，保�
   assert.doesNotMatch(bodyHtml, /&lt;br/, "助手正文中的合法无属性 <br> 不应转义");
 
   // 3) 安全边界：带属性 <br>、无空格斜杠/畸形绕过变体、危险标签及混合 HTML 仍必须严格转义
-  const unsafeMd =
-    '| 列 |\n| --- |\n| <br onclick="alert(1)"> <br/onclick=alert(1)> <br / onclick=1> <br//> <img src=x onerror=alert(1)> <div><br></div> |';
+  const unsafeMd = '| 列 |\n| --- |\n| <br onclick="alert(1)"> <br/onclick=alert(1)> <br / onclick=1> <br//> <img src=x onerror=alert(1)> <div><br></div> |';
   const unsafeHtml = renderer.markdown(unsafeMd);
   const unsafeCell = unsafeHtml.match(/<td>([\s\S]*?)<\/td>/)?.[1] || "";
   assert.match(unsafeCell, /&lt;br onclick=&quot;alert\(1\)&quot;&gt;/, "带属性 <br> 必须继续转义");
@@ -2719,15 +2705,7 @@ test("会话正文清理非必要浏览器默认 hover（title），保留 aria-
 
       // 1) 折叠思考/过程汇总行（command-group-summary）不再设置原生 title，仅保留 aria-label
       const rItem = { id: "r1", type: "reasoning", summary: ["Zero P0/P1 issues flagged in the review"] };
-      const actNode = activityMod.renderActivity(
-        { id: "turn-cmd", items: [rItem] },
-        [rItem],
-        true,
-        false,
-        () => makeNode("details"),
-        false,
-        null,
-      );
+      const actNode = activityMod.renderActivity({ id: "turn-cmd", items: [rItem] }, [rItem], true, false, () => makeNode("details"), false, null);
       const cmdGroup = actNode.querySelector(".activity-body").firstChild;
       assert.equal(cmdGroup.commandGroupState.summary.hasAttribute("title"), false, "过程/思考汇总行不得设置原生 title");
       assert.match(cmdGroup.commandGroupState.summary.getAttribute("aria-label") || "", /Zero P0\/P1/);
@@ -2756,30 +2734,16 @@ test("会话正文清理非必要浏览器默认 hover（title），保留 aria-
       assert.equal(historyBtn.getAttribute("aria-label"), "加载更早消息");
 
       // 4) 通用工具、思考条目、命令条目与问答重复标题均不再设置原生 title
-      const genericTool = itemsMod.renderItem(
-        { id: "g1", type: "dynamicToolCall", tool: "read_file", status: "completed" },
-        null,
-        true,
-        false,
-      );
+      const genericTool = itemsMod.renderItem({ id: "g1", type: "dynamicToolCall", tool: "read_file", status: "completed" }, null, true, false);
       assert.equal(genericTool.genericToolView.summary.hasAttribute("title"), false, "通用工具行不得设置原生 title");
       assert.equal(genericTool.genericToolView.summary.getAttribute("aria-label"), "read_file");
       const reasoningItem = itemsMod.renderItem({ id: "r2", type: "reasoning", status: "completed" }, null, true, false);
       assert.equal(reasoningItem.firstChild.hasAttribute("title"), false, "思考条目行不得设置原生 title");
-      const commandItem = itemsMod.renderItem(
-        { id: "c1", type: "commandExecution", command: "git status", status: "completed" },
-        null,
-        true,
-        false,
-      );
+      const commandItem = itemsMod.renderItem({ id: "c1", type: "commandExecution", command: "git status", status: "completed" }, null, true, false);
       assert.equal(commandItem.firstChild.hasAttribute("title"), false, "命令条目行不得设置原生 title");
       const userQ = itemsMod.renderItem({ id: "u1", type: "userMessage" }, null, false, false);
       assert.equal(userQ.querySelector(".user-reply-question").hasAttribute("title"), false, "用户问答问题标题不得设置重复原生 title");
-      const claudeQ = questionReplyMod.renderClaudeQuestionReply(
-        [{ header: "确认", question: "是否继续？", answer: "是", images: [] }],
-        null,
-        "claude",
-      );
+      const claudeQ = questionReplyMod.renderClaudeQuestionReply([{ header: "确认", question: "是否继续？", answer: "是", images: [] }], null, "claude");
       assert.equal(claudeQ.querySelector(".user-reply-question").hasAttribute("title"), false, "问答回复问题标题不得设置重复原生 title");
     },
     { globals: { document: fakeDoc, HTMLDetailsElement: function HTMLDetailsElement() {} } },
@@ -2871,12 +2835,7 @@ test("会话正文清理非必要浏览器默认 hover（title），保留 aria-
       },
     ),
     async loader => {
-      const [toolOutputMod, messageEditMod, editedFilesMod, historyMod] = await loadModules(loader, [
-        "toolOutput",
-        "messageEdit",
-        "editedFiles",
-        "history",
-      ]);
+      const [toolOutputMod, messageEditMod, editedFilesMod, historyMod] = await loadModules(loader, ["toolOutput", "messageEdit", "editedFiles", "history"]);
 
       const longText = "a".repeat(21_000);
       for (const [kind, item] of [
@@ -3005,21 +2964,13 @@ test("会话正文清理非必要浏览器默认 hover（title），保留 aria-
     }),
     true,
   );
-  assert.equal(
-    sheet.hasDeclaration(".message-video-poster", "display", "block"),
-    true,
-    "正文视频封面图应保留原比例（含 9:16 竖屏）并在最大宽高盒内等比缩放",
-  );
+  assert.equal(sheet.hasDeclaration(".message-video-poster", "display", "block"), true, "正文视频封面图应保留原比例（含 9:16 竖屏）并在最大宽高盒内等比缩放");
   assert.equal(sheet.hasDeclaration(".message-video-poster", "width", "auto"), true);
   assert.equal(sheet.hasDeclaration(".message-video-poster", "height", "auto"), true);
   assert.equal(sheet.hasDeclaration(".message-video-poster", "max-width", /^min\(100%,\s*var\(--video-preview-max\)\)$/), true);
   assert.equal(sheet.hasDeclaration(".message-video-poster", "max-height", "var(--video-preview-max)"), true);
   assert.equal(sheet.hasDeclaration(".message-video-poster", "object-fit", "contain"), true);
-  assert.equal(
-    sheet.hasDeclaration(".message-video-name", "display", "block"),
-    true,
-    "正文视频文件名栏应严格跟随封面宽度省略，不得撑宽竖屏卡片",
-  );
+  assert.equal(sheet.hasDeclaration(".message-video-name", "display", "block"), true, "正文视频文件名栏应严格跟随封面宽度省略，不得撑宽竖屏卡片");
   assert.equal(sheet.hasDeclaration(".message-video-name", "width", "0"), true);
   assert.equal(sheet.hasDeclaration(".message-video-name", "min-width", "100%"), true);
   assert.equal(
@@ -3134,8 +3085,7 @@ test("会话正文清理非必要浏览器默认 hover（title），保留 aria-
   // 预览弹窗与独立文件预览窗视口不再设置 viewport.title（保留 aria-label），且 Claude 原生中断记录保留悬停 title
   {
     const dom = createMiniDom16();
-    const validPng =
-      "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+    const validPng = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
     await withHarnessMocks(
       {
         "attachments.js": {
@@ -3186,8 +3136,7 @@ test("会话正文清理非必要浏览器默认 hover（title），保留 aria-
   }
   {
     const dom = createMiniDom16();
-    const validPng =
-      "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+    const validPng = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
     let capturedPreviewImage = null;
     const host = dom.makeEl("div");
     host.id = "file-preview";
@@ -3683,11 +3632,7 @@ test("折叠过程行方案 A：420ms 停留尾帧合并、320ms 空窗防抖、
     async loader => {
       const { icon } = await loader.importModule("ui/icons.js");
       const thinkingGlyph = icon("thinking");
-      assert.match(
-        thinkingGlyph.innerHTML,
-        /<circle class="thinking-bulb-core"[^>]*><path /,
-        "thinking 图标必须包含 thinking-bulb-core 圆芯与外廓 path",
-      );
+      assert.match(thinkingGlyph.innerHTML, /<circle class="thinking-bulb-core"[^>]*><path /, "thinking 图标必须包含 thinking-bulb-core 圆芯与外廓 path");
     },
     { globals: { document: dom.document } },
   );
@@ -3706,10 +3651,7 @@ test("折叠过程行方案 A：420ms 停留尾帧合并、320ms 空窗防抖、
     ),
     true,
   );
-  assert.equal(
-    sheet.hasDeclaration(".command-group-title.is-exiting", "animation", "command-group-fade-out 140ms ease-out forwards", { media: null }),
-    true,
-  );
+  assert.equal(sheet.hasDeclaration(".command-group-title.is-exiting", "animation", "command-group-fade-out 140ms ease-out forwards", { media: null }), true);
   assert.equal(sheet.hasDeclaration(".command-group.running.thinking-group > .command-group-summary", "display", "grid"), true);
   assert.equal(sheet.hasDeclaration(".command-group.running.thinking-group > .command-group-summary", "width", "fit-content"), true);
   const fadeInKf = sheet.getKeyframes("command-group-fade-in")[0];
@@ -3729,35 +3671,21 @@ test("折叠过程行方案 A：420ms 停留尾帧合并、320ms 空窗防抖、
   const fakeDoc = globals.document;
   const { makeNode, mocks, renderDetail } = createActivityView();
   await withHarnessMocks(
-    mockModules(
-      [
-        "markdown",
-        "scrollFollow",
-        "coreActions",
-        "compaction",
-        "history",
-        "streamPacer",
-        "toolInfo",
-        "toolOutput",
-        "userContent",
-        "threadCache",
-      ],
-      {
-        ...mocks,
-        paneRegistry: {
-          readMainSessionState: () => ({
-            thread: { id: "t-pace", cwd: "/repo", requests: [], status: { activeFlags: [] } },
-          }),
-        },
-        coreState: { session: { id: "s-pace" } },
-        media: {
-          renderImageViewGroup: () => makeNode("details"),
-          setMarkdown(node, text) {
-            node.textContent = text;
-          },
+    mockModules(["markdown", "scrollFollow", "coreActions", "compaction", "history", "streamPacer", "toolInfo", "toolOutput", "userContent", "threadCache"], {
+      ...mocks,
+      paneRegistry: {
+        readMainSessionState: () => ({
+          thread: { id: "t-pace", cwd: "/repo", requests: [], status: { activeFlags: [] } },
+        }),
+      },
+      coreState: { session: { id: "s-pace" } },
+      media: {
+        renderImageViewGroup: () => makeNode("details"),
+        setMarkdown(node, text) {
+          node.textContent = text;
         },
       },
-    ),
+    }),
     async loader => {
       const [activityStateMod, activityMod] = await loadModules(loader, ["activityState", "activity"]);
       const renderGroup = activityRenderer(activityMod, renderDetail);
@@ -4115,18 +4043,10 @@ test("折叠过程行方案 A 首轮深审回归：空窗防饿死、同态回�
         "退场层行内代码须与现行 .markdown-inline code 共用自定义代码字体与字重规则",
       );
       reducedMotion = false;
-      const widthGroup = renderGroup(
-        "turn-width",
-        [tool("w1", "这是一段很长很长用来撑满容器宽度的工具读取说明文字", "running", "eye")],
-        true,
-      );
+      const widthGroup = renderGroup("turn-width", [tool("w1", "这是一段很长很长用来撑满容器宽度的工具读取说明文字", "running", "eye")], true);
       widthGroup.getBoundingClientRect = () => ({ width: 200, height: 26 });
       advanceBy(500);
-      renderGroup(
-        "turn-width",
-        [tool("w1", "这是一段很长很长用来撑满容器宽度的工具读取说明文字", "completed"), tool("w2", "短文案", "running", "eye")],
-        true,
-      );
+      renderGroup("turn-width", [tool("w1", "这是一段很长很长用来撑满容器宽度的工具读取说明文字", "completed"), tool("w2", "短文案", "running", "eye")], true);
       const exitingTitle = widthGroup.commandGroupState.titleStage.children.find(c => c.classList.contains("is-exiting"));
       assert.equal(exitingTitle?.style.width, "160px", "退场层最大锁定宽度须扣除 16+6+6+12=40px 固定列宽，避免压过右侧箭头");
 
@@ -4173,11 +4093,7 @@ test("三实例问答卡片与已回答气泡方案 A：推荐徽标跟随原文
   assert.equal(sheet.hasDeclaration(".question-rec-badge--prefix", "margin-right", "5px"), true);
   const qDecls = sheet.getDeclarations(".user-reply-question");
   assert.ok(qDecls.size > 0, "缺少 .user-reply-question 样式");
-  assert.equal(
-    sheet.hasAnyDeclaration(".user-reply-question", "white-space", "nowrap"),
-    false,
-    "方案 A 长题干须自然折行，不再单行强制省略",
-  );
+  assert.equal(sheet.hasAnyDeclaration(".user-reply-question", "white-space", "nowrap"), false, "方案 A 长题干须自然折行，不再单行强制省略");
   assert.equal(sheet.hasDeclaration(".user-question-reply + .user-question-reply", "border-top", /^1px solid\b/), true);
   assert.ok(sheet.findRules(".user-reply-header-tag").length > 0);
   assert.ok(sheet.findRules(".user-reply-note-tag").length > 0);
@@ -4442,11 +4358,7 @@ test("三实例问答卡片与已回答气泡方案 A：推荐徽标跟随原文
       });
       const codexOptLabels = approvalRoot.querySelectorAll(".question-option-label");
       assert.equal(codexOptLabels.length, 2);
-      assert.equal(
-        codexOptLabels[0].children[0].className,
-        "question-rec-badge question-rec-badge--prefix",
-        "Codex 异步问答前置推荐须在左侧",
-      );
+      assert.equal(codexOptLabels[0].children[0].className, "question-rec-badge question-rec-badge--prefix", "Codex 异步问答前置推荐须在左侧");
       assert.equal(codexOptLabels[0].children[1].textContent, "仅编客户端");
       assert.equal(codexOptLabels[1].children[0].textContent, "完整安装包");
       assert.equal(codexOptLabels[1].children[1].className, "question-rec-badge", "Codex 异步问答后缀推荐须在右侧");
@@ -4530,11 +4442,7 @@ test("三实例问答卡片与已回答气泡方案 A：推荐徽标跟随原文
           { question: "自由说明？", answer: "先做检查 — 再跑回归" },
         ],
       };
-      const freeProseNode = questionReplyMod.renderClaudeQuestionReply(
-        questionReplyMod.claudeQuestionReplies(freeProseItem),
-        null,
-        "antigravity",
-      );
+      const freeProseNode = questionReplyMod.renderClaudeQuestionReply(questionReplyMod.claudeQuestionReplies(freeProseItem), null, "antigravity");
       assert.equal(freeProseNode.querySelectorAll(".user-reply-desc").length, 0, "未命中已知选项的自由输入不得误拆为 .user-reply-desc");
       assert.equal(freeProseNode.querySelectorAll(".question-rec-badge").length, 0, "未命中已知选项的自由输入不得误提取推荐徽标");
       assert.equal(freeProseNode.querySelectorAll(".user-reply-entry")[0].textContent, "自定义路线 — 优先兼容旧版（推荐）");
@@ -4599,9 +4507,7 @@ test("内置主题从 assets/harness/themes/*.json 文件储存与加载，支�
     manifest.themes.map(item => item.id),
     ["elver", "chatgpt", "vscode-plus"],
   );
-  const rawThemeDocs = await Promise.all(
-    manifest.themes.map(async entry => JSON.parse(await readFile(new URL(entry.file, themesDir), "utf8"))),
-  );
+  const rawThemeDocs = await Promise.all(manifest.themes.map(async entry => JSON.parse(await readFile(new URL(entry.file, themesDir), "utf8"))));
   const docs = Object.fromEntries(
     rawThemeDocs.map(raw => {
       const parsed = themeFiles.parseThemeDocument(raw, { expectedId: raw.id });
@@ -4855,11 +4761,7 @@ test("内置主题从 assets/harness/themes/*.json 文件储存与加载，支�
       themeMod.reconcileAppearanceWithThemes();
       assert.equal(themeMod.consumeRepairedThemeFallback(), true, "命中兜底色污染指纹时须触发自愈写回标记");
       assert.equal(themeMod.appearance.themeMode, "auto", "自愈不得丢弃用户已保存的自动明暗模式");
-      assert.deepEqual(
-        structuredClone(themeMod.appearance.palettes.elver),
-        docs.elver.colors,
-        "被污染的 Elver 配色须自动还原为 elver.json",
-      );
+      assert.deepEqual(structuredClone(themeMod.appearance.palettes.elver), docs.elver.colors, "被污染的 Elver 配色须自动还原为 elver.json");
       assert.equal(themeMod.appearance.palettes["vscode-plus"].light.accent, "#225588", "自愈不得影响其他主题的自定义颜色");
 
       // 3i) 用户真实手动把 Elver 浅色强调色改为 #171717（仅改单项，非全套兜底污染）时必须完整保留

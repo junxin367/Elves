@@ -85,24 +85,15 @@ test("OPT-010 + OPT-003 纯规则矩阵：默认值、按键仲裁、macOS/Windo
   assert.equal(resolveSendShortcutAction({ key: "Enter", ctrlKey: true, shiftKey: true }, { mode: "enter" }), "none");
   // 4b) 手机/PWA/Android 触屏软键盘在 enter 模式下保底换行，Android 外接物理键盘（code="Enter"）遵循设置
   assert.equal(resolveSendShortcutAction({ key: "Enter", code: "" }, { mode: "enter", touchOnly: true, isAppleTouch: false }), "newline");
-  assert.equal(
-    resolveSendShortcutAction({ key: "Enter", code: "Unidentified" }, { mode: "enter", touchOnly: true, isAppleTouch: false }),
-    "newline",
-  );
+  assert.equal(resolveSendShortcutAction({ key: "Enter", code: "Unidentified" }, { mode: "enter", touchOnly: true, isAppleTouch: false }), "newline");
   assert.equal(resolveSendShortcutAction({ key: "Enter", code: "Enter" }, { mode: "enter", touchOnly: true, isAppleTouch: false }), "send");
-  assert.equal(
-    resolveSendShortcutAction({ key: "Enter", code: "Enter" }, { mode: "enter", touchOnly: true, isAppleTouch: true }),
-    "newline",
-  );
+  assert.equal(resolveSendShortcutAction({ key: "Enter", code: "Enter" }, { mode: "enter", touchOnly: true, isAppleTouch: true }), "newline");
 
   // 5) 会话执行中有效发送方式判定与 5 类受限态静默降级
   assert.equal(resolveEffectiveSessionSendMode({ preference: "steer", active: false, serviceSupported: true }).effective, "idle");
   assert.equal(resolveEffectiveSessionSendMode({ preference: "queue", active: true, serviceSupported: true }).effective, "queue");
   assert.equal(resolveEffectiveSessionSendMode({ preference: "steer", active: true, serviceSupported: false }).effective, "queue");
-  assert.equal(
-    resolveEffectiveSessionSendMode({ preference: "steer", active: true, serviceSupported: true, backend: "codex" }).effective,
-    "steer",
-  );
+  assert.equal(resolveEffectiveSessionSendMode({ preference: "steer", active: true, serviceSupported: true, backend: "codex" }).effective, "steer");
   assert.equal(
     resolveEffectiveSessionSendMode({
       preference: "steer",
@@ -161,17 +152,10 @@ test("OPT-010 + OPT-003 纯规则矩阵：默认值、按键仲裁、macOS/Windo
   assert.equal(shouldResetComposerModelChoice({ prompt: "普通" }, baseChoice, { currentVersion: 3, backend: "claude" }), true);
   assert.equal(shouldResetComposerModelChoice({ prompt: "普通" }, baseChoice, { currentVersion: 3, backend: "antigravity" }), true);
   assert.equal(shouldResetComposerModelChoice({ prompt: "普通" }, baseChoice, { currentVersion: 3, backend: "codex" }), false);
-  assert.equal(
-    shouldResetComposerModelChoice({ prompt: "普通" }, baseChoice, { allowModelReset: false, currentVersion: 3, backend: "claude" }),
-    false,
-  );
+  assert.equal(shouldResetComposerModelChoice({ prompt: "普通" }, baseChoice, { allowModelReset: false, currentVersion: 3, backend: "claude" }), false);
   assert.equal(shouldResetComposerModelChoice({ prompt: "普通" }, baseChoice, { currentVersion: 4, backend: "claude" }), false);
   assert.equal(
-    shouldResetComposerModelChoice(
-      { prompt: "引导", sendMode: "steer" },
-      { ...baseChoice, applies: false },
-      { currentVersion: 3, backend: "claude" },
-    ),
+    shouldResetComposerModelChoice({ prompt: "引导", sendMode: "steer" }, { ...baseChoice, applies: false }, { currentVersion: 3, backend: "claude" }),
     false,
     "applies=false 的直发引导绝不清空预选模型与思考深度",
   );
@@ -307,10 +291,7 @@ async function launchHeadlessBrowser(exePath) {
 
 function encodeWsTextFrame(text) {
   const payload = Buffer.from(text, "utf8");
-  const header =
-    payload.length < 126
-      ? Buffer.from([0x81, payload.length])
-      : Buffer.from([0x81, 126, (payload.length >> 8) & 0xff, payload.length & 0xff]);
+  const header = payload.length < 126 ? Buffer.from([0x81, payload.length]) : Buffer.from([0x81, 126, (payload.length >> 8) & 0xff, payload.length & 0xff]);
   return Buffer.concat([header, payload]);
 }
 
@@ -666,12 +647,7 @@ async function startSendPreferencesMockServer() {
       return;
     }
     const accept = crypto.createHash("sha1").update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest("base64");
-    socket.write(
-      "HTTP/1.1 101 Switching Protocols\r\n" +
-        "Upgrade: websocket\r\n" +
-        "Connection: Upgrade\r\n" +
-        `Sec-WebSocket-Accept: ${accept}\r\n\r\n`,
-    );
+    socket.write("HTTP/1.1 101 Switching Protocols\r\n" + "Upgrade: websocket\r\n" + "Connection: Upgrade\r\n" + `Sec-WebSocket-Accept: ${accept}\r\n\r\n`);
     wsClients.add(socket);
     const decode = createWsFrameDecoder(async msg => {
       if (msg?.type === "rpc" && typeof msg.id === "string" && typeof msg.action === "string") {
@@ -781,16 +757,12 @@ test("真实无头 Chromium 端到端验收（OPT-003 + OPT-010）：设置页 3
       mobile: false,
     });
     await cdp.send("Page.navigate", { url: `${mock.origin}/#thread=thread-opt-1` });
-    await waitFor(
-      `document.querySelector("main.conversation")?.dataset.threadId === "thread-opt-1" && document.getElementById("prompt") != null`,
-    );
+    await waitFor(`document.querySelector("main.conversation")?.dataset.threadId === "thread-opt-1" && document.getElementById("prompt") != null`);
 
     // 1) 打开设置页（PC 网页点击底部设置按钮会先弹「设置/退出」菜单），校验「常规 → 会话发送」结构、36px 分段切换器高度与非交互行容器
     async function openSettingsPage() {
       await cdp.eval(`document.getElementById("appearance-button")?.click()`);
-      await waitFor(
-        `document.getElementById("appearance-send-section") != null || document.querySelector("#active-popup .popup-option") != null`,
-      );
+      await waitFor(`document.getElementById("appearance-send-section") != null || document.querySelector("#active-popup .popup-option") != null`);
       const needsMenuClick = await cdp.eval(`document.getElementById("appearance-send-section") == null`);
       if (needsMenuClick) {
         await cdp.eval(`[...document.querySelectorAll("#active-popup .popup-option")].find(b => b.textContent.includes("设置"))?.click()`);
@@ -870,9 +842,7 @@ test("真实无头 Chromium 端到端验收（OPT-003 + OPT-010）：设置页 3
     await waitFor(`document.getElementById("appearance-general-page")?.hidden === false`);
 
     // 返回会话页
-    await cdp.eval(
-      `document.querySelector('.main-navigation-button[data-page="chat"]')?.click() || document.querySelector('.appearance-close')?.click()`,
-    );
+    await cdp.eval(`document.querySelector('.main-navigation-button[data-page="chat"]')?.click() || document.querySelector('.appearance-close')?.click()`);
     await waitFor(`document.getElementById("prompt")?.offsetParent != null`);
 
     // 4) Enter 模式下 ProseMirror：空内容按 Enter 不发送且不插空行；Ctrl+Enter 与 Shift+Enter 换行；纯 Enter 发送
@@ -908,9 +878,7 @@ test("真实无头 Chromium 端到端验收（OPT-003 + OPT-010）：设置页 3
     assert.equal(mock.state.sendRequests.length, 1, "斜杠菜单冷加载打开态按纯 Enter 不得穿透触发误发");
     for (const resolve of mock.state.skillsResolvers.splice(0)) resolve();
     mock.state.skillsPending = false;
-    await cdp.eval(
-      `(() => { const p = document.getElementById("prompt"); p.value = ""; p.dispatchEvent(new Event("input", { bubbles: true })); })()`,
-    );
+    await cdp.eval(`(() => { const p = document.getElementById("prompt"); p.value = ""; p.dispatchEvent(new Event("input", { bubbles: true })); })()`);
 
     // 6) 执行中 + 引导方式：按钮图标切换 steer、Tooltip 含快捷键；服务端受限降级（steeringFallback: true）绝不弹顶部 notice
     mock.state.threadActive = true;
@@ -974,9 +942,7 @@ test("真实无头 Chromium 端到端验收（OPT-003 + OPT-010）：设置页 3
       params: { threadId: "thread-opt-1", requests: [] },
     });
     await waitFor(`document.getElementById("send")?.dataset.sendIcon === "steer"`);
-    await cdp.eval(
-      `document.getElementById("send")?.dispatchEvent(new PointerEvent("pointerout", { bubbles: true, pointerType: "mouse" }))`,
-    );
+    await cdp.eval(`document.getElementById("send")?.dispatchEvent(new PointerEvent("pointerout", { bubbles: true, pointerType: "mouse" }))`);
 
     // 6b-2) 审查回归：审批经 HTTP 快照结案（无 WS 推送）时，主面板按钮也须立即从 arrowUp 恢复为 steer 引导态
     mock.state.requests = [
@@ -990,9 +956,7 @@ test("真实无头 Chromium 端到端验收（OPT-003 + OPT-010）：设置页 3
       method: "remote/requestsChanged",
       params: { threadId: "thread-opt-1", requests: [...mock.state.requests] },
     });
-    await waitFor(
-      `document.getElementById("send")?.dataset.sendIcon === "arrowUp" && document.querySelector('#approval-area button') != null`,
-    );
+    await waitFor(`document.getElementById("send")?.dataset.sendIcon === "arrowUp" && document.querySelector('#approval-area button') != null`);
     await cdp.eval(`(() => {
       const btns = [...document.querySelectorAll('#approval-area button')];
       const acceptBtn = btns.find(b => /允许|批准|通过|接受/.test(b.textContent || ""));
@@ -1114,11 +1078,7 @@ test("真实无头 Chromium 端到端验收（OPT-003 + OPT-010）：设置页 3
       { prompt: "", model: "claude-sonnet-4-6", effort: "high" },
       "R3-2 侧边面板直调 clearSubmittedInput 清理 steer 草稿后不得清空预选模型与思考深度",
     );
-    assert.deepEqual(
-      slowReceiptCheck.afterNormal,
-      { prompt: "", model: "", effort: "" },
-      "对照组：已应用新模型的普通提交清理后应正常重置本地预选覆盖",
-    );
+    assert.deepEqual(slowReceiptCheck.afterNormal, { prompt: "", model: "", effort: "" }, "对照组：已应用新模型的普通提交清理后应正常重置本地预选覆盖");
 
     // 回归校验：执行中 steer 提交不附带撤回定时消息残留的 permissionMode（在真实浏览器页面注入残留草稿并实测请求载荷）
     await cdp.eval(`(async () => {
@@ -1181,13 +1141,9 @@ test("真实无头 Chromium 端到端验收（OPT-003 + OPT-010）：设置页 3
       method: "turn/completed",
       params: { threadId: "thread-opt-1", turn: { id: "turn-running-1", status: "completed", items: [] } },
     });
-    await waitFor(
-      `document.querySelector('button[aria-label="编辑并再次发送"]') != null && document.querySelectorAll('.queued-message').length === 0`,
-    );
+    await waitFor(`document.querySelector('button[aria-label="编辑并再次发送"]') != null && document.querySelectorAll('.queued-message').length === 0`);
     await cdp.eval(`document.querySelector('button[aria-label="编辑并再次发送"]')?.click()`);
-    await waitFor(
-      `document.querySelector(".message-editor-input") != null && document.querySelector(".message-editor-send")?.disabled === false`,
-    );
+    await waitFor(`document.querySelector(".message-editor-input") != null && document.querySelector(".message-editor-send")?.disabled === false`);
     await cdp.eval(`(() => {
       const ta = document.querySelector(".message-editor-input");
       ta.focus();
@@ -1215,9 +1171,7 @@ test("真实无头 Chromium 端到端验收（OPT-003 + OPT-010）：设置页 3
     await cdp.send("Page.navigate", { url: "about:blank" });
     await waitFor(`location.href === "about:blank"`);
     await cdp.send("Page.navigate", { url: `${mock.origin}/#thread=thread-opt-1` });
-    await waitFor(
-      `document.querySelector("main.conversation")?.dataset.threadId === "thread-opt-1" && document.getElementById("appearance-button") != null`,
-    );
+    await waitFor(`document.querySelector("main.conversation")?.dataset.threadId === "thread-opt-1" && document.getElementById("appearance-button") != null`);
     await openSettingsPage();
     const legacyState = await cdp.eval(`({
       shortcutDisabled: document.querySelector("#appearance-send-shortcut-slot .ui-segmented")?.getAttribute("aria-disabled"),

@@ -18,8 +18,7 @@ import { resolveTargetWritablePane } from "./quotes/selection.js";
 import { relatedSessionView } from "./session/related-state.js";
 
 function currentFileBrowserThreadId() {
-  const parentThreadId =
-    relatedSessionView?.kind === "side" ? relatedSessionView.openedFromThreadId || relatedSessionView.parentThreadId : null;
+  const parentThreadId = relatedSessionView?.kind === "side" ? relatedSessionView.openedFromThreadId || relatedSessionView.parentThreadId : null;
   return !readMainSessionState().creating ? parentThreadId || readMainSessionState().selectedId : null;
 }
 function localFileBrowserUrl(path, threadIdOverride = null) {
@@ -35,14 +34,8 @@ function localFileBrowserUrl(path, threadIdOverride = null) {
   }
   const url = new URL(location.href);
   // Linux/WSL 绝对路径的前导斜杠也须保留在路由参数中；否则 /home/... 会被当成项目内相对路径。
-  const absolutePrefix = normalized.startsWith("//")
-    ? "%2F%2F"
-    : normalized.startsWith("/") && !/^\/[a-z]:\//i.test(normalized)
-      ? "%2F"
-      : "";
-  url.pathname = `/api/workspace/view/${encodeURIComponent(threadId)}/${
-    absolutePrefix + segments.map(segment => encodeURIComponent(segment)).join("/")
-  }`;
+  const absolutePrefix = normalized.startsWith("//") ? "%2F%2F" : normalized.startsWith("/") && !/^\/[a-z]:\//i.test(normalized) ? "%2F" : "";
+  url.pathname = `/api/workspace/view/${encodeURIComponent(threadId)}/${absolutePrefix + segments.map(segment => encodeURIComponent(segment)).join("/")}`;
   url.search = "";
   url.hash = "";
   return url.href;
@@ -180,9 +173,7 @@ export function resolveFileCopyPaths(path, { baseDirs = [], workspaceRelative = 
 function independentFileWindowSupported() {
   // 用户要求仅 Elves 本机桌面客户端宽屏（>760px）显示“独立窗口打开”；远程 PC、手机、PWA 与 Android 均不展示此项。
   return (
-    session?.transport === "desktop" &&
-    !!desktopWindowBridge("openPreview") &&
-    (typeof matchMedia !== "function" || matchMedia("(min-width:761px)").matches)
+    session?.transport === "desktop" && !!desktopWindowBridge("openPreview") && (typeof matchMedia !== "function" || matchMedia("(min-width:761px)").matches)
   );
 }
 
@@ -221,8 +212,7 @@ function normalizeFileMenuCapabilities(raw) {
     exists: raw.exists,
     kind: raw.kind === "directory" ? "directory" : raw.kind === "file" ? "file" : null,
     outsideWorkspace: typeof raw.outsideWorkspace === "boolean" ? raw.outsideWorkspace : null,
-    workspaceRelativePath:
-      typeof raw.workspaceRelativePath === "string" && raw.workspaceRelativePath.trim() ? raw.workspaceRelativePath.trim() : "",
+    workspaceRelativePath: typeof raw.workspaceRelativePath === "string" && raw.workspaceRelativePath.trim() ? raw.workspaceRelativePath.trim() : "",
     canPreview: raw.canPreview,
     canOpenBrowserDesktop: raw.canOpenBrowserDesktop === true,
     canOpenBrowserAndroid: raw.canOpenBrowserAndroid === true,
@@ -320,11 +310,7 @@ function storeVerifiedFilePath(ownerKey, mode, path, stateOrExists) {
   if (!ownerKey || !mode || !path) return;
   const key = JSON.stringify([ownerKey, mode, path]);
   const state =
-    stateOrExists === "file" || stateOrExists === "directory" || stateOrExists === "missing"
-      ? stateOrExists
-      : stateOrExists === true
-        ? "file"
-        : "missing";
+    stateOrExists === "file" || stateOrExists === "directory" || stateOrExists === "missing" ? stateOrExists : stateOrExists === true ? "file" : "missing";
   filePathsExistCache.delete(key);
   filePathsExistCache.set(key, { state, at: Date.now() });
   while (filePathsExistCache.size > FILE_PATHS_EXIST_CACHE_MAX) {
@@ -420,14 +406,7 @@ async function flushWorkspacePathsExistBatch(batchKey, batch) {
     }
     try {
       const { raw, degradedFallback } = await requestWorkspacePathsExistChunk(batch, chunk);
-      if (
-        batch.epoch !== filePathsExistEpoch ||
-        !hasActiveBatchOwner(batch) ||
-        !raw ||
-        raw.ok !== true ||
-        !raw.results ||
-        typeof raw.results !== "object"
-      ) {
+      if (batch.epoch !== filePathsExistEpoch || !hasActiveBatchOwner(batch) || !raw || raw.ok !== true || !raw.results || typeof raw.results !== "object") {
         resolveAll(chunk, () => null);
         continue;
       }
@@ -641,9 +620,7 @@ function rememberOwnerWorkspaceRoot(ownerKey, requestedPath, capabilities) {
 
 function expandWorkspaceBaseDirs(owner) {
   const wslUncCwd =
-    owner?.item?.wslDistribution && owner?.item?.linuxCwd?.startsWith("/")
-      ? `//wsl.localhost/${owner.item.wslDistribution}${owner.item.linuxCwd}`
-      : "";
+    owner?.item?.wslDistribution && owner?.item?.linuxCwd?.startsWith("/") ? `//wsl.localhost/${owner.item.wslDistribution}${owner.item.linuxCwd}` : "";
   const knownRoot = owner?.key ? ownerWorkspaceRootCache.get(owner.key) || "" : "";
   const seeds = [knownRoot, owner?.item?.cwd, owner?.item?.linuxCwd, wslUncCwd].filter(Boolean);
   const expanded = [];
@@ -789,11 +766,7 @@ export function localFileReferenceActions({ openFile, getThread = null, getThrea
   // 同文档侧边/子智能体面板通过 getThread/getThreadId 显式绑定自身会话身份，切主会话绝不串用。
   const scope = privateInputScope(session);
   const customOwner = typeof getThread === "function" || typeof getThreadId === "function";
-  const sourceId = customOwner
-    ? getThreadId?.() || getThread?.()?.id || null
-    : !readMainSessionState().creating
-      ? readMainSessionState().selectedId
-      : null;
+  const sourceId = customOwner ? getThreadId?.() || getThread?.()?.id || null : !readMainSessionState().creating ? readMainSessionState().selectedId : null;
   const currentOwner = () => {
     if (!scope || !sourceId || getPageLeaving() || privateInputScope(session) !== scope) return null;
     if (customOwner) {
@@ -957,10 +930,7 @@ export function localFileReferenceActions({ openFile, getThread = null, getThrea
   };
   const probeThreadIdFor = owner => {
     const parentId =
-      (typeof getParentThreadId === "function" ? getParentThreadId() : null) ||
-      owner?.item?.openedFromThreadId ||
-      owner?.item?.parentThreadId ||
-      null;
+      (typeof getParentThreadId === "function" ? getParentThreadId() : null) || owner?.item?.openedFromThreadId || owner?.item?.parentThreadId || null;
     // 侧边会话（含临时/已关闭/空闲释放侧边）与父会话共享工作区；沿用与 currentFileBrowserThreadId 一致的父会话身份探测。
     if (owner?.item?.viewKind === "side" && parentId) return parentId;
     return owner?.item?.id || null;
@@ -994,8 +964,7 @@ export function localFileReferenceActions({ openFile, getThread = null, getThrea
     probePaths(paths, options = null) {
       const owner = currentOwner();
       const threadId = probeThreadIdFor(owner);
-      if (!owner || !threadId || typeof owner.item?.cwd !== "string" || !owner.item.cwd.trim() || !supportsWorkspacePathsExist())
-        return Promise.resolve(null);
+      if (!owner || !threadId || typeof owner.item?.cwd !== "string" || !owner.item.cwd.trim() || !supportsWorkspacePathsExist()) return Promise.resolve(null);
       const includeKinds = options?.includeKinds === true;
       const rawToNormalized = new Map();
       const normalizedPaths = [];

@@ -60,10 +60,7 @@ export function normalizeWorkspacePreview(value) {
     return null;
   const thread = typeof value.threadId === "string" && /^[A-Za-z0-9_-]{1,120}$/.test(value.threadId);
   const project =
-    typeof value.projectId === "string" &&
-    value.projectId.length > 0 &&
-    value.projectId.length <= 4096 &&
-    !/[\u0000-\u001f\u007f]/u.test(value.projectId);
+    typeof value.projectId === "string" && value.projectId.length > 0 && value.projectId.length <= 4096 && !/[\u0000-\u001f\u007f]/u.test(value.projectId);
   if (thread === project || (value.threadId != null && !thread) || (value.projectId != null && !project)) return null;
   const result = { kind: value.kind, path: value.path, ...(thread ? { threadId: value.threadId } : { projectId: value.projectId }) };
   if (value.line != null) {
@@ -88,9 +85,7 @@ export function normalizeWorkspacePreview(value) {
 function publishAppearance() {
   const root = document.documentElement,
     style = getComputedStyle(root);
-  const values = Object.fromEntries(
-    [...colorTokens, ...sizeTokens, ...fontTokens].map(name => [name, style.getPropertyValue(`--${name}`).trim()]),
-  );
+  const values = Object.fromEntries([...colorTokens, ...sizeTokens, ...fontTokens].map(name => [name, style.getPropertyValue(`--${name}`).trim()]));
   try {
     const snapshot = JSON.stringify({ theme: root.dataset.theme, values });
     if (localStorage.getItem(appearanceKey) !== snapshot) localStorage.setItem(appearanceKey, snapshot);
@@ -246,11 +241,7 @@ function previewImage(link, image) {
     layout.dispose();
     disposeZoom?.();
     dialog.remove();
-    if (
-      link?.isConnected &&
-      (!document.activeElement || document.activeElement === document.body) &&
-      !document.querySelector("dialog[open]")
-    )
+    if (link?.isConnected && (!document.activeElement || document.activeElement === document.body) && !document.querySelector("dialog[open]"))
       link.focus({ preventScroll: true });
   };
   picture.src = source;
@@ -350,10 +341,7 @@ function startPreviewPage() {
       if (!target) throw new Error("文件预览参数无效，请从文件或变更列表重新打开。");
       const session = await requestRemote("/api/session", { credentials: "same-origin", signal: controller.signal }, async response => {
         const data = await response.json();
-        if (!response.ok)
-          throw new Error(
-            response.status === 401 ? "访问授权已失效，请在原会话窗口重新登录后重试。" : data.message || "无法连接远程服务。",
-          );
+        if (!response.ok) throw new Error(response.status === 401 ? "访问授权已失效，请在原会话窗口重新登录后重试。" : data.message || "无法连接远程服务。");
         return data;
       });
       if (version !== generation || controller.signal.aborted) return;
@@ -381,8 +369,7 @@ function startPreviewPage() {
           workspace: host,
           getContext: () => context,
           openImagePreview: previewImage,
-          openVideoPreview: (trigger, source, poster, name, fileAccess = null) =>
-            openVideoPreview(trigger, source, poster, name, () => {}, fileAccess),
+          openVideoPreview: (trigger, source, poster, name, fileAccess = null) => openVideoPreview(trigger, source, poster, name, () => {}, fileAccess),
           onUnauthorized: () => showError("访问授权已失效，请在原会话窗口重新登录后重试。"),
           copyText: copyPreviewText,
         },

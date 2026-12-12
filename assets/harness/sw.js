@@ -220,8 +220,7 @@ async function readManifest() {
         priority: "low",
         signal,
       });
-      if (!response.ok || response.redirected || new URL(response.url).origin !== self.location.origin)
-        throw new Error("无法读取可信网页资源清单");
+      if (!response.ok || response.redirected || new URL(response.url).origin !== self.location.origin) throw new Error("无法读取可信网页资源清单");
       return validateManifest(await response.json());
     },
     manifestTimeoutMs,
@@ -298,8 +297,7 @@ function backgroundAllowed(priority) {
   if (Date.now() < foregroundQuietUntil || [...clientActivities.values()].some(activity => activity.busy)) return false;
   return (
     priority !== "optional" ||
-    (optionalPreparationAuthorized &&
-      (!clientActivities.size || [...clientActivities.values()].some(activity => activity.ready && activity.visible)))
+    (optionalPreparationAuthorized && (!clientActivities.size || [...clientActivities.values()].some(activity => activity.ready && activity.visible)))
   );
 }
 
@@ -640,8 +638,7 @@ async function cachedManifestResource(file, priority = "foreground") {
         await cache.put(file.path, recovered.clone());
         if (deferredResourcePaths.has(file.path)) preparedOptionalPaths.add(file.path);
       } catch (error) {
-        if (resource.priority === "foreground")
-          await notifyClients("failed", `资源已校验，但无法保存离线缓存：${error.message}`, file.path);
+        if (resource.priority === "foreground") await notifyClients("failed", `资源已校验，但无法保存离线缓存：${error.message}`, file.path);
       }
       return recovered;
     })().finally(() => resourceRequests.delete(file.path));

@@ -5,13 +5,7 @@ import { permissionModeKnown } from "../../permissions.js";
 import { recoveryStorageMessage } from "../../recovery-store.js";
 import { $ } from "../../ui/dom.js";
 import { notice } from "../../ui/notice.js";
-import {
-  getMainPaneAttachments,
-  getMainPaneComposer,
-  getMainPaneRef,
-  readMainComposerState,
-  readMainSessionState,
-} from "../../core/pane-registry.js";
+import { getMainPaneAttachments, getMainPaneComposer, getMainPaneRef, readMainComposerState, readMainSessionState } from "../../core/pane-registry.js";
 import { session } from "../../core/state.js";
 import { recoveryStore } from "../../core/stores.js";
 import { randomId } from "../../core/util.js";
@@ -22,13 +16,7 @@ import { sameSkills, serializeComposerPromptParts, syncSelectedSkillsFromPrompt 
 import { validSkillSelection } from "../conversation/pending-state.js";
 import { goalComposerAction, setSelectedGoal } from "../goal/state.js";
 import { editingQueuedMessage, getPaneEditingQueuedMessage, queuedEdits, sanitizeQueuedEdit } from "../queue/state.js";
-import {
-  MAX_INLINE_QUOTES,
-  normalizeInlineQuoteEntry,
-  sameInlineQuotesList,
-  sameQuotesList,
-  serializeQuotesPayload,
-} from "../quotes/model.js";
+import { MAX_INLINE_QUOTES, normalizeInlineQuoteEntry, sameInlineQuotesList, sameQuotesList, serializeQuotesPayload } from "../quotes/model.js";
 import { privateInputScope } from "../session/capabilities.js";
 import { threadEphemeralState } from "../session/thread-cache.js";
 import { threadDeleted } from "../sidebar/deletion-state.js";
@@ -169,9 +157,7 @@ export function storedDraft(key) {
     goalMode: goalDrafts.get(key) || null,
     scheduledAtMs: scheduledAtDrafts.get(key) || null,
     ...(scheduledMessageDrafts.has(key) ? { scheduledMessage: scheduledMessageDrafts.get(key) } : {}),
-    ...(typeof queueAnchorDrafts !== "undefined" && queueAnchorDrafts.has(key)
-      ? { queueInsertBeforeIds: [...queueAnchorDrafts.get(key)] }
-      : {}),
+    ...(typeof queueAnchorDrafts !== "undefined" && queueAnchorDrafts.has(key) ? { queueInsertBeforeIds: [...queueAnchorDrafts.get(key)] } : {}),
     ...(draftPermissionChoices.has(key)
       ? {
           permissionMode: draftPermissionChoices.get(key),
@@ -184,8 +170,7 @@ export function storedDraft(key) {
 }
 export function draftKeyBackend(key) {
   if (typeof key !== "string" || !isNewDraftKey(key)) return "";
-  if (key === NEW_DRAFT_KEY)
-    return (typeof draftPermissionBackends !== "undefined" ? draftPermissionBackends.get(key) : "") || creationBackend || "codex";
+  if (key === NEW_DRAFT_KEY) return (typeof draftPermissionBackends !== "undefined" ? draftPermissionBackends.get(key) : "") || creationBackend || "codex";
   if (key.startsWith("$new:claude:") || key.startsWith("$new:instance:claude:")) return "claude";
   if (key.startsWith("$new:instance:antigravity:")) return "antigravity";
   return "codex";
@@ -448,8 +433,7 @@ export function rememberDraft() {
   }
 }
 export function persistQueuedEditDraft(edit, remove = false) {
-  if (!recoveryScope || !session || edit?.deviceId !== session.device.id || threadEphemeralState(edit.threadId) === true)
-    return Promise.resolve();
+  if (!recoveryScope || !session || edit?.deviceId !== session.device.id || threadEphemeralState(edit.threadId) === true) return Promise.resolve();
   const scope = recoveryScope,
     generation = recoveryGeneration,
     key = `$queue-edit:${edit.editId}`;
@@ -497,12 +481,7 @@ export function persistQueuedEdits(required = false, threadIdOverride = null) {
   }
   const targetId = threadIdOverride || readMainSessionState().selectedId;
   const currentDeviceId = typeof session !== "undefined" ? session?.device?.id : null;
-  if (
-    typeof persistQueuedEditDraft === "function" &&
-    targetId &&
-    currentDeviceId &&
-    queuedEdits.get(targetId)?.deviceId === currentDeviceId
-  )
+  if (typeof persistQueuedEditDraft === "function" && targetId && currentDeviceId && queuedEdits.get(targetId)?.deviceId === currentDeviceId)
     void persistQueuedEditDraft(queuedEdits.get(targetId)).catch(() => {});
 }
 export function rememberQueuedMessageEdit(required = false, pane = null) {
@@ -511,12 +490,8 @@ export function rememberQueuedMessageEdit(required = false, pane = null) {
   const prompt = isSidePane ? pane.composer?.refs?.prompt : getMainPaneRef("prompt");
   if (edit?.state !== "editing" || !prompt) return;
   const activeSkills = isSidePane ? pane.composer?.state?.selectedSkills || [] : readMainComposerState().selectedSkills;
-  const activeFileMentions = isSidePane
-    ? pane.composer?.state?.selectedFileMentions || []
-    : readMainComposerState().selectedFileMentions || [];
-  const activeInlineQuotes = isSidePane
-    ? pane.composer?.state?.selectedInlineQuotes || []
-    : readMainComposerState().selectedInlineQuotes || [];
+  const activeFileMentions = isSidePane ? pane.composer?.state?.selectedFileMentions || [] : readMainComposerState().selectedFileMentions || [];
+  const activeInlineQuotes = isSidePane ? pane.composer?.state?.selectedInlineQuotes || [] : readMainComposerState().selectedInlineQuotes || [];
   const att = isSidePane ? pane.composer?.attachments : getMainPaneAttachments();
   const quotes = isSidePane ? pane.composer?.state?.quotedReferences || [] : readMainComposerState().quotedReferences || [];
   edit.text = prompt.value;
@@ -553,16 +528,13 @@ export function matchingDraft(draft, payload) {
     payload.goalMode === true ? [] : draft.inlineQuotes || [],
   );
   const expectedPayloadQuotes =
-    payload.goalMode === true
-      ? []
-      : [...(draft.quotes || []).filter(q => q?.placement !== "inline"), ...serializedDraft.inlineQuotesWithRanges];
+    payload.goalMode === true ? [] : [...(draft.quotes || []).filter(q => q?.placement !== "inline"), ...serializedDraft.inlineQuotesWithRanges];
   const quotesMatch = (left, right) => JSON.stringify(serializeQuotes(left)) === JSON.stringify(serializeQuotes(right));
   return (
     (!submitted ||
       (draft.text === submitted.text &&
         sameSkills(draft.skills || [], submitted.skills || []) &&
-        JSON.stringify((draft.skills || []).map(skill => skill._offset ?? 0)) ===
-          JSON.stringify((submitted.skills || []).map(skill => skill._offset ?? 0)) &&
+        JSON.stringify((draft.skills || []).map(skill => skill._offset ?? 0)) === JSON.stringify((submitted.skills || []).map(skill => skill._offset ?? 0)) &&
         sameFileMentionsList(draft.fileMentions || [], submitted.fileMentions || []) &&
         sameInlineQuotesList(draft.inlineQuotes || [], submitted.inlineQuotes || []) &&
         quotesMatch(draft.quotes, submitted.quotes) &&
@@ -590,7 +562,6 @@ export function matchingDraft(draft, payload) {
         .map(({ name, mime, dataUrl, size, staged }) => (staged ? { name, mime, size, staged } : { name, mime, dataUrl, size })),
     ) === JSON.stringify(payload.images || []) &&
     // 文件/文件夹随草稿保存；旧发送回执不能清除后来选择的同名但内容不同的本机附件。
-    JSON.stringify((draft.attachments || []).filter(entry => ["file", "folder"].includes(entry.kind))) ===
-      JSON.stringify(payload.files || [])
+    JSON.stringify((draft.attachments || []).filter(entry => ["file", "folder"].includes(entry.kind))) === JSON.stringify(payload.files || [])
   );
 }

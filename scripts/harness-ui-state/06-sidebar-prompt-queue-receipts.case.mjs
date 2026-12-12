@@ -680,8 +680,7 @@ test("动作HTTP错误保留明确未提交证据和原文，网关错误不能�
     const h = await createTransportClient(() => jsonResponse(result, 503));
     await assert.rejects(
       h.apiMod.api("/api/action/send", { threadId: "owned", prompt: "测试" }, "once"),
-      error =>
-        error.message === result.message && (error.notSubmitted === true) === (result.notSent === true && result.outcomeUnknown !== true),
+      error => error.message === result.message && (error.notSubmitted === true) === (result.notSent === true && result.outcomeUnknown !== true),
     );
     assert.equal(h.calls.length, 1);
   }
@@ -951,17 +950,7 @@ async function createRecentSidebarHarness({ disk = createMemoryStorage(), showPi
   const regular = makeItem("regular", "普通会话");
 
   const loader = loadFixture(
-    [
-      "workspacePreview",
-      "newChat",
-      "conversationSelection",
-      "selectedThreadReconcile",
-      "threadDeletion",
-      "pending",
-      "shared",
-      "skills",
-      "sessionIdCopy",
-    ],
+    ["workspacePreview", "newChat", "conversationSelection", "selectedThreadReconcile", "threadDeletion", "pending", "shared", "skills", "sessionIdCopy"],
     {
       platform: createPlatformMock(),
       diagnostics: createDiagnosticsMock(),
@@ -1025,8 +1014,7 @@ async function createRecentSidebarHarness({ disk = createMemoryStorage(), showPi
     loader.importModule("ui/popup.js"),
   ];
   if (withEvents) imports.push(loader.importModule("features/conversation/events.js"));
-  const [stateMod, actionsReg, sharedStateMod, capMod, cacheMod, listStateMod, sidebarActions, listMod, popupMod, eventsMod] =
-    await Promise.all(imports);
+  const [stateMod, actionsReg, sharedStateMod, capMod, cacheMod, listStateMod, sidebarActions, listMod, popupMod, eventsMod] = await Promise.all(imports);
   registerCleanup(() => {
     listMod.stopClientUnreadBadgePolling();
     popupMod.closePopup(false, { immediate: true });
@@ -1397,10 +1385,7 @@ test("执行中状态统一采用方案 B 星轨彗星图标、主题状态色�
       async loader => {
         const iconsMod = await loader.importModule("ui/icons.js");
         const activeIcon = iconsMod.icon("sessionActive");
-        assert.match(
-          activeIcon.innerHTML,
-          /session-active-track[\s\S]*session-active-rotor[\s\S]*pathLength="100"[\s\S]*session-active-halo/,
-        );
+        assert.match(activeIcon.innerHTML, /session-active-track[\s\S]*session-active-rotor[\s\S]*pathLength="100"[\s\S]*session-active-halo/);
 
         const { mountSessionMenu } = await loader.importModule("session-menu.js");
         const trigger = doc.createElement("button");
@@ -1688,8 +1673,7 @@ test("执行中状态统一采用方案 B 星轨彗星图标、主题状态色�
   assert.ok(
     sheet.hasDeclaration(".send-button > .send-sending-icon .session-active-track", "stroke", "var(--primary-text)", {
       media: null,
-    }) &&
-      sheet.hasDeclaration(".send-button > .send-sending-icon .session-active-track", "stroke-opacity", /^(?:0)?\.24$/, { media: null }),
+    }) && sheet.hasDeclaration(".send-button > .send-sending-icon .session-active-track", "stroke-opacity", /^(?:0)?\.24$/, { media: null }),
   );
 });
 
@@ -1768,13 +1752,7 @@ test("会话内容过程图标升级（星轨进行中、方案 A 无框终态�
         ["unknown", false, "is-unknown", "toolUnknown"],
         ["completed", false, "is-done", "toolDone"],
       ]) {
-        const rendered = itemsMod.renderItem(
-          { id: `r-${status}`, type: "reasoning", status, summary: ["思考中"] },
-          null,
-          true,
-          active,
-          `k-${status}`,
-        );
+        const rendered = itemsMod.renderItem({ id: `r-${status}`, type: "reasoning", status, summary: ["思考中"] }, null, true, active, `k-${status}`);
         const stateIconNode = rendered.querySelector(".tool-state");
         assert.ok(stateIconNode?.classList.contains(expectedClass), `status=${status} 须带 .${expectedClass}`);
         assert.equal(stateIconNode.innerHTML, iconsMod.icon(expectedIcon).innerHTML, `status=${status} 须使用 ${expectedIcon} 图标`);
@@ -1834,9 +1812,7 @@ test("会话内容过程图标升级（星轨进行中、方案 A 无框终态�
       media: null,
     }),
   );
-  assert.ok(
-    sheet.hasDeclaration(".subagent-item.running > .subagent-icon > svg", "animation", "thread-spin 6s linear infinite", { media: null }),
-  );
+  assert.ok(sheet.hasDeclaration(".subagent-item.running > .subagent-icon > svg", "animation", "thread-spin 6s linear infinite", { media: null }));
   assert.equal(sheet.findRules(".subagent-item.running > .subagent-icon::after").length, 0);
   assert.equal(sheet.getKeyframes(/subagent-live-ping/).length, 0);
   assert.equal(sheet.hasAnyDeclaration(null, "animation", /subagent-live-ping/), false);
@@ -2274,10 +2250,7 @@ test("最近会话优先事项分组右键菜单在删除上方提供带分割�
   const datedMenu = rowMenuOptions("今天", "regular");
 
   const runningRemove = runningMenu.find(o => o.value === "removeFromPriority");
-  assert.ok(
-    runningRemove && runningRemove.separatorBefore === true && runningRemove.disabled === false,
-    "优先事项内空闲且已读会话可点击移出分组",
-  );
+  assert.ok(runningRemove && runningRemove.separatorBefore === true && runningRemove.disabled === false, "优先事项内空闲且已读会话可点击移出分组");
   assert.equal(runningMenu[runningMenu.indexOf(runningRemove) + 1].value, "deleteThread");
 
   const unreadRemove = unreadPriorityMenu.find(o => o.value === "removeFromPriority");
@@ -2310,16 +2283,8 @@ test("最近会话优先事项分组右键菜单在删除上方提供带分割�
   const pending = runningRemove.action();
   assert.equal(mutations.length, 1);
   assert.equal(mutations[0].action, "clearRecentPriority");
-  assert.deepEqual(
-    Array.from(mutations[0].payload.threadIds),
-    ["running"],
-    "单条移出分组只能提交当前右键会话 ID，不得顺带清掉同组其他空闲会话",
-  );
-  assert.equal(
-    rowMenuOptions("优先事项", "idle-second").find(o => o.value === "removeFromPriority").disabled,
-    true,
-    "移出请求在途时禁用同范围的移出分组入口",
-  );
+  assert.deepEqual(Array.from(mutations[0].payload.threadIds), ["running"], "单条移出分组只能提交当前右键会话 ID，不得顺带清掉同组其他空闲会话");
+  assert.equal(rowMenuOptions("优先事项", "idle-second").find(o => o.value === "removeFromPriority").disabled, true, "移出请求在途时禁用同范围的移出分组入口");
   resolveMutate({ ok: true, removed: 1 });
   await pending;
   assert.deepEqual(h.ids(h.section("优先事项")), ["idle-second", "pinned-unread"]);
@@ -2445,11 +2410,7 @@ test("优先事项移出与清除拿到服务端权威名单后直接渲染，�
   await rowMenuOptions("优先事项", "idle-second")
     .find(o => o.value === "removeFromPriority")
     .action();
-  assert.deepEqual(
-    h.context.sidebar.recentPriorityIds,
-    ["idle-second", "pinned-unread"],
-    "更低 priorityRevision 的回执不得倒退覆盖已同步的更新侧栏名单",
-  );
+  assert.deepEqual(h.context.sidebar.recentPriorityIds, ["idle-second", "pinned-unread"], "更低 priorityRevision 的回执不得倒退覆盖已同步的更新侧栏名单");
   assert.equal(loads.length, 0);
 
   // 4) 批量清除仅部分移出（如服务端发现另一条刚变未读）：立即移除已清项，并后台非阻塞补拉最新行状态
@@ -2483,11 +2444,7 @@ test("优先事项移出与清除拿到服务端权威名单后直接渲染，�
     priorityRevision: 46,
   });
   await h.node("clear-recent-priority").onclick();
-  assert.deepEqual(
-    h.ids(h.section("优先事项")),
-    ["idle-third", "pinned-unread"],
-    "部分移出时已确认移出的项应立即从界面移除，不阻塞等待后台刷新完成",
-  );
+  assert.deepEqual(h.ids(h.section("优先事项")), ["idle-third", "pinned-unread"], "部分移出时已确认移出的项应立即从界面移除，不阻塞等待后台刷新完成");
   assert.equal(loads.length, 1, "部分移出须在后台非阻塞触发一次 fresh loadSidebar 同步保留项最新状态");
   assert.equal(loads[0]?.fresh, true);
   releaseBackgroundLoad?.();
@@ -2555,11 +2512,7 @@ test("优先事项移出与清除拿到服务端权威名单后直接渲染，�
   await rowMenuOptions("优先事项", "idle-second")
     .find(o => o.value === "removeFromPriority")
     .action();
-  assert.deepEqual(
-    h.ids(h.section("优先事项")),
-    ["pinned-unread"],
-    "跨服务重启（priorityEpoch 变化）即使 priorityRevision 归零也必须立即应用新权威名单",
-  );
+  assert.deepEqual(h.ids(h.section("优先事项")), ["pinned-unread"], "跨服务重启（priorityEpoch 变化）即使 priorityRevision 归零也必须立即应用新权威名单");
   assert.equal(h.context.sidebar.priorityEpoch, "epoch-restarted");
   assert.equal(h.context.sidebar.priorityRevision, 1);
   assert.equal(loads.length, 3, "跨服务重启后应在后台补拉一次全量侧栏");
@@ -2856,8 +2809,7 @@ test("旧轮图片重试按真实轮次和消息重读，同轮多图与重复�
 
 test("图片重试沿本轮分页找到原图，重复游标和没有新增条目时停止并保留已有内容", async () => {
   const h = await createMessageImageRefreshHarness();
-  h.respond = async payload =>
-    payload.itemCursor == null ? { ...h.page([]), data: [{ id: "later-item" }], itemsNextCursor: "older-images" } : h.page();
+  h.respond = async payload => (payload.itemCursor == null ? { ...h.page([]), data: [{ id: "later-item" }], itemsNextCursor: "older-images" } : h.page());
   const mounted = h.mountRetryPlaceholder({ asset: { source: h.source, url: h.oldUrl } });
   await mounted.placeholder.onclick();
   assert.equal(mounted.msgEl.querySelector(".message-image-link")?.messageImageSource, h.newUrl);
@@ -4206,11 +4158,7 @@ test("AGY 进入新建/未探测历史会话或打开 + 菜单时主动探测命
           updateComposer() {},
         });
         addBtn.onclick();
-        assert.deepEqual(
-          interactiveCalls.at(-1),
-          { interactive: true },
-          "点击 + 按钮须触发 ensureAntigravityCommandCatalog({ interactive: true })",
-        );
+        assert.deepEqual(interactiveCalls.at(-1), { interactive: true }, "点击 + 按钮须触发 ensureAntigravityCommandCatalog({ interactive: true })");
         ctrl.dispose();
 
         // 2) new-chat.js setCreationBackend 切换 Antigravity 实例触发 ensureAntigravityCommandCatalog()
@@ -4612,11 +4560,7 @@ test("提示词优化跨会话替换回归：切走后台完成、切回前完�
     context.selectionVersion++;
     context.simulateRebind({ expectDraftRestore: true });
     context.updateComposer();
-    assert.equal(
-      h.calls.filter(c => c.path === "/api/action/cancelPromptOptimize").length,
-      0,
-      "排队编辑中同会话 force 重载不得误取消该会话普通草稿的在途优化",
-    );
+    assert.equal(h.calls.filter(c => c.path === "/api/action/cancelPromptOptimize").length, 0, "排队编辑中同会话 force 重载不得误取消该会话普通草稿的在途优化");
     context.simulateRestoreDraft("thread-force");
     context.editingQueuedMessage = qEdit;
     prompt.value = qEdit.text;
@@ -4823,11 +4767,7 @@ test("提示词优化跨会话替换回归：切走后台完成、切回前完�
 
         // 3) draft-restore.js clearPrivateInputs 清理内存提示词优化且 notifyServer: false
         draftRestoreMod.clearPrivateInputs({ persisted: false });
-        assert.deepEqual(
-          clearedCalls.at(-1),
-          { notifyServer: false },
-          "clearPrivateInputs 必须调用 clearPromptOptimizations({ notifyServer: false })",
-        );
+        assert.deepEqual(clearedCalls.at(-1), { notifyServer: false }, "clearPrivateInputs 必须调用 clearPromptOptimizations({ notifyServer: false })");
       },
       {
         globals: {
@@ -5512,31 +5452,20 @@ async function createQueuedReceiptHarness({ disk = createMemoryStorage(), refres
     fixture.globals,
   );
 
-  const [
-    stateMod,
-    actionsReg,
-    draftsMod,
-    pendingStateMod,
-    pendingStoreMod,
-    pendingMod,
-    queueStateMod,
-    sentDisplayMod,
-    queueMod,
-    auxCtrlMod,
-    sendCtrlMod,
-  ] = await loadModules(loader, [
-    "coreState",
-    "coreActions",
-    "drafts",
-    "pendingState",
-    "pendingStore",
-    "pending",
-    "queueState",
-    "sentDisplay",
-    "queue",
-    "sessionAuxController",
-    "sessionSendController",
-  ]);
+  const [stateMod, actionsReg, draftsMod, pendingStateMod, pendingStoreMod, pendingMod, queueStateMod, sentDisplayMod, queueMod, auxCtrlMod, sendCtrlMod] =
+    await loadModules(loader, [
+      "coreState",
+      "coreActions",
+      "drafts",
+      "pendingState",
+      "pendingStore",
+      "pending",
+      "queueState",
+      "sentDisplay",
+      "queue",
+      "sessionAuxController",
+      "sessionSendController",
+    ]);
 
   const composerState = initializeReceiptSession(
     fixture,
@@ -5592,9 +5521,7 @@ async function createQueuedReceiptHarness({ disk = createMemoryStorage(), refres
     if (action === "steerQueued" && t?.backend === "claude" && prevCaps === undefined) {
       delete t.capabilities;
     }
-    const row =
-      renderRoot.querySelectorAll(".queued-message").find(r => r.dataset.messageId === messageId) ||
-      renderRoot.querySelector(".queued-message");
+    const row = renderRoot.querySelectorAll(".queued-message").find(r => r.dataset.messageId === messageId) || renderRoot.querySelector(".queued-message");
     assert.ok(row, `队列中缺少消息行 ${messageId}`);
     if (action === "steerQueued" || action === "resumeQueued") {
       const btn = row.querySelector(".queued-steer-button");
@@ -6501,16 +6428,7 @@ async function createSidebarReadHarness() {
   const paneReg = createPaneRegistryMock(mainState, { refs: { projectSelect } });
 
   const loader = loadFixture(
-    [
-      "workspacePreview",
-      "newChat",
-      "conversationSelection",
-      "connectionState",
-      "filters",
-      "selectedThreadReconcile",
-      "threadDeletion",
-      "sessionIdCopy",
-    ],
+    ["workspacePreview", "newChat", "conversationSelection", "connectionState", "filters", "selectedThreadReconcile", "threadDeletion", "sessionIdCopy"],
     {
       platform: createPlatformMock(),
       button: createButtonMock(doc),
@@ -6684,10 +6602,16 @@ async function createLifecycleHarness() {
     },
   );
 
-  const [stateMod, actionsReg, connStateMod, selStateMod, listStateMod, pendingStateMod, draftsMod, lifecycleMod] = await loadModules(
-    loader,
-    ["coreState", "coreActions", "connectionState", "selectionState", "listState", "pendingState", "drafts", "lifecycle"],
-  );
+  const [stateMod, actionsReg, connStateMod, selStateMod, listStateMod, pendingStateMod, draftsMod, lifecycleMod] = await loadModules(loader, [
+    "coreState",
+    "coreActions",
+    "connectionState",
+    "selectionState",
+    "listState",
+    "pendingState",
+    "drafts",
+    "lifecycle",
+  ]);
 
   draftsMod.drafts.set("thread-a", "保留原草稿");
   stateMod.setSession({ device: { id: "device-a", createdAtMs: 1 }, serviceConnected: true });

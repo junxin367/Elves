@@ -54,9 +54,7 @@ export function frpPublicOrigin(config) {
     const port = Number(config?.remotePort);
     if (!/^[a-z0-9][a-z0-9.-]*$/i.test(host) || !Number.isInteger(port) || port < 1 || port > 65535) return "";
     const url = new URL(String(config?.publicOrigin || "").trim() || `http://${host}:${port}`);
-    return ["http:", "https:"].includes(url.protocol) && url.pathname === "/" && !url.search && !url.hash && !url.username && !url.password
-      ? url.origin
-      : "";
+    return ["http:", "https:"].includes(url.protocol) && url.pathname === "/" && !url.search && !url.hash && !url.username && !url.password ? url.origin : "";
   } catch {
     return "";
   }
@@ -281,8 +279,7 @@ export function mountRemoteAccessPage(root) {
   let loadedKeyValue = null;
   let loginLockRevision = 0;
 
-  const command = async (action, payload = {}) =>
-    api(`/api/desktop/remote-access/${encodeURIComponent(action)}`, payload, undefined, abortController.signal);
+  const command = async (action, payload = {}) => api(`/api/desktop/remote-access/${encodeURIComponent(action)}`, payload, undefined, abortController.signal);
 
   root.className = "remote-access-workspace";
   root.setAttribute("aria-label", "远程会话");
@@ -532,11 +529,7 @@ export function mountRemoteAccessPage(root) {
   serviceGuidanceEl.setAttribute("role", "status");
   serviceGuidanceEl.setAttribute("aria-live", "polite");
 
-  const fixedNameErrorEl = element(
-    "small",
-    "remote-access-inline-error",
-    "固定公网名称需为 3–63 位小写字母、数字或连字符，且首尾必须是字母或数字。",
-  );
+  const fixedNameErrorEl = element("small", "remote-access-inline-error", "固定公网名称需为 3–63 位小写字母、数字或连字符，且首尾必须是字母或数字。");
   fixedNameErrorEl.hidden = true;
 
   const zrokSetupHintEl = element("small", "", "填写邮箱接收注册邮件，或填写 token 和固定公网名称；提交后保存至本机并回显。");
@@ -1048,16 +1041,11 @@ export function mountRemoteAccessPage(root) {
       return;
     }
     const zrokNotice =
-      result.zrok?.state === "ready"
-        ? "zrok 固定公网可访问。"
-        : result.zrok?.bound && result.zrok?.fixedName
-          ? "zrok 固定公网正在启动并验证访问。"
-          : "";
+      result.zrok?.state === "ready" ? "zrok 固定公网可访问。" : result.zrok?.bound && result.zrok?.fixedName ? "zrok 固定公网正在启动并验证访问。" : "";
     const keyConfigured = result.accessKeyConfigured ?? credentials?.accessKeyConfigured ?? false;
     const authorizationNotice = keyConfigured ? "" : "访问密钥尚未设置，网页只显示登录页，无法进入会话。";
     const okMessage =
-      successMessage ||
-      (result.running ? `设置已保存，远程网页服务已启动。${zrokNotice}${authorizationNotice}` : "设置已保存，远程访问已关闭。");
+      successMessage || (result.running ? `设置已保存，远程网页服务已启动。${zrokNotice}${authorizationNotice}` : "设置已保存，远程访问已关闭。");
     notice(okMessage);
   };
 
@@ -1266,12 +1254,7 @@ export function mountRemoteAccessPage(root) {
       return;
     }
     if (credentials?.accessKeyConfigured !== false) {
-      const confirmed = await confirmAction(
-        "更换访问密钥",
-        "更换访问密钥会使所有已授权设备失效，需要重新输入新密钥。继续？",
-        "保存新密钥",
-        true,
-      );
+      const confirmed = await confirmAction("更换访问密钥", "更换访问密钥会使所有已授权设备失效，需要重新输入新密钥。继续？", "保存新密钥", true);
       if (!confirmed || disposed) return;
     }
     await run(async () => {
@@ -1416,15 +1399,7 @@ export function mountRemoteAccessPage(root) {
     if (document.activeElement !== fixedNameInput) fixedNameInput.value = fixedNameValue;
     fixedNameInput.disabled = busy || zrokTransitioning;
 
-    const zrokActionLabel = !zrok
-      ? "启动公网"
-      : !zrok.installed
-        ? "下载程序"
-        : isEmail
-          ? "注册公网"
-          : primary?.provider === "frp"
-            ? "保存绑定"
-            : "启动公网";
+    const zrokActionLabel = !zrok ? "启动公网" : !zrok.installed ? "下载程序" : isEmail ? "注册公网" : primary?.provider === "frp" ? "保存绑定" : "启动公网";
     setButtonLabel(zrokActionButton, zrokActionLabel);
     const zrokActionDisabled =
       busy ||
@@ -1476,8 +1451,7 @@ export function mountRemoteAccessPage(root) {
         draftFrp.publicOrigin !== normalizedFrp.publicOrigin
       : false;
     const localTokenChanged = frpToken.trim() !== String(loadedFrpToken || "").trim();
-    const frpConfigChanged =
-      editingPrimary === "frp" && (primary?.frp?.configMatchesActive === false || localFrpChanged || localTokenChanged);
+    const frpConfigChanged = editingPrimary === "frp" && (primary?.frp?.configMatchesActive === false || localFrpChanged || localTokenChanged);
 
     if (document.activeElement !== frpServerInput) frpServerInput.value = frpConfig.serverAddr;
     frpServerInput.disabled = primaryPending;
@@ -1508,11 +1482,7 @@ export function mountRemoteAccessPage(root) {
       if (frpDownloading) {
         frpDownloadTitle.textContent = `下载 frp${downloadPercent !== null ? ` ${downloadPercent}%` : "…"}`;
         frpDownloadBytes.textContent =
-          downloadTotal > 0
-            ? `${downloadSize(downloaded)} / ${downloadSize(downloadTotal)}`
-            : downloaded > 0
-              ? downloadSize(downloaded)
-              : "正在连接…";
+          downloadTotal > 0 ? `${downloadSize(downloaded)} / ${downloadSize(downloadTotal)}` : downloaded > 0 ? downloadSize(downloaded) : "正在连接…";
         if (downloadPercent !== null) {
           frpDownloadTrack.setAttribute("aria-valuenow", String(downloadPercent));
           frpDownloadFill.classList.remove("indeterminate");
@@ -1524,11 +1494,7 @@ export function mountRemoteAccessPage(root) {
         }
       } else {
         const providerError =
-          editingPrimary === "frp"
-            ? primary.frp?.error
-            : ["connecting", "retry_wait", "error"].includes(zrok?.state || "")
-              ? zrok?.error
-              : null;
+          editingPrimary === "frp" ? primary.frp?.error : ["connecting", "retry_wait", "error"].includes(zrok?.state || "") ? zrok?.error : null;
         const activeFeedback =
           primaryFeedback ||
           (primaryOperation
@@ -1601,11 +1567,7 @@ export function mountRemoteAccessPage(root) {
     if (document.activeElement !== keyControl.input) keyControl.setValue(keyValue);
     keyControl.setDisabled(busy);
     keyControl.setPlaceholder(
-      credentials?.accessKeyConfigured
-        ? credentials.key
-          ? "输入新密钥替换"
-          : "旧密钥未保存明文，请重新输入并保存"
-        : "8–64 个非空格 ASCII 字符，建议随机生成",
+      credentials?.accessKeyConfigured ? (credentials.key ? "输入新密钥替换" : "旧密钥未保存明文，请重新输入并保存") : "8–64 个非空格 ASCII 字符，建议随机生成",
     );
     generateKeyButton.disabled = busy;
     saveKeyButton.disabled = busy || !keyDirty || !keyValue.trim();
@@ -1615,12 +1577,8 @@ export function mountRemoteAccessPage(root) {
     const deviceNodes = devicesList._deviceNodes || (devicesList._deviceNodes = new Map());
     if (!devices.length) {
       deviceNodes.clear();
-      const empty =
-        devicesList.children.length === 1 && devicesList.children[0].classList?.contains("remote-access-hint")
-          ? devicesList.children[0]
-          : null;
-      if (!empty || empty.textContent !== "尚无已授权设备。")
-        devicesList.replaceChildren(element("p", "remote-access-hint", "尚无已授权设备。"));
+      const empty = devicesList.children.length === 1 && devicesList.children[0].classList?.contains("remote-access-hint") ? devicesList.children[0] : null;
+      if (!empty || empty.textContent !== "尚无已授权设备。") devicesList.replaceChildren(element("p", "remote-access-hint", "尚无已授权设备。"));
     } else {
       const oneYearLater = Date.now() + 365 * 24 * 3600 * 1000;
       const desiredRows = [];

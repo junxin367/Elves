@@ -11,8 +11,7 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
   // （导致 CommonMark flanking 失败）时接管解析；绝不检查 inner 内部是否含中文，也不放宽 ASCII 字母/数字外侧
   // （保证 2**(n) 和 2**(m)、x**(a+b)**的导数、fn(**a) 和 fn(**b) 等数学/代码纯文字 100% 保持原样）。
   const PUNCT_OR_SYM_RE = /[\p{P}\p{S}]/u;
-  const CJK_NON_PUNCT_CLASS =
-    "\\p{Script=Han}\\p{Script=Hiragana}\\p{Script=Katakana}\\p{Script=Hangul}\\u30FC\\u3005-\\u3007\\uFF66-\\uFF9F";
+  const CJK_NON_PUNCT_CLASS = "\\p{Script=Han}\\p{Script=Hiragana}\\p{Script=Katakana}\\p{Script=Hangul}\\u30FC\\u3005-\\u3007\\uFF66-\\uFF9F";
   const CJK_NON_PUNCT_RE = new RegExp(`[${CJK_NON_PUNCT_CLASS}]`, "u");
   const isCjkFriendlyFlankOuter = ch => !ch || /\s/u.test(ch) || PUNCT_OR_SYM_RE.test(ch) || CJK_NON_PUNCT_RE.test(ch);
   const escapeRegExp = value => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -468,9 +467,7 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
     } = {},
   ) => {
     const registeredVideos = new Map(
-      (Array.isArray(remoteVideos) ? remoteVideos : [])
-        .filter(video => typeof video?.source === "string")
-        .map(video => [video.source, video]),
+      (Array.isArray(remoteVideos) ? remoteVideos : []).filter(video => typeof video?.source === "string").map(video => [video.source, video]),
     );
     const registeredImages = new Map();
     if (Array.isArray(remoteImages)) {
@@ -515,8 +512,7 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
         : null;
     const skillPlaceholder = skill => {
       const rawName = typeof skill?.command === "string" && skill.command ? skill.command : skill?.name;
-      const nameAttr =
-        typeof rawName === "string" && /^[\p{L}\p{N}\p{M}_.:/-]{1,256}$/u.test(rawName) ? ` data-skill-name="${escapeHtml(rawName)}"` : "";
+      const nameAttr = typeof rawName === "string" && /^[\p{L}\p{N}\p{M}_.:/-]{1,256}$/u.test(rawName) ? ` data-skill-name="${escapeHtml(rawName)}"` : "";
       return `<span class="message-skill-reference"${nameAttr} title="${escapeHtml(skill.path)}">${escapeHtml(skill.displayName || rawName)}</span>`;
     };
     let linkDepth = 0,
@@ -590,13 +586,7 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
           ? resolveImplicitFileRef(normPath, { includeDirectories: true })
           : null;
       const verdictObj = verdict && typeof verdict === "object" ? verdict : null;
-      const effectiveIsDir = verdictObj
-        ? verdictObj.kind === "directory"
-          ? true
-          : verdictObj.kind === "file"
-            ? false
-            : Boolean(isDir)
-        : Boolean(isDir);
+      const effectiveIsDir = verdictObj ? (verdictObj.kind === "directory" ? true : verdictObj.kind === "file" ? false : Boolean(isDir)) : Boolean(isDir);
       const displayPath = effectiveIsDir ? `${normPath}/` : normPath;
       const baseName = `${normPath.split("/").at(-1) || normPath}${effectiveIsDir ? "/" : ""}`;
       const escapedPath = escapeHtml(normPath);
@@ -963,9 +953,7 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
       data.keepAttr = false;
     }
     if (
-      (data.attrName === "data-file-mention-dir" ||
-        data.attrName === "data-file-mention-unresolved" ||
-        data.attrName === "data-pending-file-mention") &&
+      (data.attrName === "data-file-mention-dir" || data.attrName === "data-file-mention-unresolved" || data.attrName === "data-pending-file-mention") &&
       (!isFileMentionNode || (data.attrValue !== "true" && data.attrValue !== "false"))
     ) {
       data.keepAttr = false;
@@ -976,19 +964,14 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
     ) {
       data.keepAttr = false;
     }
-    if (
-      data.attrName === "data-code-lang" &&
-      (!node?.classList?.contains?.("code-block") || !/^[a-zA-Z0-9_+#.-]{1,48}$/u.test(data.attrValue))
-    ) {
+    if (data.attrName === "data-code-lang" && (!node?.classList?.contains?.("code-block") || !/^[a-zA-Z0-9_+#.-]{1,48}$/u.test(data.attrValue))) {
       data.keepAttr = false;
     }
     if (data.attrName === "href" && safeHref(data.attrValue) === null && safeImagePath(data.attrValue) === null) {
       data.keepAttr = false;
     }
-    if (data.attrName === "src" && safeImagePath(data.attrValue) === null && safeVideoPoster(data.attrValue) === null)
-      data.keepAttr = false;
-    if (data.attrName === "data-remote-media" && safeImagePath(data.attrValue) === null && safeVideoPoster(data.attrValue) === null)
-      data.keepAttr = false;
+    if (data.attrName === "src" && safeImagePath(data.attrValue) === null && safeVideoPoster(data.attrValue) === null) data.keepAttr = false;
+    if (data.attrName === "data-remote-media" && safeImagePath(data.attrValue) === null && safeVideoPoster(data.attrValue) === null) data.keepAttr = false;
     if (data.attrName === "srcset" || data.attrName === "xlink:href") {
       data.keepAttr = false;
     }
@@ -1097,8 +1080,7 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
       );
     }
     const baseInput = userMessage ? source : source.replace(/\uE200[^\uE201]*\uE201/g, "");
-    const prepared =
-      userMessage && !fileDocument ? prepareInlineQuoteSlots(baseInput, inlineQuotes) : { text: baseInput, inlineQuoteSlots: null };
+    const prepared = userMessage && !fileDocument ? prepareInlineQuoteSlots(baseInput, inlineQuotes) : { text: baseInput, inlineQuoteSlots: null };
     const prevSlots = activeInlineQuoteSlots;
     activeInlineQuoteSlots = prepared.inlineQuoteSlots;
     let html;
@@ -1145,8 +1127,7 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
   ) {
     const source = String(text ?? "");
     const baseInput = userMessage ? source : source.replace(/\uE200[^\uE201]*\uE201/g, "");
-    const prepared =
-      userMessage && !fileDocument ? prepareInlineQuoteSlots(baseInput, inlineQuotes) : { text: baseInput, inlineQuoteSlots: null };
+    const prepared = userMessage && !fileDocument ? prepareInlineQuoteSlots(baseInput, inlineQuotes) : { text: baseInput, inlineQuoteSlots: null };
     const cleaned = prepared.text;
     const engine = fileDocument ? fileMarkedEngine : userMessage ? userChatMarkedEngine : chatMarkedEngine;
     const options = { ...(engine.defaults || {}), async: false, breaks: userMessage, gfm: true, pedantic: false };
@@ -1242,8 +1223,7 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
 
   // 用户要求文件预览复用会话 Mermaid；各滚动容器独立观察，共享解析队列和图表缓存，不能互相退役。
   const diagramRoots = new Map();
-  const diagramTheme = () =>
-    document.documentElement.dataset.theme || (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+  const diagramTheme = () => document.documentElement.dataset.theme || (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
 
   function releaseMermaidBlocks(node) {
     const state = diagramRoots.get(node);
@@ -1348,8 +1328,7 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
         trigger.onclick = event => {
           if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
           const current = trigger.querySelector(".mermaid-diagram");
-          if (!block.classList.contains("mermaid-ready") || !current?.getAttribute?.("src") || typeof block.mermaidPreview !== "function")
-            return;
+          if (!block.classList.contains("mermaid-ready") || !current?.getAttribute?.("src") || typeof block.mermaidPreview !== "function") return;
           event.preventDefault();
           block.mermaidPreview(trigger, current);
         };
@@ -1400,8 +1379,7 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
       block.classList.add("mermaid-loading");
     });
     if (!diagrams.has(key)) {
-      const result =
-        source.length > 50_000 ? Promise.reject(new Error("图表内容过长")) : diagramQueue.then(() => renderDiagram(source, theme));
+      const result = source.length > 50_000 ? Promise.reject(new Error("图表内容过长")) : diagramQueue.then(() => renderDiagram(source, theme));
       diagramQueue = result.catch(() => {});
       diagrams.set(key, result);
       if (diagrams.size > 32) diagrams.delete(diagrams.keys().next().value);

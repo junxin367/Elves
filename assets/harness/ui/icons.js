@@ -64,8 +64,7 @@ export function icon(name) {
       '<circle cx="10.5" cy="10.5" r="6.5"/><circle class="search-lens-glint" cx="10.5" cy="10.5" r="2.6" fill="currentColor" stroke="none"/><path d="m16 16 5 5"/>',
     chat: '<path d="M20 11.5a8.5 8.5 0 0 1-8.5 8.5 9 9 0 0 1-4-.9L3 21l1.9-4.5A9 9 0 0 1 4 12.5 8.5 8.5 0 0 1 12.5 4h.5a8.5 8.5 0 0 1 7 7.5Z"/>',
     // 通用问号气泡；会话等待状态按下方 chatMore / textCheck 区分回复与审批。
-    chatQuestion:
-      '<path d="M12 3a9 9 0 0 0-7.8 13.5L3 21l4.5-1.2A9 9 0 1 0 12 3Z"/><path d="M9.5 9a2.5 2.5 0 0 1 5 .5c0 1.5-2.5 1.5-2.5 3M12 16h.01"/>',
+    chatQuestion: '<path d="M12 3a9 9 0 0 0-7.8 13.5L3 21l4.5-1.2A9 9 0 1 0 12 3Z"/><path d="M9.5 9a2.5 2.5 0 0 1 5 .5c0 1.5-2.5 1.5-2.5 3M12 16h.01"/>',
     // 用户选定普通静态时钟表示待定时发送，不用带回转箭头的“最近”或运行转圈。
     clock: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
     // 用户确认的状态图标：回复为三个静态圆点；审批上下四条文字线，右下角留位打勾。
@@ -89,8 +88,7 @@ export function icon(name) {
       '<path d="M3 7h8m6 0h4M3 17h4m6 0h8"/><rect x="11" y="4.5" width="6" height="5" rx="1.5"/><rect x="7" y="14.5" width="6" height="5" rx="1.5"/>',
     // 优先事项“更多功能”菜单排序规则图标：加入顺序（对称居中顺序列表箭头）与状态优先（间距清晰的双状态圆点列表）。
     sortOrder: '<path d="M3 7h11M3 12h8M3 17h6"/><path d="m15 14 3 3 3-3M18 7v10"/>',
-    sortStatus:
-      '<circle cx="6" cy="6.5" r="1.7"/><path d="M11 6.5h9"/><circle cx="6" cy="12.5" r="1.7"/><path d="M11 12.5h9"/><path d="M4.5 18.5h15.5"/>',
+    sortStatus: '<circle cx="6" cy="6.5" r="1.7"/><path d="M11 6.5h9"/><circle cx="6" cy="12.5" r="1.7"/><path d="M11 12.5h9"/><path d="M4.5 18.5h15.5"/>',
     folderClosed: '<path d="M20 20H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2Z"/><path d="M2 10h20"/>',
     // 用户要求本地文件与文件夹使用两种简洁图标，预览中心与选择菜单共用。
     document: '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z"/><path d="M14 2v6h6"/>',
@@ -126,14 +124,12 @@ export function icon(name) {
     // 用户选定方案 A（2026-12-09）：会话「目标已完成」事件行使用圆环打勾图标，与 14px 事件行高度对齐。
     goalComplete: '<circle cx="12" cy="12" r="8.5"/><path d="m8.6 12.2 2.3 2.3 4.6-4.8" stroke-width="1.9"/>',
     trash: '<path d="M4 7h16M9 7V4h6v3m3 0-1 14H7L6 7m4 4v6m4-6v6"/>',
-    eraser:
-      '<path d="m18.8 4.6 1.6 1.6a2 2 0 0 1 0 2.8L9 20H5l-2.4-2.4a2 2 0 0 1 0-2.8L14.6 4.6a3 3 0 0 1 4.2 0Z"/><path d="m6 11 7 7M9 20h13"/>',
+    eraser: '<path d="m18.8 4.6 1.6 1.6a2 2 0 0 1 0 2.8L9 20H5l-2.4-2.4a2 2 0 0 1 0-2.8L14.6 4.6a3 3 0 0 1 4.2 0Z"/><path d="m6 11 7 7M9 20h13"/>',
     // 列表行向右移出图形，用于最近会话“优先事项”分组右键菜单的“移出分组”，避免与退出登录图标混淆。
     removeFromGroup: '<path d="M3 6h12M3 12h7M3 18h12"/><path d="M14 12h7m-3-3 3 3-3 3"/>',
     settings:
       '<path d="M10 2h4l.5 2.5 1.1.5 2.3-1.3 2.4 2.4L19 8.4l.5 1.1L22 10v4l-2.5.5-.5 1.1 1.3 2.3-2.4 2.4L15.6 19l-1.1.5L14 22h-4l-.5-2.5-1.1-.5-2.3 1.3-2.4-2.4L5 15.6l-.5-1.1L2 14v-4l2.5-.5L5 8.4 3.7 6.1l2.4-2.4L8.4 5l1.1-.5Z"/><circle cx="12" cy="12" r="3"/>',
-    keyboard:
-      '<rect x="2" y="5" width="20" height="14" rx="2"/><path d="M6 9h.01M10 9h.01M14 9h.01M18 9h.01M6 12h.01M10 12h.01M14 12h.01M18 12h.01M7 16h10"/>',
+    keyboard: '<rect x="2" y="5" width="20" height="14" rx="2"/><path d="M6 9h.01M10 9h.01M14 9h.01M18 9h.01M6 12h.01M10 12h.01M14 12h.01M18 12h.01M7 16h10"/>',
     puzzle: '<path d="M9 3h6v3a2 2 0 1 0 4 0h2v6h-3a2 2 0 1 0 0 4h3v5h-6v-3a2 2 0 1 0-4 0v3H5v-6H2v-4h3V6h4Z"/>',
     network: '<circle cx="12" cy="4" r="2"/><circle cx="4" cy="19" r="2"/><circle cx="20" cy="19" r="2"/><path d="M12 6v6M4 17v-5h16v5"/>',
     hook: '<path d="M14 3v12a5 5 0 0 1-10 0v-3l4 3"/><circle cx="14" cy="3" r="1"/><path d="M18 6h3"/>',
@@ -157,8 +153,7 @@ export function icon(name) {
     // 路径纵坐标居中于 24×24 画布（y=3.5..20.5，中点 12），与同行文字中轴对齐。
     thinking:
       '<circle class="thinking-bulb-core" cx="12" cy="10" r="3.6" fill="currentColor" stroke="none"/><path d="M12 3.5a6.5 6.5 0 0 0-3.8 11.77c.53.4.8.95.8 1.56V17.5h6v-.67c0-.61.27-1.16.8-1.56A6.5 6.5 0 0 0 12 3.5Z"/><path d="M9.5 20.5h5"/><path class="thinking-bulb-spark" d="M12 8.2v3.6M10.2 10h3.6" stroke-width="1.5"/>',
-    globe:
-      '<circle cx="12" cy="12" r="9"/><path d="M3 12h18" opacity=".68"/><path class="globe-meridian" d="M12 3c5 5 5 13 0 18-5-5-5-13 0-18Z"/>',
+    globe: '<circle cx="12" cy="12" r="9"/><path d="M3 12h18" opacity=".68"/><path class="globe-meridian" d="M12 3c5 5 5 13 0 18-5-5-5-13 0-18Z"/>',
     // 用户确认正文通用工具与右上角四格工具栏区隔：采用三层叠放模块图标，运行态上下错峰轻呼吸。
     toolModules:
       '<path class="tool-mod-a" d="M12 3 4.5 7.2 12 11.4l7.5-4.2Z"/><path class="tool-mod-b" d="M4.5 12 12 16.2l7.5-4.2"/><path class="tool-mod-a" d="M4.5 16.8 12 21l7.5-4.2"/>',
@@ -185,8 +180,7 @@ export function icon(name) {
     pauseMenu: '<path d="M8 5v14M16 5v14"/>',
     play: '<path d="m8 4 12 8-12 8Z"/>',
     // 路径在 24×24 画布内居中校正（原 y=1.12..20 偏上约 1.44），消除技能读取行左侧扳手偏高的问题。
-    wrench:
-      '<path d="M14.5 7.75a4 4 0 0 0-5-5l2.1 2.1-2.4 2.4-2.1-2.1a4 4 0 0 0 5 5L3.8 18.45l3 3 8.3-8.3a4 4 0 0 0 5-5l-2.1 2.1-2.4-2.4 2.1-2.1Z"/>',
+    wrench: '<path d="M14.5 7.75a4 4 0 0 0-5-5l2.1 2.1-2.4 2.4-2.1-2.1a4 4 0 0 0 5 5L3.8 18.45l3 3 8.3-8.3a4 4 0 0 0 5-5l-2.1 2.1-2.4-2.4 2.1-2.1Z"/>',
     fileChange: '<path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9Z"/><path d="M14 3v6h6M8 14h8m-4-4v8"/>',
     stop: '<rect x="6" y="6" width="12" height="12" rx="2" fill="currentColor" stroke="none"/>',
     model: '<path d="m12 3 7.5 4.3v8.7L12 20.3 4.5 16V7.3Z"/><path d="m4.5 7.3 7.5 4.4 7.5-4.4M12 11.7v8.6"/>',
@@ -214,8 +208,7 @@ export function icon(name) {
     debian: '<path d="M12 4a8 8 0 1 1-6.5 12.6A5.2 5.2 0 1 1 15 11.2a2.6 2.6 0 1 1-4.5 1.8" stroke-width="2.1"/>',
     code: '<path d="m8 7-5 5 5 5m8-10 5 5-5 5m-3-12-2 14"/>',
     // OPT-011：多源内容引用图标与原文定位跳转图标；用户选定方案 F（对话气泡引号），与复制图标视觉重量对齐。
-    quote:
-      '<path d="M5 5h14a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-6l-4 3v-3H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2Z"/><path d="M10.2 9.2 8.8 13M15.2 9.2 13.8 13"/>',
+    quote: '<path d="M5 5h14a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-6l-4 3v-3H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2Z"/><path d="M10.2 9.2 8.8 13M15.2 9.2 13.8 13"/>',
     locate: '<path d="M7 17 17 7M9 7h8v8"/>',
   };
   const node = element("span", "ui-icon");

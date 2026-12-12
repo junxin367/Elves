@@ -25,12 +25,7 @@ export function sessionFilterValue(preferences = appearance) {
     // 同类型全部关闭时保留默认实例筛选为空，不能意外扩大到其它类型。
     const instances = availableSessionInstances().filter(instance => instance.backend === value);
     const enabled = instances.filter(instance => sessionInstanceEnabled(instance.id, preferences));
-    const id = (
-      enabled.find(instance => instance.legacyDefault) ||
-      enabled[0] ||
-      instances.find(instance => instance.legacyDefault) ||
-      instances[0]
-    )?.id;
+    const id = (enabled.find(instance => instance.legacyDefault) || enabled[0] || instances.find(instance => instance.legacyDefault) || instances[0])?.id;
     if (id) selected.push(id);
   }
   return selected.length ? [...new Set(selected)] : "all";
@@ -68,15 +63,12 @@ export function renderSessionFilter() {
   const filter = sessionFilterValue(),
     options = sessionFilterOptions();
   const instance = filter !== "all" && filter.length === 1 ? availableSessionInstances().find(value => value.id === filter[0]) : null;
-  const label =
-    filter === "all" ? "全部会话" : filter.length === 1 ? instance?.label || "实例暂不可用" : `已选 ${filter.length} 个会话实例`;
+  const label = filter === "all" ? "全部会话" : filter.length === 1 ? instance?.label || "实例暂不可用" : `已选 ${filter.length} 个会话实例`;
   // 会话状态刷新不重建未变化的多选菜单，避免替换用户正在点击的节点或打断键盘焦点。
   const signature = JSON.stringify([filter, options, label, instance?.backend]);
   if (trigger.sessionFilterSignature === signature) return;
   trigger.sessionFilterSignature = signature;
-  trigger.replaceChildren(
-    icon(instance && ["codex", "claude", "antigravity"].includes(instance.backend) ? instance.backend : "allSessions"),
-  );
+  trigger.replaceChildren(icon(instance && ["codex", "claude", "antigravity"].includes(instance.backend) ? instance.backend : "allSessions"));
   trigger.dataset.backend = instance?.backend || "all";
   trigger.title = label;
   trigger.setAttribute("aria-label", `筛选会话实例：${label}`);

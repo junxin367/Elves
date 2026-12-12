@@ -113,8 +113,7 @@ export function sessionAttentionState(item) {
   const active =
     typeof item?.priority?.active === "boolean"
       ? item.priority.active
-      : own === "active" ||
-        (!own && ((typeof type === "string" && ["active", "inProgress", "running"].includes(type)) || item?.running === true));
+      : own === "active" || (!own && ((typeof type === "string" && ["active", "inProgress", "running"].includes(type)) || item?.running === true));
   if (side?.active || active) return "active";
   const outcomeKind = item?.lastTurnOutcome?.kind;
   if (
@@ -124,8 +123,7 @@ export function sessionAttentionState(item) {
     side?.error
   )
     return "error";
-  if (side?.unread || item?.hasUnreadTurn === true || item?.unread === true || (item?.hasUnreadTurn == null && own === "unread"))
-    return "unread";
+  if (side?.unread || item?.hasUnreadTurn === true || item?.unread === true || (item?.hasUnreadTurn == null && own === "unread")) return "unread";
   // 原生任务明细/摘要是唯一后台执行证据；空明细覆盖旧摘要，不能用普通工具、队列或耗时推断。
   if (side?.background === true || sessionBackgroundTasks(item).length) return "background";
   const scheduled = item?.scheduledMessageSummary;
@@ -211,8 +209,7 @@ export function sessionWaitingLabel(item) {
  * @returns {SessionStatusPresentation | null}
  */
 export function normalizeSessionStatus(value) {
-  if (!value || !isSessionStatusState(value.state) || typeof value.label !== "string" || !value.label || value.label.length > 256)
-    return null;
+  if (!value || !isSessionStatusState(value.state) || typeof value.label !== "string" || !value.label || value.label.length > 256) return null;
   // iframe 只能提供已登记的展示状态和纯文字说明，图标名称由本页决定。
   return { state: value.state, label: value.label, icon: stateIcons[value.state] };
 }

@@ -100,9 +100,7 @@ export function rememberThreadDisplay(value = readMainSessionState().thread, { p
     // 用户要求缺容量时仍保留真实最后请求用量；缓存不能把已知 Token 一并丢掉，也不能伪造百分比。
     tokenUsage:
       usage ||
-      (typeof value.tokenUsage?.last?.totalTokens === "number" &&
-        Number.isFinite(value.tokenUsage.last.totalTokens) &&
-        value.tokenUsage.last.totalTokens >= 0)
+      (typeof value.tokenUsage?.last?.totalTokens === "number" && Number.isFinite(value.tokenUsage.last.totalTokens) && value.tokenUsage.last.totalTokens >= 0)
         ? {
             modelContextWindow: usage?.total ?? null,
             // 用户要求模型容量缺失时使用配置压缩窗口；缓存所用分母和用量，百分比统一按 Codex 原有规则重算。
@@ -238,9 +236,7 @@ export async function restoreReadViews(value, { prefetched = null } = {}) {
     Array.isArray(saved.savedSidebar.sideThreadIds) &&
     saved.savedSidebar.recent.every(validSummary) &&
     saved.savedSidebar.pinnedThreads.every(validSummary) &&
-    saved.savedSidebar.projects.every(
-      project => validSummary(project) && Array.isArray(project.threads) && project.threads.every(validSummary),
-    )
+    saved.savedSidebar.projects.every(project => validSummary(project) && Array.isArray(project.threads) && project.threads.every(validSummary))
   )
     setSidebar(sidebarSnapshot(saved.savedSidebar));
   // 模型目录校验与恢复和切换实例时共用（thread-cache.js 的 validModelCatalogSnapshot / applyCachedModelCatalog）。
@@ -260,12 +256,7 @@ export async function restoreReadViews(value, { prefetched = null } = {}) {
       applyCachedModelCatalog(restored);
     }
   }
-  if (
-    saved.globalSkills &&
-    Array.isArray(saved.globalSkills.data) &&
-    saved.globalSkills.data.every(validCachedSkill) &&
-    catalogUsable(saved.globalSkills)
-  ) {
+  if (saved.globalSkills && Array.isArray(saved.globalSkills.data) && saved.globalSkills.data.every(validCachedSkill) && catalogUsable(saved.globalSkills)) {
     setGlobalSkillChoices(saved.globalSkills.data);
     setGlobalSkillsLoadedAt(saved.globalSkills.loadedAt);
     setGlobalSkillEpoch(typeof saved.globalSkills.epoch === "string" ? saved.globalSkills.epoch : "");

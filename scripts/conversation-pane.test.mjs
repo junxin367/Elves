@@ -283,9 +283,7 @@ test("stream-pacer：多面板按 pane: 前缀彻底隔离，清理与剪枝互�
     registerStreamPacerListener("p2", keys => pane2Dirty.push(...keys));
 
     // 主会话与两个面板分别打底同一 turnId/itemId（不同前缀）
-    seedStreamPacerFromTurns([
-      { id: "t1", status: "inProgress", items: [{ id: "m1", type: "agentMessage", status: "inProgress", text: "主正文" }] },
-    ]);
+    seedStreamPacerFromTurns([{ id: "t1", status: "inProgress", items: [{ id: "m1", type: "agentMessage", status: "inProgress", text: "主正文" }] }]);
     seedStreamPacerFromTurns(
       [{ id: "t1", status: "inProgress", items: [{ id: "m1", type: "agentMessage", status: "inProgress", text: "侧边一" }] }],
       "pane:p1:",
@@ -346,10 +344,7 @@ test("架构不变量：全端零 iframe / postMessage / /side-thread 遗留，�
   ]);
 
   // 已归零移除旧版平行副本 pane-composer.js
-  await assert.rejects(
-    access(path.join(repoRoot, "assets/harness/features/conversation/pane-composer.js")),
-    "旧版平行副本 pane-composer.js 必须彻底归零移除",
-  );
+  await assert.rejects(access(path.join(repoRoot, "assets/harness/features/conversation/pane-composer.js")), "旧版平行副本 pane-composer.js 必须彻底归零移除");
 
   // M2 单实现行为不变量：createComposerDom 仅在 semanticIds: true 时挂设主面板语义 #id，
   // 侧边面板（semanticIds: false）整棵 DOM 树零主会话全局 #id，防止多面板冲突。
@@ -771,11 +766,7 @@ test("跨模块架构边界契约：SessionModel / SessionReader / OverlayCoordi
     missingPane.state = { threadMissing: true };
     registerConversationPane(missingPane);
     try {
-      assert.equal(
-        capMod.threadReadOnly("t-missing-cap"),
-        true,
-        "capabilities.threadReadOnly 在对应面板 state.threadMissing === true 时必须判定只读",
-      );
+      assert.equal(capMod.threadReadOnly("t-missing-cap"), true, "capabilities.threadReadOnly 在对应面板 state.threadMissing === true 时必须判定只读");
     } finally {
       unregisterConversationPane(missingPane);
     }
@@ -783,9 +774,7 @@ test("跨模块架构边界契约：SessionModel / SessionReader / OverlayCoordi
     // 4) 宿主桥接隔离行为校验（thread-deletion -> sessionTools.removeThreadContext，lifecycle -> dispose / visibility / abort）
     const regModForContract = await import("../assets/harness/core/pane-registry.js");
     const actionsModForContract = await import("../assets/harness/core/actions.js");
-    const noopActions = Object.fromEntries(
-      Object.entries(actionsModForContract).map(([k, v]) => [k, typeof v === "function" ? () => {} : v]),
-    );
+    const noopActions = Object.fromEntries(Object.entries(actionsModForContract).map(([k, v]) => [k, typeof v === "function" ? () => {} : v]));
     const shellStateMod = await import("../assets/harness/features/shell-state.js");
     const deletedContexts = [];
     await withHarnessMocks(
@@ -822,9 +811,7 @@ test("跨模块架构边界契约：SessionModel / SessionReader / OverlayCoordi
       },
     );
 
-    const isolatedStateMock = Object.fromEntries(
-      Object.entries(stateMod).map(([k, v]) => [k, /^set[A-Z]/.test(k) && typeof v === "function" ? () => {} : v]),
-    );
+    const isolatedStateMock = Object.fromEntries(Object.entries(stateMod).map(([k, v]) => [k, /^set[A-Z]/.test(k) && typeof v === "function" ? () => {} : v]));
     const lifecycleCalls = [];
     const apiModForContract = await import("../assets/harness/features/api.js");
     await withHarnessMocks(
@@ -996,32 +983,16 @@ test("[B1] 生产入口与主会话单向写边界：shell.js 挂载主面板且
     "setSelectionToken",
     "setCreating",
   ]) {
-    assert.equal(
-      Object.prototype.hasOwnProperty.call(stateMod, forbiddenExport),
-      false,
-      `core/state.js 不得重新导出主会话独占状态或写接口 ${forbiddenExport}`,
-    );
+    assert.equal(Object.prototype.hasOwnProperty.call(stateMod, forbiddenExport), false, `core/state.js 不得重新导出主会话独占状态或写接口 ${forbiddenExport}`);
   }
 
   // 3) 静态全仓架构边界由 scripts/check-harness-assets.mjs 的 validateSingleSourceMainSessionBoundary 守护；
   //    此处自检规则对违规写入、越界导入及已删桥接文件的拦截能力。
   assert.equal(validateSingleSourceMainSessionBoundary(new Map([["features/x.js", "readMainSessionState().selectedId = 'a';"]])).length, 1);
-  assert.equal(
-    validateSingleSourceMainSessionBoundary(new Map([["features/x.js", 'import { setSelectedId } from "../core/state.js";']])).length,
-    1,
-  );
-  assert.equal(
-    validateSingleSourceMainSessionBoundary(new Map([["features/shell.js", 'import { thread } from "../core/state.js";']])).length,
-    1,
-  );
-  assert.deepEqual(
-    validateSingleSourceMainSessionBoundary(new Map([["features/shell.js", 'import { app, session } from "../core/state.js";']])),
-    [],
-  );
-  await assert.rejects(
-    access(path.join(repoRoot, "assets/harness/core/main-session-bridge.js")),
-    "M3 必须彻底删除 core/main-session-bridge.js",
-  );
+  assert.equal(validateSingleSourceMainSessionBoundary(new Map([["features/x.js", 'import { setSelectedId } from "../core/state.js";']])).length, 1);
+  assert.equal(validateSingleSourceMainSessionBoundary(new Map([["features/shell.js", 'import { thread } from "../core/state.js";']])).length, 1);
+  assert.deepEqual(validateSingleSourceMainSessionBoundary(new Map([["features/shell.js", 'import { app, session } from "../core/state.js";']])), []);
+  await assert.rejects(access(path.join(repoRoot, "assets/harness/core/main-session-bridge.js")), "M3 必须彻底删除 core/main-session-bridge.js");
 });
 
 test("[B1] 主面板动态重绑、固定面板拒绑与选中线程 liveStore 实时摄入（零 main-session-bridge 残留）", async () => {
@@ -1094,11 +1065,7 @@ test("[B1] 主面板动态重绑、固定面板拒绑与选中线程 liveStore �
       .rebind({ threadId: "side-shared-1", creating: false, initialThread: { id: "side-shared-1", title: "共享侧边" } });
     assert.equal(b1.bindingEpoch, 11);
     assert.equal(registry.readMainSessionState().selectedId, "side-shared-1", "主面板 rebind 后只读视图必须直接反映 selectedId");
-    assert.equal(
-      registry.readMainSessionState().selectionVersion,
-      11,
-      "主面板 rebind 后只读视图必须直接反映 selectionVersion=bindingEpoch",
-    );
+    assert.equal(registry.readMainSessionState().selectionVersion, 11, "主面板 rebind 后只读视图必须直接反映 selectionVersion=bindingEpoch");
     assert.equal(registry.readMainSessionState().thread?.title, "共享侧边");
     assert.equal(registry.isProtectedLiveThread("side-shared-1"), true, "主面板绑定线程必须自动进入 liveStore 保护集");
     assert.equal(registry.getSideConversationPanes().includes(fakeMainPane), false, "主面板独立占位，不与侧边集合混淆");
@@ -1127,9 +1094,7 @@ test("[B1] 主面板动态重绑、固定面板拒绑与选中线程 liveStore �
       "side-shared-1",
       {
         thread: { id: "side-shared-1", title: "共享侧边", status: { type: "active" } },
-        turns: new Map([
-          ["turn-1", { id: "turn-1", status: "inProgress", items: [{ id: "m1", type: "agentMessage", status: "inProgress", text: "旧" }] }],
-        ]),
+        turns: new Map([["turn-1", { id: "turn-1", status: "inProgress", items: [{ id: "m1", type: "agentMessage", status: "inProgress", text: "旧" }] }]]),
         syncState: "live",
         hydrated: true,
       },
@@ -1279,10 +1244,7 @@ test("[B3] 行为契约（AGENTS.md 远程会话发送与显示约束）：发�
   try {
     const threadId = "thread-b3-send";
     const turns = new Map([
-      [
-        "turn-0",
-        { id: "turn-0", status: "completed", items: [{ id: "u-0", type: "userMessage", content: [{ type: "text", text: "历史提问" }] }] },
-      ],
+      ["turn-0", { id: "turn-0", status: "completed", items: [{ id: "u-0", type: "userMessage", content: [{ type: "text", text: "历史提问" }] }] }],
     ]);
 
     // 约束 2：发送中（仅 rememberSendDisplay，尚未收到成功回执）不得提前插入会话正文
@@ -1334,11 +1296,7 @@ test("[B3] 行为契约（AGENTS.md 远程会话发送与显示约束）：发�
       true,
     );
     const afterAccepted = sentDisplay.withSentMessageDisplays([...turns.values()], threadId);
-    assert.equal(
-      afterAccepted.flatMap(t => t.items).filter(i => i.clientId === "client-b3-1").length,
-      1,
-      "成功直发回执确认后必须在正文中展示 1 次",
-    );
+    assert.equal(afterAccepted.flatMap(t => t.items).filter(i => i.clientId === "client-b3-1").length, 1, "成功直发回执确认后必须在正文中展示 1 次");
     const withStaleEmptySnapshot = sentDisplay.withSentMessageDisplays([], threadId);
     assert.equal(
       withStaleEmptySnapshot.flatMap(t => t.items).filter(i => i.clientId === "client-b3-1").length,
@@ -1352,9 +1310,7 @@ test("[B3] 行为契约（AGENTS.md 远程会话发送与显示约束）：发�
       {
         id: "turn-1",
         status: "inProgress",
-        items: [
-          { id: "native-u-1", type: "userMessage", clientUserMessageId: "client-b3-1", content: [{ type: "text", text: "第一条直发" }] },
-        ],
+        items: [{ id: "native-u-1", type: "userMessage", clientUserMessageId: "client-b3-1", content: [{ type: "text", text: "第一条直发" }] }],
       },
     ];
     const afterNative = sentDisplay.withSentMessageDisplays(nativeTurns, threadId);
@@ -1431,9 +1387,7 @@ test("[B3b] AGY-010：原生轮次只是退出历史窗口时，已被原生接�
     const reloaded = sentDisplay.withSentMessageDisplays([all[0], all[1], ...windowed], threadId, { knownTurnIds: order });
     assert.equal(shape(reloaded.slice(0, 2)), "t1:ua t2:ua");
     assert.equal(
-      reloaded
-        .flatMap(turn => turn.items)
-        .filter(item => item.type === "userMessage" && (item.clientUserMessageId === "c1" || item.clientId === "c1")).length,
+      reloaded.flatMap(turn => turn.items).filter(item => item.type === "userMessage" && (item.clientUserMessageId === "c1" || item.clientId === "c1")).length,
       1,
     );
   } finally {
@@ -1597,8 +1551,7 @@ test("[B4] 行为契约：global-input 经单一 overlay-coordinator 仲裁 Esc/
       for (const fn of docListeners.get("pointerdown:bub") || []) fn(pdEvent);
       assert.ok(
         ocCalls.some(
-          ([kind, opts]) =>
-            kind === "outside" && Array.isArray(opts?.kinds) && opts.kinds.includes("model-menu") && opts.kinds.includes("skill-menu"),
+          ([kind, opts]) => kind === "outside" && Array.isArray(opts?.kinds) && opts.kinds.includes("model-menu") && opts.kinds.includes("skill-menu"),
         ),
         "pointerdown 必须经 overlay-coordinator.dismissOverlaysOutside 统一收起全部浮层",
       );
@@ -2392,9 +2345,7 @@ test("[QA-R2] 回归测试：修复空 threadId 崩溃、delta 双写、null 请
     const reconCalls = [];
     const shellStateR2 = await import("../assets/harness/features/shell-state.js");
     const apiModR2 = await import("../assets/harness/features/api.js");
-    const isolatedStateR2 = Object.fromEntries(
-      Object.entries(stateMod).map(([k, v]) => [k, /^set[A-Z]/.test(k) && typeof v === "function" ? () => {} : v]),
-    );
+    const isolatedStateR2 = Object.fromEntries(Object.entries(stateMod).map(([k, v]) => [k, /^set[A-Z]/.test(k) && typeof v === "function" ? () => {} : v]));
     const noopActionsR2 = Object.fromEntries(Object.entries(actionsMod).map(([k, v]) => [k, typeof v === "function" ? () => {} : v]));
     await withHarnessMocks(
       {
@@ -2911,28 +2862,17 @@ test("[P2-3] 非主面板仅对明确终态/空闲状态触发轻量重读，且
         `步骤 2 不应发生读取错误：${readErrors.map(e => e?.stack || String(e)).join("\n")}`,
       );
       assert.equal(loadedThreads.length, 1, "步骤 2 应实际完成 /api/read/thread 并触发 onThreadLoaded");
-      assert.deepEqual(
-        apiCalls,
-        ["/api/read/thread"],
-        `指纹新鲜时应只查 /api/read/thread 而跳过 /api/read/history，实得：${JSON.stringify(apiCalls)}`,
-      );
+      assert.deepEqual(apiCalls, ["/api/read/thread"], `指纹新鲜时应只查 /api/read/thread 而跳过 /api/read/history，实得：${JSON.stringify(apiCalls)}`);
 
       apiCalls.length = 0;
       controller.handleEvent({ method: "turn/completed", params: { threadId, turn: { id: "t1", status: "completed" } } });
       await new Promise(resolve => prevSetTimeout(resolve, 260));
       assert.equal(loadedThreads.length, 2, "turn/completed 在指纹一致时也应完成 /api/read/thread");
-      assert.deepEqual(
-        apiCalls,
-        ["/api/read/thread"],
-        `turn/completed 指纹新鲜时应跳过 /api/read/history，实得：${JSON.stringify(apiCalls)}`,
-      );
+      assert.deepEqual(apiCalls, ["/api/read/thread"], `turn/completed 指纹新鲜时应跳过 /api/read/history，实得：${JSON.stringify(apiCalls)}`);
 
       // 3) 当服务端 historyFingerprint 发生变化（新轮次未同步）时，须自动补读 /api/read/history
       apiCalls.length = 0;
-      serverTurns = [
-        serverTurns[0],
-        { id: "t2", status: "completed", items: [{ id: "a2", type: "agentMessage", status: "completed", text: "补拉回复" }] },
-      ];
+      serverTurns = [serverTurns[0], { id: "t2", status: "completed", items: [{ id: "a2", type: "agentMessage", status: "completed", text: "补拉回复" }] }];
       serverFingerprint = {
         latestTurnId: "t2",
         turnCount: 2,
@@ -2973,19 +2913,17 @@ test("[P2-3] 非主面板仅对明确终态/空闲状态触发轻量重读，且
 });
 
 test("ARCH-R02: /api/read/history、/api/read/turnsAround、/api/read/hydrateOutput 返回 503 sessionStoreSyncing 时均展示服务端中文消息并可重试恢复", async () => {
-  const [apiMod, readerMod, modelMod, stateMod, liveStoreMod, toolOutputMod, historyViewMod, stateBlockMod, actionsMod] = await Promise.all(
-    [
-      import("../assets/harness/features/api.js"),
-      import("../assets/harness/features/conversation/session-reader.js"),
-      import("../assets/harness/features/conversation/session-model.js"),
-      import("../assets/harness/core/state.js"),
-      import("../assets/harness/features/conversation/live-store.js"),
-      import("../assets/harness/features/messages/tool-output.js"),
-      import("../assets/harness/features/conversation/history-view.js"),
-      import("../assets/harness/ui/state-block.js"),
-      import("../assets/harness/core/actions.js"),
-    ],
-  );
+  const [apiMod, readerMod, modelMod, stateMod, liveStoreMod, toolOutputMod, historyViewMod, stateBlockMod, actionsMod] = await Promise.all([
+    import("../assets/harness/features/api.js"),
+    import("../assets/harness/features/conversation/session-reader.js"),
+    import("../assets/harness/features/conversation/session-model.js"),
+    import("../assets/harness/core/state.js"),
+    import("../assets/harness/features/conversation/live-store.js"),
+    import("../assets/harness/features/messages/tool-output.js"),
+    import("../assets/harness/features/conversation/history-view.js"),
+    import("../assets/harness/ui/state-block.js"),
+    import("../assets/harness/core/actions.js"),
+  ]);
 
   const prevDoc = globalThis.document;
   const prevLocation = globalThis.location;
@@ -3357,8 +3295,7 @@ test("ARCH-R02: /api/read/history、/api/read/turnsAround、/api/read/hydrateOut
       const errorBlock = stateBlockMod.createStateBlock({
         kind: "error",
         density: "default",
-        title:
-          paneState.lifecycle.historyFetch.errorCode === apiMod.SESSION_STORE_SYNCING_ERROR_CODE ? "会话记录同步中" : "最新消息加载失败",
+        title: paneState.lifecycle.historyFetch.errorCode === apiMod.SESSION_STORE_SYNCING_ERROR_CODE ? "会话记录同步中" : "最新消息加载失败",
         description: paneState.historyError,
         actions: [{ label: "重试", variant: "secondary", onClick: () => void controller.loadHistory(false) }],
       }).root;

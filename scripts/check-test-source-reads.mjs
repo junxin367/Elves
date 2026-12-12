@@ -196,9 +196,7 @@ export function evaluateRuntimeSourceReads(measured, baselineDoc, options = {}) 
 
   if (!measured.testRunOk && !options.ignoreTestFailures) {
     details.push(
-      measured.toolError
-        ? `测试进程启动失败：${measured.toolError}`
-        : `前端测试未全部通过（exit=${measured.exitCode}），无法确认运行时源码读取门禁通过`,
+      measured.toolError ? `测试进程启动失败：${measured.toolError}` : `前端测试未全部通过（exit=${measured.exitCode}），无法确认运行时源码读取门禁通过`,
     );
   }
 
@@ -278,9 +276,7 @@ export function formatRuntimeSourceReadReport(measured, evaluation, baselineDoc)
   const commit = baselineDoc?.baselineCommit || "unknown";
   lines.push(`Elves 测试运行时前端源码读取门禁（基线提交：${commit}）`);
   lines.push("--------------------------------------------------------------------------------");
-  lines.push(
-    `运行测试文件数: ${measured.testFiles.length} | 测试执行: ${measured.testRunOk ? "全部通过" : `失败(exit=${measured.exitCode})`}`,
-  );
+  lines.push(`运行测试文件数: ${measured.testFiles.length} | 测试执行: ${measured.testRunOk ? "全部通过" : `失败(exit=${measured.exitCode})`}`);
   lines.push(
     `[${evaluation.ok ? "通过" : "违规"}] 测试运行时读取 assets/harness/**/*.js | 当前值: ${evaluation.totalFiles} 个去重文件（${evaluation.measuredFileCount} 个测试文件） | 基线值: ≤ ${evaluation.maxTotalFiles}（${evaluation.baselineFileCount} 个测试文件封顶，新文件 0，目标 0）`,
   );

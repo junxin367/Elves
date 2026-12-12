@@ -2,12 +2,7 @@
 // 覆盖会话正文/代码块/用户历史/展开态工具输出、工作区文件源码/Markdown/表格/富文档/提取文字态 PDF、Git Diff；
 // 严格遵守隐私边界（项目外文件降级纯文本不带路径）与跨面板规则（PC 宽屏支持右侧只读子智能体引用到左侧可写主会话）。
 
-import {
-  conversationPaneFromNode,
-  getConversationPanesForThread,
-  getLastActiveWritablePane,
-  getMainConversationPane,
-} from "../../core/pane-registry.js";
+import { conversationPaneFromNode, getConversationPanesForThread, getLastActiveWritablePane, getMainConversationPane } from "../../core/pane-registry.js";
 import { session } from "../../core/state.js";
 import { normalizeQuoteInput, normalizeWorkspaceRelativePath } from "./model.js";
 
@@ -566,8 +561,7 @@ function extractDiffQuote(range, diffContainer, rawText, effectiveEndNode = null
   const repository = normalizeWorkspaceRelativePath(diffContainer.dataset?.quoteDiffRepo || "");
   const sourceThreadId = diffContainer.dataset?.quoteSourceThreadId || "";
   const rows = [...diffContainer.querySelectorAll(".session-tools-diff-line")];
-  const trailingUntouchedRow =
-    !range.collapsed && range.endOffset === 0 ? asElement(range.endContainer)?.closest?.(".session-tools-diff-line") : null;
+  const trailingUntouchedRow = !range.collapsed && range.endOffset === 0 ? asElement(range.endContainer)?.closest?.(".session-tools-diff-line") : null;
   const effectiveEndRow = asElement(effectiveEndNode || resolveEffectiveEndNode(range).node)?.closest?.(".session-tools-diff-line") || null;
   const selectedRows = rows.filter(row => {
     if (trailingUntouchedRow && row === trailingUntouchedRow && row !== effectiveEndRow) return false;
@@ -657,10 +651,7 @@ function extractMessageQuote(range, rawText, effectiveEndNode = null) {
     role = "assistant";
   } else if (startMsg.classList.contains("tool-item")) {
     if (!startMsg.open) return null;
-    if (
-      !startEl.closest(".tool-body, .tool-result, .tool-output, .markdown") ||
-      !endEl.closest(".tool-body, .tool-result, .tool-output, .markdown")
-    )
+    if (!startEl.closest(".tool-body, .tool-result, .tool-output, .markdown") || !endEl.closest(".tool-body, .tool-result, .tool-output, .markdown"))
       return null;
     if (startMsg.classList.contains("reasoning-item")) role = "thinking";
     else if (startMsg.classList.contains("failed")) role = "error";

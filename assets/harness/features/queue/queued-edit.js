@@ -251,14 +251,7 @@ async function fallbackOrdinaryDraftFromMessage(message) {
 function quoteIdentityKey(quote) {
   if (!quote || typeof quote !== "object") return "";
   if (typeof quote.id === "string" && quote.id) return `id:${quote.id}`;
-  return JSON.stringify([
-    quote.kind || "",
-    quote.source || "",
-    quote.path || "",
-    quote.text || "",
-    quote.startLine ?? null,
-    quote.endLine ?? null,
-  ]);
+  return JSON.stringify([quote.kind || "", quote.source || "", quote.path || "", quote.text || "", quote.startLine ?? null, quote.endLine ?? null]);
 }
 
 function mergeQuoteLists(baseQuotes = [], incomingQuotes = []) {
@@ -466,11 +459,7 @@ function applyRemovedQueueSnapshot(threadId, result, { pane = null, readVersion 
 }
 
 // 将已原子移除的排队消息写入目标会话的普通草稿，并刷新所有展示该会话的面板（供即时返回与断网恢复延迟回执共用）。
-export function applyWithdrawnQueuedMessageDraft(
-  threadId,
-  result,
-  { pane = null, fallbackDraft = null, interactive = true, readVersion = 0 } = {},
-) {
+export function applyWithdrawnQueuedMessageDraft(threadId, result, { pane = null, fallbackDraft = null, interactive = true, readVersion = 0 } = {}) {
   if (!threadId) return false;
   const scope = privateInputScope(session) || "";
   const messageId = typeof result?.messageId === "string" ? result.messageId : "";
@@ -576,10 +565,8 @@ export async function beginQueuedMessageEdit(threadId, message, pane = null) {
   const activeThreadId = () => (isSide ? pane.threadId || "" : readMainSessionState().selectedId);
   const activeThread = () => (isSide ? (pane.state?.thread?.id === threadId ? pane.state.thread : null) : readMainSessionState().thread);
   const activeReceipt = () => (isSide ? (threadId ? receiptForPayload({ threadId }) : null) : pending);
-  const isPaneBusy = () =>
-    isSide ? Boolean(pane.composer?.state?.sending || (threadId && receiptActivityForThread(threadId)?.busy)) : getBusy();
-  const isPaneStopping = () =>
-    isSide ? Boolean(pane.composer?.state?.stopping || (threadId && receiptActivityForThread(threadId)?.stopping)) : getStopping();
+  const isPaneBusy = () => (isSide ? Boolean(pane.composer?.state?.sending || (threadId && receiptActivityForThread(threadId)?.busy)) : getBusy());
+  const isPaneStopping = () => (isSide ? Boolean(pane.composer?.state?.stopping || (threadId && receiptActivityForThread(threadId)?.stopping)) : getStopping());
   const activeEditingMsg = () => (isSide ? null : editingMessage);
   const promptEl = () => (isSide ? pane.composer?.refs?.prompt : getMainPaneRef("prompt"));
   const att = () => (isSide ? pane.composer?.attachments : getMainPaneAttachments());
@@ -709,10 +696,7 @@ export async function beginQueuedMessageEdit(threadId, message, pane = null) {
           ...(fallbackQueueInsertBeforeIds ? { queueInsertBeforeIds: fallbackQueueInsertBeforeIds } : {}),
         };
     const result = await mutate("removeQueued", payload, { reliable: true, recoveryDraft: recoveryFallback });
-    if (
-      session?.device?.id !== deviceId ||
-      (generation !== null && typeof recoveryGeneration !== "undefined" && recoveryGeneration !== generation)
-    )
+    if (session?.device?.id !== deviceId || (generation !== null && typeof recoveryGeneration !== "undefined" && recoveryGeneration !== generation))
       return false;
     const applied = applyWithdrawnQueuedMessageDraft(
       threadId,

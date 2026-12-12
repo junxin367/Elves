@@ -230,8 +230,7 @@ export async function executeBatchToggle({
     succeeded = Array.isArray(res?.batchReport?.succeeded) ? res.batchReport.succeeded : [];
     failed = Array.isArray(res?.batchReport?.failed) ? res.batchReport.failed : [];
   } catch (error) {
-    const unsupportedBatch =
-      error?.code === 400 && unsupportedPattern instanceof RegExp && unsupportedPattern.test(String(error?.message || ""));
+    const unsupportedBatch = error?.code === 400 && unsupportedPattern instanceof RegExp && unsupportedPattern.test(String(error?.message || ""));
     if (!unsupportedBatch) throw error;
     // 旧版服务端同时缺少 toggleBatch 与 snapshotSeq（且后端本身全局串行写）：
     // 按序串行逐个 toggle 并实时应用快照，彻底避免无 snapshotSeq 时先写完的旧快照反序覆盖后写完的新快照；

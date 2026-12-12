@@ -5,12 +5,7 @@
 import { blockingRequestState } from "../approval-state.js";
 import { completedItem, normalizeDisplayedTurnItems, normalizeDisplayedUserMessage } from "./history-state.js";
 import { getLiveThreadStore, isLiveStoreActive, pruneLiveThreadStores, putLiveThreadStore, touchLiveThreadStore } from "./live-store.js";
-import {
-  applySideIdleReleasedToThread,
-  evaluateQueueSnapshot,
-  isQueueMessageUnconfirmed,
-  isVersionedQueueSnapshot,
-} from "./session-model.js";
+import { applySideIdleReleasedToThread, evaluateQueueSnapshot, isQueueMessageUnconfirmed, isVersionedQueueSnapshot } from "./session-model.js";
 import { enrichTurnTranscriptEvents, mergeItemProjection, mergeTranscriptEventEntry } from "./transcript-events.js";
 import { reconcileConfirmedInputOrder } from "../queue/sent-display.js";
 import { computeContiguousTailOlderCursor } from "./windowed-transcript.js";
@@ -71,27 +66,15 @@ function applyItemToTurn(store, turn, method, params) {
     index = turn.items.findIndex(item => item.remotePendingInput && item.clientId === params.item.clientId);
   const previous = index >= 0 ? turn.items[index] : null;
   if (method === "item/started" && completedItem(previous)) return;
-  const skipRemoteCompleted =
-    params.item?.type === "collabAgentToolCall" && params.item.source === "antigravity" && !completedItem(params.item);
+  const skipRemoteCompleted = params.item?.type === "collabAgentToolCall" && params.item.source === "antigravity" && !completedItem(params.item);
   let item = {
     ...mergeItemProjection(previous, params.item),
-    ...(!params.item.status
-      ? method === "item/completed"
-        ? { status: "completed" }
-        : method === "item/started"
-          ? { status: "inProgress" }
-          : {}
-      : {}),
+    ...(!params.item.status ? (method === "item/completed" ? { status: "completed" } : method === "item/started" ? { status: "inProgress" } : {}) : {}),
     ...(method === "item/completed" && !skipRemoteCompleted ? { remoteItemCompleted: true } : {}),
   };
   // 双层引导状态机单调不可逆：同一条 userMessage 已晋升进正式时间线后，
   // 迟到的旧快照或旧事件不得将其退回 pendingSteering: true。
-  if (
-    previous?.type === "userMessage" &&
-    !previous.remotePendingInput &&
-    previous.pendingSteering !== true &&
-    item.pendingSteering === true
-  ) {
+  if (previous?.type === "userMessage" && !previous.remotePendingInput && previous.pendingSteering !== true && item.pendingSteering === true) {
     item = { ...item };
     delete item.pendingSteering;
   }
@@ -112,11 +95,7 @@ function applyItemToTurn(store, turn, method, params) {
     Array.isArray(item.questionAnswers) &&
     typeof item.id === "string";
   const agyQuestionKey = entry =>
-    JSON.stringify(
-      (Array.isArray(entry?.questionAnswers) ? entry.questionAnswers : [])
-        .map(answer => String(answer?.question || "").trim())
-        .filter(Boolean),
-    );
+    JSON.stringify((Array.isArray(entry?.questionAnswers) ? entry.questionAnswers : []).map(answer => String(answer?.question || "").trim()).filter(Boolean));
   let skipInsertFallback = false;
   if (isAgyAskWithAnswers && item.id.startsWith("agy-question-reply-")) {
     const key = agyQuestionKey(item);
@@ -173,8 +152,7 @@ function applyItemToTurn(store, turn, method, params) {
       }
     }
   }
-  if (item.type === "error" && typeof item.id === "string" && item.id.startsWith("native-retry-"))
-    turn.items = normalizeDisplayedTurnItems(turn.items);
+  if (item.type === "error" && typeof item.id === "string" && item.id.startsWith("native-retry-")) turn.items = normalizeDisplayedTurnItems(turn.items);
   if (typeof item.id === "string") {
     store.touchedItems?.add(`${turn.id}:${item.id}`);
     store.partialItems?.delete(`${turn.id}:${item.id}`);
@@ -182,10 +160,7 @@ function applyItemToTurn(store, turn, method, params) {
 }
 
 function applyDeltaToTurn(store, turn, method, params) {
-  if (
-    !params?.itemId ||
-    (params.delta == null && method !== "item/reasoning/summaryPartAdded" && method !== "item/fileChange/patchUpdated")
-  )
+  if (!params?.itemId || (params.delta == null && method !== "item/reasoning/summaryPartAdded" && method !== "item/fileChange/patchUpdated"))
     return { updatedItem: null, createdNewItem: false };
   let index = turn.items.findIndex(item => item.id === params.itemId);
   let item = index < 0 ? null : turn.items[index];
@@ -228,9 +203,7 @@ function applyDeltaToTurn(store, turn, method, params) {
 }
 
 function mergeBackgroundRequests(existingRequests, nextBlocking) {
-  const asyncQuestions = (Array.isArray(existingRequests) ? existingRequests : []).filter(
-    req => req?.method === "remote/requestUserInputAsync",
-  );
+  const asyncQuestions = (Array.isArray(existingRequests) ? existingRequests : []).filter(req => req?.method === "remote/requestUserInputAsync");
   return [...nextBlocking, ...asyncQuestions];
 }
 
@@ -379,12 +352,7 @@ export function ingestBackgroundThreadEvent(
           continue;
         const previewId = `native-live-${current._nativeUserId}`;
         const preview = value.items.find(
-          item =>
-            item.id === previewId &&
-            item.type === "agentMessage" &&
-            item._nativePreview === true &&
-            typeof item.text === "string" &&
-            item.text.trim(),
+          item => item.id === previewId && item.type === "agentMessage" && item._nativePreview === true && typeof item.text === "string" && item.text.trim(),
         );
         if (!preview) continue;
         // 与前台 events.js 保持一致的单调前缀校验，防止乱序短预览覆盖较长实时预览。
@@ -404,13 +372,7 @@ export function ingestBackgroundThreadEvent(
         if (typeof item?.id === "string") store.touchedItems?.add(`${value.id}:${item.id}`);
       }
     }
-    if (
-      !params.preview &&
-      !Array.isArray(params.turnIds) &&
-      Array.isArray(prunedEditTurnIds) &&
-      prunedEditTurnIds.length &&
-      Array.isArray(store.claudeOrder)
-    ) {
+    if (!params.preview && !Array.isArray(params.turnIds) && Array.isArray(prunedEditTurnIds) && prunedEditTurnIds.length && Array.isArray(store.claudeOrder)) {
       const removedSet = new Set(prunedEditTurnIds);
       store.claudeOrder = store.claudeOrder.filter(turnKey => !removedSet.has(turnKey));
       store.touchedFields?.add("$session:claudeOrder");
@@ -423,8 +385,7 @@ export function ingestBackgroundThreadEvent(
       const nextCursor = computeContiguousTailOlderCursor(store.claudeOrder, store.turns);
       if (nextCursor !== undefined) store.olderCursor = nextCursor;
     }
-    store.active =
-      isActiveStatusType(statusTypeOf(store.thread?.status)) || [...store.turns.values()].some(t => t?.status === "inProgress");
+    store.active = isActiveStatusType(statusTypeOf(store.thread?.status)) || [...store.turns.values()].some(t => t?.status === "inProgress");
     if (wasActive && !isLiveStoreActive(store)) {
       touchLiveThreadStore(store);
       pruneLiveThreadStores(scope, selectedId);
@@ -523,9 +484,7 @@ export function ingestBackgroundThreadEvent(
         ...store.thread,
         queuedMessages: params.queuedMessages,
         ...(Array.isArray(params.queuedEdits) ? { queuedEdits: params.queuedEdits } : {}),
-        ...(evaluation.nextVersion
-          ? { queueEpoch: evaluation.nextVersion.queueEpoch, queueRevision: evaluation.nextVersion.queueRevision }
-          : {}),
+        ...(evaluation.nextVersion ? { queueEpoch: evaluation.nextVersion.queueEpoch, queueRevision: evaluation.nextVersion.queueRevision } : {}),
         ...(hasUnconfirmed ? { messageEditReady: false, editableMessage: null } : {}),
       };
     }
@@ -576,20 +535,15 @@ export function ingestBackgroundThreadEvent(
             ? next.nativeCapabilities.fork && hasNativeId && isMainThread
             : next.capabilities?.forkThread === true;
         const nextForkHistory =
-          (typeof next.nativeCapabilities.forkHistory === "boolean"
-            ? next.nativeCapabilities.forkHistory
-            : next.capabilities?.forkHistory === true) && nextForkThread;
+          (typeof next.nativeCapabilities.forkHistory === "boolean" ? next.nativeCapabilities.forkHistory : next.capabilities?.forkHistory === true) &&
+          nextForkThread;
         next.capabilities = {
           ...(next.capabilities || {}),
-          ...(typeof params.nativeCapabilities.goal === "boolean"
-            ? { goalComposer: params.nativeCapabilities.goal && !isEphemeralSide }
-            : {}),
+          ...(typeof params.nativeCapabilities.goal === "boolean" ? { goalComposer: params.nativeCapabilities.goal && !isEphemeralSide } : {}),
           ...(typeof params.nativeCapabilities.compact === "boolean" ? { compact: params.nativeCapabilities.compact } : {}),
           ...(hasForkUpdate ? { forkThread: nextForkThread } : {}),
           ...(hasForkUpdate || hasForkHistoryUpdate ? { forkHistory: nextForkHistory } : {}),
-          ...(typeof params.nativeCapabilities.side === "boolean"
-            ? { sideThreads: params.nativeCapabilities.side && hasNativeId && isMainThread }
-            : {}),
+          ...(typeof params.nativeCapabilities.side === "boolean" ? { sideThreads: params.nativeCapabilities.side && hasNativeId && isMainThread } : {}),
         };
       }
       store.thread = next;
@@ -610,8 +564,7 @@ export function ingestBackgroundThreadEvent(
     if (store.thread) {
       const next = { ...store.thread, status: params.status };
       if (Object.hasOwn(params, "passiveActiveTurnId")) {
-        next.passiveActiveTurnId =
-          typeof params.passiveActiveTurnId === "string" && params.passiveActiveTurnId ? params.passiveActiveTurnId : null;
+        next.passiveActiveTurnId = typeof params.passiveActiveTurnId === "string" && params.passiveActiveTurnId ? params.passiveActiveTurnId : null;
         next.passiveStartedAtMs = Number.isFinite(params.passiveStartedAtMs) ? params.passiveStartedAtMs : null;
         if (next.passiveActiveTurnId) {
           next.messageEditReady = false;
@@ -665,8 +618,7 @@ export function ingestBackgroundThreadEvent(
   if (
     method === "turn/started" &&
     ((existed && ["completed", "failed", "interrupted"].includes(statusTypeOf(existingTurn?.status))) ||
-      (store.thread?.lastTurnOutcome?.turnId === turnId &&
-        ["completed", "failed", "interrupted"].includes(store.thread.lastTurnOutcome.status)))
+      (store.thread?.lastTurnOutcome?.turnId === turnId && ["completed", "failed", "interrupted"].includes(store.thread.lastTurnOutcome.status)))
   ) {
     return true;
   }
@@ -707,10 +659,7 @@ export function ingestBackgroundThreadEvent(
     for (const item of normalizedParams.turn?.items || []) {
       const skipRemoteCompleted = item?.type === "collabAgentToolCall" && item.source === "antigravity" && !completedItem(item);
       const incoming = method === "turn/completed" && !skipRemoteCompleted ? { ...item, remoteItemCompleted: true } : item;
-      items.set(
-        item.id,
-        mergeItemProjection(items.get(item.id), incoming, method === "turn/completed" ? { fromTurnCompleted: true } : null),
-      );
+      items.set(item.id, mergeItemProjection(items.get(item.id), incoming, method === "turn/completed" ? { fromTurnCompleted: true } : null));
       if (typeof item?.id === "string") {
         store.touchedItems?.add(`${turnId}:${item.id}`);
         store.partialItems?.delete(`${turnId}:${item.id}`);
@@ -890,14 +839,7 @@ export function applyAnchoredCompactionsToLiveStore(
     const { turnId, item, afterItemId } = entry;
     const row = store.turns.get(turnId),
       anchor = afterItemId || item?.beforeItemId;
-    if (
-      !row ||
-      !Array.isArray(row.items) ||
-      item?.type !== "contextCompaction" ||
-      !item.id ||
-      (anchor && !row.items.some(i => i.id === anchor))
-    )
-      return false;
+    if (!row || !Array.isArray(row.items) || item?.type !== "contextCompaction" || !item.id || (anchor && !row.items.some(i => i.id === anchor))) return false;
   }
   const startedEntries = [];
   for (const { turnId, item, afterItemId } of entries) {
@@ -924,13 +866,7 @@ export function applyAnchoredCompactionsToLiveStore(
 export function pruneLiveStoreBranch(scope, threadId, editedTurnId, authoritativeIds = null, seed = null) {
   if (!scope || typeof threadId !== "string" || !threadId || !editedTurnId) return [];
   let store = getLiveThreadStore(scope, threadId);
-  if (
-    !store &&
-    seed?.ensureForActivePane &&
-    seed.initialTurns &&
-    typeof seed.initialTurns.values === "function" &&
-    seed.initialTurns.size
-  ) {
+  if (!store && seed?.ensureForActivePane && seed.initialTurns && typeof seed.initialTurns.values === "function" && seed.initialTurns.size) {
     store = putLiveThreadStore(
       scope,
       threadId,

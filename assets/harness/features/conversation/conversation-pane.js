@@ -51,14 +51,7 @@ import { abortMessageImageRefreshes, markdownRenderVersion } from "../messages/m
 import { resolvePendingFileReferencesInRoot } from "../messages/media.js";
 import { markVisibleThreadRead } from "../messages/user-content.js";
 import { reconcileSentMessageDisplays, sentMessageDisplayFor, withSentMessageDisplays } from "../queue/sent-display.js";
-import {
-  antigravityThreadId,
-  backendConnected,
-  claudeThreadId,
-  conversationBackend,
-  privateInputScope,
-  threadReadOnly,
-} from "../session/capabilities.js";
+import { antigravityThreadId, backendConnected, claudeThreadId, conversationBackend, privateInputScope, threadReadOnly } from "../session/capabilities.js";
 import { releasePaneSidePresence, syncPaneSidePresence } from "../session/side-panel.js";
 import { sidebarAttentionState } from "../sidebar/list-state.js";
 import { compactionLocked } from "./compaction.js";
@@ -81,13 +74,7 @@ import {
   stripLiveThreadFields,
 } from "./session-model.js";
 import { createSessionDataController } from "./session-reader.js";
-import {
-  clearStreamPacer,
-  flushStreamPacer,
-  registerStreamPacerListener,
-  seedStreamPacerFromTurns,
-  unregisterStreamPacerListener,
-} from "./stream-pacer.js";
+import { clearStreamPacer, flushStreamPacer, registerStreamPacerListener, seedStreamPacerFromTurns, unregisterStreamPacerListener } from "./stream-pacer.js";
 import { mountTaskPlanScroll, taskPlanScrollHandled } from "./task-plan-scroll.js";
 import { WINDOW_MODES, collectSelectionPinnedTurnIds, createWindowedTranscriptController } from "./windowed-transcript.js";
 
@@ -96,16 +83,7 @@ function statusTypeOf(status) {
   return typeof value === "string" ? value : value?.type || "";
 }
 
-const DEFERRED_HYDRATE_TOP_FIELDS = Object.freeze([
-  "deferredOutput",
-  "backgroundOutput",
-  "aggregatedOutput",
-  "output",
-  "stdout",
-  "stderr",
-  "diff",
-  "content",
-]);
+const DEFERRED_HYDRATE_TOP_FIELDS = Object.freeze(["deferredOutput", "backgroundOutput", "aggregatedOutput", "output", "stdout", "stderr", "diff", "content"]);
 const DEFERRED_HYDRATE_TOP_FIELD_SET = new Set(DEFERRED_HYDRATE_TOP_FIELDS);
 const DEFERRED_HYDRATE_CHANGE_FIELDS = Object.freeze(["diff", "patch", "content"]);
 const DEFERRED_HYDRATE_CHANGE_FIELD_RE = /^changes\[(\d+)\]\.(diff|patch|content)$/;
@@ -124,11 +102,7 @@ function normalizeHydrateRequests(payload) {
   for (const raw of rawList) {
     if (!raw || typeof raw !== "object") continue;
     const blobId =
-      typeof raw.blobId === "string" && raw.blobId.trim()
-        ? raw.blobId.trim()
-        : typeof raw.blob_id === "string" && raw.blob_id.trim()
-          ? raw.blob_id.trim()
-          : "";
+      typeof raw.blobId === "string" && raw.blobId.trim() ? raw.blobId.trim() : typeof raw.blob_id === "string" && raw.blob_id.trim() ? raw.blob_id.trim() : "";
     if (!blobId) continue;
     const fieldName = typeof raw.fieldName === "string" ? raw.fieldName.trim() : "";
     entries.push({ blobId, fieldName });
@@ -701,10 +675,7 @@ export function createSessionPanel({
   const isPaneReadOnly = () => {
     if (!capabilities.writable) return true;
     if (isSessionReadOnlyByLifecycle(state.lifecycle, paneMode)) return true;
-    if (
-      state.thread?.sideThreadClosed ||
-      (state.thread?.ephemeral !== false && (state.thread?.sideThreadExpired || state.thread?.sideIdleReleased))
-    )
+    if (state.thread?.sideThreadClosed || (state.thread?.ephemeral !== false && (state.thread?.sideThreadExpired || state.thread?.sideIdleReleased)))
       return true;
     return threadReadOnly(currentThreadId());
   };
@@ -847,8 +818,7 @@ export function createSessionPanel({
       const boxRect = messagesEl.getBoundingClientRect();
       const maxTop = Math.max(0, (messagesEl.scrollHeight || 0) - (messagesEl.clientHeight || 0));
       if (nodeRect && boxRect && Number.isFinite(nodeRect.top) && Number.isFinite(boxRect.top)) {
-        const rawTop =
-          messagesEl.scrollTop + (nodeRect.top - boxRect.top) - Math.max(0, ((messagesEl.clientHeight || 0) - (nodeRect.height || 0)) / 2);
+        const rawTop = messagesEl.scrollTop + (nodeRect.top - boxRect.top) - Math.max(0, ((messagesEl.clientHeight || 0) - (nodeRect.height || 0)) / 2);
         resolvedTargetTop = Math.max(0, Math.min(maxTop, rawTop));
       }
     }
@@ -993,8 +963,7 @@ export function createSessionPanel({
     windowSyncFrame = null;
     windowSyncReason = "";
     if (disposed || !visible || !messagesEl || messageFrame != null) return;
-    const viewportHeight =
-      typeof messagesEl.clientHeight === "number" && Number.isFinite(messagesEl.clientHeight) ? messagesEl.clientHeight : 0;
+    const viewportHeight = typeof messagesEl.clientHeight === "number" && Number.isFinite(messagesEl.clientHeight) ? messagesEl.clientHeight : 0;
     if (!(viewportHeight > 0 && lastRenderedTurnList.length > windowController.minWindowTurns)) return;
     const viewportTop =
       state.followMessages && !(callbacks.isComposerCollapsed?.() === true) && windowController.mode === WINDOW_MODES.LIVE_TAIL
@@ -1144,19 +1113,12 @@ export function createSessionPanel({
     const attention = sidebarAttentionState(effectiveThread);
     // 用户确认侧边完整同步审批、回复、后台任务等展示状态，不借正文未读表达待处理请求。
     const displayStatus = sessionStatusPresentation(effectiveThread);
-    const unread =
-      !missing && (typeof effectiveThread.hasUnreadTurn === "boolean" ? effectiveThread.hasUnreadTurn : attention === "unread");
+    const unread = !missing && (typeof effectiveThread.hasUnreadTurn === "boolean" ? effectiveThread.hasUnreadTurn : attention === "unread");
     const title = typeof state.thread.title === "string" ? state.thread.title : undefined;
     const closed = state.thread.sideThreadClosed === true;
     // 用户要求侧边标签显示真实执行状态：沿用原生状态及等待判断，不把发送中、排队或待确认占位当成执行中。
     const paneOnline = isPaneConnectionAvailable();
-    const running =
-      paneOnline &&
-      !getPageLeaving() &&
-      !closed &&
-      !missing &&
-      ["active", "inProgress", "running"].includes(type) &&
-      attention !== "waiting";
+    const running = paneOnline && !getPageLeaving() && !closed && !missing && ["active", "inProgress", "running"].includes(type) && attention !== "waiting";
     const composerReady = capabilities.writable && composerController?.isComposerReady?.() === true;
     const scheduled =
       !missing && Number.isSafeInteger(state.thread.scheduledMessageRevision)
@@ -1430,11 +1392,7 @@ export function createSessionPanel({
     }
 
     const isStillCurrent = () =>
-      !disposed &&
-      isScopeValid() &&
-      currentThreadId() === targetThreadId &&
-      state.bindingEpoch === expectedEpoch &&
-      activeScope() === expectedScope;
+      !disposed && isScopeValid() && currentThreadId() === targetThreadId && state.bindingEpoch === expectedEpoch && activeScope() === expectedScope;
 
     const runHydrate = async () => {
       const contentByBlobId = new Map();
@@ -1589,9 +1547,7 @@ export function createSessionPanel({
           : Promise.resolve({ ok: false, reason: "unsupported" }),
       onRenderComplete: notifyTranscriptRender,
       getSortedTurns: () =>
-        capabilities.writable
-          ? withSentMessageDisplays([...state.turns.values()], id, { knownTurnIds: state.claudeOrder })
-          : [...state.turns.values()],
+        capabilities.writable ? withSentMessageDisplays([...state.turns.values()], id, { knownTurnIds: state.claudeOrder }) : [...state.turns.values()],
       reconcileSentDisplays: () => {
         if (capabilities.writable && reconcileSentMessageDisplays(id, state.thread?.queuedMessages)) {
           if (callbacks.onReconcileSentDisplays) callbacks.onReconcileSentDisplays();
@@ -1665,10 +1621,7 @@ export function createSessionPanel({
     // 侧边面板按自身线程所属后端与传输在线态独立判定可用性，避免主面板切去离线后端时锁死或误解锁跨后端侧边面板；
     // 未驱动 transportConnected 的独立测试直接传 available 布尔值时仍沿用入参。
     const id = currentThreadId();
-    const next =
-      !registerMain && typeof getTransportConnected() === "boolean"
-        ? backendConnected(state.thread || (id ? { id } : null))
-        : available === true;
+    const next = !registerMain && typeof getTransportConnected() === "boolean" ? backendConnected(state.thread || (id ? { id } : null)) : available === true;
     // sessionTools.updateContext() 会在主会话每次按键/updateComposer 时透传 setConnection；
     // 必须按连接态变更去重，避免主输入区打字反复触发右侧面板重读、重置轮询和全量输入区重算。
     if (disposed || next === lastConnectionAvailable) return;
@@ -1977,9 +1930,7 @@ export function createSessionPanel({
         const bufferChanged = getScrollShrinkBufferPx(messagesEl) !== prevBuffer;
         const afterMaxScrollTop = Math.max(0, messagesEl.scrollHeight - nextClientHeight);
         const clampedToBottomBeforeCallback =
-          Number.isFinite(prevHistoryTop) &&
-          messagesEl.scrollTop < prevHistoryTop - 0.5 &&
-          Math.abs(messagesEl.scrollTop - afterMaxScrollTop) <= 1;
+          Number.isFinite(prevHistoryTop) && messagesEl.scrollTop < prevHistoryTop - 0.5 && Math.abs(messagesEl.scrollTop - afterMaxScrollTop) <= 1;
         if (state.followMessages && !(callbacks.isComposerCollapsed?.() === true)) {
           const beforeTop = messagesEl.scrollTop;
           if (afterMaxScrollTop - beforeTop >= 0.5 || bufferChanged || clampedToBottomBeforeCallback) {
@@ -2253,18 +2204,7 @@ export function createSessionPanel({
     };
   }
 
-  function setHistoryState({
-    initialized,
-    checking,
-    error,
-    cursor,
-    loading,
-    loadingOlder,
-    loadingTurnId,
-    loadingVersion,
-    autoFailed,
-    latestReadFailed,
-  } = {}) {
+  function setHistoryState({ initialized, checking, error, cursor, loading, loadingOlder, loadingTurnId, loadingVersion, autoFailed, latestReadFailed } = {}) {
     if (disposed) return;
     const blockedByEnded = state.lifecycle.availability === "missing" || state.lifecycle.availability === "closed";
     if (initialized === true) {
@@ -2402,14 +2342,10 @@ export function createSessionPanel({
     return true;
   }
 
-  function applyRequestsSnapshot(
-    blockingState,
-    { threadId = null, syncAsyncQuestions = false, bumpQuestionVersion = false, syncLive = true } = {},
-  ) {
+  function applyRequestsSnapshot(blockingState, { threadId = null, syncAsyncQuestions = false, bumpQuestionVersion = false, syncLive = true } = {}) {
     if (disposed || !blockingState || !Array.isArray(blockingState.requests)) return false;
     const targetId = threadId || currentThreadId();
-    if (!targetId || currentThreadId() !== targetId || state.thread?.id !== targetId || state.threadMissing || state.threadMissingChecking)
-      return false;
+    if (!targetId || currentThreadId() !== targetId || state.thread?.id !== targetId || state.threadMissing || state.threadMissingChecking) return false;
     const nextThread = { ...state.thread };
     replaceBlockingRequests(nextThread, blockingState.requests);
     const metaPatch = { requests: nextThread.requests };
@@ -2596,13 +2532,9 @@ export function createSessionPanel({
     getRenderedTurnNode,
     onTranscriptRender,
     jumpToTurn: options =>
-      typeof dataController.jumpToTurn === "function"
-        ? dataController.jumpToTurn(options)
-        : Promise.resolve({ ok: false, reason: "unsupported" }),
+      typeof dataController.jumpToTurn === "function" ? dataController.jumpToTurn(options) : Promise.resolve({ ok: false, reason: "unsupported" }),
     returnToLiveTail: options =>
-      typeof dataController.returnToLiveTail === "function"
-        ? dataController.returnToLiveTail(options)
-        : Promise.resolve({ ok: false, reason: "unsupported" }),
+      typeof dataController.returnToLiveTail === "function" ? dataController.returnToLiveTail(options) : Promise.resolve({ ok: false, reason: "unsupported" }),
     get composerScroll() {
       return composerController?.composerScroll || null;
     },
@@ -2688,8 +2620,7 @@ export function createSessionPanel({
     setHistoryState,
     hydrateFromSnapshot,
     patchThread,
-    applyQueueSnapshot: (messages, edits, snapshot = null, options = undefined) =>
-      dataController.applyQueueSnapshot(messages, edits, snapshot, options),
+    applyQueueSnapshot: (messages, edits, snapshot = null, options = undefined) => dataController.applyQueueSnapshot(messages, edits, snapshot, options),
     reloadQueue: () => dataController.reloadQueue(),
     removeQueuedEditFromState,
     applyGoalUpdate,
@@ -2767,11 +2698,7 @@ export function createSessionPanel({
           const effectiveParent = parentThreadId || state.relatedView?.parentThreadId || null;
           if (Array.isArray(packet.closedIds) && packet.closedIds.includes(curId)) {
             handleClosed();
-          } else if (
-            (paneMode === "side" || state.relatedView?.kind === "side") &&
-            effectiveParent &&
-            effectiveParent === packet.parentThreadId
-          ) {
+          } else if ((paneMode === "side" || state.relatedView?.kind === "side") && effectiveParent && effectiveParent === packet.parentThreadId) {
             if (typeof callbacks.onRelatedThreadsChanged === "function") callbacks.onRelatedThreadsChanged(packet, pane);
             else dataController.scheduleReload();
           }
@@ -2882,12 +2809,7 @@ export function createSessionPanel({
             }
             break;
           }
-          if (
-            receiptEvent.completed &&
-            receiptEvent.action === "send" &&
-            !receiptEvent.queued &&
-            typeof receiptEvent.confirmSendDisplay === "function"
-          ) {
+          if (receiptEvent.completed && receiptEvent.action === "send" && !receiptEvent.queued && typeof receiptEvent.confirmSendDisplay === "function") {
             receiptEvent.confirmSendDisplay(receiptEvent.payload, receiptEvent.result, { paneTurns: state.turns });
             schedulePaneMessages();
           }
@@ -3020,8 +2942,7 @@ export function createSessionPanel({
     handleSkillsUpdated: scope => {
       const id = currentThreadId();
       composerController?.onSkillsUpdated?.(scope);
-      const matchesThread =
-        !scope || scope === `thread:${id}` || scope.endsWith(`:thread:${id}`) || skillScopeKey(scope) === skillScopeKey(`thread:${id}`);
+      const matchesThread = !scope || scope === `thread:${id}` || scope.endsWith(`:thread:${id}`) || skillScopeKey(scope) === skillScopeKey(`thread:${id}`);
       if (visible && id && state.turns.size && matchesThread) {
         schedulePaneMessages();
       }
@@ -3119,8 +3040,7 @@ export function createSessionPanel({
       syncReceiptNotices();
       // 标签恢复可见：合并隐藏期间累积数据，1 帧内恢复展示，并统一经 restoreViewportScroll 还原阅读位置与子滚动区。
       const savedScrollTop = state.historyScrollTop;
-      const restoreAnchor =
-        state.savedAnchor || (!state.followMessages && scope && id ? getLiveThreadStore(scope, id)?.anchor || null : null);
+      const restoreAnchor = state.savedAnchor || (!state.followMessages && scope && id ? getLiveThreadStore(scope, id)?.anchor || null : null);
       dataController.pullStateFromLiveStore();
       seedStreamPacerFromTurns(state.turns, streamKeyPrefix, state.renderedItems);
       composerController?.onVisible?.();
@@ -3268,18 +3188,12 @@ export function createSessionPanel({
     };
   }
   const isDesktopMainForNav = () =>
-    !disposed &&
-    visible &&
-    paneMode === "main" &&
-    !state.creating &&
-    (typeof matchMedia !== "function" || matchMedia("(min-width:761px)").matches);
+    !disposed && visible && paneMode === "main" && !state.creating && (typeof matchMedia !== "function" || matchMedia("(min-width:761px)").matches);
   // ARCH-R10 / ARCH-R17：桌面主会话按需加载消息导航；统一复用 loadDeferredModule 管理缓存、去重与有限重试上限。
   function ensureUserMessageNav(force = false) {
     if (userMessageNav || navRetryExhausted || !root || !messagesEl || !state.turns.size || !isDesktopMainForNav()) return;
     if (!force && Date.now() < navRetryAt) return;
-    void loadDeferredModule("user-message-nav", retry =>
-      retry > 0 ? import(`./user-message-nav.js?retry=${retry}`) : import("./user-message-nav.js"),
-    )
+    void loadDeferredModule("user-message-nav", retry => (retry > 0 ? import(`./user-message-nav.js?retry=${retry}`) : import("./user-message-nav.js")))
       .then(mod => {
         if (disposed || userMessageNav) return;
         navRetryAt = 0;

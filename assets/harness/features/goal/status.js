@@ -190,8 +190,7 @@ async function applyGoalEditReceipt(record, receipt, { pane = null, reloadPaneTh
     createdAt: record.payload.expectedCreatedAt,
   };
   const registeredPanes = getConversationPanesForThread(threadId, { includeMain: true });
-  const targetPanes =
-    pane && !registeredPanes.includes(pane) ? [...registeredPanes, pane] : registeredPanes.length ? registeredPanes : pane ? [pane] : [];
+  const targetPanes = pane && !registeredPanes.includes(pane) ? [...registeredPanes, pane] : registeredPanes.length ? registeredPanes : pane ? [pane] : [];
   // 先统一校验各面板基线，再以 broadcast: false 逐一更新，避免第 1 个面板广播提前改写第 2 个面板的 thread.goal 导致基线误拒。
   const matchingPanes = targetPanes.filter(
     targetPane => targetPane?.state?.thread?.id === threadId && sameGoalEditBaseline(targetPane.state.thread.goal, expectedBaseline),
@@ -333,15 +332,7 @@ async function changeGoalState(operation, goal) {
   const id = readMainSessionState().selectedId,
     baseline = goalEditBaseline(goal);
   const isOnlineNow = () => backendConnected(readMainSessionState().thread || { id });
-  if (
-    !baseline ||
-    readMainSessionState().thread?.id !== id ||
-    goalEditPendingFor(id) ||
-    goalEditDraftFor(id) ||
-    threadReadOnly(id) ||
-    !isOnlineNow()
-  )
-    return;
+  if (!baseline || readMainSessionState().thread?.id !== id || goalEditPendingFor(id) || goalEditDraftFor(id) || threadReadOnly(id) || !isOnlineNow()) return;
   const payload = {
     threadId: id,
     operation,
@@ -524,13 +515,7 @@ function renderGoalEditor(goal, pendingRecord) {
     revert.disabled = !!record;
     input.disabled = !!record;
     save.disabled =
-      !!record ||
-      threadReadOnly() ||
-      !editorOnline ||
-      !input.value.trim() ||
-      tooLong ||
-      input.value.trim() === baseline.objective ||
-      baselineChanged;
+      !!record || threadReadOnly() || !editorOnline || !input.value.trim() || tooLong || input.value.trim() === baseline.objective || baselineChanged;
     fitGoalEditor();
   };
   input.oninput = () => sync();
@@ -608,16 +593,7 @@ export function createGoalStatusController({
 
   async function deleteCompactGoal(goal) {
     const id = getThreadId();
-    if (
-      !id ||
-      actionBusy ||
-      goalEditPendingFor(id) ||
-      isMissing() ||
-      isReadOnly() ||
-      !isPaneOnline() ||
-      !session?.device?.id ||
-      goal?.source === "antigravity"
-    )
+    if (!id || actionBusy || goalEditPendingFor(id) || isMissing() || isReadOnly() || !isPaneOnline() || !session?.device?.id || goal?.source === "antigravity")
       return;
     const baseline = goalEditBaseline(goal);
     if (!baseline) {
@@ -634,8 +610,7 @@ export function createGoalStatusController({
     };
     if (!validGoalEditPayload(payload)) return;
     if (!(await confirmAction("删除目标", "删除当前目标？会话消息会保留。", "删除目标", true))) return;
-    if (actionBusy || goalEditPendingFor(id) || !isScopeValid() || isMissing() || getThreadId() !== id || isReadOnly() || !isPaneOnline())
-      return;
+    if (actionBusy || goalEditPendingFor(id) || !isScopeValid() || isMissing() || getThreadId() !== id || isReadOnly() || !isPaneOnline()) return;
     if (!sameGoalEditBaseline(readCompactGoal(), baseline)) {
       notice("目标已发生变化，请确认当前状态后再操作", true);
       return;
@@ -735,9 +710,7 @@ export function createGoalStatusController({
     // 同时兼容 Codex("complete") 与 Claude("completed") 完成态，目标达成后立即收起顶部目标条。
     const hasCurrentGoal = !!objective && !!status && status !== "complete" && status !== "completed";
     const pendingRecord = goalEditPendingFor(threadId);
-    const pendingVisible = Boolean(
-      pendingRecord && (pendingRecord.deviceId !== session?.device?.id || pendingFeedbackReady(pendingRecord)),
-    );
+    const pendingVisible = Boolean(pendingRecord && (pendingRecord.deviceId !== session?.device?.id || pendingFeedbackReady(pendingRecord)));
     const online = isPaneOnline();
     if (!hasCurrentGoal) {
       maybeResumePendingGoalEditReceipt(threadId, pendingRecord, online);
@@ -877,9 +850,7 @@ function renderFullGoalStatus(root, { syncTimer = false } = {}) {
     threadReadOnly(),
     online,
     editing,
-    pendingRecord
-      ? [pendingRecord.id, pendingRecord.state, pendingRecord.deviceId === session?.device.id, pendingFeedbackReady(pendingRecord)]
-      : null,
+    pendingRecord ? [pendingRecord.id, pendingRecord.state, pendingRecord.deviceId === session?.device.id, pendingFeedbackReady(pendingRecord)] : null,
   ]);
   const resumePending = () => {
     if (typeof maybeResumePendingGoalEditReceipt === "function") {
@@ -905,8 +876,7 @@ function renderFullGoalStatus(root, { syncTimer = false } = {}) {
   root.dataset.goalSignature = signature;
   root.dataset.goalThread = display?.id || "";
   root.replaceChildren();
-  root.hidden =
-    !hasCurrentGoal && (!pendingRecord || (pendingRecord.deviceId === session?.device.id && !pendingFeedbackReady(pendingRecord)));
+  root.hidden = !hasCurrentGoal && (!pendingRecord || (pendingRecord.deviceId === session?.device.id && !pendingFeedbackReady(pendingRecord)));
   if (root.hidden) {
     stopGoalLiveTimerFor(root);
     renderGoalEditor(goal, pendingRecord);
@@ -947,10 +917,7 @@ function renderFullGoalStatus(root, { syncTimer = false } = {}) {
   const agyReadOnly = goal?.source === "antigravity";
   body.append(element("p", "goal-objective", objective));
   if (goal?.source === "claude" && typeof goal.reason === "string" && goal.reason) body.append(element("p", "muted", goal.reason));
-  if (agyReadOnly)
-    body.append(
-      element("p", "muted", "当前轮次由 Antigravity 原生 /goal 执行。如需停止，请先点击停止中断本轮，再发消息告知停止追求该目标。"),
-    );
+  if (agyReadOnly) body.append(element("p", "muted", "当前轮次由 Antigravity 原生 /goal 执行。如需停止，请先点击停止中断本轮，再发消息告知停止追求该目标。"));
 
   const metrics = element("dl", "goal-metrics");
   const addMetric = (key, label) => {
@@ -973,12 +940,7 @@ function renderFullGoalStatus(root, { syncTimer = false } = {}) {
     goal?.source !== "claude" &&
     (readMainSessionState().thread?.capabilities?.goalPause !== false || readMainSessionState().thread?.capabilities?.goalResume !== false);
   const canDelete = !agyReadOnly && readMainSessionState().thread?.capabilities?.goalClear !== false;
-  const edit = button(
-    "",
-    pendingRecord ? "核对目标操作回执" : editing ? "继续编辑目标" : "编辑目标",
-    () => beginGoalEdit(goal),
-    "goal-edit-button",
-  );
+  const edit = button("", pendingRecord ? "核对目标操作回执" : editing ? "继续编辑目标" : "编辑目标", () => beginGoalEdit(goal), "goal-edit-button");
   edit.replaceChildren(icon("edit"));
   edit.hidden = threadReadOnly() || !canEdit;
   const editable = editableGoalStatuses.includes(status);
@@ -995,12 +957,7 @@ function renderFullGoalStatus(root, { syncTimer = false } = {}) {
             ? "本机连接中断"
             : "编辑目标";
   const running = status === "active";
-  const toggle = button(
-    "",
-    running ? "暂停目标" : "开始目标",
-    () => void changeGoalState(running ? "pause" : "resume", goal),
-    "goal-action-button",
-  );
+  const toggle = button("", running ? "暂停目标" : "开始目标", () => void changeGoalState(running ? "pause" : "resume", goal), "goal-action-button");
   toggle.append(icon(running ? "pause" : "play"));
   // Claude 首期仅对接原生创建/替换/清除；Antigravity 原生 /goal 无暂停、恢复、清除与编辑，隐藏全部控制按钮。
   toggle.hidden = !canToggle;

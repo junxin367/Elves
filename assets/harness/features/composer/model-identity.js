@@ -12,8 +12,7 @@ export function modelForId(id, { backend = null, modelsList = null } = {}) {
   const claude = typeof backend === "string" ? backend === "claude" : isClaude();
   return (
     list.find(model => model.model === id) ||
-    (claude &&
-      list.find(model => model.resolvedModel === id || (Array.isArray(model.equivalentModels) && model.equivalentModels.includes(id)))) ||
+    (claude && list.find(model => model.resolvedModel === id || (Array.isArray(model.equivalentModels) && model.equivalentModels.includes(id)))) ||
     null
   );
 }

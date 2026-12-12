@@ -23,15 +23,7 @@ const notificationRequestTypes = new Set([
 ]);
 const notificationSettingsKeys = ["enabled", "approval", "question", "completed", "failed"];
 const notificationPermissions = new Set(["prompt", "granted", "denied"]);
-const notificationDeliveries = new Set([
-  "disabled",
-  "permission-required",
-  "connecting",
-  "connected",
-  "disconnected",
-  "unsupported",
-  "auth-required",
-]);
+const notificationDeliveries = new Set(["disabled", "permission-required", "connecting", "connected", "disconnected", "unsupported", "auth-required"]);
 const notificationRequestTimeouts = {
   "notification-settings-get": 5000,
   "notification-settings-set": 15000,
@@ -107,8 +99,7 @@ function notificationStatus(data, requestId = null) {
     !isValidNotificationSettings(data.settings) ||
     !notificationPermissions.has(data.permission) ||
     !notificationDeliveries.has(data.delivery) ||
-    (Object.hasOwn(data, "message") &&
-      (typeof data.message !== "string" || data.message.length > 200 || /[\u0000-\u001f\u007f]/.test(data.message)))
+    (Object.hasOwn(data, "message") && (typeof data.message !== "string" || data.message.length > 200 || /[\u0000-\u001f\u007f]/.test(data.message)))
   )
     return null;
   return Object.freeze({
@@ -180,12 +171,7 @@ function onNotificationBridgeMessage(event) {
   if (!pending) return;
 
   if (Object.hasOwn(data, "error")) {
-    if (
-      !hasExactKeys(data, ["type", "requestId", "error"]) ||
-      typeof data.error !== "string" ||
-      !/^[A-Za-z0-9_.-]{1,128}$/.test(data.error)
-    )
-      return;
+    if (!hasExactKeys(data, ["type", "requestId", "error"]) || typeof data.error !== "string" || !/^[A-Za-z0-9_.-]{1,128}$/.test(data.error)) return;
     finishNotificationRequest(data.requestId, null, notificationBridgeError(data.error, "Android 通知设置操作失败，请重试。"));
     return;
   }
@@ -218,8 +204,7 @@ function ensureNotificationBridgeListener() {
 function requestAndroidNotificationBridge(type, fields = {}) {
   if (!isAndroidContainer()) return Promise.resolve(null);
   if (!notificationRequestTypes.has(type)) return Promise.reject(notificationBridgeError("invalid-request", "不支持此通知设置操作。"));
-  if (!ensureNotificationBridgeListener())
-    return Promise.reject(notificationBridgeError("unsupported", "当前 Android App 版本不支持通知设置，请更新 App。"));
+  if (!ensureNotificationBridgeListener()) return Promise.reject(notificationBridgeError("unsupported", "当前 Android App 版本不支持通知设置，请更新 App。"));
 
   const requestId = notificationRequestId();
   const payload = { type, requestId, ...fields };
@@ -228,23 +213,14 @@ function requestAndroidNotificationBridge(type, fields = {}) {
 
   return new Promise((resolve, reject) => {
     const timeout = setTimeout(
-      () =>
-        finishNotificationRequest(
-          requestId,
-          null,
-          notificationBridgeError("timeout", "当前 Android App 未响应通知设置，请更新 App 后重试。"),
-        ),
+      () => finishNotificationRequest(requestId, null, notificationBridgeError("timeout", "当前 Android App 未响应通知设置，请更新 App 后重试。")),
       notificationRequestTimeouts[type],
     );
     notificationRequests.set(requestId, { resolve, reject, timeout });
     try {
       const result = globalThis.ElvesAndroid.postMessage(serialized);
       if (result === false)
-        finishNotificationRequest(
-          requestId,
-          null,
-          notificationBridgeError("unsupported", "当前 Android App 版本不支持通知设置，请更新 App。"),
-        );
+        finishNotificationRequest(requestId, null, notificationBridgeError("unsupported", "当前 Android App 版本不支持通知设置，请更新 App。"));
     } catch {
       finishNotificationRequest(requestId, null, notificationBridgeError("bridge-failed", "无法连接 Android 通知设置，请重试。"));
     }
@@ -258,9 +234,7 @@ export function isAndroidContainer() {
 export function desktopWindowBridge(method) {
   const bridge = globalThis.__ELVES_CLIENT__;
   // 用户要求远程会话不打开独立窗口；网页地址、PC 屏幕尺寸和 Android 容器都不代表本机原生窗口能力。
-  return !isAndroidContainer() && typeof globalThis.__TAURI__?.core?.invoke === "function" && typeof bridge?.[method] === "function"
-    ? bridge
-    : null;
+  return !isAndroidContainer() && typeof globalThis.__TAURI__?.core?.invoke === "function" && typeof bridge?.[method] === "function" ? bridge : null;
 }
 
 export function performAndroidHapticFeedback(kind) {
@@ -268,8 +242,7 @@ export function performAndroidHapticFeedback(kind) {
   const type = androidHapticTypes[kind];
   try {
     const bridge = globalThis.ElvesAndroid;
-    if (typeof bridge?.postMessage !== "function" || typeof document === "undefined" || document.visibilityState !== "visible")
-      return false;
+    if (typeof bridge?.postMessage !== "function" || typeof document === "undefined" || document.visibilityState !== "visible") return false;
     const now = globalThis.performance.now();
     if (!Number.isFinite(now) || now - lastAndroidHapticAt < 50 || (kind === "drag-tick" && now - lastAndroidDragTickAt < 80)) return false;
     bridge.postMessage(JSON.stringify({ type }));
@@ -296,8 +269,7 @@ function onAndroidClickableClick(event) {
 }
 
 export function installAndroidClickHapticFeedback() {
-  if (androidClickHapticFeedbackInstalled || typeof document === "undefined" || typeof document.addEventListener !== "function")
-    return false;
+  if (androidClickHapticFeedbackInstalled || typeof document === "undefined" || typeof document.addEventListener !== "function") return false;
   try {
     if (!isAndroidContainer()) return false;
     document.addEventListener("click", onAndroidClickableClick, true);
@@ -478,23 +450,13 @@ function parseColorRgba(value) {
     return [parseInt(color[1] + color[1], 16), parseInt(color[2] + color[2], 16), parseInt(color[3] + color[3], 16), 1];
   }
   if (/^#[0-9a-f]{4}$/.test(color)) {
-    return [
-      parseInt(color[1] + color[1], 16),
-      parseInt(color[2] + color[2], 16),
-      parseInt(color[3] + color[3], 16),
-      parseInt(color[4] + color[4], 16) / 255,
-    ];
+    return [parseInt(color[1] + color[1], 16), parseInt(color[2] + color[2], 16), parseInt(color[3] + color[3], 16), parseInt(color[4] + color[4], 16) / 255];
   }
   if (/^#[0-9a-f]{6}$/.test(color)) {
     return [parseInt(color.slice(1, 3), 16), parseInt(color.slice(3, 5), 16), parseInt(color.slice(5, 7), 16), 1];
   }
   if (/^#[0-9a-f]{8}$/.test(color)) {
-    return [
-      parseInt(color.slice(1, 3), 16),
-      parseInt(color.slice(3, 5), 16),
-      parseInt(color.slice(5, 7), 16),
-      parseInt(color.slice(7, 9), 16) / 255,
-    ];
+    return [parseInt(color.slice(1, 3), 16), parseInt(color.slice(3, 5), 16), parseInt(color.slice(5, 7), 16), parseInt(color.slice(7, 9), 16) / 255];
   }
   // 严格匹配 CSS 数值（拒绝孤点 "." 等无效字面量），同时支持小数、百分比通道与科学计数法。
   const num = "[+-]?(?:\\d+(?:\\.\\d+)?|\\.\\d+)(?:e[+-]?\\d+)?";
@@ -552,10 +514,7 @@ function browserAppearance() {
     surface: "#242424",
     accent: "#4da3ff",
   };
-  const style =
-    typeof document !== "undefined" && typeof getComputedStyle === "function"
-      ? getComputedStyle(document.body || document.documentElement)
-      : null;
+  const style = typeof document !== "undefined" && typeof getComputedStyle === "function" ? getComputedStyle(document.body || document.documentElement) : null;
   const background = browserHexColor(style?.getPropertyValue("--bg")) || lightDefaults.background;
   const defaults = isLightHex(background) ? lightDefaults : darkDefaults;
   const colors = { background };
@@ -620,13 +579,8 @@ export function openAndroidBrowser(initialUrl = "", { threadId = "" } = {}) {
         } catch {
           return;
         }
-        if (!isPlainObject(value) || value.type !== "browser-open-result" || value.requestId !== requestId || typeof value.ok !== "boolean")
-          return;
-        finish(
-          value.ok
-            ? null
-            : new Error(typeof value.message === "string" && value.message.length <= 256 ? value.message : "无法打开浏览器，请重试。"),
-        );
+        if (!isPlainObject(value) || value.type !== "browser-open-result" || value.requestId !== requestId || typeof value.ok !== "boolean") return;
+        finish(value.ok ? null : new Error(typeof value.message === "string" && value.message.length <= 256 ? value.message : "无法打开浏览器，请重试。"));
       };
       const timer = setTimeout(() => finish(new Error("Android 浏览器未响应，请更新 App 后重试。")), 10000);
       try {

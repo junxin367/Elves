@@ -1,13 +1,7 @@
 // 连接状态：会话探测与连接状态切换、线路配置变化观测；线路延迟测量与连接指示器在 connection-state.js。
 
 import { observeChannelConfiguration, remoteChannelRoutes } from "../../channels.js";
-import {
-  reconnectChangedAuthorization,
-  renderApprovals,
-  scheduleMessages,
-  syncSharedSettings,
-  updateComposer,
-} from "../../core/actions.js";
+import { reconnectChangedAuthorization, renderApprovals, scheduleMessages, syncSharedSettings, updateComposer } from "../../core/actions.js";
 import { notifySidePanesConnectionChanged, readMainSessionState } from "../../core/pane-registry.js";
 import {
   getConnected,
@@ -73,11 +67,7 @@ import { checkPendingCompactionReceipt } from "../conversation/compaction.js";
 import { threadDeletions } from "../sidebar/deletion-state.js";
 import { checkThreadDeletion } from "../sidebar/thread-deletion.js";
 
-export function readConnectionSession(
-  signal,
-  recoveryObservation = undefined,
-  { resourcePriority = "foreground", recoveryProbe = false } = {},
-) {
+export function readConnectionSession(signal, recoveryObservation = undefined, { resourcePriority = "foreground", recoveryProbe = false } = {}) {
   const deviceId = session?.device.id;
   const source = stream;
   const nativeVersion = getNativeConnectionVersion();
@@ -215,12 +205,8 @@ export async function syncConnectionState(source = stream, { recoveryProbe = fal
     // 主动恢复、跨 networkGeneration 主动 abort（如新请求覆写 sessionRequest）或已切入离线时静默退役旧探测；
     // 若仅是同在线态合并复用探测（未 abort 且网络仍在线）遇到真实网络错误（如 DNS 预热），则正常抛错触发快探与 resume-open。
     const networkGenChanged =
-      requestNetworkGen !== undefined &&
-      typeof networkAuthority === "object" &&
-      networkAuthority &&
-      requestNetworkGen !== networkAuthority.generation;
-    const abortedOrOfflineAfterGenChange =
-      networkGenChanged && (error?.connectionProbeAborted === true || error?.name === "AbortError" || !isNetworkOnline());
+      requestNetworkGen !== undefined && typeof networkAuthority === "object" && networkAuthority && requestNetworkGen !== networkAuthority.generation;
+    const abortedOrOfflineAfterGenChange = networkGenChanged && (error?.connectionProbeAborted === true || error?.name === "AbortError" || !isNetworkOnline());
     if (!isCurrent() || abortedOrOfflineAfterGenChange) return false;
     // 在线态切网（Wi-Fi↔5G 无 offline 事件）或已在宽限期内遇到单次探测失败时，
     // 先进入/维持软重连宽限态（由快探或到期统一判定），绝不直接打入硬离线。
@@ -260,8 +246,7 @@ export async function syncConnectionState(source = stream, { recoveryProbe = fal
   }
   const streamOpen = source?.readyState === EventSource.OPEN;
   // HTTP 已在新网络恢复而 WS 仍在握手时，若处于波动宽限期则保持宽限态等待 WS 握手（不反复重置 WS 退避），避免先闪红再变绿。
-  const keepSoftGrace =
-    preserveGrace && getConnected() && typeof connectionReconnecting === "boolean" && connectionReconnecting && serviceOk && !streamOpen;
+  const keepSoftGrace = preserveGrace && getConnected() && typeof connectionReconnecting === "boolean" && connectionReconnecting && serviceOk && !streamOpen;
   if (keepSoftGrace) {
     renderConnectionIndicator();
   } else {

@@ -9,12 +9,7 @@ import { createSidebarPreferenceStore } from "../../assets/harness/recovery-stor
 import { localFileReference } from "../../assets/harness/file-reference.js";
 import { marked, Renderer } from "../../assets/harness/vendor/marked.esm.js";
 import { defaultSharedSettings } from "../../assets/harness/features/settings/shared-state.js";
-import {
-  backgroundTaskCount,
-  normalizeBackgroundTasks,
-  preserveBackgroundTaskSnapshot,
-  updateSessionMenuAria,
-} from "../../assets/harness/background-tasks.js";
+import { backgroundTaskCount, normalizeBackgroundTasks, preserveBackgroundTaskSnapshot, updateSessionMenuAria } from "../../assets/harness/background-tasks.js";
 import { createSelectComponent } from "../../assets/harness/ui/select.js";
 import { mountInstancePermissions } from "../../assets/harness/permissions.js";
 
@@ -542,10 +537,7 @@ test("会话命名设置方案 A 仅保留自动更新命名开关与精简说�
   const allText = nodes.map(node => node.textContent).join(" ");
   assert.match(allText, /命名更新/);
   assert.match(allText, /主任务切换后自动更新，手动命名保持原名/);
-  assert.doesNotMatch(
-    allText,
-    /后续标题更新|自动更新标题|检查条件|触发阈值|满足任一条件时检查|新增用户消息|新增用户文字|主题未变|压缩后|保留原标题/,
-  );
+  assert.doesNotMatch(allText, /后续标题更新|自动更新标题|检查条件|触发阈值|满足任一条件时检查|新增用户消息|新增用户文字|主题未变|压缩后|保留原标题/);
   const sheet = loadHarnessCss();
   assert.equal(sheet.findRules(/\.conversation-naming-thresholds-row/).length, 0, "旧触发阈值样式应已清理");
   mounted.dispose();
@@ -917,23 +909,11 @@ test("远程会话原生页面校验回环地址、端口、授权有效期与 F
     async loader => {
       const { normalizeFrpServerAddress, frpPublicOrigin, remoteAccessValidation } = await loader.importModule("features/remote-access.js");
       assert.equal(normalizeFrpServerAddress("https://frp.example.com:7443/path"), "frp.example.com");
-      assert.equal(
-        frpPublicOrigin({ serverAddr: "https://frp.example.com:7000", remotePort: 8443, publicOrigin: "" }),
-        "http://frp.example.com:8443",
-      );
-      assert.equal(
-        frpPublicOrigin({ serverAddr: "frp.example.com", remotePort: 8443, publicOrigin: "https://chat.example.com" }),
-        "https://chat.example.com",
-      );
+      assert.equal(frpPublicOrigin({ serverAddr: "https://frp.example.com:7000", remotePort: 8443, publicOrigin: "" }), "http://frp.example.com:8443");
+      assert.equal(frpPublicOrigin({ serverAddr: "frp.example.com", remotePort: 8443, publicOrigin: "https://chat.example.com" }), "https://chat.example.com");
       assert.equal(remoteAccessValidation({ enabled: true, bindHost: "127.0.0.1", port: 45222, deviceSessionHours: 0 }), null);
-      assert.equal(
-        remoteAccessValidation({ enabled: true, bindHost: "0.0.0.0", port: 45222, deviceSessionHours: 0 }),
-        "远程会话网页仅允许监听本机回环地址。",
-      );
-      assert.equal(
-        remoteAccessValidation({ enabled: true, bindHost: "127.0.0.1", port: 70000, deviceSessionHours: 0 }),
-        "端口必须在 1–65535 之间。",
-      );
+      assert.equal(remoteAccessValidation({ enabled: true, bindHost: "0.0.0.0", port: 45222, deviceSessionHours: 0 }), "远程会话网页仅允许监听本机回环地址。");
+      assert.equal(remoteAccessValidation({ enabled: true, bindHost: "127.0.0.1", port: 70000, deviceSessionHours: 0 }), "端口必须在 1–65535 之间。");
       assert.equal(
         remoteAccessValidation({ enabled: true, bindHost: "127.0.0.1", port: 45221, deviceSessionHours: 0 }),
         "端口 45221（本地代理）与 45223（Elves 本机入口）为保留端口，请使用其他端口。",
@@ -1411,8 +1391,7 @@ async function mountInstanceSettingsFixture({
 
 test("Codex 高级选项统一包含任务清单、目标模式、持久侧边（缺字段禁用）与本地聊天压缩", async () => {
   for (const value of [undefined, false, true]) {
-    const settings =
-      value === undefined ? { threadStoreCompression: null } : { persistentSideThreads: value, threadStoreCompression: null };
+    const settings = value === undefined ? { threadStoreCompression: null } : { persistentSideThreads: value, threadStoreCompression: null };
     const fixture = await mountInstanceSettingsFixture({
       backend: "codex",
       settings,
@@ -2012,18 +1991,10 @@ test("自动压缩阈值三端统一按百分比输入（50～98%），不展示
   // 设置卡片单行基线与只读值样式：与 36px Select/Button 严格等高（含底边 61px / 无底边 60px），切换实例不跳动。
   const sheet = loadHarnessCss();
   assert.ok(
-    sheet.hasDeclaration(
-      ".appearance-card .appearance-field",
-      "min-height",
-      /^calc\(var\(--settings-control-height,\s*36px\)\s*\+\s*25px\)$/,
-      { media: null },
-    ),
+    sheet.hasDeclaration(".appearance-card .appearance-field", "min-height", /^calc\(var\(--settings-control-height,\s*36px\)\s*\+\s*25px\)$/, { media: null }),
     "设置卡片普通行最小高度应与 36px 控件高度及 1px 底边联动（61px）",
   );
-  for (const selector of [
-    ".appearance-card > .appearance-field:last-child",
-    ".appearance-card #appearance-auto-light-setting .appearance-field",
-  ]) {
+  for (const selector of [".appearance-card > .appearance-field:last-child", ".appearance-card #appearance-auto-light-setting .appearance-field"]) {
     assert.ok(
       sheet.hasDeclaration(selector, "border-bottom", "0", { media: null }) &&
         sheet.hasDeclaration(selector, "min-height", /^calc\(var\(--settings-control-height,\s*36px\)\s*\+\s*24px\)$/, {
@@ -2199,9 +2170,7 @@ test("设置页操作栏统一置于卡片外部底部，左状态右按钮同�
             peek: () => null,
             invalidate() {},
             read: async () =>
-              name === "naming-models"
-                ? { data: [{ model: "fixture" }] }
-                : { defaults: defaultSharedSettings().conversationNaming, status: {} },
+              name === "naming-models" ? { data: [{ model: "fixture" }] } : { defaults: defaultSharedSettings().conversationNaming, status: {} },
           }),
         },
         "core/actions.js": { saveSharedSettings: async () => ({ settings: defaultSharedSettings() }) },
@@ -2227,27 +2196,17 @@ test("设置页操作栏统一置于卡片外部底部，左状态右按钮同�
     const mountedNaming = mountConversationNaming(namingPage);
     registerCleanup(() => mountedNaming.dispose());
     await mountedNaming.show();
-    const namingFooter = findAll(
-      namingPage,
-      n => n.classList.contains("settings-page-footer") && n.classList.contains("conversation-naming-footer"),
-    )[0];
+    const namingFooter = findAll(namingPage, n => n.classList.contains("settings-page-footer") && n.classList.contains("conversation-naming-footer"))[0];
     assert.ok(namingFooter, "会话命名页须在卡片外渲染 .settings-page-footer.conversation-naming-footer");
     const namingReload = findAll(namingFooter, n => n.tagName === "BUTTON" && textOf(n).includes("重新读取"))[0];
     assert.ok(namingReload && namingReload.classList.contains("ui-button--secondary"), "会话命名重读按钮应统一为 secondary");
-    assert.equal(
-      findAll(namingPage, n => n.classList.contains("conversation-naming-failure")).length,
-      0,
-      "会话命名设置页不再展示上次自动命名失败提示条",
-    );
+    assert.equal(findAll(namingPage, n => n.classList.contains("conversation-naming-failure")).length, 0, "会话命名设置页不再展示上次自动命名失败提示条");
   }
 
   // 2b) 会话实例页：复用 mountInstanceSettingsFixture，校验卡片外 .settings-page-footer.instance-settings-footer 与 secondary 重读按钮
   {
     const instFixture = await mountInstanceSettingsFixture({});
-    const instFooter = findAll(
-      instFixture.page,
-      n => n.classList?.contains("settings-page-footer") && n.classList?.contains("instance-settings-footer"),
-    )[0];
+    const instFooter = findAll(instFixture.page, n => n.classList?.contains("settings-page-footer") && n.classList?.contains("instance-settings-footer"))[0];
     assert.ok(instFooter, "会话实例页须渲染 .settings-page-footer.instance-settings-footer");
     const instReload = findAll(instFooter, n => n.tagName === "BUTTON" && textOf(n).includes("重新读取"))[0];
     assert.ok(
@@ -2396,11 +2355,7 @@ test("设置页操作栏统一置于卡片外部底部，左状态右按钮同�
       /<\/div>\s*<!--[^>]*背景状态[^>]*-->\s*<p id="appearance-background-status" class="appearance-background-status is-reserved"/,
       "背景状态提示应位于卡片外并使用固定预留槽",
     );
-    assert.match(
-      html,
-      /appearance-reading-font-field[\s\S]*?appearance-reading-font-control/,
-      "文件阅读字号说明应并入行内且恢复默认按钮与输入框等高同行",
-    );
+    assert.match(html, /appearance-reading-font-field[\s\S]*?appearance-reading-font-control/, "文件阅读字号说明应并入行内且恢复默认按钮与输入框等高同行");
   }
 
   // 2d) API 设置页（instance-api-settings.js）：真实挂载 mountInstanceApiSettings 校验字段错误槽采用 .instance-api-field-error.is-reserved
@@ -2456,10 +2411,7 @@ test("设置页操作栏统一置于卡片外部底部，左状态右按钮同�
       backend: "codex",
     });
     registerCleanup(() => mountedApi?.dispose?.());
-    const reservedErrors = findAll(
-      apiContainer,
-      n => n.classList?.contains("instance-api-field-error") && n.classList?.contains("is-reserved"),
-    );
+    const reservedErrors = findAll(apiContainer, n => n.classList?.contains("instance-api-field-error") && n.classList?.contains("is-reserved"));
     assert.ok(reservedErrors.length >= 1, "API 设置字段校验错误应使用 .instance-api-field-error.is-reserved 固定预留槽");
   }
 
@@ -2474,11 +2426,7 @@ test("设置页操作栏统一置于卡片外部底部，左状态右按钮同�
     textareaHoverRules.length > 0 && instructionHoverBgRule.order > textareaHoverRules.at(-1).order,
     "自定义指令编辑区去 hover 规则须位于 .ui-textarea:hover 之后并以 ID 特指度稳定覆盖",
   );
-  assert.equal(
-    sheet.findRules(/\.settings-prompt-dialog\s+\.instruction-content:hover/).length,
-    0,
-    "自定义指令去 hover 规则不得误伤独立提示词弹窗编辑器",
-  );
+  assert.equal(sheet.findRules(/\.settings-prompt-dialog\s+\.instruction-content:hover/).length, 0, "自定义指令去 hover 规则不得误伤独立提示词弹窗编辑器");
   assert.ok(
     sheet.hasDeclaration(".settings-page-footer", "display", "flex", { media: null }) &&
       sheet.hasDeclaration(".settings-page-footer", "align-items", "flex-start", { media: null }) &&
@@ -2959,9 +2907,7 @@ test("正文 Markdown 只给有路径的文字、代码和链接添加文件操�
     const files = fixture.markdown("src/app.ts `./README.md` [app.ts](src/app.ts#L12)");
     assert.equal((files.match(/data-local-file-path=/g) || []).length, 3);
     assert.match(files, /data-local-file-path="src\/app\.ts" data-local-file-line="12"/);
-    const artifacts = fixture.markdown(
-      "[安装包（19.2 MiB）](E:/repo/out/setup.exe) · [便携版](E:/repo/out/portable.exe) · [ ](src/app.ts)",
-    );
+    const artifacts = fixture.markdown("[安装包（19.2 MiB）](E:/repo/out/setup.exe) · [便携版](E:/repo/out/portable.exe) · [ ](src/app.ts)");
     for (const [path, label] of [
       ["E:/repo/out/setup.exe", "安装包（19.2 MiB）"],
       ["E:/repo/out/portable.exe", "便携版"],

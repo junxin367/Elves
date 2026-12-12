@@ -272,9 +272,7 @@ function normalizeBackend(value) {
 function isThreadStatusRunning(thread) {
   if (!thread || thread.status == null) return false;
   const raw =
-    typeof thread.status === "object" && thread.status !== null && "status" in thread.status
-      ? (thread.status.status ?? thread.status)
-      : thread.status;
+    typeof thread.status === "object" && thread.status !== null && "status" in thread.status ? (thread.status.status ?? thread.status) : thread.status;
   const statusType = typeof raw === "string" ? raw : raw && typeof raw === "object" ? raw.type : "";
   return statusType === "active" || statusType === "inProgress" || statusType === "running" || statusType === "pending";
 }
@@ -350,17 +348,11 @@ export function normalizeActionGuardSnapshot(input) {
   const backend = normalizeBackend(raw.backend ?? thread?.backend);
   const creating = raw.creating === true;
   const hasThread =
-    typeof raw.hasThread === "boolean"
-      ? raw.hasThread
-      : thread
-        ? Boolean(thread.id)
-        : typeof raw.threadId === "string" && raw.threadId.trim().length > 0;
+    typeof raw.hasThread === "boolean" ? raw.hasThread : thread ? Boolean(thread.id) : typeof raw.threadId === "string" && raw.threadId.trim().length > 0;
 
   const isSubagent = typeof raw.isSubagent === "boolean" ? raw.isSubagent : thread?.viewKind === "subagent";
   const isSideThread =
-    typeof raw.isSideThread === "boolean"
-      ? raw.isSideThread
-      : Boolean(thread && (thread.viewKind === "side" || thread.serviceSide === true));
+    typeof raw.isSideThread === "boolean" ? raw.isSideThread : Boolean(thread && (thread.viewKind === "side" || thread.serviceSide === true));
   const isTemporarySideThread =
     typeof raw.isTemporarySideThread === "boolean" ? raw.isTemporarySideThread : Boolean(isSideThread && thread?.ephemeral !== false);
 
@@ -369,10 +361,7 @@ export function normalizeActionGuardSnapshot(input) {
     typeof raw.closed === "boolean"
       ? raw.closed
       : Boolean(
-          thread &&
-            (thread.sideThreadClosed === true ||
-              thread.sideThreadExpired === true ||
-              (thread.ephemeral !== false && thread.sideIdleReleased === true)),
+          thread && (thread.sideThreadClosed === true || thread.sideThreadExpired === true || (thread.ephemeral !== false && thread.sideIdleReleased === true)),
         );
   const readOnly = typeof raw.readOnly === "boolean" ? raw.readOnly : Boolean(thread?.readOnly === true || isSubagent || closed);
   const readOnlyReason =
@@ -402,15 +391,12 @@ export function normalizeActionGuardSnapshot(input) {
   const running = typeof raw.running === "boolean" ? raw.running : isThreadStatusRunning(thread);
   const hasPendingRequests = typeof raw.hasPendingRequests === "boolean" ? raw.hasPendingRequests : hasThreadPendingRequests(thread);
   const hasUnfinishedGoal = typeof raw.hasUnfinishedGoal === "boolean" ? raw.hasUnfinishedGoal : hasThreadUnfinishedGoal(thread);
-  const passiveActiveTurn =
-    typeof raw.passiveActiveTurn === "boolean" ? raw.passiveActiveTurn : Boolean(thread?.passiveActiveTurnId && !thread?.activeTurnId);
+  const passiveActiveTurn = typeof raw.passiveActiveTurn === "boolean" ? raw.passiveActiveTurn : Boolean(thread?.passiveActiveTurnId && !thread?.activeTurnId);
 
   const hasDraft =
     typeof raw.hasDraft === "boolean"
       ? raw.hasDraft
-      : Boolean(
-          (typeof raw.draftText === "string" && raw.draftText.trim().length > 0) || raw.hasAttachments === true || raw.hasQuotes === true,
-        );
+      : Boolean((typeof raw.draftText === "string" && raw.draftText.trim().length > 0) || raw.hasAttachments === true || raw.hasQuotes === true);
 
   const scheduledAtMs = typeof raw.scheduledAtMs === "number" && Number.isFinite(raw.scheduledAtMs) ? raw.scheduledAtMs : null;
   const nowMs = typeof raw.nowMs === "number" && Number.isFinite(raw.nowMs) ? raw.nowMs : Date.now();
@@ -436,11 +422,7 @@ export function normalizeActionGuardSnapshot(input) {
         ? thread.capabilities.goalComposer
         : !isTemporarySideThread;
   const supportsEdit =
-    typeof raw.supportsEdit === "boolean"
-      ? raw.supportsEdit
-      : typeof thread?.capabilities?.messageEdit === "boolean"
-        ? thread.capabilities.messageEdit
-        : true;
+    typeof raw.supportsEdit === "boolean" ? raw.supportsEdit : typeof thread?.capabilities?.messageEdit === "boolean" ? thread.capabilities.messageEdit : true;
   const supportsFork =
     typeof raw.supportsFork === "boolean"
       ? raw.supportsFork
@@ -448,19 +430,14 @@ export function normalizeActionGuardSnapshot(input) {
         ? thread.capabilities.forkThread
         : backend !== "claude";
   const supportsCompact =
-    typeof raw.supportsCompact === "boolean"
-      ? raw.supportsCompact
-      : typeof thread?.capabilities?.compact === "boolean"
-        ? thread.capabilities.compact
-        : true;
+    typeof raw.supportsCompact === "boolean" ? raw.supportsCompact : typeof thread?.capabilities?.compact === "boolean" ? thread.capabilities.compact : true;
 
   const quotaLimited = typeof raw.quotaLimited === "boolean" ? raw.quotaLimited : thread?.quotaLimited === true;
   const isLastUserMessageEditable =
     typeof raw.isLastUserMessageEditable === "boolean"
       ? raw.isLastUserMessageEditable
       : Boolean(thread && (thread.editableMessage || thread.messageEditReady === true));
-  const hasForkTarget =
-    typeof raw.hasForkTarget === "boolean" ? raw.hasForkTarget : typeof raw.forkTurnId === "string" && raw.forkTurnId.trim().length > 0;
+  const hasForkTarget = typeof raw.hasForkTarget === "boolean" ? raw.hasForkTarget : typeof raw.forkTurnId === "string" && raw.forkTurnId.trim().length > 0;
 
   return Object.freeze({
     connected: raw.connected !== false,

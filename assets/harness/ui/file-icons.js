@@ -52,8 +52,7 @@ const workspaceFileIcons = {
   text: {
     light: "#747f8c",
     dark: "#adb7c3",
-    paths:
-      '<path d="M4.5 2.5h7l4 4v11h-11Z" fill="currentColor" fill-opacity=".08"/><path d="M11.5 2.5v4h4"/><path d="M7.2 9h5.6M7.2 12h5.6M7.2 15h3.9"/>',
+    paths: '<path d="M4.5 2.5h7l4 4v11h-11Z" fill="currentColor" fill-opacity=".08"/><path d="M11.5 2.5v4h4"/><path d="M7.2 9h5.6M7.2 12h5.6M7.2 15h3.9"/>',
   },
   archive: {
     light: "#9c7531",
@@ -75,8 +74,7 @@ const workspaceFileIcons = {
   design: {
     light: "#6b70a7",
     dark: "#b3b7e0",
-    paths:
-      '<path d="m10 2.5 7.5 4-7.5 4-7.5-4Z" fill="currentColor" fill-opacity=".12"/><path d="m2.5 10.5 7.5 4 7.5-4M2.5 14.5l7.5 4 7.5-4"/>',
+    paths: '<path d="m10 2.5 7.5 4-7.5 4-7.5-4Z" fill="currentColor" fill-opacity=".12"/><path d="m2.5 10.5 7.5 4 7.5-4M2.5 14.5l7.5 4 7.5-4"/>',
   },
   data: {
     light: "#6c78a2",
@@ -104,8 +102,7 @@ const workspaceFileIcons = {
   style: {
     light: "#3c7eaa",
     dark: "#8ebcde",
-    paths:
-      '<path d="M3.5 2.8h13L15 16l-5 1.7L5 16Z" fill="currentColor" fill-opacity=".08"/><path d="M6.7 6.5h6.6l-.4 3.4H8l.3 3.2 1.7.5 1.8-.5.2-1.3"/>',
+    paths: '<path d="M3.5 2.8h13L15 16l-5 1.7L5 16Z" fill="currentColor" fill-opacity=".08"/><path d="M6.7 6.5h6.6l-.4 3.4H8l.3 3.2 1.7.5 1.8-.5.2-1.3"/>',
   },
   html: {
     light: "#b96b32",
@@ -116,8 +113,7 @@ const workspaceFileIcons = {
   package: {
     light: "#a67139",
     dark: "#dcb78e",
-    paths:
-      '<path d="m10 2.3 7 3.9v7.6l-7 3.9-7-3.9V6.2Z" fill="currentColor" fill-opacity=".10"/><path d="m3 6.2 7 3.9 7-3.9M10 10.1v7.6M6.5 4.3l7 3.9v3"/>',
+    paths: '<path d="m10 2.3 7 3.9v7.6l-7 3.9-7-3.9V6.2Z" fill="currentColor" fill-opacity=".10"/><path d="m3 6.2 7 3.9 7-3.9M10 10.1v7.6M6.5 4.3l7 3.9v3"/>',
   },
   lock: {
     light: "#7852b2",
@@ -170,8 +166,7 @@ const workspaceFileIcons = {
   shell: {
     light: "#2f7d53",
     dark: "#86c69a",
-    paths:
-      '<rect x="2.5" y="3.5" width="15" height="13" rx="1.7" fill="currentColor" fill-opacity=".08"/><path d="m5.5 7 3 3-3 3M11 13h3.5"/>',
+    paths: '<rect x="2.5" y="3.5" width="15" height="13" rx="1.7" fill="currentColor" fill-opacity=".08"/><path d="m5.5 7 3 3-3 3M11 13h3.5"/>',
   },
   component: {
     light: "#167c89",

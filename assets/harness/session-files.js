@@ -91,8 +91,7 @@ const fileName = path => path.replaceAll("\\", "/").split("/").at(-1) || "文件
 const revisionValid = value => typeof value === "string" && /^[a-f0-9]{64}$/u.test(value);
 // 用户要求文件与变更预览支持 ICO 图标；允许后端返回的 image/x-icon data URL。
 const imageValid = value =>
-  typeof value === "string" &&
-  /^data:image\/(?:png|jpeg|gif|webp|x-icon|vnd\.microsoft\.icon|svg\+xml);base64,[a-zA-Z0-9+/=]+$/u.test(value);
+  typeof value === "string" && /^data:image\/(?:png|jpeg|gif|webp|x-icon|vnd\.microsoft\.icon|svg\+xml);base64,[a-zA-Z0-9+/=]+$/u.test(value);
 // 与 document_preview.rs 同步：只接收结构化文字，不把办公文档的 HTML、宏或链接作为可执行内容。
 export function validRichFilePreview(value) {
   let characters = 0,
@@ -106,9 +105,7 @@ export function validRichFilePreview(value) {
   const rows = values =>
     Array.isArray(values) &&
     values.length <= 1000 &&
-    values.every(
-      row => Array.isArray(row) && row.length <= 100 && (cells += row.length) <= 100000 && row.every(value => text(value, 16 * 1024)),
-    );
+    values.every(row => Array.isArray(row) && row.length <= 100 && (cells += row.length) <= 100000 && row.every(value => text(value, 16 * 1024)));
   // 行号递增检查独立于单元格数组，避免将稀疏表格的真实行号误作连续下标。
   const numberedRows = sheet =>
     Array.isArray(sheet.rows) &&
@@ -126,10 +123,7 @@ export function validRichFilePreview(value) {
         row.cells.every(value => text(value, 16 * 1024)),
     );
   const layout = sheet => {
-    if (
-      sheet.defaultRowHeight != null &&
-      (!Number.isFinite(sheet.defaultRowHeight) || sheet.defaultRowHeight < 1 || sheet.defaultRowHeight > 2048)
-    )
+    if (sheet.defaultRowHeight != null && (!Number.isFinite(sheet.defaultRowHeight) || sheet.defaultRowHeight < 1 || sheet.defaultRowHeight > 2048))
       return false;
     if (
       sheet.styles != null &&
@@ -219,9 +213,7 @@ export function validRichFilePreview(value) {
           Array.isArray(section.blocks) &&
           section.blocks.every(
             block =>
-              ++blocks <= 2000 &&
-              block &&
-              (["paragraph", "heading"].includes(block.kind) ? text(block.text) : block.kind === "table" && rows(block.rows)),
+              ++blocks <= 2000 && block && (["paragraph", "heading"].includes(block.kind) ? text(block.text) : block.kind === "table" && rows(block.rows)),
           ),
       )
     );
@@ -244,9 +236,7 @@ function spreadsheetTextMeasurer() {
     // 无 Canvas 的环境保留有界估算；正常网页使用真实字体测量，不按文件的宽列猜紧凑宽度。
     return Math.max(
       0,
-      ...text
-        .split(/\r\n?|\n/u)
-        .map(line => Array.from(line).reduce((sum, character) => sum + (/[^\x00-\xff]/u.test(character) ? size : size * 0.65), 0)),
+      ...text.split(/\r\n?|\n/u).map(line => Array.from(line).reduce((sum, character) => sum + (/[^\x00-\xff]/u.test(character) ? size : size * 0.65), 0)),
     );
   };
 }
@@ -275,9 +265,7 @@ export function compactSpreadsheetWidths(rows, columnCount, styles = [], merges 
       if (!covered.has(`${row.number}:${column}`)) widths[column] = Math.max(widths[column], textWidth(row, column));
   for (const merge of merged) {
     const count = merge.endColumn - merge.startColumn + 1;
-    const available = widths
-      .slice(merge.startColumn, merge.endColumn + 1)
-      .reduce((sum, width) => sum + Math.max(48, Math.min(480, width + 10)), 0);
+    const available = widths.slice(merge.startColumn, merge.endColumn + 1).reduce((sum, width) => sum + Math.max(48, Math.min(480, width + 10)), 0);
     const needed = Math.min(count * 480, textWidth(sourceRows.get(merge.startRow), merge.startColumn) + 10);
     let remaining = needed - available;
     let expandable = Array.from({ length: count }, (_, index) => merge.startColumn + index).filter(column => widths[column] + 10 < 480);
@@ -552,8 +540,7 @@ export function renderRichFilePreview(value, state = {}, onNavigate = null, { on
   }
   return root;
 }
-const bytesLabel = size =>
-  size < 1024 ? `${size} B` : size < 1024 * 1024 ? `${(size / 1024).toFixed(1)} KiB` : `${(size / 1024 / 1024).toFixed(1)} MiB`;
+const bytesLabel = size => (size < 1024 ? `${size} B` : size < 1024 * 1024 ? `${(size / 1024).toFixed(1)} KiB` : `${(size / 1024 / 1024).toFixed(1)} MiB`);
 const fileSort = (left, right) => {
   const leftDirectory = left.kind === "directory" ? 0 : 1;
   const rightDirectory = right.kind === "directory" ? 0 : 1;
@@ -625,8 +612,7 @@ const syntaxTypes = {
   java: "Boolean Byte Character Double Exception Float Integer Long Object RuntimeException Short String System Thread Void List Map Set Optional Override".split(
     " ",
   ),
-  javascript:
-    "Array Boolean Date Error Function JSON Math Number Object Promise RegExp Set String Symbol TypeError URL WeakMap WeakSet".split(" "),
+  javascript: "Array Boolean Date Error Function JSON Math Number Object Promise RegExp Set String Symbol TypeError URL WeakMap WeakSet".split(" "),
   typescript:
     "Array Boolean Date Error Function JSON Math Number Object Promise RegExp Set String Symbol TypeError URL WeakMap WeakSet Record Partial Pick Omit".split(
       " ",
@@ -707,11 +693,7 @@ function highlightSourceLine(source, language, state) {
       index = end + 2;
       continue;
     }
-    if (
-      source.startsWith("//", index) ||
-      source.startsWith("<!--", index) ||
-      (syntaxHashCommentLanguages.has(language) && source[index] === "#")
-    ) {
+    if (source.startsWith("//", index) || source.startsWith("<!--", index) || (syntaxHashCommentLanguages.has(language) && source[index] === "#")) {
       appendToken("comment", source.slice(index));
       return fragment;
     }
@@ -723,13 +705,7 @@ function highlightSourceLine(source, language, state) {
         continue;
       }
     }
-    if (
-      source.startsWith('"""', index) ||
-      source.startsWith("'''", index) ||
-      source[index] === '"' ||
-      source[index] === "'" ||
-      source[index] === "`"
-    ) {
+    if (source.startsWith('"""', index) || source.startsWith("'''", index) || source[index] === '"' || source[index] === "'" || source[index] === "`") {
       const quote = source.startsWith('"""', index) || source.startsWith("'''", index) ? source.slice(index, index + 3) : source[index];
       const end = syntaxQuoteEnd(source, index + quote.length, quote);
       if (end < 0) state.quote = quote;
@@ -807,11 +783,7 @@ export function mountPreviewControlsScroll({ body, controls, isActive = () => tr
   const expand = () => setReveal(1);
   const scroll = (delta, target) => {
     if (!isActive() || controls.hidden || !delta) return;
-    for (
-      let element = target instanceof Element ? target : target?.parentElement;
-      element && element !== body;
-      element = element.parentElement
-    ) {
+    for (let element = target instanceof Element ? target : target?.parentElement; element && element !== body; element = element.parentElement) {
       if (
         element.scrollHeight > element.clientHeight + 1 &&
         /auto|scroll/.test(getComputedStyle(element).overflowY) &&
@@ -1141,8 +1113,7 @@ export function mountSessionFiles({
   const controlsScroll = mountPreviewControlsScroll({
     body,
     controls: contentControls,
-    isActive: () =>
-      !disposed && route?.kind === "file" && !content.screen.inert && !["picture", "image", "media"].includes(contentResponse?.kind),
+    isActive: () => !disposed && route?.kind === "file" && !content.screen.inert && !["picture", "image", "media"].includes(contentResponse?.kind),
   });
   function message(element, text = "", failed = false) {
     if (element === listStatus) {
@@ -1227,11 +1198,7 @@ export function mountSessionFiles({
   function updateContext() {
     if (disposed) return;
     const value = getContext() || {};
-    const nextTarget = value.threadId
-      ? { threadId: value.threadId }
-      : value.creating && value.projectId
-        ? { projectId: value.projectId }
-        : null;
+    const nextTarget = value.threadId ? { threadId: value.threadId } : value.creating && value.projectId ? { projectId: value.projectId } : null;
     const nextAuthorization = JSON.stringify([value.deviceId || "", value.cacheScope || ""]);
     const nextKey = JSON.stringify([nextAuthorization, nextTarget]);
     if (contextKey === nextKey) return;
@@ -1318,8 +1285,7 @@ export function mountSessionFiles({
             } else {
               const wsLargePayload = rpc.status === 413 && rpc.body?.wsPayloadTooLarge === true;
               const wsChannelFailure =
-                (rpc.status === 401 && rpc.secondaryChannel) ||
-                ([502, 503, 504].includes(rpc.status) && rpc.secondaryChannel && rpc.body?.ok !== false);
+                (rpc.status === 401 && rpc.secondaryChannel) || ([502, 503, 504].includes(rpc.status) && rpc.secondaryChannel && rpc.body?.ok !== false);
               if (wsChannelFailure && rpc.origin) wsFallbackOrigin = rpc.origin;
               if (rpc.status !== 429 && !wsLargePayload && !wsChannelFailure) {
                 throw Object.assign(new Error(rpc.body?.message || rpc.body?.error || `读取失败（HTTP ${rpc.status}）`), {
@@ -1371,11 +1337,7 @@ export function mountSessionFiles({
           (!Array.isArray(value.files) ||
             value.files.length > 2000 ||
             value.files.some(
-              file =>
-                !file ||
-                typeof file.name !== "string" ||
-                typeof file.path !== "string" ||
-                !["directory", "file", "unsupported"].includes(file.kind),
+              file => !file || typeof file.name !== "string" || typeof file.path !== "string" || !["directory", "file", "unsupported"].includes(file.kind),
             ))) ||
         (kind === "file" &&
           (!(
@@ -1398,11 +1360,7 @@ export function mountSessionFiles({
               (!Array.isArray(value.files) ||
                 value.files.length > 2000 ||
                 value.files.some(
-                  file =>
-                    !file ||
-                    typeof file.name !== "string" ||
-                    typeof file.path !== "string" ||
-                    !["directory", "file", "unsupported"].includes(file.kind),
+                  file => !file || typeof file.name !== "string" || typeof file.path !== "string" || !["directory", "file", "unsupported"].includes(file.kind),
                 ))) ||
             (value.kind === "text" && (typeof value.text !== "string" || value.text.length > 4 * 1024 * 1024)) ||
             (["spreadsheet", "document"].includes(value.kind) && !validRichFilePreview(value)) ||
@@ -1558,9 +1516,7 @@ export function mountSessionFiles({
         if ([401, 403, 404, 409, 422].includes(error.code)) listing.location.set("");
       }
       message(listStatus, `${listResponse ? "正在显示上次内容：" : ""}${error.message}`, true);
-      listStatusRight.append(
-        createButton({ label: "重试", variant: "text", size: "sm", onClick: () => void openDirectory(path, { recordHistory: false }) }),
-      );
+      listStatusRight.append(createButton({ label: "重试", variant: "text", size: "sm", onClick: () => void openDirectory(path, { recordHistory: false }) }));
     }
   }
   let listDataSignature = "";
@@ -1649,8 +1605,7 @@ export function mountSessionFiles({
             kind: itemIsFolder ? "directory" : "file",
             path: state.file.path,
             size: !itemIsFolder && Number.isFinite(state.file.size) ? state.file.size : null,
-            root:
-              (typeof listResponse !== "undefined" && listResponse?.root) || (typeof lastKnownRoot !== "undefined" ? lastKnownRoot : ""),
+            root: (typeof listResponse !== "undefined" && listResponse?.root) || (typeof lastKnownRoot !== "undefined" ? lastKnownRoot : ""),
             ...(itemIsFolder ? {} : { open: openFileItem }),
           };
         };
@@ -1721,16 +1676,14 @@ export function mountSessionFiles({
             window.addEventListener(
               "scroll",
               () => {
-                if (!current.opened || !button.isConnected || button.closest?.("[hidden]") || button.closest?.("[inert]"))
-                  cancelPress(false);
+                if (!current.opened || !button.isConnected || button.closest?.("[hidden]") || button.closest?.("[inert]")) cancelPress(false);
               },
               { capture: true, signal: controller.signal },
             );
           }
         });
         button.addEventListener("pointermove", event => {
-          if (press && event.pointerId === press.pointerId && Math.hypot(event.clientX - press.x, event.clientY - press.y) > 10)
-            cancelPress(false);
+          if (press && event.pointerId === press.pointerId && Math.hypot(event.clientX - press.x, event.clientY - press.y) > 10) cancelPress(false);
         });
         button.addEventListener("pointerup", event => {
           if (!press || event.pointerId !== press.pointerId) return;
@@ -1776,15 +1729,13 @@ export function mountSessionFiles({
       else if (typeof button.removeAttribute === "function") button.removeAttribute("aria-expanded");
       const copy = node("span", "session-tools-file-copy");
       copy.append(node("strong", "session-tools-file-name", displayWorkspaceName(file.name)));
-      if (searchResult)
-        copy.append(node("span", "session-tools-file-directory", displayWorkspacePath(parentPath(file.path)) || "项目根目录"));
+      if (searchResult) copy.append(node("span", "session-tools-file-directory", displayWorkspacePath(parentPath(file.path)) || "项目根目录"));
       const repository = isFolder ? createWorkspaceRepository(file.repository) : null;
       const parts = [
         fileTwisty(isFolder, isExpanded),
         fileIcon(file.path, isFolder, isExpanded),
         copy,
-        repository ||
-          node("span", "session-files-metadata", isFolder ? "文件夹" : file.kind === "unsupported" ? "不支持预览" : bytesLabel(file.size)),
+        repository || node("span", "session-files-metadata", isFolder ? "文件夹" : file.kind === "unsupported" ? "不支持预览" : bytesLabel(file.size)),
       ];
       if (created || typeof button.replaceChildren !== "function") button.append(...parts);
       else button.replaceChildren(...parts);
@@ -1947,9 +1898,7 @@ export function mountSessionFiles({
         if ([401, 403, 404, 409, 422].includes(error.code)) content.location.set(path);
       }
       message(fileStatus, `${contentResponse ? "正在显示上次内容：" : ""}${error.message}`, true);
-      fileStatus.append(
-        createButton({ label: "重试", variant: "text", size: "sm", onClick: () => void openFile(path, line, { recordHistory: false }) }),
-      );
+      fileStatus.append(createButton({ label: "重试", variant: "text", size: "sm", onClick: () => void openFile(path, line, { recordHistory: false }) }));
     }
   }
   function resolveDocumentReference(path) {
@@ -2027,9 +1976,7 @@ export function mountSessionFiles({
     metadata.textContent =
       value.kind === "directory"
         ? [`${value.files.length} 项${value.truncated ? "+" : ""}`, "目录"].join(" · ")
-        : [bytesLabel(value.size), value.format, value.width > 0 && value.height > 0 ? `${value.width}×${value.height}` : ""]
-            .filter(Boolean)
-            .join(" · ");
+        : [bytesLabel(value.size), value.format, value.width > 0 && value.height > 0 ? `${value.width}×${value.height}` : ""].filter(Boolean).join(" · ");
     message(fileStatus, unavailable ? "" : value.message);
     const invalidatePreview = status => {
       if (contentResponse !== value) return;
@@ -2090,11 +2037,7 @@ export function mountSessionFiles({
           itemButton.append(
             fileIcon(entry.path, isFolder, false),
             copy,
-            node(
-              "span",
-              "session-files-metadata",
-              isFolder ? "文件夹" : entry.kind === "unsupported" ? "不支持预览" : bytesLabel(entry.size),
-            ),
+            node("span", "session-files-metadata", isFolder ? "文件夹" : entry.kind === "unsupported" ? "不支持预览" : bytesLabel(entry.size)),
           );
           panel.append(itemButton);
         }
@@ -2366,8 +2309,7 @@ export function mountSessionFiles({
     else if (next.kind === "list") void openDirectory(next.path, { recordHistory: false });
   }
   function key(event) {
-    if (!route || disposed || embedded || !isAvailable() || backPending || event.isComposing || document.querySelector("dialog[open]"))
-      return;
+    if (!route || disposed || embedded || !isAvailable() || backPending || event.isComposing || document.querySelector("dialog[open]")) return;
     if (event.key === "Escape") {
       if (typeof activePopup !== "undefined" && activePopup) return;
       // OPT-011：划词浮动条、移动端选区条或活跃引用预览浮层打开时，礼让全局 Esc 仲裁先关闭浮层，不直接退出文件全屏页（均排除 120ms .is-closing 淡出态防吞键）。
@@ -2405,9 +2347,7 @@ export function mountSessionFiles({
     // 用户要求文件 Markdown 与会话共用 Mermaid；按文件滚动区延迟渲染，主题变化只换图，不重建正文或跳动阅读位置。
     // 点击文件内流程图/Mermaid 图表同步复用共享媒体预览容器（#image-preview-dialog），并在切换/隐藏来源标签时关闭弹窗。
     const onPreview =
-      typeof releasePreview === "function" && typeof releasePreview.openDiagramPreview === "function"
-        ? releasePreview.openDiagramPreview
-        : undefined;
+      typeof releasePreview === "function" && typeof releasePreview.openDiagramPreview === "function" ? releasePreview.openDiagramPreview : undefined;
     renderMermaidBlocks(body, undefined, change => withStableMessageLayout(body, change), onPreview);
   }
   const diagramThemeObserver = typeof MutationObserver === "function" ? new MutationObserver(refreshFileDiagrams) : null;

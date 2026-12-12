@@ -105,13 +105,7 @@ export function bindSidebarRowMenu(container, menu) {
       prefetchRowSubmenus(menu);
       return;
     }
-    if (
-      !event.isPrimary ||
-      event.button !== 0 ||
-      !["touch", "pen"].includes(event.pointerType) ||
-      event.target.closest(".row-menu-button") ||
-      menu.disabled
-    )
+    if (!event.isPrimary || event.button !== 0 || !["touch", "pen"].includes(event.pointerType) || event.target.closest(".row-menu-button") || menu.disabled)
       return;
     if (sidebarLongPress && !sidebarLongPress.ended && sidebarLongPress.pointerId !== event.pointerId) return;
     sidebarLongPress?.dispose();
@@ -167,8 +161,7 @@ export function bindSidebarRowMenu(container, menu) {
     window.addEventListener(
       "pointermove",
       pointerEvent => {
-        if (pointerEvent.pointerId === press.pointerId && Math.hypot(pointerEvent.clientX - startX, pointerEvent.clientY - startY) > 10)
-          invalidate();
+        if (pointerEvent.pointerId === press.pointerId && Math.hypot(pointerEvent.clientX - startX, pointerEvent.clientY - startY) > 10) invalidate();
       },
       { capture: true, signal: controller.signal },
     );
@@ -208,11 +201,7 @@ export function bindSidebarRowMenu(container, menu) {
     event.preventDefault();
     event.stopPropagation?.();
     const hasPoint =
-      Number.isFinite(event.clientX) &&
-      Number.isFinite(event.clientY) &&
-      event.clientX >= 0 &&
-      event.clientY >= 0 &&
-      (event.clientX > 0 || event.clientY > 0);
+      Number.isFinite(event.clientX) && Number.isFinite(event.clientY) && event.clientX >= 0 && event.clientY >= 0 && (event.clientX > 0 || event.clientY > 0);
     const touchOrPen = (event.pointerType === "touch" || event.pointerType === "pen") && hasPoint;
     const keyboardTrigger = !touchOrPen && (event.button === -1 || event.pointerType === "" || event.pointerId === -1 || !hasPoint);
     const position = keyboardTrigger ? null : { x: event.clientX, y: event.clientY };
@@ -334,11 +323,7 @@ export function setRecentPrioritySort(value) {
   const token = ++pendingSidebarTargets.prioritySortToken;
   pendingSidebarTargets.prioritySort = value;
   const clearPending = () => {
-    if (
-      pendingSidebarTargets.scope === scope &&
-      pendingSidebarTargets.epoch === epoch &&
-      pendingSidebarTargets.prioritySortToken === token
-    ) {
+    if (pendingSidebarTargets.scope === scope && pendingSidebarTargets.epoch === epoch && pendingSidebarTargets.prioritySortToken === token) {
       pendingSidebarTargets.prioritySort = null;
     }
   };
@@ -388,24 +373,15 @@ function resolveWorkspaceFileMenuMeta(preview, context) {
   const normalizedTarget = normalizeWorkspacePreview({
     ...previewTarget,
     ...(isDirectoryPreview ? { kind: "file" } : {}),
-    ...(context?.threadId
-      ? { threadId: context.threadId }
-      : context?.creating && context?.projectId
-        ? { projectId: context.projectId }
-        : {}),
+    ...(context?.threadId ? { threadId: context.threadId } : context?.creating && context?.projectId ? { projectId: context.projectId } : {}),
   });
   const target = normalizedTarget ? (isDirectoryPreview ? { ...normalizedTarget, kind: "directory" } : normalizedTarget) : null;
   if (!target) return null;
   const resolveThreadItem = () => {
     if (!target.threadId) return null;
-    if (typeof readMainSessionState().thread !== "undefined" && readMainSessionState().thread?.id === target.threadId)
-      return readMainSessionState().thread;
+    if (typeof readMainSessionState().thread !== "undefined" && readMainSessionState().thread?.id === target.threadId) return readMainSessionState().thread;
     const list = getSidebar()
-      ? [
-          ...(getSidebar().recent || []),
-          ...(getSidebar().pinnedThreads || []),
-          ...(getSidebar().projects || []).flatMap(project => project.threads || []),
-        ]
+      ? [...(getSidebar().recent || []), ...(getSidebar().pinnedThreads || []), ...(getSidebar().projects || []).flatMap(project => project.threads || [])]
       : [];
     const found = list.find(item => item?.id === target.threadId);
     return found || { id: target.threadId, cwd: root || "" };
@@ -447,9 +423,7 @@ function resolveWorkspaceFileMenuMeta(preview, context) {
             // 后端 /api/workspace/file-capabilities 仅接受 "file" | "change"，并在磁盘探测时自动返回真实 kind: "directory"。
             kind: target.kind === "change" ? "change" : "file",
             path: probePath,
-            ...(target.kind === "change"
-              ? { section: target.section, ...(target.repository ? { repository: target.repository } : {}) }
-              : {}),
+            ...(target.kind === "change" ? { section: target.section, ...(target.repository ? { repository: target.repository } : {}) } : {}),
           },
         }
       : null;
@@ -581,11 +555,7 @@ export function openWorkspaceFileContextMenu(event, preview, context) {
       },
     });
   const hasPoint =
-    Number.isFinite(event.clientX) &&
-    Number.isFinite(event.clientY) &&
-    event.clientX >= 0 &&
-    event.clientY >= 0 &&
-    (event.clientX > 0 || event.clientY > 0);
+    Number.isFinite(event.clientX) && Number.isFinite(event.clientY) && event.clientX >= 0 && event.clientY >= 0 && (event.clientX > 0 || event.clientY > 0);
   const touchOrPen = (event.pointerType === "touch" || event.pointerType === "pen") && hasPoint;
   const keyboardTrigger = !touchOrPen && (event.button === -1 || event.pointerType === "" || event.pointerId === -1 || !hasPoint);
   const position = keyboardTrigger ? null : { x: event.clientX, y: event.clientY };
@@ -603,8 +573,7 @@ export function openIndependentThreadWindow(item) {
   if (!independentThreadWindowAvailable() || !validRelatedThreadId(item?.id)) return;
   try {
     const bridge = desktopWindowBridge("open");
-    if (bridge)
-      void Promise.resolve(bridge.open(item.id)).catch(error => notice(String(error?.message || error || "无法打开独立窗口"), true));
+    if (bridge) void Promise.resolve(bridge.open(item.id)).catch(error => notice(String(error?.message || error || "无法打开独立窗口"), true));
   } catch (error) {
     notice(error.message || "无法打开独立窗口", true);
   }
@@ -676,15 +645,7 @@ export function renameSidebarThread(item) {
     // 用户确认可主动跳过累计门槛，并可显式解除手动保护；普通“重新生成”不自动解除手动保护。
     const automatic = element("div", "thread-rename-automatic");
     const runNaming = async mode => {
-      if (
-        saving ||
-        !currentAuthorization() ||
-        !anyBackendConnected() ||
-        session.readOnly ||
-        threadDeletionLocked(item.id) ||
-        threadDeleted(item.id)
-      )
-        return;
+      if (saving || !currentAuthorization() || !anyBackendConnected() || session.readOnly || threadDeletionLocked(item.id) || threadDeleted(item.id)) return;
       saving = true;
       error.hidden = true;
       form.setAttribute("aria-busy", "true");

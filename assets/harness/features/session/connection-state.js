@@ -167,8 +167,7 @@ export function renderConnectionIndicator() {
   renderConnectionLatency(node, { connected: getConnected(), measured, measurements, dual, reconnecting });
 }
 function renderConnectionLatency(node, { connected, measured, measurements, dual, reconnecting = false }) {
-  const ready = measurement =>
-    measurement?.status === "ready" && Number.isFinite(measurement.milliseconds) && measurement.milliseconds >= 0;
+  const ready = measurement => measurement?.status === "ready" && Number.isFinite(measurement.milliseconds) && measurement.milliseconds >= 0;
   if (dual) {
     const rows = measurements.map(({ name, measurement }) => {
       const row = document.createElement("span");
@@ -419,9 +418,7 @@ export async function refreshAll({ fresh = false } = {}) {
       if (generation !== foregroundReadGeneration) return;
       request.again = false;
       const sidebarRead = loadSidebar(null, { fresh }).catch(() => null);
-      const id =
-        readMainSessionState().selectedId ||
-        (!readMainSessionState().creating ? new URLSearchParams(location.hash.slice(1)).get("thread") : null);
+      const id = readMainSessionState().selectedId || (!readMainSessionState().creating ? new URLSearchParams(location.hash.slice(1)).get("thread") : null);
       try {
         await (id ? (readMainSessionState().selectedId ? reloadThread() : selectThread(id, { closeSidebar: false })) : Promise.resolve());
       } catch (error) {

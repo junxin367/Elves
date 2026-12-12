@@ -132,8 +132,7 @@ export function renderTextWindow(v, body, toolbar, load, line) {
 const resourcePattern = /^\/api\/workspace\/media\/[a-f0-9]{64}$/u;
 const posterPattern = /^\/api\/workspace\/media\/[a-f0-9]{64}\/poster$/u;
 export const validResource = v => typeof v.resource === "string" && resourcePattern.test(v.resource);
-const rasterData = s =>
-  typeof s === "string" && s.length <= 12 * 1024 * 1024 && /^data:image\/(?:webp|png|jpeg);base64,[a-zA-Z0-9+/=]+$/u.test(s);
+const rasterData = s => typeof s === "string" && s.length <= 12 * 1024 * 1024 && /^data:image\/(?:webp|png|jpeg);base64,[a-zA-Z0-9+/=]+$/u.test(s);
 export function validFormat(v) {
   // 用户要求文件预览增加 ICO 格式支持；浏览器原生渲染 image/x-icon（含多尺寸帧）。
   if (v.kind === "picture")
@@ -367,8 +366,7 @@ export function renderArchive(v, body) {
 }
 export function mountFileMedia(v, body, view, invalidate, openVideoPreview = null) {
   const video = v.mime.startsWith("video/");
-  const posterUrl =
-    video && typeof v.poster === "string" && posterPattern.test(v.poster) && v.poster === `${v.resource}/poster` ? v.poster : "";
+  const posterUrl = video && typeof v.poster === "string" && posterPattern.test(v.poster) && v.poster === `${v.resource}/poster` ? v.poster : "";
   const stage = tag("div");
   stage.className = "file-preview-stage";
   const viewport = tag("div");
@@ -569,17 +567,13 @@ export function mountFileMedia(v, body, view, invalidate, openVideoPreview = nul
     const rawCurrent = previewFrameAtZero ? 0 : Number.isFinite(media.currentTime) && media.currentTime > 0 ? media.currentTime : 0;
     // 视频尚未解码出有效帧（readyState < 2）前保留已记录进度展示，避免全屏回写后进度条与时间归零。
     const remembered =
-      (!hasStartedPlayback || media.readyState < 2) &&
-      view.mediaVersion === v.fileVersion &&
-      Number.isFinite(view.mediaTime) &&
-      view.mediaTime > 0
+      (!hasStartedPlayback || media.readyState < 2) && view.mediaVersion === v.fileVersion && Number.isFinite(view.mediaTime) && view.mediaTime > 0
         ? view.mediaTime
         : 0;
     const current = rawCurrent || remembered;
     box.classList.toggle("is-playing", playing);
     // 封面在未开播或尚未渲染真实视频帧（readyState < 2）时展示；居中播放按钮在未播放（封面、暂停、播完）且未拖动进度、无失败浮层时始终展示。
-    const showPoster =
-      posterLoaded && !playing && (!hasStartedPlayback || media.readyState < 2) && !seeking && !(media.readyState >= 2 && rawCurrent > 0);
+    const showPoster = posterLoaded && !playing && (!hasStartedPlayback || media.readyState < 2) && !seeking && !(media.readyState >= 2 && rawCurrent > 0);
     posterImg.hidden = !showPoster;
     overlayPlay.hidden = playing || seeking || !!failedMessage;
     const noPosterSurface = (!posterUrl || posterFailed) && !posterLoaded && media.readyState < 2;
@@ -662,18 +656,13 @@ export function mountFileMedia(v, body, view, invalidate, openVideoPreview = nul
     }
     if (failedMessage) {
       status.hidden = false;
-      status.replaceChildren(
-        document.createTextNode(failedMessage),
-        createButton({ label: "重试", variant: "text", size: "sm", onClick: retry }),
-      );
+      status.replaceChildren(document.createTextNode(failedMessage), createButton({ label: "重试", variant: "text", size: "sm", onClick: retry }));
     } else if (loadingVisible && !suspended && !media.paused && !media.ended) {
-      if (typeof document !== "undefined" && document.activeElement && status.contains?.(document.activeElement))
-        media.focus?.({ preventScroll: true });
+      if (typeof document !== "undefined" && document.activeElement && status.contains?.(document.activeElement)) media.focus?.({ preventScroll: true });
       status.hidden = false;
       status.replaceChildren(document.createTextNode("正在加载…"));
     } else {
-      if (typeof document !== "undefined" && document.activeElement && status.contains?.(document.activeElement))
-        media.focus?.({ preventScroll: true });
+      if (typeof document !== "undefined" && document.activeElement && status.contains?.(document.activeElement)) media.focus?.({ preventScroll: true });
       status.hidden = true;
       status.replaceChildren();
     }
@@ -801,12 +790,7 @@ export function mountFileMedia(v, body, view, invalidate, openVideoPreview = nul
     syncControls();
   };
   const probeMediaFailure = async code => {
-    let reason =
-      code === 4
-        ? "当前设备不支持这种媒体格式或编码。"
-        : code === 3
-          ? "媒体解码失败，可能已损坏或编码不受支持。"
-          : "播放中断，请检查线路后重试。";
+    let reason = code === 4 ? "当前设备不支持这种媒体格式或编码。" : code === 3 ? "媒体解码失败，可能已损坏或编码不受支持。" : "播放中断，请检查线路后重试。";
     const current = ++attempt;
     probe?.abort();
     probe = new AbortController();
@@ -1062,15 +1046,7 @@ export function mountFileMedia(v, body, view, invalidate, openVideoPreview = nul
       previewFrameAtZero = false;
       previewSeekPending = false;
       media.currentTime = Math.min(view.mediaTime, Number.isFinite(media.duration) ? media.duration : view.mediaTime);
-    } else if (
-      video &&
-      !posterLoaded &&
-      !hasStartedPlayback &&
-      media.paused &&
-      media.readyState < 2 &&
-      Number.isFinite(media.duration) &&
-      media.duration > 0
-    ) {
+    } else if (video && !posterLoaded && !hasStartedPlayback && media.paused && media.readyState < 2 && Number.isFinite(media.duration) && media.duration > 0) {
       // 无独立封面时请求解码第一帧作为静态封面，不触发播放也不写入用户观看进度。
       previewSeekPending = true;
       previewFrameAtZero = true;

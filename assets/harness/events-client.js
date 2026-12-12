@@ -245,10 +245,7 @@ function sharedStream() {
       }
       // 仍处于离线防抖或显式原生离线且非权威/已证实恢复（如 15s 轮询或未经 HTTP 证实的 manual）时，
       // 保留防抖落地与显式离线，绝不误清计时器或写脏 explicitOnlineOverride 引发纯离线无限重连。
-      if (
-        (options.reason === "poll" || options.reason === "manual") &&
-        (explicitOffline || (offlineTimer != null && navigator.onLine === false))
-      ) {
+      if ((options.reason === "poll" || options.reason === "manual") && (explicitOffline || (offlineTimer != null && navigator.onLine === false))) {
         return;
       }
       explicitOffline = false;

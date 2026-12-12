@@ -50,8 +50,7 @@ function sessionTargetAllowed(targetId, context) {
   return true;
 }
 const applicationPaths = {
-  vscode:
-    '<path d="M17.25 2.8 7.57 11.6 3.4 8.43 1.5 9.5v5l1.9 1.08 4.17-3.18 9.68 8.8L22.5 19V5l-5.25-2.2Zm-.2 5.08v8.24L11.75 12l5.3-4.12Z"/>',
+  vscode: '<path d="M17.25 2.8 7.57 11.6 3.4 8.43 1.5 9.5v5l1.9 1.08 4.17-3.18 9.68 8.8L22.5 19V5l-5.25-2.2Zm-.2 5.08v8.24L11.75 12l5.3-4.12Z"/>',
   // 仅当 Windows 没有返回所选文件的默认应用图标时，保留浅色底与蓝黄色文件夹。
   defaultApp:
     '<rect x="2" y="2" width="20" height="20" rx="5" fill="#f5f5f5"/><path d="M6 9a1.5 1.5 0 0 1 1.5-1.5h3L12 9h4.5a1.5 1.5 0 0 1 1.5 1.5v5A1.5 1.5 0 0 1 16.5 17h-9A1.5 1.5 0 0 1 6 15.5Z" fill="#eeb23e"/><path d="M8 11h8v4H8z" fill="#287acb"/><path d="M6 13.5h4l1 1.5h2l1-1.5h4v2a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 6 15.5Z" fill="#f7c454"/>',
@@ -74,11 +73,7 @@ function selectedOpenInThread(id) {
   const cached = currentThreadDisplay();
   const cachedItem = cached?.id === id ? cached : null;
   const list = getSidebar()
-    ? [
-        ...(getSidebar().recent || []),
-        ...(getSidebar().pinnedThreads || []),
-        ...(getSidebar().projects || []).flatMap(project => project.threads || []),
-      ]
+    ? [...(getSidebar().recent || []), ...(getSidebar().pinnedThreads || []), ...(getSidebar().projects || []).flatMap(project => project.threads || [])]
     : [];
   const summary = list.find(item => item?.id === id) || null;
   if (!summary && !cachedItem) return null;
@@ -106,10 +101,8 @@ export function clientOpenInContext() {
   // WSL 实例同时开放纯 WSL 系统入口（wsl）与对应实例 CLI 入口；本机实例只开放对应实例 CLI 入口，不能按 cwd 路径格式推断。
   const instanceId = typeof active.instanceId === "string" ? active.instanceId : "";
   const wslInstance = instanceId.includes(":wsl:") && typeof active.wslDistribution === "string" && !!active.wslDistribution;
-  const backend =
-    active.backend || (instanceId.startsWith("claude:") ? "claude" : instanceId.startsWith("antigravity:") ? "antigravity" : "codex");
-  const cliTarget =
-    backend === "claude" ? "claudeCli" : backend === "antigravity" ? "antigravityCli" : backend === "codex" ? "codexCli" : null;
+  const backend = active.backend || (instanceId.startsWith("claude:") ? "claude" : instanceId.startsWith("antigravity:") ? "antigravity" : "codex");
+  const cliTarget = backend === "claude" ? "claudeCli" : backend === "antigravity" ? "antigravityCli" : backend === "codex" ? "codexCli" : null;
   const cwd = active.cwd || "";
   return {
     scope,
@@ -144,8 +137,7 @@ export function applicationIcon(target) {
   };
   // 用户要求所有入口优先使用实际程序原图；项目和文件一级菜单没有目标列表，从当前本机授权取同一 Explorer 图标。
   const installedIcon =
-    nativeIconData(target?.icon) ||
-    (id === "fileManager" && workspaceOpenInAvailable() ? nativeIconData(session.openInExplorerIcon) : null);
+    nativeIconData(target?.icon) || (id === "fileManager" && workspaceOpenInAvailable() ? nativeIconData(session.openInExplorerIcon) : null);
   if (installedIcon) {
     const image = element("img");
     image.alt = "";
@@ -164,13 +156,7 @@ export function applicationIcon(target) {
 }
 
 function normalizeTargets(result, context) {
-  if (
-    result?.ok !== true ||
-    typeof result.root !== "string" ||
-    !result.root ||
-    result.root.length > 32768 ||
-    !Array.isArray(result.targets)
-  )
+  if (result?.ok !== true || typeof result.root !== "string" || !result.root || result.root.length > 32768 || !Array.isArray(result.targets))
     throw new Error("工作区应用列表无效，请重新打开会话。");
   if (context?.path && result.path !== context.path) throw new Error("应用列表与所选文件不一致，请重新打开文件菜单。");
   const seen = new Set();
@@ -256,11 +242,7 @@ function recheckOwnershipAfterTerminalOpen(threadId) {
 
 const workspaceOpenRequests = new Set();
 async function performWorkspaceOpenIn(context, chosen, owns, { rememberPreference = !context?.path && !context?.projectId } = {}) {
-  const key = JSON.stringify([
-    context?.scope,
-    ...(context?.projectId ? ["project", context.projectId] : [context?.threadId]),
-    context?.path || "",
-  ]);
+  const key = JSON.stringify([context?.scope, ...(context?.projectId ? ["project", context.projectId] : [context?.threadId]), context?.path || ""]);
   if (!owns(context) || workspaceOpenRequests.has(key)) return null;
   workspaceOpenRequests.add(key);
   let releaseHarness = false;
@@ -282,19 +264,8 @@ async function performWorkspaceOpenIn(context, chosen, owns, { rememberPreferenc
     // 顶部 Open in、会话与项目右键菜单共用持久回执；结果未知时仅核对同一请求，不能重复启动应用。
     // 文件与项目操作各自按身份隔离回执；会话目录操作保留既有存储键，结果未知时不能互相覆盖。
     operationKey = context.projectId
-      ? `elves-open-in-request-v1:${JSON.stringify([
-          context.scope,
-          "project",
-          context.projectId,
-          chosen.target,
-          ...(context.path ? [context.path] : []),
-        ])}`
-      : `elves-open-in-request-v1:${JSON.stringify([
-          context.scope,
-          context.threadId,
-          chosen.target,
-          ...(context.path ? [context.path] : []),
-        ])}`;
+      ? `elves-open-in-request-v1:${JSON.stringify([context.scope, "project", context.projectId, chosen.target, ...(context.path ? [context.path] : [])])}`
+      : `elves-open-in-request-v1:${JSON.stringify([context.scope, context.threadId, chosen.target, ...(context.path ? [context.path] : [])])}`;
     let requestId;
     try {
       requestId = sessionStorage.getItem(operationKey);
@@ -607,10 +578,8 @@ function sidebarOpenInContext(item) {
   if (!scope) return null;
   const instanceId = typeof item.instanceId === "string" ? item.instanceId : "";
   const wslInstance = instanceId.includes(":wsl:") && typeof item.wslDistribution === "string" && !!item.wslDistribution;
-  const backend =
-    item.backend || (instanceId.startsWith("claude:") ? "claude" : instanceId.startsWith("antigravity:") ? "antigravity" : "codex");
-  const cliTarget =
-    backend === "claude" ? "claudeCli" : backend === "antigravity" ? "antigravityCli" : backend === "codex" ? "codexCli" : null;
+  const backend = item.backend || (instanceId.startsWith("claude:") ? "claude" : instanceId.startsWith("antigravity:") ? "antigravity" : "codex");
+  const cliTarget = backend === "claude" ? "claudeCli" : backend === "antigravity" ? "antigravityCli" : backend === "codex" ? "codexCli" : null;
   return {
     scope,
     threadId: item.id,
@@ -664,14 +633,7 @@ export function fileOpenInMenu(path, { getItem, getProject } = {}) {
 }
 
 function projectOpenInContext(project) {
-  if (
-    getPageLeaving() ||
-    !project?.id ||
-    typeof project.cwd !== "string" ||
-    !project.cwd.trim() ||
-    !workspaceOpenInAvailable() ||
-    session?.readOnly
-  )
+  if (getPageLeaving() || !project?.id || typeof project.cwd !== "string" || !project.cwd.trim() || !workspaceOpenInAvailable() || session?.readOnly)
     return null;
   const scope = privateInputScope(session);
   if (!scope) return null;

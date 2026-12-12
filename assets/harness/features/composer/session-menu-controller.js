@@ -370,13 +370,7 @@ export function createSessionMenuController({
   // 切标签隐藏（owner-hidden）或瞬时断线（owner-readonly）不清空 suppressedSlash / suppressedAt，避免切回后菜单复弹。
   function closeOwnedOverlays(
     reason = "owner-hidden",
-    {
-      keepContextUsage = false,
-      keepClaudeUsage = false,
-      keepApprovalComposerFocus = false,
-      keepQuoteOverlays = false,
-      keepFileMention = false,
-    } = {},
+    { keepContextUsage = false, keepClaudeUsage = false, keepApprovalComposerFocus = false, keepQuoteOverlays = false, keepFileMention = false } = {},
   ) {
     pendingComposedSlash = null;
     pendingComposedAt = null;
@@ -565,8 +559,7 @@ export function createSessionMenuController({
     const prevSearch = modelMenu.querySelector(".model-search");
     const prevSearchWrap = modelMenu.querySelector(".menu-search-wrap");
     const searchFocused = !!prevSearch && (document.activeElement === prevSearch || !!prevSearchWrap?.contains?.(document.activeElement));
-    const searchSelection =
-      searchFocused && document.activeElement === prevSearch ? [prevSearch.selectionStart, prevSearch.selectionEnd] : null;
+    const searchSelection = searchFocused && document.activeElement === prevSearch ? [prevSearch.selectionStart, prevSearch.selectionEnd] : null;
     const focusIndex = [...modelMenu.querySelectorAll("button.menu-item")].indexOf(document.activeElement);
     const focusKey = modelMenu.contains(document.activeElement) ? document.activeElement?.dataset?.choiceKey : null;
     const modelScroll = modelMenu.querySelector(".model-options")?.scrollTop || 0;
@@ -583,9 +576,7 @@ export function createSessionMenuController({
     modelMenu.menuSearchVisible = shouldShowMenuSearch(modelBtn.searchMode || "auto", visibleModels.length, modelMenu.menuSearchVisible);
     if (!modelMenu.menuSearchVisible && modelQuery) modelQuery = "";
     const query = modelQuery.trim().toLowerCase();
-    const filtered = query
-      ? visibleModels.filter(item => `${item.displayName || ""} ${item.model}`.toLowerCase().includes(query))
-      : visibleModels;
+    const filtered = query ? visibleModels.filter(item => `${item.displayName || ""} ${item.model}`.toLowerCase().includes(query)) : visibleModels;
     const nodes = [];
     let searchInput = null;
     if (modelMenu.menuSearchVisible) {
@@ -837,8 +828,7 @@ export function createSessionMenuController({
     if (backend === "antigravity" && t?.capabilities?.compact === false) return false;
     if (backend === "claude" && !claudeCommandSupported("compact", cmdCtx)) return false;
     const activity = id ? receiptActivityForThread(id) : null;
-    const runningCompactAllowed =
-      backend === "claude" ? claudeNativeQueue(t, backend) : backend === "antigravity" ? t?.capabilities?.compact !== false : false;
+    const runningCompactAllowed = backend === "claude" ? claudeNativeQueue(t, backend) : backend === "antigravity" ? t?.capabilities?.compact !== false : false;
     const paneOnline = pane.primaryMain ? getConnected() : backendConnected(backend);
     return (
       !!session &&
@@ -1114,14 +1104,7 @@ export function createSessionMenuController({
   function finishComposedSlashSelection() {
     const pending = pendingComposedSlash;
     pendingComposedSlash = null;
-    if (
-      !pending ||
-      isPromptComposing() ||
-      isSlashContextBlocked() ||
-      prompt.disabled ||
-      pending.scope !== currentSlashSuppressionScope() ||
-      !canTakeFocus()
-    )
+    if (!pending || isPromptComposing() || isSlashContextBlocked() || prompt.disabled || pending.scope !== currentSlashSuppressionScope() || !canTakeFocus())
       return false;
     const focused = document.activeElement;
     if (focused && focused !== document.body && focused !== prompt && !skillMenu.contains(focused)) return false;
@@ -1143,13 +1126,7 @@ export function createSessionMenuController({
   // 用户要求 Slash 复用菜单视觉时仍由编辑器持有焦点，不能通过菜单按钮抢走光标。
   function renderSessionSkillMenu(
     errorMessage = "",
-    {
-      query: providedQuery,
-      promptText: providedPromptText,
-      ensureActiveVisible = false,
-      reason = "interactive",
-      preserveError = false,
-    } = {},
+    { query: providedQuery, promptText: providedPromptText, ensureActiveVisible = false, reason = "interactive", preserveError = false } = {},
   ) {
     if (isSlashContextBlocked()) {
       closeSessionSkillMenu();
@@ -1204,10 +1181,7 @@ export function createSessionMenuController({
       const isCmd = entry.type !== "skill";
       const node = createMenuItem({
         label: entry.name,
-        accessibleLabel:
-          entry.type === "skill" && entry.skill?.argumentHint
-            ? `${entry.name} ${entry.skill.argumentHint}`
-            : entry.description || entry.name,
+        accessibleLabel: entry.type === "skill" && entry.skill?.argumentHint ? `${entry.name} ${entry.skill.argumentHint}` : entry.description || entry.name,
         description: entry.description,
         disabled: !entry.enabled,
         role: "option",
@@ -1219,11 +1193,7 @@ export function createSessionMenuController({
               labelClassName: "slash-command-copy",
               descriptionClassName: "slash-command-usage",
               renderIcon: () =>
-                entry.type === "promptOptimize"
-                  ? promptOptimizationCommandIcon()
-                  : entry.type === "goal"
-                    ? goalComposerIcon()
-                    : compactCommandIcon(),
+                entry.type === "promptOptimize" ? promptOptimizationCommandIcon() : entry.type === "goal" ? goalComposerIcon() : compactCommandIcon(),
             }
           : {}),
         className: `skill-option${isCmd ? " slash-command-option" : ""}${entry.type === "goal" ? " slash-goal-option" : ""}${idx === active ? " active" : ""}`,
@@ -1296,13 +1266,8 @@ export function createSessionMenuController({
     const parsed = parseFileMentionPath(rawPath || "");
     if (!parsed.path) return null;
     const isDir =
-      typeof raw === "object"
-        ? Boolean(raw.isDir === true || raw.kind === "directory" || raw.kind === "dir" || parsed.isDirHint)
-        : parsed.isDirHint;
-    const name =
-      typeof raw === "object" && typeof raw.name === "string" && raw.name.trim()
-        ? raw.name.trim()
-        : parsed.path.split("/").at(-1) || parsed.path;
+      typeof raw === "object" ? Boolean(raw.isDir === true || raw.kind === "directory" || raw.kind === "dir" || parsed.isDirHint) : parsed.isDirHint;
+    const name = typeof raw === "object" && typeof raw.name === "string" && raw.name.trim() ? raw.name.trim() : parsed.path.split("/").at(-1) || parsed.path;
     const changeStatus = typeof raw === "object" ? String(raw.changeStatus || raw.change_status || raw.status || "").trim() : "";
     const changed = Boolean(typeof raw === "object" && (raw.changed === true || changeStatus));
     return {
@@ -1591,8 +1556,7 @@ export function createSessionMenuController({
       prompt.blur();
       return;
     }
-    const effectiveProjectId =
-      typeof entry?.projectId === "string" && entry.projectId.trim() ? entry.projectId.trim().slice(0, 160) : mentionProjectId;
+    const effectiveProjectId = typeof entry?.projectId === "string" && entry.projectId.trim() ? entry.projectId.trim().slice(0, 160) : mentionProjectId;
     const liveSel = live.selection || promptSelection(prompt);
     const pmTo = Number.isInteger(liveSel?.pmFrom) ? liveSel.pmFrom : null;
     const pmFrom = Number.isInteger(pmTo) ? pmTo - (query.end - query.start) : null;
@@ -1646,14 +1610,7 @@ export function createSessionMenuController({
   function finishComposedAtSelection() {
     const pending = pendingComposedAt;
     pendingComposedAt = null;
-    if (
-      !pending ||
-      isPromptComposing() ||
-      isAtContextBlocked() ||
-      prompt.disabled ||
-      pending.scope !== currentSlashSuppressionScope() ||
-      !canTakeFocus()
-    )
+    if (!pending || isPromptComposing() || isAtContextBlocked() || prompt.disabled || pending.scope !== currentSlashSuppressionScope() || !canTakeFocus())
       return false;
     const focused = document.activeElement;
     if (focused && focused !== document.body && focused !== prompt && !fileMentionMenu?.contains(focused)) return false;
@@ -1982,8 +1939,7 @@ export function createSessionMenuController({
     const t = activeThread();
     const creating = creatingNow();
     const deleting = !creating && !!id && (threadDeletionLocked(id) || threadDeleted(id));
-    const activeQueuedEdit =
-      capabilities.queuedEdit === true ? getPaneEditingQueuedMessage(typeof pane !== "undefined" ? pane : null) : null;
+    const activeQueuedEdit = capabilities.queuedEdit === true ? getPaneEditingQueuedMessage(typeof pane !== "undefined" ? pane : null) : null;
     const editingMsg = Boolean(capabilities.allowEdit && editingMessage);
     const editing = Boolean(editingMsg || activeQueuedEdit);
     const readOnly = Boolean(isReadOnly());
@@ -1999,9 +1955,7 @@ export function createSessionMenuController({
     const busySending = Boolean(state.sending || activity?.busy);
     const busyStopping = Boolean(state.stopping || activity?.stopping);
     const selectedScheduledAt =
-      !state.selectedGoal && Number.isSafeInteger(state.selectedScheduledAt) && state.selectedScheduledAt > 0
-        ? state.selectedScheduledAt
-        : null;
+      !state.selectedGoal && Number.isSafeInteger(state.selectedScheduledAt) && state.selectedScheduledAt > 0 ? state.selectedScheduledAt : null;
     const ownedElsewhere = Boolean(t && isThreadOwnedElsewhere(t));
     const compacting = !creating && Boolean(id && compactionLocked(id));
     const hasQueuedMessages = Array.isArray(t?.queuedMessages) && t.queuedMessages.length > 0;
@@ -2019,11 +1973,7 @@ export function createSessionMenuController({
       t && (capabilities.fixedThread === true || t.serviceSide === true || typeof t.ephemeral === "boolean") && t.ephemeral !== false,
     );
     const supportsQueue =
-      backend === "claude"
-        ? Boolean(claudeNativeQueue(t, backend))
-        : typeof t?.capabilities?.queue === "boolean"
-          ? t.capabilities.queue
-          : true;
+      backend === "claude" ? Boolean(claudeNativeQueue(t, backend)) : typeof t?.capabilities?.queue === "boolean" ? t.capabilities.queue : true;
     const rawGuardSnapshot = {
       thread: t,
       threadId: id || null,
@@ -2097,8 +2047,7 @@ export function createSessionMenuController({
         updateComposer();
         focusPromptEditor(prompt, { intent: "user-edit", selection, canTakeFocus });
       },
-      localFilesSupported:
-        composerLocalInputsSupported() && (capabilities.allowCreating ? true : session?.capabilities?.localFileInput === true),
+      localFilesSupported: composerLocalInputsSupported() && (capabilities.allowCreating ? true : session?.capabilities?.localFileInput === true),
       localFilesDisabled: deleting || !attachments.canAddLocalInputs() || session?.capabilities?.localFileInput !== true,
       onChooseLocalFiles: () => void attachments.chooseLocalInputs(),
       imagesDisabled: deleting || !attachments.canAddImages(),
@@ -2161,9 +2110,7 @@ export function createSessionMenuController({
       if (!noProjectCreating || backend !== "codex") return false;
       if (globalSkillsInvalidated || !catalogUsable({ loadedAt: globalSkillsLoadedAt })) return false;
       const globals = Array.isArray(globalSkillChoices) ? globalSkillChoices : [];
-      skills = globals.filter(
-        item => !String(item?.path || "").startsWith("claude-skill:") && !String(item?.path || "").startsWith("antigravity-skill:"),
-      );
+      skills = globals.filter(item => !String(item?.path || "").startsWith("claude-skill:") && !String(item?.path || "").startsWith("antigravity-skill:"));
     } else {
       if (!skillCatalogUsable(skillCtx.scope)) return false;
       if (skillCatalogPending(skillCtx.scope)) return false;

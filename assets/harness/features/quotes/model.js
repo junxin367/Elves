@@ -176,11 +176,7 @@ export function quoteShortLabel(quote) {
   if (!quote || typeof quote !== "object") return "引用内容";
   if (quote.path) {
     const base = quoteBaseName(quote.path);
-    const lines = quote.lineStart
-      ? quote.lineEnd && quote.lineEnd > quote.lineStart
-        ? `:L${quote.lineStart}-L${quote.lineEnd}`
-        : `:L${quote.lineStart}`
-      : "";
+    const lines = quote.lineStart ? (quote.lineEnd && quote.lineEnd > quote.lineStart ? `:L${quote.lineStart}-L${quote.lineEnd}` : `:L${quote.lineStart}`) : "";
     if (quote.kind === "workspaceFile") return base;
     if (quote.kind === "diff") return `± ${base}${lines}`;
     if (quote.kind === "file") return `${base}${lines}`;
@@ -198,10 +194,7 @@ export function quotePreviewText(quote) {
   return sanitizeSingleLine(quote.text || "", MAX_QUOTE_PREVIEW_CHARS);
 }
 
-export function normalizeQuoteInput(
-  raw,
-  { generateId = () => `q-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}` } = {},
-) {
+export function normalizeQuoteInput(raw, { generateId = () => `q-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}` } = {}) {
   if (!raw || typeof raw !== "object") return null;
   let kind = VALID_KINDS.has(raw.kind) ? raw.kind : "message";
   const path = raw.path ? normalizeWorkspaceRelativePath(raw.path) : "";
@@ -230,13 +223,9 @@ export function normalizeQuoteInput(
   const fileKind = raw.fileKind === "folder" || raw.fileKind === "file" ? raw.fileKind : undefined;
   const id = typeof raw.id === "string" && raw.id.trim() && raw.id.length <= 120 ? raw.id.trim() : generateId();
   const sourceMessageId =
-    typeof raw.sourceMessageId === "string" && raw.sourceMessageId.trim() && raw.sourceMessageId.length <= 160
-      ? raw.sourceMessageId.trim()
-      : undefined;
+    typeof raw.sourceMessageId === "string" && raw.sourceMessageId.trim() && raw.sourceMessageId.length <= 160 ? raw.sourceMessageId.trim() : undefined;
   const sourceThreadId =
-    typeof raw.sourceThreadId === "string" && raw.sourceThreadId.trim() && raw.sourceThreadId.length <= 160
-      ? raw.sourceThreadId.trim()
-      : undefined;
+    typeof raw.sourceThreadId === "string" && raw.sourceThreadId.trim() && raw.sourceThreadId.length <= 160 ? raw.sourceThreadId.trim() : undefined;
   const sourceProjectId =
     typeof raw.sourceProjectId === "string" &&
     raw.sourceProjectId.trim() &&
@@ -458,8 +447,7 @@ export function reconcileInlineQuotesForPlainEdit(newText, origText, origInlineQ
         const nextCtx = origChars.slice(origEnd, Math.min(origChars.length, origEnd + 4)).join("");
         const ctxHits = hits.filter(pos => {
           const leftOk = !prevCtx || nextChars.slice(Math.max(0, pos - prevCtx.length), pos).join("") === prevCtx;
-          const rightOk =
-            !nextCtx || nextChars.slice(pos + tokenChars.length, pos + tokenChars.length + nextCtx.length).join("") === nextCtx;
+          const rightOk = !nextCtx || nextChars.slice(pos + tokenChars.length, pos + tokenChars.length + nextCtx.length).join("") === nextCtx;
           return leftOk && rightOk;
         });
         if (ctxHits.length === 1) matchedStart = ctxHits[0];
@@ -583,11 +571,7 @@ function formatBlockquote(text, tag = "") {
 
 function formatPathHeader(quote, isDiff) {
   const path = quote.path || "";
-  const lines = quote.lineStart
-    ? quote.lineEnd && quote.lineEnd > quote.lineStart
-      ? `:L${quote.lineStart}-L${quote.lineEnd}`
-      : `:L${quote.lineStart}`
-    : "";
+  const lines = quote.lineStart ? (quote.lineEnd && quote.lineEnd > quote.lineStart ? `:L${quote.lineStart}-L${quote.lineEnd}` : `:L${quote.lineStart}`) : "";
   if (isDiff) {
     return quote.section ? `\`${path}${lines} (Diff · ${quote.section})\`` : `\`${path}${lines} (Diff)\``;
   }
@@ -722,17 +706,13 @@ export function extractEditableQuotesFromItem(item, rawItemText = "") {
   if (!refs.length) return [];
   const body = normalizeQuoteNewlines(stripTrailingInputFiles(rawItemText)).trim();
   const hasTopRefs = refs.some(ref => ref && typeof ref === "object" && ref.placement !== "inline");
-  const promptSource =
-    typeof item?.quotePromptText === "string" ? normalizeQuoteNewlines(item.quotePromptText).trim() : !hasTopRefs ? body : "";
+  const promptSource = typeof item?.quotePromptText === "string" ? normalizeQuoteNewlines(item.quotePromptText).trim() : !hasTopRefs ? body : "";
   const promptChars = promptSource ? [...promptSource] : [];
   let lines = body ? body.split("\n") : [];
   // 兼容 Claude 裸技能落盘重读时的单空格规整（`/fai-ops\n\n> [AI] ...` -> `/fai-ops > [AI] ...`），
   // 当 lineRange 超出当前行数且正文以 `/<skill> ` 开头时还原双换行再按行号无损切片。
   const maxEnd = refs.reduce(
-    (max, ref) =>
-      ref?.placement !== "inline" && Array.isArray(ref?.lineRange) && Number.isInteger(ref.lineRange[1])
-        ? Math.max(max, ref.lineRange[1])
-        : max,
+    (max, ref) => (ref?.placement !== "inline" && Array.isArray(ref?.lineRange) && Number.isInteger(ref.lineRange[1]) ? Math.max(max, ref.lineRange[1]) : max),
     0,
   );
   if (maxEnd > lines.length && body.startsWith("/")) {

@@ -248,8 +248,7 @@ export function mountInstanceSettingsPage({
       loginWatchTimer = null;
     }
   };
-  const getLoginOp = (id = selected) =>
-    loginOpByInstance.get(id) || { phase: "idle", command: "", onboarding: false, attempts: 0, emailWatchExhausted: false };
+  const getLoginOp = (id = selected) => loginOpByInstance.get(id) || { phase: "idle", command: "", onboarding: false, attempts: 0, emailWatchExhausted: false };
   const setLoginOp = (id, next) => {
     if (!id) return;
     if (!next || (next.phase === "idle" && !next.emailWatchExhausted)) loginOpByInstance.delete(id);
@@ -456,18 +455,11 @@ export function mountInstanceSettingsPage({
 
   const head = element("div", "appearance-card instance-settings-target");
   const targetRow = element("div", "appearance-field");
-  const instances = selectControl(
-    `settings-${name}-instance`,
-    name === "general" ? "当前会话实例" : `${sections[name]}的会话实例`,
-    [],
-    "",
-    "",
-    option => [
-      option?.icon ? brand(option.icon) : icon("allSessions"),
-      element("span", "select-label", option?.label || "请选择会话实例"),
-      icon("chevron"),
-    ],
-  );
+  const instances = selectControl(`settings-${name}-instance`, name === "general" ? "当前会话实例" : `${sections[name]}的会话实例`, [], "", "", option => [
+    option?.icon ? brand(option.icon) : icon("allSessions"),
+    element("span", "select-label", option?.label || "请选择会话实例"),
+    icon("chevron"),
+  ]);
   // 无可选实例时允许空选以展示「请选择会话实例」，避免触发器回落选中已禁用的未安装槽位。
   instances.selectAllowEmpty = true;
   targetRow.append(element("span", "", "会话实例"), instances);
@@ -523,12 +515,7 @@ export function mountInstanceSettingsPage({
 
   // 用户要求所有会话实例统一提供「显示模型」且改用多选菜单，避免长开关列表占用页面；
   // 持久复用同一触发器并在连续勾选保存期间保持弹层不关闭，保留搜索词、焦点与滚动位置。
-  const visibilityTrigger = button(
-    "",
-    "显示模型",
-    () => togglePopup(visibilityTrigger),
-    "select-trigger instance-model-visibility-trigger",
-  );
+  const visibilityTrigger = button("", "显示模型", () => togglePopup(visibilityTrigger), "select-trigger instance-model-visibility-trigger");
   visibilityTrigger.id = `settings-${name}-hiddenModelIds`;
   visibilityTrigger.setAttribute("aria-haspopup", "menu");
   visibilityTrigger.setAttribute("aria-expanded", "false");
@@ -660,9 +647,7 @@ export function mountInstanceSettingsPage({
       // 仅提供「打开终端完成登录与引导」与「取消」（不提供跳过引导的入口），用户确认后再拉起纯 agy 并开启自动刷新轮询。
       if (!confirmOnboarding && result.onboardingRequired === true) {
         const instanceLabel =
-          typeof result.instanceLabel === "string" && result.instanceLabel.trim()
-            ? result.instanceLabel.trim()
-            : currentInstance()?.label || id;
+          typeof result.instanceLabel === "string" && result.instanceLabel.trim() ? result.instanceLabel.trim() : currentInstance()?.label || id;
         const manualCommand = typeof result.command === "string" ? result.command.trim() : "";
         if (!alive() || selected !== id) {
           setLoginOp(id, { phase: "idle" });
@@ -675,13 +660,7 @@ export function mountInstanceSettingsPage({
           `当前 Antigravity 实例（${instanceLabel}）尚未完成 CLI 首次引导，直接跳过引导会导致后续编辑消息等功能受阻。`,
           "点击下方按钮将在终端启动 agy，请按界面提示依次完成登录与首次引导；完成后输入 /exit 或关闭窗口，Elves 将自动刷新登录状态。",
         ].join("\n");
-        const confirmed = await confirmAction(
-          "需要先完成 Antigravity 首次引导",
-          dialogMessage,
-          "打开终端完成登录与引导",
-          false,
-          "agy-onboarding-confirmation",
-        );
+        const confirmed = await confirmAction("需要先完成 Antigravity 首次引导", dialogMessage, "打开终端完成登录与引导", false, "agy-onboarding-confirmation");
         if (getLoginOp(id).phase === "confirming") {
           setLoginOp(id, { phase: "idle" });
         }
@@ -723,12 +702,7 @@ export function mountInstanceSettingsPage({
       });
       if (!alive() || selected !== id) return;
       notice(
-        result.message ||
-          (isOnboardingLaunch
-            ? "已在终端启动 agy，请依次完成登录与首次引导。"
-            : command
-              ? `已在终端启动 ${command}`
-              : "已在终端打开登录流程"),
+        result.message || (isOnboardingLaunch ? "已在终端启动 agy，请依次完成登录与首次引导。" : command ? `已在终端启动 ${command}` : "已在终端打开登录流程"),
       );
       renderIdentity();
       sync();
@@ -759,12 +733,7 @@ export function mountInstanceSettingsPage({
       detecting
     )
       return;
-    if (
-      record.backend !== "antigravity" ||
-      record.connection?.canLogout !== true ||
-      session?.capabilities?.desktopInstanceApiSettings !== true
-    )
-      return;
+    if (record.backend !== "antigravity" || record.connection?.canLogout !== true || session?.capabilities?.desktopInstanceApiSettings !== true) return;
     const runtimeOp = getRuntimeOp(id);
     if (runtimeOp.phase === "checking" || runtimeOp.phase === "upgrading" || runtimeOp.phase === "installing") return;
     closePopup();
@@ -917,8 +886,7 @@ export function mountInstanceSettingsPage({
       return;
     }
     const appendAntigravityLogoutButton = () => {
-      if (record.backend !== "antigravity" || connection.canLogout !== true || session?.capabilities?.desktopInstanceApiSettings !== true)
-        return;
+      if (record.backend !== "antigravity" || connection.canLogout !== true || session?.capabilities?.desktopInstanceApiSettings !== true) return;
       const op = getLoginOp(selected);
       const isLoggingOut = op.phase === "logging_out";
       const isConfirmingLogout = op.phase === "confirming_logout";
@@ -952,15 +920,8 @@ export function mountInstanceSettingsPage({
       const loginOpNow = getLoginOp(selected);
       const isLoggingOut = loginOpNow.phase === "logging_out";
       const waitingEmail =
-        !isLoggingOut &&
-        !email &&
-        record.backend === "antigravity" &&
-        loginOpNow.phase === "hydrating_email" &&
-        !loginOpNow.emailWatchExhausted;
-      setIdentityHint(
-        isLoggingOut ? "正在退出账号…" : waitingEmail ? "正在读取账号邮箱…" : "",
-        isLoggingOut || waitingEmail ? "is-info" : "",
-      );
+        !isLoggingOut && !email && record.backend === "antigravity" && loginOpNow.phase === "hydrating_email" && !loginOpNow.emailWatchExhausted;
+      setIdentityHint(isLoggingOut ? "正在退出账号…" : waitingEmail ? "正在读取账号邮箱…" : "", isLoggingOut || waitingEmail ? "is-info" : "");
       identityRow.classList?.remove?.("is-unconfigured");
       if (email) {
         const emailNode = element("span", "instance-identity-email", emailRevealed ? email : maskAccountEmail(email));
@@ -1032,9 +993,7 @@ export function mountInstanceSettingsPage({
           "",
           isLaunching ? "正在打开终端登录" : `${loginLabel}（在终端打开）`,
           null,
-          isLaunching
-            ? "instance-conn-btn instance-login-entry-btn is-busy"
-            : "instance-conn-btn instance-conn-btn--primary instance-login-entry-btn",
+          isLaunching ? "instance-conn-btn instance-login-entry-btn is-busy" : "instance-conn-btn instance-conn-btn--primary instance-login-entry-btn",
         );
         loginButton.id = `settings-${name}-login-entry`;
         if (isLaunching) {
@@ -1077,12 +1036,7 @@ export function mountInstanceSettingsPage({
     } else {
       clearRemoteUpdatingTimer();
     }
-    if (
-      needsLoginWatch(getLoginOp(selected), record) &&
-      alive() &&
-      name === "general" &&
-      !page.closest?.(".appearance-settings-page")?.hidden
-    ) {
+    if (needsLoginWatch(getLoginOp(selected), record) && alive() && name === "general" && !page.closest?.(".appearance-settings-page")?.hidden) {
       scheduleLoginWatch();
     } else {
       clearLoginWatchTimer();
@@ -1112,22 +1066,13 @@ export function mountInstanceSettingsPage({
     // 显示开关来自服务端共享偏好，不等待原生配置读取；未安装实例禁用显示开关并提示先安装。
     // 统一经 setSwitchState 同步 checked / indeterminate / disabled 与 role / aria-checked。
     if (displayCopyHint) {
-      displayCopyHint.textContent = isUninstalled
-        ? "尚未安装，请先在下方「版本与升级」安装后开启。"
-        : "所有客户端共用，不影响运行中的任务。";
+      displayCopyHint.textContent = isUninstalled ? "尚未安装，请先在下方「版本与升级」安装后开启。" : "所有客户端共用，不影响运行中的任务。";
     }
     setSwitchState(display, {
       checked: !isUninstalled && sessionInstanceEnabled(selected),
       indeterminate: !currentInstance(),
       disabled:
-        !alive() ||
-        detecting ||
-        saving ||
-        resettingMemories ||
-        !currentInstance() ||
-        isUninstalled ||
-        !getConnected() ||
-        !sharedSettingsWritable(session),
+        !alive() || detecting || saving || resettingMemories || !currentInstance() || isUninstalled || !getConnected() || !sharedSettingsWritable(session),
     });
     // 用户要求：已有零跳动骨架、持久化缓存静默更新或锁宽重读按钮时，底栏不再重复显示“正在读取实例设置…”文案；
     // 仅保留明确的业务状态反馈（保存、删除记忆、只读提示与错误说明）。
@@ -1222,10 +1167,7 @@ export function mountInstanceSettingsPage({
                     : `配置值：${configured}`;
       // 用户要求只读描述项（如「不支持」）与同位置 Select / Button 行保持完全等高，切换实例不发生高度跳动；
       // 通过 .instance-setting-readonly-value 对齐 36px 控件高度与 --control-font-size-md（联动 style.css 中 .appearance-card .appearance-field 最小行高）。
-      row.append(
-        fieldCopy(option.label, option.readOnlyReason || option.description),
-        element("span", "muted instance-setting-readonly-value", text),
-      );
+      row.append(fieldCopy(option.label, option.readOnlyReason || option.description), element("span", "muted instance-setting-readonly-value", text));
       card.append(row);
       return;
     }
@@ -1256,12 +1198,7 @@ export function mountInstanceSettingsPage({
         };
         controls.add(toggle);
       }
-      const modeTrigger = button(
-        "",
-        `${option.label}使用策略`,
-        () => togglePopup(modeTrigger),
-        "select-trigger instance-setting-mode-trigger",
-      );
+      const modeTrigger = button("", `${option.label}使用策略`, () => togglePopup(modeTrigger), "select-trigger instance-setting-mode-trigger");
       modeTrigger.id = `settings-${name}-${modeKey}`;
       modeTrigger.settingsUnsupported = !enabled;
       modeTrigger.setAttribute("aria-haspopup", "menu");
@@ -1468,9 +1405,7 @@ export function mountInstanceSettingsPage({
     controls.add(deleteButton);
     deleteRow.append(fieldCopy("删除 Codex 记忆", "删除本机上的全部 Codex 记忆。"), deleteButton);
     card.append(deleteRow);
-    content.append(
-      element("p", "appearance-hint", "开关写入所选实例的 config.toml；删除通过独立 Codex CLI app-server memory/reset 清空本地记忆。"),
-    );
+    content.append(element("p", "appearance-hint", "开关写入所选实例的 config.toml；删除通过独立 Codex CLI app-server memory/reset 清空本地记忆。"));
   }
 
   function renderAdvancedOptions() {
@@ -1487,9 +1422,7 @@ export function mountInstanceSettingsPage({
           card,
           "persistentSideThreads",
           "持久侧边会话",
-          sideUnsupported
-            ? "当前 Antigravity CLI 版本不支持侧边会话，升级 agy CLI 后可开启。"
-            : "仅影响新建侧边，关闭标签或重启后保留历史。",
+          sideUnsupported ? "当前 Antigravity CLI 版本不支持侧边会话，升级 agy CLI 后可开启。" : "仅影响新建侧边，关闭标签或重启后保留历史。",
           values.persistentSideThreads === true,
           typeof values.persistentSideThreads !== "boolean" || sideUnsupported,
         );
@@ -1549,9 +1482,7 @@ export function mountInstanceSettingsPage({
     visibilityTrigger.setAttribute("aria-description", `当前状态：${summary}`);
     visibilityTrigger.title = `显示模型：${summary}`;
     visibilityTrigger.replaceChildren(element("span", "select-label", summary), icon("chevron"));
-    visibilityTrigger.popupEmptyText = owner.capabilityError
-      ? `未能返回模型列表（${owner.capabilityError}）`
-      : "尚未取得当前实例的完整模型目录";
+    visibilityTrigger.popupEmptyText = owner.capabilityError ? `未能返回模型列表（${owner.capabilityError}）` : "尚未取得当前实例的完整模型目录";
     // 无目录且无已隐藏项时禁用触发器并在下方说明原因；存在历史隐藏项时仍允许打开菜单执行“全部显示”。
     visibilityTrigger.settingsUnsupported = !models.length && !hidden.length;
     const applyHidden = next => {
@@ -1780,8 +1711,7 @@ export function mountInstanceSettingsPage({
         });
         if (alive() && selected === id) notice(failMsg, true);
       } else {
-        const okMsg =
-          upgrade?.message || (checked.runtime?.version ? `当前版本 ${formatVersionText(checked.runtime.version)}。` : "升级已完成。");
+        const okMsg = upgrade?.message || (checked.runtime?.version ? `当前版本 ${formatVersionText(checked.runtime.version)}。` : "升级已完成。");
         setRuntimeOp(id, { phase: "success", message: okMsg, output: "", failedAction: "" });
         if (alive() && selected === id) notice(okMsg);
         if (upgrade?.upgraded) {
@@ -1859,8 +1789,7 @@ export function mountInstanceSettingsPage({
           });
           if (alive() && selected === id) notice(failMsg, true);
         } else {
-          const okMsg =
-            install?.message || (checked.runtime?.version ? `已安装 ${formatVersionText(checked.runtime.version)}。` : "安装已完成。");
+          const okMsg = install?.message || (checked.runtime?.version ? `已安装 ${formatVersionText(checked.runtime.version)}。` : "安装已完成。");
           setRuntimeOp(id, { phase: "success", message: okMsg, output: "", failedAction: "" });
           if (alive() && selected === id) notice(okMsg);
         }
@@ -1919,17 +1848,9 @@ export function mountInstanceSettingsPage({
     const isExternal = !isUninstalled && runtime.updateStrategy === "external";
     const isMissing = !isUninstalled && (!runtime.path || runtime.updateStrategy === "unsupported");
     const isBlocked = !isUninstalled && !isExternal && !isMissing && Boolean(runtime.blockedReason);
-    const hasUpdate =
-      !isUninstalled &&
-      !isExternal &&
-      !isMissing &&
-      !isBlocked &&
-      !isReadOnly &&
-      runtime.hasUpdate === true &&
-      Boolean(runtime.latestVersion);
+    const hasUpdate = !isUninstalled && !isExternal && !isMissing && !isBlocked && !isReadOnly && runtime.hasUpdate === true && Boolean(runtime.latestVersion);
     const hasMatchingRetryError =
-      op.phase === "error" &&
-      (isUninstalled ? op.failedAction === "install" : op.failedAction === "check" || op.failedAction === "upgrade");
+      op.phase === "error" && (isUninstalled ? op.failedAction === "install" : op.failedAction === "check" || op.failedAction === "upgrade");
 
     const card = section(content, "版本与升级");
     card.classList.add("instance-runtime-card");
@@ -1968,12 +1889,7 @@ export function mountInstanceSettingsPage({
         const failTitle = op.failedAction === "install" ? "安装失败" : "升级失败";
         const detailBtn = button("查看详情", `查看${failTitle}详细输出`, null, "text-button instance-version-inline-link");
         detailBtn.onclick = () =>
-          openUpgradeLogDialog(
-            `${currentInstance()?.label || "实例"} ${failTitle}`,
-            op.message || `${failTitle}，请查看下方命令输出`,
-            op.output,
-            detailBtn,
-          );
+          openUpgradeLogDialog(`${currentInstance()?.label || "实例"} ${failTitle}`, op.message || `${failTitle}，请查看下方命令输出`, op.output, detailBtn);
         sub.append(detailBtn);
       }
     } else if (isUninstalled) {
@@ -2019,12 +1935,7 @@ export function mountInstanceSettingsPage({
 
     if (isChecking || isUpgrading || isInstalling) {
       const busyText = isChecking ? "检查中…" : isInstalling ? "安装中…" : "升级中…";
-      const busyTag = button(
-        "",
-        isChecking ? "正在检查更新" : isInstalling ? "正在安装" : "正在升级",
-        null,
-        "instance-version-tag instance-version-tag--busy",
-      );
+      const busyTag = button("", isChecking ? "正在检查更新" : isInstalling ? "正在安装" : "正在升级", null, "instance-version-tag instance-version-tag--busy");
       busyTag.id = `settings-${name}-version-action`;
       busyTag.disabled = true;
       busyTag.setAttribute("aria-busy", "true");
@@ -2246,12 +2157,7 @@ export function mountInstanceSettingsPage({
         const query = inventoryQuery.trim().toLocaleLowerCase();
         const filtered = rows.filter(
           value =>
-            !query ||
-            [value.name, value.id, value.path, value.transport, value.description]
-              .filter(Boolean)
-              .join(" ")
-              .toLocaleLowerCase()
-              .includes(query),
+            !query || [value.name, value.id, value.path, value.transport, value.description].filter(Boolean).join(" ").toLocaleLowerCase().includes(query),
         );
         if (!filtered.length) {
           const emptyKind = rows.length ? "no-results" : inventory.error ? "error" : "empty";
@@ -2335,11 +2241,7 @@ export function mountInstanceSettingsPage({
         const expected = { revision: record.revision, preferenceRevision: record.preferenceRevision };
         const getBlock = () => {
           if (!promptReadable() || selected !== ownerId || recordIdentity !== identity) return "实例、服务或授权已变化，请重新打开设置。";
-          if (
-            record.revision !== expected.revision ||
-            record.preferenceRevision !== expected.preferenceRevision ||
-            record.settings[option.id] !== value
-          )
+          if (record.revision !== expected.revision || record.preferenceRevision !== expected.preferenceRevision || record.settings[option.id] !== value)
             return "实例设置已更新，请关闭后重新打开核对。";
           return writable() ? "" : "当前无法修改，请核对连接和写入权限，必要时重新读取。";
         };
@@ -2374,8 +2276,7 @@ export function mountInstanceSettingsPage({
     const allRows = record.extraSettings || [];
     if (!allRows.length) return;
     const rows = allRows.filter(option => (onlyGroup ? option.group === onlyGroup : true) && !excludeGroups.includes(option.group));
-    if (showCapabilityError && record.capabilityError)
-      content.append(element("p", "appearance-hint", `部分原生设置能力核对失败：${record.capabilityError}`));
+    if (showCapabilityError && record.capabilityError) content.append(element("p", "appearance-hint", `部分原生设置能力核对失败：${record.capabilityError}`));
     if (!rows.length) return;
     const groups = new Map();
     for (const option of rows) {
@@ -2532,12 +2433,7 @@ export function mountInstanceSettingsPage({
     }
     if (result.websocket != null) {
       const ws = result.websocket;
-      if (
-        typeof ws !== "object" ||
-        !["custom", "official"].includes(ws.state) ||
-        typeof ws.enabled !== "boolean" ||
-        typeof ws.canToggle !== "boolean"
-      )
+      if (typeof ws !== "object" || !["custom", "official"].includes(ws.state) || typeof ws.enabled !== "boolean" || typeof ws.canToggle !== "boolean")
         throw new Error("实例 WebSocket 状态返回格式无效，请重新读取。");
     }
     if (result.runtime != null) {
@@ -2671,8 +2567,7 @@ export function mountInstanceSettingsPage({
             (row.defaultEnabled != null && typeof row.defaultEnabled !== "boolean"),
         ) ||
         (name === "hooks" &&
-          (!Object.hasOwn(result.inventory, "enabled") ||
-            (result.inventory.enabled !== null && typeof result.inventory.enabled !== "boolean"))))
+          (!Object.hasOwn(result.inventory, "enabled") || (result.inventory.enabled !== null && typeof result.inventory.enabled !== "boolean"))))
     ) {
       throw new Error("实例扩展列表字段不完整，请重新读取。");
     }
@@ -2940,10 +2835,7 @@ export function mountInstanceSettingsPage({
         needsRead = true;
         externalRefresh = true;
       }
-      if (
-        name === "general" &&
-        ["ultraReasoningEnabled", "defaultServiceTier", "hiddenModelIds"].some(key => Object.hasOwn(settings, key))
-      ) {
+      if (name === "general" && ["ultraReasoningEnabled", "defaultServiceTier", "hiddenModelIds"].some(key => Object.hasOwn(settings, key))) {
         if (id === activeInstanceId() && record.backend === "codex" && record.settings.ultraReasoningEnabled === false) {
           // 关闭 Ultra 后清理所有已挂载面板（主会话与侧边会话）尚未提交的 Ultra 选择，避免下一次发送继续携带禁用等级；已有原生会话深度保持原值。
           if (readMainComposerState().selectedEffort === "ultra") setSelectedEffort("");
@@ -2966,14 +2858,7 @@ export function mountInstanceSettingsPage({
         // 用户修改原生 Skill 后及时撤销旧补全缓存；只为当前实例主动重读，不借用其他会话的环境探测。
         void refreshSkillCatalog({ reload: id === activeInstanceId() }).catch(() => {});
       }
-      if (
-        isHiddenOnly &&
-        queuedHidden !== null &&
-        alive() &&
-        selected === id &&
-        !needsRead &&
-        identity === instanceSettingsIdentity(id, name)
-      ) {
+      if (isHiddenOnly && queuedHidden !== null && alive() && selected === id && !needsRead && identity === instanceSettingsIdentity(id, name)) {
         const followUp = queuedHidden;
         queuedHidden = null;
         if (JSON.stringify(followUp) !== JSON.stringify(record.settings.hiddenModelIds)) {
@@ -2994,9 +2879,7 @@ export function mountInstanceSettingsPage({
               : settings.disableAutoUpdate
                 ? "已禁用自动升级，不影响手动升级。"
                 : "已恢复自动升级，新会话生效。"
-            : Object.hasOwn(settings, "compactionModelEnabled") ||
-                Object.hasOwn(settings, "compactionModel") ||
-                Object.hasOwn(settings, "compactionModelMode")
+            : Object.hasOwn(settings, "compactionModelEnabled") || Object.hasOwn(settings, "compactionModel") || Object.hasOwn(settings, "compactionModelMode")
               ? "已保存，下次手动压缩时生效。"
               : "已保存，新会话或重新加载后生效。";
       return "";
@@ -3028,9 +2911,7 @@ export function mountInstanceSettingsPage({
     }
   }
   function pickFallbackInstance(choices) {
-    const firstInstalled = choices.find(
-      option => !option.disabled && availableSessionInstances().find(item => item.id === option.value)?.installed !== false,
-    );
+    const firstInstalled = choices.find(option => !option.disabled && availableSessionInstances().find(item => item.id === option.value)?.installed !== false);
     return firstInstalled?.value || choices.find(option => !option.disabled)?.value || "";
   }
   async function syncEnvironmentsQuiet(syncSeq) {
@@ -3228,12 +3109,7 @@ export function mountInstanceSettingsPage({
   const unsubscribe = subscribeSharedSettings(change => {
     if (!alive()) return;
     sync();
-    if (
-      change.instance &&
-      (!change.instanceId || change.instanceId === selected) &&
-      !page.closest?.(".appearance-settings-page")?.hidden &&
-      !apiSettingsView
-    ) {
+    if (change.instance && (!change.instanceId || change.instanceId === selected) && !page.closest?.(".appearance-settings-page")?.hidden && !apiSettingsView) {
       const op = getRuntimeOp(selected);
       const opBusy = op.phase === "checking" || op.phase === "upgrading" || op.phase === "installing";
       if (saving || resettingMemories || detecting || loading || opBusy || isLoginBusy()) externalRefresh = true;

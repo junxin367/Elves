@@ -27,11 +27,9 @@ export function setSessionTypes(value) {
 function sidebarSummaryForId(id) {
   if (!id || !getSidebar()) return null;
   return (
-    [
-      ...(getSidebar().recent || []),
-      ...(getSidebar().pinnedThreads || []),
-      ...(getSidebar().projects || []).flatMap(project => project.threads || []),
-    ].find(item => item.id === id) || null
+    [...(getSidebar().recent || []), ...(getSidebar().pinnedThreads || []), ...(getSidebar().projects || []).flatMap(project => project.threads || [])].find(
+      item => item.id === id,
+    ) || null
   );
 }
 export function availableSessionInstances() {
@@ -110,11 +108,8 @@ export function conversationInstanceId(value) {
 export function activeInstanceId() {
   const current = readMainSessionState().thread?.id === readMainSessionState().selectedId ? readMainSessionState().thread : null;
   const cached = currentThreadDisplay();
-  const display =
-    current || (cached?.id === readMainSessionState().selectedId ? cached : null) || sidebarSummaryForId(readMainSessionState().selectedId);
-  return readMainSessionState().creating
-    ? creationInstanceId
-    : conversationInstanceId(display || { id: readMainSessionState().selectedId });
+  const display = current || (cached?.id === readMainSessionState().selectedId ? cached : null) || sidebarSummaryForId(readMainSessionState().selectedId);
+  return readMainSessionState().creating ? creationInstanceId : conversationInstanceId(display || { id: readMainSessionState().selectedId });
 }
 export function threadInstanceConfirmed(id, backend, paneThread = null) {
   if (!id || !["claude", "antigravity"].includes(backend)) return true;
@@ -125,9 +120,7 @@ export function threadInstanceConfirmed(id, backend, paneThread = null) {
   const summary = sidebarSummaryForId(id);
   if (summary?.instanceId || summary?.wslDistribution) return true;
   // 多实例下若尚未拿到会话实例元数据，禁止猜默认实例发起目录请求，等待 /api/read/thread 返回真实归属后再探测。
-  const enabledCount = availableSessionInstances().filter(
-    instance => instance.backend === backend && sessionInstanceEnabled(instance.id),
-  ).length;
+  const enabledCount = availableSessionInstances().filter(instance => instance.backend === backend && sessionInstanceEnabled(instance.id)).length;
   return enabledCount <= 1;
 }
 export function sessionInstanceEnabled(id, preferences = appearance) {
@@ -186,8 +179,7 @@ export function newChatBackendOptions() {
 }
 export function threadLocation(value) {
   // 用户要求顶部路径前仅显示非本机实例的实际环境名（如发行版名），不拼接类型、“本机”或“WSL”标签。
-  const distribution =
-    value?.wslDistribution || availableSessionInstances().find(instance => instance.id === value?.instanceId)?.distribution;
+  const distribution = value?.wslDistribution || availableSessionInstances().find(instance => instance.id === value?.instanceId)?.distribution;
   return [distribution, value?.cwd].filter(Boolean).join(" · ");
 }
 export function creationLocationText(instanceId = creationInstanceId) {
@@ -197,10 +189,7 @@ export function creationLocationText(instanceId = creationInstanceId) {
   const id = typeof instanceId === "string" ? instanceId : "";
   const instance = id ? availableSessionInstances().find(item => item.id === id) : null;
   const distribution = typeof instance?.distribution === "string" ? instance.distribution.trim() : "";
-  const isWsl =
-    Boolean(distribution) ||
-    (typeof instance?.environmentId === "string" && instance.environmentId.startsWith("wsl:")) ||
-    id.includes(":wsl:");
+  const isWsl = Boolean(distribution) || (typeof instance?.environmentId === "string" && instance.environmentId.startsWith("wsl:")) || id.includes(":wsl:");
   if (!isWsl) return "在本机创建会话";
   return distribution ? `在 WSL（${distribution}）创建会话` : "在 WSL 创建会话";
 }

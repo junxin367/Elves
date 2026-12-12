@@ -45,17 +45,13 @@ export function currentEffort() {
       return remembered.reasoningEffort;
     if (isClaude() || isAntigravity()) {
       // 未记住有效选择时回退到引擎原生目录报告的默认思考深度（须受当前模型支持）。
-      if (
-        modelDefaults.reasoningEffort &&
-        (catalog?.supportedReasoningEfforts || []).some(effort => effort.reasoningEffort === modelDefaults.reasoningEffort)
-      )
+      if (modelDefaults.reasoningEffort && (catalog?.supportedReasoningEfforts || []).some(effort => effort.reasoningEffort === modelDefaults.reasoningEffort))
         return modelDefaults.reasoningEffort;
       if (remembered.reasoningEffort && modelIdentityMatches(model, remembered.model)) return defaultModelEffort(catalog);
     } else {
       const defaults = codexCreationDefaults();
       if (defaults && modelIdentityMatches(model, defaults.model)) return defaults.reasoningEffort || defaultModelEffort(catalog);
-      if (session?.capabilities?.codexSessionDefaults === true)
-        return defaults || rememberedNewChatModel() ? defaultModelEffort(catalog) : "";
+      if (session?.capabilities?.codexSessionDefaults === true) return defaults || rememberedNewChatModel() ? defaultModelEffort(catalog) : "";
     }
   }
   return modelIdentityMatches(model, modelDefaults.model)

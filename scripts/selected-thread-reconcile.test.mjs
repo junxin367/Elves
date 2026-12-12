@@ -136,11 +136,7 @@ test("占用与内容同时变化只触发一次，原因为占用", () => {
   const { evaluate } = fixture();
   evaluate();
   assert.deepEqual(evaluate({ row: { externalWriter: true, updatedAt: 200 } }), { reload: true, reason: "ownership" });
-  assert.equal(
-    evaluate({ row: { externalWriter: true, updatedAt: 200 }, thread: { externalWriter: true } }).reload,
-    false,
-    "内容基线已随同一次重读吸收",
-  );
+  assert.equal(evaluate({ row: { externalWriter: true, updatedAt: 200 }, thread: { externalWriter: true } }).reload, false, "内容基线已随同一次重读吸收");
 });
 
 test("详情尚未加载或身份不一致时不判断，换会话重新记录基线", () => {

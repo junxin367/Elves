@@ -50,9 +50,7 @@ export function mergeIncompleteSidebar(previous, current) {
   if (current.complete !== false || current.nativeBridge !== "harness" || previous?.nativeBridge !== "harness") return current;
   // 服务首批目录不完整时继续展示同一后端的已知会话；新数据优先，
   // 完整目录返回后整体核对，不能把部分结果当作删除证据；置顶目录独立判断完整性。
-  const freshIds = new Set(
-    [...current.recent, ...current.pinnedThreads, ...current.projects.flatMap(project => project.threads)].map(item => item.id),
-  );
+  const freshIds = new Set([...current.recent, ...current.pinnedThreads, ...current.projects.flatMap(project => project.threads)].map(item => item.id));
   const oldProjects = new Map(previous.projects.map(project => [project.id, project]));
   const projectIds = new Set(current.projects.map(project => project.id));
   // 用户要求服务模式与桌面置顶一致：原生置顶已完整时立即接受取消，不能被未完成的最近分页补回。
@@ -62,9 +60,7 @@ export function mergeIncompleteSidebar(previous, current) {
     [...fresh, ...old.filter(item => !freshIds.has(item.id) && !claudeThreadId(item.id) && !antigravityThreadId(item.id))]
       .map(item => (item.projectId && !projectIds.has(item.projectId) ? { ...item, projectId: null } : item))
       .map(item => (completePins ? { ...item, pinned: pinnedIds.has(item.id) } : item));
-  const oldRecent = completePins
-    ? [...new Map([...previous.pinnedThreads, ...previous.recent].map(item => [item.id, item])).values()]
-    : previous.recent;
+  const oldRecent = completePins ? [...new Map([...previous.pinnedThreads, ...previous.recent].map(item => [item.id, item])).values()] : previous.recent;
   return {
     ...current,
     recent: mergeRows(oldRecent, current.recent),
@@ -206,28 +202,13 @@ function extractOutcomeHttpCodeInner(error, depth = 0) {
         ["error.status", error.error?.status],
         ["error.code", error.error?.code],
         ["codexErrorInfo.httpConnectionFailed.httpStatusCode", error.codexErrorInfo?.httpConnectionFailed?.httpStatusCode],
-        [
-          "codexErrorInfo.responseStreamConnectionFailed.httpStatusCode",
-          error.codexErrorInfo?.responseStreamConnectionFailed?.httpStatusCode,
-        ],
+        ["codexErrorInfo.responseStreamConnectionFailed.httpStatusCode", error.codexErrorInfo?.responseStreamConnectionFailed?.httpStatusCode],
         ["codexErrorInfo.responseStreamDisconnected.httpStatusCode", error.codexErrorInfo?.responseStreamDisconnected?.httpStatusCode],
-        [
-          "codexErrorInfo.responseTooManyFailedAttempts.httpStatusCode",
-          error.codexErrorInfo?.responseTooManyFailedAttempts?.httpStatusCode,
-        ],
+        ["codexErrorInfo.responseTooManyFailedAttempts.httpStatusCode", error.codexErrorInfo?.responseTooManyFailedAttempts?.httpStatusCode],
         ["codex_error_info.http_connection_failed.http_status_code", error.codex_error_info?.http_connection_failed?.http_status_code],
-        [
-          "codex_error_info.response_stream_connection_failed.http_status_code",
-          error.codex_error_info?.response_stream_connection_failed?.http_status_code,
-        ],
-        [
-          "codex_error_info.response_stream_disconnected.http_status_code",
-          error.codex_error_info?.response_stream_disconnected?.http_status_code,
-        ],
-        [
-          "codex_error_info.response_too_many_failed_attempts.http_status_code",
-          error.codex_error_info?.response_too_many_failed_attempts?.http_status_code,
-        ],
+        ["codex_error_info.response_stream_connection_failed.http_status_code", error.codex_error_info?.response_stream_connection_failed?.http_status_code],
+        ["codex_error_info.response_stream_disconnected.http_status_code", error.codex_error_info?.response_stream_disconnected?.http_status_code],
+        ["codex_error_info.response_too_many_failed_attempts.http_status_code", error.codex_error_info?.response_too_many_failed_attempts?.http_status_code],
         ["code", error.code],
       ];
   for (const [field, candidate] of candidates) {
@@ -330,13 +311,7 @@ export function normalizeTurnOutcome(turn) {
   // 与后端 service_history::latest_turn_outcome / is_rate_limit_error 保持 1:1 镜像：
   // 中断轮保持 interrupted，避免重启提示误挂红三角；限流识别采用统一规范词典与逐字段文本提取，
   // 排除计费/余额/鉴权错与本地兜底码，避免跨 JSON 字段误排及实时/刷新文案跳变。
-  const kind = interrupted
-    ? "interrupted"
-    : status === "failed"
-      ? hasError && isOutcomeRateLimitError(turn.error)
-        ? "rateLimit"
-        : "failed"
-      : "completed";
+  const kind = interrupted ? "interrupted" : status === "failed" ? (hasError && isOutcomeRateLimitError(turn.error) ? "rateLimit" : "failed") : "completed";
   return {
     turnId: typeof turn?.id === "string" ? turn.id : null,
     status,
@@ -378,8 +353,7 @@ export function applySidebarThreadStarted(id, turn) {
   return updateSidebarThread(id, item => {
     const turnId = typeof turn?.id === "string" ? turn.id : null;
     // Codex App 的终态投影不能被迟到的同一轮 turn/started 复活；原生事件重放时保留完成结果。
-    if (turnId && item.lastTurnOutcome?.turnId === turnId && ["completed", "failed", "interrupted"].includes(item.lastTurnOutcome.status))
-      return false;
+    if (turnId && item.lastTurnOutcome?.turnId === turnId && ["completed", "failed", "interrupted"].includes(item.lastTurnOutcome.status)) return false;
     const previous = item.lastTurnOutcome;
     const status = turn?.status || { type: "active" };
     const changed = previous != null || item.priority?.active !== true || JSON.stringify(item.status) !== JSON.stringify(status);
@@ -397,8 +371,7 @@ export function applySidebarThreadStarted(id, turn) {
 export function applySidebarThreadStatus(id, status, { unread = false } = {}) {
   const raw = status?.status || status;
   const statusType = typeof raw === "string" ? raw : raw?.type;
-  if (!["active", "inProgress", "running", "idle", "completed", "failed", "interrupted", "waiting", "pending"].includes(statusType))
-    return false;
+  if (!["active", "inProgress", "running", "idle", "completed", "failed", "interrupted", "waiting", "pending"].includes(statusType)) return false;
   const isActive = ["active", "inProgress", "running"].includes(statusType);
   return updateSidebarThread(id, item => {
     const previousAttention = sessionAttentionState(item);
@@ -524,11 +497,7 @@ export function clientUnreadThreadCount(value) {
     sideIds = new Set(value?.sideThreadIds || []);
   // 用户要求角标与会话栏实际未读数量一致：执行中的会话即使保留未读标记也不计入；
   // 最近、项目、置顶重复出现仍只算 1，侧边子会话/子代理不单独增加任务栏数字。
-  for (const item of [
-    ...(value?.recent || []),
-    ...(value?.pinnedThreads || []),
-    ...(value?.projects || []).flatMap(project => project.threads || []),
-  ]) {
+  for (const item of [...(value?.recent || []), ...(value?.pinnedThreads || []), ...(value?.projects || []).flatMap(project => project.threads || [])]) {
     if (
       !item?.id ||
       item.archived === true ||
@@ -577,9 +546,7 @@ export function sidebarRecentDateGroups(items, now = Date.now()) {
   const history = { key: "history", label: "历史", items: [] };
   for (const item of Array.isArray(items) ? items : []) {
     const timestamp = sidebarUpdatedAt(item);
-    const index = starts.findIndex(
-      (start, offset) => timestamp >= start.getTime() && (offset === 0 || timestamp < starts[offset - 1].getTime()),
-    );
+    const index = starts.findIndex((start, offset) => timestamp >= start.getTime() && (offset === 0 || timestamp < starts[offset - 1].getTime()));
     (index >= 0 ? groups[index] : history).items.push(item);
   }
   // 用户要求最近会话先显示优先事项和可选置顶，再显示以下日期分组；

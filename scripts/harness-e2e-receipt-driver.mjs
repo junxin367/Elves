@@ -189,10 +189,7 @@ export function createQuestionReceiptRecoveryDriver({
   eventPollTimeoutMs = 200,
 } = {}) {
   invariant(tab && tab.id != null, "回执驱动必须明确提供真实 tab");
-  invariant(
-    cdp && typeof cdp.send === "function" && typeof cdp.readEvents === "function",
-    "回执驱动需要明确绑定该 tab 的 send/readEvents CDP",
-  );
+  invariant(cdp && typeof cdp.send === "function" && typeof cdp.readEvents === "function", "回执驱动需要明确绑定该 tab 的 send/readEvents CDP");
   invariant(nonempty(outputDir) && typeof readClientMetadata === "function", "缺少输出目录或真实只读客户端元数据入口");
   invariant(scope?.kind === "authorized-tab" && scope.tabId === tab.id, "回执驱动只接受当前 authorized-tab 的 receipts 租约");
   const root = resolve(outputDir),
@@ -336,12 +333,7 @@ export function createQuestionReceiptRecoveryDriver({
     };
   }
 
-  async function save(
-    request,
-    fields,
-    raw = {},
-    { action, outcomePointer = "/observation", completedControl = false, controlBinding = lease } = {},
-  ) {
+  async function save(request, fields, raw = {}, { action, outcomePointer = "/observation", completedControl = false, controlBinding = lease } = {}) {
     await mkdir(root, { recursive: true });
     const readId = fields.readId || randomUUID(),
       actionId = action?.id ?? request.actionId ?? request.actions?.[0]?.id;
@@ -419,14 +411,8 @@ export function createQuestionReceiptRecoveryDriver({
       !closed || ["restore-environment-resource", "inspect-environment-lease"].includes(request?.operation),
       "回执驱动已关闭，只允许原租约的恢复结果核对",
     );
-    invariant(
-      request?.contractVersion === QUESTION_RECEIPT_DRIVER_VERSION && operations.includes(request.operation),
-      "回执驱动协议或 operation 不支持",
-    );
-    invariant(
-      request.caseId === "recovery.question_receipt" && nonempty(request.sourceFingerprint),
-      "回执驱动仅接受 recovery.question_receipt 及本轮源码指纹",
-    );
+    invariant(request?.contractVersion === QUESTION_RECEIPT_DRIVER_VERSION && operations.includes(request.operation), "回执驱动协议或 operation 不支持");
+    invariant(request.caseId === "recovery.question_receipt" && nonempty(request.sourceFingerprint), "回执驱动仅接受 recovery.question_receipt 及本轮源码指纹");
     invariant(request.origin === targetScope.origin && resolve(request.outputDir) === root, "回执驱动的来源或输出目录不匹配");
     invariant(nonempty(request.threadId) && request.ownedThreadIds?.includes(request.threadId), "回执驱动不能操作本轮之外的会话");
     validateRemoteAccessEnvironmentScope(targetScope, {
@@ -436,10 +422,7 @@ export function createQuestionReceiptRecoveryDriver({
       resources: ["receipts"],
     });
     const scopes = [request.payload?.scope, request.payload?.environmentLease?.scope].filter(value => value !== undefined);
-    invariant(
-      scopes.length > 0 && scopes.every(value => isDeepStrictEqual(value, targetScope)),
-      "请求没有绑定同一份明确的 authorized-tab scope",
-    );
+    invariant(scopes.length > 0 && scopes.every(value => isDeepStrictEqual(value, targetScope)), "请求没有绑定同一份明确的 authorized-tab scope");
     const keys = [request.payload?.leaseKey, request.payload?.environmentLease?.leaseKey].filter(value => value !== undefined);
     const key = keys[0];
     invariant(nonempty(key) && key.includes(request.runId) && keys.every(value => value === key), "回执请求缺少一致的本轮原 leaseKey");
@@ -638,10 +621,7 @@ export function createQuestionReceiptRecoveryDriver({
       address = url(paused?.request?.url);
     if (!fault || !["Fetch", "XHR"].includes(paused?.resourceType) || address?.origin !== targetScope.origin) return false;
     const responseStage = paused.responseStatusCode !== undefined || paused.responseErrorReason !== undefined;
-    return (
-      (address.pathname.startsWith("/api/action/answer") && responseStage) ||
-      (address.pathname.startsWith("/api/receipts/") && !responseStage)
-    );
+    return (address.pathname.startsWith("/api/action/answer") && responseStage) || (address.pathname.startsWith("/api/receipts/") && !responseStage);
   }
 
   function registerPaused(event) {
@@ -750,14 +730,7 @@ export function createQuestionReceiptRecoveryDriver({
     requestId,
     action,
     disposition,
-    {
-      attemptKey = randomUUID(),
-      retry = false,
-      allowTerminalProof = false,
-      deferError = false,
-      requireCommandAck = false,
-      allowActionChange = false,
-    } = {},
+    { attemptKey = randomUUID(), retry = false, allowTerminalProof = false, deferError = false, requireCommandAck = false, allowActionChange = false } = {},
   ) {
     const state = pauseStates.get(requestId);
     if (!state) return Promise.resolve({ confirmed: true, noOwnedPause: true });
@@ -864,15 +837,11 @@ export function createQuestionReceiptRecoveryDriver({
           });
           return;
         }
-        return failPaused(
-          paused.requestId,
-          documentRead === null ? "restore-receipt-read-without-network-metadata" : "retire-old-document-receipt-read",
-          {
-            attemptKey: fault.releaseAttemptKey || `event-${event.sequence}`,
-            allowTerminalProof: true,
-            deferError: true,
-          },
-        );
+        return failPaused(paused.requestId, documentRead === null ? "restore-receipt-read-without-network-metadata" : "retire-old-document-receipt-read", {
+          attemptKey: fault.releaseAttemptKey || `event-${event.sequence}`,
+          allowTerminalProof: true,
+          deferError: true,
+        });
       }
       if (fault.receiptReadFault === "pause") state.allowedNewDocumentRead = true;
     }
@@ -1010,8 +979,7 @@ export function createQuestionReceiptRecoveryDriver({
       }
       if (baselineOnly) {
         baselineEvents.push(...sanitized);
-        if (page.events.some(event => event.method === "Fetch.requestPaused" && !managedDocumentPause(event)))
-          preexistingPauseObserved = true;
+        if (page.events.some(event => event.method === "Fetch.requestPaused" && !managedDocumentPause(event))) preexistingPauseObserved = true;
         invariant(
           !page.events.some(event => event.method === "Fetch.requestPaused" && !managedDocumentPause(event)),
           "新 tab 已有非 Document 的 Fetch.requestPaused，不能接管其他驱动或未知拦截",
@@ -1079,8 +1047,7 @@ export function createQuestionReceiptRecoveryDriver({
   function restoreControls({ fromLoop = false } = {}) {
     if (recoveryTask) return recoveryTask;
     // 只复用已经确认的终态；前次失败保留在历史中，新的显式恢复可以重试。
-    if (lastRecovery?.restorationConfirmed && lease && isDeepStrictEqual(ownedState(), lease.originalState))
-      return Promise.resolve(clone(lastRecovery));
+    if (lastRecovery?.restorationConfirmed && lease && isDeepStrictEqual(ownedState(), lease.originalState)) return Promise.resolve(clone(lastRecovery));
     cleanupStarted = true;
     restoring = true;
     const attempt = { id: randomUUID(), startedAt: iso(), fromLoop, beforeState: ownedState() };
@@ -1279,12 +1246,7 @@ export function createQuestionReceiptRecoveryDriver({
     acquisitionStep("lease-registered");
     return {
       records: [
-        await save(
-          request,
-          { leaseAcquired: true, originalState: lease.originalState },
-          { baseline, acquisitionAttempts },
-          { completedControl: true },
-        ),
+        await save(request, { leaseAcquired: true, originalState: lease.originalState }, { baseline, acquisitionAttempts }, { completedControl: true }),
       ],
     };
   }
@@ -1296,10 +1258,7 @@ export function createQuestionReceiptRecoveryDriver({
       allowAbsent: request.operation === "restore-environment-resource" && request.payload.acquisitionUnknown === true,
     });
     if (request.operation === "restore-environment-resource") {
-      invariant(
-        request.payload.resource === "receipts" && request.payload.restoreOnlyOwnedChanges === true,
-        "恢复只能撤回原 receipts 租约拥有的改变",
-      );
+      invariant(request.payload.resource === "receipts" && request.payload.restoreOnlyOwnedChanges === true, "恢复只能撤回原 receipts 租约拥有的改变");
       if (!lease) return restoreAbsentLease(request);
       const wasOriginal = isDeepStrictEqual(ownedState(), lease.originalState);
       // 在任何异步 tab 读取之前登记清理并取得共享任务，防止并发 restore 被串行队列
@@ -1332,10 +1291,7 @@ export function createQuestionReceiptRecoveryDriver({
     const actual = await actualTab();
     assertOperational();
     if (request.operation === "start-question-recovery-observation") {
-      invariant(
-        !observation && request.payload.onlyCurrentTab === true && request.payload.readOnly === true,
-        "只允许一次当前 tab 的只读完整观察",
-      );
+      invariant(!observation && request.payload.onlyCurrentTab === true && request.payload.readOnly === true, "只允许一次当前 tab 的只读完整观察");
       frame = await frameInfo();
       assertOperational();
       await mkdir(root, { recursive: true });
@@ -1607,10 +1563,7 @@ export function createQuestionReceiptRecoveryDriver({
         ],
       };
     }
-    invariant(
-      fault?.unknownObserved && request.payload.originalReceiptId === fault.originalReceiptId,
-      "delivery 必须绑定此前实际 unknown 的同一原回执",
-    );
+    invariant(fault?.unknownObserved && request.payload.originalReceiptId === fault.originalReceiptId, "delivery 必须绑定此前实际 unknown 的同一原回执");
     await waitFor(
       () => readPageMetadata(phase),
       ({ metadata }) =>

@@ -6,15 +6,7 @@ import { createButton } from "../../ui/button.js";
 import { $, element } from "../../ui/dom.js";
 import { icon } from "../../ui/icons.js";
 import { notice } from "../../ui/notice.js";
-import {
-  renderApprovals,
-  renderMessages,
-  renderSidebar,
-  resolvePending,
-  scheduleMessages,
-  selectThread,
-  updateComposer,
-} from "../../core/actions.js";
+import { renderApprovals, renderMessages, renderSidebar, resolvePending, scheduleMessages, selectThread, updateComposer } from "../../core/actions.js";
 import { getMainConversationPane, readMainSessionState } from "../../core/pane-registry.js";
 import { getPageLeaving, session, getSidebar } from "../../core/state.js";
 import { transcriptCache } from "../../core/stores.js";
@@ -24,20 +16,8 @@ import { updateContextUsage } from "../composer/metrics.js";
 import { reconcileRemoteFastPreference } from "../composer/model-catalog.js";
 import { reloadScheduledMessages } from "../composer/scheduled-message.js";
 import { sending } from "../composer/send-state.js";
-import {
-  pendingOpenReadVersion,
-  pendingPassiveReadThreadId,
-  scheduleReload,
-  setPendingOpenReadVersion,
-  setPendingPassiveReadThreadId,
-} from "./event-sync.js";
-import {
-  completedItem,
-  mergeLiveText,
-  normalizeDisplayedTurnItems,
-  orderClaudeHistoryTurns,
-  setRecentHistoryPage,
-} from "./history-state.js";
+import { pendingOpenReadVersion, pendingPassiveReadThreadId, scheduleReload, setPendingOpenReadVersion, setPendingPassiveReadThreadId } from "./event-sync.js";
+import { completedItem, mergeLiveText, normalizeDisplayedTurnItems, orderClaudeHistoryTurns, setRecentHistoryPage } from "./history-state.js";
 import { WINDOW_MODES, reconcileLiveTailTurns } from "./windowed-transcript.js";
 import { syncThreadHash } from "./selection-state.js";
 import { preserveUnchangedHistoryItems, removeLiveThreadStore } from "./live-store.js";
@@ -69,13 +49,7 @@ import { recoveryErrorSilenceDepth, refreshTimer, setRefreshTimer } from "../ses
 import { threadLocation } from "../session/instances.js";
 import { relatedSessionView, relatedThreadViews, setRelatedSessionView } from "../session/related-state.js";
 import { applyRelatedThreadMetadata, clearMissingThreadSelection, isMissingThreadError, sideThreadExpired } from "../session/related.js";
-import {
-  currentThreadDisplay,
-  discardPersistentThreadDisplay,
-  threadDisplayKey,
-  threadDisplays,
-  threadEphemeralState,
-} from "../session/thread-cache.js";
+import { currentThreadDisplay, discardPersistentThreadDisplay, threadDisplayKey, threadDisplays, threadEphemeralState } from "../session/thread-cache.js";
 import { rememberThreadDisplay } from "../session/thread-display.js";
 import { threadDeleted } from "../sidebar/deletion-state.js";
 import { sessionMenu, sessionTools } from "../shell-state.js";
@@ -125,8 +99,7 @@ function prepareMainHistoryEditHandoff({ result, threadId, latestPage, initializ
   if (localEditInFlight && !confirmedEditTurn && initialized) {
     if (activeEditTurnId) {
       const missingFromTurnIds = Array.isArray(result.turnIds) && !result.turnIds.includes(activeEditTurnId);
-      const missingFromCompleteData =
-        !Array.isArray(result.turnIds) && result.nextCursor == null && !result.data.some(turn => turn?.id === activeEditTurnId);
+      const missingFromCompleteData = !Array.isArray(result.turnIds) && result.nextCursor == null && !result.data.some(turn => turn?.id === activeEditTurnId);
       if (missingFromTurnIds || missingFromCompleteData) {
         if (typeof editingMessage !== "undefined" && editingMessage?.threadId === threadId) editingMessage.reverted = true;
         noteLocalEditReverted(threadId, activeEditClientId);
@@ -254,21 +227,16 @@ export function applyHistoryPageToState(
       const firstShared = known.findIndex(turn => pageIds.has(turn.id));
       // 若最新页与本地已加载轮次无交集（firstShared < 0），本地新建/进行中轮次属于最新页之后的新尾部，
       // 不能误判为 earlier 倒排到更早历史之前。
-      const isLiveTailTurn = turn =>
-        turn.status === "inProgress" || (stateTurnVersions != null && (stateTurnVersions.get(turn.id) || 0) > readVersion);
+      const isLiveTailTurn = turn => turn.status === "inProgress" || (stateTurnVersions != null && (stateTurnVersions.get(turn.id) || 0) > readVersion);
       const earlier = stateInitialized
-        ? known.filter(
-            (turn, index) =>
-              !pageIds.has(turn.id) && (firstShared < 0 ? initialIds.has(turn.id) && !isLiveTailTurn(turn) : index < firstShared),
-          )
+        ? known.filter((turn, index) => !pageIds.has(turn.id) && (firstShared < 0 ? initialIds.has(turn.id) && !isLiveTailTurn(turn) : index < firstShared))
         : [];
       const earlierIds = new Set(earlier.map(turn => turn.id));
       const later = known.filter(turn => !pageIds.has(turn.id) && !earlierIds.has(turn.id));
       writeTurns(new Map([...earlier, ...chronological, ...later].map(turn => [turn.id, turn])));
       // 编辑原位裁剪首轮后，静默 reloadThread 拉回的最新页会向前补回更早轮次；
       // 当视图为空、最新页与当前视图存在交集且无更早保留轮次、或仅余未落盘尾部新轮时同步更新分页游标。
-      refreshedTopCursor =
-        !earlier.length && (!known.length || firstShared >= 0 || (chronological.length > 0 && later.every(isLiveTailTurn)));
+      refreshedTopCursor = !earlier.length && (!known.length || firstShared >= 0 || (chronological.length > 0 && later.every(isLiveTailTurn)));
     }
     if (older || !stateInitialized || (refreshedTopCursor && Object.hasOwn(result, "nextCursor"))) {
       writeCursor(result.nextCursor);
@@ -430,13 +398,7 @@ export function applyTurnsAroundWindowToState(state, result, { merge = false, wi
   };
 }
 
-export function retireNativeHistoryTurns(
-  ids,
-  readVersion,
-  version,
-  native = (_key, value) => !!value._nativeUserId,
-  { state = null } = {},
-) {
+export function retireNativeHistoryTurns(ids, readVersion, version, native = (_key, value) => !!value._nativeUserId, { state = null } = {}) {
   // 用户要求同步后旧内部摘要气泡消失；完整快照给出全部有效轮次 ID，仅移除已失效的原生轮次，不删除待发送预览。
   if (!Array.isArray(ids)) return false;
   const mainState = state ? null : readMainSessionState();
@@ -502,12 +464,7 @@ export function pruneCachedHistory(snapshots, readVersion, protectedIds = null, 
   let prunedEditingTurn = false;
   for (const turn of known)
     if (!ids.has(turn.id) && !earlierIds.has(turn.id) && !protectedEditIds?.has(turn.id) && !live(turn)) {
-      if (
-        !state &&
-        typeof editingMessage !== "undefined" &&
-        editingMessage?.threadId === activeSelectedId &&
-        editingMessage.turnId === turn.id
-      ) {
+      if (!state && typeof editingMessage !== "undefined" && editingMessage?.threadId === activeSelectedId && editingMessage.turnId === turn.id) {
         prunedEditingTurn = true;
       }
       targetTurns.delete(turn.id);
@@ -520,24 +477,17 @@ export function pruneCachedHistory(snapshots, readVersion, protectedIds = null, 
     const current = targetTurns.get(snapshot.id);
     if (!current || snapshot.itemsPageComplete !== true || snapshot.itemsComplete === true) continue;
     const itemIds = new Set((snapshot.items || []).map(item => item.id));
-    const anchors = new Set(
-      (snapshot.items || []).filter(item => !item.remoteHistoryContext && !item.remoteCompactionInput).map(item => item.id),
-    );
+    const anchors = new Set((snapshot.items || []).filter(item => !item.remoteHistoryContext && !item.remoteCompactionInput).map(item => item.id));
     const first = (current.items || []).findIndex(item => anchors.has(item.id));
     const items = (current.items || []).filter(
-      (item, index) =>
-        itemIds.has(item.id) || (first >= 0 && index < first) || (targetItemVersions.get(`${current.id}:${item.id}`) || 0) > readVersion,
+      (item, index) => itemIds.has(item.id) || (first >= 0 && index < first) || (targetItemVersions.get(`${current.id}:${item.id}`) || 0) > readVersion,
     );
     targetTurns.set(current.id, { ...current, items });
   }
   return earlier.length > 0;
 }
 
-export function mergeHistoryTurn(
-  snapshot,
-  readVersion,
-  { older = false, beforeId = null, cached = false, mediaReadVersion = 0, state = null } = {},
-) {
+export function mergeHistoryTurn(snapshot, readVersion, { older = false, beforeId = null, cached = false, mediaReadVersion = 0, state = null } = {}) {
   const mainState = state ? null : readMainSessionState();
   const stateTurns = state ? state.turns : mainState.turns;
   const stateThread = state ? state.thread : mainState.thread;
@@ -570,9 +520,7 @@ export function mergeHistoryTurn(
     const snapshotImages = new Map((snapshot.items || []).map(item => [item.id, item]));
     return {
       ...turn,
-      items: (turn.items || []).map(item =>
-        mergeRemoteImageProjection(previousImages.get(item.id), snapshotImages.get(item.id), item, mediaReadVersion),
-      ),
+      items: (turn.items || []).map(item => mergeRemoteImageProjection(previousImages.get(item.id), snapshotImages.get(item.id), item, mediaReadVersion)),
     };
   };
   const contextItems = (snapshot.items || []).filter(item => item.remoteHistoryContext);
@@ -599,11 +547,7 @@ export function mergeHistoryTurn(
     }
     const basis = authoritative._nativePreviewBasis;
     let preview = null;
-    if (
-      ["inProgress", "pending", "unknown"].includes(authoritative.status) &&
-      !authoritative._nativeDone &&
-      /^[0-9a-f]{64}$/i.test(basis || "")
-    ) {
+    if (["inProgress", "pending", "unknown"].includes(authoritative.status) && !authoritative._nativeDone && /^[0-9a-f]{64}$/i.test(basis || "")) {
       for (const candidate of [authoritative, current]) {
         if (
           !candidate ||
@@ -639,8 +583,7 @@ export function mergeHistoryTurn(
     );
   // Antigravity 原生被动唤醒复用原终态末轮壳体；当非子代理视图且权威 passiveActiveTurnId 命中当前轮次时，
   // 赋予与常规 inProgress 轮次同等的流式防回退与缺失条目保留保护。
-  const passiveStreaming =
-    stateThread?.viewKind !== "subagent" && !!stateThread?.passiveActiveTurnId && stateThread.passiveActiveTurnId === snapshot.id;
+  const passiveStreaming = stateThread?.viewKind !== "subagent" && !!stateThread?.passiveActiveTurnId && stateThread.passiveActiveTurnId === snapshot.id;
   const streaming = (snapshot.status === "inProgress" && current.status === "inProgress") || passiveStreaming;
   const originalItems = new Map((current.items || []).map(item => [item.id, item]));
   const previous = new Map(originalItems);
@@ -717,13 +660,9 @@ export function mergeHistoryTurn(
     if (newer || (streaming && stateItemVersions.has(key))) {
       const merged = newer ? { ...item, ...live } : { ...live, ...item };
       if (Array.isArray(item.remoteImages) || Array.isArray(live.remoteImages))
-        merged.remoteImages = [
-          ...new Map([...(item.remoteImages || []), ...(live.remoteImages || [])].map(image => [image.source, image])).values(),
-        ];
+        merged.remoteImages = [...new Map([...(item.remoteImages || []), ...(live.remoteImages || [])].map(image => [image.source, image])).values()];
       if (Array.isArray(item.remoteVideos) || Array.isArray(live.remoteVideos))
-        merged.remoteVideos = [
-          ...new Map([...(item.remoteVideos || []), ...(live.remoteVideos || [])].map(video => [video.source, video])).values(),
-        ];
+        merged.remoteVideos = [...new Map([...(item.remoteVideos || []), ...(live.remoteVideos || [])].map(video => [video.source, video])).values()];
       for (const field of ["text", "aggregatedOutput"])
         if (typeof item[field] === "string" || typeof live[field] === "string")
           merged[field] = mergeLiveText(item[field], live[field], statePartialItems.has(key), newer);
@@ -742,9 +681,7 @@ export function mergeHistoryTurn(
   });
   const pagination = { itemsCursorAnchor: snapshotAnchor || current.itemsCursorAnchor || null };
   const liveTurnCompleted =
-    stateTurnVersions.has(snapshot.id) &&
-    ["completed", "failed", "interrupted"].includes(current.status) &&
-    snapshot.status === "inProgress";
+    stateTurnVersions.has(snapshot.id) && ["completed", "failed", "interrupted"].includes(current.status) && snapshot.status === "inProgress";
   if (snapshot.itemsPageComplete === true && (older || snapshot.itemsComplete !== true)) {
     const pageIds = new Set(items.map(item => item.id)),
       currentItems = current.items || [];
@@ -753,13 +690,11 @@ export function mergeHistoryTurn(
     const remaining = currentItems.filter(item => !pageIds.has(item.id));
     let insertion = beforeId ? remaining.findIndex(item => item.id === beforeId) : -1;
     if (insertion < 0 && overlap >= 0) insertion = currentItems.slice(0, overlap).filter(item => !pageIds.has(item.id)).length;
-    if (insertion < 0 && !older)
-      insertion = remaining.findIndex(item => (stateItemVersions.get(`${snapshot.id}:${item.id}`) || 0) > readVersion);
+    if (insertion < 0 && !older) insertion = remaining.findIndex(item => (stateItemVersions.get(`${snapshot.id}:${item.id}`) || 0) > readVersion);
     if (insertion < 0) insertion = older ? 0 : remaining.length;
     items = [...remaining.slice(0, insertion), ...items, ...remaining.slice(insertion)];
     if (!older && overlap >= 0) {
-      const earlierPrefix =
-        current.itemsCursorAnchor && pageIds.has(current.itemsCursorAnchor) && snapshotAnchor !== current.itemsCursorAnchor;
+      const earlierPrefix = current.itemsCursorAnchor && pageIds.has(current.itemsCursorAnchor) && snapshotAnchor !== current.itemsCursorAnchor;
       if (current.itemsComplete === true || (!earlierPrefix && current.itemsNextCursor)) {
         pagination.itemsComplete = current.itemsComplete;
         pagination.itemsNextCursor = current.itemsNextCursor;
@@ -783,9 +718,7 @@ export function mergeHistoryTurn(
   }
   const newer = (stateTurnVersions.get(snapshot.id) || 0) > readVersion || liveTurnCompleted;
   const liveFields = Object.fromEntries(
-    ["diff"]
-      .filter(field => (stateTurnFieldVersions.get(`${snapshot.id}:${field}`) || 0) > readVersion)
-      .map(field => [field, current[field]]),
+    ["diff"].filter(field => (stateTurnFieldVersions.get(`${snapshot.id}:${field}`) || 0) > readVersion).map(field => [field, current[field]]),
   );
   if (livePlan) for (const field of ["plan", "remotePlanEpoch", "remotePlanRevision"]) liveFields[field] = current[field];
   const timing = Object.fromEntries(
@@ -802,9 +735,7 @@ export function mergeHistoryTurn(
       ...contextItems.map(item => {
         const merged = loaded.has(item.id) ? mergeItemProjection(loaded.get(item.id), item) : item;
         // 上下文条目即使已有旧缓存副本，也必须以本次历史返回的附件清单为准。
-        return Array.isArray(item.fileAttachments) && item.fileAttachments.length
-          ? { ...merged, fileAttachments: item.fileAttachments }
-          : merged;
+        return Array.isArray(item.fileAttachments) && item.fileAttachments.length ? { ...merged, fileAttachments: item.fileAttachments } : merged;
       }),
       ...items.filter(item => !contextIds.has(item.id)),
     ];
@@ -827,10 +758,7 @@ export function mergeHistoryTurn(
     });
   }
   const stableItems = preserveUnchangedHistoryItems(originalItems, withImg.items);
-  const merged = enrichTurnTranscriptEvents(
-    stableItems === withImg.items ? withImg : { ...withImg, items: stableItems },
-    stateTranscriptEvents,
-  );
+  const merged = enrichTurnTranscriptEvents(stableItems === withImg.items ? withImg : { ...withImg, items: stableItems }, stateTranscriptEvents);
   reconcileConfirmedInputOrder(merged, snapshot.items, state?.threadId || stateThread?.id || mainState?.selectedId);
   return merged;
 }
@@ -941,11 +869,7 @@ export function createMainSessionPanelCallbacks({ ensureAntigravityCommandCatalo
         olderCursor: result.nextCursor,
         followMessages: true,
         scrollTop: 0,
-        ...(Array.isArray(result.turnIds)
-          ? { knownTurnCount: result.turnIds.length }
-          : result.nextCursor == null
-            ? { knownTurnCount: pageData.length }
-            : {}),
+        ...(Array.isArray(result.turnIds) ? { knownTurnCount: result.turnIds.length } : result.nextCursor == null ? { knownTurnCount: pageData.length } : {}),
         ...(Array.isArray(plan) ? { sessionPlan: plan } : {}),
         ...(typeof result.ephemeral === "boolean"
           ? { ephemeral: result.ephemeral }
@@ -967,8 +891,7 @@ export function createMainSessionPanelCallbacks({ ensureAntigravityCommandCatalo
       const passiveReadPending =
         latestPage &&
         currentThread?.id === threadId &&
-        (mainPane?.state?.passiveReadPending === true ||
-          (typeof pendingPassiveReadThreadId === "string" && pendingPassiveReadThreadId === threadId)) &&
+        (mainPane?.state?.passiveReadPending === true || (typeof pendingPassiveReadThreadId === "string" && pendingPassiveReadThreadId === threadId)) &&
         !isActiveThread();
       if (passiveReadPending) {
         if (mainPane?.state) mainPane.state.passiveReadPending = false;
@@ -1156,8 +1079,7 @@ export function createMainSessionPanelCallbacks({ ensureAntigravityCommandCatalo
         const statusType = typeof raw === "string" ? raw : raw?.type;
         const becomingIdle = ["idle", "completed", "failed", "interrupted"].includes(statusType);
         if (Object.hasOwn(params || {}, "passiveActiveTurnId")) {
-          const passiveTurnId =
-            typeof params.passiveActiveTurnId === "string" && params.passiveActiveTurnId ? params.passiveActiveTurnId : null;
+          const passiveTurnId = typeof params.passiveActiveTurnId === "string" && params.passiveActiveTurnId ? params.passiveActiveTurnId : null;
           if (passiveTurnId) {
             syncEditableMessageMetadata();
             setPendingPassiveReadThreadId(null);
@@ -1182,8 +1104,7 @@ export function createMainSessionPanelCallbacks({ ensureAntigravityCommandCatalo
       }
       if (method === "turn/started") {
         const isLate =
-          curThread?.lastTurnOutcome?.turnId === params?.turn?.id &&
-          ["completed", "failed", "interrupted"].includes(curThread?.lastTurnOutcome?.status);
+          curThread?.lastTurnOutcome?.turnId === params?.turn?.id && ["completed", "failed", "interrupted"].includes(curThread?.lastTurnOutcome?.status);
         if (!isLate) {
           rememberThreadDisplay({ id, lastTurnOutcome: null });
           syncEditableMessageMetadata();
@@ -1206,13 +1127,7 @@ export function createMainSessionPanelCallbacks({ ensureAntigravityCommandCatalo
         rememberThreadDisplay({ id, lastTurnOutcome: curThread.lastTurnOutcome });
       }
       const turnId = params?.turnId || params?.turn?.id;
-      if (
-        turnId &&
-        !pane.state.turns.has(turnId) &&
-        !ingestResult?.ingested &&
-        !pane.state.historyInitialized &&
-        !pane.state.historyAutoFailed
-      ) {
+      if (turnId && !pane.state.turns.has(turnId) && !ingestResult?.ingested && !pane.state.historyInitialized && !pane.state.historyAutoFailed) {
         scheduleReload();
       }
       if (turnId && pane.state.turns.has(turnId) && sending?.phase === "syncing") {
@@ -1262,11 +1177,7 @@ export function createMainSessionPanelCallbacks({ ensureAntigravityCommandCatalo
       notice(prefix ? `${prefix}：${error.message}` : error.message, true);
     },
     onReceiptSettled(receiptEvent, pane) {
-      if (
-        receiptEvent?.kind === "queue_completed" &&
-        pendingSteer?.threadId === pane.threadId &&
-        pendingSteer.messageId === receiptEvent.payload?.messageId
-      ) {
+      if (receiptEvent?.kind === "queue_completed" && pendingSteer?.threadId === pane.threadId && pendingSteer.messageId === receiptEvent.payload?.messageId) {
         setPendingSteer(null);
         renderMessages();
       }

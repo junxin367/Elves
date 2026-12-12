@@ -213,12 +213,7 @@ function mayContainOverlayBackgroundHost(node) {
   if (node.id === "session-sidebar") return true;
   const classes = node.classList;
   if (!classes?.contains) return false;
-  return (
-    classes.contains("session-tools-screen") ||
-    classes.contains("appearance-screen") ||
-    classes.contains("workspace") ||
-    classes.contains("remote-shell")
-  );
+  return classes.contains("session-tools-screen") || classes.contains("appearance-screen") || classes.contains("workspace") || classes.contains("remote-shell");
 }
 function disconnectOverlayBackgroundObserver() {
   syncRemoteBackground._overlayObserver?.disconnect?.();
@@ -388,10 +383,7 @@ export function mountAutomaticThemeLightSetting(host) {
     input.disabled = !automatic;
     input.value = String(value);
     output.textContent = `${value} lux`;
-    input.style.setProperty(
-      "--range-fill",
-      `${((value - automaticThemeLightLuxMin) / (automaticThemeLightLuxMax - automaticThemeLightLuxMin)) * 100}%`,
-    );
+    input.style.setProperty("--range-fill", `${((value - automaticThemeLightLuxMin) / (automaticThemeLightLuxMax - automaticThemeLightLuxMin)) * 100}%`);
     lightReading();
   };
   sync.lightReading = lightReading;
@@ -435,9 +427,7 @@ export function applyAppearance(save = false) {
   };
   const signature = JSON.stringify([appearance.theme, customButtonColor, highContrast, values]);
   const unchanged =
-    signature === root.__elvesLastAppearanceSignature &&
-    root.dataset.theme === appearance.theme &&
-    root.dataset.customButtonColor === customButtonColor;
+    signature === root.__elvesLastAppearanceSignature && root.dataset.theme === appearance.theme && root.dataset.customButtonColor === customButtonColor;
   if (unchanged && !save) {
     syncRemoteBackground();
     return;

@@ -62,8 +62,7 @@ export async function applyGoalComposerReceipt(record, receipt, { allowSelection
     (!record.payload.threadId || record.payload.threadId === result.threadId)
   ) {
     // Claude 回执仅确认原生命令受理；清空已提交草稿，目标栏等原生记录，正文不提前插入。
-    const claudeSourceKey =
-      record.payload.threadId || newDraftKey(record.payload.projectId, record.payload.backend, record.payload.instanceId);
+    const claudeSourceKey = record.payload.threadId || newDraftKey(record.payload.projectId, record.payload.backend, record.payload.instanceId);
     const owns = receiptInView(record) && draftKey() === claudeSourceKey;
     clearSubmittedDraft(record.payload, owns);
     if (receiptById(record.id)) savePending(null, record);
@@ -134,10 +133,7 @@ export async function applyGoalComposerReceipt(record, receipt, { allowSelection
         return;
       }
     } else {
-      clearSubmittedDraft(
-        goalPayloadForThread(record, threadId),
-        readMainSessionState().selectedId === threadId && !editingMessage && !editingQueuedMessage,
-      );
+      clearSubmittedDraft(goalPayloadForThread(record, threadId), readMainSessionState().selectedId === threadId && !editingMessage && !editingQueuedMessage);
       goalComposerRecoveries.delete(threadId);
       persistGoalComposerRecoveries();
     }
@@ -247,8 +243,7 @@ export function renderGoalComposerRecovery(root) {
           .reverse()
           .find(
             value =>
-              value.deviceId === session?.device.id &&
-              newDraftKey(value.payload.projectId, value.payload.backend, value.payload.instanceId) === draftKey(),
+              value.deviceId === session?.device.id && newDraftKey(value.payload.projectId, value.payload.backend, value.payload.instanceId) === draftKey(),
           )
       : null);
   if (!record || record.deviceId !== session?.device.id || pending?.id === record.id) return;

@@ -6,13 +6,7 @@ import { $ } from "../../ui/dom.js";
 import { activePopup } from "../../ui/popup.js";
 import { nestedVerticalScrollCanConsume } from "../../ui/scroll-follow.js";
 import * as actionGuards from "../../core/action-guards.js";
-import {
-  getMainConversationPane,
-  getMainPaneComposer,
-  getMainPaneRef,
-  readMainComposerState,
-  readMainSessionState,
-} from "../../core/pane-registry.js";
+import { getMainConversationPane, getMainPaneComposer, getMainPaneRef, readMainComposerState, readMainSessionState } from "../../core/pane-registry.js";
 import { getBusy, getConnected, getPageLeaving, session, getStopping } from "../../core/state.js";
 import { api } from "../api.js";
 import { compactionLocked } from "../conversation/compaction.js";
@@ -61,10 +55,7 @@ export function syncPendingFeedbackTimer() {
     record.invalid ||
     record.recoveryUnavailable ||
     !pendingFeedbackReady(record) ||
-    !(
-      ["send", "editMessage"].includes(record.action) &&
-      (claudeThreadId(record.payload?.threadId) || antigravityThreadId(record.payload?.threadId))
-    )
+    !(["send", "editMessage"].includes(record.action) && (claudeThreadId(record.payload?.threadId) || antigravityThreadId(record.payload?.threadId)))
   )
     return;
   // 只更新已经出现的异常提示上的“放弃等待”按钮，不为正常在途的请求设置界面计时器。
@@ -108,10 +99,8 @@ export function buildMainComposerGuardSnapshot(overrides = {}) {
   // 须优先解析 activeBackend() 与 activeInstanceId()，仅在不可用或返回空字符串时回退。
   const backend = creating
     ? activeBackend() || conversationBackend(null)
-    : thread?.backend ||
-      (selectedId && claudeThreadId(selectedId) ? "claude" : selectedId && antigravityThreadId(selectedId) ? "antigravity" : "codex");
-  const instanceId =
-    activeInstanceId() || conversationInstanceId(thread || (selectedId ? { id: selectedId } : creating && backend ? { backend } : null));
+    : thread?.backend || (selectedId && claudeThreadId(selectedId) ? "claude" : selectedId && antigravityThreadId(selectedId) ? "antigravity" : "codex");
+  const instanceId = activeInstanceId() || conversationInstanceId(thread || (selectedId ? { id: selectedId } : creating && backend ? { backend } : null));
   const instanceEnabled = actionGuards.resolveInstanceEnabledFlag(instanceId, sessionInstanceEnabled);
   const deleting = !creating && Boolean(selectedId && (threadDeletionLocked(selectedId) || threadDeleted(selectedId)));
   const activity = !creating && selectedId ? receiptActivityForThread(selectedId) : null;
@@ -124,8 +113,7 @@ export function buildMainComposerGuardSnapshot(overrides = {}) {
       : null;
   const promptEl = getMainPaneRef("prompt");
   const permissionsBtn = getMainPaneRef("permissionsBtn");
-  const draftText =
-    typeof promptEl?.value === "string" ? promptEl.value : typeof promptEl?.textContent === "string" ? promptEl.textContent : "";
+  const draftText = typeof promptEl?.value === "string" ? promptEl.value : typeof promptEl?.textContent === "string" ? promptEl.textContent : "";
   const hasAttachments = mainComposer?.attachments?.hasAttachments?.() === true;
   const hasQuotes = Boolean(
     (Array.isArray(composerState.quotedReferences) && composerState.quotedReferences.length > 0) ||

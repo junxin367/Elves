@@ -229,16 +229,7 @@ function createSimpleButtonMock(doc) {
     BUTTON_MIN_WIDTHS: Object.freeze({ sm: 48, md: 54, lg: 60 }),
     BUTTON_SIZES: Object.freeze(["sm", "md", "lg"]),
     BUTTON_VARIANTS: Object.freeze(["secondary", "primary", "text", "danger", "danger-soft", "accent"]),
-    createButton({
-      label = "",
-      accessibleLabel = "",
-      title = "",
-      className = "",
-      disabled = false,
-      onClick = null,
-      variant = "",
-      size = "",
-    } = {}) {
+    createButton({ label = "", accessibleLabel = "", title = "", className = "", disabled = false, onClick = null, variant = "", size = "" } = {}) {
       const node = doc.createElement("button");
       node.className = [className, variant ? `ui-btn-${variant}` : "", size ? `ui-btn-${size}` : ""].filter(Boolean).join(" ");
       node.textContent = label;
@@ -531,12 +522,7 @@ async function compactionBoundaryHarness({ storageFails = false, reloadFails = f
     },
   );
 
-  const [stateMod, actionsMod, compactionMod, sendCtrlMod] = await loadModules(loader, [
-    "coreState",
-    "coreActions",
-    "compaction",
-    "sessionSendController",
-  ]);
+  const [stateMod, actionsMod, compactionMod, sendCtrlMod] = await loadModules(loader, ["coreState", "coreActions", "compaction", "sessionSendController"]);
 
   stateMod.setSession(state.session);
   stateMod.setConnected(state.connected);
@@ -914,8 +900,7 @@ test("压缩小事件：原生开始后迟到的未知回执、旧轮次结束�
   const compacting = h.compactContextForThread(id, h.thread);
   h.compactions.get(id).itemId = "pending-manual-context-compaction";
   const item = { type: "contextCompaction", id: "live", remoteCompactionLifecycle: true };
-  const notify = source =>
-    h.receiveCompactionLifecycle({ method: "item/started" }, { threadId: id, turnId: "turn", item: { ...item, source } });
+  const notify = source => h.receiveCompactionLifecycle({ method: "item/started" }, { threadId: id, turnId: "turn", item: { ...item, source } });
   notify("automatic");
   assert.equal(h.currentCompaction(id).state, "pending");
   notify("manual");
@@ -1487,12 +1472,7 @@ async function createSlashAndAddMenuHarness() {
     { document: doc, window: win },
   );
 
-  const [stateMod, actionsMod, skillCatalogMod, menuMod] = await loadModules(loader, [
-    "coreState",
-    "coreActions",
-    "skillCatalog",
-    "sessionMenuController",
-  ]);
+  const [stateMod, actionsMod, skillCatalogMod, menuMod] = await loadModules(loader, ["coreState", "coreActions", "skillCatalog", "sessionMenuController"]);
   stateMod.setConnected(true);
   stateMod.setSession({
     device: { id: "dev-1", createdAtMs: 1 },
@@ -1643,12 +1623,7 @@ test("输入区斜杠菜单统一移除 /fork 分支项，主会话与侧边均�
 // 板块 C（续）& 板块 D：共享可靠回执底座（Fork / Claude / AGY / 多会话隔离，Tests #18–#35）
 // ============================================================================
 
-async function createQueuedReceiptHarness({
-  disk = createMemoryStorage(),
-  refresh = asyncNoop,
-  side = null,
-  initialEditingMessage = null,
-} = {}) {
+async function createQueuedReceiptHarness({ disk = createMemoryStorage(), refresh = asyncNoop, side = null, initialEditingMessage = null } = {}) {
   const notices = [];
   const doc = createMockDocument();
   const fixture = createReceiptFixture({
@@ -1927,8 +1902,7 @@ async function createQueuedReceiptHarness({
     sendCtrlMod,
     composerState,
     isCreating: () => mainState.creating,
-    getOwnerScope: () =>
-      stateMod.session?.device ? JSON.stringify([stateMod.session.device.id, stateMod.session.device.createdAtMs]) : null,
+    getOwnerScope: () => (stateMod.session?.device ? JSON.stringify([stateMod.session.device.id, stateMod.session.device.createdAtMs]) : null),
     activePaneBackend: () => {
       const id = mainState.selectedId || "";
       if (mainState.creating) return creationStateMod.creationBackend;
@@ -2216,11 +2190,7 @@ test("AGY 主会话按 ACP session/fork 能力开放分支，受运行/压缩/�
       assert.equal(capMod.threadForkHistoryAllowed(), false, "fork 尚未就绪前保持关闭");
       assert.equal(capMod.syncAntigravityForkCapability("antigravity:local", true), true);
       assert.equal(capMod.threadForkAllowed(), true);
-      assert.equal(
-        capMod.threadForkHistoryAllowed(),
-        true,
-        "随后收到 fork=true 后应根据已保存的 nativeCapabilities.forkHistory 开放历史轮次分支",
-      );
+      assert.equal(capMod.threadForkHistoryAllowed(), true, "随后收到 fork=true 后应根据已保存的 nativeCapabilities.forkHistory 开放历史轮次分支");
       assert.equal(capMod.syncAntigravityForkCapability("antigravity:local", false), true);
       assert.equal(capMod.threadForkHistoryAllowed(), false, "fork 变为 false 时必须同步收回 forkHistory");
       assert.equal(capMod.syncAntigravityForkCapability("antigravity:local", true), true);
@@ -3353,8 +3323,7 @@ async function scheduledMessageHarness(overrides = {}) {
       ensureScheduledPromptSpacing: (...args) => helperPromptEditorMod.ensureScheduledPromptSpacing(...args),
       composerPrompt: helperPromptEditorMod.composerPrompt,
       serializeComposerPromptParts: helperPromptEditorMod.serializeComposerPromptParts,
-      promptSelection: (...args) =>
-        typeof promptSelectionFn === "function" ? promptSelectionFn(...args) : helperPromptEditorMod.promptSelection(...args),
+      promptSelection: (...args) => (typeof promptSelectionFn === "function" ? promptSelectionFn(...args) : helperPromptEditorMod.promptSelection(...args)),
       focusPromptEditor: (prompt, opts = {}) => {
         if (!prompt || prompt.isConnected === false || prompt.disabled) return false;
         if (doc.querySelector("dialog[open]")) return false;
@@ -4112,22 +4081,11 @@ test("编辑框的定时标记显示“定时发送 · 时间”，按目标标�
   const css = loadHarnessCss();
   assert.ok(css.hasDeclaration(".inline-scheduled", "cursor", "pointer"), "可用态鼠标悬停显示手型光标");
   assert.ok(
-    css.hasDeclaration(
-      ".prompt-editor:not([aria-disabled=true]) .inline-scheduled:hover > .inline-skill-name",
-      "text-decoration",
-      "underline",
-    ) &&
-      css.hasDeclaration(
-        ".prompt-editor:not([aria-disabled=true]) .inline-scheduled:hover > .inline-skill-name",
-        "text-underline-offset",
-        "3px",
-      ),
+    css.hasDeclaration(".prompt-editor:not([aria-disabled=true]) .inline-scheduled:hover > .inline-skill-name", "text-decoration", "underline") &&
+      css.hasDeclaration(".prompt-editor:not([aria-disabled=true]) .inline-scheduled:hover > .inline-skill-name", "text-underline-offset", "3px"),
     "悬停显示文字下划线反馈且不改变行内尺寸",
   );
-  assert.ok(
-    css.hasDeclaration(".prompt-editor[aria-disabled=true] .inline-scheduled", "cursor", "not-allowed"),
-    "禁用态编辑框显示禁止光标",
-  );
+  assert.ok(css.hasDeclaration(".prompt-editor[aria-disabled=true] .inline-scheduled", "cursor", "not-allowed"), "禁用态编辑框显示禁止光标");
   // 真实运行 composer-editor-bindings.js 验证禁用态点击定时标签不打开选择器，启用态正常打开
   {
     const doc = createMockDocument();
@@ -4354,10 +4312,7 @@ test("Antigravity 权限模式、无限制警示色、会话身份与图标品�
         "features/session/thread-cache.js": createThreadCacheMock(),
       },
       async loader => {
-        const [capMod, iconsMod] = await Promise.all([
-          loader.importModule("features/session/capabilities.js"),
-          loader.importModule("ui/icons.js"),
-        ]);
+        const [capMod, iconsMod] = await Promise.all([loader.importModule("features/session/capabilities.js"), loader.importModule("ui/icons.js")]);
         assert.equal(capMod.antigravityThreadId("antigravity-demo-1"), true);
         assert.equal(capMod.antigravityThreadId("claude-demo-1"), false);
         assert.equal(capMod.antigravityThreadId("codex-demo-1"), false);
@@ -4663,11 +4618,7 @@ test("Antigravity 无需点击自动刷新，5h/7d 分组一起展示并支持�
   env.stateMod.setConnected(false);
   usageMod.syncClaudeUsage();
   env.stateMod.setConnected(true);
-  assert.equal(
-    usageMod.claudeUsageState.profile?.accountEmail,
-    "new.user@example.com",
-    "账号资料超过 72 小时仍应长期保留复用，不按时间自动淘汰",
-  );
+  assert.equal(usageMod.claudeUsageState.profile?.accountEmail, "new.user@example.com", "账号资料超过 72 小时仍应长期保留复用，不按时间自动淘汰");
   env.doc.hidden = true;
   env.tick += 60001;
   usageMod.syncClaudeUsage();
@@ -4823,9 +4774,7 @@ test("Antigravity 无需点击自动刷新，5h/7d 分组一起展示并支持�
         const claudeSummary = actStateMod.workGroupSummary([
           { type: "dynamicToolCall", source: "claude", tool: "Read", arguments: { file_path: "README.md" } },
         ]);
-        const externalSummary = actStateMod.workGroupSummary([
-          { type: "dynamicToolCall", source: "codex", tool: "custom_ext", arguments: {} },
-        ]);
+        const externalSummary = actStateMod.workGroupSummary([{ type: "dynamicToolCall", source: "codex", tool: "custom_ext", arguments: {} }]);
         assert.match(agSummary.text, /浏览了文件|使用了工具/, "Antigravity 内置工具应归纳为浏览/使用工具摘要");
         assert.doesNotMatch(agSummary.text, /集成/, "Antigravity 内置工具不应按外部集成展示");
         assert.match(claudeSummary.text, /浏览了文件|使用了工具/, "Claude 内置工具应归纳为浏览/使用工具摘要");
@@ -5009,8 +4958,7 @@ test("Antigravity 历史会话在详情尚未加载时也能识别已启用实�
     await hooksView.show(true);
     await settle();
     const hookSwitch =
-      hooksPage.querySelector("input[type=checkbox]") ||
-      [...hooksPage.querySelectorAll("input")].find(el => typeof el.onchange === "function");
+      hooksPage.querySelector("input[type=checkbox]") || [...hooksPage.querySelectorAll("input")].find(el => typeof el.onchange === "function");
     assert.ok(hookSwitch, "Antigravity hooks 页应渲染可切换的 hook 开关");
     hookSwitch.checked = false;
     hookSwitch.onchange();
@@ -5130,11 +5078,7 @@ test("所有会话实例统一使用多选菜单管理显示模型并支持连�
 
     trigger.menuOptions = [{ value: "__header", label: "不在项目中工作", header: true }];
     hPopup.popupMod.openPopup(trigger);
-    assert.match(
-      hPopup.popupMod.activePopup.node.textContent,
-      /本机暂无可用项目/,
-      "存在 header/footer 固定项且无正文选项时应展示“本机暂无可用项目”",
-    );
+    assert.match(hPopup.popupMod.activePopup.node.textContent, /本机暂无可用项目/, "存在 header/footer 固定项且无正文选项时应展示“本机暂无可用项目”");
     hPopup.popupMod.closePopup(false, { immediate: true });
 
     trigger.popupEmptyText = "自定义空态提示";
@@ -5606,8 +5550,7 @@ test("真实实例设置页、缓存与公共菜单联动：首次保存不禁�
   clickOption("m3"); // 排队第 2 次保存：恢复 m3 -> []
   assert.equal(pendingSaves.length, 1);
   // 模拟他端发布了更晚版本 instanceRevision=10
-  for (const fn of sharedListeners)
-    fn({ instance: true, instanceId: "codex:local", epoch: sharedSettingsState.epoch, instanceRevision: 10 });
+  for (const fn of sharedListeners) fn({ instance: true, instanceId: "codex:local", epoch: sharedSettingsState.epoch, instanceRevision: 10 });
   serverHidden = ["m3"];
   serverPrefRev = 5;
   serverInstRev = 5; // 落后于 10
@@ -5890,9 +5833,7 @@ test("Token 明细按双列显示整串数量与金额，汇总行同排显示�
   assert.equal(flatten(pinned).filter(node => node.tag === "button").length, 0);
   // 同轮调用多模型时标题使用 " / " 拼接。
   const multiModelRoot = c.element("div", "");
-  c.composerMetricsDetail(c.normalizeComposerMetrics(h.value({ billing: { ...billing, models: ["model-a", "model-b"] } })), []).render(
-    multiModelRoot,
-  );
+  c.composerMetricsDetail(c.normalizeComposerMetrics(h.value({ billing: { ...billing, models: ["model-a", "model-b"] } })), []).render(multiModelRoot);
   assert.equal(multiModelRoot.children[0].children[0].textContent, "model-a / model-b");
   // 校验两列等宽网格布局、方案 A 双列汇总行（左本轮/右累计）与单侧汇总跨列回退。
   const css = loadHarnessCss();
@@ -5911,22 +5852,10 @@ test("Token 明细按双列显示整串数量与金额，汇总行同排显示�
     ),
   );
   assert.ok(
-    css.hasDeclaration(
-      ".composer-metrics-detail-totals > .composer-metrics-detail-field .composer-metrics-detail-value::before",
-      "font-weight",
-      "400",
-    ),
+    css.hasDeclaration(".composer-metrics-detail-totals > .composer-metrics-detail-field .composer-metrics-detail-value::before", "font-weight", "400"),
   );
-  assert.ok(
-    css.hasDeclaration(
-      ".composer-metrics-detail-totals > .composer-metrics-detail-field .composer-metrics-detail-value::after",
-      "font-weight",
-      "400",
-    ),
-  );
-  assert.ok(
-    css.hasDeclaration(".composer-metrics-detail-totals.is-single > .composer-metrics-detail-field", "grid-column", /^1\s*\/\s*-1$/),
-  );
+  assert.ok(css.hasDeclaration(".composer-metrics-detail-totals > .composer-metrics-detail-field .composer-metrics-detail-value::after", "font-weight", "400"));
+  assert.ok(css.hasDeclaration(".composer-metrics-detail-totals.is-single > .composer-metrics-detail-field", "grid-column", /^1\s*\/\s*-1$/));
   assert.ok(
     css.hasDeclaration(".composer-tooltip.composer-metrics-detail", "--detail-pad", "7px", {
       media: "(max-width: 340px)",
@@ -6183,10 +6112,7 @@ test("缓存写入的三种计价档只显示一格，先合计原始费用再�
       totalCostUsd: rows.reduce((a, r) => a + r.costUsd, 0),
       sessionTotalCostUsd: 80,
     };
-    const detail = c.composerMetricsDetail(
-      c.normalizeComposerMetrics(h.value({ billing, cachedInputTokens: 0, totalTokens: 25_000_000 })),
-      [],
-    );
+    const detail = c.composerMetricsDetail(c.normalizeComposerMetrics(h.value({ billing, cachedInputTokens: 0, totalTokens: 25_000_000 })), []);
     const root = c.element("div");
     detail.render(root);
     return flatten(root.children[1].children[0])
@@ -6281,11 +6207,7 @@ test("模型耗时、平均速度与平均首字遵循 8 项定稿口径：模�
   await h.flush();
   assert.match(shown(), /平均首字850ms/);
   assert.doesNotMatch(shown(), /输出速度|平均速度|模型耗时|生成耗时|999ms/);
-  assert.equal(
-    c.normalizeComposerMetrics(h.value({ avgTokensPerSecond: 0, avgSpeedTurns: 1 })).avgTokensPerSecond,
-    null,
-    "0 输出平均速度应被忽略",
-  );
+  assert.equal(c.normalizeComposerMetrics(h.value({ avgTokensPerSecond: 0, avgSpeedTurns: 1 })).avgTokensPerSecond, null, "0 输出平均速度应被忽略");
   // 新一轮发起但数据未更新前继续保留上一轮输出速度、平均速度、模型耗时与平均首字，新轮数据到达后立即切换。
   h.advance(2001);
   c.syncComposerMetrics();

@@ -13,12 +13,7 @@ import { messageImage } from "./media.js";
 export function claudeQuestionReplies(item) {
   const isClaudeQuestion = item?.source === "claude" && item.tool === "AskUserQuestion";
   const isAntigravityQuestion = item?.source === "antigravity" && item.tool === "ask_question";
-  if (
-    item?.type !== "dynamicToolCall" ||
-    (!isClaudeQuestion && !isAntigravityQuestion) ||
-    item.status !== "completed" ||
-    !Array.isArray(item.questionAnswers)
-  )
+  if (item?.type !== "dynamicToolCall" || (!isClaudeQuestion && !isAntigravityQuestion) || item.status !== "completed" || !Array.isArray(item.questionAnswers))
     return null;
   let questions = [];
   if (Array.isArray(item.arguments?.questions)) questions = item.arguments.questions;
@@ -125,9 +120,7 @@ function parseQuestionReplyEntries(reply) {
   }
   const raw = String(reply.answer).trim();
   if (!raw) return { unanswered: true, entries: [], freeNote: "" };
-  const knownOptions = Array.isArray(reply.options)
-    ? [...new Set(reply.options.map(option => String(option ?? "").trim()).filter(Boolean))]
-    : [];
+  const knownOptions = Array.isArray(reply.options) ? [...new Set(reply.options.map(option => String(option ?? "").trim()).filter(Boolean))] : [];
   const hasOptionSchema = reply.hasOptionSchema === true || knownOptions.length > 0;
   const isMulti = Boolean(reply.multi);
 

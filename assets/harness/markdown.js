@@ -135,8 +135,7 @@ export function markdownBlocks(text, remoteImages = [], options = {}) {
 // 4. 最后一行未闭合的 ** / ~~ 在已有非空白正文时临时补全，避免流式期间裸露星号。
 const STREAM_TRAILING_IMAGE_RE = /(^|\n)[^\S\n]*!\[[^\]\n]*(?:\](?:\([^)\n]*)?)?\s*$/u;
 const STREAM_INCOMPLETE_CITATION_RE = /\uE200[^\uE201]*$/u;
-const STREAM_TRAIL_LINE_SUFFIX_RE =
-  /((?:file:\/\/\/|\/?[a-z]:[\\/]|\.{1,2}[\\/]|\/)?[\p{L}\p{N}_.@+~-]+(?:[\\/][\p{L}\p{N}_.@+~-]+)*)(:|#L?)$/iu;
+const STREAM_TRAIL_LINE_SUFFIX_RE = /((?:file:\/\/\/|\/?[a-z]:[\\/]|\.{1,2}[\\/]|\/)?[\p{L}\p{N}_.@+~-]+(?:[\\/][\p{L}\p{N}_.@+~-]+)*)(:|#L?)$/iu;
 const STREAM_PUNCT_OR_SYM_RE = /[\p{P}\p{S}]/u;
 const STREAM_CJK_NON_PUNCT_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\u30FC\u3005-\u3007\uFF66-\uFF9F]/u;
 // 排除顿号、逗号、句号、分号、闭合引号/括号等绝不作为加粗开头的字符，防止“如 **、~~ 等符号”在流式态被误补成加粗。
@@ -369,12 +368,7 @@ function countStandaloneSingleStars(segment) {
       continue;
     }
     if (inlineLength != null) continue;
-    if (
-      segment[i] === "*" &&
-      !isEscapedAt(segment, i) &&
-      (segment[i - 1] !== "*" || isEscapedAt(segment, i - 1)) &&
-      segment[i + 1] !== "*"
-    ) {
+    if (segment[i] === "*" && !isEscapedAt(segment, i) && (segment[i - 1] !== "*" || isEscapedAt(segment, i - 1)) && segment[i + 1] !== "*") {
       count++;
     }
   }
@@ -436,12 +430,7 @@ function autoCloseLineDelimiter(text, delim, initialInlineLength = null) {
         }
       }
     }
-    if (
-      line.startsWith(delim, i) &&
-      !isEscapedAt(line, i) &&
-      (line[i - 1] !== ch0 || isEscapedAt(line, i - 1)) &&
-      line[i + delim.length] !== ch0
-    ) {
+    if (line.startsWith(delim, i) && !isEscapedAt(line, i) && (line[i - 1] !== ch0 || isEscapedAt(line, i - 1)) && line[i + delim.length] !== ch0) {
       const prevChar = i > 0 ? line[i - 1] : "";
       const nextChar = i + delim.length < line.length ? line[i + delim.length] : "";
       const canClose = openAt >= 0 && isStreamDelimiterRightFlanking(prevChar, nextChar);
@@ -755,8 +744,7 @@ export function restoreReadingAnchor(root, anchor) {
         ? replacementCharacter(anchor)
         : null;
   const rect = character ? characterRect(character.node, character.offset) : null;
-  const delta =
-    (rect ? rect.top : anchor.scope.getBoundingClientRect().top) - root.getBoundingClientRect().top - (rect ? anchor.top : anchor.scopeTop);
+  const delta = (rect ? rect.top : anchor.scope.getBoundingClientRect().top) - root.getBoundingClientRect().top - (rect ? anchor.top : anchor.scopeTop);
   if (!Number.isFinite(delta)) return false;
   if (Math.abs(delta) >= 0.5) root.scrollTop += delta;
   return true;
@@ -914,13 +902,7 @@ export function withStableMessageLayout(root, change, { follow = false, allowShr
 
 // 用户要求 PC 端主会话在打开/隐藏右侧标签页、拖拽调宽或窗口缩放导致宽度变化时，
 // 保持用户此前正在阅读的内容不跑偏；需同时避开 .messages 的 overflow-anchor:none 与程序改 scrollTop 引发的 onscroll 误判。
-export function createWidthScrollAnchor({
-  getRoot,
-  isFollowing,
-  onAdjust,
-  capture = captureReadingAnchor,
-  restore = restoreReadingAnchor,
-} = {}) {
+export function createWidthScrollAnchor({ getRoot, isFollowing, onAdjust, capture = captureReadingAnchor, restore = restoreReadingAnchor } = {}) {
   let lastWidth = 0,
     lastScrollTop = null,
     pinnedAnchor = null,
@@ -1211,10 +1193,7 @@ function resolveLocalFileLinkReference(link, rawPath, allowFilename) {
   return localFileReference(rawPath, true, allowFilename, { decode: false });
 }
 
-function bindSingleLocalFileReference(
-  link,
-  { openFile, openBrowser, getMenuOptions, openContextMenu, prefetchContextMenu, allowFilename = false } = {},
-) {
+function bindSingleLocalFileReference(link, { openFile, openBrowser, getMenuOptions, openContextMenu, prefetchContextMenu, allowFilename = false } = {}) {
   // 同时拦住缓存或其他渲染入口留下的纯文件名，不能只依赖 Markdown 新渲染结果。
   if (!link || !resolveLocalFileLinkReference(link, link.dataset?.localFilePath, allowFilename)) return false;
   if (link.dataset.localFileMenuBound === "true") return false;
@@ -1304,9 +1283,7 @@ function bindSingleLocalFileReference(
         .trim();
       const range = selection.getRangeAt(0);
       const intersectsLink =
-        typeof range.intersectsNode === "function"
-          ? range.intersectsNode(link)
-          : link.contains(range.startContainer) || link.contains(range.endContainer);
+        typeof range.intersectsNode === "function" ? range.intersectsNode(link) : link.contains(range.startContainer) || link.contains(range.endContainer);
       const crossesOutside = !link.contains(range.startContainer) || !link.contains(range.endContainer);
       if (selectedText && intersectsLink && crossesOutside) return;
     }
@@ -1316,11 +1293,7 @@ function bindSingleLocalFileReference(
     cancel(true);
     if (alreadyOpened) return;
     const hasPoint =
-      Number.isFinite(event.clientX) &&
-      Number.isFinite(event.clientY) &&
-      event.clientX >= 0 &&
-      event.clientY >= 0 &&
-      (event.clientX > 0 || event.clientY > 0);
+      Number.isFinite(event.clientX) && Number.isFinite(event.clientY) && event.clientX >= 0 && event.clientY >= 0 && (event.clientX > 0 || event.clientY > 0);
     const touchOrPen = (event.pointerType === "touch" || event.pointerType === "pen") && hasPoint;
     const keyboardTrigger = !touchOrPen && (event.button === -1 || event.pointerType === "" || event.pointerId === -1 || !hasPoint);
     const position = keyboardTrigger ? null : { x: event.clientX, y: event.clientY };
@@ -1420,8 +1393,7 @@ export function settlePendingFileReference(element, verdictOrExists, options = {
   const hasVerdictObj = verdictOrExists !== null && typeof verdictOrExists === "object";
   const exists = hasVerdictObj ? verdictOrExists.exists : verdictOrExists;
   if (typeof exists !== "boolean") return false;
-  const resolvedKind =
-    hasVerdictObj && (verdictOrExists.kind === "directory" || verdictOrExists.kind === "file") ? verdictOrExists.kind : null;
+  const resolvedKind = hasVerdictObj && (verdictOrExists.kind === "directory" || verdictOrExists.kind === "file") ? verdictOrExists.kind : null;
   const rawPath = element.dataset?.pendingFilePath || "";
   // 用户拍板方案 A1（2026-12-08）：已发送气泡内行内 `@path` 待定节点按存在性原位定态；
   // 存在则原位升级为可点击 <a> 并按真实 kind 校正目录/文件属性，不存在则切入温和灰字删除线降级态。

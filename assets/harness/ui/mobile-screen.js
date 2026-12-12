@@ -23,16 +23,9 @@ export const MOBILE_SCREEN_ENTER_FALLBACK_MS = MOTION_ENTER_FALLBACK_MS;
 export const MOBILE_SCREEN_VISIBLE_CLASS = "session-tools-visible";
 
 // 覆盖在主工作区之上的手机端互斥全屏工具路由键，集中维护防止多处硬编码漏清。
-export const MOBILE_SCREEN_ROUTE_KEYS = Object.freeze([
-  "elvesTools",
-  "elvesFiles",
-  "elvesTaskView",
-  "elvesSubagentsView",
-  "elvesSideCreation",
-]);
+export const MOBILE_SCREEN_ROUTE_KEYS = Object.freeze(["elvesTools", "elvesFiles", "elvesTaskView", "elvesSubagentsView", "elvesSideCreation"]);
 
-const DEFAULT_FOCUSABLE_SELECTOR =
-  "button:not(:disabled), input:not(:disabled), textarea:not(:disabled), select:not(:disabled), [tabindex='0'], a[href]";
+const DEFAULT_FOCUSABLE_SELECTOR = "button:not(:disabled), input:not(:disabled), textarea:not(:disabled), select:not(:disabled), [tabindex='0'], a[href]";
 
 // 底层工作区节点 inert 引用计数锁：避免 A 页 165ms 退场结束时把 B 页刚锁定的节点还原解锁，
 // 同时始终排除 .workspace-reader（PC 右侧标签栏由 syncLayout 独立管理）与 .session-tools-screen。
@@ -144,8 +137,7 @@ export function exitMobileScreen(screen, { animate = true, remove = false, fallb
     return { active: false, flush() {}, cancel() {} };
   }
   cancelMobileScreenExit(screen);
-  const alreadyHidden =
-    screen.hidden === true || (typeof screen.classList?.contains === "function" && !screen.classList.contains(MOBILE_SCREEN_VISIBLE_CLASS));
+  const alreadyHidden = screen.hidden === true || (typeof screen.classList?.contains === "function" && !screen.classList.contains(MOBILE_SCREEN_VISIBLE_CLASS));
   screen.inert = true;
   screen.classList?.remove?.(MOBILE_SCREEN_VISIBLE_CLASS);
 
@@ -178,11 +170,7 @@ export function exitMobileScreen(screen, { animate = true, remove = false, fallb
     else finishCallbacks.push(cb);
   };
   const shouldAnimate =
-    animate &&
-    !alreadyHidden &&
-    !prefersReducedMotion() &&
-    typeof screen.addEventListener === "function" &&
-    typeof setTimeout === "function";
+    animate && !alreadyHidden && !prefersReducedMotion() && typeof screen.addEventListener === "function" && typeof setTimeout === "function";
 
   const handle = {
     active: shouldAnimate,
@@ -236,14 +224,8 @@ export function restoreMobileScreenFocus(trigger, workspace) {
   // 关联会话整页（.workspace.related-session-view）隐藏主会话菜单按钮 #open-session-tools，
   // 此时从文件/变更页返回须将焦点归还给可见的 #related-session-back，避免焦点掉回 document.body。
   const relatedBack =
-    workspace?.querySelector?.("#related-session-back") ||
-    (typeof document !== "undefined" ? document.querySelector?.("#related-session-back") : null);
-  if (
-    relatedBack &&
-    !relatedBack.hidden &&
-    !relatedBack.disabled &&
-    (!relatedBack.getClientRects || relatedBack.getClientRects().length > 0)
-  ) {
+    workspace?.querySelector?.("#related-session-back") || (typeof document !== "undefined" ? document.querySelector?.("#related-session-back") : null);
+  if (relatedBack && !relatedBack.hidden && !relatedBack.disabled && (!relatedBack.getClientRects || relatedBack.getClientRects().length > 0)) {
     relatedBack.focus?.({ preventScroll: true });
   }
 }

@@ -99,12 +99,7 @@ function loadVideoPoster(image, path, loaded = () => {}, failed = () => {}) {
 export function videoPreviewMarkup(asset, label = "") {
   if (!remoteVideoPattern.test(asset?.url || "") || asset.poster !== `${asset.url}/poster`) return "";
   const escape = value =>
-    String(value)
-      .replaceAll("&", "&amp;")
-      .replaceAll("<", "&lt;")
-      .replaceAll(">", "&gt;")
-      .replaceAll('"', "&quot;")
-      .replaceAll("'", "&#39;");
+    String(value).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;").replaceAll("'", "&#39;");
   const name = escape(label || asset.name || "视频");
   // 正文只包含静态封面；这里不能创建 video、source 或指向视频的链接，也不设重复原生 title；
   // 完整 aria-label / aria-haspopup 统一在 DOMPurify 净化后由 bindMessageVideos 注入（避免被 ALLOW_ARIA_ATTR:false 剥离）。
@@ -260,8 +255,7 @@ export function bindMediaPreviewDismiss(dialog, media, viewport = media) {
   };
   const move = event => {
     // PC 和手机共用 6 个 CSS 像素的单击容差；拖动、滚动及双指操作结束后不能误关弹窗。
-    if (pressed?.id === event.pointerId && (Math.hypot(event.clientX - pressed.x, event.clientY - pressed.y) > 6 || !background(event)))
-      pressed = null;
+    if (pressed?.id === event.pointerId && (Math.hypot(event.clientX - pressed.x, event.clientY - pressed.y) > 6 || !background(event))) pressed = null;
   };
   const up = event => {
     pointers.delete(event.pointerId);
@@ -309,8 +303,7 @@ export function setVideoPreviewObserver(observer) {
 }
 
 export function openVideoPreview(trigger, source, poster, name, prepareAccess = () => {}, fileAccess = null) {
-  const validStagedVideo =
-    /^\/api\/input-files\/[0-9a-f-]{36}\/(?:[0-9]|1[0-5])\/video$/u.test(source || "") && poster === `${source}/poster`;
+  const validStagedVideo = /^\/api\/input-files\/[0-9a-f-]{36}\/(?:[0-9]|1[0-5])\/video$/u.test(source || "") && poster === `${source}/poster`;
   // 工作区视频有独立的项目/设备授权；编辑区暂存视频走 /api/input-files/<uuid>/<index>/video（按 device.id 隔离）。
   if (
     fileAccess
@@ -434,9 +427,7 @@ export function openVideoPreview(trigger, source, poster, name, prepareAccess = 
     () => {
       if (playbackDimensions) return playbackDimensions;
       const image = cover.naturalWidth && cover.naturalHeight ? cover : thumbnail;
-      return image?.naturalWidth && image.naturalHeight
-        ? { width: image.naturalWidth, height: image.naturalHeight }
-        : { width: 16, height: 9 };
+      return image?.naturalWidth && image.naturalHeight ? { width: image.naturalWidth, height: image.naturalHeight } : { width: 16, height: 9 };
     },
     { fillAvailable: true, alignedControls: controls },
   );
@@ -819,8 +810,7 @@ export function openVideoPreview(trigger, source, poster, name, prepareAccess = 
     dialog.remove();
     const hasOpenDialog = !!document.querySelector("dialog[open]");
     document.body.classList.toggle("modal-open", hasOpenDialog);
-    if (trigger?.isConnected && (!document.activeElement || document.activeElement === document.body) && !hasOpenDialog)
-      trigger.focus({ preventScroll: true });
+    if (trigger?.isConnected && (!document.activeElement || document.activeElement === document.body) && !hasOpenDialog) trigger.focus({ preventScroll: true });
     fileAccess?.onClose?.();
   };
   controls.append(play, progress, time);
@@ -925,9 +915,7 @@ export function loadAttachmentThumbnail(image, source, mime = "") {
     image.crossOrigin = "anonymous";
     image.setAttribute("data-remote-media", source);
   }
-  const candidates = remoteImagePattern.test(source)
-    ? [...remoteMediaCandidates(thumbnail), ...remoteMediaCandidates(source)]
-    : [remoteMediaUrl(source)];
+  const candidates = remoteImagePattern.test(source) ? [...remoteMediaCandidates(thumbnail), ...remoteMediaCandidates(source)] : [remoteMediaUrl(source)];
   image.attachmentRecovery = { source, candidates: [...new Set(candidates)], attempted: new Set(), failed: false };
   // 每条缩略图线路只尝试一次，再回退原图；显式重试时重新创建尝试列表。
   image.onerror = () => {
@@ -1018,9 +1006,7 @@ function copyAttachment(entry) {
 }
 
 function isQueuedFile(entry) {
-  return (
-    ["remote-file", "remote-folder"].includes(entry?.kind) && typeof entry.name === "string" && /^[a-f0-9]{64}$/u.test(entry.source || "")
-  );
+  return ["remote-file", "remote-folder"].includes(entry?.kind) && typeof entry.name === "string" && /^[a-f0-9]{64}$/u.test(entry.source || "");
 }
 
 function isFileAttachment(entry) {
@@ -1063,8 +1049,7 @@ function detectImageMime(bytes) {
   if (bytes.length >= 6 && ["GIF87a", "GIF89a"].includes(text(6))) return "image/gif";
   if (bytes.length >= 12 && text(4) === "RIFF" && String.fromCharCode(...bytes.slice(8, 12)) === "WEBP") return "image/webp";
   if (bytes.length >= 14 && text(2) === "BM") return "image/bmp";
-  if (bytes.length >= 6 && bytes[0] === 0 && bytes[1] === 0 && [1, 2].includes(bytes[2]) && bytes[3] === 0 && (bytes[4] || bytes[5]))
-    return "image/x-icon";
+  if (bytes.length >= 6 && bytes[0] === 0 && bytes[1] === 0 && [1, 2].includes(bytes[2]) && bytes[3] === 0 && (bytes[4] || bytes[5])) return "image/x-icon";
   if (bytes.length >= 16 && String.fromCharCode(...bytes.slice(4, 8)) === "ftyp") {
     const size = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(0);
     const brands = [String.fromCharCode(...bytes.slice(8, 12))];
@@ -1076,17 +1061,7 @@ function detectImageMime(bytes) {
 }
 
 const SVG_NS = "http://www.w3.org/2000/svg";
-const FORBIDDEN_SVG_TAGS = new Set([
-  "script",
-  "foreignobject",
-  "iframe",
-  "object",
-  "embed",
-  "animate",
-  "animatemotion",
-  "animatetransform",
-  "set",
-]);
+const FORBIDDEN_SVG_TAGS = new Set(["script", "foreignobject", "iframe", "object", "embed", "animate", "animatemotion", "animatetransform", "set"]);
 
 function normalizeSvgCss(value) {
   // 剥离 CSS 注释（含未闭合注释）并解码反斜杠/十六进制转义，防止 u/**/rl(...) 或 \75rl(...) 绕过。
@@ -1128,9 +1103,7 @@ function hasUnsafeSvgUrl(value) {
 function hasUnsafeSvgStyleValue(value) {
   const normalized = normalizeSvgCss(value);
   const lower = normalized.toLowerCase();
-  return (
-    /@import\b/u.test(lower) || /(?:javascript|vbscript):/u.test(lower) || /\bexpression\s*\(/u.test(lower) || hasUnsafeSvgUrl(normalized)
-  );
+  return /@import\b/u.test(lower) || /(?:javascript|vbscript):/u.test(lower) || /\bexpression\s*\(/u.test(lower) || hasUnsafeSvgUrl(normalized);
 }
 
 function isSafeSvgMarkup(text) {
@@ -1347,10 +1320,8 @@ async function readImageFile(file) {
   const declared = canonicalImageMime(file.type);
   let mime = detectImageMime(bytes);
   if (!mime && (declared === "image/svg+xml" || /\.svg$/iu.test(file.name || ""))) mime = "image/svg+xml";
-  if (!supportedMimes.has(mime) && !convertibleMimes.has(mime))
-    throw new Error("支持 PNG、JPEG、GIF、WebP、BMP、AVIF、SVG、ICO/CUR，请将其他格式转换后添加");
-  if ((supportedMimes.has(declared) || convertibleMimes.has(declared)) && declared !== mime)
-    throw new Error("图片扩展类型与实际内容不一致");
+  if (!supportedMimes.has(mime) && !convertibleMimes.has(mime)) throw new Error("支持 PNG、JPEG、GIF、WebP、BMP、AVIF、SVG、ICO/CUR，请将其他格式转换后添加");
+  if ((supportedMimes.has(declared) || convertibleMimes.has(declared)) && declared !== mime) throw new Error("图片扩展类型与实际内容不一致");
   let blob = new Blob([bytes], { type: mime }),
     dimensions;
   if (mime === "image/svg+xml") {
@@ -1524,9 +1495,7 @@ export function renderQueuedMessageAttachments(message) {
     const fallback = document.createElement("span");
     fallback.className = "queued-message-file-attachment queued-message-image-fallback";
     const label =
-      imageCount > 1
-        ? `共 ${imageCount} 张图片${fallbackNames.length ? `：${fallbackNames.join("、")}` : ""}`
-        : `图片：${fallbackNames[0] || "图片附件"}`;
+      imageCount > 1 ? `共 ${imageCount} 张图片${fallbackNames.length ? `：${fallbackNames.join("、")}` : ""}` : `图片：${fallbackNames[0] || "图片附件"}`;
     fallback.title = label;
     fallback.setAttribute("aria-label", label);
     fallback.append(icon("image"));
@@ -1548,8 +1517,7 @@ export function renderQueuedMessageAttachments(message) {
     const badge = document.createElement("span");
     badge.className = "queued-message-file-attachment";
     const fileNames = files.map(item => item.name).filter(Boolean);
-    badge.title =
-      files.length > 1 ? `共 ${files.length} 个文件附件：${fileNames.join("、")}` : `${isFolder ? "文件夹" : "文件"}：${file.name}`;
+    badge.title = files.length > 1 ? `共 ${files.length} 个文件附件：${fileNames.join("、")}` : `${isFolder ? "文件夹" : "文件"}：${file.name}`;
     badge.setAttribute("aria-label", badge.title);
     badge.append(attachmentFileIcon(file.path || file.name, isFolder));
     const nameEl = document.createElement("span");
@@ -1639,8 +1607,7 @@ export function createComposerAttachmentsController({
   // 用户要求全端全实例统一暂存架构：新后端声明 unifiedStagedInputs 时，桌面与远程、Codex/Claude/Antigravity
   // 全部统一走流式暂存原图；仅连接旧版后端时回退旧 desktopCodexImageInput 能力检测。
   const canStageImages = () => isUnified() || allowDesktop();
-  const isVideo = entry =>
-    (entry?.kind === "file" || entry?.kind === "remote-file") && !!entry.staged && allowVideoPreview() && !!stagedVideoUrl(entry);
+  const isVideo = entry => (entry?.kind === "file" || entry?.kind === "remote-file") && !!entry.staged && allowVideoPreview() && !!stagedVideoUrl(entry);
 
   const root = typeof document !== "undefined" ? document.createElement("div") : null;
   if (root) {
@@ -1669,8 +1636,7 @@ export function createComposerAttachmentsController({
     const declared = canonicalImageMime(file.type);
     let mime = detectImageMime(new Uint8Array(await file.slice(0, 256).arrayBuffer()));
     if (!mime && (declared === "image/svg+xml" || /\.svg$/iu.test(file.name || ""))) mime = "image/svg+xml";
-    if ((supportedMimes.has(declared) || convertibleMimes.has(declared)) && declared !== mime)
-      throw new Error("图片扩展类型与实际内容不一致");
+    if ((supportedMimes.has(declared) || convertibleMimes.has(declared)) && declared !== mime) throw new Error("图片扩展类型与实际内容不一致");
     let uploadBlob = file;
     if (!supportedMimes.has(mime)) {
       if (!isUnified() || !convertibleMimes.has(mime)) return readImageFile(file);
@@ -1712,8 +1678,7 @@ export function createComposerAttachmentsController({
     if (rootCount > 16) throw new Error("每条消息最多添加 16 个文件或文件夹");
     if (entryCount > 512) throw new Error("每条消息最多包含 512 个文件和目录项");
     validateLocalInputs(localFiles, { allowStaged: localFiles.some(entry => entry.staged) && isStagedSupported() });
-    if (list.filter(entry => !isFileAttachment(entry)).length + images.length > MAX_IMAGE_COUNT)
-      throw new Error(`每条消息最多添加 ${MAX_IMAGE_COUNT} 张图片`);
+    if (list.filter(entry => !isFileAttachment(entry)).length + images.length > MAX_IMAGE_COUNT) throw new Error(`每条消息最多添加 ${MAX_IMAGE_COUNT} 张图片`);
     const total = [...list, ...images].reduce((sum, entry) => sum + (entry.kind === "inline" ? entry.size : 0), 0);
     if (total > MAX_TOTAL_BYTES) throw new Error("图片总大小不能超过 12 MiB");
   }
@@ -1722,13 +1687,7 @@ export function createComposerAttachmentsController({
     const remove = document.createElement("button");
     remove.type = "button";
     remove.className = "composer-attachment-remove";
-    const label = isFileAttachment(entry)
-      ? ["folder", "remote-folder"].includes(entry.kind)
-        ? "文件夹"
-        : isVideo(entry)
-          ? "视频"
-          : "文件"
-      : "图片";
+    const label = isFileAttachment(entry) ? (["folder", "remote-folder"].includes(entry.kind) ? "文件夹" : isVideo(entry) ? "视频" : "文件") : "图片";
     remove.setAttribute("aria-label", `移除${label} ${entry.name}`);
     remove.title = `移除${label}`;
     remove.innerHTML =
@@ -1795,11 +1754,7 @@ export function createComposerAttachmentsController({
     } else {
       const image = document.createElement("img");
       image.className = "composer-attachment-image";
-      loadAttachmentThumbnail(
-        image,
-        entry.kind === "inline" ? entry.dataUrl : entry.kind === "staged-image" ? stagedImageUrl(entry) : entry.url,
-        entry.mime,
-      );
+      loadAttachmentThumbnail(image, entry.kind === "inline" ? entry.dataUrl : entry.kind === "staged-image" ? stagedImageUrl(entry) : entry.url, entry.mime);
       image.alt = entry.name;
       image.title = entry.name;
       image.decoding = "async";
@@ -1902,11 +1857,7 @@ export function createComposerAttachmentsController({
     if (!candidates.length) return false;
     if (isDisabled || isLocked || isReading) {
       reportNotice(
-        isLocked
-          ? isRemoteRemovalAllowed
-            ? "编辑排队消息时只能删除原图片，不能添加图片"
-            : "编辑时保留原附件，不能增删图片"
-          : "当前不能添加图片",
+        isLocked ? (isRemoteRemovalAllowed ? "编辑排队消息时只能删除原图片，不能添加图片" : "编辑时保留原附件，不能增删图片") : "当前不能添加图片",
         true,
       );
       return true;
@@ -2062,9 +2013,7 @@ export function createComposerAttachmentsController({
         for (const entry of checked) {
           const mime =
             classifyImages && staged && entry.kind === "file" && entry.staged
-              ? { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp" }[
-                  entry.name.split(".").at(-1).toLowerCase()
-                ]
+              ? { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp" }[entry.name.split(".").at(-1).toLowerCase()]
               : null;
           if (mime) {
             converted.push(await verifyStagedImage(entry, mime, signal));
@@ -2106,16 +2055,7 @@ export function createComposerAttachmentsController({
     return typeof bridge?.pasteStaged === "function" ? bridge.pasteStaged(canStageImages()) : bridge?.paste() || [];
   };
   const shouldFoldText = text => {
-    if (
-      disposed ||
-      typeof text !== "string" ||
-      text.length < LONG_PASTE_TEXT_THRESHOLD ||
-      isDisabled ||
-      isLocked ||
-      isReading ||
-      !allowFiles()
-    )
-      return false;
+    if (disposed || typeof text !== "string" || text.length < LONG_PASTE_TEXT_THRESHOLD || isDisabled || isLocked || isReading || !allowFiles()) return false;
     const { rootCount, entryCount } = countFileAttachmentEntries(list);
     return rootCount < 16 && entryCount + 2 <= 512;
   };
@@ -2355,15 +2295,7 @@ export function createComposerAttachmentsController({
       return true;
     },
     handleLocalPasteShortcut: event => {
-      if (
-        !composerLocalInputsSupported() ||
-        !event.ctrlKey ||
-        event.altKey ||
-        event.shiftKey ||
-        event.key.toLowerCase() !== "v" ||
-        event.repeat
-      )
-        return;
+      if (!composerLocalInputsSupported() || !event.ctrlKey || event.altKey || event.shiftKey || event.key.toLowerCase() !== "v" || event.repeat) return;
       const version = versionCounter,
         shortcut = ++pasteShortcutCounter;
       setTimeout(() => {
@@ -2422,8 +2354,7 @@ export function createComposerAttachmentsController({
             : [],
       ),
     localInputsPayload: () => list.filter(isLocalInput).map(copyLocalInput),
-    remoteAttachmentSources: () =>
-      list.flatMap(entry => (entry.kind === "remote" && typeof entry.source === "string" ? [entry.source] : [])),
+    remoteAttachmentSources: () => list.flatMap(entry => (entry.kind === "remote" && typeof entry.source === "string" ? [entry.source] : [])),
     remoteFileSources: () => list.filter(isQueuedFile).map(entry => entry.source),
     setAttachments: (value = [], { readOnly = false, removableRemote = false } = {}) => {
       if (disposed) return;
@@ -2462,11 +2393,7 @@ export function createComposerAttachmentsController({
               imageCount++ < MAX_IMAGE_COUNT
             )
               return [copyAttachment(entry)];
-            if (
-              entry?.kind === "remote" &&
-              (remoteImagePattern.test(entry.url) || safeInlineImageSource(entry.url)) &&
-              imageCount++ < MAX_IMAGE_COUNT
-            )
+            if (entry?.kind === "remote" && (remoteImagePattern.test(entry.url) || safeInlineImageSource(entry.url)) && imageCount++ < MAX_IMAGE_COUNT)
               return [copyAttachment(entry)];
             return [];
           })

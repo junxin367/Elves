@@ -99,17 +99,11 @@ test("筛选计数与表单校验", () => {
   assert.equal(filterMcpServers(servers, LOCAL_3, { filter: "disabled" }).length, 1);
   assert.equal(filterMcpServers(servers, LOCAL_3, { query: "tavily" }).length, 1);
 
-  const dup = validateMcpDraft(
-    { id: "context7", transport: "stdio", command: "npx", envRows: [] },
-    { mode: "create", existingIds: new Set(["context7"]) },
-  );
+  const dup = validateMcpDraft({ id: "context7", transport: "stdio", command: "npx", envRows: [] }, { mode: "create", existingIds: new Set(["context7"]) });
   assert.equal(dup.valid, false);
   assert.match(dup.errors.id, /已存在/);
 
-  const badUrl = validateMcpDraft(
-    { id: "my-http", transport: "http", url: "ftp://invalid", headerRows: [] },
-    { mode: "create", existingIds: new Set() },
-  );
+  const badUrl = validateMcpDraft({ id: "my-http", transport: "http", url: "ftp://invalid", headerRows: [] }, { mode: "create", existingIds: new Set() });
   assert.equal(badUrl.valid, false);
   assert.match(badUrl.errors.url, /http/);
 
@@ -499,10 +493,7 @@ test("MCP 环境分组 WSL 企鹅图标统一复用原生 wslIcon 且不染成�
   assert.equal(nativePngIconData(""), null);
 
   // 真实挂载 mcp-settings.js：确认桌面表头与移动端分组同时使用原生 PNG wslIcon，缺失/非法时回退内置 SVG
-  const instancesWithCustomWsl = [
-    ...LOCAL_3,
-    { id: "claude:wsl:arch", backend: "claude", name: "Claude", distribution: "Arch", isWsl: true, available: true },
-  ];
+  const instancesWithCustomWsl = [...LOCAL_3, { id: "claude:wsl:arch", backend: "claude", name: "Claude", distribution: "Arch", isWsl: true, available: true }];
   const sampleSnapshot = {
     ok: true,
     snapshotSeq: 1,
@@ -552,14 +543,8 @@ test("MCP 环境分组 WSL 企鹅图标统一复用原生 wslIcon 且不染成�
   const css = loadHarnessCss();
   const desktopWslDecls = css.getDeclarationEntries(".mcp-group-pill[data-env=wsl]");
   const mobileWslDecls = css.getDeclarationEntries(".mcp-mobile-env-glyph[data-env=wsl]");
-  assert.ok(
-    desktopWslDecls.length > 0 && desktopWslDecls.every(d => !d.value.includes("--info")),
-    "桌面 WSL 分组条不得使用蓝色 var(--info)",
-  );
-  assert.ok(
-    mobileWslDecls.length > 0 && mobileWslDecls.every(d => !d.value.includes("--info")),
-    "移动端 WSL 分组图标不得使用蓝色 var(--info)",
-  );
+  assert.ok(desktopWslDecls.length > 0 && desktopWslDecls.every(d => !d.value.includes("--info")), "桌面 WSL 分组条不得使用蓝色 var(--info)");
+  assert.ok(mobileWslDecls.length > 0 && mobileWslDecls.every(d => !d.value.includes("--info")), "移动端 WSL 分组图标不得使用蓝色 var(--info)");
   for (const sel of [
     ".mcp-group-pill > .ui-icon",
     ".mcp-group-pill > .mcp-env-native-icon",
@@ -658,9 +643,7 @@ test("MCP 导入弹窗在多实例凭据存在差异时支持单选来源，编�
         command: "uvx",
         args: ["mcp-server-tapd"],
         env: {},
-        instanceDiffs: [
-          { instanceId: "claude:local", summary: ["环境变量不同（TAPD_ACCESS_TOKEN）"], targetPreview: "uvx mcp-server-tapd" },
-        ],
+        instanceDiffs: [{ instanceId: "claude:local", summary: ["环境变量不同（TAPD_ACCESS_TOKEN）"], targetPreview: "uvx mcp-server-tapd" }],
       },
       instances: LOCAL_3,
       existingIds: new Set(["mcp-server-tapd"]),
@@ -676,9 +659,7 @@ test("MCP 导入弹窗在多实例凭据存在差异时支持单选来源，编�
       serverId: "mcp-server-tapd",
       server: {
         id: "mcp-server-tapd",
-        instanceDiffs: [
-          { instanceId: "claude:local", summary: ["环境变量不同（TAPD_ACCESS_TOKEN）"], targetPreview: "uvx mcp-server-tapd" },
-        ],
+        instanceDiffs: [{ instanceId: "claude:local", summary: ["环境变量不同（TAPD_ACCESS_TOKEN）"], targetPreview: "uvx mcp-server-tapd" }],
       },
       instances: LOCAL_3,
       hasWsl: false,

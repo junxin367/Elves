@@ -242,11 +242,9 @@ test("前端指标：export let 跨行/去注释、CSS !important 跨空格/去�
   ].join("\n");
   assert.equal(countFrontendExportLet(jsSrc), 2);
 
-  const cssSrc = [
-    "/* 注释里的 !important 不得计入 */",
-    '.a { color: red !important; content: "!important"; }',
-    ".b { display: block ! IMPORTANT; }",
-  ].join("\n");
+  const cssSrc = ["/* 注释里的 !important 不得计入 */", '.a { color: red !important; content: "!important"; }', ".b { display: block ! IMPORTANT; }"].join(
+    "\n",
+  );
   assert.equal(countCssImportant(cssSrc), 2);
 
   const tempRoot = await mkdtemp(join(tmpdir(), "elves-arch-preload-"));
@@ -328,8 +326,7 @@ test("端到端棘轮验证：干净夹具通过、加 501 行函数非零退出
     await writeText(
       tempRoot,
       "crates/elves-harness/src/lib.rs",
-      ["pub fn normal_fn(v: &mut Value) {", '    let _k = "_existingKey";', "    let _m = v.as_object_mut().unwrap();", "}"].join("\n") +
-        "\n",
+      ["pub fn normal_fn(v: &mut Value) {", '    let _k = "_existingKey";', "    let _m = v.as_object_mut().unwrap();", "}"].join("\n") + "\n",
     );
     await writeText(
       tempRoot,
@@ -417,11 +414,7 @@ test("端到端棘轮验证：干净夹具通过、加 501 行函数非零退出
 
     // 2) 故意制造 501 行函数 + 新增未登记内部键 -> 校验失败，--update 拒绝修改基线
     const beforeUpdateRaw = await readFile(baselinePath, "utf8");
-    await writeText(
-      tempRoot,
-      "crates/elves-harness/src/giant.rs",
-      `${makeFunctionLines("regressed_giant", 501)}\npub const BAD: &str = "_brandNewKey";\n`,
-    );
+    await writeText(tempRoot, "crates/elves-harness/src/giant.rs", `${makeFunctionLines("regressed_giant", 501)}\npub const BAD: &str = "_brandNewKey";\n`);
     const badMetrics = collectArchRatchetMetrics(tempRoot, {
       rustfmtRunner: mockFmtOk,
       frontendFormatRunner: mockFmtOk,
@@ -445,10 +438,10 @@ test("端到端棘轮验证：干净夹具通过、加 501 行函数非零退出
     await writeText(tempRoot, "assets/harness/demo.css", ".x { color: red !important; }\n");
     await writeText(tempRoot, "scripts/legacy.test.mjs", "export const clean = true;\n");
 
-    const updateCode = runCli(
-      ["--root", tempRoot, "--baseline", baselinePath, "--update", "--commit", "1111111111111111111111111111111111111111"],
-      { rustfmtRunner: mockFmtOk, frontendFormatRunner: mockFmtOk },
-    );
+    const updateCode = runCli(["--root", tempRoot, "--baseline", baselinePath, "--update", "--commit", "1111111111111111111111111111111111111111"], {
+      rustfmtRunner: mockFmtOk,
+      frontendFormatRunner: mockFmtOk,
+    });
     assert.equal(updateCode, 0);
     const updatedBaseline = JSON.parse(await readFile(baselinePath, "utf8"));
     assert.equal(updatedBaseline.baselineCommit, "1111111111111111111111111111111111111111");
@@ -571,12 +564,7 @@ test("ARCH-R14 旧窗口字段引用与相对导入兜底：覆盖 typeof ns.fn�
     });
     assert.deepEqual(
       hits.map(h => `${h.kind}:${h.expr}`),
-      [
-        'typeof:typeof ns.guardFn === "function"',
-        'typeof:typeof guardFn !== "function"',
-        "optional_call:ns.guardFn?.(...)",
-        "optional_call:guardFn?.(...)",
-      ],
+      ['typeof:typeof ns.guardFn === "function"', 'typeof:typeof guardFn !== "function"', "optional_call:ns.guardFn?.(...)", "optional_call:guardFn?.(...)"],
     );
   } finally {
     await rm(tempRoot, { recursive: true, force: true });

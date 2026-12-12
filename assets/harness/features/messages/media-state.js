@@ -17,12 +17,7 @@ import { bindImageContextMenu } from "../../ui/media-menu.js";
 import { activePopup, closePopup } from "../../ui/popup.js";
 import { enableImagePreviewZoom } from "../../ui/image-zoom.js";
 import { getPageLeaving, session } from "../../core/state.js";
-import {
-  conversationPaneFromNode,
-  getMainConversationPane,
-  getSideConversationPanes,
-  readMainSessionState,
-} from "../../core/pane-registry.js";
+import { conversationPaneFromNode, getMainConversationPane, getSideConversationPanes, readMainSessionState } from "../../core/pane-registry.js";
 import { privateInputScope } from "../session/capabilities.js";
 import { rememberTransientHistory } from "../session/related.js";
 import { composerScroll, messagesWidthAnchor } from "../shell-state.js";
@@ -193,8 +188,7 @@ export function openImagePreview(link, image) {
     dialog.remove();
     const hasOpenDialog = !!document.querySelector("dialog[open]");
     document.body.classList.toggle("modal-open", hasOpenDialog);
-    if (trigger?.isConnected && (!document.activeElement || document.activeElement === document.body) && !hasOpenDialog)
-      trigger.focus({ preventScroll: true });
+    if (trigger?.isConnected && (!document.activeElement || document.activeElement === document.body) && !hasOpenDialog) trigger.focus({ preventScroll: true });
   };
   document.body.classList.add("modal-open");
   dialog.showModal();
@@ -227,9 +221,7 @@ export function messageImageOwner(node, url) {
   const pane = conversationPaneFromNode(node);
   if (pane) {
     const rendered = pane.state.renderedItems.get(message?.dataset.key);
-    const item = pane.state.turns
-      .get(turnId)
-      ?.items?.find(entry => entry.id === rendered?.item?.id && message.dataset.key === `${turnId}:${entry.id}`);
+    const item = pane.state.turns.get(turnId)?.items?.find(entry => entry.id === rendered?.item?.id && message.dataset.key === `${turnId}:${entry.id}`);
     const asset = item?.remoteImages?.find(entry => entry.url === url && typeof entry.source === "string");
     if (!pane.threadId || !turnId || !item || !asset) return null;
     return {

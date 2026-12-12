@@ -26,10 +26,7 @@ export function validateRemoteAccessEnvironmentScope(scope, { runId, origin, tab
     invariant(typeof scope.workspace === "string" && scope.workspace.includes(runId), "独立测试工作区路径必须包含本轮 runId");
     invariant(Number.isSafeInteger(scope.processId) && scope.processId > 0, "独立测试服务缺少准确进程 identity");
     if (resources.includes("native-process"))
-      invariant(
-        Number.isSafeInteger(scope.nativeProcessId) && scope.nativeProcessId > 0,
-        "原生重启必须指向独立测试实例的准确 nativeProcessId",
-      );
+      invariant(Number.isSafeInteger(scope.nativeProcessId) && scope.nativeProcessId > 0, "原生重启必须指向独立测试实例的准确 nativeProcessId");
   }
   return scope;
 }

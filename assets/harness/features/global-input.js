@@ -13,21 +13,10 @@ import {
   pathMatchesSelector,
   resolvePaneFromEvent,
 } from "../core/overlay-coordinator.js";
-import {
-  getFocusedConversationPane,
-  getMainConversationPane,
-  setFocusedConversationPane,
-  readMainSessionState,
-} from "../core/pane-registry.js";
+import { getFocusedConversationPane, getMainConversationPane, setFocusedConversationPane, readMainSessionState } from "../core/pane-registry.js";
 import { finishQueueDrag } from "./queue/queue.js";
 import { queueDrag } from "./queue/state.js";
-import {
-  relatedNavigationOwner,
-  relatedSessionView,
-  relatedThreadOperations,
-  sideCreationHistoryKey,
-  sideCreationView,
-} from "./session/related-state.js";
+import { relatedNavigationOwner, relatedSessionView, relatedThreadOperations, sideCreationHistoryKey, sideCreationView } from "./session/related-state.js";
 import {
   dismissSideCreation,
   handleSideThreadShortcut,
@@ -61,14 +50,7 @@ export function installGlobalInputHandlers() {
   const isKeyboardNavigationKey = event => {
     if (!event || event.isComposing) return false;
     if (event.key === "Tab" || event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) return true;
-    if (
-      event.altKey &&
-      !event.ctrlKey &&
-      !event.metaKey &&
-      event.key === "ArrowDown" &&
-      event.target?.classList?.contains?.("ui-datetime-input")
-    )
-      return true;
+    if (event.altKey && !event.ctrlKey && !event.metaKey && event.key === "ArrowDown" && event.target?.classList?.contains?.("ui-datetime-input")) return true;
     if (event.ctrlKey || event.metaKey || event.altKey) return false;
     if (["ArrowUp", "ArrowDown"].includes(event.key) && event.target?.classList?.contains?.("menu-search")) return true;
     if (["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Home", "End", "PageUp", "PageDown"].includes(event.key)) {
@@ -116,8 +98,7 @@ export function installGlobalInputHandlers() {
     dismissOverlaysOutside(event, { kinds: ["quote-preview"] });
   });
   document.addEventListener("focusout", event => {
-    if (event.target?.closest?.(".model-button,.model-settings") && !event.relatedTarget?.closest?.(".model-button,.model-settings"))
-      checkModelMenuFocus();
+    if (event.target?.closest?.(".model-button,.model-settings") && !event.relatedTarget?.closest?.(".model-button,.model-settings")) checkModelMenuFocus();
   });
   window.addEventListener("blur", checkModelMenuFocus);
   // 捕获阶段先更新键盘导航模态并由 overlay-coordinator 仲裁通用弹出菜单（如输入框右键菜单），
@@ -230,15 +211,9 @@ export function installBackNavigationHandlers() {
       const target = event.state?.[sideCreationHistoryKey];
       if (sideCreationView && (target?.owner !== relatedNavigationOwner || target.requestId !== sideCreationView.record.id))
         dismissSideCreation({ canceled: true, animate: true });
-      if (
-        !sideCreationView &&
-        target?.owner === relatedNavigationOwner &&
-        !relatedSessionView &&
-        !document.querySelector(".workspace[hidden]")
-      ) {
+      if (!sideCreationView && target?.owner === relatedNavigationOwner && !relatedSessionView && !document.querySelector(".workspace[hidden]")) {
         const record = [...relatedThreadOperations.values()].find(
-          record =>
-            record.id === target.requestId && ownsRelatedOperation(record) && record.parentThreadId === readMainSessionState().selectedId,
+          record => record.id === target.requestId && ownsRelatedOperation(record) && record.parentThreadId === readMainSessionState().selectedId,
         );
         if (record) {
           record.autoOpen = true;

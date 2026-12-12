@@ -5,13 +5,7 @@ import { clearMobileScreenRoutes } from "../../ui/mobile-screen.js";
 import { readMainSessionState } from "../../core/pane-registry.js";
 import { getSidebar } from "../../core/state.js";
 import { isAntigravity, isClaude, normalizeRelatedView } from "../session/capabilities.js";
-import {
-  conversationHistoryKey,
-  conversationHistoryPosition,
-  relatedExitTransition,
-  relatedHistoryKey,
-  relatedSessionView,
-} from "../session/related-state.js";
+import { conversationHistoryKey, conversationHistoryPosition, relatedExitTransition, relatedHistoryKey, relatedSessionView } from "../session/related-state.js";
 
 export let selectionController = null;
 export function setSelectionController(value) {
@@ -34,10 +28,7 @@ export function selectedThreadProjectId() {
   if (!selectedId || !getSidebar()) return "";
   const projects = getSidebar().projects || [];
   const summary = [...(getSidebar().recent || []), ...(getSidebar().pinnedThreads || [])].find(item => item.id === selectedId);
-  const projectId =
-    summary?.projectId !== undefined
-      ? summary.projectId
-      : projects.find(project => project.threads?.some(item => item.id === selectedId))?.id;
+  const projectId = summary?.projectId !== undefined ? summary.projectId : projects.find(project => project.threads?.some(item => item.id === selectedId))?.id;
   return projects.some(project => project.id === projectId) ? projectId : "";
 }
 export function syncThreadHash(id, { replace = false } = {}) {

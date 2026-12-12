@@ -38,9 +38,7 @@ function claudeEventText(item) {
   // 用户要求回顾消息沿用 Claude CLI 原生的“※ recap:”前缀，不再显示中文名称。
   if (item.kind === "awaySummary") return { label: `※ recap: ${clip(text, 160)}`, description: text || "原生回顾没有内容。" };
   if (item.kind === "stopHook") {
-    const details = [item.reason, ...(Array.isArray(item.errors) ? item.errors : [])].filter(
-      value => typeof value === "string" && value.trim(),
-    );
+    const details = [item.reason, ...(Array.isArray(item.errors) ? item.errors : [])].filter(value => typeof value === "string" && value.trim());
     return {
       label: item.prevented ? "Stop Hook 阻止了继续执行" : "Stop Hook 执行出错",
       description: details.join("\n") || "原生记录没有提供原因。",
@@ -52,17 +50,7 @@ function claudeEventText(item) {
 // 压缩、目标已完成/已取消、模型切换、任务通知与 Claude 提示均通过此函数渲染，
 // 共用全局双侧渐隐横线（.transcript-event）、图标、文案、主题化点击固定详情气泡及原位节点复用逻辑。
 export function renderTranscriptEventLine(
-  {
-    id = "",
-    variantClass = "",
-    iconName = "info",
-    label = "",
-    description = "",
-    working = false,
-    role = "note",
-    enableTooltip = true,
-    reuseKey = "",
-  },
+  { id = "", variantClass = "", iconName = "info", label = "", description = "", working = false, role = "note", enableTooltip = true, reuseKey = "" },
   previous = null,
 ) {
   const node = previous || element("div");
@@ -98,8 +86,7 @@ export function renderTranscriptEventLine(
     node.replaceChildren(symbol, text, info);
   }
   if (pinnableTooltip) {
-    const hasExpanded =
-      typeof info.hasAttribute === "function" ? info.hasAttribute("aria-expanded") : Boolean(info.attributes?.["aria-expanded"]);
+    const hasExpanded = typeof info.hasAttribute === "function" ? info.hasAttribute("aria-expanded") : Boolean(info.attributes?.["aria-expanded"]);
     if (!hasExpanded) info.setAttribute("aria-expanded", "false");
   } else {
     // 必须先关闭已固定的气泡（tooltip.close 内部会回写 aria-expanded="false"），再移除 aria-expanded 属性。
@@ -127,8 +114,7 @@ function goalCompletedEventPresentation(item) {
   const objective = typeof item.objective === "string" ? item.objective.trim() : "";
   if (objective) details.push(`目标：${objective}`);
   const validCount = value => Number.isSafeInteger(value) && value >= 0;
-  const completedAtMs =
-    validCount(item.completedAtMs) && item.completedAtMs > 0 && item.completedAtMs <= 8640000000000000 ? item.completedAtMs : null;
+  const completedAtMs = validCount(item.completedAtMs) && item.completedAtMs > 0 && item.completedAtMs <= 8640000000000000 ? item.completedAtMs : null;
   if (completedAtMs) details.push(`完成时间：${formatDateTime(completedAtMs)}`);
   const durationMs = validCount(item.durationMs) && (item.durationMs > 0 || item.durationSource === "native") ? item.durationMs : null;
   if (durationMs != null) {
@@ -172,9 +158,7 @@ export function renderTranscriptEvent(item, previous, ctx = null) {
   // 用户要求切回会话仍显示压缩状态；服务历史可能只有起止时间，不能等下一条实时消息补 completed。
   const status = typeof item.status === "string" ? item.status : item.status?.type;
   const ended =
-    item.completed === true ||
-    Number.isFinite(item.completedAtMs) ||
-    ["completed", "failed", "interrupted", "cancelled", "canceled"].includes(status);
+    item.completed === true || Number.isFinite(item.completedAtMs) || ["completed", "failed", "interrupted", "cancelled", "canceled"].includes(status);
   const compacting =
     compaction &&
     !ended &&
@@ -212,9 +196,7 @@ export function renderTranscriptEvent(item, previous, ctx = null) {
             : compacting && item.phase === "stopping"
               ? "已请求停止压缩，等待原生执行结束。"
               : compacting
-                ? `正在缩短较早的会话上下文。${
-                    compactionQueueSendReason(ctx?.threadId) || "可继续编辑并发送普通消息，消息会加入原生队列，在压缩完成后执行。"
-                  }`
+                ? `正在缩短较早的会话上下文。${compactionQueueSendReason(ctx?.threadId) || "可继续编辑并发送普通消息，消息会加入原生队列，在压缩完成后执行。"}`
                 : ended
                   ? "已缩短较早的会话上下文，以便继续处理后续消息。"
                   : "尚未收到明确的压缩完成状态，请以原生会话为准。";
@@ -243,9 +225,7 @@ export function renderTranscriptEvent(item, previous, ctx = null) {
       if (validCount(item.postTokens) && ended && !failed && !interrupted && status !== "unknown" && item.outcome !== "noop") {
         details.push(`压缩后：${formatTokenCount(item.postTokens)}`);
         if (validCount(item.preTokens) && item.preTokens > 0 && item.postTokens <= item.preTokens)
-          details.push(
-            `缩减：${(((item.preTokens - item.postTokens) / item.preTokens) * 100).toLocaleString("zh-CN", { maximumFractionDigits: 1 })}%`,
-          );
+          details.push(`缩减：${(((item.preTokens - item.postTokens) / item.preTokens) * 100).toLocaleString("zh-CN", { maximumFractionDigits: 1 })}%`);
       }
     }
     // 用户要求 AGY 自动压缩在原生缺省时长时自行计算接近准确的耗时并直接展示，不额外附加“计算/估算”后缀。
@@ -283,15 +263,7 @@ export function renderTranscriptEvent(item, previous, ctx = null) {
     {
       id: item.id || "",
       variantClass: compaction ? "context-compaction" : notification ? "task-notification" : claudeEvent ? "claude-event" : "model-change",
-      iconName: compaction
-        ? "compaction"
-        : notification
-          ? "play"
-          : item.type === "claudeLocalCommand"
-            ? "terminal"
-            : claudeEvent
-              ? "info"
-              : "model",
+      iconName: compaction ? "compaction" : notification ? "play" : item.type === "claudeLocalCommand" ? "terminal" : claudeEvent ? "info" : "model",
       label,
       description,
       working: compacting && item.status !== "failed",
@@ -508,8 +480,7 @@ export function genericToolPresentation(item) {
     surfaces.some(surface => surface?.kind === "browserUse") ||
     item.pluginId === "unified-computer-use@openai-bundled" ||
     /(?:^|[\s_-])(?:browser|chrome|cua)(?:$|[\s_-])/i.test(`${item.server || ""} ${item.tool || ""}`);
-  const title =
-    typeof item.arguments?.title === "string" ? Array.from(item.arguments.title.replace(/\s+/g, " ").trim()).slice(0, 80).join("") : "";
+  const title = typeof item.arguments?.title === "string" ? Array.from(item.arguments.title.replace(/\s+/g, " ").trim()).slice(0, 80).join("") : "";
   return { icon: browser ? "globe" : "toolModules", description: title || readableToolName(item) };
 }
 export function reasoningPreviewText(item) {

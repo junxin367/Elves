@@ -205,11 +205,7 @@ export function mountSkillsSettings(host) {
   titleBadge.hidden = true;
   titleRow.append(titleEl, infoTrigger, titleBadge);
 
-  const subtitleEl = element(
-    "p",
-    "appearance-hint mcp-page-subtitle",
-    "统一管理已接入实例的用户级 Skills，勾选对应实例即同步写入并立即生效。",
-  );
+  const subtitleEl = element("p", "appearance-hint mcp-page-subtitle", "统一管理已接入实例的用户级 Skills，勾选对应实例即同步写入并立即生效。");
   heading.append(titleRow, subtitleEl);
 
   const headerActions = element("div", "mcp-header-actions");
@@ -308,8 +304,7 @@ export function mountSkillsSettings(host) {
   root.append(header, toolbar, cardHost, footer);
   host.replaceChildren(root);
 
-  const narrowMedia =
-    typeof window !== "undefined" && typeof window.matchMedia === "function" ? window.matchMedia("(max-width: 960px)") : null;
+  const narrowMedia = typeof window !== "undefined" && typeof window.matchMedia === "function" ? window.matchMedia("(max-width: 960px)") : null;
   const detectCompactHeader = () => {
     const width = cardHost.getBoundingClientRect?.().width || 0;
     return Boolean(narrowMedia?.matches) || (width > 0 && width < SKILL_NARROW_CONTAINER_PX);
@@ -531,17 +526,11 @@ export function mountSkillsSettings(host) {
     if (loadingInitial) return;
     if (conflict) {
       const wrap = element("span", "mcp-footer-status-inline is-warning");
-      wrap.append(
-        icon("warning"),
-        element("span", "", localState.conflictMessage || "实例 Skills 目录已在外部变化，已暂停写入，请点击右侧「重新读取」核对。"),
-      );
+      wrap.append(icon("warning"), element("span", "", localState.conflictMessage || "实例 Skills 目录已在外部变化，已暂停写入，请点击右侧「重新读取」核对。"));
       footerStatus.append(wrap);
     } else if (showImportDot) {
       const wrap = element("span", "mcp-footer-status-inline is-info");
-      wrap.append(
-        icon("info"),
-        element("span", "", `在各实例用户目录中发现 ${discovered.length} 个未纳管或存在差异的 Skill，点击右上角「从实例导入」查看。`),
-      );
+      wrap.append(icon("info"), element("span", "", `在各实例用户目录中发现 ${discovered.length} 个未纳管或存在差异的 Skill，点击右上角「从实例导入」查看。`));
       footerStatus.append(wrap);
     } else if (readOnly) {
       const wrap = element("span", "mcp-footer-status-inline is-warning");
@@ -791,11 +780,7 @@ export function mountSkillsSettings(host) {
       if (!iconOnly) {
         head.append(element("span", "mcp-inst-head-name", inst.name));
       }
-      const cnt = element(
-        "span",
-        `mcp-inst-head-count${!inst.available ? " is-err" : count > 0 ? " has-active" : ""}`,
-        inst.available ? String(count) : "!",
-      );
+      const cnt = element("span", `mcp-inst-head-count${!inst.available ? " is-err" : count > 0 ? " has-active" : ""}`, inst.available ? String(count) : "!");
       head.append(cnt);
       th.append(head);
       instRow.append(th);
@@ -822,17 +807,14 @@ export function mountSkillsSettings(host) {
         if (remote) return "已开启 · 点击取消链接并关闭";
         return `已开启（${linkKind}）· 点击移除 ${inst.skillsDirPath || "目标目录"} 中的链接（保留源文件）`;
       }
-      return remote
-        ? "已关闭 · 点击建立软链接并开启"
-        : `已关闭 · 点击在 ${inst.skillsDirPath || "目标目录"} 创建指向 ~/.agents/skills 的${linkKind}`;
+      return remote ? "已关闭 · 点击建立软链接并开启" : `已关闭 · 点击在 ${inst.skillsDirPath || "目标目录"} 创建指向 ~/.agents/skills 的${linkKind}`;
     };
 
     // 表格数据行
     const tbody = document.createElement("tbody");
     for (const skill of list) {
       const activeCount = enabledCountForSkill(skill, instances);
-      const isConflictRow =
-        localState.conflictPending && (!localState.conflictInstanceId || Boolean(skill.enabled?.[localState.conflictInstanceId]));
+      const isConflictRow = localState.conflictPending && (!localState.conflictInstanceId || Boolean(skill.enabled?.[localState.conflictInstanceId]));
 
       const tr = element("tr", activeCount === 0 ? "is-inactive" : "");
 
@@ -908,10 +890,7 @@ export function mountSkillsSettings(host) {
         const actWrap = element("div", "mcp-row-actions");
         const editDisabled = readOnly || localState.conflictPending;
         const editWrap = element("span", "mcp-tip-wrap");
-        editWrap.setAttribute(
-          "data-tip-text",
-          readOnly ? "只读访问无法编辑" : localState.conflictPending ? "请先重新读取核对目录" : "编辑 Skill",
-        );
+        editWrap.setAttribute("data-tip-text", readOnly ? "只读访问无法编辑" : localState.conflictPending ? "请先重新读取核对目录" : "编辑 Skill");
         const editBtn = button(
           "",
           `编辑 ${skill.name || skill.id}`,
@@ -960,8 +939,7 @@ export function mountSkillsSettings(host) {
     const mobileList = element("div", "mcp-mobile-list");
     for (const skill of list) {
       const activeCount = enabledCountForSkill(skill, instances);
-      const isConflictRow =
-        localState.conflictPending && (!localState.conflictInstanceId || Boolean(skill.enabled?.[localState.conflictInstanceId]));
+      const isConflictRow = localState.conflictPending && (!localState.conflictInstanceId || Boolean(skill.enabled?.[localState.conflictInstanceId]));
       const card = element("div", "mcp-mobile-item");
       const head = element("div", "mcp-mobile-head");
       const info = element("div", "mcp-mobile-info");
@@ -982,10 +960,7 @@ export function mountSkillsSettings(host) {
       if (showActionsCol) {
         const actWrap = element("div", "mcp-row-actions");
         const editWrap = element("span", "mcp-tip-wrap");
-        editWrap.setAttribute(
-          "data-tip-text",
-          readOnly ? "只读访问无法编辑" : localState.conflictPending ? "请先重新读取核对目录" : "编辑 Skill",
-        );
+        editWrap.setAttribute("data-tip-text", readOnly ? "只读访问无法编辑" : localState.conflictPending ? "请先重新读取核对目录" : "编辑 Skill");
         const editBtn = button(
           "",
           `编辑 ${skill.name || skill.id}`,
@@ -997,12 +972,7 @@ export function mountSkillsSettings(host) {
         editBtn.disabled = readOnly || localState.conflictPending;
         editBtn.append(icon("edit"));
         editWrap.append(editBtn);
-        const moreBtn = button(
-          "",
-          `${skill.name || skill.id} 更多操作`,
-          () => openRowMenu(moreBtn, skill, `mmore:${skill.id}`),
-          "icon-button",
-        );
+        const moreBtn = button("", `${skill.name || skill.id} 更多操作`, () => openRowMenu(moreBtn, skill, `mmore:${skill.id}`), "icon-button");
         moreBtn.setAttribute("data-mcp-focus", `mmore:${skill.id}`);
         moreBtn.setAttribute("aria-haspopup", "menu");
         moreBtn.setAttribute("aria-expanded", "false");
@@ -1161,8 +1131,7 @@ export function mountSkillsSettings(host) {
       query: localState.query,
       filter: localState.filter,
     });
-    countLabel.textContent =
-      localState.query || localState.filter !== "all" ? `匹配 ${list.length} / ${skills.length} 个 Skill` : `${skills.length} 个 Skill`;
+    countLabel.textContent = localState.query || localState.filter !== "all" ? `匹配 ${list.length} / ${skills.length} 个 Skill` : `${skills.length} 个 Skill`;
 
     if (!list.length) {
       const block = createStateBlock({
@@ -1418,11 +1387,7 @@ export function mountSkillsSettings(host) {
       } catch (error) {
         if (localState.disposed || currentScopeKey() !== expectedScope) return;
         if (isPauseWriteError(error, { allowPlain409: true })) {
-          markConflictFromError(
-            error,
-            inst.id,
-            `${instanceDisplayLabel(inst)} Skills 目录已在外部变化，已暂停写入，请点击右侧「重新读取」核对。`,
-          );
+          markConflictFromError(error, inst.id, `${instanceDisplayLabel(inst)} Skills 目录已在外部变化，已暂停写入，请点击右侧「重新读取」核对。`);
           notice(localState.conflictMessage, true);
         } else {
           notice(error?.message || "切换 Skill 开关失败，请重试", true);
@@ -1613,8 +1578,7 @@ export function mountSkillsSettings(host) {
             : await api("/api/settings/skills", { action: "read", force: true }, undefined, controller.signal, {
                 resourcePriority: silent ? "background" : "foreground",
               });
-      if (localState.disposed || token !== localState.requestToken || startEpoch !== hotCacheEpoch || currentScopeKey() !== scopeKey)
-        return;
+      if (localState.disposed || token !== localState.requestToken || startEpoch !== hotCacheEpoch || currentScopeKey() !== scopeKey) return;
       if (res?.ok !== true) throw new Error(res?.message || "读取统一 Skills 配置失败");
       applyServerSnapshot(res, { clearConflict: true, forceSeq: true });
     } catch (error) {
@@ -1671,14 +1635,7 @@ export function mountSkillsSettings(host) {
       void loadSnapshot({ force: false, silent: false });
     },
     preload() {
-      if (
-        localState.disposed ||
-        localState.conflictPending ||
-        pendingMutations > 0 ||
-        readHotCache()?.fresh ||
-        localState.loading ||
-        localState.revalidating
-      )
+      if (localState.disposed || localState.conflictPending || pendingMutations > 0 || readHotCache()?.fresh || localState.loading || localState.revalidating)
         return;
       if (!getConnected() || session?.capabilities?.unifiedSkills !== true) return;
       const scopeKey = currentScopeKey();

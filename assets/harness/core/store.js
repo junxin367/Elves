@@ -337,11 +337,7 @@ export function createStore(initialState, options = {}) {
       throw new TypeError("subscribeSelector 需要传入 listener 函数");
     }
     const sliceEquals =
-      typeof equalsOrOptions === "function"
-        ? equalsOrOptions
-        : typeof equalsOrOptions?.equals === "function"
-          ? equalsOrOptions.equals
-          : Object.is;
+      typeof equalsOrOptions === "function" ? equalsOrOptions : typeof equalsOrOptions?.equals === "function" ? equalsOrOptions.equals : Object.is;
     const fireImmediately = typeof equalsOrOptions === "object" && equalsOrOptions !== null && equalsOrOptions.fireImmediately === true;
 
     /** @type {T} */
@@ -464,5 +460,4 @@ export const SESSION_STORE_SYNCING_DEFAULT_MESSAGE = "会话记录正在同步�
 /** @param {any} e */
 export const isSessionStoreSyncingError = e => Boolean(e && e.errorCode === SESSION_STORE_SYNCING_ERROR_CODE);
 /** @param {any} e */
-export const sessionStoreSyncingMessage = e =>
-  typeof e?.message === "string" && e.message.trim() ? e.message.trim() : SESSION_STORE_SYNCING_DEFAULT_MESSAGE;
+export const sessionStoreSyncingMessage = e => (typeof e?.message === "string" && e.message.trim() ? e.message.trim() : SESSION_STORE_SYNCING_DEFAULT_MESSAGE);

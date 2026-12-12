@@ -536,11 +536,7 @@ test("Token 弹窗在新轮发起但数据未更新前仍可打开并展示上�
   open = true;
   hooks.onOpen();
   assert.ok(currentContent, "新一轮数据未更新前点击弹窗必须能正常打开（content 非空）");
-  assert.match(
-    renderedText(currentContent),
-    /本轮1M.*累计5M.*输出速度48tk\/s.*本轮耗时18s.*模型耗时1s/,
-    "更新前弹窗继续展示上一轮完整数据",
-  );
+  assert.match(renderedText(currentContent), /本轮1M.*累计5M.*输出速度48tk\/s.*本轮耗时18s.*模型耗时1s/, "更新前弹窗继续展示上一轮完整数据");
   assert.equal(c.composerMetricsState.durationTimer, null, "展示上一轮冻结数据时不得误启动读秒计时器");
 
   // 3) 新一轮 Token 数据到达后，已打开的弹窗自动刷新为新一轮数据并按新轮启动墙钟读秒。
@@ -560,11 +556,7 @@ test("Token 弹窗在新轮发起但数据未更新前仍可打开并展示上�
   await h.flush();
   assert.ok(currentContent, "新一轮数据到达后弹窗保持打开");
   assert.notEqual(currentContent.key, prevContent.key, "新一轮数据到达后详情 key 必须变化以触发原地刷新");
-  assert.match(
-    renderedText(currentContent),
-    /本轮1\.3k.*累计5M.*输出速度100tk\/s.*本轮耗时3s.*模型耗时1s/,
-    "新一轮数据到达后弹窗立即显示更新后的新轮数据",
-  );
+  assert.match(renderedText(currentContent), /本轮1\.3k.*累计5M.*输出速度100tk\/s.*本轮耗时3s.*模型耗时1s/, "新一轮数据到达后弹窗立即显示更新后的新轮数据");
   assert.ok(c.composerMetricsState.durationTimer != null, "切到运行中的新一轮数据后应启动每秒墙钟读秒");
 
   // 4) 切换会话 / resetComposerMetrics 仍立即清空并关闭旧浮层。
@@ -589,10 +581,9 @@ test("Token 弹窗在新轮发起但数据未更新前仍可打开并展示上�
   );
   assert.ok(sideSummary.timingData.some(([k, v]) => k === "平均速度" && v === "92tk/s"));
   assert.ok(sideSummary.details.some(line => line.includes("平均速度 92tk/s（3轮均值）")));
-  const zeroSummary = c.composerMetricsTimingSummary(
-    c.normalizeComposerMetrics(h.value({ source: "codex-side", avgTokensPerSecond: 0, avgSpeedTurns: 1 })),
-    { showSnapshot: true },
-  );
+  const zeroSummary = c.composerMetricsTimingSummary(c.normalizeComposerMetrics(h.value({ source: "codex-side", avgTokensPerSecond: 0, avgSpeedTurns: 1 })), {
+    showSnapshot: true,
+  });
   assert.ok(!zeroSummary.timingData.some(([k]) => k === "平均速度"), "0 速度不进入侧边或主面板弹窗");
 });
 
@@ -889,14 +880,7 @@ test("任务清单累计触控板小数像素，按行和页换算，保留缩�
   assert.equal(h.list.scrollTop, 201);
   h.wheel(1, { deltaMode: 2 });
   assert.equal(h.list.scrollTop, 321);
-  for (const options of [
-    { ctrlKey: true },
-    { metaKey: true },
-    { shiftKey: true },
-    { deltaX: 100 },
-    { cancelable: false },
-    { defaultPrevented: true },
-  ]) {
+  for (const options of [{ ctrlKey: true }, { metaKey: true }, { shiftKey: true }, { deltaX: 100 }, { cancelable: false }, { defaultPrevented: true }]) {
     const before = h.list.scrollTop;
     const event = h.wheel(40, options);
     assert.equal(h.list.scrollTop, before);
@@ -1027,9 +1011,7 @@ test("会话实例接入方式、WebSocket 开关、删除 Codex 记忆与本机
   wsSwitch.checked = true;
   wsSwitch.onchange();
   await delay(10);
-  assert.ok(
-    desktopUnnamed.apiCalls.some(call => call.payload.operation === "save" && call.payload.settings?.responsesWebsocketEnabled === true),
-  );
+  assert.ok(desktopUnnamed.apiCalls.some(call => call.payload.operation === "save" && call.payload.settings?.responsesWebsocketEnabled === true));
   assert.equal(desktopUnnamed.findById("settings-general-responsesWebsocketEnabled")?.checked, true);
 
   // 点击「删除」按钮经二次危险确认后调用 resetMemories。
@@ -1169,11 +1151,7 @@ test("会话实例接入方式、WebSocket 开关、删除 Codex 记忆与本机
   assert.equal(agyNeedOnboardingCancel.confirms[0].action, "打开终端完成登录与引导");
   assert.equal(agyNeedOnboardingCancel.confirms[0].danger, false);
   assert.equal(agyNeedOnboardingCancel.confirms[0].className, "agy-onboarding-confirmation");
-  assert.equal(
-    agyNeedOnboardingCancel.apiCalls.filter(call => call.payload.operation === "login").length,
-    1,
-    "取消弹窗后不得发起第二次登录启动请求",
-  );
+  assert.equal(agyNeedOnboardingCancel.apiCalls.filter(call => call.payload.operation === "login").length, 1, "取消弹窗后不得发起第二次登录启动请求");
   assert.equal(agyNeedOnboardingCancel.findById("settings-general-login-entry")?.disabled, false, "取消后应恢复登录按钮可用");
   assert.equal(agyNeedOnboardingCancel.page.querySelector(".instance-identity-hint")?.textContent, "尚未登录账号，登录后即可使用此实例。");
   agyNeedOnboardingCancel.mounted.dispose();
@@ -1271,11 +1249,7 @@ test("会话实例接入方式、WebSocket 开关、删除 Codex 记忆与本机
   await agyExternalLoginWhileConfirming.mounted.show(true);
   resolveDeferredConfirm(true);
   await delay(15);
-  assert.equal(
-    agyExternalLoginWhileConfirming.apiCalls.filter(call => call.payload.operation === "login").length,
-    1,
-    "弹窗期间已登录时不得再二次请求拉起终端",
-  );
+  assert.equal(agyExternalLoginWhileConfirming.apiCalls.filter(call => call.payload.operation === "login").length, 1, "弹窗期间已登录时不得再二次请求拉起终端");
   assert.equal(agyExternalLoginWhileConfirming.page.querySelector(".instance-identity-email")?.textContent, "don***@example.com");
   agyExternalLoginWhileConfirming.mounted.dispose();
 
@@ -1339,9 +1313,7 @@ test("会话实例接入方式、WebSocket 开关、删除 Codex 记忆与本机
   await delay(15);
   assert.equal(typeof resolveDeferredLogout, "function", "应进入 logging_out 异步请求窗口");
   const instanceSelect = agyLogoutBusyAndRefreshFail.findById("settings-general-instance");
-  const reloadBtn = agyLogoutBusyAndRefreshFail.page
-    .querySelectorAll("button")
-    .find(btn => btn.getAttribute("aria-label") === "重新读取当前实例设置");
+  const reloadBtn = agyLogoutBusyAndRefreshFail.page.querySelectorAll("button").find(btn => btn.getAttribute("aria-label") === "重新读取当前实例设置");
   assert.equal(instanceSelect?.disabled, true, "logging_out 期间必须锁定实例切换下拉");
   assert.equal(reloadBtn?.disabled, true, "logging_out 期间必须锁定重新读取按钮");
   resolveDeferredLogout();
@@ -1972,14 +1944,8 @@ test("统一 Token 与时间格式化工具覆盖 k/M/B、d/h/m/s/ms 与 24 小�
       const { activityPresentation } = await loader.importModule("features/messages/activity-state.js");
       assert.equal(activityPresentation({ id: "t1", status: "completed", durationMs: 0, items: [] }, false).text, "用时 1秒");
       assert.equal(activityPresentation({ id: "t2", status: "completed", durationMs: 92345, items: [] }, false).text, "用时 1分32秒");
-      assert.equal(
-        activityPresentation({ id: "t3", status: "inProgress", turnStartedAtMs: 1000, items: [] }, true, 1200).text,
-        "已处理 1秒",
-      );
-      assert.equal(
-        activityPresentation({ id: "t4", status: "inProgress", turnStartedAtMs: 1000, items: [] }, true, 216000).text,
-        "已处理 3分35秒",
-      );
+      assert.equal(activityPresentation({ id: "t3", status: "inProgress", turnStartedAtMs: 1000, items: [] }, true, 1200).text, "已处理 1秒");
+      assert.equal(activityPresentation({ id: "t4", status: "inProgress", turnStartedAtMs: 1000, items: [] }, true, 216000).text, "已处理 3分35秒");
 
       const { updateGoalLiveView } = await loader.importModule("features/goal/state.js");
       const goalRows = new Map(
@@ -1997,11 +1963,7 @@ test("统一 Token 与时间格式化工具覆盖 k/M/B、d/h/m/s/ms 与 24 小�
       const goalRoot = {
         querySelector: selector => (selector === ".goal-metrics" ? {} : goalRows.get(selector.replace(".goal-metric-", ""))),
       };
-      updateGoalLiveView(
-        goalRoot,
-        { source: "codex", status: "active", tokensUsed: 1_240_000_000, tokenBudget: 2_000_000_000 },
-        { syncTimer: false },
-      );
+      updateGoalLiveView(goalRoot, { source: "codex", status: "active", tokensUsed: 1_240_000_000, tokenBudget: 2_000_000_000 }, { syncTimer: false });
       assert.equal(goalRows.get("tokens-used").output.textContent, "1.2B");
       assert.equal(goalRows.get("tokens-used").output.title, "1,240,000,000 Token");
       assert.equal(goalRows.get("token-budget").output.textContent, "2B");
@@ -2019,8 +1981,7 @@ test("统一 Token 与时间格式化工具覆盖 k/M/B、d/h/m/s/ms 与 24 小�
     compilerOptions: { module: ts.ModuleKind.ES2022, target: ts.ScriptTarget.ES2022 },
   }).outputText;
   const m = await import(`data:text/javascript;base64,${Buffer.from(js, "utf8").toString("base64")}`);
-  for (const v of [0, 999, 999.5, 12400, 999949, 999950, 7900000, 999949999, 999950000, 1240000000])
-    assert.equal(m.formatTokenCount(v), formatTokenCount(v));
+  for (const v of [0, 999, 999.5, 12400, 999949, 999950, 7900000, 999949999, 999950000, 1240000000]) assert.equal(m.formatTokenCount(v), formatTokenCount(v));
   for (const ms of [0, 250, 999.6, 1234, 59995, 61000, 198244, 215000, 5876390, 90061000]) {
     assert.equal(m.formatDurationMs(ms), formatDurationMs(ms));
     assert.equal(m.formatDurationMs(ms, { locale: "zh" }), formatDurationMs(ms, { locale: "zh" }));
@@ -2241,11 +2202,7 @@ test("会话存在后台任务时点亮对应编辑框强调色发光描边，�
   };
 
   const cases = [
-    [
-      "Codex 空闲",
-      { backend: "codex", active: false, readOnly: false, compacting: false, goalMode: false },
-      "给 Codex 发送消息，输入 / 选择命令或 Skill…",
-    ],
+    ["Codex 空闲", { backend: "codex", active: false, readOnly: false, compacting: false, goalMode: false }, "给 Codex 发送消息，输入 / 选择命令或 Skill…"],
     ["Codex 执行中（主会话）", { backend: "codex", active: true, sideThread: false }, "补充要求，会使用原生消息队列…"],
     ["Codex 执行中（侧边会话）", { backend: "codex", active: true, sideThread: true }, "继续输入，消息会排队等待当前任务完成…"],
     ["Claude 空闲", { backend: "claude", active: false }, "给 Claude 发送消息…"],
@@ -2488,15 +2445,8 @@ test("会话存在后台任务时点亮对应编辑框强调色发光描边，�
   assert.ok(glowDecls.size > 0, "style.css 应定义 .composer.has-background-tasks 发光描边规则");
   assert.match(glowDecls.get("border-color") || "", /var\(--accent-indicator\)/, "发光描边应使用当前主题强调色 --accent-indicator");
   assert.match(glowDecls.get("box-shadow") || "", /var\(--accent-indicator\)/, "发光效果应通过外/内发光 box-shadow 呈现");
-  assert.equal(
-    styleSheet.hasAnyDeclaration(".composer.has-background-tasks", "border-width"),
-    false,
-    "发光描边不得改变边框宽度以免引起布局抖动",
-  );
-  assert.ok(
-    styleSheet.hasDeclaration(".composer", "transition", "none", { media: "(prefers-reduced-motion: reduce)" }),
-    "减少动画模式下应关闭编辑框过渡动画",
-  );
+  assert.equal(styleSheet.hasAnyDeclaration(".composer.has-background-tasks", "border-width"), false, "发光描边不得改变边框宽度以免引起布局抖动");
+  assert.ok(styleSheet.hasDeclaration(".composer", "transition", "none", { media: "(prefers-reduced-motion: reduce)" }), "减少动画模式下应关闭编辑框过渡动画");
 });
 
 test("AGY 投影工具卡支持 edit/write 失败展示，网页搜索与动态工具按 contentItems 展示结果正文", async () => {
@@ -2753,10 +2703,7 @@ test("hover 触发气泡弹窗统一规范：上下文进度环与代理管理�
   metricsMod.closeContextUsageTip();
 
   // 7. 核对独立代理管理器全局 TooltipLayer 的悬停延迟同样满足 >= 300ms 下限
-  const managerTooltip = await readFile(
-    new URL("../../apps/elves-management/src/components/ui/tooltip-layer.tsx", import.meta.url),
-    "utf8",
-  );
+  const managerTooltip = await readFile(new URL("../../apps/elves-management/src/components/ui/tooltip-layer.tsx", import.meta.url), "utf8");
   const delayMatch = managerTooltip.match(/const\s+HOVER_SHOW_DELAY_MS\s*=\s*(\d+)/);
   assert.ok(delayMatch, "代理管理器应显式定义 HOVER_SHOW_DELAY_MS");
   assert.ok(Number(delayMatch[1]) >= 300, "代理管理器 hover 气泡延迟必须至少 300ms");
@@ -2883,10 +2830,7 @@ test("统一公共按钮组件 ui/button.js：变体、高度档位、紧凑内�
       assert.equal(saveBtn.children.length, 2);
       assert.equal(saveBtn.children[0].className, "ui-button-content");
       assert.equal(saveBtn.children[1].className, "ui-button-spinner");
-      assert.ok(
-        saveBtn.children[1].children[0].className.includes("icon-sessionActive"),
-        "默认按钮加载态应挂载星轨彗星 sessionActive 图标",
-      );
+      assert.ok(saveBtn.children[1].children[0].className.includes("icon-sessionActive"), "默认按钮加载态应挂载星轨彗星 sessionActive 图标");
       assert.equal(saveBtn.children[0].children[0].textContent, "保存");
       buttonMod.setButtonLabel(saveBtn, "确认保存");
       assert.equal(saveBtn.children[0].children[0].textContent, "确认保存");
@@ -2983,26 +2927,10 @@ test("Harness 普通按钮 CSS 与页面迁移：.ui-button 遵循 DESIGN.md 规
   const spinnerTrackSel = sel => /(?::is\([^)]*\.ui-button-spinner[^)]*\)|\.ui-button-spinner)\s+\.session-active-track$/.test(sel);
   assert.ok(css.hasDeclaration(spinnerTrackSel, "stroke", "currentColor"));
   assert.ok(css.hasDeclaration(spinnerTrackSel, "stroke-opacity", /^(?:0)?\.24$/));
-  assert.equal(
-    css.hasAnyDeclaration(".ui-button-spinner", "border-radius", "50%"),
-    false,
-    "全站按钮加载态已切为星轨彗星，不得保留旧 CSS 边框圆环",
-  );
-  assert.equal(
-    css.hasAnyDeclaration(".ui-spinner", "border-radius", "50%"),
-    false,
-    "全站状态块加载态已切为星轨彗星，不得保留旧 CSS 边框圆环",
-  );
-  assert.equal(
-    css.hasAnyDeclaration(".ui-mini-spinner", "border-radius", "50%"),
-    false,
-    "轻量加载态已切为星轨彗星，不得保留旧 CSS 边框圆环",
-  );
-  assert.equal(
-    css.hasAnyDeclaration(".mcp-cell-spinner", "border-radius", "50%"),
-    false,
-    "MCP/Skills 加载态已切为星轨彗星，不得保留旧 CSS 边框圆环",
-  );
+  assert.equal(css.hasAnyDeclaration(".ui-button-spinner", "border-radius", "50%"), false, "全站按钮加载态已切为星轨彗星，不得保留旧 CSS 边框圆环");
+  assert.equal(css.hasAnyDeclaration(".ui-spinner", "border-radius", "50%"), false, "全站状态块加载态已切为星轨彗星，不得保留旧 CSS 边框圆环");
+  assert.equal(css.hasAnyDeclaration(".ui-mini-spinner", "border-radius", "50%"), false, "轻量加载态已切为星轨彗星，不得保留旧 CSS 边框圆环");
+  assert.equal(css.hasAnyDeclaration(".mcp-cell-spinner", "border-radius", "50%"), false, "MCP/Skills 加载态已切为星轨彗星，不得保留旧 CSS 边框圆环");
   assert.ok(css.hasDeclaration(".message-editor-send[aria-busy=true]", "opacity", "1"));
   assert.ok(css.hasDeclaration(".message-editor-send[aria-busy=true]", "cursor", "wait"));
   assert.ok(css.hasDeclaration(".ui-button--primary", "background", /^var\(--surface-button-bg,\s*var\(--button-bg\)\)$/));
@@ -3141,11 +3069,7 @@ test("侧栏搜索框与公共日期时间触发器遵循 DESIGN.md 36px 高度�
   }
   assert.ok(css.hasDeclaration(".ui-input-search > .ui-input-search-field", "padding-right", "var(--ui-input-pad-x)"));
   assert.ok(
-    css.hasDeclaration(
-      /^\.ui-input-search:has\(\s*>\s*\.ui-input-search-clear:not\(\[hidden\]\)\)\s*>\s*\.ui-input-search-field$/,
-      "padding-right",
-      "0",
-    ),
+    css.hasDeclaration(/^\.ui-input-search:has\(\s*>\s*\.ui-input-search-clear:not\(\[hidden\]\)\)\s*>\s*\.ui-input-search-field$/, "padding-right", "0"),
   );
   assert.ok(css.hasDeclaration(".ui-input-action-btn", "display", "inline-flex", { media: null }));
   assert.ok(css.hasDeclaration(".ui-input-action-btn", "align-items", "center", { media: null }));
@@ -3482,12 +3406,7 @@ test("Antigravity 侧边会话前端全链路：能力门禁、手机整页禁�
   }
   assert.equal(capMod.panePollingEnabled("side", claudeMainId, null, sessionObj), false, "Claude 不开放侧边轮询");
   assert.equal(
-    capMod.panePollingEnabled(
-      "subagent",
-      agySubagentId,
-      { id: agySubagentId, backend: "antigravity", capabilities: { subagents: false } },
-      sessionObj,
-    ),
+    capMod.panePollingEnabled("subagent", agySubagentId, { id: agySubagentId, backend: "antigravity", capabilities: { subagents: false } }, sessionObj),
     false,
     "显式声明 subagents: false 的子智能体面板应停止轮询",
   );
@@ -3597,11 +3516,7 @@ test("Antigravity 侧边会话前端全链路：能力门禁、手机整页禁�
     } else {
       assert.equal(panel.inert, true);
       assert.deepEqual(panel.classList.removed, ["session-tools-visible"]);
-      assert.equal(
-        coveredDuringComposerUpdate,
-        true,
-        "带动画退场调用 updateComposer() 时 sideCreationExitHandle 必须已就位，防止提前解除 sessionMenu 冻结",
-      );
+      assert.equal(coveredDuringComposerUpdate, true, "带动画退场调用 updateComposer() 时 sideCreationExitHandle 必须已就位，防止提前解除 sessionMenu 冻结");
     }
     dismissLoader.dispose();
   }
@@ -3898,9 +3813,7 @@ test("统一公共日期时间组件 ui/datetime.js：触发器三档尺寸、�
   const dateBody = datePop.children[0];
   assert.equal(dateBody.children.length, 1, "无预设时自动隐藏左侧快捷栏");
   assert.equal(dateBody.children[0].children.length, 1, "date 模式不渲染底部时间确认栏");
-  const day15 = collectAll(datePop).find(
-    n => n.className.includes("ui-datetime-day") && n.textContent === "15" && !n.className.includes("is-outside"),
-  );
+  const day15 = collectAll(datePop).find(n => n.className.includes("ui-datetime-day") && n.textContent === "15" && !n.className.includes("is-outside"));
   day15.click();
   assert.equal(datePicker.value, "2026-12-15");
   assert.equal(datetimeMod.activeDateTimePicker, null);
@@ -3912,10 +3825,7 @@ test("Harness 日期时间入口迁移与 CSS 几何契约：定时发送与定�
   const css = loadHarnessCss();
   // 行为校验：ui/datetime.js 导出 createDateTimePicker / closeDateTimePicker / isDateTimeOwnedPopup，
   // 且 overlay-coordinator 分层关闭按 20(popup) -> 30(datetime) 优先级顺序执行
-  const [dtMod, ocMod] = await Promise.all([
-    import("../../assets/harness/ui/datetime.js"),
-    import("../../assets/harness/core/overlay-coordinator.js"),
-  ]);
+  const [dtMod, ocMod] = await Promise.all([import("../../assets/harness/ui/datetime.js"), import("../../assets/harness/core/overlay-coordinator.js")]);
   assert.equal(typeof dtMod.createDateTimePicker, "function");
   assert.equal(typeof dtMod.closeDateTimePicker, "function");
   assert.equal(typeof dtMod.isDateTimeOwnedPopup, "function");
@@ -4012,10 +3922,7 @@ test("Harness 图标遵循 DESIGN.md 第 12.1 / 56.1 条：.ui-icon 仅按图形
   assert.ok(sampledClasses.has("reconnecting-chevron"), "门禁应自动覆盖附加在 icon() 上的扩展图标类");
 
   assert.equal(validateIconSpacingRules(sampledClasses, ".fork-source>.ui-icon{margin-top:2px}").length, 1);
-  assert.equal(
-    validateIconSpacingRules(sampledClasses, ".activity-error-summary>.reconnecting-chevron{\n  margin-block-start:2px\n}").length,
-    1,
-  );
+  assert.equal(validateIconSpacingRules(sampledClasses, ".activity-error-summary>.reconnecting-chevron{\n  margin-block-start:2px\n}").length, 1);
   assert.equal(validateIconSpacingRules(sampledClasses, ".fork-source-icon{margin-top:2px}\n.ui-icon{padding:0;margin:0}").length, 0);
 
   const violations = validateIconSpacingRules(sampledClasses, css);
@@ -4367,24 +4274,19 @@ test("统一带单位后缀数字框组件 ui/input.js 与设置页全面落地�
   // 4. CSS 契约：单圈 1px 内描边、隐藏原生数字微调箭头、公共默认 100px 与设置页统一 120px 连续线性收缩联动
   assert.ok(css.hasDeclaration(".ui-input-unit", "--ui-input-height", "36px", { media: null }));
   assert.ok(css.hasDeclaration(".ui-input-unit", "--ui-input-width", "100px", { media: null }));
-  assert.ok(
-    css.hasDeclaration(".ui-input-unit", "--ui-input-responsive-width", /^calc\(100 \* var\(--ui-narrow-unit,\s*1px\)\)$/, { media: null }),
-  );
+  assert.ok(css.hasDeclaration(".ui-input-unit", "--ui-input-responsive-width", /^calc\(100 \* var\(--ui-narrow-unit,\s*1px\)\)$/, { media: null }));
   assert.ok(css.hasDeclaration(".ui-input-unit", "--ui-input-pad-x", /^var\(--ui-control-pad-x,\s*10px\)$/, { media: null }));
   const unitFocusSel = sel => !sel.includes(".appearance-screen") && /(?:^|\s)\.ui-input-unit:focus-within$/.test(sel);
   assert.ok(css.hasDeclaration(unitFocusSel, "outline", "1px solid var(--focus-ring)", { media: null }));
   assert.ok(css.hasDeclaration(unitFocusSel, "outline-offset", "-1px", { media: null }));
   assert.ok(css.hasDeclaration(unitFocusSel, "border-color", "transparent", { media: null }));
   const unitInvalidFocusSel = sel =>
-    !sel.includes(".appearance-screen") &&
-    /(?:^|\s)\.ui-input-unit:has\(\s*>\s*\.ui-input-unit-field\[aria-invalid=true\]\):focus-within$/.test(sel);
+    !sel.includes(".appearance-screen") && /(?:^|\s)\.ui-input-unit:has\(\s*>\s*\.ui-input-unit-field\[aria-invalid=true\]\):focus-within$/.test(sel);
   assert.ok(css.hasDeclaration(unitInvalidFocusSel, "outline-color", "var(--danger)", { media: null }));
   assert.ok(css.hasDeclaration(unitInvalidFocusSel, "border-color", "transparent", { media: null }));
   assert.ok(css.hasDeclaration(".ui-input-unit > .ui-input-unit-field::-webkit-inner-spin-button", "appearance", "none"));
   assert.ok(css.hasDeclaration(".appearance-screen .ui-input-unit", "--ui-input-width", "120px", { media: null }));
-  assert.ok(
-    css.hasDeclaration(".appearance-screen .ui-input-unit", "--ui-input-responsive-width", "var(--settings-input-width)", { media: null }),
-  );
+  assert.ok(css.hasDeclaration(".appearance-screen .ui-input-unit", "--ui-input-responsive-width", "var(--settings-input-width)", { media: null }));
 });
 
 test("Harness 公共组件扩展（date-range / 普通单行与动作输入框）行为与共享样式标记契约", async () => {
@@ -4836,8 +4738,7 @@ test("切换会话期间 Open in 复用侧栏摘要保持显示，不出现先�
           !!(
             sessionObj?.readOnly ||
             (mainState.thread?.id === mainState.selectedId &&
-              (mainState.thread.viewKind === "subagent" ||
-                (mainState.thread.readOnly === true && mainState.thread.externalWriter !== true)))
+              (mainState.thread.viewKind === "subagent" || (mainState.thread.readOnly === true && mainState.thread.externalWriter !== true)))
           ),
       },
     },

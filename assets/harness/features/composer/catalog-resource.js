@@ -140,13 +140,7 @@ export function createTimestampedMemoryCache({ store = new Map(), evictVersions 
 
 // 多键同步指数退避原语：请求在途期间若 cwd 补齐导致缓存键由 context: 漂移到 cwd:，
 // 失败退避与成功清零同步覆盖全部等价键，防止后台预热按新键绕过退避反复请求。
-export function createCatalogBackoff({
-  retryAtMap = new Map(),
-  failuresMap = new Map(),
-  baseMs = 60 * 1000,
-  maxMs = 30 * 60 * 1000,
-  maxExponent = 16,
-} = {}) {
+export function createCatalogBackoff({ retryAtMap = new Map(), failuresMap = new Map(), baseMs = 60 * 1000, maxMs = 30 * 60 * 1000, maxExponent = 16 } = {}) {
   function recordFailure(keys, now = Date.now()) {
     const targets = normalizeKeys(keys);
     if (!targets.length) return { failures: 0, retryAt: 0 };
@@ -301,11 +295,7 @@ export function createSingleFlightTracker({
     }
   }
 
-  function register(
-    key,
-    request,
-    { controller = null, force = false, paneScope = false, background = false, replacedRequest = null } = {},
-  ) {
+  function register(key, request, { controller = null, force = false, paneScope = false, background = false, replacedRequest = null } = {}) {
     const effectiveBackground = Boolean(background && replacedRequest?.resourcePriority !== "foreground");
     request.controller = controller;
     // 继承被替换请求的侧边共享标记与前景优先级，避免强刷替换后主面板切走误杀侧边共享请求或优先级回退。

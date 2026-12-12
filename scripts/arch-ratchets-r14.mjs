@@ -705,8 +705,7 @@ export function extractSourceComments(source, lang) {
     // 跳过 Rust 原始字符串 r#"..."#
     if (
       lang === "rust" &&
-      ((ch === "r" && (next === '"' || next === "#")) ||
-        ((ch === "b" || ch === "c") && next === "r" && (src[i + 2] === '"' || src[i + 2] === "#")))
+      ((ch === "r" && (next === '"' || next === "#")) || ((ch === "b" || ch === "c") && next === "r" && (src[i + 2] === '"' || src[i + 2] === "#")))
     ) {
       const prefixLen = ch === "r" ? 1 : 2;
       let j = i + prefixLen;

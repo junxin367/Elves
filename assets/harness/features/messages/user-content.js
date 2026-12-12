@@ -137,13 +137,11 @@ export function userDisplayContent(item) {
   // 新前端优先通过 quotePromptText + quotedReferences 分离展示静态引用条与纯提问正文，
   // 绝不把引用原文再次混入提问气泡或误走 ## My request: 截断。
   const hasQuotedRefs = Array.isArray(item?.quotedReferences) && item.quotedReferences.length > 0;
-  if (hasQuotedRefs && typeof item.quotePromptText === "string")
-    return { text: item.quotePromptText, questionReplies: null, hasQuotes: true };
+  if (hasQuotedRefs && typeof item.quotePromptText === "string") return { text: item.quotePromptText, questionReplies: null, hasQuotes: true };
   // 用户要求保留提问原文：displayText 已由服务端从附件传输内容中分离，
   // 不能再把用户自己写的 My request、浏览器说明或问答标签当作原生包装剥离。
   // 显式 null 是服务端撤回失效展示信息；回到完整原生文本，同样不能再裁剪用户内容。
-  if (Object.hasOwn(item, "displayText"))
-    return { text: typeof item.displayText === "string" ? item.displayText : textContent(item), questionReplies: null };
+  if (Object.hasOwn(item, "displayText")) return { text: typeof item.displayText === "string" ? item.displayText : textContent(item), questionReplies: null };
   const raw = textContent(item);
   const questionReplies = nativeQuestionReplies(raw);
   if (questionReplies) return { text: "", questionReplies };
@@ -162,9 +160,7 @@ export function userDisplayContent(item) {
 export function messageEditText(item) {
   if (item?.type !== "userMessage") return messageCopyText(item);
   const display = userDisplayContent(item);
-  return display.questionReplies
-    ? display.questionReplies.map(reply => `${reply.question.trim()}\n${reply.answer}`).join("\n\n")
-    : display.text;
+  return display.questionReplies ? display.questionReplies.map(reply => `${reply.question.trim()}\n${reply.answer}`).join("\n\n") : display.text;
 }
 export function messageCopyText(item) {
   if (item.type !== "userMessage") {
@@ -209,10 +205,7 @@ export function userMessageHasSkills(item, threadId = readMainSessionState().sel
   if (backend === "claude" || backend === "antigravity") {
     return SLASH_SKILL_TEXT_RE.test(display.text);
   }
-  return (
-    (item.content || []).some(part => part.type === "skill") ||
-    /\$[\p{L}_][\p{L}\p{N}_.:/-]*|(?:[/\\]|%2f|%5c)SKILL\.md\b/iu.test(display.text)
-  );
+  return (item.content || []).some(part => part.type === "skill") || /\$[\p{L}_][\p{L}\p{N}_.:/-]*|(?:[/\\]|%2f|%5c)SKILL\.md\b/iu.test(display.text);
 }
 const paneSkillLoadScopes = new Set();
 export function userMessageSkillOptions(item, threadId = readMainSessionState().selectedId, ctx = null) {
@@ -270,8 +263,7 @@ export function userMessageSkillOptions(item, threadId = readMainSessionState().
   const byPath = new Map();
   for (const skill of catalog) {
     const path = messageSkillPath(skill?.path);
-    if (path && typeof skill?.name === "string" && skill.name.trim())
-      byPath.set(messageSkillPathKey(path), { ...skill, displayName: skillVisibleName(skill) });
+    if (path && typeof skill?.name === "string" && skill.name.trim()) byPath.set(messageSkillPathKey(path), { ...skill, displayName: skillVisibleName(skill) });
   }
   const declared = new Map(),
     candidates = new Map();
@@ -330,10 +322,7 @@ export function loadMessageSkillChoices(items, options = null) {
     payload = target.payload;
   }
   if (customThreadId) {
-    const hasCache =
-      skillScope === scope ||
-      skillCatalogUsable(scope) ||
-      (typeof skillCatalogs !== "undefined" && skillCatalogs.has(skillScopeKey(scope)));
+    const hasCache = skillScope === scope || skillCatalogUsable(scope) || (typeof skillCatalogs !== "undefined" && skillCatalogs.has(skillScopeKey(scope)));
     const authScope = privateInputScope(session);
     const loadKey = `${authScope}:${scope}`;
     if (hasCache || paneSkillLoadScopes.has(loadKey)) return;
@@ -398,8 +387,7 @@ export async function markVisibleThreadRead(id = readMainSessionState().selected
     if (!hadDeferred || currentReadScope() !== readScope || document.hidden) return;
     const currentSidebar = getSidebar() ?? null;
     const inPriority = Array.isArray(currentSidebar?.recentPriorityIds) && currentSidebar.recentPriorityIds.includes(id);
-    const alreadyClearable =
-      Array.isArray(currentSidebar?.recentPriorityClearableIds) && currentSidebar.recentPriorityClearableIds.includes(id);
+    const alreadyClearable = Array.isArray(currentSidebar?.recentPriorityClearableIds) && currentSidebar.recentPriorityClearableIds.includes(id);
     if (inPriority && !alreadyClearable) {
       void loadSidebar(null, { fresh: true, resourcePriority: "background" }).catch(() => {});
     }
@@ -416,9 +404,7 @@ export async function markVisibleThreadRead(id = readMainSessionState().selected
       throw error;
     }
     if (currentReadScope() !== readScope) return;
-    const hadThreadUnread = targetPane?.markThreadReadLocally
-      ? targetPane.markThreadReadLocally({ threadId: id, expectedMessageVersion: readVersion })
-      : false;
+    const hadThreadUnread = targetPane?.markThreadReadLocally ? targetPane.markThreadReadLocally({ threadId: id, expectedMessageVersion: readVersion }) : false;
     sessionMenu?.markSideThreadRead(id);
     const sidebarUnreadChanged = markSidebarThreadReadLocally(id);
     // 若服务端幂等短路未广播 remote/sidebarChanged，但本端刚清掉优先事项主会话未读且尚缺清除资格，
@@ -431,8 +417,7 @@ export async function markVisibleThreadRead(id = readMainSessionState().selected
     ) {
       const currentSidebar = getSidebar() ?? null;
       const inPriority = Array.isArray(currentSidebar?.recentPriorityIds) && currentSidebar.recentPriorityIds.includes(id);
-      const alreadyClearable =
-        Array.isArray(currentSidebar?.recentPriorityClearableIds) && currentSidebar.recentPriorityClearableIds.includes(id);
+      const alreadyClearable = Array.isArray(currentSidebar?.recentPriorityClearableIds) && currentSidebar.recentPriorityClearableIds.includes(id);
       if (inPriority && !alreadyClearable) sidebarDeferredReadRefreshIds.add(id);
     }
     syncSideThreadUnread();

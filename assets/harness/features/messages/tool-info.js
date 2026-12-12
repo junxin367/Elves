@@ -114,8 +114,7 @@ function skillReadPipeline(segment) {
   const tokens = skillReadTokens(segment);
   if (!tokens?.length || tokens[0].value.toLocaleLowerCase() !== "select-object") return false;
   for (let index = 1; index < tokens.length; index++) {
-    if (!["-first", "-skip", "-last"].includes(tokens[index].value.toLocaleLowerCase()) || !/^\d+$/.test(tokens[++index]?.value || ""))
-      return false;
+    if (!["-first", "-skip", "-last"].includes(tokens[index].value.toLocaleLowerCase()) || !/^\d+$/.test(tokens[++index]?.value || "")) return false;
   }
   return tokens.length > 1;
 }
@@ -214,8 +213,7 @@ export function toolResultParts(item) {
         }
         if (nested) {
           append(nested.content, depth + 1);
-          if (!nested.content.length && nested.structuredContent != null)
-            parts.push({ type: "text", text: JSON.stringify(nested.structuredContent, null, 2) });
+          if (!nested.content.length && nested.structuredContent != null) parts.push({ type: "text", text: JSON.stringify(nested.structuredContent, null, 2) });
         } else if (entry.text) parts.push({ type: "text", text: entry.text });
       } else if (entry?.type === "image" || entry?.type === "inputImage") {
         const source =
@@ -236,8 +234,7 @@ export function toolResultParts(item) {
   };
   // Claude 网页搜索与动态工具一样把原生结果放在 contentItems；MCP 结果沿用 result.content。
   append(["dynamicToolCall", "webSearch"].includes(item.type) ? item.contentItems : item.result?.content);
-  if (!parts.length && item.result?.structuredContent != null)
-    parts.push({ type: "text", text: JSON.stringify(item.result.structuredContent, null, 2) });
+  if (!parts.length && item.result?.structuredContent != null) parts.push({ type: "text", text: JSON.stringify(item.result.structuredContent, null, 2) });
   if (typeof item.error?.message === "string" && !parts.some(part => part.text === item.error.message))
     parts.unshift({ type: "text", text: item.error.message });
   return parts;

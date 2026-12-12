@@ -71,9 +71,7 @@ if (PROBE_ROOT_RAW && (PROBE_LOG_DIR || PROBE_LOG_PATH)) {
   const repoRootCmp = normalizeForCompare(repoRootAbs);
   const harnessPrefixCmp = `${repoRootCmp}/assets/harness/`;
   const origAppendFileSync = fs.appendFileSync.bind(fs);
-  const perProcessLogPath = PROBE_LOG_DIR
-    ? resolve(PROBE_LOG_DIR, `pid-${process.pid}-${Math.random().toString(36).slice(2, 10)}.ndjson`)
-    : PROBE_LOG_PATH;
+  const perProcessLogPath = PROBE_LOG_DIR ? resolve(PROBE_LOG_DIR, `pid-${process.pid}-${Math.random().toString(36).slice(2, 10)}.ndjson`) : PROBE_LOG_PATH;
 
   function resolveCurrentTestFile() {
     const argv1 = process.argv[1];

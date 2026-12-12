@@ -2,15 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { emptyDraft } from "./composer-fixture.mjs";
 import { moduleLoader } from "./modules.mjs";
-import {
-  createFakeClock,
-  createFakeTimers,
-  diagnosticsFixture,
-  cleanupStack,
-  deferred,
-  nextTick as settle,
-  createMemoryStorage,
-} from "./fixtures.mjs";
+import { createFakeClock, createFakeTimers, diagnosticsFixture, cleanupStack, deferred, nextTick as settle, createMemoryStorage } from "./fixtures.mjs";
 import { TestElement } from "./element.mjs";
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
@@ -353,11 +345,7 @@ test("架构重构验收（A1-A4）：统一目录资源内核、单一真相源
   assert.equal(flight.isPending("k-hyd"), true);
   assert.equal(flight.promote("k-hyd", "foreground"), true, "查盘期间提权须记录 pendingPromotion");
   releaseHydrate();
-  assert.equal(
-    flight.resolveEffectiveBackground("k-hyd", { background: true }),
-    false,
-    "查盘期间已提权的请求转入网络阶段时必须以 foreground 发起",
-  );
+  assert.equal(flight.resolveEffectiveBackground("k-hyd", { background: true }), false, "查盘期间已提权的请求转入网络阶段时必须以 foreground 发起");
 
   const c1 = new AbortController();
   const d1 = deferred();
@@ -1487,10 +1475,7 @@ test("定时任务项目菜单与新建会话项目菜单对齐：顶部固定�
   assert.equal(sheet.hasDeclaration(".ui-popup .popup-option-footer", "flex-shrink", "0"), true);
   assert.equal(sheet.hasDeclaration(".project-picker-popup .popup-option-header", "margin-bottom", "4px"), true);
   assert.equal(sheet.hasDeclaration(".project-picker-popup .popup-option-header", "border-bottom", "1px solid var(--line)"), true);
-  for (const sel of [
-    ".project-picker-popup .popup-option-label > .menu-item-name",
-    ".project-picker-popup .popup-option-label > .menu-description",
-  ]) {
+  for (const sel of [".project-picker-popup .popup-option-label > .menu-item-name", ".project-picker-popup .popup-option-label > .menu-description"]) {
     assert.equal(sheet.hasDeclaration(sel, "display", "block"), true);
     assert.equal(sheet.hasDeclaration(sel, "min-width", "0"), true);
     assert.equal(sheet.hasDeclaration(sel, "overflow", "hidden"), true);
@@ -1549,19 +1534,7 @@ test("工作区与独立文件预览页统一禁用普通 F5 及其他 F5 组合
   const winCaptureListeners = new Map();
   const docListeners = new Map();
   const loader = openModules(
-    [
-      "datetime",
-      "dom",
-      "notice",
-      "popup",
-      "overlayCoordinator",
-      "queue",
-      "queueState",
-      "capabilities",
-      "relatedState",
-      "related",
-      "shellState",
-    ],
+    ["datetime", "dom", "notice", "popup", "overlayCoordinator", "queue", "queueState", "capabilities", "relatedState", "related", "shellState"],
     { paneRegistry: { resolvePaneFromEvent: () => null } },
     {
       document: {
@@ -2049,11 +2022,7 @@ test("独立桌面客户端自动主题优先跟随 Windows 原生系统主题�
     },
   );
   const webThemeMod = await webThemeLoader.importModule("features/appearance/theme.js");
-  assert.equal(
-    webThemeMod.automaticAppearanceTheme(new Date("2026-12-08T12:00:00")),
-    "dark",
-    "普通网页无桌面桥时继续按浏览器 matchMedia 跟随系统",
-  );
+  assert.equal(webThemeMod.automaticAppearanceTheme(new Date("2026-12-08T12:00:00")), "dark", "普通网页无桌面桥时继续按浏览器 matchMedia 跟随系统");
 
   // 运行时验证 features/appearance/apply.js 的 startAppearance() 在非 Android 端注册 elves-system-theme-change 监听并在触发时实时重算自动主题
   {
@@ -2279,10 +2248,7 @@ test("Android 主程序系统栏 v2 协议支持背景图与透明度顶底亮�
 
   // 4. CSS 与 MainActivity 原生静态契约：主程序全屏透明沉浸，内置浏览器保持原有实色
   const sheet = loadHarnessCss();
-  const mainActivity = await readFile(
-    new URL("../../apps/elves-android/app/src/main/java/com/junxin367/elves/MainActivity.java", import.meta.url),
-    "utf8",
-  );
+  const mainActivity = await readFile(new URL("../../apps/elves-android/app/src/main/java/com/junxin367/elves/MainActivity.java", import.meta.url), "utf8");
   const browserActivity = await readFile(
     new URL("../../apps/elves-android/app/src/main/java/com/junxin367/elves/BrowserActivity.java", import.meta.url),
     "utf8",
@@ -2292,8 +2258,7 @@ test("Android 主程序系统栏 v2 协议支持背景图与透明度顶底亮�
   assert.ok(sheet.getDeclarationEntries(".sidebar").some(d => d.value.includes("var(--safe-area-top)")));
   // 防级联覆盖回归：后续所有会重写 .conversation-header / .sidebar 顶部内边距或最小高度的规则均必须保留 --safe-area-top，
   // 且顶部栏须配置半透明背景色与背景模糊。
-  const isTopPaddingProp = prop =>
-    prop === "padding" || prop === "padding-top" || prop === "padding-block" || prop === "padding-block-start";
+  const isTopPaddingProp = prop => prop === "padding" || prop === "padding-top" || prop === "padding-block" || prop === "padding-block-start";
   const headerRules = sheet.findRules(".conversation-header");
   assert.ok(headerRules.length >= 2);
   const lastHeaderPaddingRule = headerRules.filter(r => r.declarations.some(d => isTopPaddingProp(d.prop))).at(-1);
@@ -2315,11 +2280,7 @@ test("Android 主程序系统栏 v2 协议支持背景图与透明度顶底亮�
   const sharedHeaderPaddingBlock = sheet
     .findRules(".conversation-header")
     .some(rule => rule.normalizedSelectors.includes(".session-tools-heading") && rule.declarations.some(d => d.prop === "padding-block"));
-  assert.equal(
-    sharedHeaderPaddingBlock,
-    false,
-    ".conversation-header 不得与 .session-tools-heading 共享不含 --safe-area-top 的 padding-block 规则",
-  );
+  assert.equal(sharedHeaderPaddingBlock, false, ".conversation-header 不得与 .session-tools-heading 共享不含 --safe-area-top 的 padding-block 规则");
   assert.equal(
     sheet.hasDeclaration(".conversation-header", "background", /^color-mix\(in srgb,\s*var\(--bg\) 72%,\s*transparent\)$/),
     true,
@@ -2358,11 +2319,7 @@ test("Android 内置浏览器手势返回与系统返回键统一走分层策略
     new URL("../../apps/elves-android/app/src/main/java/com/junxin367/elves/BrowserActivity.java", import.meta.url),
     "utf8",
   );
-  assert.match(
-    browserActivity,
-    /backCallback = this::handleSystemBack;/,
-    "API 33+ 手势返回回调须统一调用 handleSystemBack 执行分层返回策略",
-  );
+  assert.match(browserActivity, /backCallback = this::handleSystemBack;/, "API 33+ 手势返回回调须统一调用 handleSystemBack 执行分层返回策略");
   assert.match(
     browserActivity,
     /private void exitToMainSession\(\)\s*\{\s*hideKeyboard\(\);\s*finish\(\);\s*\}/,
@@ -2378,11 +2335,7 @@ test("Android 内置浏览器手势返回与系统返回键统一走分层策略
     /BrowserUiState\.BackDecision decision = uiState\.handleSystemBack\(sessionReady,\s*sessionHome,\s*canGoBack\);[\s\S]*?case EXIT_SESSION -> finish\(\);/,
     "handleSystemBack 须委托 uiState 分层决策并在 EXIT_SESSION 时 finish()",
   );
-  assert.doesNotMatch(
-    browserActivity,
-    /dispatchKeyEvent\(KeyEvent event\)/,
-    "不得在 dispatchKeyEvent 中吞掉 KEYCODE_BACK 导致旧版系统无法执行返回策略",
-  );
+  assert.doesNotMatch(browserActivity, /dispatchKeyEvent\(KeyEvent event\)/, "不得在 dispatchKeyEvent 中吞掉 KEYCODE_BACK 导致旧版系统无法执行返回策略");
 });
 
 test("Harness 品牌 Logo 固定使用深色主版 elves-logo.svg，不随主题切换", async () => {
@@ -3043,18 +2996,10 @@ test("A 会话发送中时切换到其他已有会话或新建会话不串显示
     );
     const ncMod = await ncLoader.importModule("features/composer/new-chat.js");
     ncMod.changeCreationProject();
-    assert.deepEqual(
-      newChatOrder,
-      ["bumpBinding", "syncReceiptSelection"],
-      "changeCreationProject 必须先 bumpBinding 再 syncReceiptSelection",
-    );
+    assert.deepEqual(newChatOrder, ["bumpBinding", "syncReceiptSelection"], "changeCreationProject 必须先 bumpBinding 再 syncReceiptSelection");
     newChatOrder.length = 0;
     ncMod.setCreationBackend("claude:local");
-    assert.deepEqual(
-      newChatOrder,
-      ["bumpBinding", "syncReceiptSelection"],
-      "setCreationBackend 必须先 bumpBinding 再 syncReceiptSelection",
-    );
+    assert.deepEqual(newChatOrder, ["bumpBinding", "syncReceiptSelection"], "setCreationBackend 必须先 bumpBinding 再 syncReceiptSelection");
     ncLoader.dispose();
   }
   const queueBusyLoader = createHarnessModuleLoader({
@@ -3177,8 +3122,7 @@ test("A 会话发送中时切换到其他已有会话或新建会话不串显示
         },
       },
       dom: {
-        $: sel =>
-          sel === "#goal-edit-dialog" || sel === ".goal-edit-dialog" || sel === "dialog.goal-edit-dialog" ? activeGoalDialog : null,
+        $: sel => (sel === "#goal-edit-dialog" || sel === ".goal-edit-dialog" || sel === "dialog.goal-edit-dialog" ? activeGoalDialog : null),
         button: (text, label, action, cls = "") => makeBtn(text, label, action, cls),
         element: (tag, cls = "", text = "") => makeEl(tag, cls, text),
       },
@@ -3262,10 +3206,7 @@ test("A 会话发送中时切换到其他已有会话或新建会话不串显示
   assert.equal(goalApiCalls.length, 2, "会话 B 存在在途 goalEditPending 时，会话 A 仍应独立提交目标编辑而非静默失效");
   assert.equal(goalApiCalls[1].payload.threadId, "thread-a");
   assert.equal(goalApiCalls[1].payload.objective, "目标 A 修改后");
-  assert.ok(
-    goalStateMod.goalEditPendingFor("thread-a") && goalStateMod.goalEditPendingFor("thread-b"),
-    "两个会话的待确认目标回执应同时持久化共存，互不覆盖",
-  );
+  assert.ok(goalStateMod.goalEditPendingFor("thread-a") && goalStateMod.goalEditPendingFor("thread-b"), "两个会话的待确认目标回执应同时持久化共存，互不覆盖");
   const persistedGoalPendings = JSON.parse(goalStorage.get("elves-goal-edit-pending") || "[]");
   assert.equal(persistedGoalPendings.length, 2, "sessionStorage 应持久化两条按线程隔离的目标回执");
 
@@ -3456,11 +3397,7 @@ test("跨会话慢回执切回自动进入新建会话、队列重排/拖拽面�
     result: { threadId: "created-thread-1", turnId: "turn-1" },
   });
   await pollPromise;
-  assert.deepEqual(
-    selectedCreated,
-    ["created-thread-1"],
-    "慢回执查回执在途期间切走再切回原新建页时，仍应自动切入新建会话而非滞留空白新建页",
-  );
+  assert.deepEqual(selectedCreated, ["created-thread-1"], "慢回执查回执在途期间切走再切回原新建页时，仍应自动切入新建会话而非滞留空白新建页");
 
   // 兄弟路径：mutate("create") 失败但已建出 threadId，在途切走再切回原新建页仍切入；停留在其他项目则不误切
   const mutatePromise1 = pendingMod.mutate("create", {
@@ -3477,11 +3414,7 @@ test("跨会话慢回执切回自动进入新建会话、队列重排/拖拽面�
     result: { threadId: "created-on-fail-1", message: "首轮失败" },
   });
   await assert.rejects(mutatePromise1, /首轮失败/);
-  assert.deepEqual(
-    selectedCreated,
-    ["created-thread-1", "created-on-fail-1"],
-    "mutate(create) 在途切走再切回原新建页时，失败但已建出 threadId 仍应切入",
-  );
+  assert.deepEqual(selectedCreated, ["created-thread-1", "created-on-fail-1"], "mutate(create) 在途切走再切回原新建页时，失败但已建出 threadId 仍应切入");
 
   const mutatePromise2 = pendingMod.mutate("create", {
     projectId: "proj-1",
@@ -3930,21 +3863,13 @@ test("架构清零回归：transportConnected 按后端解耦在线态、按实�
     true,
     "主面板切去离线 Codex 时，在线 Antigravity 侧边面板不得被全局 connected=false 锁死",
   );
-  assert.equal(
-    capMod.backendConnected("claude-00000000-0000-0000-0000-000000000001"),
-    true,
-    "主面板切去离线 Codex 时，在线 Claude 侧边面板不得被锁死",
-  );
+  assert.equal(capMod.backendConnected("claude-00000000-0000-0000-0000-000000000001"), true, "主面板切去离线 Codex 时，在线 Claude 侧边面板不得被锁死");
   assert.equal(capMod.anyBackendConnected(), true, "任一后端在线时全局新建与侧栏仍保持可用");
 
   // 反向：主面板切到在线 Antigravity（connected=true），离线 Codex 侧边面板仍严格保持离线
   capCreationState.assignCreationBackend("antigravity");
   capCoreState.setConnected(true);
-  assert.equal(
-    capMod.backendConnected({ id: "codex-side-1", backend: "codex" }),
-    false,
-    "主面板切回在线 Antigravity 时，离线 Codex 侧边面板不得错误解锁",
-  );
+  assert.equal(capMod.backendConnected({ id: "codex-side-1", backend: "codex" }), false, "主面板切回在线 Antigravity 时，离线 Codex 侧边面板不得错误解锁");
 
   // 传输层断开时全部后端一律离线
   capCoreState.setTransportConnected(false);
@@ -4063,11 +3988,7 @@ test("架构清零回归：transportConnected 按后端解耦在线态、按实�
     includeAvailable: true,
     context: { backend: "claude", instanceId: "claude:wsl-us", threadId: "claude-side-2" },
   });
-  assert.equal(
-    sideClaudeRefresh[0]?.model,
-    "claude-sonnet-4-6",
-    "主面板切走后，侧边面板带 includeAvailable:true 刷新原主面板实例必须正常返回而非死循环",
-  );
+  assert.equal(sideClaudeRefresh[0]?.model, "claude-sonnet-4-6", "主面板切走后，侧边面板带 includeAvailable:true 刷新原主面板实例必须正常返回而非死循环");
   assert.equal(apiModelCalls.length, callsBeforeSideInclude + 1, "应只发出一次 /api/read/models 请求");
   assert.equal(optionsStateMod.modelCatalogByKey.get("claude:wsl-us").promise, null, "侧边请求结束后 entry.promise 必须清零");
   needsRefresh = false;
@@ -4236,11 +4157,7 @@ test("架构清零回归：transportConnected 按后端解耦在线态、按实�
     assert.equal(typeof capturedAfterUpdate, "function");
     fakeAnyConnected = false;
     capturedAfterUpdate();
-    assert.equal(
-      getShellNode("#new-chat").disabled,
-      true,
-      "即使 stream.readyState===OPEN，anyBackendConnected()===false 时 #new-chat 必须禁用",
-    );
+    assert.equal(getShellNode("#new-chat").disabled, true, "即使 stream.readyState===OPEN，anyBackendConnected()===false 时 #new-chat 必须禁用");
     fakeAnyConnected = true;
     capturedAfterUpdate();
     assert.equal(getShellNode("#new-chat").disabled, false, "anyBackendConnected()===true 且非设备只读时 #new-chat 应恢复可用");
@@ -4306,42 +4223,39 @@ test("架构清零回归：transportConnected 按后端解耦在线态、按实�
 
 test("已发送用户消息按「图片 → 文件 → 引用 → 会话」四层独立渲染，文件胶囊不被图片撑高", async () => {
   const makeNode = (tag, className = "", text = null) => makeEl(tag, className, text);
-  const itemsLoader = openModules(
-    ["channels", "markdown", "coreActions", "transcriptEvents", "messageEdit", "fileMentions", "toolOutput"],
-    {
-      attachments: {
-        renderMessageFileAttachment: content => makeNode("span", "message-file-attachment", content.name || content.path || ""),
-      },
-      dom: {
-        element: (tag, className = "", text = null) => makeNode(tag, className, text),
-        $: (sel, root) => root?.querySelector?.(sel) || null,
-      },
-      icons: { icon: name => makeNode("span", `ui-icon icon-${name}`) },
-      paneRegistry: { readMainSessionState: () => ({ selectedId: "t-4layer", thread: { cwd: "" } }) },
-      streamPacer: { syncStreamText: (_k, t) => ({ text: t, streaming: false }) },
-      turnError: { renderActivityErrorItem: () => makeNode("div") },
-      itemPresentation: {
-        genericToolPresentation: () => ({ icon: "tools", description: "工具" }),
-        reconcileChildren(parent, children) {
-          parent.replaceChildren(...children);
-        },
-        renderTranscriptEvent: () => makeNode("div"),
-      },
-      media: {
-        messageImage: (asset, alt, src) => makeNode("button", "message-image-link", `${alt}:${src}`),
-        renderImageViewItem: () => makeNode("div"),
-        setMarkdown(node, text) {
-          node.textContent = text;
-        },
-      },
-      questionReply: { renderClaudeQuestionReply: () => makeNode("div") },
-      model: { splitQuotesByPlacement: quotes => ({ topQuotes: quotes || [], inlineQuotes: [] }) },
-      render: { renderMessageQuotesBar: () => makeNode("div", "message-quotes-bar") },
-      subagents: { renderSubagentItem: () => makeNode("div") },
-      toolInfo: { commandText: () => "", renderSkillReadItem: () => makeNode("div") },
-      userContent: { userDisplayContent: item => ({ text: item.displayText ?? "", questionReplies: null }) },
+  const itemsLoader = openModules(["channels", "markdown", "coreActions", "transcriptEvents", "messageEdit", "fileMentions", "toolOutput"], {
+    attachments: {
+      renderMessageFileAttachment: content => makeNode("span", "message-file-attachment", content.name || content.path || ""),
     },
-  );
+    dom: {
+      element: (tag, className = "", text = null) => makeNode(tag, className, text),
+      $: (sel, root) => root?.querySelector?.(sel) || null,
+    },
+    icons: { icon: name => makeNode("span", `ui-icon icon-${name}`) },
+    paneRegistry: { readMainSessionState: () => ({ selectedId: "t-4layer", thread: { cwd: "" } }) },
+    streamPacer: { syncStreamText: (_k, t) => ({ text: t, streaming: false }) },
+    turnError: { renderActivityErrorItem: () => makeNode("div") },
+    itemPresentation: {
+      genericToolPresentation: () => ({ icon: "tools", description: "工具" }),
+      reconcileChildren(parent, children) {
+        parent.replaceChildren(...children);
+      },
+      renderTranscriptEvent: () => makeNode("div"),
+    },
+    media: {
+      messageImage: (asset, alt, src) => makeNode("button", "message-image-link", `${alt}:${src}`),
+      renderImageViewItem: () => makeNode("div"),
+      setMarkdown(node, text) {
+        node.textContent = text;
+      },
+    },
+    questionReply: { renderClaudeQuestionReply: () => makeNode("div") },
+    model: { splitQuotesByPlacement: quotes => ({ topQuotes: quotes || [], inlineQuotes: [] }) },
+    render: { renderMessageQuotesBar: () => makeNode("div", "message-quotes-bar") },
+    subagents: { renderSubagentItem: () => makeNode("div") },
+    toolInfo: { commandText: () => "", renderSkillReadItem: () => makeNode("div") },
+    userContent: { userDisplayContent: item => ({ text: item.displayText ?? "", questionReplies: null }) },
+  });
   const itemsMod = await itemsLoader.importModule("features/messages/items.js");
 
   // 1) 四层齐全：图片 → 文件 → 引用 → 会话
@@ -4444,30 +4358,19 @@ test("手机端进入设置页与返回过渡期间底层原页面保持可见�
   // 1) CSS 网格叠放、层级高于侧栏且低于浮层菜单、背景图不透明阻隔与镜像层契约
   assert.equal(sheet.hasDeclaration(".remote-shell[data-mobile-navigation=true] > .workspace", "grid-column", "1"), true);
   assert.equal(sheet.hasDeclaration(".remote-shell[data-mobile-navigation=true] > .workspace", "grid-row", "1"), true);
-  const mobileWorkspaceSel =
-    ".remote-shell[data-mobile-navigation=true] > :is(.scheduled-workspace, .remote-access-workspace, .appearance-screen)";
+  const mobileWorkspaceSel = ".remote-shell[data-mobile-navigation=true] > :is(.scheduled-workspace, .remote-access-workspace, .appearance-screen)";
   assert.equal(sheet.hasDeclaration(mobileWorkspaceSel, "grid-column", "1"), true);
   assert.equal(sheet.hasDeclaration(mobileWorkspaceSel, "grid-row", "1"), true);
   assert.equal(sheet.hasDeclaration(".appearance-screen[data-settings-mobile=true]", "position", "relative"), true);
-  assert.equal(
-    sheet.hasDeclaration(".appearance-screen[data-settings-mobile=true]", "z-index", /^calc\(var\(--layer-sidebar,\s*20\) \+ 10\)$/),
-    true,
-  );
+  assert.equal(sheet.hasDeclaration(".appearance-screen[data-settings-mobile=true]", "z-index", /^calc\(var\(--layer-sidebar,\s*20\) \+ 10\)$/), true);
   assert.equal(sheet.hasDeclaration(".appearance-screen[data-settings-mobile=true]", "isolation", "isolate"), true);
   assert.equal(sheet.hasDeclaration(".appearance-login-screen[data-settings-mobile=true]", "position", "fixed"), true);
   assert.equal(sheet.hasDeclaration(".appearance-login-screen[data-settings-mobile=true]", "inset", "0"), true);
   assert.equal(sheet.hasDeclaration(".appearance-login-screen[data-settings-mobile=true]", "width", "100%"), true);
   assert.equal(sheet.hasDeclaration(".appearance-login-screen[data-settings-mobile=true]", "height", "100dvh"), true);
+  assert.equal(sheet.hasDeclaration(":root[data-has-background=true] .appearance-screen[data-settings-mobile=true]", "background", "var(--bg)"), true);
   assert.equal(
-    sheet.hasDeclaration(":root[data-has-background=true] .appearance-screen[data-settings-mobile=true]", "background", "var(--bg)"),
-    true,
-  );
-  assert.equal(
-    sheet.hasDeclaration(
-      ":root[data-has-background=true] .appearance-screen[data-settings-mobile=true] > .remote-background-layer",
-      "display",
-      "block",
-    ),
+    sheet.hasDeclaration(":root[data-has-background=true] .appearance-screen[data-settings-mobile=true] > .remote-background-layer", "display", "block"),
     true,
   );
 

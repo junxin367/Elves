@@ -215,8 +215,7 @@ export function rememberTranscript({
         : recentTurns
           ? recentTurns.filter(t => turns.has(t.id))
           : recentHistoryPage?.turns || null;
-    const baseWindowCursor =
-      recentHistoryPage?.recentWindowCursor !== undefined ? recentHistoryPage.recentWindowCursor : recentHistoryPage?.olderCursor;
+    const baseWindowCursor = recentHistoryPage?.recentWindowCursor !== undefined ? recentHistoryPage.recentWindowCursor : recentHistoryPage?.olderCursor;
     putLiveThreadStore(
       scope,
       selectedId,
@@ -282,8 +281,7 @@ export function rememberTranscript({
   };
   // 切换会话且已进入 live-store 内存池（容量 > 1 防止立即连切淘汰）时，将离线快照的序列化与 IDB readwrite 写盘延后到 50ms 新会话读窗之后，
   // 消除切走长会话点击帧的同步卡顿，并避免大写事务阻塞紧随其后的目标会话 readCache.get。
-  const canDeferPersist =
-    deferPersist && managedByLiveStore && persistQueue && typeof setTimeout === "function" && currentLiveThreadLimit() > 1;
+  const canDeferPersist = deferPersist && managedByLiveStore && persistQueue && typeof setTimeout === "function" && currentLiveThreadLimit() > 1;
   if (canDeferPersist) {
     const entry = {
       threadId: targetId,

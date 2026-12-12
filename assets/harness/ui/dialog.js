@@ -115,8 +115,7 @@ export function bindDialogBackdropClose(target, { canClose = () => true, onClose
           return event.clientX < box.left || event.clientX > box.right || event.clientY < box.top || event.clientY > box.bottom;
         };
   const hasOpenPopup = () =>
-    (typeof activePopup !== "undefined" && Boolean(activePopup)) ||
-    Boolean(target.querySelector?.("#active-popup,.ui-popup:not(.ui-menu-closing)"));
+    (typeof activePopup !== "undefined" && Boolean(activePopup)) || Boolean(target.querySelector?.("#active-popup,.ui-popup:not(.ui-menu-closing)"));
   const isPrimaryLeftPointer = event => event?.isPrimary !== false && (event?.button == null || event.button === 0);
   const activePointers = new Set();
   let trackedPointerId = null;
@@ -559,18 +558,14 @@ export function openSettingsPrompt({ title, value, defaultValue, max, getBlock, 
       dirty = input.value !== initial || useDefault !== initiallyDefault;
     const invalid =
       !useDefault &&
-      (!input.value.trim() ||
-        Array.from(input.value).length > max ||
-        /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/u.test(input.value));
+      (!input.value.trim() || Array.from(input.value).length > max || /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/u.test(input.value));
     input.readOnly = saving || !!blocked;
     input.setAttribute("aria-invalid", String(dirty && invalid));
     preview.hidden = useDefault || input.value === fallback || defaultValue === undefined;
     restore.disabled = input.readOnly || useDefault || defaultValue === undefined;
     cancelButton.disabled = closeButton.disabled = saving;
     save.disabled = input.readOnly || !dirty || invalid;
-    status.textContent = saving
-      ? "正在保存…"
-      : errorMessage || blocked || (dirty && invalid ? `请输入 1～${max} 个字符，不包含控制字符。` : "");
+    status.textContent = saving ? "正在保存…" : errorMessage || blocked || (dirty && invalid ? `请输入 1～${max} 个字符，不包含控制字符。` : "");
     status.hidden = !status.textContent;
   }
   input.oninput = () => {

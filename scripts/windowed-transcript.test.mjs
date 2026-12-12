@@ -7,12 +7,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { withHarnessMocks } from "./harness-esm-loader.mjs";
 import { makeMockDomLinksNonEnumerable } from "./harness-test-safety.mjs";
-import {
-  classifyApiPriority,
-  REQUEST_PRIORITY,
-  resetRequestSchedulerForTests,
-  runScheduledRequest,
-} from "../assets/harness/core/request-scheduler.js";
+import { classifyApiPriority, REQUEST_PRIORITY, resetRequestSchedulerForTests, runScheduledRequest } from "../assets/harness/core/request-scheduler.js";
 import {
   WINDOW_MODES,
   DEFAULT_MIN_WINDOW_TURNS,
@@ -180,8 +175,7 @@ function makeMiniEl(tagName = "div", className = "", text = null) {
     },
     click() {
       if (this.disabled) return;
-      if (typeof this.onclick === "function")
-        this.onclick({ target: this, currentTarget: this, preventDefault: noop, stopPropagation: noop });
+      if (typeof this.onclick === "function") this.onclick({ target: this, currentTarget: this, preventDefault: noop, stopPropagation: noop });
       for (const fn of listeners.get("click") || []) fn({ target: this, currentTarget: this, preventDefault: noop, stopPropagation: noop });
     },
     getBoundingClientRect() {
@@ -375,16 +369,8 @@ test("windowed-transcript: 长会话（200 轮与 2,000 轮）精确切片、高
       });
       assert.equal(res.virtualized, true);
       assert.equal(res.totalHeightPx, expectedTotalHeight);
-      assert.equal(
-        res.topGapPx + res.renderedHeightPx + res.bottomGapPx,
-        expectedTotalHeight,
-        `total=${total} ratio=${ratio} 总高度必须精确守恒`,
-      );
-      assert.equal(
-        res.omittedBefore + res.renderedTurns.length + res.omittedAfter,
-        total,
-        `total=${total} ratio=${ratio} 轮次总数必须精确守恒`,
-      );
+      assert.equal(res.topGapPx + res.renderedHeightPx + res.bottomGapPx, expectedTotalHeight, `total=${total} ratio=${ratio} 总高度必须精确守恒`);
+      assert.equal(res.omittedBefore + res.renderedTurns.length + res.omittedAfter, total, `total=${total} ratio=${ratio} 轮次总数必须精确守恒`);
       assert.ok(res.renderedTurns.length > 0 && res.renderedTurns.length <= 80);
 
       // 校验 segments 分段总高度与总轮数同样严格守恒
@@ -458,24 +444,15 @@ test("windowed-transcript: 选区/编辑/流式/锚点 Pin 保护绝不卸载且
   const outsideText = makeTextNode("侧栏文字", outside);
 
   // 1) 折叠选区返回空集合
-  assert.equal(
-    collectSelectionPinnedTurnIds({ isCollapsed: true, anchorNode: turnTextNodes[2], focusNode: turnTextNodes[2] }, container).size,
-    0,
-  );
+  assert.equal(collectSelectionPinnedTurnIds({ isCollapsed: true, anchorNode: turnTextNodes[2], focusNode: turnTextNodes[2] }, container).size, 0);
   // 2) 容器外选区返回空集合
   assert.equal(collectSelectionPinnedTurnIds({ isCollapsed: false, anchorNode: outsideText, focusNode: outsideText }, container).size, 0);
   // 3) 正向跨 5 轮选区（turn-2 -> turn-6），严格按文档顺序返回
-  const forwardSet = collectSelectionPinnedTurnIds(
-    { isCollapsed: false, anchorNode: turnTextNodes[2], focusNode: turnTextNodes[6] },
-    container,
-  );
+  const forwardSet = collectSelectionPinnedTurnIds({ isCollapsed: false, anchorNode: turnTextNodes[2], focusNode: turnTextNodes[6] }, container);
   assert.deepEqual([...forwardSet], ["turn-2", "turn-3", "turn-4", "turn-5", "turn-6"]);
 
   // 4) 反向跨多轮选区（从下往上：anchor=turn-6, focus=turn-2），仍严格按文档顺序返回
-  const backwardSet = collectSelectionPinnedTurnIds(
-    { isCollapsed: false, anchorNode: turnTextNodes[6], focusNode: turnTextNodes[2] },
-    container,
-  );
+  const backwardSet = collectSelectionPinnedTurnIds({ isCollapsed: false, anchorNode: turnTextNodes[6], focusNode: turnTextNodes[2] }, container);
   assert.deepEqual([...backwardSet], ["turn-2", "turn-3", "turn-4", "turn-5", "turn-6"]);
 
   // 5) Range 回退与容器节点偏移定位
@@ -2072,10 +2049,7 @@ test("生产集成：长会话虚拟化 spacer + 短会话与零高度护栏 + �
 
     const renderedSections = h.messagesEl.querySelectorAll(".turn");
     const spacers = h.messagesEl.querySelectorAll(".transcript-window-gap");
-    assert.ok(
-      renderedSections.length > 0 && renderedSections.length < 36,
-      `长会话中间视口应只挂载窗口切片（实得 ${renderedSections.length}）`,
-    );
+    assert.ok(renderedSections.length > 0 && renderedSections.length < 36, `长会话中间视口应只挂载窗口切片（实得 ${renderedSections.length}）`);
     assert.equal(spacers.length, 2, "中间视口须同时生成顶部与底部两个 .transcript-window-gap");
     const lastEvt = renderEvents.at(-1);
     assert.equal(lastEvt.windowPlan.virtualized, true);
@@ -3746,11 +3720,7 @@ test("回归 [P2-2]：含冒号 turnId 完整透传 + .tool-hydrate-loading 类�
 
         assert.equal(body.classList.contains("tool-hydrate-loading"), false, "补水完成后必须移除 .tool-hydrate-loading");
         assert.equal(h.pane.state.turns.get(turnId)?.items?.[0]?.aggregatedOutput, "COLON_TURN_FULL_OUTPUT");
-        assert.equal(
-          h.pane.getRenderedTurnNode(turnId)?.classList.contains("is-settled-turn"),
-          true,
-          "补水落盘后终态轮次应恢复 .is-settled-turn",
-        );
+        assert.equal(h.pane.getRenderedTurnNode(turnId)?.classList.contains("is-settled-turn"), true, "补水落盘后终态轮次应恢复 .is-settled-turn");
         assert.ok(receivedPayloads.length >= 2);
         void origOnHydrate;
       },
@@ -3782,11 +3752,7 @@ test("回归 [P2-2]：含冒号 turnId 完整透传 + .tool-hydrate-loading 类�
       btn.click();
       await new Promise(r => setTimeout(r, 0));
       assert.equal(seenHydratePayloads.length, 1);
-      assert.equal(
-        seenHydratePayloads[0].turnId,
-        "provider:ns:turn:99",
-        "items.js 在未传 ctx.turnId 时须按 lastIndexOf(':') 保留含冒号 turnId 完整前缀",
-      );
+      assert.equal(seenHydratePayloads[0].turnId, "provider:ns:turn:99", "items.js 在未传 ctx.turnId 时须按 lastIndexOf(':') 保留含冒号 turnId 完整前缀");
     },
   );
 
@@ -4047,10 +4013,7 @@ test("回归 [Round 2 P1-2]：jumpToTurn hasNewer=false 自动回归 LIVE_TAIL �
       h.messagesEl.scrollHeight = 400; // 刻意构造不足 100px 滚动距底的场景
       h.pane.renderMessages(true);
       assert.equal(h.scrollToBottomBtn.hidden, false, "DETACHED 模式下无论 hasNewer 布尔值如何，悬浮回底按钮必须始终可见");
-      assert.ok(
-        h.messagesEl.querySelector(".history-load-newer"),
-        "DETACHED 模式下无论 hasNewer 布尔值如何，底部回到最新消息按钮必须始终渲染",
-      );
+      assert.ok(h.messagesEl.querySelector(".history-load-newer"), "DETACHED 模式下无论 hasNewer 布尔值如何，底部回到最新消息按钮必须始终渲染");
 
       // 4. DETACHED 冻结轮次流式穿透阻断：事件 turnId 故意命中冻结窗内已有轮次 t-50，一律短路跳过重绘与流式节拍器
       let renderCount = 0;
@@ -4425,11 +4388,7 @@ test("回归 [Wave 3 结构根治 1a]：同 ID 在途轮次部分落盘不截断
         seedPassiveLiveStore();
         const retAgy = await h.pane.returnToLiveTail();
         assert.equal(retAgy.ok, true);
-        assert.equal(
-          h.pane.state.thread?.passiveActiveTurnId,
-          "t-199",
-          "切回实时尾须同步 liveStore.thread.passiveActiveTurnId 至 state.thread",
-        );
+        assert.equal(h.pane.state.thread?.passiveActiveTurnId, "t-199", "切回实时尾须同步 liveStore.thread.passiveActiveTurnId 至 state.thread");
         assert.equal(
           h.pane.state.turns.get("t-199")?.items?.find(it => it.id === "a-199")?.text,
           "AGY被动续跑前半+后半完整正文",
@@ -4601,11 +4560,7 @@ test("回归 [Wave 3 结构根治 1b]：DETACHED 期间挂起 returnToLiveTail �
           versionBeforeReturn,
           `serverIncludes=${serverIncludesCompletedTurn}：DETACHED 期间收到 turn/completed 严禁推高 state.messageVersion`,
         );
-        assert.equal(
-          liveStoreMod.getLiveThreadStore(scope, threadId)?.turns?.get("t-200")?.status,
-          "completed",
-          "共享 liveStore 须如实记录 t-200 已完成",
-        );
+        assert.equal(liveStoreMod.getLiveThreadStore(scope, threadId)?.turns?.get("t-200")?.status, "completed", "共享 liveStore 须如实记录 t-200 已完成");
 
         // 6. 放行 /api/read/history（分别覆盖服务端含/不含 t-200 两种回包）
         if (serverIncludesCompletedTurn) {
@@ -4645,11 +4600,7 @@ test("回归 [Wave 3 结构根治 1b]：DETACHED 期间挂起 returnToLiveTail �
         assert.equal(h.pane.state.turns.get("t-200")?.status, "completed");
         assert.equal(h.pane.state.turns.get("t-200")?.items?.find(it => it.id === "a-200")?.text, "刚完成的完整回答");
         const liveAfter = liveStoreMod.getLiveThreadStore(scope, threadId);
-        assert.equal(
-          liveAfter?.turns?.has("t-200"),
-          true,
-          `serverIncludes=${serverIncludesCompletedTurn}：共享 liveStore 必须完整保留刚完成轮次 t-200`,
-        );
+        assert.equal(liveAfter?.turns?.has("t-200"), true, `serverIncludes=${serverIncludesCompletedTurn}：共享 liveStore 必须完整保留刚完成轮次 t-200`);
         assert.equal(liveAfter?.turns?.get("t-200")?.status, "completed");
         assert.equal(h.pane.windowController.olderCursor, "198", "新尾轮预灌不得破坏 refreshedTopCursor 游标更新");
         if (!serverIncludesCompletedTurn) {
@@ -4673,11 +4624,7 @@ test("回归 [Wave 3 结构根治 2]：Codex 不透明游标 jumpToTurn(hasOlder
       apiImpl: async path => {
         if (path === "/api/read/history") {
           return {
-            data: [
-              makeSimpleTurn("t-199", { turnSeq: 199 }),
-              makeSimpleTurn("t-198", { turnSeq: 198 }),
-              makeSimpleTurn("t-197", { turnSeq: 197 }),
-            ],
+            data: [makeSimpleTurn("t-199", { turnSeq: 199 }), makeSimpleTurn("t-198", { turnSeq: 198 }), makeSimpleTurn("t-197", { turnSeq: 197 })],
             nextCursor: "opaque-before-197",
           };
         }
@@ -5075,11 +5022,7 @@ test("回归 [R4 P1-2]：DETACHED 期间先完成再点击 returnToLiveTail/jump
         assert.equal(h.pane.state.turns.has("t-200"), true, "先完成再点击 returnToLiveTail 绝不得蒸发 t-200");
         assert.equal(h.pane.state.turns.get("t-200")?.status, "completed");
         assert.equal(h.pane.state.turns.get("t-200")?.items?.find(it => it.id === "a-200")?.text, "先完成的完整答案");
-        assert.equal(
-          liveStoreMod.getLiveThreadStore(scope, threadId)?.turns?.has("t-200"),
-          true,
-          "共享 liveStore 须完整保留先完成轮次 t-200",
-        );
+        assert.equal(liveStoreMod.getLiveThreadStore(scope, threadId)?.turns?.has("t-200"), true, "共享 liveStore 须完整保留先完成轮次 t-200");
         assert.equal(h.pane.state.claudeOrder?.at(-1), "t-200");
 
         // 再次切入 DETACHED，经真实 live-ingest 先完成 t-201，再点击 jumpToTurn(hasNewer=false) 返回不含 t-201 的滞后窗口
@@ -5137,11 +5080,7 @@ test("回归 [R4 P1-2]：DETACHED 期间先完成再点击 returnToLiveTail/jump
         assert.equal(tailJump.mode, WINDOW_MODES.LIVE_TAIL);
         assert.equal(h.pane.state.turns.has("t-201"), true, "先完成再 jumpToTurn(hasNewer=false) 绝不得蒸发 t-201");
         assert.equal(h.pane.state.turns.get("t-201")?.status, "completed");
-        assert.equal(
-          liveStoreMod.getLiveThreadStore(scope, threadId)?.turns?.has("t-201"),
-          true,
-          "共享 liveStore 须完整保留先完成轮次 t-201",
-        );
+        assert.equal(liveStoreMod.getLiveThreadStore(scope, threadId)?.turns?.has("t-201"), true, "共享 liveStore 须完整保留先完成轮次 t-201");
       },
     );
   }
@@ -5264,11 +5203,7 @@ test("回归 [R4 P1-2]：DETACHED 期间先完成再点击 returnToLiveTail/jump
         };
         const retPos = await h.pane.returnToLiveTail();
         assert.equal(retPos.ok, true);
-        assert.equal(
-          h.pane.state.turns.get("t-200")?.status,
-          "completed",
-          "Claude _nativeUserId 本地已终态面对滞后 inProgress 快照绝不得回退",
-        );
+        assert.equal(h.pane.state.turns.get("t-200")?.status, "completed", "Claude _nativeUserId 本地已终态面对滞后 inProgress 快照绝不得回退");
         assert.equal(h.pane.state.turns.get("t-200")?.items?.find(it => it.id === "a-200")?.text, "Claude 最终定稿回答");
 
         await enterDetached();
@@ -5287,11 +5222,7 @@ test("回归 [R4 P1-2]：DETACHED 期间先完成再点击 returnToLiveTail/jump
         const jumpPos = await h.pane.jumpToTurn({ turnId: "t-199" });
         assert.equal(jumpPos.ok, true);
         assert.equal(jumpPos.mode, WINDOW_MODES.LIVE_TAIL);
-        assert.equal(
-          h.pane.state.turns.get("t-200")?.status,
-          "completed",
-          "jumpToTurn(hasNewer=false) 下 Claude _nativeUserId 本地终态同样绝不回退",
-        );
+        assert.equal(h.pane.state.turns.get("t-200")?.status, "completed", "jumpToTurn(hasNewer=false) 下 Claude _nativeUserId 本地终态同样绝不回退");
         assert.equal(h.pane.state.turns.get("t-200")?.items?.find(it => it.id === "a-200")?.text, "Claude 最终定稿回答");
 
         // B2 反向：本地仍 inProgress（未在请求后新更新），服务端推进至更完整 completed -> 自然采纳服务端终态不死锁
@@ -5343,11 +5274,7 @@ test("回归 [R4 P1-2]：DETACHED 期间先完成再点击 returnToLiveTail/jump
         };
         const retNeg = await h.pane.returnToLiveTail();
         assert.equal(retNeg.ok, true);
-        assert.equal(
-          h.pane.state.turns.get("t-201")?.status,
-          "completed",
-          "本地仍 inProgress 时必须自然采纳服务端 completed 终态，绝不死锁",
-        );
+        assert.equal(h.pane.state.turns.get("t-201")?.status, "completed", "本地仍 inProgress 时必须自然采纳服务端 completed 终态，绝不死锁");
         assert.equal(h.pane.state.turns.get("t-201")?.items?.find(it => it.id === "a-201")?.text, "服务端权威完成正文");
         assert.equal(
           h.pane.state.turns.get("t-201")?.items?.some(it => it._nativePreview === true),
@@ -5557,11 +5484,7 @@ test("回归 [R4 P2-1]：lastSharedIdx < 0 断层陈旧 inProgress 绝不倒插�
           const tailJump = await h.pane.jumpToTurn({ turnId: "t-20" });
           assert.equal(tailJump.ok, true);
           assert.equal(tailJump.mode, WINDOW_MODES.LIVE_TAIL);
-          assert.equal(
-            h.pane.state.turns.has("t-10"),
-            false,
-            `mode=${staleMode}：jumpToTurn(hasNewer=false) 绝不得把断层陈旧 t-10 倒插末尾`,
-          );
+          assert.equal(h.pane.state.turns.has("t-10"), false, `mode=${staleMode}：jumpToTurn(hasNewer=false) 绝不得把断层陈旧 t-10 倒插末尾`);
           assert.equal([...h.pane.state.turns.keys()].at(-1), "t-25");
           assert.equal(liveStoreMod.getLiveThreadStore(scope, codexThreadId)?.turns?.has("t-10"), false);
         }
@@ -5998,9 +5921,7 @@ test("回归 [R4 P2-2]：jumpToTurn 首轮缺 turnSeq 不误跨首轮 + DETACHED
           [{ step: "挂起期间最新会话计划", status: "in_progress" }],
           "replacingDetached 后绝不得被较旧 result.sessionPlan 倒覆",
         );
-        assert.deepEqual(liveStoreMod.getLiveThreadStore(scope, threadId)?.sessionPlan, [
-          { step: "挂起期间最新会话计划", status: "in_progress" },
-        ]);
+        assert.deepEqual(liveStoreMod.getLiveThreadStore(scope, threadId)?.sessionPlan, [{ step: "挂起期间最新会话计划", status: "in_progress" }]);
         assert.equal(h.pane.state.turns.get("t-199")?.diff, "+挂起期间最新diff", "replacingDetached 后绝不得被较旧服务端 diff 覆盖");
         assert.deepEqual(
           h.pane.state.turns.get("t-199")?.plan,
@@ -6184,11 +6105,7 @@ test("回归 [R5 P1-1 / P2-1]：putLiveThreadStore 同谱系对象替换（touch
         const tailJump = await h.pane.jumpToTurn({ turnId: "t-24" });
         assert.equal(tailJump.ok, true);
         assert.equal(tailJump.mode, WINDOW_MODES.LIVE_TAIL);
-        assert.deepEqual(
-          [...h.pane.state.turns.keys()],
-          ["t-24", "t-25"],
-          "jumpToTurn 同谱系对象替换后绝不得误判 touchedSinceDetached 倒插旧轮",
-        );
+        assert.deepEqual([...h.pane.state.turns.keys()], ["t-24", "t-25"], "jumpToTurn 同谱系对象替换后绝不得误判 touchedSinceDetached 倒插旧轮");
       },
     );
   }
@@ -6795,11 +6712,7 @@ test("回归 [ARCH-R11]：移除旧窗口字段代理后，DETACHED 显式保留
       h.pane.setTurns(new Map([["t-199", makeSimpleTurn("t-199", { turnSeq: 199 })]]));
       h.pane.setHistoryState({ cursor: "opaque-tail-199", initialized: true, checking: false });
       h.pane.renderMessages(true);
-      assert.equal(
-        regMod.readMainSessionState().olderCursor,
-        "opaque-tail-199",
-        "readMainSessionState().olderCursor 须直读 windowController",
-      );
+      assert.equal(regMod.readMainSessionState().olderCursor, "opaque-tail-199", "readMainSessionState().olderCursor 须直读 windowController");
 
       // 1. 进入 DETACHED 窗口：显式保留 olderCursor 供上翻更早历史页使用
       const jumpRes = await h.pane.jumpToTurn({ turnId: "t-50" });

@@ -28,9 +28,7 @@ export function rememberSendDisplay(payload, paneTurns = null) {
   sentMessageDisplays.set(key, record);
   // 与会话展示缓存一样保留最近 32 个会话；同一会话已显示的成功消息不按条数淘汰。
   const ids = [...new Set([...sentMessageDisplays.values()].map(value => value.threadId))];
-  for (const id of ids
-    .filter(id => id !== readMainSessionState().selectedId && id !== payload.threadId)
-    .slice(0, Math.max(0, ids.length - 32)))
+  for (const id of ids.filter(id => id !== readMainSessionState().selectedId && id !== payload.threadId).slice(0, Math.max(0, ids.length - 32)))
     clearSentMessageDisplays(id);
   return record;
 }
@@ -125,9 +123,7 @@ export function confirmSendDisplay(payload, result, { steering = false, paneTurn
     const remoteImages = Array.isArray(payload.remoteImages) && payload.remoteImages.length ? payload.remoteImages : null;
     const remoteVideos = Array.isArray(payload.remoteVideos) && payload.remoteVideos.length ? payload.remoteVideos : null;
     const quotedReferences =
-      Array.isArray(payload.quotes) && payload.quotes.length
-        ? payload.quotes.map(entry => normalizeQuoteInput(entry)).filter(Boolean)
-        : null;
+      Array.isArray(payload.quotes) && payload.quotes.length ? payload.quotes.map(entry => normalizeQuoteInput(entry)).filter(Boolean) : null;
     record.item = {
       id: `remote-confirmed-input:${record.clientId}`,
       type: "userMessage",
@@ -201,8 +197,7 @@ export function reconcileConfirmedInputOrder(turn, orderedItems, threadId = read
   for (let index = orderedItems.length - 1; index >= 0; index--) {
     const nativeItem = orderedItems[index];
     // 用户要求参考 Codex App 按原生位置接替引导；仅身份匹配的已确认输入可移动，成功标记本身不是排序依据。
-    if (nativeItem?.type !== "userMessage" || typeof nativeItem.id !== "string" || !sentMessageDisplayFor(nativeItem, threadId)?.confirmed)
-      continue;
+    if (nativeItem?.type !== "userMessage" || typeof nativeItem.id !== "string" || !sentMessageDisplayFor(nativeItem, threadId)?.confirmed) continue;
     const currentIndex = turn.items.findIndex(item => item.id === nativeItem.id);
     if (currentIndex < 0) continue;
     let nextId = null;
@@ -248,9 +243,7 @@ export function withSentMessageDisplays(
   const knownTurnIdSet = authoritativeOrder ? new Set(authoritativeOrder) : null;
   const windowIsKnown = Boolean(knownTurnIdSet) && source.some(turn => knownTurnIdSet.has(turn.id));
   const nativeIds = new Set(
-    source.flatMap(turn =>
-      (turn.items || []).filter(item => item.type === "userMessage" && !item.remotePendingInput).flatMap(sentMessageIdentities),
-    ),
+    source.flatMap(turn => (turn.items || []).filter(item => item.type === "userMessage" && !item.remotePendingInput).flatMap(sentMessageIdentities)),
   );
   // 重进缓存时先恢复成功身份；真实消息即使在另一轮到达，也应优先接替旧成功投影。
   for (const [index, turn] of source.entries())
@@ -283,19 +276,16 @@ export function withSentMessageDisplays(
   const sourceIds = new Set(source.map(turn => turn.id));
   const byIdentity = new Map();
   const indexRecord = record => {
-    for (const identity of [record.clientId, record.messageId, ...sentMessageIdentities(record.item)])
-      if (identity) byIdentity.set(identity, record);
+    for (const identity of [record.clientId, record.messageId, ...sentMessageIdentities(record.item)]) if (identity) byIdentity.set(identity, record);
   };
-  for (const record of sentMessageDisplays.values())
-    if (record.threadId === targetThreadId && record.scope === privateInputScope(session)) indexRecord(record);
+  for (const record of sentMessageDisplays.values()) if (record.threadId === targetThreadId && record.scope === privateInputScope(session)) indexRecord(record);
   const received = new Set();
   for (const [turnIndex, turn] of displayed.entries()) {
     for (const [itemIndex, item] of turn.items.entries()) {
       // 用户要求主会话和侧边会话的已发送输入只显示一次。remoteHistoryContext 是分页补回的真实消息，
       // 仅不能作为分页游标，仍须按原生身份接替成功副本；跳过会在最终回复后再次补插文字和附件。
       // 保留该标记，分页锚点继续由 history.js 的 mergeHistoryTurn 单独处理。
-      if (item.type !== "userMessage" || !item.id || item.remoteCompactionInput || (item.remotePendingInput && !item.remoteConfirmedInput))
-        continue;
+      if (item.type !== "userMessage" || !item.id || item.remoteCompactionInput || (item.remotePendingInput && !item.remoteConfirmedInput)) continue;
       let record = sentMessageIdentities(item)
         .map(identity => byIdentity.get(identity))
         .find(Boolean);
@@ -324,9 +314,7 @@ export function withSentMessageDisplays(
                 ...(previous?.content?.length && !item.content?.length ? { content: previous.content } : {}),
                 ...(!item.remoteImages?.length && previous?.remoteImages?.length ? { remoteImages: previous.remoteImages } : {}),
                 ...(!item.remoteVideos?.length && previous?.remoteVideos?.length ? { remoteVideos: previous.remoteVideos } : {}),
-                ...(!item.fileAttachments?.length && previous?.fileAttachments?.length
-                  ? { fileAttachments: previous.fileAttachments }
-                  : {}),
+                ...(!item.fileAttachments?.length && previous?.fileAttachments?.length ? { fileAttachments: previous.fileAttachments } : {}),
                 ...(!item.quotedReferences?.length && previous?.quotedReferences?.length
                   ? { quotedReferences: previous.quotedReferences, quotePromptText: previous.quotePromptText ?? "" }
                   : {}),
@@ -343,16 +331,8 @@ export function withSentMessageDisplays(
       record.nextItemId = turn.items[itemIndex + 1]?.id || null;
     }
   }
-  for (const record of [...sentMessageDisplays.values()].sort(
-    (left, right) => (left.confirmationOrder ?? Infinity) - (right.confirmationOrder ?? Infinity),
-  )) {
-    if (
-      !record.confirmed ||
-      !record.item ||
-      received.has(record) ||
-      record.threadId !== targetThreadId ||
-      record.scope !== privateInputScope(session)
-    )
+  for (const record of [...sentMessageDisplays.values()].sort((left, right) => (left.confirmationOrder ?? Infinity) - (right.confirmationOrder ?? Infinity))) {
+    if (!record.confirmed || !record.item || received.has(record) || record.threadId !== targetThreadId || record.scope !== privateInputScope(session))
       continue;
     let turn = displayed.find(turn => turn.id === record.turnId);
     // 此前视图已接替的记录只在所在轮次已加载时补回缺项；轮次属于未加载的更早历史时不再按旧位置补插，

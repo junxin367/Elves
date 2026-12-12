@@ -11,9 +11,7 @@ const noop = () => {};
 // 底栏按窗口名称核对数值，避免布局调整后把 7d 的比例误当成 5h。
 export function usageBarPercent(trigger, windowName) {
   const row = Array.from(trigger.children).find(
-    node =>
-      node.className.split(/\s+/).includes("claude-usage-window") &&
-      Array.from(node.children).some(child => child.textContent === windowName),
+    node => node.className.split(/\s+/).includes("claude-usage-window") && Array.from(node.children).some(child => child.textContent === windowName),
   );
   assert.ok(row, `额度底栏缺少 ${windowName} 窗口`);
   const percent = Array.from(row.children).find(node => node.className.split(/\s+/).includes("claude-usage-percent"));

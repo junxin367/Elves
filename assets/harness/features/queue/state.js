@@ -91,8 +91,7 @@ export function validQueuedMessageEdit(edit, depth = 0) {
     validOptionalFileMentions(edit.backup.fileMentions) &&
     validOptionalInlineQuotes(edit.backup.inlineQuotes) &&
     (edit.backup.goalMode == null || (typeof edit.backup.goalMode === "string" && /^[a-zA-Z0-9-]{1,100}$/.test(edit.backup.goalMode))) &&
-    (!(edit.imageRemoval === true || edit.imageEditing === true) ||
-      (validQueuedImageSources(edit.originalImageSources) && Array.isArray(edit.attachments))) &&
+    (!(edit.imageRemoval === true || edit.imageEditing === true) || (validQueuedImageSources(edit.originalImageSources) && Array.isArray(edit.attachments))) &&
     !(edit.imageEditing === true && edit.imageRemoval !== true) &&
     (edit.previousEdit == null || validQueuedMessageEdit(edit.previousEdit, depth + 1)) &&
     ["starting", "editing"].includes(edit.state)
@@ -112,10 +111,7 @@ export async function queuedEditFingerprint(action, payload) {
     (payload.images || []).map(image => [image.name, image.mime, image.dataUrl, image.size]),
   ];
   const hasStagedOrLocalImages = (payload.images || []).some(image => image?.staged != null || image?.localPath != null);
-  if (
-    hasStagedOrLocalImages ||
-    ["skills", "files", "retainedFileSources", "composerDraft", "quotes"].some(key => Object.hasOwn(payload, key))
-  )
+  if (hasStagedOrLocalImages || ["skills", "files", "retainedFileSources", "composerDraft", "quotes"].some(key => Object.hasOwn(payload, key)))
     parts.push({
       skills: payload.skills ?? null,
       files: payload.files ?? null,
@@ -251,18 +247,11 @@ export function scrollQueueDrag(drag) {
 }
 export function queueSnapshotIsVersioned(snapshot) {
   return (
-    typeof snapshot?.queueEpoch === "string" &&
-    snapshot.queueEpoch.length > 0 &&
-    Number.isSafeInteger(snapshot.queueRevision) &&
-    snapshot.queueRevision >= 0
+    typeof snapshot?.queueEpoch === "string" && snapshot.queueEpoch.length > 0 && Number.isSafeInteger(snapshot.queueRevision) && snapshot.queueRevision >= 0
   );
 }
 export function queueMessageIdentity(message) {
-  return (
-    message?.clientUserMessageId ??
-    message?.submissionOptions?.clientUserMessageId ??
-    (!message?.serverQueuedMessageId ? message?.id : null)
-  );
+  return message?.clientUserMessageId ?? message?.submissionOptions?.clientUserMessageId ?? (!message?.serverQueuedMessageId ? message?.id : null);
 }
 export function queueSnapshotRemovedMessage(previous, next) {
   const nextIds = new Set((next || []).map(queueMessageIdentity).filter(Boolean));

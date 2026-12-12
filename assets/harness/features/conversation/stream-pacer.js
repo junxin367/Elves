@@ -186,9 +186,7 @@ export function unregisterStreamPacerListener(id) {
 }
 
 function reasoningTextForSeed(item) {
-  return [item.summary, item.content]
-    .flatMap(value => (Array.isArray(value) ? value.map(entry => entry?.text || entry) : [value || ""]))
-    .join("\n\n");
+  return [item.summary, item.content].flatMap(value => (Array.isArray(value) ? value.map(entry => entry?.text || entry) : [value || ""])).join("\n\n");
 }
 
 // 切回多会话实时状态池中的活跃会话或初次加载运行中历史时调用：
@@ -203,8 +201,7 @@ export function seedStreamPacerFromTurns(turnsCollection, keyPrefix = "", render
     if (turn.status !== "inProgress" && !turn.items.some(item => item?.status === "inProgress")) continue;
     for (const item of turn.items) {
       if (!item?.id) continue;
-      if (item.remoteItemCompleted === true || ["completed", "failed", "interrupted", "cancelled", "canceled"].includes(item.status))
-        continue;
+      if (item.remoteItemCompleted === true || ["completed", "failed", "interrupted", "cancelled", "canceled"].includes(item.status)) continue;
       let text = itemTextForSeed(item);
       if (text == null && item.type === "reasoning" && renderedItems instanceof Map) {
         // 切回已展开 <details> 思考区时以当前全文打底，避免恢复既有 .tool-body 触发 seedIfNew=false 从第 0 字重播。

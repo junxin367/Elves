@@ -898,10 +898,7 @@ test("Antigravity 会话仅开放最后一条消息编辑，且在编辑框按�
       const alpha = Number(alphaMatch[1]);
       const hoverSolid = themeApi.mixColor(palette.background, palette.foreground, alpha);
       const ratio = themeApi.appearanceContrastRatio(colors["warning-text"], hoverSolid);
-      assert.ok(
-        ratio >= 4.5,
-        `${label} 下 --warning-text (${colors["warning-text"]}) 在编辑框底色 ${hoverSolid} 对比度应 >= 4.5:1，实测 ${ratio.toFixed(2)}`,
-      );
+      assert.ok(ratio >= 4.5, `${label} 下 --warning-text (${colors["warning-text"]}) 在编辑框底色 ${hoverSolid} 对比度应 >= 4.5:1，实测 ${ratio.toFixed(2)}`);
     }
   } finally {
     themeLoader.dispose();
@@ -1123,11 +1120,9 @@ test("设置 Select 的调试代理只放行固定设置接口，不扩大到任
 
   const upstreamPort = upstream.address().port;
   const devPort = await allocateEphemeralPort();
-  const child = spawnHidden(
-    process.execPath,
-    [DEV_HARNESS_PATH, "--port", String(devPort), "--upstream", `http://127.0.0.1:${upstreamPort}`],
-    { stdio: ["ignore", "pipe", "pipe"] },
-  );
+  const child = spawnHidden(process.execPath, [DEV_HARNESS_PATH, "--port", String(devPort), "--upstream", `http://127.0.0.1:${upstreamPort}`], {
+    stdio: ["ignore", "pipe", "pipe"],
+  });
   registerCleanup(async () => {
     if (child.exitCode == null && !child.killed) {
       child.kill();
@@ -1258,11 +1253,7 @@ test("最近会话在桌面真实执行和新建后更新，并兼容缺少活�
   for (const recencyAt of [undefined, null, 0, -1, NaN, "unknown"]) {
     assert.equal(sidebarUpdatedAt({ recencyAt, updatedAt: now }), now, "旧数据缺少有效活动时间时回退到更新时间");
   }
-  assert.equal(
-    sidebarUpdatedAt({ recencyAt: Math.floor(now / 1000), updatedAt: now + 60_000 }),
-    now,
-    "旧缓存秒级活动时间仍应优先于毫秒元数据时间",
-  );
+  assert.equal(sidebarUpdatedAt({ recencyAt: Math.floor(now / 1000), updatedAt: now + 60_000 }), now, "旧缓存秒级活动时间仍应优先于毫秒元数据时间");
   assert.equal(sidebarUpdatedAt({ backend: "claude", recencyAt: now, updatedAt: now }), now);
 });
 
@@ -1703,10 +1694,7 @@ const attachmentTestDirectory = (name, pages = []) => ({
 test("拖放入口在事件内捕获，文件夹读取全部分页并保留空目录和图片分类", async () => {
   const files = Array.from({ length: 123 }, (_, index) => attachmentTestEntry(attachmentTestFile(`${index}.txt`)));
   const nested = attachmentTestDirectory("子目录", [[attachmentTestEntry(attachmentTestFile("说明.txt", "hi"))]]);
-  const directory = attachmentTestDirectory("素材", [
-    files.slice(0, 100),
-    [...files.slice(100), nested, attachmentTestDirectory("空目录")],
-  ]);
+  const directory = attachmentTestDirectory("素材", [files.slice(0, 100), [...files.slice(100), nested, attachmentTestDirectory("空目录")]]);
   const image = attachmentTestFile("截图.png", "fixture-image", "image/png");
   let active = true;
   const captured = captureTransferInputs({
@@ -1748,9 +1736,7 @@ test("浏览器目录和文件读取拒绝超限、越界和迟到结果，不�
       ),
     /8/,
   );
-  const many = attachmentTestDirectory("many", [
-    Array.from({ length: 512 }, (_, i) => attachmentTestEntry(attachmentTestFile(`${i}.txt`))),
-  ]);
+  const many = attachmentTestDirectory("many", [Array.from({ length: 512 }, (_, i) => attachmentTestEntry(attachmentTestFile(`${i}.txt`)))]);
   await assert.rejects(() => readTransferInputs([{ entry: many }]), /512/);
   await assert.rejects(() => readTransferInputs([{ file: attachmentTestFile("../escape", "x") }]), /无效/);
   await assert.rejects(() => readTransferInputs([{ file: attachmentTestFile("big.bin", new Uint8Array(12 * 1024 * 1024 + 1)) }]), /12 MiB/);
@@ -1867,9 +1853,7 @@ test("本机 Codex 选择、拖放和截图粘贴保留大图字节与引用；�
       const draft = c.snapshot();
       c.clear();
       c.setAttachments(draft);
-      assert.deepEqual(JSON.parse(JSON.stringify(c.imagesPayload())), [
-        { name: entry.name, mime: "image/png", size: file.size, staged: entry.staged },
-      ]);
+      assert.deepEqual(JSON.parse(JSON.stringify(c.imagesPayload())), [{ name: entry.name, mime: "image/png", size: file.size, staged: entry.staged }]);
       const thumbnail = {};
       h.attachmentsMod.loadAttachmentThumbnail(thumbnail, stagedImageUrl(entry), "image/png");
       assert.equal(thumbnail.src, `${stagedImageUrl(entry)}/thumbnail`);
@@ -1888,10 +1872,7 @@ test("本机 Codex 选择、拖放和截图粘贴保留大图字节与引用；�
 test("本机 Codex 暂存原图切到 Claude/Antigravity 后自动转内联，超限图保留并提示且切换时中断迟到结果", async () => {
   const h = await localAttachmentHarness();
   const c = h.controller;
-  const pngBytes = Buffer.from(
-    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==",
-    "base64",
-  );
+  const pngBytes = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==", "base64");
   const validStaged = {
     kind: "staged-image",
     name: "截图.png",
@@ -3311,17 +3292,10 @@ async function remoteFastHarness({ editingMessage = null, editingQueuedMessage =
     },
   );
 
-  const [loadedCoreState, actionsMod, pendingStateMod, loadedOptionsState, modelCatalogMod, threadCacheMod, threadDisplayMod, sendCtrlMod] =
-    await loadModules(loader, [
-      "coreState",
-      "coreActions",
-      "pendingState",
-      "optionsState",
-      "modelCatalog",
-      "threadCache",
-      "threadDisplay",
-      "sessionSendController",
-    ]);
+  const [loadedCoreState, actionsMod, pendingStateMod, loadedOptionsState, modelCatalogMod, threadCacheMod, threadDisplayMod, sendCtrlMod] = await loadModules(
+    loader,
+    ["coreState", "coreActions", "pendingState", "optionsState", "modelCatalog", "threadCache", "threadDisplay", "sessionSendController"],
+  );
   coreStateMod = loadedCoreState;
   optionsStateMod = loadedOptionsState;
 
@@ -3442,8 +3416,7 @@ async function remoteFastHarness({ editingMessage = null, editingQueuedMessage =
     loadScheduledMessages: asyncNoop,
   });
 
-  for (const id of ["thread-fast-a", "thread-fast-b"])
-    threadDisplayMod.rememberThreadDisplay({ id, model: "gpt-6.1-sol", fastMode: false });
+  for (const id of ["thread-fast-a", "thread-fast-b"]) threadDisplayMod.rememberThreadDisplay({ id, model: "gpt-6.1-sol", fastMode: false });
 
   Object.assign(h, {
     coreStateMod,
@@ -3496,9 +3469,7 @@ test("服务模式 Fast 明确声明独立能力后可在执行中直接提交�
 
 test("消息编辑和队列草稿都可直接切换 Fast，实际提交和回执待确认仍锁定", async () => {
   for (const kind of ["message", "queue"]) {
-    const h = await remoteFastHarness(
-      kind === "queue" ? { editingQueuedMessage: { state: "editing" } } : { editingMessage: { state: "editing" } },
-    );
+    const h = await remoteFastHarness(kind === "queue" ? { editingQueuedMessage: { state: "editing" } } : { editingMessage: { state: "editing" } });
     try {
       h.coreStateMod.session.capabilities.serviceFastMode = true;
       h.thread = { id: h.selectedId, model: h.model, status: { type: "active" } };
@@ -4091,27 +4062,18 @@ test("Claude 完整历史同步移除旧摘要轮次，迟到的历史响应不�
     },
   );
 
-  const [
-    coreStateMod,
-    actionsMod,
-    paneRegMod,
-    sessionModelMod,
-    historyMod,
-    historyStateMod,
-    sessionReaderMod,
-    eventsMod,
-    windowedTranscriptMod,
-  ] = await loadModules(loader, [
-    "coreState",
-    "coreActions",
-    "paneRegistry",
-    "sessionModel",
-    "history",
-    "historyState",
-    "features/conversation/session-reader.js",
-    "events",
-    "windowedTranscript",
-  ]);
+  const [coreStateMod, actionsMod, paneRegMod, sessionModelMod, historyMod, historyStateMod, sessionReaderMod, eventsMod, windowedTranscriptMod] =
+    await loadModules(loader, [
+      "coreState",
+      "coreActions",
+      "paneRegistry",
+      "sessionModel",
+      "history",
+      "historyState",
+      "features/conversation/session-reader.js",
+      "events",
+      "windowedTranscript",
+    ]);
   const windowController = windowedTranscriptMod.createWindowedTranscriptController();
 
   paneState = createHistoryState(sessionModelMod, {
@@ -5242,8 +5204,7 @@ function claudeUsageWithMetrics(h, value = h.usage(), tokens = 684200) {
     ...Object.fromEntries(
       ["fiveHour", "sevenDay"].map(key => {
         const window = value[key];
-        const end =
-          typeof window.resetsAt === "string" ? Date.parse(window.resetsAt) : window.resetsAt * (window.resetsAt < 1e12 ? 1000 : 1);
+        const end = typeof window.resetsAt === "string" ? Date.parse(window.resetsAt) : window.resetsAt * (window.resetsAt < 1e12 ? 1000 : 1);
         return [
           key,
           {
@@ -5404,10 +5365,7 @@ test("Claude 空额度响应保留历史数据和原采集时间，重置后不�
   assert.equal(h.trigger.hidden, false);
   assert.equal(h.state.value.observedAtMs, observed);
   h.trigger.onclick();
-  assert.equal(
-    h.nodes.at(-1).children.find(n => n.tag === "section").children[2].children[0].children[0].children[3].textContent,
-    "684.2k",
-  );
+  assert.equal(h.nodes.at(-1).children.find(n => n.tag === "section").children[2].children[0].children[0].children[3].textContent, "684.2k");
   h.advance(72 * 60 * 60 * 1000 + 1);
   h.rerender();
   assert.equal(h.trigger.hidden, false);
@@ -5765,10 +5723,7 @@ test("额度弹层重置时间常驻右对齐，预测严格只有空态和完�
       sheet.hasDeclaration(".claude-usage-metrics", "justify-content", "space-between", { media: null }),
     "底部行使用 flex 两端布局，避免单元素时被网格放到第一列",
   );
-  assert.ok(
-    sheet.hasDeclaration(".claude-usage-reset", "margin", "0 0 0 auto", { media: null }),
-    "重置时间始终通过自动左边距固定在右侧，无预测数据时也不左移",
-  );
+  assert.ok(sheet.hasDeclaration(".claude-usage-reset", "margin", "0 0 0 auto", { media: null }), "重置时间始终通过自动左边距固定在右侧，无预测数据时也不左移");
 
   const h = await claudeUsageHarness();
   h.mountClaudeUsage();
@@ -5900,11 +5855,7 @@ test("额度预测数值更新时原地复用编辑器底部滚动动效，关�
     // 同周期数值增加：弹层原地更新节点并向上逐位滚动；底栏 5h 剩余由 76% 降至 70% 同步向下滚动。
     h.advance(61000);
     h.syncClaudeUsage();
-    const grew = claudeUsageWithMetrics(
-      h,
-      { ...initial, observedAtMs: h.now(), fiveHour: { ...initial.fiveHour, usedPercentage: 30 } },
-      930000,
-    );
+    const grew = claudeUsageWithMetrics(h, { ...initial, observedAtMs: h.now(), fiveHour: { ...initial.fiveHour, usedPercentage: 30 } }, 930000);
     grew.fiveHour.metrics.usedCostUsd = 17.4;
     h.requests.at(-1).resolve({ ok: true, backend: "claude", instanceId: h.instance, accountScope: "acc-roll", usage: grew });
     await flush();
@@ -5926,19 +5877,13 @@ test("额度预测数值更新时原地复用编辑器底部滚动动效，关�
     const beforeDown = h.animations.length;
     h.advance(61000);
     h.syncClaudeUsage();
-    const shrank = claudeUsageWithMetrics(
-      h,
-      { ...initial, observedAtMs: h.now(), fiveHour: { ...initial.fiveHour, usedPercentage: 35 } },
-      980000,
-    );
+    const shrank = claudeUsageWithMetrics(h, { ...initial, observedAtMs: h.now(), fiveHour: { ...initial.fiveHour, usedPercentage: 35 } }, 980000);
     shrank.fiveHour.metrics.usedCostUsd = 18.2;
     h.requests.at(-1).resolve({ ok: true, backend: "claude", instanceId: h.instance, accountScope: "acc-roll", usage: shrank });
     await flush();
     assert.equal(forecastCostNode.textContent, "$52.00");
     assert.equal(forecastTokenNode.textContent, "2.8M");
-    const downTracks = h.animations
-      .slice(beforeDown)
-      .filter(a => a.target.className === "composer-metric-track" && inSubtree(a.target, tipNode));
+    const downTracks = h.animations.slice(beforeDown).filter(a => a.target.className === "composer-metric-track" && inSubtree(a.target, tipNode));
     assert.ok(
       downTracks.some(a => a.frames[1].transform === "translateY(0em)" && a.frames[0].transform !== "translateY(0em)"),
       "预测下降时应向下反向滚动",
@@ -5972,11 +5917,7 @@ test("额度预测数值更新时原地复用编辑器底部滚动动效，关�
     reduced.trigger.onclick();
     reduced.advance(61000);
     reduced.syncClaudeUsage();
-    const rNext = claudeUsageWithMetrics(
-      reduced,
-      { ...rInit, observedAtMs: reduced.now(), fiveHour: { ...rInit.fiveHour, usedPercentage: 30 } },
-      900000,
-    );
+    const rNext = claudeUsageWithMetrics(reduced, { ...rInit, observedAtMs: reduced.now(), fiveHour: { ...rInit.fiveHour, usedPercentage: 30 } }, 900000);
     rNext.fiveHour.metrics.usedCostUsd = 18;
     reduced.requests.at(-1).resolve({ ok: true, backend: "claude", instanceId: reduced.instance, usage: rNext });
     await flush();
@@ -6033,9 +5974,7 @@ test("编辑底部额度变化时原地复用逐位数字滚动动效，切换�
     await flush();
     assert.equal(usageBarPercent(h.trigger, "5h"), "100%");
     assert.equal(h.trigger.children[0], row5h);
-    const upTracks = h.animations
-      .slice(beforeUp)
-      .filter(a => a.target.className === "composer-metric-track" && inSubtree(a.target, percent5h));
+    const upTracks = h.animations.slice(beforeUp).filter(a => a.target.className === "composer-metric-track" && inSubtree(a.target, percent5h));
     assert.ok(upTracks.length > 0, "剩余比例上升应触发逐位滚动");
     assert.ok(
       upTracks.every(a => a.frames[0].transform === "translateY(0em)"),
@@ -6238,9 +6177,7 @@ async function createContextUsageAndCacheHarness({ customTokenUsage = null } = {
         threadSubagentCapabilities: new Map(),
       },
       "features/sidebar/deletion-state.js": { threadDeleted: () => false },
-      ...(customTokenUsage
-        ? { "features/session/thread-cache.js": { currentThreadDisplay: () => ({ tokenUsage: customTokenUsage() }) } }
-        : {}),
+      ...(customTokenUsage ? { "features/session/thread-cache.js": { currentThreadDisplay: () => ({ tokenUsage: customTokenUsage() }) } } : {}),
     },
   });
 

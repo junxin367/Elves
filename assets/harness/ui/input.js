@@ -74,10 +74,7 @@ function bindUnitFocusForward(wrap, input) {
 /**
  * 为已存在的静态 HTML 带单位后缀容器补齐统一 .ui-input-unit 类名、尺寸档位与点击后缀聚焦行为。
  */
-export function applyUnitInput(
-  wrap,
-  { size = "md", width = null, compact = false, className = "", inputClassName = "", unitClassName = "" } = {},
-) {
+export function applyUnitInput(wrap, { size = "md", width = null, compact = false, className = "", inputClassName = "", unitClassName = "" } = {}) {
   if (!wrap) return null;
   const safeSize = normalizeUnitSize(size);
   const existing = String(wrap.className || "")
@@ -135,12 +132,7 @@ export function createUnitInput({
   const safeSize = normalizeUnitSize(size);
   const wrap = createUnitNode(
     "span",
-    joinUnitClasses("", [
-      "ui-input-unit",
-      `ui-input-unit--${safeSize}`,
-      ...(compact ? ["ui-input-unit--compact"] : []),
-      ...(className ? [className] : []),
-    ]),
+    joinUnitClasses("", ["ui-input-unit", `ui-input-unit--${safeSize}`, ...(compact ? ["ui-input-unit--compact"] : []), ...(className ? [className] : [])]),
   );
   applyUnitWidthStyle(wrap, width);
 

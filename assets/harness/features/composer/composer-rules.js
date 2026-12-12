@@ -73,10 +73,7 @@ export function externalHolderLabelFor(holder) {
       : holder?.kind === "interactive" && entrypoint === "cli"
         ? "终端里打开的 claude"
         : "其他 Claude 进程";
-  const detail = [
-    background ? "旧版 Elves 或 claude --bg 启动" : "",
-    Number.isSafeInteger(holder?.pid) && holder.pid > 0 ? `PID ${holder.pid}` : "",
-  ]
+  const detail = [background ? "旧版 Elves 或 claude --bg 启动" : "", Number.isSafeInteger(holder?.pid) && holder.pid > 0 ? `PID ${holder.pid}` : ""]
     .filter(Boolean)
     .join("，");
   return detail ? `${what}（${detail}）` : what;
@@ -962,20 +959,7 @@ export function evaluateAtSuppression(suppressed, query, { promptText, scope = "
 const PASTED_SKILL_NAME_RE = /^[\p{L}_][\p{L}\p{N}_.:/-]*$/u;
 const PASTED_MARKDOWN_SKILL_RE = /\[(\$[\p{L}_][\p{L}\p{N}_.:/-]*)\]\((<[^>\r\n]+?>|[^)\r\n]+?)\)/gu;
 const PASTED_BLOCK_TAGS = new Set(["DIV", "P", "LI", "BLOCKQUOTE", "H1", "H2", "H3", "H4", "H5", "H6", "PRE"]);
-const PASTED_CONTAINER_BLOCKS = new Set([
-  "BODY",
-  "UL",
-  "OL",
-  "TABLE",
-  "TBODY",
-  "THEAD",
-  "TFOOT",
-  "TR",
-  "BLOCKQUOTE",
-  "DIV",
-  "SECTION",
-  "ARTICLE",
-]);
+const PASTED_CONTAINER_BLOCKS = new Set(["BODY", "UL", "OL", "TABLE", "TBODY", "THEAD", "TFOOT", "TR", "BLOCKQUOTE", "DIV", "SECTION", "ARTICLE"]);
 
 function sanitizePastedDisplayName(value) {
   return String(value ?? "")
@@ -1029,12 +1013,7 @@ function parsePastedInlineMentionsCore(
       const data = String(node.data ?? "").replace(/\r\n?/g, "\n");
       if (!data) return;
       // 忽略 marked/浏览器在块级容器边界插入的纯缩进与格式化换行文本节点，防止与 appendBlockBreak() 重复叠加空行。
-      if (
-        !inPre &&
-        /^[ \t\n]+$/.test(data) &&
-        data.includes("\n") &&
-        (!hasContent || pendingBlockBreak || PASTED_CONTAINER_BLOCKS.has(parentTag))
-      ) {
+      if (!inPre && /^[ \t\n]+$/.test(data) && data.includes("\n") && (!hasContent || pendingBlockBreak || PASTED_CONTAINER_BLOCKS.has(parentTag))) {
         return;
       }
       if (pendingBlockBreak) appendBlockBreak();
@@ -1048,9 +1027,7 @@ function parsePastedInlineMentionsCore(
     if (cls?.contains?.("inline-goal") || cls?.contains?.("inline-scheduled")) return;
     if (includeInlineQuotes) {
       const hasElvesQuoteMarker = Boolean(
-        node.getAttribute?.("data-elves-inline-quote") === "1" ||
-          cls?.contains?.("inline-quote") ||
-          cls?.contains?.("message-inline-quote"),
+        node.getAttribute?.("data-elves-inline-quote") === "1" || cls?.contains?.("inline-quote") || cls?.contains?.("message-inline-quote"),
       );
       const rawQuoteText = node.getAttribute?.("data-inline-quote-text") || "";
       if (hasElvesQuoteMarker && rawQuoteText) {
@@ -1098,9 +1075,7 @@ function parsePastedInlineMentionsCore(
           const projectId = rawProjectId && !/[\u0000-\u001f\u007f]/u.test(rawProjectId) ? rawProjectId.slice(0, 160) : "";
           const expectedDisplay = sanitizePastedDisplayName(node.getAttribute?.("data-file-mention-display") || "");
           const base = `${parsed.path.split("/").at(-1) || parsed.path}${isDir ? "/" : ""}`;
-          const isPartial = Boolean(
-            expectedDisplay && visibleText !== expectedDisplay && visibleText !== base && visibleText !== parsed.path,
-          );
+          const isPartial = Boolean(expectedDisplay && visibleText !== expectedDisplay && visibleText !== base && visibleText !== parsed.path);
           if (!isPartial) {
             if (pendingBlockBreak) appendBlockBreak();
             fileMentions.push({
@@ -1119,9 +1094,7 @@ function parsePastedInlineMentionsCore(
       }
     }
     if (includeSkills) {
-      const hasElvesMarker = Boolean(
-        cls?.contains?.("inline-skill") || cls?.contains?.("message-skill") || node.getAttribute?.("data-elves-skill") === "1",
-      );
+      const hasElvesMarker = Boolean(cls?.contains?.("inline-skill") || cls?.contains?.("message-skill") || node.getAttribute?.("data-elves-skill") === "1");
       const rawPath = normalizeSkillFilePath(node.getAttribute?.("data-skill-path") || "");
       const rawName = String(node.getAttribute?.("data-skill-name") || "").trim();
       const cmdBackend = commandSkillBackendFromPath(rawPath);
@@ -1279,10 +1252,7 @@ export function parseGoalPrefix(value, backend = "codex") {
  *   unsupportedGoalControl?: ((value: string) => unknown) | null
  * }} [options]
  */
-export function resolveTypedGoalPrefix(
-  text,
-  { backend = "codex", backendGoalReady = true, selectedSkills = [], unsupportedGoalControl = null } = {},
-) {
+export function resolveTypedGoalPrefix(text, { backend = "codex", backendGoalReady = true, selectedSkills = [], unsupportedGoalControl = null } = {}) {
   if (!backendGoalReady) return null;
   if (backend === "antigravity" && typeof unsupportedGoalControl === "function" && unsupportedGoalControl(text)) {
     return null;
@@ -1345,22 +1315,13 @@ export function resolveSessionSkillList(
 // 统一由显式状态对象驱动渲染，不再反向读写 DOM dataset 属性或到处传递 preserveError 补丁标记。
 export function deriveSlashMenuViewState(
   prev,
-  {
-    queryKey = "",
-    hasEntries = false,
-    hasSkills = false,
-    catalogUsable = false,
-    catalogPending = false,
-    explicitError = "",
-    reason = "interactive",
-  } = {},
+  { queryKey = "", hasEntries = false, hasSkills = false, catalogUsable = false, catalogPending = false, explicitError = "", reason = "interactive" } = {},
 ) {
   if (!queryKey) return { phase: "idle", queryKey: "", errorMessage: "" };
   const prevState = prev && typeof prev === "object" ? prev : { phase: "idle", queryKey: "", errorMessage: "" };
   const normalizedError = typeof explicitError === "string" ? explicitError : "";
   const isPassive = reason === "passive";
-  const keepPrevError =
-    !normalizedError && isPassive && prevState.phase === "error" && prevState.queryKey === queryKey && !catalogUsable && !catalogPending;
+  const keepPrevError = !normalizedError && isPassive && prevState.phase === "error" && prevState.queryKey === queryKey && !catalogUsable && !catalogPending;
   const effectiveError = normalizedError || (keepPrevError ? prevState.errorMessage || "读取 Skill 列表失败" : "");
   if (effectiveError) {
     return { phase: "error", queryKey, errorMessage: effectiveError };
@@ -1547,11 +1508,7 @@ export function buildComposerAddMenuOptions({
     : null;
   const scheduleGuard = resolvedGuards?.schedule || fallbackScheduleGuard;
   const schedDisabled =
-    scheduledDisabled != null
-      ? Boolean(scheduledDisabled)
-      : scheduleGuard
-        ? !scheduleGuard.allowed
-        : effectiveReadOnly || Boolean(selectedGoal);
+    scheduledDisabled != null ? Boolean(scheduledDisabled) : scheduleGuard ? !scheduleGuard.allowed : effectiveReadOnly || Boolean(selectedGoal);
 
   const fallbackGoalGuard =
     !resolvedGuards && !selectedGoal

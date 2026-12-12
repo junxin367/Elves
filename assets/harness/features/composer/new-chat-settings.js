@@ -34,12 +34,7 @@ export function refreshNewChatBranch() {
     return;
   }
   // 用户要求新建页展示所选项目的当前分支；按授权、运行方式和本次选择隔离，晚到响应不能串到另一项目。
-  const key = JSON.stringify([
-    privateInputScope(session),
-    getNativeConnectionVersion() ?? null,
-    creationProject,
-    readMainSessionState().selectionToken,
-  ]);
+  const key = JSON.stringify([privateInputScope(session), getNativeConnectionVersion() ?? null, creationProject, readMainSessionState().selectionToken]);
   if (creationBranchRead?.key === key && creationBranchRead.badge === badge) return creationBranchRead.promise;
   // 与现有 15 秒连接/侧栏轮询同步刷新，不因输入、展开菜单或重复渲染而频繁启动 Git。
   if (creationBranchSnapshot?.key === key && Date.now() - creationBranchSnapshot.loadedAt < 15000) {
@@ -56,12 +51,7 @@ export function refreshNewChatBranch() {
     readMainSessionState().creating &&
     session &&
     getMainPaneRef("branchBadge") === badge &&
-    JSON.stringify([
-      privateInputScope(session),
-      getNativeConnectionVersion() ?? null,
-      creationProject,
-      readMainSessionState().selectionToken,
-    ]) === key;
+    JSON.stringify([privateInputScope(session), getNativeConnectionVersion() ?? null, creationProject, readMainSessionState().selectionToken]) === key;
   record.promise = api("/api/workspace/context", { projectId: creationProject }, undefined, record.controller.signal)
     .then(result => {
       if (!current()) return;

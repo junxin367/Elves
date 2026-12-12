@@ -59,8 +59,7 @@ if (!fullRequestRouting)
   });
 
 export function prepareRemoteTunnelAccess() {
-  if (!globalThis.document || globalThis.location?.protocol !== "https:" || !globalThis.location.hostname.endsWith(".shares.zrok.io"))
-    return;
+  if (!globalThis.document || globalThis.location?.protocol !== "https:" || !globalThis.location.hostname.endsWith(".shares.zrok.io")) return;
   try {
     if (document.cookie.split(";").some(value => value.trim() === "zrok_interstitial=1")) return;
     // <img> 无法添加跳过提示页的请求头；Android 内置页面也不会先打开该提示页。
@@ -133,8 +132,7 @@ function failedRoute(route, response, sequence) {
   const state = health(route);
   const before = state.failures === 0 && state.retryAt <= Date.now();
   const delay = retryDelay(response);
-  if (response?.status === 429 || delay > 0)
-    state.retryAfterUntil = Math.max(state.retryAfterUntil, Date.now() + Math.max(probeInterval, delay));
+  if (response?.status === 429 || delay > 0) state.retryAfterUntil = Math.max(state.retryAfterUntil, Date.now() + Math.max(probeInterval, delay));
   if (sequence < state.version) {
     state.retryAt = Math.max(state.retryAt, state.retryAfterUntil);
     if (state.retryAt > Date.now()) state.measurement = { status: "unavailable" };
@@ -244,8 +242,7 @@ function supportsRequest(route, path, method) {
   if (fullRequestRouting && configuration?.requestRoutingVersion === 2) return true;
   if (method === "GET")
     return (
-      ["/api/session", "/api/channels", "/api/channel-events", "/api/events", "/api/events/ws"].includes(pathname) ||
-      pathname.startsWith("/api/receipts/")
+      ["/api/session", "/api/channels", "/api/channel-events", "/api/events", "/api/events/ws"].includes(pathname) || pathname.startsWith("/api/receipts/")
     );
   if (path.startsWith("/api/read/")) return true;
   return configuration?.sendActions?.includes(path.slice("/api/action/".length)) === true;
@@ -312,9 +309,7 @@ export async function requestRemote(path, options, consume, measurements = chann
       ].includes(pathname) ||
         /^\/api\/receipts\/[a-zA-Z0-9-]{1,100}$/.test(pathname))) ||
     (options.method === "POST" &&
-      (/^\/api\/read\/[a-zA-Z]+$/.test(pathname) ||
-        WORKSPACE_READ_ENDPOINT_BY_PATH.has(pathname) ||
-        pathname === "/api/settings/environments"));
+      (/^\/api\/read\/[a-zA-Z]+$/.test(pathname) || WORKSPACE_READ_ENDPOINT_BY_PATH.has(pathname) || pathname === "/api/settings/environments"));
   let candidates = orderedRoutes(
     routes().filter(route => supportsRequest(route, path, options.method)),
     measurements,
@@ -336,9 +331,7 @@ export async function requestRemote(path, options, consume, measurements = chann
     attempted.size >= 2
       ? []
       : orderedRoutes(
-          routes().filter(
-            route => supportsRequest(route, path, options.method) && !attempted.has(route.origin) && !excludedByCaller.has(route.origin),
-          ),
+          routes().filter(route => supportsRequest(route, path, options.method) && !attempted.has(route.origin) && !excludedByCaller.has(route.origin)),
         );
   // 动作仍只提交一次；只有这些重复安全的读取允许顺序尝试另一条授权线路。
   while (candidates.length && attempted.size < (read ? 2 : 1)) {
@@ -420,12 +413,7 @@ export async function requestRemote(path, options, consume, measurements = chann
         !response?.headers.get("Retry-After")?.trim();
       let currentFailure = true;
       // 功能错误对线路健康保持中性，不能清除并发测速/网关失败建立的退避。
-      if (
-        !featureReadFailure &&
-        !cancelled &&
-        observedGeneration === generation &&
-        (transportFailure || [429, 502, 503, 504].includes(error.code))
-      )
+      if (!featureReadFailure && !cancelled && observedGeneration === generation && (transportFailure || [429, 502, 503, 504].includes(error.code)))
         currentFailure = failedRoute(route, response, requestSequence);
       if (!cancelled && currentFailure && (transportFailure || (route.token && error.code === 401 && !error.backendAuthRequired)))
         onUnavailable?.(route.origin);
@@ -472,9 +460,7 @@ function connectionProbe(route, options, recoveryProbe = false) {
   const startedAt = performance.now();
   const checkTakeover = () => {
     if (observedGeneration !== generation || performance.now() - startedAt < readRouteTimeout) return;
-    if (
-      orderedRoutes().some(other => other.origin !== route.origin && (other.measurement?.status === "ready" || health(other).version > 0))
-    )
+    if (orderedRoutes().some(other => other.origin !== route.origin && (other.measurement?.status === "ready" || health(other).version > 0)))
       controller.abort(new DOMException("已有健康备用线路，停止等待慢速测速", "TimeoutError"));
   };
   const takeoverTimer = setTimeout(checkTakeover, readRouteTimeout);
@@ -509,8 +495,7 @@ function connectionProbe(route, options, recoveryProbe = false) {
         if (response.ok) {
           if (healthyRoute(route, entry.sequence)) {
             if (entry.recoveryProbe) state.recoveryVersion = entry.sequence;
-            state.measurement =
-              state.retryAt > Date.now() ? { status: "unavailable" } : { status: "ready", milliseconds: result.milliseconds };
+            state.measurement = state.retryAt > Date.now() ? { status: "unavailable" } : { status: "ready", milliseconds: result.milliseconds };
             changed();
           }
         } else failedRoute(route, response, entry.sequence);
@@ -539,8 +524,7 @@ export async function raceRemoteRead(path, options, consume, onLatency = null, {
   if (path !== "/api/session" || options.method !== "GET" || typeof onLatency !== "function") return requestRemote(path, options, consume);
   if (options.signal?.aborted) throw options.signal.reason || new DOMException("连接已取消", "AbortError");
   // 显式点击仍发起只读探测，不把可能滞后的浏览器 online 标记当成服务不可达的结论。
-  if (globalThis.document?.hidden || (globalThis.navigator?.onLine === false && !recoveryProbe))
-    return requestRemote(path, options, consume);
+  if (globalThis.document?.hidden || (globalThis.navigator?.onLine === false && !recoveryProbe)) return requestRemote(path, options, consume);
   const available = routes();
   const active = orderedRoutes(available)[0];
   const now = Date.now();
@@ -565,9 +549,7 @@ export async function raceRemoteRead(path, options, consume, onLatency = null, {
   if (!candidates.length) {
     const retryAfterMs = recoveryProbe ? Math.max(0, Math.min(...available.map(route => health(route).retryAfterUntil)) - now) : 0;
     throw Object.assign(
-      new Error(
-        retryAfterMs > 0 ? `服务暂时限制请求，请在 ${Math.ceil(retryAfterMs / 1000)} 秒后重试。` : "线路正在等待重试，请稍后再试。",
-      ),
+      new Error(retryAfterMs > 0 ? `服务暂时限制请求，请在 ${Math.ceil(retryAfterMs / 1000)} 秒后重试。` : "线路正在等待重试，请稍后再试。"),
       { notSubmitted: true },
     );
   }
@@ -589,8 +571,7 @@ export async function raceRemoteRead(path, options, consume, onLatency = null, {
         if (options.signal?.aborted) abort();
         entry.promise.then(resolve, reject);
       });
-      if (observedGeneration !== generation || options.signal?.aborted)
-        throw options.signal?.reason || new DOMException("授权已更新", "AbortError");
+      if (observedGeneration !== generation || options.signal?.aborted) throw options.signal?.reason || new DOMException("授权已更新", "AbortError");
       const value = await consume(
         new Response(result.body, {
           status: result.status,
@@ -598,8 +579,7 @@ export async function raceRemoteRead(path, options, consume, onLatency = null, {
           headers: result.headers,
         }),
       );
-      if (observedGeneration !== generation || options.signal?.aborted)
-        throw options.signal?.reason || new DOMException("授权已更新", "AbortError");
+      if (observedGeneration !== generation || options.signal?.aborted) throw options.signal?.reason || new DOMException("授权已更新", "AbortError");
       if (entry.sequence >= health(route).version)
         onLatency({
           origin: route.origin,
@@ -674,36 +654,32 @@ async function discover() {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(new DOMException("线路发现超时", "TimeoutError")), 12000);
   const pending = (async () => {
-    const value = await requestRemote(
-      "/api/channels",
-      { method: "GET", credentials: "same-origin", signal: controller.signal },
-      async response => {
-        if (!response.ok) throw new Error("第二通道发现暂不可用");
-        const value = await response.json();
-        if (
-          value.ok !== true ||
-          value.schemaVersion !== 1 ||
-          value.deviceId !== expectedDevice ||
-          !/^[a-f0-9-]{36}$/.test(value.serverId) ||
-          !/^[a-f0-9]{64}$/.test(value.token) ||
-          !Number.isSafeInteger(value.expiresAtMs) ||
-          value.expiresAtMs <= Date.now() ||
-          (value.requestRoutingVersion !== undefined && value.requestRoutingVersion !== 2) ||
-          (value.requestRoutingVersion === 2 && !/^[a-f0-9]{64}$/.test(value.mediaToken || "")) ||
-          (value.revision !== undefined && (!Number.isSafeInteger(value.revision) || value.revision < 0)) ||
-          (value.secondaryEnabled !== undefined && typeof value.secondaryEnabled !== "boolean") ||
-          (value.sendActions !== undefined &&
-            (!Array.isArray(value.sendActions) ||
-              value.sendActions.length > messageActions.size ||
-              value.sendActions.some(action => !messageActions.has(action)))) ||
-          !Array.isArray(value.origins) ||
-          value.origins.length > 2 ||
-          value.origins.some(origin => !validOrigin(origin))
-        )
-          throw new Error("第二通道发现数据无效");
-        return value;
-      },
-    );
+    const value = await requestRemote("/api/channels", { method: "GET", credentials: "same-origin", signal: controller.signal }, async response => {
+      if (!response.ok) throw new Error("第二通道发现暂不可用");
+      const value = await response.json();
+      if (
+        value.ok !== true ||
+        value.schemaVersion !== 1 ||
+        value.deviceId !== expectedDevice ||
+        !/^[a-f0-9-]{36}$/.test(value.serverId) ||
+        !/^[a-f0-9]{64}$/.test(value.token) ||
+        !Number.isSafeInteger(value.expiresAtMs) ||
+        value.expiresAtMs <= Date.now() ||
+        (value.requestRoutingVersion !== undefined && value.requestRoutingVersion !== 2) ||
+        (value.requestRoutingVersion === 2 && !/^[a-f0-9]{64}$/.test(value.mediaToken || "")) ||
+        (value.revision !== undefined && (!Number.isSafeInteger(value.revision) || value.revision < 0)) ||
+        (value.secondaryEnabled !== undefined && typeof value.secondaryEnabled !== "boolean") ||
+        (value.sendActions !== undefined &&
+          (!Array.isArray(value.sendActions) ||
+            value.sendActions.length > messageActions.size ||
+            value.sendActions.some(action => !messageActions.has(action)))) ||
+        !Array.isArray(value.origins) ||
+        value.origins.length > 2 ||
+        value.origins.some(origin => !validOrigin(origin))
+      )
+        throw new Error("第二通道发现数据无效");
+      return value;
+    });
     if (generation !== observed || deviceId !== expectedDevice || staleConfiguration(value)) return;
     configuration = value;
     lastDiscoveryAt = Date.now();
@@ -1152,10 +1128,7 @@ export function requestReadOverWs(action, payload, signal = null) {
           return;
         }
         const probeNow = Date.now();
-        const probeGrace = Math.max(
-          typeof channel.getGraceUntil === "function" ? channel.getGraceUntil(probeNow) : 0,
-          visibleResumeGraceUntil(probeNow),
-        );
+        const probeGrace = Math.max(typeof channel.getGraceUntil === "function" ? channel.getGraceUntil(probeNow) : 0, visibleResumeGraceUntil(probeNow));
         if (probeNow < probeGrace) {
           armPingProbe();
           return;
@@ -1185,10 +1158,7 @@ export function requestReadOverWs(action, payload, signal = null) {
           return;
         }
         const checkNow = Date.now();
-        const checkGrace = Math.max(
-          typeof channel.getGraceUntil === "function" ? channel.getGraceUntil(checkNow) : 0,
-          visibleResumeGraceUntil(checkNow),
-        );
+        const checkGrace = Math.max(typeof channel.getGraceUntil === "function" ? channel.getGraceUntil(checkNow) : 0, visibleResumeGraceUntil(checkNow));
         if (checkNow < checkGrace) {
           armSilenceWatch();
           return;
@@ -1289,8 +1259,7 @@ export function createChannelEventStream() {
     const measurement = channelMeasurements.find(item => item.origin === entry?.origin && item.status === "ready");
     const measurementMs = Number.isFinite(measurement?.milliseconds) && measurement.milliseconds > 0 ? measurement.milliseconds : 0;
     const pongMs = Number.isFinite(entry?.lastPongRttMs) && entry.lastPongRttMs > 0 ? entry.lastPongRttMs : 0;
-    const openMs =
-      pongMs > 0 ? 0 : Number.isFinite(entry?.lastOpenDurationMs) && entry.lastOpenDurationMs > 0 ? entry.lastOpenDurationMs : 0;
+    const openMs = pongMs > 0 ? 0 : Number.isFinite(entry?.lastOpenDurationMs) && entry.lastOpenDurationMs > 0 ? entry.lastOpenDurationMs : 0;
     const observedRttMs = Math.max(0, measurementMs, pongMs || openMs);
     if (observedRttMs <= 0) return baseTimeoutMs;
     return Math.min(WS_PING_MAX_TIMEOUT_MS, Math.max(baseTimeoutMs, Math.ceil(observedRttMs * 2 + 1000)));
@@ -1418,10 +1387,7 @@ export function createChannelEventStream() {
       }
       // 15s 轮询失败与尚未经 HTTP 证实的手动点击在离线防抖期或原生显式离线态下，
       // 绝不得误清 explicitOffline、撤销 offlineTimer 或写脏 explicitOnlineOverride。
-      if (
-        (reason === "poll" || reason === "manual") &&
-        (explicitOffline || (offlineTimer != null && globalThis.navigator?.onLine === false))
-      ) {
+      if ((reason === "poll" || reason === "manual") && (explicitOffline || (offlineTimer != null && globalThis.navigator?.onLine === false))) {
         return;
       }
       explicitOffline = false;
@@ -1573,8 +1539,7 @@ export function createChannelEventStream() {
           lastActivityAt: entry.activity || Date.now(),
           activitySeq: 0,
           supportsPing: () => Boolean(entry.supportsPing),
-          probeAlive: (reason = "heartbeat", timeoutMs = WS_PING_TIMEOUT_MS) =>
-            entry.socket === channelSocket && probeSocketAlive(entry, reason, timeoutMs),
+          probeAlive: (reason = "heartbeat", timeoutMs = WS_PING_TIMEOUT_MS) => entry.socket === channelSocket && probeSocketAlive(entry, reason, timeoutMs),
           getGraceUntil: (now = Date.now()) => {
             syncEntryClock(entry, now);
             return entry.graceUntil || 0;
@@ -1700,12 +1665,7 @@ export function createChannelEventStream() {
     const deliverEvent = event => {
       // 次通道未完成身份校验前必须先强校验首帧 remote/streamReady，防止未验签对端用 remote/pong 绕过首帧校验。
       if (route.token && (!entry.verified || event?.method === "remote/streamReady")) {
-        if (
-          event?.method !== "remote/streamReady" ||
-          event.channelEpoch !== expectedServer ||
-          !Number.isSafeInteger(event.cursor) ||
-          event.cursor < 0
-        ) {
+        if (event?.method !== "remote/streamReady" || event.channelEpoch !== expectedServer || !Number.isSafeInteger(event.cursor) || event.cursor < 0) {
           diagnostic("socket.error", entry, { phase: "failure", reason: "handshake-invalid" });
           fail(entry, "handshake-invalid");
           return;
@@ -1916,8 +1876,7 @@ export function createChannelEventStream() {
     if (current && selected && current.origin !== selected.origin) {
       const currentRtt = current.measurement?.milliseconds,
         nextRtt = selected.measurement?.milliseconds;
-      if (Number.isFinite(currentRtt) && Number.isFinite(nextRtt) && currentRtt - nextRtt < Math.max(150, currentRtt * 0.2))
-        selected = current;
+      if (Number.isFinite(currentRtt) && Number.isFinite(nextRtt) && currentRtt - nextRtt < Math.max(150, currentRtt * 0.2)) selected = current;
     }
     const available = selected ? [selected] : [];
     for (const [origin, entry] of sockets)
@@ -1945,14 +1904,7 @@ export function createChannelEventStream() {
         (entry.networkEpoch || 0) === networkEpoch &&
         now >= (entry.startedAt || 0) &&
         now - (entry.startedAt || 0) < 1000;
-      if (
-        entry.socket &&
-        !entry.active &&
-        !freshWakeHandshake &&
-        state.recoveryVersion > entry.sequence &&
-        state.failures === 0 &&
-        state.retryAt <= now
-      ) {
+      if (entry.socket && !entry.active && !freshWakeHandshake && state.recoveryVersion > entry.sequence && state.failures === 0 && state.retryAt <= now) {
         // 保留已打开的连接，只退役被新探测证实已经过时的握手；不用再等 45 秒看门狗。
         dispose(entry, "replace");
         entry.socket = null;

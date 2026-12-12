@@ -23,17 +23,10 @@ export function messageActionState({
 } = {}) {
   const metadata = item?.messageMetadata;
   const hasCapabilityEnv =
-    restEnv.backend !== undefined ||
-    restEnv.capabilities !== undefined ||
-    restEnv.messageEditReady !== undefined ||
-    restEnv.forkHistorySupported !== undefined;
+    restEnv.backend !== undefined || restEnv.capabilities !== undefined || restEnv.messageEditReady !== undefined || restEnv.forkHistorySupported !== undefined;
   const explicitTurnId = typeof turnId === "string" && turnId ? turnId : null;
   const itemTurnId =
-    typeof item?.turnId === "string" && item.turnId
-      ? item.turnId
-      : typeof metadata?.turnId === "string" && metadata.turnId
-        ? metadata.turnId
-        : null;
+    typeof item?.turnId === "string" && item.turnId ? item.turnId : typeof metadata?.turnId === "string" && metadata.turnId ? metadata.turnId : null;
   // 无论是否传入 backend/capabilities，均保留原消息携带的 item.turnId / messageMetadata.turnId，
   // 避免未传 capability env 时误清空 turnId 导致可分支助手消息被漏判。
   const effectiveTurnId = explicitTurnId ?? itemTurnId;
@@ -51,9 +44,7 @@ export function messageActionState({
         ? restEnv.streaming
         : completed
           ? false
-          : messageForDescriptor.streaming === true ||
-            messageForDescriptor.status === "inProgress" ||
-            messageForDescriptor.status === "running",
+          : messageForDescriptor.streaming === true || messageForDescriptor.status === "inProgress" || messageForDescriptor.status === "running",
     ...(typeof isLastUserMessage === "boolean" ? { isLastUserMessage } : {}),
     ...(typeof editSupported === "boolean" ? { editSupported } : !hasCapabilityEnv ? { editSupported: true } : {}),
     ...(typeof forkSupported === "boolean" ? { forkSupported } : !hasCapabilityEnv ? { forkSupported: false } : {}),
@@ -145,9 +136,7 @@ export function renderMessageActions(root, item, options, callbacks) {
     more.classList.add("message-more-button");
     more.setAttribute("aria-haspopup", "menu");
     more.setAttribute("aria-expanded", "false");
-    more.menuOptions = [
-      { value: "fork", label: "分支到新聊天", icon: "fork", disabled: state.forkDisabled, action: () => callbacks.fork(state.forkTurnId) },
-    ];
+    more.menuOptions = [{ value: "fork", label: "分支到新聊天", icon: "fork", disabled: state.forkDisabled, action: () => callbacks.fork(state.forkTurnId) }];
     binding.more = more;
     panel.append(more);
   }

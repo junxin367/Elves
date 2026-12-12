@@ -152,8 +152,7 @@ export function localFileReference(value, explicit = false, allowFilename = fals
   path = path.replaceAll("\\", "/");
   if (/^\/[a-z]:\//iu.test(path)) path = path.slice(1);
   // 用户明确要求支持相对路径：src/app.ts、./README.md 和反斜杠路径均可；README.md 本身不算路径。
-  if ((!allowFilename && !path.includes("/")) || path.startsWith("//") || path.startsWith("#") || /[\u0000-\u001f\u007f?#]/u.test(path))
-    return null;
+  if ((!allowFilename && !path.includes("/")) || path.startsWith("//") || path.startsWith("#") || /[\u0000-\u001f\u007f?#]/u.test(path)) return null;
   if (!hasExplicitLocalPrefix && path.includes("/") && isBarePublicHostSegment(path.split("/")[0])) return null;
   const name = path.split("/").at(-1);
   if (!name || name === "." || name === "..") return null;

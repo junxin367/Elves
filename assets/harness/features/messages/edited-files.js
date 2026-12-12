@@ -272,13 +272,7 @@ function editedFileMergedPatchStatistics(patches) {
     if (
       parsed.some(
         (file, index) =>
-          file.isBinary ||
-          file.isRename ||
-          file.isCopy ||
-          file.isDelete ||
-          file.oldMode ||
-          (file.newMode && !file.isCreate) ||
-          (file.isCreate && index !== 0),
+          file.isBinary || file.isRename || file.isCopy || file.isDelete || file.oldMode || (file.newMode && !file.isCreate) || (file.isCreate && index !== 0),
       )
     )
       return null;
@@ -352,8 +346,7 @@ function editedFileMergedPatchStatistics(patches) {
   }
 }
 function editedFileStatistics(turn) {
-  if (typeof turn?.diff === "string" && turn.diff.length > 0 && turn.diff.length <= editedFileDiffLimit)
-    return editedFileDiffStatistics(turn.diff);
+  if (typeof turn?.diff === "string" && turn.diff.length > 0 && turn.diff.length <= editedFileDiffLimit) return editedFileDiffStatistics(turn.diff);
   const groups = [],
     active = new Map();
   let size = 0,

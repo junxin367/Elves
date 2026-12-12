@@ -30,9 +30,7 @@ function subagentThreadIds(item) {
   return [...new Set(ids.map(id => String(id || "").trim()).filter(Boolean))];
 }
 function subagentStates(item) {
-  return Object.values(item.agentsStates || item.agents_states || {}).map(state =>
-    subagentToken(typeof state === "string" ? state : state?.status),
-  );
+  return Object.values(item.agentsStates || item.agents_states || {}).map(state => subagentToken(typeof state === "string" ? state : state?.status));
 }
 export function subagentName(item) {
   if (typeof item.displayName === "string" && item.displayName.trim()) return item.displayName.trim();

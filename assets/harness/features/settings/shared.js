@@ -67,12 +67,7 @@ function synchronizeNativeNotifications(scope) {
     .then(async () => {
       if (scope !== privateInputScope(session) || JSON.stringify(state.settings.notifications) !== JSON.stringify(settings)) return;
       const previous = await getAndroidNotificationSettings();
-      if (
-        scope !== privateInputScope(session) ||
-        !previous?.supported ||
-        JSON.stringify(state.settings.notifications) !== JSON.stringify(settings)
-      )
-        return;
+      if (scope !== privateInputScope(session) || !previous?.supported || JSON.stringify(state.settings.notifications) !== JSON.stringify(settings)) return;
       if (JSON.stringify(previous.settings) !== JSON.stringify(settings)) await setAndroidNotificationSettings(settings);
     });
   return nativeNotifications;
@@ -98,9 +93,7 @@ function applySnapshot(snapshot, scope, detail = {}, expectedEpoch = state.epoch
   const oldInstances = JSON.stringify(state.settings.sessionInstances);
   const oldChoice = JSON.stringify(state.settings.newChat[activeInstanceId()]);
   const changedInstance =
-    !reset && detail.instanceRevision === snapshot.instanceRevision && snapshot.instanceRevision === state.instanceRevision + 1
-      ? detail.instanceId
-      : undefined;
+    !reset && detail.instanceRevision === snapshot.instanceRevision && snapshot.instanceRevision === state.instanceRevision + 1 ? detail.instanceId : undefined;
   // 兼容旧后台快照缺省字段：旧服务未返回 sendShortcut / sessionSendMode 时按默认值补齐，避免业务读到 undefined。
   const normalizedSettings = {
     ...defaultSharedSettings(),
@@ -155,9 +148,7 @@ function applySnapshot(snapshot, scope, detail = {}, expectedEpoch = state.epoch
       if (modelsChanged && getMainPaneRef("form")) {
         // 先同步启动 loadModels 登记 promise，再更新输入区，避免硬失效瞬间按钮闪现“模型信息暂不可用”；
         // 已有目录的软失效或显式硬失效需透传 includeAvailable:true，避免 Claude 历史会话被后端直接返回旧缓存或 catalogComplete:false。
-        const reloadOpts = epochRestarted
-          ? { background: true, ...(hadLoadedCatalog ? { includeAvailable: true } : {}) }
-          : { includeAvailable: true };
+        const reloadOpts = epochRestarted ? { background: true, ...(hadLoadedCatalog ? { includeAvailable: true } : {}) } : { includeAvailable: true };
         void loadModels(true, reloadOpts).catch(() => {});
         updateComposer();
       }
@@ -177,9 +168,7 @@ function applySnapshot(snapshot, scope, detail = {}, expectedEpoch = state.epoch
       );
     if (
       choice?.model &&
-      (!model ||
-        (choice.reasoningEffort &&
-          !(model.supportedReasoningEfforts || []).some(effort => effort.reasoningEffort === choice.reasoningEffort)))
+      (!model || (choice.reasoningEffort && !(model.supportedReasoningEfforts || []).some(effort => effort.reasoningEffort === choice.reasoningEffort)))
     )
       void loadModels(true, { includeAvailable: true }).catch(() => {});
   }
@@ -208,17 +197,9 @@ function legacyChoices(scope) {
       } catch {
         continue;
       }
-      if (
-        saved?.version !== 1 ||
-        typeof saved.model !== "string" ||
-        saved.model.length > 200 ||
-        /[\u0000-\u001f\u007f-\u009f]/.test(saved.model)
-      )
-        continue;
+      if (saved?.version !== 1 || typeof saved.model !== "string" || saved.model.length > 200 || /[\u0000-\u001f\u007f-\u009f]/.test(saved.model)) continue;
       const effort =
-        typeof saved.reasoningEffort === "string" &&
-        saved.reasoningEffort.length <= 32 &&
-        !/[\u0000-\u001f\u007f-\u009f]/.test(saved.reasoningEffort)
+        typeof saved.reasoningEffort === "string" && saved.reasoningEffort.length <= 32 && !/[\u0000-\u001f\u007f-\u009f]/.test(saved.reasoningEffort)
           ? saved.reasoningEffort
           : "";
       result[id] = {
@@ -337,8 +318,7 @@ export async function refreshSharedSettings(detail = {}) {
   // 一个页面只合并自己的读取；跨授权不复用，迟到快照按服务 epoch 与版本丢弃。
   if (reading?.scope === scope) {
     await reading.promise;
-    if (detail.instanceRevision > state.instanceRevision || detail.preferenceRevision > state.revision)
-      return refreshSharedSettings(detail);
+    if (detail.instanceRevision > state.instanceRevision || detail.preferenceRevision > state.revision) return refreshSharedSettings(detail);
     return;
   }
   const request = { scope, epoch: state.epoch, promise: null };

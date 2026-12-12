@@ -201,10 +201,7 @@ export function createMenuItem({
   if (ariaKeyShortcuts) node.setAttribute("aria-keyshortcuts", ariaKeyShortcuts);
   if (selected !== null) node.setAttribute(role === "option" ? "aria-selected" : "aria-checked", String(selected));
   appendMenuIcon(node, iconName, renderIcon);
-  const labels = element(
-    "span",
-    `menu-item-label${descriptionPlacement === "inline" ? " menu-item-label-inline" : ""} ${labelClassName}`.trim(),
-  );
+  const labels = element("span", `menu-item-label${descriptionPlacement === "inline" ? " menu-item-label-inline" : ""} ${labelClassName}`.trim());
   const nameNode = element(labelTag, "menu-item-name", label);
   if (!suppressTooltip && title) nameNode.title = title;
   labels.append(nameNode);

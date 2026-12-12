@@ -24,8 +24,7 @@ const registerCleanup = cleanupStack({ async: true });
 class FakeNode extends ComposerInputElement {
   click() {
     this.onclick?.({ target: this, currentTarget: this, preventDefault: noop, stopPropagation: noop });
-    for (const fn of this.listeners.get("click") || [])
-      fn({ target: this, currentTarget: this, preventDefault: noop, stopPropagation: noop });
+    for (const fn of this.listeners.get("click") || []) fn({ target: this, currentTarget: this, preventDefault: noop, stopPropagation: noop });
   }
   focus() {}
   setRangeText(replacement, start = 0, end = this.value.length) {
@@ -105,8 +104,7 @@ function getBoundaryMockDefaults(spec) {
         BUTTON_SIZES: ["sm", "md", "lg"],
         BUTTON_VARIANTS: ["secondary", "primary", "text", "danger", "danger-soft", "accent"],
         applyButton: node => node,
-        createButton: ({ label, accessibleLabel, className, onClick } = {}) =>
-          makeBtn(label || "", accessibleLabel || "", onClick || noop, className || ""),
+        createButton: ({ label, accessibleLabel, className, onClick } = {}) => makeBtn(label || "", accessibleLabel || "", onClick || noop, className || ""),
         setButtonLabel: (node, label) => {
           if (node) node.textContent = label;
         },
@@ -656,18 +654,7 @@ async function createRealSessionComposerFixture({
   };
   const globals = createBaseBrowserGlobals();
   const loader = loadFixture(
-    [
-      "notice",
-      "popup",
-      "overlayCoordinator",
-      "compaction",
-      "sharedState",
-      "render",
-      "selectedSkills",
-      "skillCatalog",
-      "claudeUsage",
-      "composerMenus",
-    ],
+    ["notice", "popup", "overlayCoordinator", "compaction", "sharedState", "render", "selectedSkills", "skillCatalog", "claudeUsage", "composerMenus"],
     {
       dom: { element: makeEl, button: makeBtn },
       button: {
@@ -1026,8 +1013,7 @@ async function createSidebarDeletionHarness({
     renderApprovals: noop,
   });
 
-  const failReply = () =>
-    reply.reject(Object.assign(new TypeError("Failed to fetch"), { outcomeUnknown: true, operationState: "unknown" }));
+  const failReply = () => reply.reject(Object.assign(new TypeError("Failed to fetch"), { outcomeUnknown: true, operationState: "unknown" }));
 
   const assertControlRetained = () => {
     assert.equal(mainState.selectedId, control.id);
@@ -1291,8 +1277,7 @@ async function createSendRecoveryHarness({ withQueue = false, queueMode = "nativ
           actions.push({ path, payload, requestId, ...result });
           return result.promise;
         },
-        operationErrorState: err =>
-          err?.operationState || (err?.outcomeUnknown ? "unknown" : err instanceof TypeError ? "unknown" : "failed"),
+        operationErrorState: err => err?.operationState || (err?.outcomeUnknown ? "unknown" : err instanceof TypeError ? "unknown" : "failed"),
       },
       promptEditor: {
         composerPrompt: text => text,
@@ -1364,11 +1349,7 @@ async function createSendRecoveryHarness({ withQueue = false, queueMode = "nativ
     [queueMod, queueStateMod] = await loadModules(loader, ["queue", "queueState"]);
   }
   if (withRealModelSettings) {
-    [newChatSettingsMod, permissionsMod, modelChoiceMod] = await loadModules(loader, [
-      "newChatSettings",
-      "composerPermissions",
-      "modelChoice",
-    ]);
+    [newChatSettingsMod, permissionsMod, modelChoiceMod] = await loadModules(loader, ["newChatSettings", "composerPermissions", "modelChoice"]);
   }
 
   const initialSession = {
@@ -1425,10 +1406,7 @@ async function createSendRecoveryHarness({ withQueue = false, queueMode = "nativ
     saveSharedSettings: async patch => {
       if (patch?.newChat) {
         sharedSettingsMod.sharedSettingsState.ready = true;
-        sharedSettingsMod.sharedSettingsState.scope = JSON.stringify([
-          stateMod.session.device.id,
-          stateMod.session.device.createdAtMs ?? null,
-        ]);
+        sharedSettingsMod.sharedSettingsState.scope = JSON.stringify([stateMod.session.device.id, stateMod.session.device.createdAtMs ?? null]);
         sharedSettingsMod.sharedSettingsState.settings.newChat = {
           ...(sharedSettingsMod.sharedSettingsState.settings.newChat || {}),
           ...patch.newChat,
@@ -1638,12 +1616,7 @@ async function createSendRecoveryHarness({ withQueue = false, queueMode = "nativ
 // 独立轻量 sent-display 窗口夹具（真实 features/queue/sent-display.js + core/state.js）
 // ---------------------------------------------------------------------------
 
-async function createSentDisplayWindowHarness({
-  withHistory = false,
-  withTranscript = false,
-  withRestore = false,
-  withRenderMessages = false,
-} = {}) {
+async function createSentDisplayWindowHarness({ withHistory = false, withTranscript = false, withRestore = false, withRenderMessages = false } = {}) {
   const saved = [];
   const persisted = [];
   const liveViews = [];
@@ -1887,10 +1860,7 @@ test("其他 Codex 持有时原编辑器隐藏，提示仅提供重试且保留�
   const releaseBtn = comp.refs.ownershipReleaseBtn;
   assert.ok(retryBtn && releaseBtn);
   assert.equal(retryBtn.parentNode, releaseBtn.parentNode);
-  assert.ok(
-    retryBtn.parentNode.children.indexOf(retryBtn) < retryBtn.parentNode.children.indexOf(releaseBtn),
-    "“关闭其他占用”排在重试按钮右侧",
-  );
+  assert.ok(retryBtn.parentNode.children.indexOf(retryBtn) < retryBtn.parentNode.children.indexOf(releaseBtn), "“关闭其他占用”排在重试按钮右侧");
   assert.equal(releaseBtn.hidden, true, "默认隐藏，由服务端能力决定是否显示");
 
   h.context.thread = { id: "another", backend: "codex", externalWriter: true, readOnly: true };
@@ -2339,9 +2309,7 @@ test("过期侧边阅读后提交已读，清除父会话蓝点并保留其它�
   );
 
   parent.sideThreadAttention.unread = true;
-  h.stateMod
-    .getSidebar()
-    .unreadSideThreads.push({ id: "side", parentThreadId: "parent" }, { id: "same-parent-side", parentThreadId: "parent" });
+  h.stateMod.getSidebar().unreadSideThreads.push({ id: "side", parentThreadId: "parent" }, { id: "same-parent-side", parentThreadId: "parent" });
   h.markSidebarThreadReadLocally("side");
   assert.equal(parent.sideThreadAttention.unread, true, "同父会话仍有未读侧边时保留蓝点");
   h.markSidebarThreadReadLocally("same-parent-side");
@@ -2705,18 +2673,17 @@ test("删除成功回执后迟到详情409只保留成功提示，不恢复会�
     globals,
   );
 
-  const [stateMod, actionsMod, deletionStateMod, deletionMod, draftsMod, readerMod, modelMod, transcriptMod, eventSyncMod] =
-    await loadModules(loader, [
-      "coreState",
-      "coreActions",
-      "deletionState",
-      "threadDeletion",
-      "drafts",
-      "features/conversation/session-reader.js",
-      "sessionModel",
-      "transcript",
-      "eventSync",
-    ]);
+  const [stateMod, actionsMod, deletionStateMod, deletionMod, draftsMod, readerMod, modelMod, transcriptMod, eventSyncMod] = await loadModules(loader, [
+    "coreState",
+    "coreActions",
+    "deletionState",
+    "threadDeletion",
+    "drafts",
+    "features/conversation/session-reader.js",
+    "sessionModel",
+    "transcript",
+    "eventSync",
+  ]);
   registerCleanup(() => deletionStateMod.clearAllThreadDeletionPolls());
 
   mainState.lifecycle = modelMod.createSessionLifecycleState();
@@ -3287,23 +3254,20 @@ test("删除锁定时可写设备在输入区与侧栏提示核对入口，全�
   // 2) 运行时验证真实 session-menu-controller 的 + 添加菜单在删除锁定与全局只读下均禁用且遵循只读口径
   const addBtn = makeEl("button");
   await withHarnessMocks(
-    mockModules(
-      ["notice", "popup", "compaction", "receiptContext", "messageEdit", "queueState", "metrics", "promptEditor", "scheduledState"],
-      {
-        dom: { element: makeEl, button: makeBtn },
-        icons: { icon: name => makeEl("span", `ui-icon-${name}`) },
-        paneRegistry: {
-          readMainSessionState: () => ({
-            selectedId: "t-1",
-            creating: false,
-            thread: { id: "t-1", backend: "antigravity" },
-          }),
-        },
-        deletionState: { threadDeletionLocked: () => true },
-        instances: { conversationInstanceId: () => "antigravity:local" },
-        composerMenus: { compactUsageDescription: () => "" },
+    mockModules(["notice", "popup", "compaction", "receiptContext", "messageEdit", "queueState", "metrics", "promptEditor", "scheduledState"], {
+      dom: { element: makeEl, button: makeBtn },
+      icons: { icon: name => makeEl("span", `ui-icon-${name}`) },
+      paneRegistry: {
+        readMainSessionState: () => ({
+          selectedId: "t-1",
+          creating: false,
+          thread: { id: "t-1", backend: "antigravity" },
+        }),
       },
-    ),
+      deletionState: { threadDeletionLocked: () => true },
+      instances: { conversationInstanceId: () => "antigravity:local" },
+      composerMenus: { compactUsageDescription: () => "" },
+    }),
     async loader => {
       const [stateMod, menuCtrlMod] = await loadModules(loader, ["coreState", "sessionMenuController"]);
       let ro = false;
@@ -3409,13 +3373,7 @@ test("删除锁定时可写设备在输入区与侧栏提示核对入口，全�
       {
         dom: {
           $: sel =>
-            sel === "#sidebar-content"
-              ? sidebarContent
-              : sel === "#sidebar-view-toggle"
-                ? viewToggle
-                : sel === "#sidebar-type-filter"
-                  ? typeFilter
-                  : null,
+            sel === "#sidebar-content" ? sidebarContent : sel === "#sidebar-view-toggle" ? viewToggle : sel === "#sidebar-type-filter" ? typeFilter : null,
           element: makeEl,
           button: makeBtn,
         },
@@ -3662,11 +3620,7 @@ test("继承权限的回执匹配原始草稿，不清除后来显式修改的�
     const payload = { backend, projectId: "project", prompt: draft.text, permissionMode: "plan" };
     h.draftsMod.submittedDrafts.set(payload, draft);
     assert.equal(h.draftsMod.matchingDraft(draft, payload), true);
-    assert.equal(
-      h.draftsMod.matchingDraft({ ...draft, permissionMode: "plan" }, payload),
-      false,
-      "后来显式选择即使与发送时的默认权限相同，也属于新草稿",
-    );
+    assert.equal(h.draftsMod.matchingDraft({ ...draft, permissionMode: "plan" }, payload), false, "后来显式选择即使与发送时的默认权限相同，也属于新草稿");
     assert.equal(h.draftsMod.matchingDraft({ ...draft, text: "后来编辑的文字" }, payload), false);
     h.draftsMod.submittedDrafts.delete(payload);
     assert.equal(h.draftsMod.matchingDraft(draft, payload), false, "没有原始提交快照时保留原权限匹配约束");
@@ -4288,11 +4242,10 @@ test("主会话和侧边会话的长轮次分页输入接替发送副本，附�
           [items.slice(4, 44), "first-page"],
           [items.slice(0, 4), null],
         ]) {
-          turn = h.historyMod.mergeHistoryTurn(
-            { id: turn.id, items: page, itemsPageComplete: true, itemsComplete: next === null, itemsNextCursor: next },
-            0,
-            { older: true, beforeId: turn.itemsCursorAnchor },
-          );
+          turn = h.historyMod.mergeHistoryTurn({ id: turn.id, items: page, itemsPageComplete: true, itemsComplete: next === null, itemsNextCursor: next }, 0, {
+            older: true,
+            beforeId: turn.itemsCursorAnchor,
+          });
           h.mainState.turns.set(turn.id, turn);
           checkDisplay();
         }
@@ -4314,10 +4267,7 @@ test("分页补回输入只按稳定身份接替，不合并同文新消息或�
     h.mainState.turns.set("old-turn", {
       id: "old-turn",
       status: "completed",
-      items: [
-        h.user("old", "old-client", payload.prompt, { remoteHistoryContext: true }),
-        { id: "old-final", type: "agentMessage", text: "上一轮已完成" },
-      ],
+      items: [h.user("old", "old-client", payload.prompt, { remoteHistoryContext: true }), { id: "old-final", type: "agentMessage", text: "上一轮已完成" }],
     });
     h.sentDisplayMod.rememberSendDisplay(payload);
     if (confirmed) h.sentDisplayMod.confirmSendDisplay(payload, { ok: true, threadId: "main", deliveryState: "accepted" });
@@ -4335,9 +4285,7 @@ test("切换会话后只读到最新几轮时，已被原生接替的旧消息�
   const { turn, texts } = h;
   h.mainState.turns = new Map([["early", turn("early", "early-client", "早期消息")]]);
   // Codex 队列自动投递不给 accepted，原生正文出现后才确认；“立即发送”先由成功回执确认，再由原生正文接替。
-  h.sentDisplayMod.reconcileSentMessageDisplays("main", [
-    { id: "queued-x", clientUserMessageId: "x", text: "队列消息", submission: { status: "queued" } },
-  ]);
+  h.sentDisplayMod.reconcileSentMessageDisplays("main", [{ id: "queued-x", clientUserMessageId: "x", text: "队列消息", submission: { status: "queued" } }]);
   h.mainState.turns.set("turn-x", turn("turn-x", "x", "队列消息"));
   h.sentDisplayMod.confirmSendDisplay(
     { threadId: "main", clientUserMessageId: "y", prompt: "立即发送消息" },
@@ -4363,11 +4311,7 @@ test("切换会话后只读到最新几轮时，已被原生接替的旧消息�
   );
 
   // 加载更早历史后，旧消息回到所在轮次且各只显示一次。
-  h.mainState.turns = new Map([
-    ["turn-x", turn("turn-x", "x", "队列消息")],
-    ["turn-y", turn("turn-y", "y", "立即发送消息")],
-    ...h.mainState.turns,
-  ]);
+  h.mainState.turns = new Map([["turn-x", turn("turn-x", "x", "队列消息")], ["turn-y", turn("turn-y", "y", "立即发送消息")], ...h.mainState.turns]);
   const loaded = texts();
   assert.deepEqual(loaded.slice(0, 2), ["队列消息", "立即发送消息"]);
   assert.equal(loaded.filter(text => text === "队列消息" || text === "立即发送消息").length, 2);
@@ -4726,12 +4670,7 @@ test("真实渲染入口过滤未确认占位，已确认正文在后续渲染�
       shellState: { messagesWidthAnchor: undefined },
     }),
     async loader => {
-      const [stateMod, actionsMod, sentDisplayMod, historyViewMod] = await loadModules(loader, [
-        "coreState",
-        "coreActions",
-        "sentDisplay",
-        "historyView",
-      ]);
+      const [stateMod, actionsMod, sentDisplayMod, historyViewMod] = await loadModules(loader, ["coreState", "coreActions", "sentDisplay", "historyView"]);
       actionsMod.registerActions({
         renderItem: item => makeEl("article", `message ${item.type}`, item.content?.[0]?.text || ""),
         selectThread: asyncNoop,
@@ -5065,10 +5004,7 @@ for (const loading of [false, true])
           state: "unknown",
         });
         appStateMod.questionDrafts.set(key, new Map([["answered-field", "原回答"]]));
-        appStateMod.questionDrafts.set(
-          JSON.stringify(["device-a", "main", remaining.id]),
-          new Map([["remaining-field", "保留未提交回答"]]),
-        );
+        appStateMod.questionDrafts.set(JSON.stringify(["device-a", "main", remaining.id]), new Map([["remaining-field", "保留未提交回答"]]));
 
         const recordFrame = () =>
           frames.push({
@@ -5142,10 +5078,7 @@ for (const loading of [false, true])
           mainState.thread.requests.map(request => request.id),
           [blocking.id, remaining.id],
         );
-        assert.equal(
-          appStateMod.questionDrafts.get(JSON.stringify(["device-a", "main", remaining.id])).get("remaining-field"),
-          "保留未提交回答",
-        );
+        assert.equal(appStateMod.questionDrafts.get(JSON.stringify(["device-a", "main", remaining.id])).get("remaining-field"), "保留未提交回答");
       },
       { globals },
     );

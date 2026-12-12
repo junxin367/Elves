@@ -3,13 +3,7 @@ import assert from "node:assert/strict";
 import "./harness-test-safety.mjs";
 import { spawnHiddenSync } from "./hidden-process.mjs";
 import { resolve } from "node:path";
-import {
-  findDuplicateObjectKeys,
-  findRedeclaredNames,
-  findUndeclaredNames,
-  findUnusedNames,
-  loadTypeScript,
-} from "./harness-undeclared-names.mjs";
+import { findDuplicateObjectKeys, findRedeclaredNames, findUndeclaredNames, findUnusedNames, loadTypeScript } from "./harness-undeclared-names.mjs";
 
 const ts = loadTypeScript(resolve(import.meta.dirname, "../apps/elves-management/package.json"));
 
@@ -104,9 +98,7 @@ test("typeof 探测不计入，浏览器与 Service Worker 全局不误报", () 
 
 test("对象字面量重复属性键（TS1117）被静态捕获", () => {
   const sources = new Map([["/virtual/dup.js", "export const pane = { syncLiveStore: 1, other: 2, syncLiveStore: 3 };\n"]]);
-  const dupes = findDuplicateObjectKeys(requireTs(), sources).map(
-    ({ file, line, name }) => `${file.slice("/virtual/".length)}:${line}:${name}`,
-  );
+  const dupes = findDuplicateObjectKeys(requireTs(), sources).map(({ file, line, name }) => `${file.slice("/virtual/".length)}:${line}:${name}`);
   assert.deepEqual(dupes, ["dup.js:1:syncLiveStore"]);
 });
 
@@ -137,9 +129,7 @@ test("no-redeclare：同作用域块级、函数、导入、形参、顶层提�
       ].join("\n"),
     ],
   ]);
-  const findings = findRedeclaredNames(requireTs(), sources).map(
-    ({ file, line, name }) => `${file.slice("/virtual/".length)}:${line}:${name}`,
-  );
+  const findings = findRedeclaredNames(requireTs(), sources).map(({ file, line, name }) => `${file.slice("/virtual/".length)}:${line}:${name}`);
   assert.ok(findings.includes("redecl.js:2:foo"), `应捕获导入与局部声明冲突: ${findings}`);
   assert.ok(findings.includes("redecl.js:4:a"), `应捕获同作用域 let 重复声明: ${findings}`);
   assert.ok(findings.includes("redecl.js:5:imp"), `应捕获顶层块内提升 var 与导入冲突: ${findings}`);
@@ -232,9 +222,7 @@ test("第 2 轮对抗边界：参数默认值与计算方法名不误报、重�
       ].join("\n"),
     ],
   ]);
-  const unused = findUnusedNames(requireTs(), unusedSources).map(
-    ({ file, line, name }) => `${file.slice("/virtual/".length)}:${line}:${name}`,
-  );
+  const unused = findUnusedNames(requireTs(), unusedSources).map(({ file, line, name }) => `${file.slice("/virtual/".length)}:${line}:${name}`);
   assert.deepEqual(unused, ["edge-unused.js:1:_reexportOnly", "edge-unused.js:1:_nsReexport", "edge-unused.js:1:_staticBlockVar"]);
 
   const redeclSources = new Map([
@@ -250,9 +238,7 @@ test("第 2 轮对抗边界：参数默认值与计算方法名不误报、重�
       ].join("\n"),
     ],
   ]);
-  const redeclared = findRedeclaredNames(requireTs(), redeclSources).map(
-    ({ file, line, name }) => `${file.slice("/virtual/".length)}:${line}:${name}`,
-  );
+  const redeclared = findRedeclaredNames(requireTs(), redeclSources).map(({ file, line, name }) => `${file.slice("/virtual/".length)}:${line}:${name}`);
   assert.ok(redeclared.includes("edge-redecl.js:2:e1"), `应捕获 catch(e) 内同名函数声明: ${redeclared}`);
   assert.ok(redeclared.includes("edge-redecl.js:3:e2"), `应捕获 catch({e}) 内同名函数声明: ${redeclared}`);
   assert.ok(redeclared.includes("edge-redecl.js:4:e3"), `应捕获 catch(e) 内同名类声明: ${redeclared}`);

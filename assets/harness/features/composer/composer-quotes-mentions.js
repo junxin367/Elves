@@ -15,14 +15,7 @@ import {
   promptSelection,
   writePromptContent,
 } from "./prompt-editor.js";
-import {
-  MAX_INLINE_QUOTES,
-  MAX_TOTAL_QUOTE_CHARS,
-  addQuoteToList,
-  isInlineQuoteCandidate,
-  normalizeQuoteInput,
-  totalQuoteChars,
-} from "../quotes/model.js";
+import { MAX_INLINE_QUOTES, MAX_TOTAL_QUOTE_CHARS, addQuoteToList, isInlineQuoteCandidate, normalizeQuoteInput, totalQuoteChars } from "../quotes/model.js";
 import { renderComposerQuotesBar } from "../quotes/render.js";
 import { syncMobileQuoteDock } from "../quotes/toolbar.js";
 
@@ -156,9 +149,7 @@ export function createComposerQuotesMentionsController({
   function removeQuote(quoteOrId, { remember = true, force = false } = {}) {
     if (!force && remember !== false && lastQuotesDisabled) return false;
     const targetId = typeof quoteOrId === "string" ? quoteOrId : quoteOrId?.id;
-    const next = targetId
-      ? state.quotedReferences.filter(entry => entry.id !== targetId)
-      : state.quotedReferences.filter(entry => entry !== quoteOrId);
+    const next = targetId ? state.quotedReferences.filter(entry => entry.id !== targetId) : state.quotedReferences.filter(entry => entry !== quoteOrId);
     if (next.length === state.quotedReferences.length) return false;
     state.quotedReferences = next;
     if (remember) rememberDraft();
@@ -213,8 +204,7 @@ export function createComposerQuotesMentionsController({
       typeof raw === "object" && raw !== null
         ? Boolean(raw.isDir === true || raw.isDirHint === true || raw.kind === "directory" || raw.kind === "dir" || parsed.isDirHint)
         : parsed.isDirHint;
-    const explicitProjectId =
-      typeof raw === "object" && raw !== null && typeof raw.projectId === "string" ? raw.projectId.trim().slice(0, 160) : "";
+    const explicitProjectId = typeof raw === "object" && raw !== null && typeof raw.projectId === "string" ? raw.projectId.trim().slice(0, 160) : "";
     const mentionProjectId =
       explicitProjectId ||
       (isCreating()

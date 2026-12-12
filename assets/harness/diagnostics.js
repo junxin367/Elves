@@ -215,9 +215,7 @@ export function diagnosticLocation(value) {
     let path = url.pathname;
     if (
       !staticPaths.has(path) &&
-      !/^\/api\/(?:session|channels|channel-events|events(?:\/ws)?|diagnostics(?:\/send-timing)?|login-status|connect|logout)$/.test(
-        path,
-      ) &&
+      !/^\/api\/(?:session|channels|channel-events|events(?:\/ws)?|diagnostics(?:\/send-timing)?|login-status|connect|logout)$/.test(path) &&
       !/^\/api\/(?:read|action)\/[A-Za-z]{1,64}$/.test(path) &&
       !/^\/api\/images\/[A-Za-z0-9_-]{20,128}(?:\/thumbnail)?$/.test(path) &&
       !/^\/api\/videos\/[a-f0-9]{64}(?:\/poster)?$/.test(path)
@@ -235,12 +233,7 @@ function safeFields(value) {
   for (const [key, field] of Object.entries(value || {})) {
     if (key === "errorCode" && Number.isSafeInteger(field) && field >= -1000 && field <= 1000) result[key] = field;
     // 用户要求先记录真实光照再判断；保留 lux 小数，不把阈值附近的测量四舍五入成另一侧。
-    else if (
-      ["lux", "rawLux", "previousLux", "effectiveLightLux"].includes(key) &&
-      Number.isFinite(field) &&
-      field >= 0 &&
-      field <= Number.MAX_SAFE_INTEGER
-    )
+    else if (["lux", "rawLux", "previousLux", "effectiveLightLux"].includes(key) && Number.isFinite(field) && field >= 0 && field <= Number.MAX_SAFE_INTEGER)
       result[key] = field;
     // 自动主题诊断补齐原阈值、实测偏移和有效阈值；有符号小数边界须与 Android、服务端同步。
     else if (key === "themeLuxShift" && Number.isFinite(field) && Math.abs(field) <= Number.MAX_SAFE_INTEGER) result[key] = field;
@@ -255,10 +248,7 @@ function safeFields(value) {
     } else if (["draftChars", "attachmentCount"].includes(key) && Number.isSafeInteger(field) && field >= 0) result[key] = field;
     else if (numericFields.has(key) && Number.isFinite(field) && field >= 0)
       result[key] = Math.min(key === "durationMs" ? 86400000 : Number.MAX_SAFE_INTEGER, Math.round(field));
-    else if (
-      ["visible", "online", "supported", "registered", "pageLeaving", "connected", "wasClean", "isTrusted"].includes(key) &&
-      typeof field === "boolean"
-    )
+    else if (["visible", "online", "supported", "registered", "pageLeaving", "connected", "wasClean", "isTrusted"].includes(key) && typeof field === "boolean")
       result[key] = field;
     else if (key === "errorType" && typeof field === "string") result[key] = errorTypes.has(field) ? field : "unknown";
     else if (tokenFields.has(key) && typeof field === "string" && fieldTokens[key]?.has(field)) result[key] = field;
@@ -266,8 +256,7 @@ function safeFields(value) {
       result[key] = knownMimes.has(field) ? field : "other";
     else if (key === "host" && typeof field === "string" && /^[a-zA-Z0-9.[\]:-]{1,160}$/.test(field)) result[key] = field;
     else if (key === "path" && typeof field === "string") result[key] = diagnosticLocation(field).path || "/other";
-    else if (["version", "webViewVersion"].includes(key) && typeof field === "string" && /^[a-zA-Z0-9._-]{1,80}$/.test(field))
-      result[key] = field;
+    else if (["version", "webViewVersion"].includes(key) && typeof field === "string" && /^[a-zA-Z0-9._-]{1,80}$/.test(field)) result[key] = field;
     else if (key === "resourceVersion" && typeof field === "string" && /^[a-f0-9]{64}$/.test(field)) result[key] = field;
     else if (key === "requestId" && typeof field === "string" && requestPattern.test(field)) result[key] = field;
     else if (key === "threadId" && typeof field === "string" && threadPattern.test(field)) result[key] = field;
@@ -404,15 +393,11 @@ function ensureBridgeListener() {
 }
 
 async function nativeRequest(type) {
-  if (!(await support) || !ensureBridgeListener())
-    throw Object.assign(new Error("当前 App 不支持诊断日志，请安装新版 APK。"), { code: "unsupported" });
+  if (!(await support) || !ensureBridgeListener()) throw Object.assign(new Error("当前 App 不支持诊断日志，请安装新版 APK。"), { code: "unsupported" });
   if (pending.size >= 2) throw new Error("诊断操作正在进行，请稍候。");
   const requestId = `diagnostics-${Date.now()}-${++sequence}`;
   return new Promise((resolve, reject) => {
-    const timer = setTimeout(
-      () => finishBridgeRequest(requestId, null, Object.assign(new Error("读取诊断日志超时，请重试。"), { code: "timeout" })),
-      15000,
-    );
+    const timer = setTimeout(() => finishBridgeRequest(requestId, null, Object.assign(new Error("读取诊断日志超时，请重试。"), { code: "timeout" })), 15000);
     pending.set(requestId, { type, resolve, reject, timer });
     try {
       globalThis.ElvesAndroid.postMessage(JSON.stringify({ type, requestId }));
@@ -529,7 +514,5 @@ export function configureAndroidDiagnostics(options) {
         line: event.lineno,
       });
   });
-  globalThis.addEventListener("unhandledrejection", event =>
-    recordDiagnostic("javascript.rejection", { errorType: event.reason?.name || "UnknownError" }),
-  );
+  globalThis.addEventListener("unhandledrejection", event => recordDiagnostic("javascript.rejection", { errorType: event.reason?.name || "UnknownError" }));
 }

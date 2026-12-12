@@ -124,9 +124,7 @@ export function updateSessionMenuAria(trigger) {
     (!tasks && trigger.getAttribute("data-background-list-error") ? "，后台任务列表暂不可获取" : "") +
     (unread ? "，有未读的侧边会话" : "");
   trigger.setAttribute("aria-label", label);
-  trigger.title = trigger.getAttribute("data-background-list-error")
-    ? `${label}\n${trigger.getAttribute("data-background-list-error")}`
-    : label;
+  trigger.title = trigger.getAttribute("data-background-list-error") ? `${label}\n${trigger.getAttribute("data-background-list-error")}` : label;
 }
 
 // Codex 只查前台当前会话。切换、断线、隐藏页面或更换授权后，旧查询不得点亮新会话。

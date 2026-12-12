@@ -55,11 +55,7 @@ export function permissionOptions(backend, supportedModes = null) {
     .map(option => ({
       ...option,
       value:
-        backend === "claude" &&
-        option.value === "default" &&
-        supportedModes &&
-        !supportedModes.includes("default") &&
-        supportedModes.includes("manual")
+        backend === "claude" && option.value === "default" && supportedModes && !supportedModes.includes("default") && supportedModes.includes("manual")
           ? "manual"
           : option.value,
     }));
@@ -68,11 +64,7 @@ export function permissionOptions(backend, supportedModes = null) {
 export function permissionModeKnown(backend, mode) {
   return (
     permissionOptions(backend).some(option => option.value === mode) ||
-    (backend === "claude"
-      ? ["manual", "configured", "dontAsk"].includes(mode)
-      : backend === "antigravity"
-        ? mode === "configured"
-        : mode === "read-only")
+    (backend === "claude" ? ["manual", "configured", "dontAsk"].includes(mode) : backend === "antigravity" ? mode === "configured" : mode === "read-only")
   );
 }
 
@@ -106,15 +98,10 @@ export function configurePermissionPopup(control, backend, { extraItems = 0, inc
   control.popupMaxHeight = baseMaxHeight + Math.max(0, extraItems) * 60;
   // 用户要求 Codex 标题与“了解更多”保持同一行；Claude 与 Antigravity 仍把说明放到选项上方。
   control.popupTitle = codex && includeCodexHeader ? "应如何批准 Codex 操作？" : "";
-  control.popupHelp =
-    codex && includeCodexHeader ? { label: "了解更多", href: "https://developers.openai.com/codex/agent-approvals-security" } : null;
+  control.popupHelp = codex && includeCodexHeader ? { label: "了解更多", href: "https://developers.openai.com/codex/agent-approvals-security" } : null;
   control.popupHelpAfterTitle = codex && includeCodexHeader;
   control.popupNotePosition = codex ? "bottom" : "top";
-  const defaultNote = codex
-    ? ""
-    : antigravity
-      ? "通过官方 ACP 协议切换权限；无限制模式采用官方免确认参数"
-      : "“绕过权限”仅在该实例 CLI 支持且已允许时显示";
+  const defaultNote = codex ? "" : antigravity ? "通过官方 ACP 协议切换权限；无限制模式采用官方免确认参数" : "“绕过权限”仅在该实例 CLI 支持且已允许时显示";
   control.popupNote = noteOverride ?? defaultNote;
   return control;
 }
@@ -163,11 +150,7 @@ export function mountInstancePermissions({
   const footer = element("div", "settings-page-footer permission-settings-footer");
   footer.append(status, actions);
   card.append(heading, fields);
-  page.append(
-    element("p", "appearance-hint", "修改所选实例的全局权限，与原生客户端设置共用。已有会话的单独权限选择保持不变。"),
-    card,
-    footer,
-  );
+  page.append(element("p", "appearance-hint", "修改所选实例的全局权限，与原生客户端设置共用。已有会话的单独权限选择保持不变。"), card, footer);
   const instances = selectControl("permission-instance", "权限设置的会话实例", [], "");
   // 全本机实例均未安装时 selected 为空串；允许空选以显示「尚未选择」，避免触发器回落选中被禁用的未安装项。
   instances.selectAllowEmpty = true;
@@ -191,8 +174,7 @@ export function mountInstancePermissions({
     !records.get(selected)?.needsRead &&
     (!records.has(selected) || records.get(selected).owner === ownerKey(selected)) &&
     !cache?.peek(selected)?.blocked;
-  const changes = record =>
-    Object.fromEntries(Object.entries(record?.draft || {}).filter(([key, value]) => value !== record.original[key]));
+  const changes = record => Object.fromEntries(Object.entries(record?.draft || {}).filter(([key, value]) => value !== record.original[key]));
   const syncButtons = () => {
     const record = records.get(selected),
       loading = reading.has(selected),
@@ -221,8 +203,7 @@ export function mountInstancePermissions({
     control.onchange = () => {
       const record = records.get(selected);
       // 用户要求迟到选择仍绑定编辑时的实例与记录，不能把旧控件的值写入刚切换的权限配置。
-      if (!allowed() || !record || writing.has(selected) || record !== owner || selected !== ownerId || control.isConnected === false)
-        return;
+      if (!allowed() || !record || writing.has(selected) || record !== owner || selected !== ownerId || control.isConnected === false) return;
       record.draft[name] = control.value;
       record.message = "";
       status.textContent = "尚未保存";
@@ -276,24 +257,16 @@ export function mountInstancePermissions({
           record.permissionProfile ? "__profile__" : record.draft.sandboxMode,
           !!record.permissionProfile,
         );
-        if (record.permissionProfile)
-          fields.append(element("p", "appearance-hint", "当前访问范围包含本界面不支持的配置，请在原生 config.toml 中调整。"));
+        if (record.permissionProfile) fields.append(element("p", "appearance-hint", "当前访问范围包含本界面不支持的配置，请在原生 config.toml 中调整。"));
       } else {
         const modes = permissionOptions(record.backend, record.supportedModes).filter(option => option.value !== "configured");
         const fallbackMode = fallbackPermissionMode(record.backend, record.supportedModes);
         // 用户要求设置页「默认权限模式」去除「使用原生默认」项与顶部描述，直接对齐会话区权限菜单；
         // 仅在无法确认 CLI 支持模式（modes 为空且控件已禁用）时保留默认占位，避免误显示“当前自定义配置”。
         const options = fallbackMode ? modes : [defaults, ...modes];
-        const control = addField(
-          "默认权限模式",
-          "permissionMode",
-          options,
-          record.draft.permissionMode || fallbackMode,
-          record.supportedModes?.length === 0,
-        );
+        const control = addField("默认权限模式", "permissionMode", options, record.draft.permissionMode || fallbackMode, record.supportedModes?.length === 0);
         configurePermissionPopup(control, record.backend, { noteOverride: "" });
-        if (record.supportedModes?.length === 0)
-          fields.append(element("p", "appearance-hint", "暂时无法确认该 CLI 支持的权限模式，请重新读取后再修改。"));
+        if (record.supportedModes?.length === 0) fields.append(element("p", "appearance-hint", "暂时无法确认该 CLI 支持的权限模式，请重新读取后再修改。"));
       }
       if (record.readOnly || readOnly()) status.textContent ||= "当前为只读访问";
     } else if (isInitialReading) {
@@ -339,11 +312,7 @@ export function mountInstancePermissions({
       revision: preserve ? previous.revision : result.revision,
       needsRead: preserve && previous.revision !== result.revision,
       message:
-        preserve && previous.revision !== result.revision
-          ? "实例权限已变化，未保存的修改已保留；请重新读取后合并。"
-          : discard
-            ? ""
-            : previous?.message || "",
+        preserve && previous.revision !== result.revision ? "实例权限已变化，未保存的修改已保留；请重新读取后合并。" : discard ? "" : previous?.message || "",
     });
     onLoaded(id, result);
     return true;
@@ -362,9 +331,7 @@ export function mountInstancePermissions({
     const identity = ownerKey(id);
     readErrors.delete(id);
     if (records.has(id)) records.get(id).needsRead = force || cached?.blocked === true;
-    const operation = (
-      cache ? cache.read(id, { force, background: records.has(id) }) : api("/api/settings/permissions", { instanceId: id })
-    )
+    const operation = (cache ? cache.read(id, { force, background: records.has(id) }) : api("/api/settings/permissions", { instanceId: id }))
       .then(result => {
         if (!alive() || ownerKey(id) !== identity || reading.get(id) !== operation) return;
         readErrors.delete(id);
@@ -426,10 +393,7 @@ export function mountInstancePermissions({
         throw new Error("保存结果尚未确认，请重新读取实例权限。");
       for (const [key, value] of Object.entries(settings)) {
         const actual = result.settings[key] || "";
-        if (
-          actual !== value &&
-          !(key === "permissionMode" && ["manual", "default"].includes(actual) && ["manual", "default"].includes(value))
-        )
+        if (actual !== value && !(key === "permissionMode" && ["manual", "default"].includes(actual) && ["manual", "default"].includes(value)))
           throw new Error("权限保存回执与提交不一致，请重新读取核对。");
       }
       const confirmed = cache?.store(id, result) || result;
@@ -441,8 +405,7 @@ export function mountInstancePermissions({
               sandboxMode: result.settings.sandboxMode || "",
             }
           : {
-              permissionMode:
-                result.settings.permissionMode || fallbackPermissionMode(record.backend, result.supportedModes ?? record.supportedModes),
+              permissionMode: result.settings.permissionMode || fallbackPermissionMode(record.backend, result.supportedModes ?? record.supportedModes),
             };
       records.set(id, {
         ...record,
@@ -481,8 +444,7 @@ export function mountInstancePermissions({
       }));
       const previousValid = selected && choices.some(option => option.value === selected && !option.disabled);
       selected = id || (previousValid ? selected : "") || choices.find(option => !option.disabled)?.value || "";
-      if (selected && !choices.some(option => option.value === selected))
-        choices.push({ value: selected, label: selected, disabled: true });
+      if (selected && !choices.some(option => option.value === selected)) choices.push({ value: selected, label: selected, disabled: true });
       setSelectOptions(instances, choices, selected);
       setSelectValue(instances, selected);
       if (previous !== selected || !records.has(selected)) render();

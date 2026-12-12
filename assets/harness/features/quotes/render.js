@@ -41,10 +41,7 @@ function ensurePreviewOverlayRegistered() {
     getOwnerPaneId: () => activePreview?.ownerPaneId || null,
     isOpen: () => Boolean(activePreview && activePreview.node?.isConnected),
     containsPath: path =>
-      Boolean(
-        activePreview &&
-          (pathContainsNode(path, activePreview.node) || (activePreview.trigger && pathContainsNode(path, activePreview.trigger))),
-      ),
+      Boolean(activePreview && (pathContainsNode(path, activePreview.node) || (activePreview.trigger && pathContainsNode(path, activePreview.trigger)))),
     close: (reason, event) => {
       if (!activePreview) return false;
       if (reason === "escape" && event) {
@@ -110,9 +107,8 @@ function findMessageElementById(container, messageId) {
     return container.querySelector(`[data-item-id="${CSS.escape(messageId)}"], [data-message-id="${CSS.escape(messageId)}"]`);
   }
   return (
-    [...container.querySelectorAll("[data-item-id],[data-message-id]")].find(
-      el => el.dataset.itemId === messageId || el.dataset.messageId === messageId,
-    ) || null
+    [...container.querySelectorAll("[data-item-id],[data-message-id]")].find(el => el.dataset.itemId === messageId || el.dataset.messageId === messageId) ||
+    null
   );
 }
 
@@ -223,9 +219,7 @@ export async function locateQuoteTarget(quote, { pane = null } = {}) {
         }
       }
     }
-    const crossThreadClosed = Boolean(
-      quote.sourceThreadId && getConversationPanesForThread(quote.sourceThreadId, { includeMain: true }).length === 0,
-    );
+    const crossThreadClosed = Boolean(quote.sourceThreadId && getConversationPanesForThread(quote.sourceThreadId, { includeMain: true }).length === 0);
     notice(
       !quote.sourceMessageId
         ? "该引用为纯文本片段，无原文锚点"
@@ -310,9 +304,7 @@ export function openQuotePreviewPopover(quote, trigger, { ownerPaneId = null, co
   const title = element("span", "quote-preview-title", titleText);
   titleWrap.append(typeIcon, title);
   if (quote.path && (quote.path !== titleText || quote.sourceProjectId)) {
-    const sourceProjName = quote.sourceProjectId
-      ? (getSidebar()?.projects || []).find(p => p?.id === quote.sourceProjectId)?.name || ""
-      : "";
+    const sourceProjName = quote.sourceProjectId ? (getSidebar()?.projects || []).find(p => p?.id === quote.sourceProjectId)?.name || "" : "";
     const subPathText = sourceProjName ? `${sourceProjName} · ${quote.path}` : quote.path;
     const subPath = element("span", "quote-preview-path", subPathText);
     titleWrap.append(subPath);
@@ -329,9 +321,7 @@ export function openQuotePreviewPopover(quote, trigger, { ownerPaneId = null, co
     const desc = element(
       "p",
       "quote-preview-meta",
-      quote.fileKind === "folder"
-        ? `实时引用工作区目录：${quote.path || ""}（不拷贝磁盘副本）`
-        : `实时引用工作区整文件：${quote.path || ""}（不拷贝磁盘副本）`,
+      quote.fileKind === "folder" ? `实时引用工作区目录：${quote.path || ""}（不拷贝磁盘副本）` : `实时引用工作区整文件：${quote.path || ""}（不拷贝磁盘副本）`,
     );
     body.append(desc);
   } else {
@@ -477,15 +467,7 @@ export function openQuotePreviewPopover(quote, trigger, { ownerPaneId = null, co
 export function renderComposerQuotesBar(
   container,
   quotes,
-  {
-    disabled = false,
-    compactSummary = false,
-    ownerPaneId = null,
-    pane = null,
-    onExpandFromCompact = null,
-    onRemove = null,
-    onClearAll = null,
-  } = {},
+  { disabled = false, compactSummary = false, ownerPaneId = null, pane = null, onExpandFromCompact = null, onRemove = null, onClearAll = null } = {},
 ) {
   if (!container) return;
   const list = Array.isArray(quotes) ? quotes : [];
@@ -547,11 +529,7 @@ export function renderComposerQuotesBar(
     summaryBtn.disabled = disabled;
     const ico = icon("quote");
     ico.classList.add("quote-pill-icon");
-    const label = element(
-      "span",
-      "quote-pill-label",
-      list.length === 1 ? `已引用：${quoteDisplayLabel(list[0])}` : `已引用 ${list.length} 处内容`,
-    );
+    const label = element("span", "quote-pill-label", list.length === 1 ? `已引用：${quoteDisplayLabel(list[0])}` : `已引用 ${list.length} 处内容`);
     summaryBtn.append(ico, label);
     summaryBtn.onclick = () => onExpandFromCompact?.();
     container.replaceChildren(summaryBtn);

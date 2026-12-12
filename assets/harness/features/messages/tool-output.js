@@ -17,11 +17,7 @@ function renderGenericToolOutput(body, item) {
   const parts = toolResultParts(item);
   if (!parts.length) {
     body.append(
-      element(
-        "p",
-        "tool-result-empty muted",
-        ["inProgress", "running"].includes(item.status) ? "工具尚未返回结果。" : "此工具没有返回可展示的内容。",
-      ),
+      element("p", "tool-result-empty muted", ["inProgress", "running"].includes(item.status) ? "工具尚未返回结果。" : "此工具没有返回可展示的内容。"),
     );
     return;
   }
@@ -178,8 +174,7 @@ function bindHydrateLoadingState(deferredState, body, hydrateBtn, promise) {
       const restoreLabel = syncing ? "重试加载完整输出" : deferredState.hydrationActionLabel || "加载完整输出";
       hydrateBtn.textContent = restoreLabel;
       hydrateBtn.setAttribute?.("aria-label", restoreLabel);
-      const reason =
-        error instanceof Error && error.message ? error.message : typeof error === "string" && error.trim() ? error.trim() : "";
+      const reason = error instanceof Error && error.message ? error.message : typeof error === "string" && error.trim() ? error.trim() : "";
       const errorText = syncing ? sessionStoreSyncingMessage(error) : reason ? `加载完整输出失败：${reason}` : "加载完整输出失败，请重试。";
       if (!deferredState.errorEl) {
         deferredState.errorEl = element("p", "tool-result-empty muted tool-hydrate-error", errorText);
@@ -287,12 +282,7 @@ export function renderToolOutput(
     if (isCommand) {
       const title = element("div", "command-shell-title");
       const titleLabel = element("span", "", "Shell · 输出已截取");
-      const copy = button(
-        "",
-        "复制已显示的命令输出",
-        () => void copyText(`$ ${deferredState.cmd}\n${deferredState.previewText}`),
-        "command-shell-copy",
-      );
+      const copy = button("", "复制已显示的命令输出", () => void copyText(`$ ${deferredState.cmd}\n${deferredState.previewText}`), "command-shell-copy");
       copy.append(icon("copy"));
       title.append(titleLabel, copy);
       body.append(title);
@@ -359,10 +349,7 @@ export function renderToolOutput(
   }
 
   // Claude 与 Antigravity 网页搜索带原生结果正文，展开时按通用结果显示，不输出条目 JSON。
-  if (
-    ["mcpToolCall", "dynamicToolCall"].includes(item.type) ||
-    (item.type === "webSearch" && ["claude", "antigravity"].includes(item.source))
-  ) {
+  if (["mcpToolCall", "dynamicToolCall"].includes(item.type) || (item.type === "webSearch" && ["claude", "antigravity"].includes(item.source))) {
     removeExistingBody(existingBody);
     const body = element("div", "tool-body");
     renderGenericToolOutput(body, item);
@@ -440,8 +427,7 @@ export function renderToolOutput(
   if (item.type === "commandExecution") {
     const cmd = commandText(item);
     const cut = pipeline.backendTruncated === true || (finalBackground && item.backgroundOutputTruncated === true);
-    const bgSummary =
-      typeof item.backgroundSummary === "string" && item.backgroundSummary && item.backgroundSummary !== text ? item.backgroundSummary : "";
+    const bgSummary = typeof item.backgroundSummary === "string" && item.backgroundSummary && item.backgroundSummary !== text ? item.backgroundSummary : "";
     const state = existingBody?._toolOutputState;
     if (state?.type === "commandExecution" && state.cmd === cmd) {
       state.fullText = text;

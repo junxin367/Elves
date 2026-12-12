@@ -28,13 +28,7 @@ function stripSegmentedSizeClasses(existing = "") {
 }
 
 function getSegmentedItemValue(item) {
-  return (
-    item?.dataset?.segmentedValue ??
-    item?.dataset?.value ??
-    item?.getAttribute?.("data-segmented-value") ??
-    item?.getAttribute?.("data-value") ??
-    ""
-  );
+  return item?.dataset?.segmentedValue ?? item?.dataset?.value ?? item?.getAttribute?.("data-segmented-value") ?? item?.getAttribute?.("data-value") ?? "";
 }
 
 function createSegmentedNode(tag, className = "", text = undefined) {
@@ -77,10 +71,7 @@ export function setSegmentedValue(root, value, { syncPressed = false } = {}) {
 /**
  * 为已存在的分段容器补齐 .ui-segmented 轨道类、tablist 语义与左右方向键/Home/End 键盘导航。
  */
-export function applySegmented(
-  root,
-  { size = "md", ariaLabel = "", className = "", disabled = false, syncPressed = false, onSelect = null } = {},
-) {
+export function applySegmented(root, { size = "md", ariaLabel = "", className = "", disabled = false, syncPressed = false, onSelect = null } = {}) {
   if (!root) return null;
   const resolvedSize = normalizeSegmentedSize(size);
   const tokens = ["ui-segmented"];
@@ -165,11 +156,7 @@ export function createSegmented({
 
   for (const opt of options) {
     const optValue = String(opt?.value ?? "");
-    const item = createSegmentedNode(
-      "button",
-      joinSegmentedClasses("ui-segmented-item", [itemClassName, opt?.className || ""]),
-      opt?.label ?? optValue,
-    );
+    const item = createSegmentedNode("button", joinSegmentedClasses("ui-segmented-item", [itemClassName, opt?.className || ""]), opt?.label ?? optValue);
     item.type = "button";
     setSegmentedAttr(item, "role", "tab");
     if (opt?.id) item.id = opt.id;

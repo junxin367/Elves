@@ -82,17 +82,9 @@ export function openDeferredPopup({
   };
 
   const stillEligible = () => {
-    if (
-      epoch !== pendingPopupEpoch ||
-      !owns() ||
-      trigger.disabled ||
-      trigger.hidden ||
-      trigger.isConnected === false ||
-      trigger.closest?.("[hidden],[inert]")
-    )
+    if (epoch !== pendingPopupEpoch || !owns() || trigger.disabled || trigger.hidden || trigger.isConnected === false || trigger.closest?.("[hidden],[inert]"))
       return false;
-    const openDialog =
-      typeof document !== "undefined" && typeof document.querySelector === "function" ? document.querySelector("dialog[open]") : null;
+    const openDialog = typeof document !== "undefined" && typeof document.querySelector === "function" ? document.querySelector("dialog[open]") : null;
     if (openDialog && !trigger.closest?.("dialog[open]")) return false;
     if (!entry.openedFallback && activePopup) return false;
     return true;
@@ -291,8 +283,7 @@ export function openPopup(
   if (help && !trigger.popupHelpAfterTitle) node.append(help);
   const choices = selecting ? trigger.selectOptions : trigger.menuOptions;
   // role="treeitem" / "tab" 自带展开或面板控制语义，显式关闭 managesAria 的上下文菜单也不得覆盖正文或输入区原有 aria 属性。
-  const resolvedManagesAria =
-    managesAria ?? (trigger.popupManagesAria !== false && !["treeitem", "tab"].includes(trigger.getAttribute?.("role")));
+  const resolvedManagesAria = managesAria ?? (trigger.popupManagesAria !== false && !["treeitem", "tab"].includes(trigger.getAttribute?.("role")));
   const resolvedPreserveSelection = preserveSelection ?? trigger.popupPreserveSelection === true;
   // 用户要求全库统一焦点治理（UI-003 扩展）：带指针坐标 position 展开的右键/长按上下文菜单（侧栏行、文件树/变更、
   // 正文文件引用、右侧标签、待发队列、图片等）默认不回焦触发元素，避免按 Esc 或点选后凭空挂出焦点框；
@@ -396,10 +387,7 @@ export function openPopup(
       event.preventDefault();
       event.stopPropagation();
       document.activeElement.click();
-    } else if (
-      ["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key) &&
-      !(event.target === input && ["Home", "End"].includes(event.key))
-    ) {
+    } else if (["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key) && !(event.target === input && ["Home", "End"].includes(event.key))) {
       event.preventDefault();
       if (!options.length) return;
       const index = options.indexOf(document.activeElement);
@@ -1073,8 +1061,7 @@ function renderPopupSubmenu(popup, submenu, choices, { skipUnchanged = false } =
   }
   fitPopupSubmenu();
   submenu.list.scrollTop = scrollTop;
-  if (focused != null && !submenu.list.contains(document.activeElement))
-    submenu.list.querySelector("button:not(:disabled)")?.focus({ preventScroll: true });
+  if (focused != null && !submenu.list.contains(document.activeElement)) submenu.list.querySelector("button:not(:disabled)")?.focus({ preventScroll: true });
   if (submenu.focusWhenLoaded) {
     const first = submenu.list.querySelector("button:not(:disabled)");
     if (first) {
@@ -1115,9 +1102,7 @@ function fitPopupSubmenu() {
   let menuWidth;
   if (submenu.option.submenuAutoWidth) {
     const minWidth = Math.min(submenu.option.submenuWidth || 112, availableWidth);
-    const maxWidth = submenu.option.submenuMaxWidth
-      ? Math.min(Math.max(submenu.option.submenuMaxWidth, minWidth), availableWidth)
-      : availableWidth;
+    const maxWidth = submenu.option.submenuMaxWidth ? Math.min(Math.max(submenu.option.submenuMaxWidth, minWidth), availableWidth) : availableWidth;
     submenu.node.style.width = "max-content";
     submenu.node.style.minWidth = `${minWidth}px`;
     submenu.node.style.maxWidth = `${maxWidth}px`;

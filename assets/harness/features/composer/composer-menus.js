@@ -1,13 +1,7 @@
 // 输入区浮层协调：跨所有已挂载会话面板（主面板 + 侧边面板）统一收起菜单、适配视口与审批区，零全局 #id 查找。
 
 import { activePopup, fitPopup } from "../../ui/popup.js";
-import {
-  closeAllPaneMenus,
-  getAllRegisteredConversationPanes,
-  getMainPaneComposer,
-  getMainPaneRef,
-  refitAllPaneMenus,
-} from "../../core/pane-registry.js";
+import { closeAllPaneMenus, getAllRegisteredConversationPanes, getMainPaneComposer, getMainPaneRef, refitAllPaneMenus } from "../../core/pane-registry.js";
 import { fitClaudeUsageTip } from "./claude-usage.js";
 import { fitFloatingApprovalArea } from "./composer-rules.js";
 import { closeContextUsageTip, fitComposerMetrics, fitContextUsageTip } from "./metrics.js";

@@ -69,12 +69,7 @@ import {
   writeRemoteBackground,
 } from "./theme.js";
 import { pruneLiveThreadStores } from "../conversation/live-store.js";
-import {
-  formatSendShortcutLabels,
-  isMacShortcutPlatform,
-  normalizeSendShortcut,
-  normalizeSessionSendMode,
-} from "../composer/composer-rules.js";
+import { formatSendShortcutLabels, isMacShortcutPlatform, normalizeSendShortcut, normalizeSessionSendMode } from "../composer/composer-rules.js";
 import { rememberInstancePermissionCatalog } from "../composer/options-state.js";
 import { privateInputScope } from "../session/capabilities.js";
 import { renderSessionInstances } from "../session/instance-catalog.js";
@@ -180,16 +175,11 @@ function appearanceFontOptions(current = "") {
         return canvas.measureText(sample).width;
       };
       const widths = bases.map(measure);
-      fonts = fonts.filter(family =>
-        bases.some((base, index) => Math.abs(measure(`${JSON.stringify(family)},${base}`) - widths[index]) > 0.01),
-      );
+      fonts = fonts.filter(family => bases.some((base, index) => Math.abs(measure(`${JSON.stringify(family)},${base}`) - widths[index]) > 0.01));
     }
   } catch {}
   if (current && validFontFamily(current) && !fonts.includes(current)) fonts = [...fonts, current];
-  return [
-    { value: "", label: "系统" },
-    ...[...fonts].sort((left, right) => left.localeCompare(right)).map(family => ({ value: family, label: family })),
-  ];
+  return [{ value: "", label: "系统" }, ...[...fonts].sort((left, right) => left.localeCompare(right)).map(family => ({ value: family, label: family }))];
 }
 
 function installSettingsSelectWidths(host) {
@@ -212,11 +202,7 @@ function installSettingsSelectWidths(host) {
       const icons = [...control.children].filter(child => child.classList.contains("ui-icon"));
       const arrowWidth = icons.length ? size(getComputedStyle(icons.at(-1)).width) : 0;
       const gap = size(style.columnGap);
-      const frameWidth =
-        size(style.paddingInlineStart) +
-        size(style.paddingInlineEnd) +
-        size(style.borderInlineStartWidth) +
-        size(style.borderInlineEndWidth);
+      const frameWidth = size(style.paddingInlineStart) + size(style.paddingInlineEnd) + size(style.borderInlineStartWidth) + size(style.borderInlineEndWidth);
       const brandWidth = control.renderSelectValue && icons.length > 1 ? size(getComputedStyle(icons[0]).width) : size(font.fontSize);
       const signature = [textFont, arrowWidth, brandWidth, gap, frameWidth].join("|");
       const previous = cache.get(control);
@@ -258,9 +244,7 @@ function installSettingsSelectWidths(host) {
 function appearanceInputFeedback(input, host, message) {
   // 遵循 DESIGN.md 第 31.1 / 52 条：校验错误显示在字段附近且不得撑高行高或挤压相邻控件；
   // 已有副标题的行出错时原位替换副标题文案（恢复合法时还原），无副标题行在 .appearance-field-copy--compact 36px 槽内展示精炼错误。
-  const existingSub = [...(host?.children || [])].find(
-    child => child.tagName?.toLowerCase() === "small" && !child.classList?.contains("settings-input-error"),
-  );
+  const existingSub = [...(host?.children || [])].find(child => child.tagName?.toLowerCase() === "small" && !child.classList?.contains("settings-input-error"));
   if (existingSub) {
     const defaultText = existingSub.textContent || "";
     existingSub.setAttribute("aria-live", "polite");
@@ -341,10 +325,7 @@ function bindAppearanceNumberValue(input, min, max, getValue, onChange, unit, sh
   input.setAttribute("aria-description", `输入 ${min}～${max}${unit}，按 Enter 或离开输入框应用`);
   // clampToMax 开启时，大于最大值的整数视为有效输入，提交时按最大值写入。
   const valid = () =>
-    input.value.trim() !== "" &&
-    Number.isInteger(Number(input.value)) &&
-    Number(input.value) >= min &&
-    (clampToMax || Number(input.value) <= max);
+    input.value.trim() !== "" && Number.isInteger(Number(input.value)) && Number(input.value) >= min && (clampToMax || Number(input.value) <= max);
   const validate = invalid => {
     input.setAttribute("aria-invalid", String(invalid));
     showError(invalid);
@@ -517,8 +498,7 @@ function openAppearanceColorPicker(trigger, label, color, onChange) {
     if (!["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(event.key)) return;
     event.preventDefault();
     const step = event.shiftKey ? 0.1 : 0.01;
-    if (["ArrowLeft", "ArrowRight"].includes(event.key))
-      hsv.s = Math.max(0, Math.min(1, hsv.s + (event.key === "ArrowRight" ? step : -step)));
+    if (["ArrowLeft", "ArrowRight"].includes(event.key)) hsv.s = Math.max(0, Math.min(1, hsv.s + (event.key === "ArrowRight" ? step : -step)));
     else hsv.v = Math.max(0, Math.min(1, hsv.v + (event.key === "ArrowUp" ? step : -step)));
     commit();
   };
@@ -876,8 +856,7 @@ export function mountSettingsPage(screen, { onBack, onBeforeBack, fromLogin = fa
   const instructionsEntry = find("#appearance-instructions-entry");
   instructionsEntry.onclick = () =>
     guardSubpageLeave(() => {
-      if (showAppearancePage(find("#appearance-instructions-page"), "自定义指令", instructionsEntry))
-        void remoteSettings.show("instructions");
+      if (showAppearancePage(find("#appearance-instructions-page"), "自定义指令", instructionsEntry)) void remoteSettings.show("instructions");
     });
   for (const page of instanceSettingPages) {
     const entry = find(`#appearance-${page.id}-entry`);
@@ -1087,8 +1066,7 @@ export function mountSettingsPage(screen, { onBack, onBeforeBack, fromLogin = fa
           saveCompleted = true;
           const saved = await getAndroidNotificationSettings();
           if (!isCurrent()) return;
-          if (!saved?.supported)
-            throw Object.assign(new Error("当前 Android App 版本暂不支持通知设置，请更新 App。"), { code: "unsupported" });
+          if (!saved?.supported) throw Object.assign(new Error("当前 Android App 版本暂不支持通知设置，请更新 App。"), { code: "unsupported" });
           queuedChangedStatus = null;
           renderStatus(saved);
           if (key === "enabled" && enabled) {
@@ -1106,8 +1084,7 @@ export function mountSettingsPage(screen, { onBack, onBeforeBack, fromLogin = fa
           }
         } catch (error) {
           if (saveCompleted || error.sharedSaved) {
-            if (isCurrent())
-              status.textContent = `通知设置已保存，但无法确认当前状态；页面保留上次读取的设置。${notificationErrorMessage(error)}`;
+            if (isCurrent()) status.textContent = `通知设置已保存，但无法确认当前状态；页面保留上次读取的设置。${notificationErrorMessage(error)}`;
           } else {
             queuedChangedStatus = null;
             renderError(error, "save");
@@ -1212,12 +1189,7 @@ export function mountSettingsPage(screen, { onBack, onBeforeBack, fromLogin = fa
     ["light", "浅色"],
     ["dark", "深色"],
   ]) {
-    const control = button(
-      "",
-      `${label}模式`,
-      () => setAppearanceThemeMode(mode === "auto" ? "auto" : "manual", { theme: mode }),
-      "appearance-mode-option",
-    );
+    const control = button("", `${label}模式`, () => setAppearanceThemeMode(mode === "auto" ? "auto" : "manual", { theme: mode }), "appearance-mode-option");
     control.dataset.themeMode = mode;
     const preview = element("span", `appearance-mode-preview appearance-mode-${mode}`);
     preview.setAttribute("aria-hidden", "true");
@@ -1346,8 +1318,7 @@ export function mountSettingsPage(screen, { onBack, onBeforeBack, fromLogin = fa
         behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth",
       });
       const focusTarget =
-        sendShortcutControl.items.find(item => !item.disabled && item.tabIndex === 0) ||
-        sendShortcutControl.items.find(item => !item.disabled);
+        sendShortcutControl.items.find(item => !item.disabled && item.tabIndex === 0) || sendShortcutControl.items.find(item => !item.disabled);
       focusTarget?.focus?.({ preventScroll: true });
     });
   const liveThreadLimitInput = find("#appearance-live-thread-limit");
@@ -1475,10 +1446,7 @@ export function mountSettingsPage(screen, { onBack, onBeforeBack, fromLogin = fa
     contrastInput.setAttribute("aria-valuetext", label);
     contrastOutput.textContent = label;
     // 滑块填充按 0～100 的跨度归一化，两个端点恰好为 0% 和 100%。
-    contrastInput.style.setProperty(
-      "--range-fill",
-      `${((contrast - appearanceContrastMin) / (appearanceContrastMax - appearanceContrastMin)) * 100}%`,
-    );
+    contrastInput.style.setProperty("--range-fill", `${((contrast - appearanceContrastMin) / (appearanceContrastMax - appearanceContrastMin)) * 100}%`);
   };
   const sync = () => {
     syncThemePreviews();
@@ -1657,8 +1625,7 @@ export function mountSettingsPage(screen, { onBack, onBeforeBack, fromLogin = fa
   ]) {
     const entry = find(`#appearance-${id}-entry`);
     entry.onpointerenter = entry.onfocus = () => {
-      if (isOpen() && getConnected() && session && privateInputScope(session) === sharedSettingsState.scope)
-        void Promise.resolve(prepare()).catch(() => {});
+      if (isOpen() && getConnected() && session && privateInputScope(session) === sharedSettingsState.scope) void Promise.resolve(prepare()).catch(() => {});
     };
   }
   sync();
@@ -1834,9 +1801,10 @@ export function mountSettingsPage(screen, { onBack, onBeforeBack, fromLogin = fa
       if (operation !== remoteBackgroundOperation) return;
       setRemoteBackground({ dataUrl: "", name: "" });
       const shared = Object.fromEntries(
-        ["conversationWidth", "projectThreadLimit", "liveThreadCacheLimit", "sessionTypes", "sessionInstances", "sessionFilter"].map(
-          key => [key, appearance[key]],
-        ),
+        ["conversationWidth", "projectThreadLimit", "liveThreadCacheLimit", "sessionTypes", "sessionInstances", "sessionFilter"].map(key => [
+          key,
+          appearance[key],
+        ]),
       );
       clearPendingThemeOverrides();
       setAppearance({ ...defaultAppearance(appearance.theme), ...shared });
@@ -1863,8 +1831,7 @@ export function mountSettingsPage(screen, { onBack, onBeforeBack, fromLogin = fa
     activeNotificationPage?.setBusy(notificationOperations > 0);
     if (change.instance) {
       if (!find("#appearance-permissions-page").hidden) instancePermissions.refreshInstance(change.instanceId);
-      if (change.instructionsChanged !== false && !find("#appearance-instructions-page").hidden)
-        remoteSettings.refreshInstance(change.instanceId);
+      if (change.instructionsChanged !== false && !find("#appearance-instructions-page").hidden) remoteSettings.refreshInstance(change.instanceId);
     }
   });
   stopSelectSizing = installSettingsSelectWidths(screen);

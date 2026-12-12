@@ -133,11 +133,7 @@ export function stopCatalogRefresh() {
 export function validCachedSkill(skill) {
   if (typeof skill?.name !== "string" || typeof skill?.path !== "string") return false;
   if (skill.backend === "claude" || skill.backend === "antigravity") {
-    return (
-      skill.command === skill.name &&
-      /^[\p{L}\p{N}\p{M}_.:-]{1,256}$/u.test(skill.command) &&
-      skill.path === `${skill.backend}-skill:${skill.command}`
-    );
+    return skill.command === skill.name && /^[\p{L}\p{N}\p{M}_.:-]{1,256}$/u.test(skill.command) && skill.path === `${skill.backend}-skill:${skill.command}`;
   }
   return true;
 }
@@ -163,8 +159,7 @@ function resolveSkillScopeCwd(baseScope) {
     const id = baseScope.slice(7);
     const mainState = readMainSessionState();
     if (mainState.thread?.id === id && mainState.thread.cwd) return mainState.thread.cwd;
-    const paneCwd = getConversationPanesForThread(id).find(pane => pane?.state?.thread?.id === id && pane.state.thread.cwd)?.state.thread
-      .cwd;
+    const paneCwd = getConversationPanesForThread(id).find(pane => pane?.state?.thread?.id === id && pane.state.thread.cwd)?.state.thread.cwd;
     if (paneCwd) return paneCwd;
     return (
       [
@@ -200,12 +195,7 @@ export function skillCatalogFresh(scope) {
   const record = skillCatalogs.get(skillScopeKey(scope)),
     isolated = isolatedSkillBackend(scope);
   if (isolated) return record?.backend === isolated && record.epoch === globalSkillEpoch && catalogFresh(record);
-  return (
-    !globalSkillsInvalidated &&
-    (record?.epoch || "") === globalSkillEpoch &&
-    catalogFresh(record) &&
-    catalogFresh({ loadedAt: globalSkillsLoadedAt })
-  );
+  return !globalSkillsInvalidated && (record?.epoch || "") === globalSkillEpoch && catalogFresh(record) && catalogFresh({ loadedAt: globalSkillsLoadedAt });
 }
 export function skillCatalogUsable(scope) {
   const isolated = isolatedSkillBackend(scope);
@@ -243,10 +233,7 @@ export function skillCatalogPending(scope) {
   const key = skillScopeKey(scope);
   const contextKey = `context:${scope}`;
   if (skillCatalogRequests.has(key) || (contextKey !== key && skillCatalogRequests.has(contextKey))) return true;
-  if (
-    typeof skillCatalogHydrating !== "undefined" &&
-    (skillCatalogHydrating.has(key) || (contextKey !== key && skillCatalogHydrating.has(contextKey)))
-  )
+  if (typeof skillCatalogHydrating !== "undefined" && (skillCatalogHydrating.has(key) || (contextKey !== key && skillCatalogHydrating.has(contextKey))))
     return true;
   if (skillLoading?.scope) {
     return skillLoading.scope === scope || skillScopeKey(skillLoading.scope) === key;

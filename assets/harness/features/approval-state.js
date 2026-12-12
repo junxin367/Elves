@@ -209,9 +209,7 @@ export function mcpToolApprovalPresentation(params = {}) {
   if (["browser_auth", "browser_email_otp", "tool_suggestion"].includes(metadata.codex_approval_kind)) return null;
   const persist = metadata.persist === undefined ? [] : Array.isArray(metadata.persist) ? metadata.persist : [metadata.persist];
   const validPersist =
-    (metadata.persist === undefined ||
-      !Array.isArray(metadata.persist) ||
-      (metadata.persist.length >= 1 && metadata.persist.length <= 2)) &&
+    (metadata.persist === undefined || !Array.isArray(metadata.persist) || (metadata.persist.length >= 1 && metadata.persist.length <= 2)) &&
     persist.every(value => ["session", "always"].includes(value));
   const validToolCall =
     toolCall &&
@@ -300,9 +298,7 @@ export function updateBlockingApprovalControls(card, key, { onReload, threadId, 
     card.remoteLockedControls = null;
   }
   if (!replyState) return;
-  card.remoteLockedControls = new Map(
-    [...card.querySelectorAll("button,input,select,textarea")].map(control => [control, control.disabled]),
-  );
+  card.remoteLockedControls = new Map([...card.querySelectorAll("button,input,select,textarea")].map(control => [control, control.disabled]));
   for (const control of card.remoteLockedControls.keys()) {
     control.disabled = true;
     syncOptionDisabled(control, true);

@@ -147,12 +147,7 @@ export function renderQueuedEditRecoveryControls(root, threadId, editId, pane = 
         onClick: () => void copyText(draft),
       }),
     );
-  if (
-    result?.canResume &&
-    activeEdit?.editId === editId &&
-    queuedEditActions.has(activeReceipt?.action) &&
-    activeReceipt.payload.editId === editId
-  ) {
+  if (result?.canResume && activeEdit?.editId === editId && queuedEditActions.has(activeReceipt?.action) && activeReceipt.payload.editId === editId) {
     const resume = createButton({
       label: "继续编辑",
       accessibleLabel: "核对后继续本机保留的编辑，不会重发上次请求",
@@ -304,29 +299,13 @@ async function dismissQueuedMessageEdit(threadId, editId, pane = null) {
     } else updateComposer();
   };
   const targetOnline = backendConnected(activeThread() || threadId);
-  if (
-    !check?.result?.canDismiss ||
-    !targetOnline ||
-    threadReadOnly(threadId) ||
-    isBusy() ||
-    activeThreadId() !== threadId ||
-    activeThread()?.id !== threadId
-  )
+  if (!check?.result?.canDismiss || !targetOnline || threadReadOnly(threadId) || isBusy() || activeThreadId() !== threadId || activeThread()?.id !== threadId)
     return;
   const cur = activeReceipt();
-  if (
-    cur &&
-    (!queuedEditActions.has(cur.action) || cur.payload.editId !== editId || cur.payload.threadId !== threadId || cur.deviceId !== deviceId)
-  )
-    return;
+  if (cur && (!queuedEditActions.has(cur.action) || cur.payload.editId !== editId || cur.payload.threadId !== threadId || cur.deviceId !== deviceId)) return;
   // 精简确认文字，仍要求核对、备份，并明确不改动或重发队列消息。
   if (
-    !(await confirmAction(
-      "结束待确认编辑",
-      "先核对会话和队列、备份修改及附件。仅结束编辑并恢复编辑前草稿，不改动或重发队列消息。",
-      "已核对，结束编辑",
-      true,
-    ))
+    !(await confirmAction("结束待确认编辑", "先核对会话和队列、备份修改及附件。仅结束编辑并恢复编辑前草稿，不改动或重发队列消息。", "已核对，结束编辑", true))
   )
     return;
   const curAfter = activeReceipt();
@@ -334,10 +313,7 @@ async function dismissQueuedMessageEdit(threadId, editId, pane = null) {
   if (session?.device.id !== deviceId || activeThreadId() !== threadId || !onlineAfter || threadReadOnly(threadId) || isBusy()) return;
   if (
     curAfter &&
-    (!queuedEditActions.has(curAfter.action) ||
-      curAfter.payload.editId !== editId ||
-      curAfter.payload.threadId !== threadId ||
-      curAfter.deviceId !== deviceId)
+    (!queuedEditActions.has(curAfter.action) || curAfter.payload.editId !== editId || curAfter.payload.threadId !== threadId || curAfter.deviceId !== deviceId)
   )
     return;
   const readVersion = isSide ? (pane.state?.queueVersion ?? 0) : readMainSessionState().queueVersion;

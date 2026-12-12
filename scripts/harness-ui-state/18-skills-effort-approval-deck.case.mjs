@@ -152,10 +152,7 @@ test("Codex Skill 标签体验优化：真实路径校验、HTML/Markdown 粘贴
     rules.normalizeSkillFilePath("\\\\?\\C:\\Users\\demo\\.codex\\skills\\open-item\\SKILL.md"),
     "C:\\Users\\demo\\.codex\\skills\\open-item\\SKILL.md",
   );
-  assert.equal(
-    rules.normalizeSkillFilePath("//?/C:/Users/demo/.codex/skills/open-item/SKILL.md"),
-    "C:/Users/demo/.codex/skills/open-item/SKILL.md",
-  );
+  assert.equal(rules.normalizeSkillFilePath("//?/C:/Users/demo/.codex/skills/open-item/SKILL.md"), "C:/Users/demo/.codex/skills/open-item/SKILL.md");
   assert.equal(
     rules.normalizeSkillFilePath("\\\\?\\UNC\\wsl.localhost\\Ubuntu\\home\\u\\.codex\\skills\\a\\SKILL.md"),
     "\\\\wsl.localhost\\Ubuntu\\home\\u\\.codex\\skills\\a\\SKILL.md",
@@ -175,11 +172,7 @@ test("Codex Skill 标签体验优化：真实路径校验、HTML/Markdown 粘贴
   assert.equal(rules.isOpenableSkillPath("//wsl.localhost/Ubuntu/home/u/.codex/skills/foo/SKILL.md"), true);
   assert.equal(rules.isOpenableSkillPath("//wsl$/Ubuntu/home/u/.codex/skills/foo/SKILL.md"), true);
   assert.equal(rules.isOpenableSkillPath("/home/demo/.agents/skills/create-readme/SKILL.md"), true);
-  assert.equal(
-    rules.isOpenableSkillPath("C:\\Users\\victim\\.codex\\auth.json"),
-    false,
-    "非 SKILL.md 文件绝不得通过可打开 Skill 路径白名单",
-  );
+  assert.equal(rules.isOpenableSkillPath("C:\\Users\\victim\\.codex\\auth.json"), false, "非 SKILL.md 文件绝不得通过可打开 Skill 路径白名单");
   assert.equal(rules.isOpenableSkillPath("\\\\evil.host\\share\\skills\\foo\\SKILL.md"), false, "非 WSL 的普通网络 UNC 主机必须被拒绝");
   assert.equal(rules.isOpenableSkillPath("//evil.host/share/skills/foo/SKILL.md"), false, "非 WSL 的正斜杠 UNC 主机必须被拒绝");
   assert.equal(rules.isOpenableSkillPath("claude-skill:open-item"), false, "Claude 虚拟命令路径不得标为可打开文件");
@@ -208,11 +201,7 @@ test("Codex Skill 标签体验优化：真实路径校验、HTML/Markdown 粘贴
   ]);
   assert.equal(rules.parsePastedCodexSkills({ plain: "价格 [$100](https://example.com/SKILL.md)" }), null, "网络链接与金额写法不得误解析");
   assert.equal(rules.parsePastedCodexSkills({ plain: "文档 [$readme](C:/repo/README.md)" }), null, "非 SKILL.md 链接不得误解析为 Skill");
-  assert.equal(
-    rules.parsePastedCodexSkills({ plain: "远程 [$evil](file://evil.host/share/SKILL.md)" }),
-    null,
-    "非 localhost 的远程 file:// 必须拒绝",
-  );
+  assert.equal(rules.parsePastedCodexSkills({ plain: "远程 [$evil](file://evil.host/share/SKILL.md)" }), null, "非 localhost 的远程 file:// 必须拒绝");
 
   // 3) parsePastedCodexSkills HTML 解析（含首段仅 Skill 保留块级换行、伪造外部 HTML 拦截、非 SKILL.md 拦截与半选降级）
   const prevDOMParser = globalThis.DOMParser;
@@ -352,15 +341,11 @@ test("Codex Skill 标签体验优化：真实路径校验、HTML/Markdown 粘贴
     const htmlParsed = rules.parsePastedCodexSkills({ html: "<!--bubble-full-->data-skill-path" });
     assert.ok(htmlParsed);
     assert.equal(htmlParsed.text, "请先用  检查\n第二段");
-    assert.deepEqual(htmlParsed.skills, [
-      { name: "open-item", path: "/workspace/skills/open-item/SKILL.md", displayName: "Open Item", _offset: 4 },
-    ]);
+    assert.deepEqual(htmlParsed.skills, [{ name: "open-item", path: "/workspace/skills/open-item/SKILL.md", displayName: "Open Item", _offset: 4 }]);
     const skillOnlyPara = rules.parsePastedCodexSkills({ html: "<!--bubble-skill-only-para-->data-skill-path" });
     assert.ok(skillOnlyPara);
     assert.equal(skillOnlyPara.text, "\n第二段", "首段仅含 Skill 时必须保留段落间块级换行");
-    assert.deepEqual(skillOnlyPara.skills, [
-      { name: "open-item", path: "/workspace/skills/open-item/SKILL.md", displayName: "Open Item", _offset: 0 },
-    ]);
+    assert.deepEqual(skillOnlyPara.skills, [{ name: "open-item", path: "/workspace/skills/open-item/SKILL.md", displayName: "Open Item", _offset: 0 }]);
     assert.equal(
       rules.parsePastedCodexSkills({ html: "<!--bubble-partial-->data-skill-path" }),
       null,
@@ -379,9 +364,7 @@ test("Codex Skill 标签体验优化：真实路径校验、HTML/Markdown 粘贴
     const markedList = rules.parsePastedCodexSkills({ html: "<!--marked-list-breaks-->data-skill-path" });
     assert.ok(markedList);
     assert.equal(markedList.text, " item1\nitem2", "marked 块间格式化换行不得与 pendingBlockBreak 重复叠加造成首尾空行或双换行");
-    assert.deepEqual(markedList.skills, [
-      { name: "open-item", path: "/workspace/skills/open-item/SKILL.md", displayName: "Open Item", _offset: 0 },
-    ]);
+    assert.deepEqual(markedList.skills, [{ name: "open-item", path: "/workspace/skills/open-item/SKILL.md", displayName: "Open Item", _offset: 0 }]);
   } finally {
     if (prevDOMParser === undefined) delete globalThis.DOMParser;
     else globalThis.DOMParser = prevDOMParser;
@@ -436,11 +419,10 @@ test("Codex Skill 标签体验优化：真实路径校验、HTML/Markdown 粘贴
     selectionEnd: turkishPrompt.length,
   });
   assert.equal(turkishQuery?.start, 2);
-  const turkishEsc = rules.evaluateSlashSuppression(
-    { reason: "escaped", start: 2, queryRaw: "open", tailLen: 0, scope: "s1" },
-    turkishQuery,
-    { promptText: turkishPrompt, scope: "s1" },
-  );
+  const turkishEsc = rules.evaluateSlashSuppression({ reason: "escaped", start: 2, queryRaw: "open", tailLen: 0, scope: "s1" }, turkishQuery, {
+    promptText: turkishPrompt,
+    scope: "s1",
+  });
   assert.equal(turkishEsc.blocked, true, "含 İ 的原文按 Esc 后不得因 toLowerCase 变长导致起点漂移复弹");
   const innerTurkish = "/İopen";
   const innerTurkishQuery = rules.readSlashQuery({
@@ -448,17 +430,15 @@ test("Codex Skill 标签体验优化：真实路径校验、HTML/Markdown 粘贴
     selectionStart: innerTurkish.length,
     selectionEnd: innerTurkish.length,
   });
-  const innerEsc1 = rules.evaluateSlashSuppression(
-    { reason: "escaped", start: 0, queryRaw: "İopen", rawLen: 6, tailLen: 0, scope: "s1" },
-    innerTurkishQuery,
-    { promptText: innerTurkish, scope: "s1" },
-  );
+  const innerEsc1 = rules.evaluateSlashSuppression({ reason: "escaped", start: 0, queryRaw: "İopen", rawLen: 6, tailLen: 0, scope: "s1" }, innerTurkishQuery, {
+    promptText: innerTurkish,
+    scope: "s1",
+  });
   assert.equal(innerEsc1.blocked, true, "查询词内部含 İ（/İopen）按 Esc 后必须保持抑制");
-  const innerEsc2 = rules.evaluateSlashSuppression(
-    innerEsc1.nextSuppressed,
-    rules.readSlashQuery({ value: "hi /İopen", selectionStart: 9, selectionEnd: 9 }),
-    { promptText: "hi /İopen", scope: "s1" },
-  );
+  const innerEsc2 = rules.evaluateSlashSuppression(innerEsc1.nextSuppressed, rules.readSlashQuery({ value: "hi /İopen", selectionStart: 9, selectionEnd: 9 }), {
+    promptText: "hi /İopen",
+    scope: "s1",
+  });
   assert.equal(innerEsc2.blocked, true, "查询词内部含 İ 前文插字后须按原串长度精确重定位保持抑制");
   const innerEsc3 = rules.evaluateSlashSuppression(
     innerEsc2.nextSuppressed,
@@ -488,11 +468,7 @@ test("Codex Skill 标签体验优化：真实路径校验、HTML/Markdown 粘贴
     "C:/skills/demo/SKILL.md",
     "decodeLocalSkillUri 必须剥离 file://localhost/ 主机名并归一化 Windows 盘符路径",
   );
-  assert.equal(
-    resolveMessageSkillPath("file://evil.example/share/demo/SKILL.md"),
-    null,
-    "必须拒绝非 localhost/wsl 的远程 file:// 共享主机",
-  );
+  assert.equal(resolveMessageSkillPath("file://evil.example/share/demo/SKILL.md"), null, "必须拒绝非 localhost/wsl 的远程 file:// 共享主机");
 
   // local-files.js openSkillFile 行为：绕过 Markdown URL 解码、归一化 \\?\ 并严格校验 SKILL.md 与归属
   await withHarnessMocks(
@@ -522,11 +498,7 @@ test("Codex Skill 标签体验优化：真实路径校验、HTML/Markdown 粘贴
       });
       actions.openSkillFile("\\\\?\\C:\\100%20skills\\demo\\SKILL.md");
       actions.openSkillFile("C:\\100%20skills\\demo\\auth.json");
-      assert.deepEqual(
-        openedPaths,
-        ["C:\\100%20skills\\demo\\SKILL.md"],
-        "openSkillFile 应直接保留字面 %20、剥离 \\\\?\\ 并拒绝非 SKILL.md 路径",
-      );
+      assert.deepEqual(openedPaths, ["C:\\100%20skills\\demo\\SKILL.md"], "openSkillFile 应直接保留字面 %20、剥离 \\\\?\\ 并拒绝非 SKILL.md 路径");
       currentThread = { id: "t-other", cwd: "E:\\other" };
       actions.openSkillFile("C:\\skills\\demo\\SKILL.md");
       assert.equal(openedPaths.length, 1, "切会话后旧归属 openSkillFile 不得越权打开");
@@ -644,29 +616,15 @@ test("Codex Skill 标签体验优化：真实路径校验、HTML/Markdown 粘贴
     true,
     "系统暗色静态兜底须包含 --skill-text",
   );
-  assert.equal(
-    sheet.hasDeclaration(":root[data-theme=dark]", "--skill-text", "#75b7ef", { media: null }),
-    true,
-    "手动暗色静态兜底须包含 --skill-text",
-  );
+  assert.equal(sheet.hasDeclaration(":root[data-theme=dark]", "--skill-text", "#75b7ef", { media: null }), true, "手动暗色静态兜底须包含 --skill-text");
   const skillColorRe = /^var\(--skill-mention-text,\s*var\(--skill-text,\s*var\(--skill\)\)\)$/;
   for (const sel of [".inline-skill", ".inline-goal", ".inline-scheduled"]) {
     assert.equal(sheet.hasDeclaration(sel, "color", skillColorRe), true);
   }
-  assert.equal(
-    sheet.hasDeclaration(".inline-skill", "margin-right", "0"),
-    true,
-    ".inline-skill 应去掉固定 0.3em 假间距改由真实尾空格承担间距",
-  );
-  assert.equal(
-    sheet.hasDeclaration(".prompt-editor:not([aria-disabled=true]) .inline-skill[data-skill-openable=true]", "cursor", "pointer"),
-    true,
-  );
+  assert.equal(sheet.hasDeclaration(".inline-skill", "margin-right", "0"), true, ".inline-skill 应去掉固定 0.3em 假间距改由真实尾空格承担间距");
+  assert.equal(sheet.hasDeclaration(".prompt-editor:not([aria-disabled=true]) .inline-skill[data-skill-openable=true]", "cursor", "pointer"), true);
   assert.equal(sheet.hasDeclaration(".message-skill[data-skill-interactive=true]", "cursor", "pointer"), true);
-  assert.equal(
-    sheet.hasDeclaration(".prompt-editor[aria-disabled=true] .inline-skill[data-skill-openable=true]", "cursor", "not-allowed"),
-    true,
-  );
+  assert.equal(sheet.hasDeclaration(".prompt-editor[aria-disabled=true] .inline-skill[data-skill-openable=true]", "cursor", "not-allowed"), true);
   for (const sel of [
     ".prompt-editor:not([aria-disabled=true]) .inline-skill[data-skill-openable=true]:hover > .inline-skill-name",
     ".message-skill[data-skill-interactive=true]:hover > .inline-skill-name",
@@ -740,23 +698,14 @@ test("Codex Skill 标签体验优化：真实路径校验、HTML/Markdown 粘贴
       accent: "#a855f7",
       contrast: 60,
     });
-    assert.equal(
-      chatgptDark["skill-mention-text"],
-      chatgptDark["skill-text"],
-      "ChatGPT 中性黑白主题下 --skill-mention-text 须回退经典蓝而非黑白文字",
-    );
-    assert.notEqual(
-      purpleDark["skill-mention-text"],
-      purpleDark["skill-text"],
-      "自定义彩色主题下 --skill-mention-text 须跟随主题 accent 而非固定蓝",
-    );
+    assert.equal(chatgptDark["skill-mention-text"], chatgptDark["skill-text"], "ChatGPT 中性黑白主题下 --skill-mention-text 须回退经典蓝而非黑白文字");
+    assert.notEqual(purpleDark["skill-mention-text"], purpleDark["skill-text"], "自定义彩色主题下 --skill-mention-text 须跟随主题 accent 而非固定蓝");
   });
 });
 
 test("UI-004: 思考深度单一真源与同模型跨入口文案一致性（含定时任务新建/编辑/卡片、会话输入区、子智能体与模型切换行）", async () => {
   const labelsMod = await import("../../assets/harness/display-labels.js");
-  const { REASONING_EFFORT_FIELD_LABEL, REASONING_EFFORT_ORDER, effortLabels, formatReasoningEffortLabel, buildReasoningEffortOptions } =
-    labelsMod;
+  const { REASONING_EFFORT_FIELD_LABEL, REASONING_EFFORT_ORDER, effortLabels, formatReasoningEffortLabel, buildReasoningEffortOptions } = labelsMod;
 
   assert.equal(REASONING_EFFORT_FIELD_LABEL, "思考深度");
   assert.deepEqual(REASONING_EFFORT_ORDER, ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]);
@@ -1024,9 +973,7 @@ test("UI-004: 思考深度单一真源与同模型跨入口文案一致性（含
 });
 
 test("UI-004 审查排漏回归：定时任务新建无幽灵态、编辑保真无跨任务污染与不可用历史档位拦截、提示词优化 Ultra 防御与审批卡中文化", async () => {
-  const { canonicalizeReasoningEffortValue, formatReasoningEffortLabel, buildReasoningEffortOptions } = await import(
-    "../../assets/harness/display-labels.js"
-  );
+  const { canonicalizeReasoningEffortValue, formatReasoningEffortLabel, buildReasoningEffortOptions } = await import("../../assets/harness/display-labels.js");
 
   // 1) display-labels.js 边界入参健壮性（P2-2）
   assert.equal(formatReasoningEffortLabel("high", null), "高", "显式传 null options 不得抛 TypeError");
@@ -1459,9 +1406,7 @@ test("Codex Skill 标签第 3 轮审查排漏回归：单气泡纯文字选区�
         const match = node => {
           if (!node || node.nodeType !== 1) return false;
           if (sel === ".inline-skill-name") return node.classList.contains("inline-skill-name");
-          return (
-            (node.classList.contains("inline-skill") || node.classList.contains("message-skill")) && node.hasAttribute("data-skill-path")
-          );
+          return (node.classList.contains("inline-skill") || node.classList.contains("message-skill")) && node.hasAttribute("data-skill-path");
         };
         const walk = list => {
           for (const c of list || []) {
@@ -1513,10 +1458,7 @@ test("Codex Skill 标签第 3 轮审查排漏回归：单气泡纯文字选区�
     toString: () => "Open Item",
   };
   const fullInnerRich = serializeRichSkillSelection(fullInnerRange);
-  assert.ok(
-    fullInnerRich?.html?.includes('data-skill-name="open-item"'),
-    "单气泡内纯文字全选应通过 commonAncestorContainer 还原富文本 Skill",
-  );
+  assert.ok(fullInnerRich?.html?.includes('data-skill-name="open-item"'), "单气泡内纯文字全选应通过 commonAncestorContainer 还原富文本 Skill");
   assert.equal(fullInnerRich?.plain, "Open Item");
 
   const partialInnerRange = {
@@ -1552,11 +1494,7 @@ test("Codex Skill 标签第 3 轮审查排漏回归：单气泡纯文字选区�
     cloneContents: () => mkEl("DIV", {}, [mkText("hello "), grazedEmptyShell]),
     toString: () => "hello ",
   };
-  assert.equal(
-    serializeRichSkillSelection(grazedRange),
-    null,
-    "跨节点拖选仅擦到 .message-skill 图标 0 字符空壳时必须返回 null，不得伪造整枚 Skill",
-  );
+  assert.equal(serializeRichSkillSelection(grazedRange), null, "跨节点拖选仅擦到 .message-skill 图标 0 字符空壳时必须返回 null，不得伪造整枚 Skill");
 
   const prevDOMParser = globalThis.DOMParser;
   try {
@@ -1615,11 +1553,7 @@ test("Codex Skill 标签第 3 轮审查排漏回归：单气泡纯文字选区�
   }
 
   // 4) R3 P2-4：POSIX_ABS_PATH_RE 必须拒绝 `/\evil.host/...` 混用反斜杠路径
-  assert.equal(
-    rules.isOpenableSkillPath("/\\evil.host/share/SKILL.md"),
-    false,
-    "混用分隔符 `/\\evil.host/...` 不得借 POSIX 规则绕过 UNC 白名单",
-  );
+  assert.equal(rules.isOpenableSkillPath("/\\evil.host/share/SKILL.md"), false, "混用分隔符 `/\\evil.host/...` 不得借 POSIX 规则绕过 UNC 白名单");
   assert.equal(rules.isOpenableSkillPath("/home/u/.codex/skills/review/SKILL.md"), true);
 
   // 5) R3 P2-5：matchCaseInsensitivePrefixLength 按 Unicode 完整码点步进，非 BMP 大小写字母（如 Deseret `/𐐀open`）按 Esc 不得立即失效复弹
@@ -1728,11 +1662,7 @@ test("Codex Skill 标签第 3 轮审查排漏回归：单气泡纯文字选区�
       assert.equal(schema.nodes.skillMention.spec.atom, true, "内联原子节点必须配置 atom:true");
       assert.equal(schema.nodes.skillMention.spec.selectable, false, "内联原子节点必须配置 selectable:false");
       assert.equal(schema.nodes.skillMention.spec.draggable, false, "内联原子节点必须配置 draggable:false");
-      assert.equal(
-        typeof promptEditorMod.resolvePromptSelectionRange,
-        "function",
-        "prompt-editor.js 必须导出统一的 resolvePromptSelectionRange",
-      );
+      assert.equal(typeof promptEditorMod.resolvePromptSelectionRange, "function", "prompt-editor.js 必须导出统一的 resolvePromptSelectionRange");
       assert.equal(typeof pmApi.serializePmRangeForClipboard, "function", "prosemirror-prompt.js 必须导出 AST Slice 剪贴板序列化");
 
       // invariantsPlugin：通过真实 mountProseMirrorPrompt 挂载插件栈；强行插入第 2 枚目标标签、重复 Skill 及第 17 枚 Skill，应被单次 appendTransaction 自动约束合法
@@ -1771,11 +1701,7 @@ test("Codex Skill 标签第 3 轮审查排漏回归：单气泡纯文字选区�
         null,
       );
       const sanitizedSlice = nonCodexMounted.view.props.transformPasted(dirtyDoc.slice(1, dirtyDoc.content.size - 1));
-      assert.equal(
-        pmApi.serializePmSliceText(sanitizedSlice),
-        "测试Open Item",
-        "sanitizePastedSlice 必须剥离 goalBadge 并将非 Codex skillMention 转为纯文本",
-      );
+      assert.equal(pmApi.serializePmSliceText(sanitizedSlice), "测试Open Item", "sanitizePastedSlice 必须剥离 goalBadge 并将非 Codex skillMention 转为纯文本");
       pmApi.destroyProseMirrorPrompt(codexPromptHost);
       pmApi.destroyProseMirrorPrompt(nonCodexHost);
 
@@ -1790,9 +1716,7 @@ test("Codex Skill 标签第 3 轮审查排漏回归：单气泡纯文字选区�
       assert.equal(invExtracted.skills.length, 16, "invariantsPlugin 必须强制 16 项 Skill 上限与规范路径去重");
 
       // AST 剪贴板纯文本序列化：返回无 $ 前缀的展示名（对齐 Codex App leafText）；P2-1 多行纯文本切片输出单换行
-      const clipDoc = pmApi.buildDocFromParts("请用  检查", [
-        { name: "open-item", path: "/skills/open-item/SKILL.md", displayName: "Open Item", _offset: 3 },
-      ]);
+      const clipDoc = pmApi.buildDocFromParts("请用  检查", [{ name: "open-item", path: "/skills/open-item/SKILL.md", displayName: "Open Item", _offset: 3 }]);
       const clipText = pmApi.serializePmSliceText(clipDoc.slice(1, clipDoc.content.size - 1));
       assert.equal(clipText, "请用 Open Item 检查", "clipboardTextSerializer 应以 leafText 输出人类可读显示名且无 $ 前缀");
       assert.equal(pmApi.docToPlainText(clipDoc), "请用  检查", "docToPlainText 应剥离原子节点仅保留正文");
@@ -1837,11 +1761,7 @@ test("Codex Skill 标签第 3 轮审查排漏回归：单气泡纯文字选区�
         ...unresolvedDraft,
         skills: unresolvedDraft.skills.map(s => ({ ...s })),
       });
-      assert.equal(
-        draftsMod.matchingDraft(unresolvedDraft, sentPayload),
-        true,
-        "含失效 Skill 的草稿发送成功后 matchingDraft 必须返回 true 以清空输入框与草稿",
-      );
+      assert.equal(draftsMod.matchingDraft(unresolvedDraft, sentPayload), true, "含失效 Skill 的草稿发送成功后 matchingDraft 必须返回 true 以清空输入框与草稿");
       const editedAfterSend = {
         ...unresolvedDraft,
         skills: [
@@ -1852,22 +1772,10 @@ test("Codex Skill 标签第 3 轮审查排漏回归：单气泡纯文字选区�
       assert.equal(draftsMod.matchingDraft(editedAfterSend, sentPayload), false, "发送后若用户新增/改动失效 Skill 不得误清草稿");
 
       // P2-2 回归：skill-path.js 对 file: URI %2e%2e 穿越、%00 NUL 字节、POSIX 路径中混入反斜杠及根路径 /SKILL.md 均严格拦截
-      assert.equal(
-        skillPathMod.decodeLocalSkillUri("file:///home/user/%2e%2e/etc/SKILL.md"),
-        "",
-        "file: URI 中的 %2e%2e 不得被 new URL 静默折叠绕过",
-      );
-      assert.equal(
-        skillPathMod.resolveMessageSkillPath("file:///home/user/%00/SKILL.md", { decodeUri: true }),
-        null,
-        "解码后含 NUL 控制字节必须拒绝",
-      );
+      assert.equal(skillPathMod.decodeLocalSkillUri("file:///home/user/%2e%2e/etc/SKILL.md"), "", "file: URI 中的 %2e%2e 不得被 new URL 静默折叠绕过");
+      assert.equal(skillPathMod.resolveMessageSkillPath("file:///home/user/%00/SKILL.md", { decodeUri: true }), null, "解码后含 NUL 控制字节必须拒绝");
       assert.equal(skillPathMod.isOpenableSkillPath("/home/user\\foo/SKILL.md"), false, "POSIX 绝对路径中间混入反斜杠必须拒绝");
-      assert.equal(
-        skillPathMod.isOpenableSkillPath("/SKILL.md"),
-        false,
-        "无技能目录名的根路径 /SKILL.md 必须拒绝，与 resolveMessageSkillPath 保持一致",
-      );
+      assert.equal(skillPathMod.isOpenableSkillPath("/SKILL.md"), false, "无技能目录名的根路径 /SKILL.md 必须拒绝，与 resolveMessageSkillPath 保持一致");
       // 行为验证：Windows 不同大小写与斜杠风格在单源 canonicalSkillPathKey 下归一化为同一键，供 user-content.js 去重复用
       assert.equal(
         skillPathMod.canonicalSkillPathKey("\\\\?\\C:\\Skills\\Demo\\SKILL.md"),
@@ -1941,10 +1849,7 @@ test("UI-005: 文件右键菜单按文件格式、入口与平台动态隐藏不
       // 2. HTML、有效位图、安全 SVG 全端展示浏览器打开；PDF 仅非 Android 展示
       for (const path of ["docs/index.html", "assets/logo.png", "assets/icon.svg"]) {
         assert.ok(values(build({ path, android: false })).includes("openBrowser"), `${path} desktop`);
-        assert.ok(
-          values(build({ path, android: true, showIndependentWindow: false, opening: null })).includes("openBrowser"),
-          `${path} android`,
-        );
+        assert.ok(values(build({ path, android: true, showIndependentWindow: false, opening: null })).includes("openBrowser"), `${path} android`);
       }
       assert.ok(values(build({ path: "docs/spec.pdf", android: false })).includes("openBrowser"), "PDF 桌面端显示浏览器打开");
       assert.ok(
@@ -1993,11 +1898,7 @@ test("UI-005: 文件右键菜单按文件格式、入口与平台动态隐藏不
       // 4. Office/ZIP/音视频：文件页可预览、隐藏浏览器打开；变更页隐藏打开文件与独立窗口（Git diff 仅返回 binary）
       for (const path of ["report.xlsx", "spec.docx", "deck.pptx", "bundle.zip", "demo.mp4", "voice.mp3"]) {
         const fileItems = build({ path, kind: "file" });
-        assert.deepEqual(
-          values(fileItems),
-          ["openFile", "openPreviewWindow", "revealFile", "openIn", "copyPath", "copyRelativePath"],
-          `${path} 文件页`,
-        );
+        assert.deepEqual(values(fileItems), ["openFile", "openPreviewWindow", "revealFile", "openIn", "copyPath", "copyRelativePath"], `${path} 文件页`);
         const changeItems = build({ path, kind: "change" });
         assert.deepEqual(values(changeItems), ["revealFile", "openIn", "copyPath", "copyRelativePath"], `${path} 变更页桌面端`);
         const remoteChange = build({ path, kind: "change", showIndependentWindow: false, opening: null });
@@ -3381,10 +3282,7 @@ test("问答与审核重构：文档流停靠、问答展开/收起均叠在排�
     qaCard.remoteRequestSignature = "qa-sig-1";
     const asyncForm = makeMockNode("form", "async-question-form");
     const header = makeMockNode("div", "question-card-header");
-    header.append(
-      makeMockNode("strong", "question-card-title", "Codex 需要你回答"),
-      makeMockNode("span", "question-count-pill", "共 2 题"),
-    );
+    header.append(makeMockNode("strong", "question-card-title", "Codex 需要你回答"), makeMockNode("span", "question-count-pill", "共 2 题"));
     const f1 = makeMockNode("div", "question-field");
     f1.append(makeMockNode("span", "question-field-title", "第一题：是否满意两行紧凑输入框？"));
     const f2 = makeMockNode("div", "question-field");
@@ -3442,11 +3340,7 @@ test("问答与审核重构：文档流停靠、问答展开/收起均叠在排�
     qaCard._jumpToQuestionIndex(1);
     qaCard.remoteRequestSignature = "qa-sig-1-submitting";
     submitBtn.textContent = "提交中…";
-    deckModule.applyCompactApprovalDeck(
-      root,
-      [qaCard],
-      [{ id: "q1", method: "item/tool/requestUserInput", params: { submissionState: "pending" } }],
-    );
+    deckModule.applyCompactApprovalDeck(root, [qaCard], [{ id: "q1", method: "item/tool/requestUserInput", params: { submissionState: "pending" } }]);
     assert.equal(f2.hidden, false, "提交确认期间 signature 变化不得把步骤重置回第 1 题");
     assert.equal(submitBtn.hidden, false, "提交中必须保留原提交按钮可见");
     assert.equal(qaActions.querySelector(".approval-step-next-btn"), null);
@@ -3593,11 +3487,7 @@ test("问答与审核重构：文档流停靠、问答展开/收起均叠在排�
     const prevCaretRect = caret2.getBoundingClientRect;
     caret2.getBoundingClientRect = () => ({ left: 0, right: 0, top: 0, bottom: 0, width: 0, height: 0 });
     globalThis.window.dispatch("resize");
-    assert.equal(
-      mockBody.querySelectorAll(".approval-split-menu").length,
-      0,
-      "触发器跨断点/切页隐藏（0x0）后 resize 须立即关闭 PC 拆分菜单",
-    );
+    assert.equal(mockBody.querySelectorAll(".approval-split-menu").length, 0, "触发器跨断点/切页隐藏（0x0）后 resize 须立即关闭 PC 拆分菜单");
     caret2.getBoundingClientRect = prevCaretRect;
 
     // 卡片内部滚动使触发器滚出 .approval-card 底部裁切区时自动关闭菜单
@@ -3637,11 +3527,7 @@ test("问答与审核重构：文档流停靠、问答展开/收起均叠在排�
     const prevMobileRect = mobileMore2.getBoundingClientRect;
     mobileMore2.getBoundingClientRect = () => ({ left: 0, right: 0, top: 0, bottom: 0, width: 0, height: 0 });
     globalThis.window.dispatch("resize");
-    assert.equal(
-      mockBody.querySelectorAll(".approval-mobile-sheet-backdrop").length,
-      0,
-      "触发器拉宽隐藏（0x0）后 resize 须立即关闭手机底部操作表",
-    );
+    assert.equal(mockBody.querySelectorAll(".approval-mobile-sheet-backdrop").length, 0, "触发器拉宽隐藏（0x0）后 resize 须立即关闭手机底部操作表");
     mobileMore2.getBoundingClientRect = prevMobileRect;
 
     // closeAllApprovalDeckOverlays + restoreAllComposerFocusApprovalDecks（主导航切离会话页时统一关闭浮层并复位 composer-focus）
@@ -3998,10 +3884,7 @@ test("问答与审核重构：多题问答点击当前题选项后从最后一�
         { id: "q-async", method: "remote/requestUserInputAsync", params: {} },
       ],
     );
-    assert.ok(
-      leadCard.querySelector(".approval-deck-lead-row")?.querySelector(".approval-deck-controls"),
-      "含业务导语的多题问答控件须挂载在导语行右侧",
-    );
+    assert.ok(leadCard.querySelector(".approval-deck-lead-row")?.querySelector(".approval-deck-controls"), "含业务导语的多题问答控件须挂载在导语行右侧");
     // 真实 createQuestionOptionRow 集成触发：点击后切请求应取消计时
     l1Opt.click();
     assert.equal(timers.size, 1, "真实 createQuestionOptionRow 按钮点击应启动 3 秒自动跳题");
@@ -4012,9 +3895,7 @@ test("问答与审核重构：多题问答点击当前题选项后从最后一�
     assert.equal(timers.size, 0, "切换至另一待处理请求必须取消前一项的自动跳题计时");
 
     // 切回 leadCard：祖先 hidden/inert（模拟主导航切页未主动调用取消的兜底）与 document.hidden 均阻断跳题
-    const prevReqBtn = asyncCard
-      .querySelectorAll("button.approval-deck-icon-btn")
-      .find(b => b.getAttribute("aria-label") === "上一项待处理");
+    const prevReqBtn = asyncCard.querySelectorAll("button.approval-deck-icon-btn").find(b => b.getAttribute("aria-label") === "上一项待处理");
     assert.ok(prevReqBtn);
     prevReqBtn.click();
     l1Picked = false;
@@ -4152,9 +4033,7 @@ test("方案 2：无协议头公网域名不误判为本地路径，且支持正
       sanitize: html => html,
     }),
   });
-  const domainHtml = fixture.markdown(
-    "`antigravity.google/docs/changelog.md` 与 github.com/a/b/README.md 以及 [变更](antigravity.google/docs/changelog.md)",
-  );
+  const domainHtml = fixture.markdown("`antigravity.google/docs/changelog.md` 与 github.com/a/b/README.md 以及 [变更](antigravity.google/docs/changelog.md)");
   assert.doesNotMatch(domainHtml, /data-local-file-path|data-pending-file-path|local-file-reference/);
   assert.match(domainHtml, /<code>antigravity\.google\/docs\/changelog\.md<\/code>/);
   assert.match(domainHtml, /github\.com\/a\/b\/README\.md/);
@@ -4163,11 +4042,10 @@ test("方案 2：无协议头公网域名不误判为本地路径，且支持正
     ["src/exists.ts", true],
     ["src/missing.ts", false],
   ]);
-  const verifiedHtml = fixture.markdown(
-    "`src/exists.ts:9` `src/missing.ts` `src/pending.ts#L5` path/to/pending.md [显式](src/explicit.ts)",
-    [],
-    { verifyImplicitFileRefs: true, resolveImplicitFileRef: path => verdicts.get(path) ?? null },
-  );
+  const verifiedHtml = fixture.markdown("`src/exists.ts:9` `src/missing.ts` `src/pending.ts#L5` path/to/pending.md [显式](src/explicit.ts)", [], {
+    verifyImplicitFileRefs: true,
+    resolveImplicitFileRef: path => verdicts.get(path) ?? null,
+  });
   assert.match(
     verifiedHtml,
     /class="local-file-reference message-file-reference message-file-reference--implicit message-file-reference--code"[^>]*data-local-file-path="src\/exists\.ts" data-local-file-line="9"[^>]*><span class="message-file-label">src\/exists\.ts:9<\/span>/,
@@ -4178,15 +4056,8 @@ test("方案 2：无协议头公网域名不误判为本地路径，且支持正
     verifiedHtml,
     /<code class="pending-file-reference" data-pending-file-path="src\/pending\.ts" data-pending-file-line="5">src\/pending\.ts#L5<\/code>/,
   );
-  assert.match(
-    verifiedHtml,
-    /<span class="pending-file-reference" data-pending-file-path="path\/to\/pending\.md">path\/to\/pending\.md<\/span>/,
-  );
-  assert.match(
-    verifiedHtml,
-    /data-local-file-path="src\/explicit\.ts"[^>]*><span class="message-file-label">显式<\/span>/,
-    "显式 Markdown 本地链接仍直接渲染",
-  );
+  assert.match(verifiedHtml, /<span class="pending-file-reference" data-pending-file-path="path\/to\/pending\.md">path\/to\/pending\.md<\/span>/);
+  assert.match(verifiedHtml, /data-local-file-path="src\/explicit\.ts"[^>]*><span class="message-file-label">显式<\/span>/, "显式 Markdown 本地链接仍直接渲染");
   // 纯文本行号范围 #L12-L20 完整纳入单个候选节点，不被拆碎成 #L12 + -L20
   const rangeHtml = fixture.markdown("查看 src/app.ts#L12-L20 详情", [], {
     verifyImplicitFileRefs: true,
@@ -4464,45 +4335,25 @@ test("方案 2：无协议头公网域名不误判为本地路径，且支持正
         "crates/elves-harness/src/lib.rs",
       );
       assert.equal(settlePendingFileReference(spanExist, true, { openFile() {} }), true);
-      assert.equal(
-        spanExist.replacedWith?.children[1]?.textContent,
-        "crates/elves-harness/src/lib.rs",
-        "隐式纯文本路径升级为链接时保留原完整路径文本",
-      );
+      assert.equal(spanExist.replacedWith?.children[1]?.textContent, "crates/elves-harness/src/lib.rs", "隐式纯文本路径升级为链接时保留原完整路径文本");
       assert.equal(spanExist.replacedWith?.classList.contains("message-file-reference--implicit"), true);
       assert.equal(spanExist.replacedWith?.classList.contains("message-file-reference--code"), false);
 
-      const codeMissing = makePendingEl(
-        "code",
-        { class: "pending-file-reference", "data-pending-file-path": "path/to/nope.md" },
-        "path/to/nope.md",
-      );
+      const codeMissing = makePendingEl("code", { class: "pending-file-reference", "data-pending-file-path": "path/to/nope.md" }, "path/to/nope.md");
       assert.equal(settlePendingFileReference(codeMissing, false, {}), true);
       assert.equal(codeMissing.replacedWith, null, "不存在的行内代码原位保留 code 标签");
       assert.equal(codeMissing.hasAttribute("data-pending-file-path"), false);
       assert.equal(codeMissing.classList.length, 0);
 
-      const spanMissing = makePendingEl(
-        "span",
-        { class: "pending-file-reference", "data-pending-file-path": "path/to/nope.md" },
-        "path/to/nope.md",
-      );
+      const spanMissing = makePendingEl("span", { class: "pending-file-reference", "data-pending-file-path": "path/to/nope.md" }, "path/to/nope.md");
       assert.equal(settlePendingFileReference(spanMissing, false, {}), true);
       assert.equal(spanMissing.replacedWith?.nodeType, 3, "不存在的纯文本候选解包回纯文本节点");
       assert.equal(spanMissing.replacedWith?.textContent, "path/to/nope.md");
       const blankPending = makePendingEl("code", { class: "pending-file-reference", "data-pending-file-path": "src/blank.ts" }, "   ");
       assert.equal(settlePendingFileReference(blankPending, true, { openFile() {} }), true);
-      assert.equal(
-        blankPending.replacedWith?.children[1]?.textContent,
-        "blank.ts",
-        "纯空白待定节点升级时回退为文件名，与 fileLink 保持一致",
-      );
+      assert.equal(blankPending.replacedWith?.children[1]?.textContent, "blank.ts", "纯空白待定节点升级时回退为文件名，与 fileLink 保持一致");
       // allowDetached 支持尚未挂载 document 但存在 parentNode 的同步缓存命中节点直接定态，且含字面 % 文件正常升级
-      const detachedPct = makePendingEl(
-        "code",
-        { class: "pending-file-reference", "data-pending-file-path": "docs/100%.md" },
-        "docs/100%25.md",
-      );
+      const detachedPct = makePendingEl("code", { class: "pending-file-reference", "data-pending-file-path": "docs/100%.md" }, "docs/100%25.md");
       detachedPct.isConnected = false;
       detachedPct.parentNode = {};
       assert.equal(settlePendingFileReference(detachedPct, true, { openFile() {}, allowDetached: true }), true);
@@ -4527,11 +4378,7 @@ test("方案 2：无协议头公网域名不误判为本地路径，且支持正
     { "ui/dom.js": { $: () => null, element: makeMiniEl, button: makeMiniBtn } },
     async loader => {
       const mediaMod = await loader.importModule("features/messages/media.js");
-      assert.equal(
-        typeof mediaMod.resolvePendingFileReferencesInRoot,
-        "function",
-        "media.js 须导出 resolvePendingFileReferencesInRoot 供消息区与审批卡补探",
-      );
+      assert.equal(typeof mediaMod.resolvePendingFileReferencesInRoot, "function", "media.js 须导出 resolvePendingFileReferencesInRoot 供消息区与审批卡补探");
       assert.equal(typeof mediaMod.setMarkdown, "function");
     },
     { globals: localPage() },
@@ -4683,11 +4530,7 @@ test("会话滚动收缩吸收缓冲（参考 Codex App ResponseSpacer）：收�
     );
     assert.equal(clampScroller.scrollTop, 400);
     assert.equal(onScrollCalls, 1, "即使恢复后 scrollTop 回到 400，仍须通知 onScrollChange 武装抑制窗口");
-    assert.equal(
-      anchor.consumeProgrammaticScroll(clampScroller),
-      true,
-      "随后到达的异步 scroll 事件必须被 widthAnchor.consumeProgrammaticScroll 吸收",
-    );
+    assert.equal(anchor.consumeProgrammaticScroll(clampScroller), true, "随后到达的异步 scroll 事件必须被 widthAnchor.consumeProgrammaticScroll 吸收");
     anchor.dispose();
 
     // 7) allowShrinkAbsorb: false（如 Mermaid 手动切换源码/图表）不吸收并立即清零此前已累积的底部缓冲

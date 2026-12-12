@@ -9,12 +9,7 @@ import { privateInputScope } from "./capabilities.js";
 let running = null;
 export function openPendingNativeProject() {
   const bridge = globalThis.__ELVES_CLIENT__;
-  if (
-    typeof bridge?.projectNavigation !== "function" ||
-    !session ||
-    session.readOnly ||
-    document.documentElement.dataset.sessionWindow === "true"
-  )
+  if (typeof bridge?.projectNavigation !== "function" || !session || session.readOnly || document.documentElement.dataset.sessionWindow === "true")
     return Promise.resolve();
   if (running) return running;
   const scope = privateInputScope(session);

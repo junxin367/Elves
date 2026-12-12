@@ -7,12 +7,7 @@ import { linkState, cleanupStack, deferred } from "./fixtures.mjs";
 import { createMetricsFixture } from "./metrics-fixture.mjs";
 import { loadHarnessCss } from "../harness-css-helper.mjs";
 import { createHarnessModuleLoader, withHarnessMocks } from "../harness-esm-loader.mjs";
-import {
-  appearanceContrastRatio,
-  appearanceSurfaceColors,
-  appearanceThemeColors,
-  mixColor,
-} from "../../assets/harness/features/appearance/theme.js";
+import { appearanceContrastRatio, appearanceSurfaceColors, appearanceThemeColors, mixColor } from "../../assets/harness/features/appearance/theme.js";
 import * as pmVendor from "../../assets/harness/vendor/prosemirror.esm.js";
 
 const openModules = moduleLoader(createHarnessModuleLoader);
@@ -196,9 +191,7 @@ function createFakeElement(tag = "div", className = "", text = "") {
       for (const item of items) {
         if (item == null || item === false) continue;
         const child =
-          typeof item === "string" || typeof item === "number"
-            ? { tagName: "#TEXT", textContent: String(item), children: [], parentNode: this }
-            : item;
+          typeof item === "string" || typeof item === "number" ? { tagName: "#TEXT", textContent: String(item), children: [], parentNode: this } : item;
         if (child.parentNode && child.parentNode !== this && typeof child.remove === "function") child.remove();
         child.parentNode = this;
         this.children.push(child);
@@ -208,9 +201,7 @@ function createFakeElement(tag = "div", className = "", text = "") {
       for (const item of [...items].reverse()) {
         if (item == null || item === false) continue;
         const child =
-          typeof item === "string" || typeof item === "number"
-            ? { tagName: "#TEXT", textContent: String(item), children: [], parentNode: this }
-            : item;
+          typeof item === "string" || typeof item === "number" ? { tagName: "#TEXT", textContent: String(item), children: [], parentNode: this } : item;
         child.parentNode = this;
         this.children.unshift(child);
       }
@@ -959,25 +950,10 @@ test("普通主按钮在多背景多色相下极性零翻转、护栏防闷脏�
   const prefixes = ["button", "button-side", "button-card", "button-composer", "button-control"];
   const isLightHex = hex => appearanceContrastRatio(hex, "#000000") > appearanceContrastRatio(hex, "#ffffff");
   const backgrounds = ["#000000", "#1e1e1e", "#2d2d2d", "#555555", "#776633", "#f5f2eb", "#ffffff"];
-  const buttons = [
-    "#000000",
-    "#171717",
-    "#16a34a",
-    "#22c55e",
-    "#4ade80",
-    "#0ea5e9",
-    "#38bdf8",
-    "#f97316",
-    "#d97706",
-    "#facc15",
-    "#767676",
-    "#ffffff",
-  ];
+  const buttons = ["#000000", "#171717", "#16a34a", "#22c55e", "#4ade80", "#0ea5e9", "#38bdf8", "#f97316", "#d97706", "#facc15", "#767676", "#ffffff"];
 
   for (const button of buttons) {
-    const refLightInk = isLightHex(
-      appearanceThemeColors("dark", { background: "#222222", foreground: "#cccccc", button, contrast: 60 })["button-text"],
-    );
+    const refLightInk = isLightHex(appearanceThemeColors("dark", { background: "#222222", foreground: "#cccccc", button, contrast: 60 })["button-text"]);
     for (const theme of ["light", "dark"]) {
       for (const background of backgrounds) {
         const baseAt0 = appearanceThemeColors(theme, { background, foreground: "#cccccc", button, contrast: 0 });
@@ -1082,10 +1058,7 @@ test("普通主按钮在多背景多色相下极性零翻转、护栏防闷脏�
       );
       if (isLightHex(hc["button-text"])) assert.equal(hc["button-text"], "#ffffff");
       for (const state of ["bg", "hover", "active"])
-        assert.ok(
-          appearanceContrastRatio(hc[`button-${state}`], hc["button-text"]) >= 4.5,
-          `高对比度 ${button} ${background} ${state} >= 4.5:1`,
-        );
+        assert.ok(appearanceContrastRatio(hc[`button-${state}`], hc["button-text"]) >= 4.5, `高对比度 ${button} ${background} ${state} >= 4.5:1`);
     }
   }
 });
@@ -1160,11 +1133,7 @@ async function createSettingsDialogHarness({
     if (nodes.has(selector)) return nodes.get(selector);
     const id = selector.startsWith("#") ? selector.slice(1) : "";
     const tag =
-      selector.includes("input") ||
-      selector.includes("font") ||
-      selector.includes("opacity") ||
-      selector.includes("limit") ||
-      selector.includes("contrast")
+      selector.includes("input") || selector.includes("font") || selector.includes("opacity") || selector.includes("limit") || selector.includes("contrast")
         ? "input"
         : "div";
     const el = createFakeElement(tag);
@@ -1444,8 +1413,7 @@ test("字号和背景透明度在确认后保存整数，非法或禁用输入�
     const input = h.getInput(selector);
     h.resetApplySaves();
 
-    const invalidInputs =
-      unit === "%" ? ["", "not-a-number", "12.5", String(min - 1), String(max + 1)] : ["", "not-a-number", "12.5", String(min - 1)];
+    const invalidInputs = unit === "%" ? ["", "not-a-number", "12.5", String(min - 1), String(max + 1)] : ["", "not-a-number", "12.5", String(min - 1)];
 
     for (const invalid of invalidInputs) {
       input.value = invalid;
@@ -1993,17 +1961,9 @@ test("累计金额暂时算不出时沿用上次金额，回退或本次已有�
     });
   const previous = c.normalizeComposerMetrics(fee(9.89));
   assert.equal(previous.billing.sessionTotalCostUsd, 9.89);
-  assert.equal(
-    c.normalizeComposerMetrics(fee(null, 5_500_000), previous).billing.sessionTotalCostUsd,
-    9.89,
-    "后端暂时算不出时沿用上次金额",
-  );
+  assert.equal(c.normalizeComposerMetrics(fee(null, 5_500_000), previous).billing.sessionTotalCostUsd, 9.89, "后端暂时算不出时沿用上次金额");
   assert.equal(c.normalizeComposerMetrics(fee(12.5, 5_500_000), previous).billing.sessionTotalCostUsd, 12.5, "后端重新算出后以新值为准");
-  assert.equal(
-    c.normalizeComposerMetrics(fee(null, 4_000_000), previous).billing.sessionTotalCostUsd,
-    null,
-    "累计 Token 下降说明发生回退，不沿用旧金额",
-  );
+  assert.equal(c.normalizeComposerMetrics(fee(null, 4_000_000), previous).billing.sessionTotalCostUsd, null, "累计 Token 下降说明发生回退，不沿用旧金额");
   assert.equal(c.normalizeComposerMetrics(fee(null)).billing.sessionTotalCostUsd, null, "没有上一次金额时仍显示 —");
   assert.equal(
     c.normalizeComposerMetrics(
@@ -2185,8 +2145,7 @@ test("缓存倒计时在总 Token 后显示，满一分钟用分钟，到期隐�
   ]) {
     assert.equal(c.composerMetricsCacheCountdown({ cacheExpiresAtMs: now + remaining }).label, label);
   }
-  for (const expiry of [now, now - 1, null, NaN, "120000"])
-    assert.equal(c.composerMetricsCacheCountdown({ cacheExpiresAtMs: expiry }), null);
+  for (const expiry of [now, now - 1, null, NaN, "120000"]) assert.equal(c.composerMetricsCacheCountdown({ cacheExpiresAtMs: expiry }), null);
   c.syncComposerMetrics();
   h.complete(0, { cacheRemainingMs: 59_000, cacheObservedAtMs: 12, cacheExpirySource: "response" });
   await h.flush();
@@ -2464,11 +2423,7 @@ test("新轮未出数前保留上一轮完整底栏，拒绝错会话响应，�
   ++c.messageVersion;
   c.syncComposerMetrics();
   assert.equal(h.text(), "48tk/s  本轮 20步 1M  总 5M", "新轮首个有效数据生成前应继续完整显示上一轮数据，绝不显示 —tk/s");
-  assert.equal(
-    h.tooltip(),
-    "平均首字 1.24s · 本轮耗时 18s · 缓存命中率 96.8%",
-    "新轮次尚未返回时弹窗继续保留上一轮已有数据，确保点击可正常打开",
-  );
+  assert.equal(h.tooltip(), "平均首字 1.24s · 本轮耗时 18s · 缓存命中率 96.8%", "新轮次尚未返回时弹窗继续保留上一轮已有数据，确保点击可正常打开");
   h.requests[1].resolve({ ok: true, backend: "codex", threadId: "other-thread", metrics: h.value({ turnId: "next" }) });
   await h.flush();
   assert.equal(c.composerMetricsState.value.turnId, "turn-current");
@@ -3677,11 +3632,7 @@ test("会话切换在最终草稿恢复后请求末尾定位，同一会话刷�
       async loader => {
         const { restoreUnfinishedQueuedMessageEdit } = await loader.importModule("features/queue/queued-edit.js");
         assert.equal(restoreUnfinishedQueuedMessageEdit(), false);
-        assert.equal(
-          refocusCount,
-          0,
-          activeIsPrompt ? "不再跨端拉回排队编辑或触发额外焦点请求" : "焦点不在编辑区时同样不拉回排队编辑或抢焦点",
-        );
+        assert.equal(refocusCount, 0, activeIsPrompt ? "不再跨端拉回排队编辑或触发额外焦点请求" : "焦点不在编辑区时同样不拉回排队编辑或抢焦点");
       },
       {
         globals: {
@@ -4373,11 +4324,7 @@ test("会话编辑区 ProseMirror 单源文档模型：剪切、清空、跨原�
         replaceChildren: noop,
       };
       promptEditorMod.writePromptContent(mockPrompt, "line1\nline2", [], null, null);
-      assert.equal(
-        Object.prototype.hasOwnProperty.call(mockPrompt, "_elvesCanonicalText"),
-        false,
-        "writePromptContent 不得写入旁路 _elvesCanonicalText 缓存",
-      );
+      assert.equal(Object.prototype.hasOwnProperty.call(mockPrompt, "_elvesCanonicalText"), false, "writePromptContent 不得写入旁路 _elvesCanonicalText 缓存");
       assert.equal("forgetPromptCanonicalText" in promptEditorMod, false, "历史空壳函数 forgetPromptCanonicalText 须已删除");
       assert.equal("restorePromptCanonicalContent" in promptEditorMod, false, "历史空壳函数 restorePromptCanonicalContent 须已删除");
       assert.equal(mockPrompt._elvesCanonicalText, undefined, "切换 ProseMirror 后不得保留旁路 _elvesCanonicalText 缓存");
@@ -4400,10 +4347,7 @@ test("编辑区加号保持正常前景色和交互背景，提示词优化始�
   const css = loadHarnessCss();
   assert.ok(css.hasDeclaration(".composer-add-button", "color", "var(--text)", { media: null }));
   assert.ok(css.hasDeclaration(".prompt-optimize-button", "color", "var(--text)", { media: null }));
-  assert.ok(
-    css.hasDeclaration(".slash-command-option .slash-command-icon", "color", "var(--text)", { media: null }),
-    "未选中的 / 命令图标应使用正文前景色",
-  );
+  assert.ok(css.hasDeclaration(".slash-command-option .slash-command-icon", "color", "var(--text)", { media: null }), "未选中的 / 命令图标应使用正文前景色");
   assert.ok(
     css.hasDeclaration(
       ".composer-toolbar .composer-add-button:is(:focus-visible, :active, [aria-expanded=true])",
@@ -4411,13 +4355,7 @@ test("编辑区加号保持正常前景色和交互背景，提示词优化始�
       /^var\(--composer-hover,\s*var\(--hover\)\)$/,
     ),
   );
-  assert.ok(
-    css.hasDeclaration(
-      ".composer-toolbar .composer-add-button:hover:not(:disabled)",
-      "background",
-      /^var\(--composer-hover,\s*var\(--hover\)\)$/,
-    ),
-  );
+  assert.ok(css.hasDeclaration(".composer-toolbar .composer-add-button:hover:not(:disabled)", "background", /^var\(--composer-hover,\s*var\(--hover\)\)$/));
   assert.ok(css.hasDeclaration(".composer-add-button:active:not(:disabled)", "opacity", "1"));
 
   const { host } = await mountLightweightSessionComposer();
@@ -4428,9 +4366,7 @@ test("编辑区加号保持正常前景色和交互背景，提示词优化始�
   assert.equal(optimizeBtn.children[0].textContent, "\u2728\uFE0F");
 
   assert.equal(
-    css
-      .findRules(/\.prompt-optimize-button\[data-state=optimized\]/)
-      .some(rule => rule.declarations.some(d => d.prop === "display" && d.value === "none")),
+    css.findRules(/\.prompt-optimize-button\[data-state=optimized\]/).some(rule => rule.declarations.some(d => d.prop === "display" && d.value === "none")),
     false,
   );
   assert.ok(css.hasDeclaration(".prompt-optimize-emoji", "font-family", /"Segoe UI Emoji",\s*"Apple Color Emoji",\s*"Noto Color Emoji"/));
@@ -4699,8 +4635,7 @@ async function claudeSlashMenuHarness() {
           el?.setRangeText?.(replacement, start, end, selectionMode);
         },
         sameSkills: (left, right) =>
-          JSON.stringify((left || []).map(s => `${s?.name}\0${s?.path}`)) ===
-          JSON.stringify((right || []).map(s => `${s?.name}\0${s?.path}`)),
+          JSON.stringify((left || []).map(s => `${s?.name}\0${s?.path}`)) === JSON.stringify((right || []).map(s => `${s?.name}\0${s?.path}`)),
         serializeComposerPromptParts: () => "",
         serializePromptSelectionForClipboard: () => "",
         setPromptSelection: (el, start, end) => {
@@ -4922,11 +4857,7 @@ test("Claude 斜杠菜单复用 Skill 列表与压缩目标底栏，支持搜索
   h.prompt.value = "解释 /";
   h.prompt.selectionStart = h.prompt.selectionEnd = h.prompt.value.length;
   h.menuController.renderSkillMenu();
-  assert.deepEqual(
-    collectRenderedLabels(),
-    ["review", "plugin:check", "压缩", "目标", "提示词优化"],
-    "已有内容后输入 / 必须同样展示可用 Skill",
-  );
+  assert.deepEqual(collectRenderedLabels(), ["review", "plugin:check", "压缩", "目标", "提示词优化"], "已有内容后输入 / 必须同样展示可用 Skill");
   h.menu.children[0].children[0].click();
   assert.equal(h.prompt.value, "解释 /review ", "选中 Skill 应原位替换 / 查询并保留前文");
 

@@ -307,8 +307,7 @@ export function closeDateTimePicker({ restoreFocus = false, revert = false, imme
     }
   }
   if (restoreFocus && current.trigger.isConnected && !current.trigger.disabled) {
-    const focusTarget =
-      state?.iconButton && state.iconButton.isConnected && !state.iconButton.disabled ? state.iconButton : current.trigger;
+    const focusTarget = state?.iconButton && state.iconButton.isConnected && !state.iconButton.disabled ? state.iconButton : current.trigger;
     focusTarget.focus?.({ preventScroll: true });
   }
 }
@@ -336,10 +335,7 @@ export function fitDateTimePicker() {
   const availableAbove = Math.max(0, box.top - gap - top - padding);
   const above = availableBelow < panelHeight && availableAbove > availableBelow;
   const nextLeft = menuHorizontalLeft(box, panelWidth, { left, width }, padding);
-  const nextTop = Math.max(
-    top + padding,
-    Math.min(above ? box.top - gap - panelHeight : box.bottom + gap, top + height - padding - panelHeight),
-  );
+  const nextTop = Math.max(top + padding, Math.min(above ? box.top - gap - panelHeight : box.bottom + gap, top + height - padding - panelHeight));
   if (node.style) {
     node.style.left = `${Math.round(nextLeft)}px`;
     node.style.top = `${Math.round(nextTop)}px`;
@@ -571,11 +567,9 @@ export function openDateTimePicker(trigger) {
           item.type = "button";
           const startOut =
             range.startMs != null &&
-            ((Number.isFinite(state.minMs) && range.startMs < state.minMs) ||
-              (Number.isFinite(state.maxMs) && range.startMs > state.maxMs));
+            ((Number.isFinite(state.minMs) && range.startMs < state.minMs) || (Number.isFinite(state.maxMs) && range.startMs > state.maxMs));
           const endOut =
-            range.endMs != null &&
-            ((Number.isFinite(state.minMs) && range.endMs < state.minMs) || (Number.isFinite(state.maxMs) && range.endMs > state.maxMs));
+            range.endMs != null && ((Number.isFinite(state.minMs) && range.endMs < state.minMs) || (Number.isFinite(state.maxMs) && range.endMs > state.maxMs));
           item.disabled = Boolean(startOut || endOut);
           item.title = `${preset.label}（${formatRangeDisplay(range.startMs, range.endMs, state.placeholder)}）`;
           item.onclick = () => {
@@ -586,9 +580,7 @@ export function openDateTimePicker(trigger) {
         } else {
           const targetMs = resolvePresetMs(preset, state.mode);
           const outOfBounds =
-            targetMs == null ||
-            (Number.isFinite(state.minMs) && targetMs < state.minMs) ||
-            (Number.isFinite(state.maxMs) && targetMs > state.maxMs);
+            targetMs == null || (Number.isFinite(state.minMs) && targetMs < state.minMs) || (Number.isFinite(state.maxMs) && targetMs > state.maxMs);
           const item = createNode("button", "ui-datetime-preset", preset.label);
           item.type = "button";
           item.disabled = outOfBounds;
@@ -804,8 +796,7 @@ export function createDateTimePicker({
   const safeTriggerMode = safeMode === "date-range" ? "trigger" : normalizeTriggerMode(triggerMode);
   const safeSize = normalizeSize(size);
   const resolvedAria = ariaLabel ?? accessibleLabel ?? label;
-  const resolvedPlaceholder =
-    placeholder || (safeMode === "date-range" ? "全部时间" : safeMode === "date" ? "YYYY-MM-DD" : "YYYY-MM-DD HH:mm");
+  const resolvedPlaceholder = placeholder || (safeMode === "date-range" ? "全部时间" : safeMode === "date" ? "YYYY-MM-DD" : "YYYY-MM-DD HH:mm");
   const classes = mergeClassList("", [
     "ui-datetime-trigger",
     `ui-datetime-trigger--${safeSize}`,

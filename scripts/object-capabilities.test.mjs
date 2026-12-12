@@ -154,10 +154,7 @@ test("describeWorkspaceTarget: 文件/目录/变更在不同环境（桌面/WSL/
   assert.equal(deletedBinChange.canOpenChange, false);
 
   // 1e. Android 媒体与体积预算边界：PDF 禁止浏览器打开，>4MiB 图片禁止浏览器打开，ICO 归入光栅图支持预览
-  const androidPdf = describeWorkspaceTarget(
-    { kind: "file", path: "docs/spec.pdf", size: 1024 * 1024 },
-    { android: true, isDesktop: false },
-  );
+  const androidPdf = describeWorkspaceTarget({ kind: "file", path: "docs/spec.pdf", size: 1024 * 1024 }, { android: true, isDesktop: false });
   assert.equal(androidPdf.canOpen, true);
   assert.equal(androidPdf.canPreviewMedia, true);
   assert.equal(androidPdf.canOpenBrowser, false);
@@ -179,24 +176,11 @@ test("describeWorkspaceTarget: 文件/目录/变更在不同环境（桌面/WSL/
 
   // 空 SVG、超大 PDF、超大位图边界
   assert.equal(inferWorkspaceTargetFallbackCapabilities({ path: "a.svg", size: 0 }).canOpenBrowserDesktop, false);
-  assert.equal(
-    inferWorkspaceTargetFallbackCapabilities({ path: "a.svg", size: WORKSPACE_ANDROID_MAX_BROWSER_BYTES + 1 }).canPreview,
-    false,
-  );
+  assert.equal(inferWorkspaceTargetFallbackCapabilities({ path: "a.svg", size: WORKSPACE_ANDROID_MAX_BROWSER_BYTES + 1 }).canPreview, false);
   assert.equal(inferWorkspaceTargetFallbackCapabilities({ path: "a.pdf", size: WORKSPACE_PDF_MAX_PREVIEW_BYTES + 1 }).canPreview, false);
-  assert.equal(
-    inferWorkspaceTargetFallbackCapabilities({ path: "a.pdf", size: WORKSPACE_PDF_MAX_PREVIEW_BYTES + 1 }).canOpenBrowserDesktop,
-    true,
-  );
-  assert.equal(
-    inferWorkspaceTargetFallbackCapabilities({ path: "photo.jpg", size: WORKSPACE_LARGE_BINARY_MAX_PREVIEW_BYTES + 1 }).canPreview,
-    false,
-  );
-  assert.equal(
-    inferWorkspaceTargetFallbackCapabilities({ path: "photo.jpg", size: WORKSPACE_LARGE_BINARY_MAX_PREVIEW_BYTES + 1 })
-      .canOpenBrowserDesktop,
-    true,
-  );
+  assert.equal(inferWorkspaceTargetFallbackCapabilities({ path: "a.pdf", size: WORKSPACE_PDF_MAX_PREVIEW_BYTES + 1 }).canOpenBrowserDesktop, true);
+  assert.equal(inferWorkspaceTargetFallbackCapabilities({ path: "photo.jpg", size: WORKSPACE_LARGE_BINARY_MAX_PREVIEW_BYTES + 1 }).canPreview, false);
+  assert.equal(inferWorkspaceTargetFallbackCapabilities({ path: "photo.jpg", size: WORKSPACE_LARGE_BINARY_MAX_PREVIEW_BYTES + 1 }).canOpenBrowserDesktop, true);
 });
 
 test("buildWorkspaceTargetMenuDescriptors: 自动过滤不可用动作、保留一致顺序与无悬空分隔线", () => {
@@ -379,10 +363,7 @@ test("describeMessageObject: 用户/助手/系统消息与 Codex/Claude/Antigrav
   assert.equal(claudeEditReady.canRewind, false);
   assert.match(claudeEditReady.disabledReasons.rewind, /原版终端/);
 
-  const claudeAssistant = describeMessageObject(
-    { role: "assistant", text: "done", completed: true },
-    { backend: "claude", turnId: "t2", completed: true },
-  );
+  const claudeAssistant = describeMessageObject({ role: "assistant", text: "done", completed: true }, { backend: "claude", turnId: "t2", completed: true });
   assert.equal(claudeAssistant.canFork, false);
   assert.equal(claudeAssistant.forkVisible, false);
   assert.match(claudeAssistant.disabledReasons.fork, /Claude/);
@@ -1423,16 +1404,7 @@ test("生产接入联动 3a：features/messages/message-actions.js 直接静态�
         const standalone = messageActionState(params);
         assert.equal(describerCalls, 1, `${label}: 注入模式必须经过 describeMessageObject`);
         assert.deepEqual(standalone, injected, `${label}: 未注入独立调用须与注入 describeMessageObject 结果 100% 一致`);
-        assert.deepEqual(Object.keys(injected), [
-          "canCopy",
-          "canEdit",
-          "canFork",
-          "forkDisabled",
-          "forkTurnId",
-          "sentAtMs",
-          "messageId",
-          "turnId",
-        ]);
+        assert.deepEqual(Object.keys(injected), ["canCopy", "canEdit", "canFork", "forkDisabled", "forkTurnId", "sentAtMs", "messageId", "turnId"]);
         return injected;
       };
 

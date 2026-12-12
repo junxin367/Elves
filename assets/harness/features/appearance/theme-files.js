@@ -38,8 +38,7 @@ function isPlainObject(value) {
 }
 
 function normalizeHexColor(value, fieldName) {
-  if (typeof value !== "string" || !THEME_HEX_COLOR_PATTERN.test(value.trim()))
-    throw new Error(`主题颜色 ${fieldName} 必须是 #RRGGBB 格式。`);
+  if (typeof value !== "string" || !THEME_HEX_COLOR_PATTERN.test(value.trim())) throw new Error(`主题颜色 ${fieldName} 必须是 #RRGGBB 格式。`);
   return value.trim().toLowerCase();
 }
 
@@ -97,8 +96,7 @@ export function parseThemeDocument(input, { expectedId = null } = {}) {
   if (expectedId != null && raw.id !== expectedId) throw new Error(`主题标识不匹配：期望 ${expectedId}，实际 ${raw.id}。`);
   if (typeof raw.label !== "string") throw new Error("主题名称无效。");
   const label = raw.label.trim();
-  if (!label || label.length > 64 || /[\u0000-\u001f\u007f]/u.test(label))
-    throw new Error("主题名称不能为空、超过 64 个字符或包含控制字符。");
+  if (!label || label.length > 64 || /[\u0000-\u001f\u007f]/u.test(label)) throw new Error("主题名称不能为空、超过 64 个字符或包含控制字符。");
   if (!isPlainObject(raw.colors)) throw new Error("主题缺少 colors 配色定义。");
   return {
     schemaVersion: THEME_FILE_SCHEMA_VERSION,
@@ -139,11 +137,9 @@ export function parseThemeManifest(input) {
   const seen = new Set();
   const themes = [];
   for (const entry of raw.themes) {
-    if (!isPlainObject(entry) || typeof entry.id !== "string" || !THEME_ID_PATTERN.test(entry.id))
-      throw new Error("主题清单包含无效的主题标识。");
+    if (!isPlainObject(entry) || typeof entry.id !== "string" || !THEME_ID_PATTERN.test(entry.id)) throw new Error("主题清单包含无效的主题标识。");
     if (seen.has(entry.id)) throw new Error(`主题清单包含重复标识：${entry.id}。`);
-    if (typeof entry.file !== "string" || !THEME_FILE_NAME_PATTERN.test(entry.file))
-      throw new Error(`主题文件名称无效：${String(entry.file)}`);
+    if (typeof entry.file !== "string" || !THEME_FILE_NAME_PATTERN.test(entry.file)) throw new Error(`主题文件名称无效：${String(entry.file)}`);
     seen.add(entry.id);
     themes.push({ id: entry.id, file: entry.file });
   }

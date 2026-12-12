@@ -90,8 +90,7 @@ function ensureOverlayRegistered(root, state) {
       if (!active) return false;
       if (reason === "escape") {
         // 若上方存在外部模态框（如二次确认框）则关闭自身但放行 Esc 给模态框
-        const openDialog =
-          typeof document !== "undefined" && typeof document.querySelector === "function" ? document.querySelector("dialog[open]") : null;
+        const openDialog = typeof document !== "undefined" && typeof document.querySelector === "function" ? document.querySelector("dialog[open]") : null;
         if (openDialog) {
           active.close({ restoreFocus: false });
           return false;
@@ -313,10 +312,7 @@ function summarizeCardForPill(card, { isQuestion, stepIndex, stepTotal, requestI
     };
   }
   const identity = card.querySelector?.(".approval-identity")?.textContent?.trim() || "";
-  const title =
-    card.querySelector?.(".approval-title")?.textContent?.trim() ||
-    card.querySelector?.("strong")?.textContent?.trim() ||
-    "等待你的审核确认";
+  const title = card.querySelector?.(".approval-title")?.textContent?.trim() || card.querySelector?.("strong")?.textContent?.trim() || "等待你的审核确认";
   return {
     prefix: identity ? `待审核 · ${identity}：` : "待审核：",
     text: title,
@@ -358,12 +354,7 @@ function renderCollapsedPill(root, state, card, meta) {
   state.pillInner.replaceChildren(bar);
 }
 
-function attachDeckHeaderControls(
-  root,
-  _state,
-  card,
-  { isQuestion, stepIndex, stepTotal, onStep, requestIndex, requestTotal, onRequestNav },
-) {
+function attachDeckHeaderControls(root, _state, card, { isQuestion, stepIndex, stepTotal, onStep, requestIndex, requestTotal, onRequestNav }) {
   card.querySelectorAll?.(".approval-deck-controls").forEach(node => node.remove());
 
   const controls = element("div", "approval-deck-controls");
@@ -427,8 +418,7 @@ function attachDeckHeaderControls(
         row.append(controls);
         return;
       }
-      const titleAnchor =
-        activeField.querySelector?.(".question-field-head") || activeField.querySelector?.(".question-field-title, legend");
+      const titleAnchor = activeField.querySelector?.(".question-field-head") || activeField.querySelector?.(".question-field-title, legend");
       if (titleAnchor) {
         let row = titleAnchor.parentElement?.classList?.contains("approval-deck-question-row") ? titleAnchor.parentElement : null;
         if (!row) {
@@ -497,12 +487,8 @@ function isQuestionCardSubmitting(card, request, submitBtn) {
 function findFirstUnansweredFieldIndex(fields) {
   for (let i = 0; i < fields.length; i++) {
     const field = fields[i];
-    const hasCheckedRadio = Boolean(
-      field.querySelector?.("input[type=radio]:checked, .question-option.is-checked, .question-option[aria-pressed=true]"),
-    );
-    const textControls = field.querySelectorAll
-      ? [...field.querySelectorAll("textarea, input:not([type=radio]):not([type=checkbox])")]
-      : [];
+    const hasCheckedRadio = Boolean(field.querySelector?.("input[type=radio]:checked, .question-option.is-checked, .question-option[aria-pressed=true]"));
+    const textControls = field.querySelectorAll ? [...field.querySelectorAll("textarea, input:not([type=radio]):not([type=checkbox])")] : [];
     const hasText = textControls.some(node => String(node.value ?? "").trim().length > 0);
     if (!hasCheckedRadio && !hasText) return i;
   }
@@ -542,12 +528,7 @@ function isOptionDisabled(optionEl) {
 function isFieldOptionSelected(field) {
   if (!field) return false;
   const options = field.querySelectorAll ? [...field.querySelectorAll(".question-option, .async-question-option")] : [];
-  if (
-    options.some(
-      opt =>
-        opt.classList?.contains("is-checked") || opt.getAttribute?.("aria-pressed") === "true" || findRadioInput(opt)?.checked === true,
-    )
-  )
+  if (options.some(opt => opt.classList?.contains("is-checked") || opt.getAttribute?.("aria-pressed") === "true" || findRadioInput(opt)?.checked === true))
     return true;
   const inputs = field.querySelectorAll ? [...field.querySelectorAll("input")] : [];
   return inputs.some(node => node.type === "radio" && node.checked === true);
@@ -579,11 +560,7 @@ function getCardSubmitButton(card) {
   const actions = card?.querySelector?.(".question-actions");
   if (!actions?.children) return null;
   const existingNext = actions.querySelector?.(".approval-step-next-btn");
-  return (
-    [...actions.children].find(
-      node => node !== existingNext && (node.type === "submit" || node.classList?.contains("ui-button--primary")),
-    ) || null
-  );
+  return [...actions.children].find(node => node !== existingNext && (node.type === "submit" || node.classList?.contains("ui-button--primary"))) || null;
 }
 
 function hasActiveModalOverlay() {
@@ -655,13 +632,7 @@ function bindQuestionAutoAdvance(card) {
     if (state.activeRequestKey !== requestKey) return;
     const target = event?.target;
     if (!target) return;
-    if (
-      findAncestorMatching(
-        target,
-        card,
-        node => node.classList?.contains("approval-deck-controls") || node.classList?.contains("question-actions"),
-      )
-    ) {
+    if (findAncestorMatching(target, card, node => node.classList?.contains("approval-deck-controls") || node.classList?.contains("question-actions"))) {
       clearQuestionAutoAdvance(state);
       return;
     }
@@ -763,9 +734,7 @@ function applyQuestionStepper(root, state, card, requestKey, request, refreshDec
     state.questionSteps.set(requestKey, clamped);
     card._refreshApprovalDeck?.();
     const targetField = fields[clamped];
-    const focusable = targetField?.querySelector?.(
-      "textarea:not(:disabled), input:not([type=radio]):not(:disabled), button.question-option:not(:disabled)",
-    );
+    const focusable = targetField?.querySelector?.("textarea:not(:disabled), input:not([type=radio]):not(:disabled), button.question-option:not(:disabled)");
     focusable?.focus?.({ preventScroll: true });
   };
 
@@ -778,9 +747,7 @@ function applyQuestionStepper(root, state, card, requestKey, request, refreshDec
       event => {
         const cur = state.questionSteps.get(requestKey) ?? 0;
         const total = card.querySelectorAll?.(".question-field")?.length || 0;
-        const submitBtn = card.querySelector?.(
-          ".question-actions button[type=submit], .question-actions .ui-button--primary:not(.approval-step-next-btn)",
-        );
+        const submitBtn = card.querySelector?.(".question-actions button[type=submit], .question-actions .ui-button--primary:not(.approval-step-next-btn)");
         if (total > 1 && cur < total - 1 && !isQuestionCardSubmitting(card, null, submitBtn)) {
           event.preventDefault();
           event.stopImmediatePropagation();
@@ -796,9 +763,7 @@ function applyQuestionStepper(root, state, card, requestKey, request, refreshDec
   const actions = card.querySelector(".question-actions");
   if (actions) {
     const existingNext = actions.querySelector(".approval-step-next-btn");
-    const submitBtn = [...actions.children].find(
-      node => node !== existingNext && (node.type === "submit" || node.classList?.contains("ui-button--primary")),
-    );
+    const submitBtn = [...actions.children].find(node => node !== existingNext && (node.type === "submit" || node.classList?.contains("ui-button--primary")));
     const submitting = isQuestionCardSubmitting(card, request, submitBtn);
     const isLast = stepIndex >= stepTotal - 1;
     if (isLast || submitting) {

@@ -653,12 +653,7 @@ test("AGY 正文子代理卡片带 agentThreadId 时可点击打开，合并保�
 
       // 主面板内多目标、自引用或处于手机关联整页（relatedSessionView 非空）时仍须禁止打开
       const completedBound = { ...bound, displayStatus: "completed", status: "completed" };
-      const multiTargetNode = subagentsMod.renderSubagentItem(
-        { ...completedBound, receiverThreadIds: [childId, grandchildId] },
-        null,
-        false,
-        mainCtx,
-      );
+      const multiTargetNode = subagentsMod.renderSubagentItem({ ...completedBound, receiverThreadIds: [childId, grandchildId] }, null, false, mainCtx);
       assert.equal(multiTargetNode.onclick, null);
       assert.equal(multiTargetNode.getAttribute("role"), null);
       const selfRefNode = subagentsMod.renderSubagentItem({ ...unbound, agentThreadId: parentId }, null, false, mainCtx);
@@ -688,11 +683,7 @@ test("AGY 正文子代理卡片带 agentThreadId 时可点击打开，合并保�
       // 同时即使主会话切换 rebind 期间 thread 暂为 null，非主面板卡片也不得误加 subagent-item-disabled 置灰残留
       const prevThread = mainState.thread;
       mainState.thread = null;
-      for (const blockedCtx of [
-        { mode: "side", threadId: "side-thread-1" },
-        { mode: "subagent", threadId: childId },
-        { threadId: parentId },
-      ]) {
+      for (const blockedCtx of [{ mode: "side", threadId: "side-thread-1" }, { mode: "subagent", threadId: childId }, { threadId: parentId }]) {
         const activeNestedCard = { ...unbound, agentThreadId: grandchildId };
         const activeBlockedNode = subagentsMod.renderSubagentItem(activeNestedCard, null, true, blockedCtx);
         assert.equal(activeBlockedNode.onclick, null, `ctx=${JSON.stringify(blockedCtx)} 不得绑定点击`);
@@ -803,11 +794,7 @@ test("AGY 正文子代理卡片带 agentThreadId 时可点击打开，合并保�
           ],
         },
       };
-      assert.equal(
-        liveStoreMod.liveThreadMatchesFingerprint(store, fpBound),
-        false,
-        "服务端已回填 agentThreadId 时指纹必须判不匹配以触发静默校准",
-      );
+      assert.equal(liveStoreMod.liveThreadMatchesFingerprint(store, fpBound), false, "服务端已回填 agentThreadId 时指纹必须判不匹配以触发静默校准");
       store.turns.set("t1", { id: "t1", status: "completed", items: [bound] });
       assert.equal(liveStoreMod.liveThreadMatchesFingerprint(store, fpBound), true);
       const fpCompleted = {
@@ -834,23 +821,10 @@ test("AGY 正文子代理卡片带 agentThreadId 时可点击打开，合并保�
   // 7) 校验样式表含可点击卡片指针、hover、active 与 focus-visible 规范态
   const sheet = loadHarnessCss();
   assert.equal(sheet.hasDeclaration(".subagent-item[role=button]:not(.subagent-item-disabled)", "cursor", "pointer"), true);
-  assert.equal(
-    sheet.hasDeclaration(".subagent-item[role=button]:not(.subagent-item-disabled):not(.failed):hover", "color", "var(--text)"),
-    true,
-  );
+  assert.equal(sheet.hasDeclaration(".subagent-item[role=button]:not(.subagent-item-disabled):not(.failed):hover", "color", "var(--text)"), true);
   assert.equal(sheet.hasDeclaration(".subagent-item[role=button]:not(.subagent-item-disabled):active", "opacity", /^0?\.75$/), true);
-  assert.equal(
-    sheet.hasDeclaration(
-      ".subagent-item[role=button]:not(.subagent-item-disabled):focus-visible",
-      "outline",
-      "1px solid var(--focus-ring)",
-    ),
-    true,
-  );
-  assert.equal(
-    sheet.hasDeclaration(".subagent-item[role=button]:not(.subagent-item-disabled):focus-visible", "outline-offset", "-1px"),
-    true,
-  );
+  assert.equal(sheet.hasDeclaration(".subagent-item[role=button]:not(.subagent-item-disabled):focus-visible", "outline", "1px solid var(--focus-ring)"), true);
+  assert.equal(sheet.hasDeclaration(".subagent-item[role=button]:not(.subagent-item-disabled):focus-visible", "outline-offset", "-1px"), true);
 });
 
 test("实例设置加载防挤压与缓存优先静默更新：冷启动纯骨架、持久化快照秒开锁写、无变化零重建、手动重读保留内容", async () => {
@@ -1043,11 +1017,7 @@ test("实例设置加载防挤压与缓存优先静默更新：冷启动纯骨�
   const reloadBtn = h2.page.querySelector(".instance-settings-actions").querySelector("button");
   reloadBtn.click();
   await delay(10);
-  assert.equal(
-    h2.page.querySelector(".ui-revalidating-host").classList.contains("is-revalidating"),
-    true,
-    "手动重读时保留旧内容并展示重检态",
-  );
+  assert.equal(h2.page.querySelector(".ui-revalidating-host").classList.contains("is-revalidating"), true, "手动重读时保留旧内容并展示重检态");
   assert.equal(reloadBtn.getAttribute("aria-busy"), "true", "手动重读按钮应进入锁宽 Loading");
   assert.strictEqual(findById(h2.page, "settings-general-todo"), todoSwitchAfter, "手动重读不得清空既有设置卡片");
   resolveManual(makeSnapshot(true, "rev-1"));
@@ -1334,11 +1304,7 @@ test("权限页、定时任务、文件/变更、指令、远程会话与提示�
         assert.ok(apiHost.querySelector(".instance-api-skeleton-form"), "API 设置首读须渲染 .instance-api-skeleton-form");
         const reservedErrors = apiHost.querySelectorAll(".instance-api-field-error").filter(n => n.classList.contains("is-reserved"));
         assert.ok(reservedErrors.length >= 2, `表单与骨架均须预留 .instance-api-field-error.is-reserved，实际 ${reservedErrors.length}`);
-        assert.equal(
-          apiHost.textContent.includes("正在读取当前实例 API 设置…"),
-          false,
-          "首读骨架期间不得重复显示“正在读取当前实例 API 设置…”",
-        );
+        assert.equal(apiHost.textContent.includes("正在读取当前实例 API 设置…"), false, "首读骨架期间不得重复显示“正在读取当前实例 API 设置…”");
         apiView?.dispose?.();
 
         // (b) conversation-naming.js：保存期间调用 setButtonLoading(save, true)
@@ -1429,10 +1395,7 @@ test("权限页、定时任务、文件/变更、指令、远程会话与提示�
         const poOpenP = poMod.openPromptOptimizationSettings();
         await new Promise(resolve => setImmediate(resolve));
         const poDialog = doc.body.querySelector("dialog");
-        assert.ok(
-          poDialog?.querySelector(".prompt-optimization-settings-skeleton"),
-          "提示词优化弹窗首读须渲染 .prompt-optimization-settings-skeleton",
-        );
+        assert.ok(poDialog?.querySelector(".prompt-optimization-settings-skeleton"), "提示词优化弹窗首读须渲染 .prompt-optimization-settings-skeleton");
         resolvePromptOptRead?.({
           ok: true,
           styles: [{ id: "concise", label: "精简", defaultPrompt: "精简提示" }],
@@ -1527,8 +1490,7 @@ test("权限页、定时任务、文件/变更、指令、远程会话与提示�
     const origCreate = doc.createElement.bind(doc);
     doc.createElement = tag => {
       const node = origCreate(tag);
-      if (String(tag).toLowerCase() === "canvas")
-        node.getContext = () => ({ font: "", measureText: t => ({ width: String(t || "").length * 8 }) });
+      if (String(tag).toLowerCase() === "canvas") node.getContext = () => ({ font: "", measureText: t => ({ width: String(t || "").length * 8 }) });
       return node;
     };
     await withHarnessMocks(
@@ -1716,28 +1678,25 @@ test("参考 Codex App：编辑排队消息 A 期间其余排队项编辑按钮�
   const root = element("div", "queued-area");
 
   await withHarnessMocks(
-    mockModules(
-      ["attachments", "diagnostics", "notice", "drafts", "compaction", "pendingState", "receiptContext", "receiptRegistry", "messageEdit"],
-      {
-        platform: platformMock,
-        dom: { element, button, $: (sel, scope) => scope?.querySelector?.(sel) ?? null },
-        icons: createIconsMock(name => element("svg", name)),
-        popup: popupNoopMock,
-        paneRegistry: createPaneRegistryMock({
-          getMainPaneRef: key => (key === "queuedArea" ? root : null),
-          readMainSessionState: () => mainState,
-        }),
-        queuedEdit: {
-          beginQueuedMessageEdit: (tid, msg) => {
-            began.push([tid, msg.id]);
-          },
+    mockModules(["attachments", "diagnostics", "notice", "drafts", "compaction", "pendingState", "receiptContext", "receiptRegistry", "messageEdit"], {
+      platform: platformMock,
+      dom: { element, button, $: (sel, scope) => scope?.querySelector?.(sel) ?? null },
+      icons: createIconsMock(name => element("svg", name)),
+      popup: popupNoopMock,
+      paneRegistry: createPaneRegistryMock({
+        getMainPaneRef: key => (key === "queuedArea" ? root : null),
+        readMainSessionState: () => mainState,
+      }),
+      queuedEdit: {
+        beginQueuedMessageEdit: (tid, msg) => {
+          began.push([tid, msg.id]);
         },
-        sentDisplay: sentDisplayNoopMock,
-        capabilities: createCapabilitiesMock({ privateInputScope: () => "dev" }),
-        threadCache: { currentThreadDisplay: () => mainState.thread },
-        deletionState: deletionStateNoopMock,
       },
-    ),
+      sentDisplay: sentDisplayNoopMock,
+      capabilities: createCapabilitiesMock({ privateInputScope: () => "dev" }),
+      threadCache: { currentThreadDisplay: () => mainState.thread },
+      deletionState: deletionStateNoopMock,
+    }),
     async loader => {
       const coreStateMod = await loader.importModule("core/state.js");
       coreStateMod.setConnected(true);
@@ -1774,24 +1733,21 @@ test("参考 Codex App：编辑排队消息 A 期间其余排队项编辑按钮�
 
   // 历史消息编辑中时禁用「编辑消息」
   await withHarnessMocks(
-    mockModules(
-      ["attachments", "diagnostics", "notice", "drafts", "compaction", "pendingState", "receiptContext", "receiptRegistry", "queuedEdit"],
-      {
-        platform: platformMock,
-        dom: { element, button, $: (sel, scope) => scope?.querySelector?.(sel) ?? null },
-        icons: createIconsMock(name => element("svg", name)),
-        popup: popupNoopMock,
-        paneRegistry: createPaneRegistryMock({
-          getMainPaneRef: key => (key === "queuedArea" ? root : null),
-          readMainSessionState: () => mainState,
-        }),
-        sentDisplay: sentDisplayNoopMock,
-        capabilities: createCapabilitiesMock({ privateInputScope: () => "dev" }),
-        threadCache: { currentThreadDisplay: () => mainState.thread },
-        deletionState: deletionStateNoopMock,
-        messageEdit: { editingMessage: { id: "hist-1" } },
-      },
-    ),
+    mockModules(["attachments", "diagnostics", "notice", "drafts", "compaction", "pendingState", "receiptContext", "receiptRegistry", "queuedEdit"], {
+      platform: platformMock,
+      dom: { element, button, $: (sel, scope) => scope?.querySelector?.(sel) ?? null },
+      icons: createIconsMock(name => element("svg", name)),
+      popup: popupNoopMock,
+      paneRegistry: createPaneRegistryMock({
+        getMainPaneRef: key => (key === "queuedArea" ? root : null),
+        readMainSessionState: () => mainState,
+      }),
+      sentDisplay: sentDisplayNoopMock,
+      capabilities: createCapabilitiesMock({ privateInputScope: () => "dev" }),
+      threadCache: { currentThreadDisplay: () => mainState.thread },
+      deletionState: deletionStateNoopMock,
+      messageEdit: { editingMessage: { id: "hist-1" } },
+    }),
     async loader => {
       const coreStateMod = await loader.importModule("core/state.js");
       coreStateMod.setConnected(true);
@@ -1832,90 +1788,77 @@ test("排队消息取回即普通草稿：连续取回 A→B 经 removeQueued(re
   const receiptActivity = createLinkedReceiptActivity(() => coreStateMod);
 
   await withHarnessMocks(
-    mockModules(
-      [
-        "attachments",
-        "popup",
-        "receiptRegistry",
-        "promptOptimizationState",
-        "promptEditor",
-        "messageEdit",
-        "model",
-        "sentDisplay",
-        "instances",
-      ],
-      {
-        localInputs: { isLocalInput: entry => entry?.kind === "file" || entry?.kind === "folder" },
-        notice: { notice: (text, error) => notices.push({ text, error: !!error }) },
-        coreActions: {
-          mutate: async (action, payload) => {
-            calls.push({ action, payload });
-            if (action === "removeQueued" && payload.messageId === "q-b" && failRemoveB) {
-              throw new Error("取回 B 失败");
-            }
-            if (payload.messageId === "q-a")
-              return {
-                ok: true,
-                messageId: "q-a",
-                queuedMessages: [msgB],
-                queuedEdits: [],
-                draft: { prompt: "第一条原文", skills: [], images: [imgA], files: [] },
-              };
+    mockModules(["attachments", "popup", "receiptRegistry", "promptOptimizationState", "promptEditor", "messageEdit", "model", "sentDisplay", "instances"], {
+      localInputs: { isLocalInput: entry => entry?.kind === "file" || entry?.kind === "folder" },
+      notice: { notice: (text, error) => notices.push({ text, error: !!error }) },
+      coreActions: {
+        mutate: async (action, payload) => {
+          calls.push({ action, payload });
+          if (action === "removeQueued" && payload.messageId === "q-b" && failRemoveB) {
+            throw new Error("取回 B 失败");
+          }
+          if (payload.messageId === "q-a")
             return {
               ok: true,
-              messageId: "q-b",
-              queuedMessages: [],
+              messageId: "q-a",
+              queuedMessages: [msgB],
               queuedEdits: [],
-              draft: { prompt: "第二条原文", skills: [], images: [], files: [] },
+              draft: { prompt: "第一条原文", skills: [], images: [imgA], files: [] },
             };
-          },
+          return {
+            ok: true,
+            messageId: "q-b",
+            queuedMessages: [],
+            queuedEdits: [],
+            draft: { prompt: "第二条原文", skills: [], images: [], files: [] },
+          };
         },
-        paneRegistry: createPaneRegistryMock({
-          getMainConversationPane: () => ({ threadId: "t1", applyQueueSnapshot: noop, reloadQueue: asyncNoop }),
-          getMainPaneAttachments: () => ({ isLoading: () => false }),
-          getMainPaneComposer: () => ({ state: composerState }),
-          readMainComposerState: () => composerState,
-          getMainPaneRef: key => (key === "prompt" ? prompt : null),
-          readMainSessionState: () => ({
-            selectedId: "t1",
-            creating: false,
-            selectionVersion: 1,
-            queueVersion: 1,
-            thread: { id: "t1", backend: "codex", queuedMessages: [msgA, msgB], queuedEdits: [] },
-          }),
-        }),
-        receiptContext: { ...receiptActivity },
-        draftRestore: {
-          restoreDraft: tid => {
-            const saved = stored.get(tid);
-            prompt.value = saved?.text || "";
-            currentAttachments = (saved?.attachments || []).map(a => ({ ...a }));
-          },
-        },
-        fileMentions: { MAX_FILE_MENTIONS: 32 },
-        inputContent: { queuedMessageInputDraft: queuedTextDraft },
-        drafts: {
-          inputDraftEmpty: draft =>
-            !draft ||
-            (!String(draft.text || "").trim() &&
-              !draft.skills?.length &&
-              !draft.fileMentions?.length &&
-              !draft.inlineQuotes?.length &&
-              !draft.attachments?.length &&
-              !draft.quotes?.length),
-          snapshotDraft: () => ({
-            ...emptyDraft(),
-            text: prompt.value,
-            attachments: currentAttachments.map(a => ({ ...a })),
-          }),
-          storedDraft: tid => stored.get(tid) || emptyDraft(),
-          storeDraft: (tid, draft) => stored.set(tid, structuredClone(draft)),
-        },
-        pendingState: { reportMutationError: error => notices.push({ text: error.message, error: true }) },
-        capabilities: { privateInputScope: s => s?.device?.id || "" },
-        deletionState: deletionStateNoopMock,
       },
-    ),
+      paneRegistry: createPaneRegistryMock({
+        getMainConversationPane: () => ({ threadId: "t1", applyQueueSnapshot: noop, reloadQueue: asyncNoop }),
+        getMainPaneAttachments: () => ({ isLoading: () => false }),
+        getMainPaneComposer: () => ({ state: composerState }),
+        readMainComposerState: () => composerState,
+        getMainPaneRef: key => (key === "prompt" ? prompt : null),
+        readMainSessionState: () => ({
+          selectedId: "t1",
+          creating: false,
+          selectionVersion: 1,
+          queueVersion: 1,
+          thread: { id: "t1", backend: "codex", queuedMessages: [msgA, msgB], queuedEdits: [] },
+        }),
+      }),
+      receiptContext: { ...receiptActivity },
+      draftRestore: {
+        restoreDraft: tid => {
+          const saved = stored.get(tid);
+          prompt.value = saved?.text || "";
+          currentAttachments = (saved?.attachments || []).map(a => ({ ...a }));
+        },
+      },
+      fileMentions: { MAX_FILE_MENTIONS: 32 },
+      inputContent: { queuedMessageInputDraft: queuedTextDraft },
+      drafts: {
+        inputDraftEmpty: draft =>
+          !draft ||
+          (!String(draft.text || "").trim() &&
+            !draft.skills?.length &&
+            !draft.fileMentions?.length &&
+            !draft.inlineQuotes?.length &&
+            !draft.attachments?.length &&
+            !draft.quotes?.length),
+        snapshotDraft: () => ({
+          ...emptyDraft(),
+          text: prompt.value,
+          attachments: currentAttachments.map(a => ({ ...a })),
+        }),
+        storedDraft: tid => stored.get(tid) || emptyDraft(),
+        storeDraft: (tid, draft) => stored.set(tid, structuredClone(draft)),
+      },
+      pendingState: { reportMutationError: error => notices.push({ text: error.message, error: true }) },
+      capabilities: { privateInputScope: s => s?.device?.id || "" },
+      deletionState: deletionStateNoopMock,
+    }),
     async loader => {
       coreStateMod = await loader.importModule("core/state.js");
       coreStateMod.setConnected(true);
@@ -2109,8 +2052,7 @@ test("参考 Codex App：空输入按上键取回最后一条可编辑排队消�
         fileMentions: { MAX_FILE_MENTIONS: 32 },
         inputContent: { queuedMessageInputDraft: queuedTextDraft },
         drafts: {
-          inputDraftEmpty: d =>
-            !d || (!String(d.text || "").trim() && !d.skills?.length && !d.attachments?.length && !d.goalMode && !d.scheduledAtMs),
+          inputDraftEmpty: d => !d || (!String(d.text || "").trim() && !d.skills?.length && !d.attachments?.length && !d.goalMode && !d.scheduledAtMs),
           snapshotDraft: () => draft,
           storedDraft: emptyDraft,
         },
@@ -2260,11 +2202,7 @@ test("参考 Codex App：空输入按上键取回最后一条可编辑排队消�
         stateMod.setConnected(true);
         const shellMod = await loader.importModule("features/shell.js");
         shellMod.shell();
-        assert.equal(
-          capturedPanelOpts?.mountComposer,
-          fakeCreateSessionComposer,
-          "shell.js 须向主面板接入 mountComposer: createSessionComposer",
-        );
+        assert.equal(capturedPanelOpts?.mountComposer, fakeCreateSessionComposer, "shell.js 须向主面板接入 mountComposer: createSessionComposer");
       },
       {
         globals: {
@@ -2740,9 +2678,7 @@ test("审查回归（运行时）：ui/button 静态图文防丢字、权限 ari
         invalidate: noop,
         store: noop,
         read: id =>
-          id === "claude:wsl:b"
-            ? pendingInstB.promise
-            : Promise.resolve({ content: "A指令\n", revision: "ra", exists: true, path: "/a/AGENTS.md" }),
+          id === "claude:wsl:b" ? pendingInstB.promise : Promise.resolve({ content: "A指令\n", revision: "ra", exists: true, path: "/a/AGENTS.md" }),
       },
     });
     await instMounted.show("instructions");
@@ -2846,11 +2782,7 @@ test("审查回归（运行时）：ui/button 静态图文防丢字、权限 ari
             element: el,
             button: btn,
             $: (selector, root = optDoc.body) =>
-              selector === "#prompt"
-                ? optPromptNode
-                : selector === "#prompt-optimize"
-                  ? optBtnNode
-                  : (root?.querySelector?.(selector) ?? null),
+              selector === "#prompt" ? optPromptNode : selector === "#prompt-optimize" ? optBtnNode : (root?.querySelector?.(selector) ?? null),
           },
           icons: createIconsMock(n => el("span", "ui-icon", n)),
           tooltip: { composerTooltips: { hide: noop, set: noop, remove: noop } },
@@ -3062,17 +2994,12 @@ test("审查回归（运行时）：ui/button 静态图文防丢字、权限 ari
         const open1 = promptOptMod.openPromptOptimizationSettings();
         const dialog1 = optDoc.body.querySelector("#prompt-optimization-settings");
         assert.ok(dialog1, "弹窗应挂载到 body");
-        assert.equal(
-          dialog1.querySelector(".prompt-optimization-settings-header")?.querySelector("small"),
-          null,
-          "弹窗头部不再展示旧版供应商副标题",
-        );
+        assert.equal(dialog1.querySelector(".prompt-optimization-settings-header")?.querySelector("small"), null, "弹窗头部不再展示旧版供应商副标题");
         const skel1 = dialog1.querySelector(".prompt-optimization-settings-skeleton");
         assert.ok(skel1, "首读期间应渲染完整骨架");
         const skelCtrls = skel1.querySelectorAll(".ui-skel--ctrl");
         assert.equal(skelCtrls.length, 4, "首读骨架应渲染 4 个 Select 控件占位（会话实例/模型/思考深度/优化风格）");
-        for (const ctrl of skelCtrls)
-          assert.equal(ctrl.style.width || "", "", "骨架 Select 占位不写行内 100% 宽度，交由 style.css 240px 规则统一控制");
+        for (const ctrl of skelCtrls) assert.equal(ctrl.style.width || "", "", "骨架 Select 占位不写行内 100% 宽度，交由 style.css 240px 规则统一控制");
         resolveOpt1({
           ok: true,
           defaults: {
@@ -3089,10 +3016,7 @@ test("审查回归（运行时）：ui/button 静态图文防丢字、权限 ari
         const instanceSel = dialog1.querySelector("#prompt-optimization-instance");
         const modelSel = dialog1.querySelector("#prompt-optimization-model");
         const effortSel = dialog1.querySelector("#prompt-optimization-effort");
-        assert.ok(
-          instanceSel && modelSel && effortSel && dialog1.querySelector("textarea"),
-          "真实表单 4 个 Select 与提示词输入框必须成功渲染",
-        );
+        assert.ok(instanceSel && modelSel && effortSel && dialog1.querySelector("textarea"), "真实表单 4 个 Select 与提示词输入框必须成功渲染");
         assert.equal(instanceSel.value, "codex:local", "默认选中本机 Codex 实例");
         assert.deepEqual(
           instanceSel.selectOptions.map(o => o.value),
@@ -3150,11 +3074,7 @@ test("审查回归（运行时）：ui/button 静态图文防丢字、权限 ari
         const heading2 = dialog2.querySelector(".prompt-optimization-prompt-heading")?.querySelector("span");
         assert.equal(styleBtn2.querySelector(".select-label")?.textContent, "编程", "远端切风格必须重绘 Select 按钮显示文案");
         assert.equal(heading2?.textContent, "编程系统提示词", "远端切风格必须同步更新提示词标题");
-        assert.equal(
-          modelBtn2.querySelector(".select-label")?.textContent,
-          "custom-remote-model",
-          "远端自定义模型必须补入选项并重绘 Select 按钮",
-        );
+        assert.equal(modelBtn2.querySelector(".select-label")?.textContent, "custom-remote-model", "远端自定义模型必须补入选项并重绘 Select 按钮");
         assert.equal(dialog2.querySelector("textarea")?.value, "远端编程模板");
 
         // 409 多端冲突与「重新读取」真流程回归（第 2 轮审查修复）：
@@ -3193,11 +3113,7 @@ test("审查回归（运行时）：ui/button 静态图文防丢字、权限 ari
         optSession.readOnly = false;
         for (const fn of optSharedListeners) fn({ readOnlyChanged: true });
         assert.equal(resetBtn2.disabled, false, "切回可写后恢复默认按钮应恢复可用");
-        assert.equal(
-          dialog2.querySelector(".prompt-optimization-settings-status")?.textContent || "",
-          "",
-          "切回可写后必须清除只读错误文案",
-        );
+        assert.equal(dialog2.querySelector(".prompt-optimization-settings-status")?.textContent || "", "", "切回可写后必须清除只读错误文案");
         dialog2.close();
 
         // 首次未手动选模型时点击优化按钮：收到 model_required 后直接自动打开设置弹窗并展示底栏引导提示，不改动输入草稿
@@ -3206,10 +3122,7 @@ test("审查回归（运行时）：ui/button 静态图文防丢字、权限 ari
         await nextTick();
         const autoDialog = optDoc.body.querySelector("#prompt-optimization-settings");
         assert.ok(autoDialog, "首次未选模型点击优化时应直接自动打开提示词优化设置弹窗");
-        assert.match(
-          autoDialog.querySelector(".prompt-optimization-settings-status")?.textContent || "",
-          /请先选择提示词优化的会话实例和模型/,
-        );
+        assert.match(autoDialog.querySelector(".prompt-optimization-settings-status")?.textContent || "", /请先选择提示词优化的会话实例和模型/);
         assert.equal(optPromptNode.value, "帮我优化一下草稿", "自动弹出设置框期间不得修改原输入草稿");
         autoDialog.close();
       },
@@ -3401,11 +3314,7 @@ test("审查回归（运行时）：定时任务、远程会话、文件浏览�
         saveServiceBtn.click();
         await nextTick();
         assert.equal(saveServiceBtn.getAttribute("aria-busy"), "true", "顶部「保存并应用」必须启用锁宽 Loading");
-        assert.equal(
-          saveServiceBtn.querySelector(".ui-button-label")?.textContent,
-          "保存并应用",
-          "顶部保存按钮不得切换为“处理中…”改变宽度",
-        );
+        assert.equal(saveServiceBtn.querySelector(".ui-button-label")?.textContent, "保存并应用", "顶部保存按钮不得切换为“处理中…”改变宽度");
         assert.equal(zrokActionBtn.getAttribute("aria-busy"), "false", "点顶部保存时 zrok 按钮不得串台转圈");
         assert.equal(zrokTestBtn.getAttribute("aria-busy"), "false", "点顶部保存时 zrok 测试按钮不得串台转圈");
         assert.equal(ngrokSaveBtn.getAttribute("aria-busy"), "false", "点顶部保存时 ngrok 保存按钮不得串台转圈");
@@ -3520,10 +3429,7 @@ test("审查回归（运行时）：定时任务、远程会话、文件浏览�
         const searchWrap = sfHost.querySelector(".session-files-search-host");
         const spinnerEl = searchWrap.querySelector(".session-files-search-spinner");
         const clearBtnEl = searchWrap.querySelector(".ui-input-search-clear");
-        assert.ok(
-          searchWrap.children.indexOf(spinnerEl) < searchWrap.children.indexOf(clearBtnEl),
-          "搜索微旋转环必须位于清除按钮之前以保留 :last-child 圆角",
-        );
+        assert.ok(searchWrap.children.indexOf(spinnerEl) < searchWrap.children.indexOf(clearBtnEl), "搜索微旋转环必须位于清除按钮之前以保留 :last-child 圆角");
         await sf.open();
         const metaText = sfHost.querySelector(".session-files-meta-text");
         assert.equal(metaText.textContent, "此目录为空。");
@@ -3579,11 +3485,7 @@ test("审查回归（运行时）：定时任务、远程会话、文件浏览�
   assert.equal(sheet.hasDeclaration(".instance-identity-hint", "max-width", "100%"), true);
   assert.equal(sheet.hasDeclaration(".instance-api-skeleton-row", "display", "grid"), true);
   assert.equal(
-    sheet.hasDeclaration(
-      ".instance-api-skeleton-row",
-      "grid-template-columns",
-      /^minmax\(0,\s*36fr\) minmax\(0,\s*40fr\) minmax\(0,\s*24fr\)$/,
-    ),
+    sheet.hasDeclaration(".instance-api-skeleton-row", "grid-template-columns", /^minmax\(0,\s*36fr\) minmax\(0,\s*40fr\) minmax\(0,\s*24fr\)$/),
     true,
   );
   const scanbarKf = sheet.getKeyframes("ui-scanbar")[0];
@@ -3756,21 +3658,18 @@ test("排队取回即普通草稿（审查回归）：多 Skill 平移合并不�
     thread: { id: "t1", backend: "codex", queuedMessages: [msgA, msgB], capabilities: {} },
   };
   await withHarnessMocks(
-    mockModules(
-      ["attachments", "diagnostics", "notice", "drafts", "compaction", "pendingState", "receiptRegistry", "messageEdit", "queuedEdit"],
-      {
-        platform: platformMock,
-        dom: { element: el, button: btn, $: (sel, scope) => scope?.querySelector?.(sel) ?? null },
-        icons: createIconsMock(name => el("svg", name)),
-        popup: popupNoopMock,
-        paneRegistry: createPaneRegistryMock({ readMainSessionState: () => mainState }),
-        receiptContext: { captureReceiptOwner: () => ({}) },
-        sentDisplay: sentDisplayNoopMock,
-        capabilities: createCapabilitiesMock({ privateInputScope: () => "dev" }),
-        threadCache: { currentThreadDisplay: () => mainState.thread },
-        deletionState: deletionStateNoopMock,
-      },
-    ),
+    mockModules(["attachments", "diagnostics", "notice", "drafts", "compaction", "pendingState", "receiptRegistry", "messageEdit", "queuedEdit"], {
+      platform: platformMock,
+      dom: { element: el, button: btn, $: (sel, scope) => scope?.querySelector?.(sel) ?? null },
+      icons: createIconsMock(name => el("svg", name)),
+      popup: popupNoopMock,
+      paneRegistry: createPaneRegistryMock({ readMainSessionState: () => mainState }),
+      receiptContext: { captureReceiptOwner: () => ({}) },
+      sentDisplay: sentDisplayNoopMock,
+      capabilities: createCapabilitiesMock({ privateInputScope: () => "dev" }),
+      threadCache: { currentThreadDisplay: () => mainState.thread },
+      deletionState: deletionStateNoopMock,
+    }),
     async loader => {
       const coreStateMod = await loader.importModule("core/state.js");
       coreStateMod.setConnected(true);
@@ -4158,11 +4057,7 @@ test("排队取回即普通草稿（审查回归）：多 Skill 平移合并不�
         const hostNo = qEl("div");
         allowRecovery = false;
         recMod.renderQueuedEditRecoveryControls(hostNo, "claude-side-1", "edit-1", sidePane);
-        assert.deepEqual(
-          capCalls.at(-1),
-          { name: "queueEditRecovery", tid: "claude-side-1", tobj: sideThread },
-          "恢复控件须按目标会话能力判定",
-        );
+        assert.deepEqual(capCalls.at(-1), { name: "queueEditRecovery", tid: "claude-side-1", tobj: sideThread }, "恢复控件须按目标会话能力判定");
         assert.ok(hostNo.querySelector(".queued-edit-recovery-text"), "不支持 queueEditRecovery 时须显示升级提示");
 
         const hostYes = qEl("div");
@@ -4198,71 +4093,58 @@ test("排队取回即普通草稿（深度审查回归）：定时首空格保�
   const receiptActivity = createLinkedReceiptActivity(() => coreStateMod);
 
   await withHarnessMocks(
-    mockModules(
-      [
-        "popup",
-        "receiptRegistry",
-        "optionsState",
-        "promptOptimizationState",
-        "promptEditor",
-        "messageEdit",
-        "model",
-        "sentDisplay",
-        "instances",
-      ],
-      {
-        attachments: { attachmentsFromQueuedMessage: async msg => msg._mockAttachments || [] },
-        localInputs: { isLocalInput: entry => entry?.kind === "file" || entry?.kind === "folder" },
-        notice: { notice: (text, error) => notices.push({ text, error: !!error }) },
-        coreActions: {
-          mutate: async (action, payload, options) => {
-            calls.push({ action, payload, options });
-            return { ok: true, messageId: payload.messageId, queuedMessages: [], queuedEdits: [] };
-          },
+    mockModules(["popup", "receiptRegistry", "optionsState", "promptOptimizationState", "promptEditor", "messageEdit", "model", "sentDisplay", "instances"], {
+      attachments: { attachmentsFromQueuedMessage: async msg => msg._mockAttachments || [] },
+      localInputs: { isLocalInput: entry => entry?.kind === "file" || entry?.kind === "folder" },
+      notice: { notice: (text, error) => notices.push({ text, error: !!error }) },
+      coreActions: {
+        mutate: async (action, payload, options) => {
+          calls.push({ action, payload, options });
+          return { ok: true, messageId: payload.messageId, queuedMessages: [], queuedEdits: [] };
         },
-        paneRegistry: {
-          getMainConversationPane: () => ({ threadId: "t1", applyQueueSnapshot: noop, reloadQueue: asyncNoop }),
-          getMainPaneAttachments: () => ({ isLoading: () => false }),
-          getMainPaneRef: key => (key === "prompt" ? prompt : null),
-          readMainSessionState: () => ({
-            selectedId: "t1",
-            creating: false,
-            selectionVersion: 1,
-            queueVersion: 1,
-            thread: { id: "t1", backend: "codex", queuedMessages: [], queuedEdits: [] },
-          }),
-        },
-        receiptContext: { ...receiptActivity },
-        draftRestore: {
-          restoreDraft: tid => {
-            prompt.value = stored.get(tid)?.text || "";
-          },
-        },
-        fileMentions: { MAX_FILE_MENTIONS: 32 },
-        inputContent: {
-          queuedMessageInputDraft: msg => ({
-            text: msg.context?.composerDraft?.text ?? msg.text ?? "",
-            skills: msg.context?.composerDraft?.skills || [],
-            fileMentions: msg.context?.composerDraft?.fileMentions || [],
-            inlineQuotes: msg.context?.composerDraft?.inlineQuotes || [],
-            quotes: msg.context?.quotes || [],
-          }),
-        },
-        drafts: {
-          inputDraftEmpty: d => !d || (!String(d.text || "").trim() && draftHasNoExtras(d)),
-          snapshotDraft: () => ({
-            ...emptyDraft(),
-            text: prompt.value,
-            quotes: Array.from({ length: 5 }, (_, idx) => ({ id: `top-${idx}`, kind: "message", text: `q-${idx}` })),
-          }),
-          storedDraft: tid => stored.get(tid) || emptyDraft(),
-          storeDraft: (tid, draft) => stored.set(tid, structuredClone(draft)),
-        },
-        pendingState: { reportMutationError: error => notices.push({ text: error.message, error: true }) },
-        capabilities: { privateInputScope: s => s?.device?.id || "" },
-        deletionState: deletionStateNoopMock,
       },
-    ),
+      paneRegistry: {
+        getMainConversationPane: () => ({ threadId: "t1", applyQueueSnapshot: noop, reloadQueue: asyncNoop }),
+        getMainPaneAttachments: () => ({ isLoading: () => false }),
+        getMainPaneRef: key => (key === "prompt" ? prompt : null),
+        readMainSessionState: () => ({
+          selectedId: "t1",
+          creating: false,
+          selectionVersion: 1,
+          queueVersion: 1,
+          thread: { id: "t1", backend: "codex", queuedMessages: [], queuedEdits: [] },
+        }),
+      },
+      receiptContext: { ...receiptActivity },
+      draftRestore: {
+        restoreDraft: tid => {
+          prompt.value = stored.get(tid)?.text || "";
+        },
+      },
+      fileMentions: { MAX_FILE_MENTIONS: 32 },
+      inputContent: {
+        queuedMessageInputDraft: msg => ({
+          text: msg.context?.composerDraft?.text ?? msg.text ?? "",
+          skills: msg.context?.composerDraft?.skills || [],
+          fileMentions: msg.context?.composerDraft?.fileMentions || [],
+          inlineQuotes: msg.context?.composerDraft?.inlineQuotes || [],
+          quotes: msg.context?.quotes || [],
+        }),
+      },
+      drafts: {
+        inputDraftEmpty: d => !d || (!String(d.text || "").trim() && draftHasNoExtras(d)),
+        snapshotDraft: () => ({
+          ...emptyDraft(),
+          text: prompt.value,
+          quotes: Array.from({ length: 5 }, (_, idx) => ({ id: `top-${idx}`, kind: "message", text: `q-${idx}` })),
+        }),
+        storedDraft: tid => stored.get(tid) || emptyDraft(),
+        storeDraft: (tid, draft) => stored.set(tid, structuredClone(draft)),
+      },
+      pendingState: { reportMutationError: error => notices.push({ text: error.message, error: true }) },
+      capabilities: { privateInputScope: s => s?.device?.id || "" },
+      deletionState: deletionStateNoopMock,
+    }),
     async loader => {
       coreStateMod = await loader.importModule("core/state.js");
       coreStateMod.setConnected(true);
@@ -4627,11 +4509,7 @@ test("定时任务重设计（运行时）：筛选搜索、纯 Switch 过期引
         .click();
       await nextTick();
       await nextTick();
-      assert.equal(
-        modeTabs.find(t => t.dataset.segmentedValue === "weekday").getAttribute("aria-selected"),
-        "true",
-        "30 9 * * 1-5 应回显为工作日模式",
-      );
+      assert.equal(modeTabs.find(t => t.dataset.segmentedValue === "weekday").getAttribute("aria-selected"), "true", "30 9 * * 1-5 应回显为工作日模式");
       assert.equal(root.querySelectorAll(".scheduled-history-row").length, 2, "编辑页左栏应展示历史运行记录");
       assert.equal(root.querySelectorAll(".scheduled-preview-run").length, 3, "计划预览盒应展示 3 次未来触发时刻");
       modeTabs.find(t => t.dataset.segmentedValue === "cron").click();
@@ -4700,16 +4578,8 @@ test("定时任务重设计（运行时）：筛选搜索、纯 Switch 过期引
     false,
     "执行目标 2×2 网格不再保留割裂的 240px 模型定宽",
   );
-  assert.equal(
-    sheet.hasDeclaration(".ui-segmented.scheduled-mode-segmented", "display", "grid"),
-    true,
-    "6 模式分段须提升特指度覆盖后置 .ui-segmented",
-  );
-  assert.equal(
-    sheet.hasDeclaration(".ui-input.scheduled-cron-input", "font-family", /^ui-monospace\b/),
-    true,
-    "Cron 输入框须提升特指度保留等宽字体",
-  );
+  assert.equal(sheet.hasDeclaration(".ui-segmented.scheduled-mode-segmented", "display", "grid"), true, "6 模式分段须提升特指度覆盖后置 .ui-segmented");
+  assert.equal(sheet.hasDeclaration(".ui-input.scheduled-cron-input", "font-family", /^ui-monospace\b/), true, "Cron 输入框须提升特指度保留等宽字体");
   assert.equal(sheet.hasDeclaration(".text-button.scheduled-prompt-toggle", "padding", "0"), true, "展开提示按钮须提升特指度对齐左侧正文");
   assert.equal(sheet.hasDeclaration(".ui-button.scheduled-retry-btn", "color", "var(--danger)"), true, "错误重试按钮须保留危险语义色");
 
@@ -4789,11 +4659,7 @@ test("会话内容流光每行统一单波束（长行首尾呼应 + 短行最�
   assert.ok(workingLabelDecls.size > 0, "应存在基础 .working-label 规则");
   assert.equal(workingLabelDecls.get("--working-shimmer-beam"), "11em", "固定流光波束宽应为 11em");
   assert.equal(workingLabelDecls.get("--working-shimmer-min-cycle"), "40em", "短行最小周期应为 40em 以保证休止间隔");
-  assert.match(
-    workingLabelDecls.get("--working-shimmer-peak") || "",
-    /var\(--accent-text,\s*var\(--accent\)\)/,
-    "波峰微光必须混入经明暗校正的 --accent-text",
-  );
+  assert.match(workingLabelDecls.get("--working-shimmer-peak") || "", /var\(--accent-text,\s*var\(--accent\)\)/, "波峰微光必须混入经明暗校正的 --accent-text");
   assert.match(
     workingLabelDecls.get("--working-shimmer-soft") || "",
     /var\(--accent-text,\s*var\(--accent\)\)/,
@@ -4805,10 +4671,7 @@ test("会话内容流光每行统一单波束（长行首尾呼应 + 短行最�
     /^linear-gradient\(102deg,\s*transparent 0%,.*var\(--working-shimmer-peak\).*,\s*transparent 100%\)$/,
   );
   assert.match(workingLabelDecls.get("background-image") || "", /^var\(--working-shimmer-wave\),\s*var\(--working-shimmer-wave\)$/);
-  assert.match(
-    workingLabelDecls.get("background-size") || "",
-    /^var\(--working-shimmer-beam\) 100%,\s*var\(--working-shimmer-beam\) 100%$/,
-  );
+  assert.match(workingLabelDecls.get("background-size") || "", /^var\(--working-shimmer-beam\) 100%,\s*var\(--working-shimmer-beam\) 100%$/);
   assert.match(workingLabelDecls.get("background-repeat") || "", /^no-repeat,\s*no-repeat$/, "禁止 repeat-x 以杜绝长行同行出现多个流光");
   assert.match(
     workingLabelDecls.get("background-position") || "",
@@ -4839,16 +4702,8 @@ test("会话内容流光每行统一单波束（长行首尾呼应 + 短行最�
     ["显式暗色主题", explicitDarkDecls],
   ]) {
     assert.ok(decls.size > 0, `${label} 必须定义暗色 .working-label 色标`);
-    assert.match(
-      decls.get("--working-shimmer-peak") || "",
-      /#fff.*var\(--accent-text,\s*var\(--accent\)\)/,
-      `${label} 波峰须混入 #fff 与 --accent-text`,
-    );
-    assert.match(
-      decls.get("--working-shimmer-soft") || "",
-      /var\(--accent-text,\s*var\(--accent\)\)/,
-      `${label} 边缘柔光须使用 --accent-text`,
-    );
+    assert.match(decls.get("--working-shimmer-peak") || "", /#fff.*var\(--accent-text,\s*var\(--accent\)\)/, `${label} 波峰须混入 #fff 与 --accent-text`);
+    assert.match(decls.get("--working-shimmer-soft") || "", /var\(--accent-text,\s*var\(--accent\)\)/, `${label} 边缘柔光须使用 --accent-text`);
   }
 
   const reducedMotion = { media: "prefers-reduced-motion: reduce" };
@@ -5089,11 +4944,7 @@ test("流式输出优化（阶段 2）：StreamTextPacer 自适应匀吐、代�
       ],
     ]);
     seedStreamPacerFromTurns(restoredTurns);
-    assert.equal(
-      streamPacerRenderState("t2:r2").displayedLength,
-      -1,
-      "折叠态思考不得在 seedStreamPacerFromTurns 中预种入，避免后续展开 seedIfNew 失效",
-    );
+    assert.equal(streamPacerRenderState("t2:r2").displayedLength, -1, "折叠态思考不得在 seedStreamPacerFromTurns 中预种入，避免后续展开 seedIfNew 失效");
     const afterReturn = syncStreamText("t2:m2", existingText, { running: true });
     assert.equal(afterReturn.text, existingText, "切回活跃会话不得从第 0 字重播打字机");
     assert.equal(afterReturn.active, false);
@@ -5109,11 +4960,7 @@ test("流式输出优化（阶段 2）：StreamTextPacer 自适应匀吐、代�
     stepStreamPacerForTest(16.67);
     assert.deepEqual(lastDirtyKeys, ["t2:m2"], "stepFrame 应向 onTick 传递脏 key 列表以支持局部刷新快路径");
     assert.equal(flushStreamPacer(), true);
-    assert.equal(
-      syncStreamText("t2:m2", sameLenRevised, { running: true }).text,
-      sameLenRevised,
-      "未展示尾部发生等长修订时必须同步吐出修订后的新文本",
-    );
+    assert.equal(syncStreamText("t2:m2", sameLenRevised, { running: true }).text, sameLenRevised, "未展示尾部发生等长修订时必须同步吐出修订后的新文本");
 
     // 5) 后台标签页（document.hidden = true）接收流式增量时保持游标同步，切回前台绝不从第 0 字重播
     clearStreamPacer();
@@ -5180,10 +5027,7 @@ test("流式输出优化（阶段 2）：CJK 友好 ** / *** / ~~ 扩展、L1 �
     );
     assert.equal(markdown("出现**“卡顿 → 整块跳出”**现象").trim(), "<p>出现<strong>“卡顿 → 整块跳出”</strong>现象</p>");
     assert.equal(markdown("包括**A（说明）**和**B：**结束").trim(), "<p>包括<strong>A（说明）</strong>和<strong>B：</strong>结束</p>");
-    assert.equal(
-      markdown("支持**100%**兼容，延迟**< 2ms**完成").trim(),
-      "<p>支持<strong>100%</strong>兼容，延迟<strong>&lt; 2ms</strong>完成</p>",
-    );
+    assert.equal(markdown("支持**100%**兼容，延迟**< 2ms**完成").trim(), "<p>支持<strong>100%</strong>兼容，延迟<strong>&lt; 2ms</strong>完成</p>");
     assert.equal(markdown("这是**(26.1120)**").trim(), "<p>这是<strong>(26.1120)</strong></p>");
     assert.equal(markdown("保留~~「旧方案」~~继续").trim(), "<p>保留<del>「旧方案」</del>继续</p>");
     assert.equal(markdown("这是***三重强调：***后续").trim(), "<p>这是<strong><em>三重强调：</em></strong>后续</p>");
@@ -5217,9 +5061,7 @@ test("流式输出优化（阶段 2）：CJK 友好 ** / *** / ~~ 扩展、L1 �
     );
     assert.equal(stabilizeStreamingMarkdown("位于 [items.js](assets/harness/features/messages/items.js#L196"), "位于 ");
     assert.equal(
-      stabilizeStreamingMarkdown(
-        "位于 [media.js](file:///E:/code/junes/github/CodexPlusPlus/assets/harness/features/messages/media.js#L192",
-      ),
+      stabilizeStreamingMarkdown("位于 [media.js](file:///E:/code/junes/github/CodexPlusPlus/assets/harness/features/messages/media.js#L192"),
       "位于 ",
     );
     assert.equal(stabilizeStreamingMarkdown("图片\n![alt](https://example.com/a.png"), "图片\n");
@@ -5242,14 +5084,8 @@ test("流式输出优化（阶段 2）：CJK 友好 ** / *** / ~~ 扩展、L1 �
     assert.match(markdown("说明段落\n---"), /<p>说明段落<\/p>[\s\S]*<hr\s*\/?>/);
     assert.match(markdown("文档标题\n===", [], { fileDocument: true }), /<h1\b[^>]*>文档标题<\/h1>/, "文件预览文档保留标准 Setext 标题");
     // 裸本地路径尾部不完整行号暂隐防微闪，但不误伤带协议的 HTTP URL
-    assert.equal(
-      stabilizeStreamingMarkdown("参见 assets/harness/features/messages/media.js#L"),
-      "参见 assets/harness/features/messages/media.js",
-    );
-    assert.equal(
-      stabilizeStreamingMarkdown("参见 assets/harness/features/messages/media.js#L192"),
-      "参见 assets/harness/features/messages/media.js#L192",
-    );
+    assert.equal(stabilizeStreamingMarkdown("参见 assets/harness/features/messages/media.js#L"), "参见 assets/harness/features/messages/media.js");
+    assert.equal(stabilizeStreamingMarkdown("参见 assets/harness/features/messages/media.js#L192"), "参见 assets/harness/features/messages/media.js#L192");
     assert.equal(stabilizeStreamingMarkdown("参见 https://example.com/foo/bar.js:"), "参见 https://example.com/foo/bar.js:");
     assert.equal(stabilizeStreamingMarkdown("参见 https://example.com/foo/bar.js#L"), "参见 https://example.com/foo/bar.js#L");
     // 流式未闭合 ** / ~~ 自动补全，同时严格避免把纯文字 **（Glob/幂运算/解包/列举/URL/缩进代码）误判为加粗
@@ -5257,47 +5093,15 @@ test("流式输出优化（阶段 2）：CJK 友好 ** / *** / ~~ 扩展、L1 �
     assert.equal(markdown(stabilizeStreamingMarkdown("请看 **粗体 *斜体*")).trim(), "<p>请看 <strong>粗体 <em>斜体</em></strong></p>");
     assert.equal(markdown(stabilizeStreamingMarkdown("请看 **粗体*")).trim(), "<p>请看 <strong>粗体</strong></p>");
     assert.equal(markdown(stabilizeStreamingMarkdown("数值 5** 和 **未闭合")).trim(), "<p>数值 5** 和 <strong>未闭合</strong></p>");
-    assert.equal(
-      stabilizeStreamingMarkdown("如 \\` 字符后 **未闭合"),
-      "如 \\` 字符后 **未闭合**",
-      "autoCloseLineDelimiter 不得将转义反引号误判为行内代码起点",
-    );
-    assert.equal(
-      stabilizeStreamingMarkdown("**未闭合 \\` 后半*"),
-      "**未闭合 \\` 后半**",
-      "countStandaloneSingleStars 不得将转义反引号误判为行内代码起点",
-    );
-    assert.equal(
-      stabilizeStreamingMarkdown("**bold \\*** and more"),
-      "**bold \\*** and more",
-      "转义 \\* 后紧跟的 ** 是有效闭合定界符，不得重复补全",
-    );
-    assert.equal(
-      stabilizeStreamingMarkdown("~~strike \\~~~ and more"),
-      "~~strike \\~~~ and more",
-      "转义 \\~ 后紧跟的 ~~ 是有效闭合定界符，不得重复补全",
-    );
-    assert.equal(
-      stabilizeStreamingMarkdown("**bold \\**more"),
-      "**bold \\**more",
-      "转义 \\* 后紧跟的未转义单 * 须计入单星奇偶，避免拆裂外层加粗",
-    );
+    assert.equal(stabilizeStreamingMarkdown("如 \\` 字符后 **未闭合"), "如 \\` 字符后 **未闭合**", "autoCloseLineDelimiter 不得将转义反引号误判为行内代码起点");
+    assert.equal(stabilizeStreamingMarkdown("**未闭合 \\` 后半*"), "**未闭合 \\` 后半**", "countStandaloneSingleStars 不得将转义反引号误判为行内代码起点");
+    assert.equal(stabilizeStreamingMarkdown("**bold \\*** and more"), "**bold \\*** and more", "转义 \\* 后紧跟的 ** 是有效闭合定界符，不得重复补全");
+    assert.equal(stabilizeStreamingMarkdown("~~strike \\~~~ and more"), "~~strike \\~~~ and more", "转义 \\~ 后紧跟的 ~~ 是有效闭合定界符，不得重复补全");
+    assert.equal(stabilizeStreamingMarkdown("**bold \\**more"), "**bold \\**more", "转义 \\* 后紧跟的未转义单 * 须计入单星奇偶，避免拆裂外层加粗");
     assert.equal(stabilizeStreamingMarkdown("**bold \\**"), "**bold \\***", "转义 \\* 后的末尾半星 * 须合并补单 * 而非追加 **");
-    assert.equal(
-      stabilizeStreamingMarkdown("**https://example.com/**"),
-      "**https://example.com/**",
-      "已打开 ** 时裸 URL 末尾的闭合 ** 不得被 URL 跳扫吞掉",
-    );
-    assert.equal(
-      stabilizeStreamingMarkdown("~~https://example.com/~~"),
-      "~~https://example.com/~~",
-      "已打开 ~~ 时裸 URL 末尾的闭合 ~~ 不得被 URL 跳扫吞掉",
-    );
-    assert.equal(
-      stabilizeStreamingMarkdown("**https://example.com** 说明"),
-      "**https://example.com** 说明",
-      "裸 URL 紧跟闭合 ** 后不得在行尾重复追加 **",
-    );
+    assert.equal(stabilizeStreamingMarkdown("**https://example.com/**"), "**https://example.com/**", "已打开 ** 时裸 URL 末尾的闭合 ** 不得被 URL 跳扫吞掉");
+    assert.equal(stabilizeStreamingMarkdown("~~https://example.com/~~"), "~~https://example.com/~~", "已打开 ~~ 时裸 URL 末尾的闭合 ~~ 不得被 URL 跳扫吞掉");
+    assert.equal(stabilizeStreamingMarkdown("**https://example.com** 说明"), "**https://example.com** 说明", "裸 URL 紧跟闭合 ** 后不得在行尾重复追加 **");
     assert.equal(
       stabilizeStreamingMarkdown("参考 https://example.com/foo，**未闭合"),
       "参考 https://example.com/foo，**未闭合**",
@@ -5346,10 +5150,7 @@ test("流式输出优化（阶段 2）：CJK 友好 ** / *** / ~~ 扩展、L1 �
     ]) {
       assert.equal(stabilizeStreamingMarkdown(literalLine), literalLine, `流式稳定器不得补全纯文本星号/波浪线: ${literalLine}`);
       const rendered = markdown(stabilizeStreamingMarkdown(literalLine));
-      assert.ok(
-        !rendered.includes("<strong>") && !rendered.includes("<del>"),
-        `纯文本星号/波浪线不得渲染为加粗或删除线: ${literalLine} => ${rendered}`,
-      );
+      assert.ok(!rendered.includes("<strong>") && !rendered.includes("<del>"), `纯文本星号/波浪线不得渲染为加粗或删除线: ${literalLine} => ${rendered}`);
     }
     assert.ok(!stabilizeStreamingMarkdown("中文**(a)***").includes("*****"), "末尾已有 *** 时不得拼接为 *****");
     assert.equal(stabilizeStreamingMarkdown("```js\nconst a = [1, 2"), "```js\nconst a = [1, 2");
@@ -5359,11 +5160,7 @@ test("流式输出优化（阶段 2）：CJK 友好 ** / *** / ~~ 扩展、L1 �
       "`multi-line\ncode [unclosed` and done",
       "跨行行内代码在末行闭合后不得误裁代码内部方括号",
     );
-    assert.equal(
-      stabilizeStreamingMarkdown("``multi-line\n[a](b`` ok"),
-      "``multi-line\n[a](b`` ok",
-      "双反引号跨行代码在末行闭合后不得误裁",
-    );
+    assert.equal(stabilizeStreamingMarkdown("``multi-line\n[a](b`` ok"), "``multi-line\n[a](b`` ok", "双反引号跨行代码在末行闭合后不得误裁");
     assert.equal(stabilizeStreamingMarkdown("- [x] 已完成任务"), "- [x] 已完成任务");
     assert.equal(stabilizeStreamingMarkdown("数组 items[0] 正常"), "数组 items[0] 正常");
 

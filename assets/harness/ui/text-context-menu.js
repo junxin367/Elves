@@ -154,8 +154,7 @@ function captureEditableSelection(element) {
     }
   }
   const pmRange = typeof element.captureSelectionRange === "function" ? element.captureSelectionRange() : null;
-  const customRange =
-    typeof element.setRangeText === "function" && typeof element.selectionStart === "number" && typeof element.selectionEnd === "number";
+  const customRange = typeof element.setRangeText === "function" && typeof element.selectionStart === "number" && typeof element.selectionEnd === "number";
   const start = customRange ? element.selectionStart : 0;
   const end = customRange ? element.selectionEnd : 0;
   if (!text && customRange && end > start) {
@@ -238,8 +237,7 @@ function applyEditableReplacement(element, snapshot, replacement, selectionMode,
     return;
   }
   if (typeof element.setRangeText === "function" && snapshot?.supportsRange) {
-    const pmRange =
-      snapshot.pmRange && Number.isInteger(snapshot.pmRange.pmFrom) ? { from: snapshot.pmRange.pmFrom, to: snapshot.pmRange.pmTo } : null;
+    const pmRange = snapshot.pmRange && Number.isInteger(snapshot.pmRange.pmFrom) ? { from: snapshot.pmRange.pmFrom, to: snapshot.pmRange.pmTo } : null;
     element.setRangeText(replacement, snapshot.start, snapshot.end, selectionMode, {
       pmRange,
       separateHistory: true,
@@ -306,11 +304,7 @@ export function selectionContainsPoint(selection, x, y, target = null) {
       const rects = [...range.getClientRects()].filter(rect => rect && (rect.width > 0 || rect.height > 0));
       if (rects.length) {
         checkedRects = true;
-        if (
-          rects.some(
-            rect => x >= rect.left - tolerance && x <= rect.right + tolerance && y >= rect.top - tolerance && y <= rect.bottom + tolerance,
-          )
-        ) {
+        if (rects.some(rect => x >= rect.left - tolerance && x <= rect.right + tolerance && y >= rect.top - tolerance && y <= rect.bottom + tolerance)) {
           return true;
         }
       }
@@ -364,9 +358,7 @@ function createContextAnchor(target, { label, menuOptions, skipAnchorBounds = fa
     // 右键菜单打开后左键点击正文或输入框自身应立即收起弹层，因此锚点不吞掉外部点击检测。
     contains: () => false,
     focus: options =>
-      typeof hostElement?.focusForContextMenu === "function"
-        ? hostElement.focusForContextMenu({ intent: "passive-restore" })
-        : hostElement?.focus?.(options),
+      typeof hostElement?.focusForContextMenu === "function" ? hostElement.focusForContextMenu({ intent: "passive-restore" }) : hostElement?.focus?.(options),
   };
 }
 
@@ -389,20 +381,13 @@ function isKeyboardContextMenu(event) {
   return !hasFiniteContextPoint(event);
 }
 
-export function installTextContextMenu({
-  root = document,
-  isDesktopClient = defaultIsDesktopClient,
-  onPaste = null,
-  getQuoteAction = null,
-} = {}) {
+export function installTextContextMenu({ root = document, isDesktopClient = defaultIsDesktopClient, onPaste = null, getQuoteAction = null } = {}) {
   const handleContextMenu = event => {
     if (event.defaultPrevented) return;
     if (isTouchOnlyContext(event, isDesktopClient)) return;
     const target = resolveElement(event.target);
     // 已打开的公共菜单、会话菜单或划词引用浮层内部不再嵌套打开新的上下文弹层，避免顶掉当前浮层。
-    if (
-      target?.closest?.(".ui-popup, .ui-menu, .session-related-menu, .quote-selection-toolbar, .quote-mobile-bar, .quote-preview-popover")
-    ) {
+    if (target?.closest?.(".ui-popup, .ui-menu, .session-related-menu, .quote-selection-toolbar, .quote-mobile-bar, .quote-preview-popover")) {
       if (isDesktopClient()) event.preventDefault();
       return;
     }
@@ -474,8 +459,7 @@ export function installTextContextMenu({
                 const result = await customPaste({ element: editable, snapshot, shortcuts });
                 if (result?.handled) {
                   if (typeof result.text === "string" && result.text !== "" && !isBlockedEditable(editable)) {
-                    const normalized =
-                      editable.tagName === "INPUT" ? result.text.replace(/[\r\n]+/g, "") : result.text.replace(/\r\n?/g, "\n");
+                    const normalized = editable.tagName === "INPUT" ? result.text.replace(/[\r\n]+/g, "") : result.text.replace(/\r\n?/g, "\n");
                     // 空剪贴板或归一化后为空串时直接返回，避免误删当前已选文本。
                     if (normalized === "") return;
                     applyEditableReplacement(editable, snapshot, normalized, "end", "insertFromPaste");
@@ -513,9 +497,7 @@ export function installTextContextMenu({
           },
         ],
       });
-      const position = keyboardTrigger
-        ? selectionFallbackPosition(globalThis.window?.getSelection?.(), editable)
-        : { x: event.clientX, y: event.clientY };
+      const position = keyboardTrigger ? selectionFallbackPosition(globalThis.window?.getSelection?.(), editable) : { x: event.clientX, y: event.clientY };
       openPopup(anchor, {
         position,
         focus: keyboardTrigger,

@@ -36,16 +36,8 @@ test("当前仓库执行 sync-harness-preloads --check 返回 0 差异且排除�
   assert.equal(result.preloads.includes("app.js"), false, "入口 app.js 自身不应出现在 modulepreload 中");
   assert.equal(result.preloads.includes("pwa.js"), false, '已由 <script type="module"> 加载的 pwa.js 不应重复预加载');
   assert.equal(result.preloads.includes("features/appearance/dialog.js"), false, "动态导入的设置页入口不应进入首屏 modulepreload");
-  assert.equal(
-    result.preloads.includes("features/settings/conversation-naming.js"),
-    false,
-    "解耦后的会话命名设置模块不应进入首屏 modulepreload",
-  );
-  assert.equal(
-    result.preloads.includes("features/settings/instance-settings-cache.js"),
-    false,
-    "解耦后的实例设置缓存模块不应进入首屏 modulepreload",
-  );
+  assert.equal(result.preloads.includes("features/settings/conversation-naming.js"), false, "解耦后的会话命名设置模块不应进入首屏 modulepreload");
+  assert.equal(result.preloads.includes("features/settings/instance-settings-cache.js"), false, "解耦后的实例设置缓存模块不应进入首屏 modulepreload");
 
   const cli = spawnHiddenSync(process.execPath, [syncScriptPath, "--check"], {
     cwd: repoRoot,
@@ -62,11 +54,7 @@ test("临时目录迷你项目：--check 捕获缺失/陈旧/游离 preload，--
     const assetRoot = join(tempRoot, "assets/harness");
     await writeFixtureFile(assetRoot, "pwa.js", "export const pwaReady = true;\n");
     await writeFixtureFile(assetRoot, "ui/btn.js", "export const makeBtn = () => 'btn';\n");
-    await writeFixtureFile(
-      assetRoot,
-      "core/state.js",
-      'import { makeBtn } from "../ui/btn.js";\nexport const state = { btn: makeBtn() };\n',
-    );
+    await writeFixtureFile(assetRoot, "core/state.js", 'import { makeBtn } from "../ui/btn.js";\nexport const state = { btn: makeBtn() };\n');
     await writeFixtureFile(assetRoot, "features/lazy-only-dep.js", "export const lazyHelper = () => 'lazy';\n");
     await writeFixtureFile(
       assetRoot,
@@ -264,10 +252,7 @@ test("HTML 扫描忽略注释中的 modulepreload，支持反转属性顺序并�
       "--write 不得误删 HTML 注释内的历史记录",
     );
     assert.doesNotMatch(nextHtml, /<link\s+href="\/ui\/btn\.js"\s+rel="modulepreload">/);
-    assert.match(
-      nextHtml,
-      /<!-- @harness-modulepreload:start -->\n  <link rel="modulepreload" href="\/ui\/btn\.js">\n  <!-- @harness-modulepreload:end -->/,
-    );
+    assert.match(nextHtml, /<!-- @harness-modulepreload:start -->\n  <link rel="modulepreload" href="\/ui\/btn\.js">\n  <!-- @harness-modulepreload:end -->/);
 
     const rechecked = await syncHarnessPreloads(tempRoot, { write: false });
     assert.equal(rechecked.ok, true, `重写后应完全通过校验，实际错误：${rechecked.errors.join("; ")}`);
@@ -284,11 +269,7 @@ test("HTML 词法属性解析与同行游离清理：排除 data-rel/data-href/�
     await writeFixtureFile(assetRoot, "ui/a.js", "export const a = 1;\n");
     await writeFixtureFile(assetRoot, "ui/b.js", "export const b = 2;\n");
     await writeFixtureFile(assetRoot, "ui/fake.js", "export const fake = 0;\n");
-    await writeFixtureFile(
-      assetRoot,
-      "app.js",
-      'import { a } from "./ui/a.js";\nimport { b } from "./ui/b.js";\nexport const ready = a + b;\n',
-    );
+    await writeFixtureFile(assetRoot, "app.js", 'import { a } from "./ui/a.js";\nimport { b } from "./ui/b.js";\nexport const ready = a + b;\n');
 
     const trickyHtml = [
       "<!doctype html>",

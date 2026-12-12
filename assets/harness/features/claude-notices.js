@@ -15,9 +15,7 @@ export function claudeRewindDialogText(dialog) {
     .join(" ")
     .slice(0, 200);
   return [
-    dialog?.step === "confirm"
-      ? `终端正在确认回退到这条消息之前：${message || "（未读到消息原文）"}`
-      : "终端正在选择要回退到哪条消息之前。",
+    dialog?.step === "confirm" ? `终端正在确认回退到这条消息之前：${message || "（未读到消息原文）"}` : "终端正在选择要回退到哪条消息之前。",
     "此时发送的消息会先排队，等终端完成或取消回退后再执行；如果终端确认回退，这些消息会接在回退点之后执行。",
   ];
 }

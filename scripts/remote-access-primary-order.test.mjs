@@ -193,10 +193,7 @@ function createFakeDom() {
   return { doc, el, btn };
 }
 
-const primaryControlsTsx = await readFile(
-  new URL("../apps/elves-management/src/components/PrimaryRouteControls.tsx", import.meta.url),
-  "utf8",
-);
+const primaryControlsTsx = await readFile(new URL("../apps/elves-management/src/components/PrimaryRouteControls.tsx", import.meta.url), "utf8");
 
 async function mountWithStatus(statusResponder) {
   const { doc, el, btn } = createFakeDom();

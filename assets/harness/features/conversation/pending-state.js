@@ -32,9 +32,7 @@ export function validQueuedImageSources(value) {
   return (
     Array.isArray(value) &&
     value.length <= 8 &&
-    value.every(
-      source => typeof source === "string" && source.length > 0 && source.length <= 32_767 && !/[\u0000-\u001f\u007f]/u.test(source),
-    ) &&
+    value.every(source => typeof source === "string" && source.length > 0 && source.length <= 32_767 && !/[\u0000-\u001f\u007f]/u.test(source)) &&
     new Set(value).size === value.length
   );
 }
@@ -77,9 +75,7 @@ export async function confirmPendingSend(current, result = {}) {
     typeof clientId !== "string" ||
     !/^[a-zA-Z0-9_-]{1,120}$/.test(clientId) ||
     (result?.threadId && result.threadId !== threadId) ||
-    (result?.clientUserMessageId &&
-      current.payload?.clientUserMessageId &&
-      result.clientUserMessageId !== current.payload.clientUserMessageId)
+    (result?.clientUserMessageId && current.payload?.clientUserMessageId && result.clientUserMessageId !== current.payload.clientUserMessageId)
   )
     return null;
   if (current.deviceId && current.deviceId !== session?.device.id) return null;
@@ -110,15 +106,9 @@ export async function confirmPendingSend(current, result = {}) {
       const state = await api("/api/read/sendState", { threadId, clientUserMessageId: clientId });
       if (state?.threadId !== threadId || state.clientUserMessageId !== clientId) return null;
       // AGY 首次观察超时后原生仍可能明确拒绝；这是失败终态而非已送达，错误必须保留原文。
-      if (
-        state.deliveryState === "failed" &&
-        state.confirmed === false &&
-        antigravityThreadId(threadId) &&
-        typeof state.message === "string"
-      )
+      if (state.deliveryState === "failed" && state.confirmed === false && antigravityThreadId(threadId) && typeof state.message === "string")
         return { ...state, ok: false };
-      return state.confirmed === true &&
-        (historicalEdit ? state.deliveryState === "accepted" : ["queued", "accepted"].includes(state.deliveryState))
+      return state.confirmed === true && (historicalEdit ? state.deliveryState === "accepted" : ["queued", "accepted"].includes(state.deliveryState))
         ? state
         : null;
     }
@@ -127,12 +117,9 @@ export async function confirmPendingSend(current, result = {}) {
       queue.threadId === threadId &&
       (queue.queuedMessages || []).find(
         message =>
-          (message.clientUserMessageId ??
-            message.submissionOptions?.clientUserMessageId ??
-            (!message.serverQueuedMessageId ? message.id : null)) === clientId,
+          (message.clientUserMessageId ?? message.submissionOptions?.clientUserMessageId ?? (!message.serverQueuedMessageId ? message.id : null)) === clientId,
       );
-    if (queued && !historicalEdit)
-      return { ...queue, ok: true, confirmed: true, deliveryState: "queued", clientUserMessageId: clientId, messageId: queued.id };
+    if (queued && !historicalEdit) return { ...queue, ok: true, confirmed: true, deliveryState: "queued", clientUserMessageId: clientId, messageId: queued.id };
     const history = await api("/api/read/history", { threadId, cursor: null });
     const delivered =
       history.threadId === threadId &&
@@ -140,9 +127,7 @@ export async function confirmPendingSend(current, result = {}) {
         (history.data || []).flatMap(turn => turn.items || []),
         clientId,
       );
-    return delivered
-      ? { ok: true, confirmed: true, deliveryState: "accepted", threadId, clientUserMessageId: clientId, messageId: delivered.id }
-      : null;
+    return delivered ? { ok: true, confirmed: true, deliveryState: "accepted", threadId, clientUserMessageId: clientId, messageId: delivered.id } : null;
   })();
   const request = { current, promise };
   pendingSendRequest = request;

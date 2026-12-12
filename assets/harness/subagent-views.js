@@ -198,13 +198,7 @@ export function mountSubagentsView(
 
   function syncTicker() {
     const c = getContext() || {};
-    if (
-      owned() &&
-      activeEntries.length > 0 &&
-      c.connected !== false &&
-      c.subagentsCapabilityUnknown !== true &&
-      c.subagentsPending !== true
-    ) {
+    if (owned() && activeEntries.length > 0 && c.connected !== false && c.subagentsCapabilityUnknown !== true && c.subagentsPending !== true) {
       if (tickTimer == null) tickTimer = setInterval(updateLiveTimes, 1000);
     } else {
       stopTicker();
@@ -561,13 +555,7 @@ export function mountSubagentsView(
   function applySnapshot(data, stampMs = Date.now()) {
     if (disposed || !data || data.threadId !== threadId) return;
     const c = getContext() || {};
-    if (
-      c.subagentsPending === true ||
-      c.subagentsCapabilityUnknown === true ||
-      c.subagentsEnabled === false ||
-      (c.threadId || "") !== threadId
-    )
-      return;
+    if (c.subagentsPending === true || c.subagentsCapabilityUnknown === true || c.subagentsEnabled === false || (c.threadId || "") !== threadId) return;
     const nextStamp = finiteTime(stampMs) ? stampMs : Date.now();
     // 拒绝更早时间戳的迟到推送，防止旧缓存覆写较新的实时快照。
     if (snapshot && nextStamp < loadedAtMs) return;
@@ -586,11 +574,7 @@ export function mountSubagentsView(
       attempted = true;
       if (c.connected === false) {
         // 已冻结期间收到同基准戳的陈旧/错误回推时保留较晚的冻结时刻，防止活跃耗时倒退。
-        frozenNowMs = finiteTime(merged.stampMs)
-          ? frozenNowMs != null
-            ? Math.max(frozenNowMs, merged.stampMs)
-            : merged.stampMs
-          : (frozenNowMs ?? Date.now());
+        frozenNowMs = finiteTime(merged.stampMs) ? (frozenNowMs != null ? Math.max(frozenNowMs, merged.stampMs) : merged.stampMs) : (frozenNowMs ?? Date.now());
         renderSnapshot(merged.data, merged.stampMs, frozenNowMs);
       } else {
         frozenNowMs = null;
@@ -614,13 +598,7 @@ export function mountSubagentsView(
     }
     const id = identity();
     const s = scope();
-    const next = JSON.stringify([
-      s,
-      c.connected !== false,
-      c.subagentsEnabled !== false,
-      c.subagentsPending === true,
-      c.subagentsCapabilityUnknown === true,
-    ]);
+    const next = JSON.stringify([s, c.connected !== false, c.subagentsEnabled !== false, c.subagentsPending === true, c.subagentsCapabilityUnknown === true]);
     if (lastScope !== next) {
       const identityChanged = lastIdentity !== null && lastIdentity !== id;
       lastScope = next;
@@ -666,13 +644,7 @@ export function mountSubagentsView(
     pause();
     if (owned()) {
       const c = getContext() || {};
-      if (
-        snapshot &&
-        activeEntries.length > 0 &&
-        c.connected !== false &&
-        c.subagentsCapabilityUnknown !== true &&
-        c.subagentsPending !== true
-      ) {
+      if (snapshot && activeEntries.length > 0 && c.connected !== false && c.subagentsCapabilityUnknown !== true && c.subagentsPending !== true) {
         updateLiveTimes();
         syncTicker();
       }
@@ -786,8 +758,7 @@ export function mountMobileSubagentsView(workspace, options) {
   const isInertBlocked = () => Boolean(workspace.inert || panel.inert || panel.closest?.("[inert]"));
   const currentHashThreadId = () => {
     try {
-      const rawHash =
-        typeof location?.hash === "string" ? location.hash : typeof location?.href === "string" ? new URL(location.href).hash : "";
+      const rawHash = typeof location?.hash === "string" ? location.hash : typeof location?.href === "string" ? new URL(location.href).hash : "";
       return new URLSearchParams(rawHash.slice(1)).get("thread") || "";
     } catch {
       return "";

@@ -619,11 +619,7 @@ export function openSkillDetailModal({ skill, fetchDetail, onClose = null, retur
             createBadge({
               label: tag,
               variant:
-                item.state === "linked" || item.state === "direct"
-                  ? "success"
-                  : item.state === "offline" || item.state === "copy"
-                    ? "warning"
-                    : "neutral",
+                item.state === "linked" || item.state === "direct" ? "success" : item.state === "offline" || item.state === "copy" ? "warning" : "neutral",
               size: "sm",
             }),
           );
@@ -638,9 +634,7 @@ export function openSkillDetailModal({ skill, fetchDetail, onClose = null, retur
       pathsBox.append(list);
     }
     if (Array.isArray(detail?.files) && detail.files.length) {
-      filesBox.append(
-        element("div", "mcp-form-label", `目录包含文件（${detail.files.length} 个，共 ${formatSkillBytes(detail.totalBytes || 0)}）`),
-      );
+      filesBox.append(element("div", "mcp-form-label", `目录包含文件（${detail.files.length} 个，共 ${formatSkillBytes(detail.totalBytes || 0)}）`));
       const list = element("div", "skill-detail-files");
       for (const file of detail.files) {
         const chip = element("span", "skill-detail-file-chip");

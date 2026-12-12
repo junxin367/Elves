@@ -121,10 +121,7 @@ export function mountSessionMenu({
   const actionMenu = element("div", "ui-menu session-related-menu session-related-menu-context thread-row-popup");
   const actionList = element("div", "menu-group popup-list");
   const contextActionButton = (label, iconName, danger = false) => {
-    const node = element(
-      "button",
-      `menu-item popup-option${danger ? " menu-item-danger popup-option-danger session-related-menu-danger" : ""}`,
-    );
+    const node = element("button", `menu-item popup-option${danger ? " menu-item-danger popup-option-danger session-related-menu-danger" : ""}`);
     node.type = "button";
     node.tabIndex = -1;
     node.setAttribute("role", "menuitem");
@@ -232,14 +229,7 @@ export function mountSessionMenu({
       ? {
           ...rawNext,
           subagentsEnabled: true,
-          owner: JSON.stringify([
-            rawNext.deviceId,
-            rawNext.cacheScope,
-            rawNext.threadId,
-            true,
-            rawNext.sideThreadsEnabled,
-            rawNext.relatedScope,
-          ]),
+          owner: JSON.stringify([rawNext.deviceId, rawNext.cacheScope, rawNext.threadId, true, rawNext.sideThreadsEnabled, rawNext.relatedScope]),
         }
       : rawNext;
     const changed = next.owner !== owner;
@@ -274,8 +264,7 @@ export function mountSessionMenu({
     if (changed && cached) onData?.(cached.data, cached.loadedAtMs);
     return next;
   }
-  const canRead = value =>
-    !!(value?.deviceId && value.cacheScope && value.threadId && (value.subagentsEnabled || value.sideThreadsEnabled));
+  const canRead = value => !!(value?.deviceId && value.cacheScope && value.threadId && (value.subagentsEnabled || value.sideThreadsEnabled));
   const canMutate = value => canRead(value) && value.sideThreadsEnabled && value.connected && !value.readOnly;
   function entryFor(value = syncContext()) {
     if (!canRead(value)) return null;
@@ -303,10 +292,7 @@ export function mountSessionMenu({
   }
   function accepts(entry, revision = entry.revision) {
     return (
-      !disposed &&
-      entry.revision === revision &&
-      readContext().authorization === entry.context.authorization &&
-      entries.get(entry.context.owner) === entry
+      !disposed && entry.revision === revision && readContext().authorization === entry.context.authorization && entries.get(entry.context.owner) === entry
     );
   }
   function save(entry) {
@@ -343,10 +329,7 @@ export function mountSessionMenu({
         ...snapshot,
         data: {
           ...snapshot.data,
-          sideThreads: [
-            ...snapshot.data.sideThreads,
-            ...previous.data.sideThreads.filter(item => item.ephemeral === false && !current.has(item.id)),
-          ],
+          sideThreads: [...snapshot.data.sideThreads, ...previous.data.sideThreads.filter(item => item.ephemeral === false && !current.has(item.id))],
         },
       };
     }
@@ -502,8 +485,7 @@ export function mountSessionMenu({
     for (const [button, kind] of mutationButtons) {
       button.disabled =
         !canMutate(context) ||
-        (kind === "create" &&
-          (context.createPending || cached?.data.canCreateSideThread === false || typeof createSideThread !== "function"));
+        (kind === "create" && (context.createPending || cached?.data.canCreateSideThread === false || typeof createSideThread !== "function"));
     }
     renameAction.disabled = !canMutate(context) || typeof renameSideThread !== "function";
     closeAction.disabled = !canMutate(context) || typeof closeSideThread !== "function";
@@ -517,8 +499,7 @@ export function mountSessionMenu({
         : finiteTime(item.startedAtMs)
           ? Math.max(0, now - item.startedAtMs)
           : 0;
-      const text =
-        item.status === "unknown" ? "状态暂不可用" : item.status === "waiting" ? `等待 · ${duration(elapsed)}` : duration(elapsed);
+      const text = item.status === "unknown" ? "状态暂不可用" : item.status === "waiting" ? `等待 · ${duration(elapsed)}` : duration(elapsed);
       if (node.textContent !== text) node.textContent = text;
     }
     updateBackgroundTimes();
@@ -550,8 +531,7 @@ export function mountSessionMenu({
       else trigger.removeAttribute("data-background-list-error");
       updateSessionMenuAria(trigger);
     }
-    if ((!live || backgroundScope !== scope) && backgroundSource && typeof backgroundSource === "object")
-      retiredBackgroundSources.add(backgroundSource);
+    if ((!live || backgroundScope !== scope) && backgroundSource && typeof backgroundSource === "object") retiredBackgroundSources.add(backgroundSource);
     if (backgroundSource === source && backgroundScope === scope && backgroundSummary === summary && backgroundConnected === live) return;
     backgroundSource = source;
     backgroundScope = scope;
@@ -607,8 +587,7 @@ export function mountSessionMenu({
     const count = backgroundTaskCount(backgroundItems);
     const header = backgroundGroup.querySelector(".session-related-menu-group-header");
     if (count != null) {
-      if (!domCache.backgroundCountNode)
-        domCache.backgroundCountNode = element("span", "session-related-menu-background-count", String(count));
+      if (!domCache.backgroundCountNode) domCache.backgroundCountNode = element("span", "session-related-menu-background-count", String(count));
       else if (domCache.backgroundCountNode.textContent !== String(count)) domCache.backgroundCountNode.textContent = String(count);
       if (header && !header.contains(domCache.backgroundCountNode)) header.append(domCache.backgroundCountNode);
     } else if (domCache.backgroundCountNode) {
@@ -840,8 +819,7 @@ export function mountSessionMenu({
       create.dataset.menuKey = "create";
       create.classList.add("session-related-menu-heading-action");
       create.setAttribute("aria-label", "新建侧边会话");
-      create.innerHTML =
-        '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>';
+      create.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>';
       const sides = section("侧边会话", create, menuChildren);
       sides.classList.add("session-related-menu-disabled");
       sides.setAttribute("aria-disabled", "true");
@@ -857,10 +835,7 @@ export function mountSessionMenu({
     const data = cached?.data,
       expected = owner;
     if (context?.subagentsEnabled !== false) {
-      const toggleSubagents = element(
-        "button",
-        "session-related-menu-item session-related-menu-heading-action session-related-menu-heading-toggle",
-      );
+      const toggleSubagents = element("button", "session-related-menu-item session-related-menu-heading-action session-related-menu-heading-toggle");
       toggleSubagents.type = "button";
       toggleSubagents.tabIndex = -1;
       toggleSubagents.setAttribute("role", "menuitem");
@@ -1347,13 +1322,7 @@ export function mountSessionMenu({
         syncBackgroundTasks();
         updatePermissions();
         updateTimes();
-        if (
-          context?.connected &&
-          !document.hidden &&
-          !suspended &&
-          !context.subagentsPending &&
-          (typeof canRead !== "function" || canRead(context))
-        )
+        if (context?.connected && !document.hidden && !suspended && !context.subagentsPending && (typeof canRead !== "function" || canRead(context)))
           void refresh({ background: true });
       }
     }, 1000);
@@ -1489,8 +1458,7 @@ export function mountSessionMenu({
     if (!conversation || conversation.inert || conversation.closest?.("[inert], .related-session-view")) return false;
     if (typeof document !== "undefined" && typeof document.querySelector === "function") {
       // 变更、文件、后台任务、新建侧边等待页等手机全屏子页或模态弹窗覆盖期间，不关闭下层会话菜单。
-      const screens =
-        document.querySelectorAll?.(".session-tools-screen:not([hidden]):not([inert]):not(.subagents-mobile-suspended)") || [];
+      const screens = document.querySelectorAll?.(".session-tools-screen:not([hidden]):not([inert]):not(.subagents-mobile-suspended)") || [];
       for (const screen of screens) {
         if (!screen.closest?.(".workspace-reader-view")) return false;
       }
@@ -1583,10 +1551,7 @@ export function mountSessionMenu({
         return;
       }
       const touch = touches[0];
-      if (
-        touchDismiss.eligible &&
-        Math.hypot((Number(touch?.clientX) || 0) - touchDismiss.x, (Number(touch?.clientY) || 0) - touchDismiss.y) > 10
-      ) {
+      if (touchDismiss.eligible && Math.hypot((Number(touch?.clientX) || 0) - touchDismiss.x, (Number(touch?.clientY) || 0) - touchDismiss.y) > 10) {
         if (canDismissOutside(touchDismiss.startTarget)) {
           dismissOutsideNow();
         } else {
@@ -1733,12 +1698,7 @@ export function mountSessionMenu({
     const summary = live ? value.summary : "";
     if ((!live || activeBackgroundScope !== scope) && activeBackgroundSource && typeof activeBackgroundSource === "object")
       retiredActiveBackgroundSources.add(activeBackgroundSource);
-    if (
-      activeBackgroundSource === source &&
-      activeBackgroundScope === scope &&
-      activeBackgroundSummary === summary &&
-      activeBackgroundConnected === live
-    )
+    if (activeBackgroundSource === source && activeBackgroundScope === scope && activeBackgroundSummary === summary && activeBackgroundConnected === live)
       return;
     activeBackgroundSource = source;
     activeBackgroundScope = scope;
@@ -1833,12 +1793,7 @@ export function mountSessionMenu({
       syncBackgroundTasks();
       syncActiveBackgroundTasks();
       restore(entry);
-      if (
-        entry &&
-        value.connected &&
-        !value.subagentsPending &&
-        (!entry.snapshot || entry.dirty || Date.now() - entry.snapshot.loadedAtMs >= refreshAgeMs)
-      )
+      if (entry && value.connected && !value.subagentsPending && (!entry.snapshot || entry.dirty || Date.now() - entry.snapshot.loadedAtMs >= refreshAgeMs))
         void refresh({ background: true });
     },
     invalidate(threadId = null, parentThreadId = null) {
@@ -1880,16 +1835,13 @@ export function mountSessionMenu({
         entry.request?.controller?.abort();
         entry.request = null;
         entry.dirty = true;
-        const sideThreads = entry.snapshot.data.sideThreads.map(item =>
-          item.id === threadId ? { ...item, ...snapshot, id: item.id } : item,
-        );
+        const sideThreads = entry.snapshot.data.sideThreads.map(item => (item.id === threadId ? { ...item, ...snapshot, id: item.id } : item));
         applySnapshot(entry, { ...entry.snapshot, data: { ...entry.snapshot.data, sideThreads } }, false);
       }
     },
     markSideThreadRead(threadId) {
       for (const entry of entries.values()) {
-        if (!accepts(entry) || !entry.snapshot?.data.sideThreads.some(item => item.id === threadId && item.hasUnreadTurn === true))
-          continue;
+        if (!accepts(entry) || !entry.snapshot?.data.sideThreads.some(item => item.id === threadId && item.hasUnreadTurn === true)) continue;
         ++entry.revision;
         entry.request?.controller?.abort();
         entry.request = null;
@@ -1904,8 +1856,7 @@ export function mountSessionMenu({
                 if (item.id !== threadId) return item;
                 const next = { ...item, hasUnreadTurn: false, unread: false };
                 if (next.displayStatus?.state === "unread") delete next.displayStatus;
-                if (next.priority?.attentionState === "unread")
-                  next.priority = { ...next.priority, attentionState: next.priority.active ? "active" : "idle" };
+                if (next.priority?.attentionState === "unread") next.priority = { ...next.priority, attentionState: next.priority.active ? "active" : "idle" };
                 return next;
               }),
             },

@@ -1,8 +1,7 @@
 import { isAndroidContainer } from "./platform.js";
 
 const shellVersion = 1;
-const nativeResourceCache =
-  globalThis.__ELVES_NATIVE_RESOURCES__?.version === 1 || globalThis.window?.__ELVES_NATIVE_RESOURCES__?.version === 1;
+const nativeResourceCache = globalThis.__ELVES_NATIVE_RESOURCES__?.version === 1 || globalThis.window?.__ELVES_NATIVE_RESOURCES__?.version === 1;
 // Elves 桌面客户端由原生 ResourceCache 接管网页资源，绝不允许注册远程 PWA Service Worker（否则会拦截 /file-preview.html 独立预览页）；
 // 子 frame 同样禁止注册，防止局部嵌入页污染同源根作用域。
 const desktopNativeClient =
@@ -182,9 +181,7 @@ function broadcastResourceActivity() {
     return;
   }
   if (desktopNativeClient || isSubframe) return;
-  const workers = new Set(
-    [registration?.installing, registration?.waiting, registration?.active, navigator.serviceWorker?.controller].filter(Boolean),
-  );
+  const workers = new Set([registration?.installing, registration?.waiting, registration?.active, navigator.serviceWorker?.controller].filter(Boolean));
   for (const worker of workers) {
     let url;
     try {
@@ -322,8 +319,7 @@ async function registerServiceWorker(manual = false) {
   lastAttempt = Date.now();
   initialStarted = true;
   registrationPromise = (async () => {
-    if (manual || !["ready", "waiting", "failed", "recovery-required"].includes(cacheState.status))
-      setCacheState("checking", "正在检查离线网页资源");
+    if (manual || !["ready", "waiting", "failed", "recovery-required"].includes(cacheState.status)) setCacheState("checking", "正在检查离线网页资源");
     const manifest = await readResourceManifest(manual);
     if (
       manifest?.schemaVersion !== 1 ||
@@ -390,14 +386,7 @@ function scheduleInitialRegistration() {
 }
 
 function scheduleBackgroundCheck() {
-  if (
-    !initialStarted ||
-    backgroundTimer !== null ||
-    navigator.onLine === false ||
-    foregroundWorkCount ||
-    document.visibilityState !== "visible"
-  )
-    return;
+  if (!initialStarted || backgroundTimer !== null || navigator.onLine === false || foregroundWorkCount || document.visibilityState !== "visible") return;
   const remaining = Math.max(1000, foregroundQuietUntil - Date.now(), lastAttempt ? lastAttempt + backgroundRetryInterval - Date.now() : 0);
   backgroundTimer = setTimeout(() => {
     backgroundTimer = null;

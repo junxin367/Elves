@@ -51,11 +51,7 @@ export function recoveryStorageMessage(error, submitting = false) {
 }
 
 // 恢复数据只属于当前授权；正文、审批和可执行队列从不写入这里。
-export function createRecoveryStore({
-  indexedDB = globalThis.indexedDB,
-  databaseName = "elves-input-recovery-v1",
-  maxImageBytes = IMAGE_LIMIT,
-} = {}) {
+export function createRecoveryStore({ indexedDB = globalThis.indexedDB, databaseName = "elves-input-recovery-v1", maxImageBytes = IMAGE_LIMIT } = {}) {
   let database = null,
     opening = null,
     owner = null,
@@ -83,8 +79,7 @@ export function createRecoveryStore({
         reject(new Error("本地恢复存储打开超时，请关闭此站点的旧页面后重试。"));
       }, 10000);
       request.onupgradeneeded = () => {
-        for (const name of ["records", "images", "meta"])
-          if (!request.result.objectStoreNames.contains(name)) request.result.createObjectStore(name);
+        for (const name of ["records", "images", "meta"]) if (!request.result.objectStoreNames.contains(name)) request.result.createObjectStore(name);
       };
       request.onerror = () => {
         clearTimeout(timer);
@@ -136,8 +131,7 @@ export function createRecoveryStore({
     });
   }
   function assertOwner(scope) {
-    if (!scope || owner !== scope)
-      throw Object.assign(new Error("授权已更换，不能保存到旧授权的恢复存储。"), { name: "RecoveryAuthorizationError" });
+    if (!scope || owner !== scope) throw Object.assign(new Error("授权已更换，不能保存到旧授权的恢复存储。"), { name: "RecoveryAuthorizationError" });
   }
   function ownedTransaction(scope, work, mode = "readwrite") {
     return transaction((tx, done, fail) => {
@@ -168,8 +162,7 @@ export function createRecoveryStore({
       return { [imageReference]: id };
     }
     if (Array.isArray(value)) return value.map(entry => pack(entry, images, added));
-    if (value && typeof value === "object")
-      return Object.fromEntries(Object.entries(value).map(([key, entry]) => [key, pack(entry, images, added)]));
+    if (value && typeof value === "object") return Object.fromEntries(Object.entries(value).map(([key, entry]) => [key, pack(entry, images, added)]));
     return value;
   }
   async function unpack(value, images) {
@@ -767,8 +760,7 @@ export function createReadCache({
             const kindInvalidatedAt = kindInv && kindInv.scope === scope && kindInv.revision === revision ? kindInv.opId : 0;
             const overlay = new Map();
             for (const [key, pending] of pendingWrites) {
-              if (pending.kind !== kind || pending.scope !== scope || pending.revision !== revision || pending.opId <= kindInvalidatedAt)
-                continue;
+              if (pending.kind !== kind || pending.scope !== scope || pending.revision !== revision || pending.opId <= kindInvalidatedAt) continue;
               let parsedKey;
               try {
                 parsedKey = JSON.parse(key);

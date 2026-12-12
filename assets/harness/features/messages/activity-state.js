@@ -43,8 +43,7 @@ export function finalMessageIndex(turn, { ignoreItem = null, running = turn.stat
     }
     if (
       !running &&
-      (item.type === "reasoning" ||
-        (["commandExecution", "dynamicToolCall"].includes(item.type) && !["inProgress", "running"].includes(item.status)))
+      (item.type === "reasoning" || (["commandExecution", "dynamicToolCall"].includes(item.type) && !["inProgress", "running"].includes(item.status)))
     ) {
       trailingCompletedWork = true;
       continue;
@@ -89,8 +88,7 @@ export function activityPresentation(turn, running, now = Date.now(), { passiveS
     return { text: `已接收，${waiting}`, ticking: false, live: false };
   }
   const final = (turn.items || []).findLast(item => {
-    if (item.type !== "agentMessage" || item.phase !== "final_answer" || item.delivery === "async" || item.requestUserInputAsync != null)
-      return false;
+    if (item.type !== "agentMessage" || item.phase !== "final_answer" || item.delivery === "async" || item.requestUserInputAsync != null) return false;
     const rawText = textContent(item);
     return Boolean(stripGoalSentinelForDisplay(rawText, { streaming: running }).trim());
   });
@@ -255,13 +253,10 @@ export function workGroupSummary(items, running = false, { preferActiveTool = fa
       kind = "step";
       itemId = current?.id != null ? String(current.id) : `idx:${items.length - 1}`;
       runningIcon =
-        currentTool?.icon ||
-        (isCommand ? "terminal" : current?.type === "fileChange" ? "fileChange" : current?.type === "webSearch" ? "globe" : null);
+        currentTool?.icon || (isCommand ? "terminal" : current?.type === "fileChange" ? "fileChange" : current?.type === "webSearch" ? "globe" : null);
     }
   }
-  const failed = items.filter(
-    item => item.status === "failed" || (item.type === "commandExecution" && item.exitCode != null && item.exitCode !== 0),
-  ).length;
+  const failed = items.filter(item => item.status === "failed" || (item.type === "commandExecution" && item.exitCode != null && item.exitCode !== 0)).length;
   const counts = [
     commands.length ? `${commands.length} 条命令` : "",
     tools.length ? `${tools.length} 次工具调用` : "",

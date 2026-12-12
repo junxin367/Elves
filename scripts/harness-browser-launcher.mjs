@@ -215,14 +215,7 @@ export async function findHeadlessBrowserExecutable({
 /**
  * 生成安全的无头浏览器启动参数，自动区分 chrome-headless-shell 与完整 Chrome / Edge。
  */
-export function buildHeadlessBrowserArgs({
-  executablePath,
-  userDataDir,
-  windowSize = "",
-  noSandbox = true,
-  extraArgs = [],
-  startUrl = "about:blank",
-}) {
+export function buildHeadlessBrowserArgs({ executablePath, userDataDir, windowSize = "", noSandbox = true, extraArgs = [], startUrl = "about:blank" }) {
   const headlessShell = isHeadlessShellExecutable(executablePath);
   const args = [];
   if (!headlessShell) {
@@ -234,14 +227,7 @@ export function buildHeadlessBrowserArgs({
   }
   args.push("--disable-background-networking");
   if (!headlessShell) {
-    args.push(
-      "--no-first-run",
-      "--no-default-browser-check",
-      "--disable-extensions",
-      "--disable-sync",
-      "--password-store=basic",
-      "--use-mock-keychain",
-    );
+    args.push("--no-first-run", "--no-default-browser-check", "--disable-extensions", "--disable-sync", "--password-store=basic", "--use-mock-keychain");
   }
   args.push("--remote-debugging-port=0");
   if (windowSize) {
@@ -345,8 +331,7 @@ async function discoverPageTarget(debuggingPort, timeoutMs = 4000) {
         const targets = await resp.json();
         if (Array.isArray(targets)) {
           lastTargets = targets;
-          const pageTarget =
-            targets.find(item => item.type === "page" && item.webSocketDebuggerUrl) || targets.find(item => item.webSocketDebuggerUrl);
+          const pageTarget = targets.find(item => item.type === "page" && item.webSocketDebuggerUrl) || targets.find(item => item.webSocketDebuggerUrl);
           if (pageTarget?.webSocketDebuggerUrl) {
             return pageTarget;
           }

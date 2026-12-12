@@ -157,8 +157,7 @@ export function historyActions(state, getController) {
       state.turns = next;
       return state.turns;
     },
-    applyQueueSnapshot: (messages, edits, snapshot = null, opts = undefined) =>
-      getController().applyQueueSnapshot(messages, edits, snapshot, opts),
+    applyQueueSnapshot: (messages, edits, snapshot = null, opts = undefined) => getController().applyQueueSnapshot(messages, edits, snapshot, opts),
     reloadQueue: () => getController().reloadQueue(),
     abortReads: reason => getController().abortReads(reason),
     hasInFlightRead: () => getController().hasInFlightRead(),

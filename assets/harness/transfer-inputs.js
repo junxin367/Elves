@@ -39,10 +39,7 @@ function base64(bytes) {
   return btoa(binary);
 }
 
-export async function readTransferInputs(
-  captured,
-  { isImageFile = () => false, isCurrent = () => true, forDesktop = false, forStaged = forDesktop } = {},
-) {
+export async function readTransferInputs(captured, { isImageFile = () => false, isCurrent = () => true, forDesktop = false, forStaged = forDesktop } = {}) {
   if (!Array.isArray(captured) || captured.length > 24) throw new Error("一次最多添加 8 张图片和 16 个文件或文件夹");
   if (!captured.length) throw new Error("浏览器未提供可读取的附件，请重新拖入或使用独立客户端粘贴文件夹");
   const images = [],
@@ -103,8 +100,7 @@ export async function readTransferInputs(
   }
   function relative(parent, name) {
     const path = parent ? `${parent}/${component(name)}` : component(name);
-    if (path.split("/").length > 32 || new TextEncoder().encode(path).length > 4096)
-      throw new Error("文件夹目录层级不能超过 32 层，路径不能超过 4096 字节");
+    if (path.split("/").length > 32 || new TextEncoder().encode(path).length > 4096) throw new Error("文件夹目录层级不能超过 32 层，路径不能超过 4096 字节");
     return path;
   }
   async function visitEntry(entry, path, input) {
@@ -207,10 +203,7 @@ export async function stageTransferredInputs(inputs, blobs, signal, { endpoint =
   const staged = validateLocalInputs(result.inputs, { allowStaged: true });
   if (
     staged.length !== inputs.length ||
-    staged.some(
-      (entry, index) =>
-        !entry.staged || entry.kind !== inputs[index].kind || entry.name !== inputs[index].name || entry.size !== inputs[index].size,
-    )
+    staged.some((entry, index) => !entry.staged || entry.kind !== inputs[index].kind || entry.name !== inputs[index].name || entry.size !== inputs[index].size)
   )
     throw new Error("附件暂存回执不完整，请重新添加");
   return staged;

@@ -59,10 +59,7 @@ export function mountConversationNaming(page) {
   const dirty = () => draft && base && JSON.stringify(draft) !== JSON.stringify(base.conversationNaming);
   const writable = () => alive() && getConnected() && supported() && sharedSettingsWritable(session) && !saving;
   const catalogReady = () =>
-    !!draft &&
-    catalogOwner === namingModelCache.identity(draft.instanceId) &&
-    !namingModelCache.peek(draft.instanceId)?.blocked &&
-    loadedModels.length > 0;
+    !!draft && catalogOwner === namingModelCache.identity(draft.instanceId) && !namingModelCache.peek(draft.instanceId)?.blocked && loadedModels.length > 0;
   const card = element("div", "appearance-card");
   const refreshCard = element("div", "appearance-card");
   const section = (label, content) => {
@@ -209,8 +206,7 @@ export function mountConversationNaming(page) {
       defaultValue = defaults.systemPrompt;
     const getBlock = () => {
       if (!alive() || editEpoch !== sharedSettingsState.epoch) return "服务或授权已变化，请重新打开设置。";
-      if (sharedSettingsState.settings.conversationNaming.systemPrompt !== initial)
-        return "会话命名提示词已在其他客户端更新，请关闭后重新打开核对。";
+      if (sharedSettingsState.settings.conversationNaming.systemPrompt !== initial) return "会话命名提示词已在其他客户端更新，请关闭后重新打开核对。";
       return writable() ? "" : "当前无法修改，请核对连接和写入权限。";
     };
     // 用户要求弹窗独立保存提示词：沿用打开时的版本，只提交 systemPrompt，不带上页面其他未保存的字段。
@@ -232,10 +228,7 @@ export function mountConversationNaming(page) {
         saving = true;
         sync();
         try {
-          const snapshot = await saveSharedSettings(
-            { conversationNaming: { systemPrompt } },
-            { base: editBase, expectedRevision: editRevision },
-          );
+          const snapshot = await saveSharedSettings({ conversationNaming: { systemPrompt } }, { base: editBase, expectedRevision: editRevision });
           if (!alive() || editEpoch !== sharedSettingsState.epoch || snapshot?.settings?.conversationNaming?.systemPrompt !== systemPrompt)
             throw new Error("会话命名提示词保存结果未确认，请重新读取核对。");
           if (hadDraft) {
@@ -280,17 +273,12 @@ export function mountConversationNaming(page) {
   function renderModels() {
     // 模型隐藏偏好只限制选择列表；已有命名配置继续保留，不因隐藏而停用或改投其他模型。
     const available = catalogOwner === namingModelCache.identity(draft?.instanceId) ? loadedModels : [];
-    const choices = available
-      .filter(model => model.hiddenByInstance !== true)
-      .map(model => ({ value: model.model, label: model.displayName || model.model }));
+    const choices = available.filter(model => model.hiddenByInstance !== true).map(model => ({ value: model.model, label: model.displayName || model.model }));
     if (draft?.model && !choices.some(option => option.value === draft.model)) {
       const current = available.find(model => model.model === draft.model);
       choices.unshift({
         value: draft.model,
-        label:
-          current?.hiddenByInstance === true
-            ? `${current.displayName || draft.model}（已隐藏，保留当前配置）`
-            : `${draft.model}（请核对可用状态）`,
+        label: current?.hiddenByInstance === true ? `${current.displayName || draft.model}（已隐藏，保留当前配置）` : `${draft.model}（请核对可用状态）`,
         disabled: true,
       });
     }
@@ -325,8 +313,7 @@ export function mountConversationNaming(page) {
         if (!instance?.ready || instance.error) throw new Error("所选命名实例暂不可用，请重新选择命名实例。");
         const result = await namingModelCache.read(id, { force, background: loadedModels.length > 0 });
         if (!alive() || generation !== version || draft.instanceId !== id) return;
-        if (!Array.isArray(result.data) || result.data.some(model => typeof model.model !== "string"))
-          throw new Error("命名模型目录返回无效。");
+        if (!Array.isArray(result.data) || result.data.some(model => typeof model.model !== "string")) throw new Error("命名模型目录返回无效。");
         const changed = JSON.stringify(loadedModels) !== JSON.stringify(result.data);
         loadedModels = result.data;
         if (changed) renderModels();
@@ -365,9 +352,7 @@ export function mountConversationNaming(page) {
     }
     const operation = (async () => {
       try {
-        const preloaded = availableSessionInstances().some(
-          instance => instance.id === draft.instanceId && instance.ready && !instance.error,
-        )
+        const preloaded = availableSessionInstances().some(instance => instance.id === draft.instanceId && instance.ready && !instance.error)
           ? readNamingModels(force)
           : null;
         const infoOwner = namingInfoCache.identity("");

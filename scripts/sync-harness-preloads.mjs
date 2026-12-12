@@ -179,11 +179,7 @@ function stripStrayModulepreloads(htmlFragment) {
 export function extractLocalImports(source, { dynamic = true } = {}) {
   const stripped = stripJsComments(source);
   const imports = new Set();
-  const patterns = [
-    /\bfrom\s*["']([^"']+)["']/g,
-    /\bimport\s*["']([^"']+)["']/g,
-    ...(dynamic ? [/\bimport\s*\(\s*["']([^"']+)["']\s*\)/g] : []),
-  ];
+  const patterns = [/\bfrom\s*["']([^"']+)["']/g, /\bimport\s*["']([^"']+)["']/g, ...(dynamic ? [/\bimport\s*\(\s*["']([^"']+)["']\s*\)/g] : [])];
   for (const pattern of patterns) {
     for (const match of stripped.matchAll(pattern)) {
       if (match[1].startsWith(".")) imports.add(match[1]);

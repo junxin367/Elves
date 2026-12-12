@@ -13,14 +13,7 @@ export const REQUEST_PRIORITY = Object.freeze({
   P3: 3,
 });
 
-const P0_PATHS = new Set([
-  "/api/read/thread",
-  "/api/read/history",
-  "/api/read/turnIndex",
-  "/api/read/turnsAround",
-  "/api/read/hydrateOutput",
-  "/api/session",
-]);
+const P0_PATHS = new Set(["/api/read/thread", "/api/read/history", "/api/read/turnIndex", "/api/read/turnsAround", "/api/read/hydrateOutput", "/api/session"]);
 const P1_PATHS = new Set([
   "/api/read/scheduledMessages",
   "/api/read/scheduledMessage",
@@ -32,12 +25,7 @@ const P1_PATHS = new Set([
   "/api/read/sendState",
   "/api/read/newSessionDefaults",
 ]);
-const P3_PATHS = new Set([
-  "/api/read/sidePresence",
-  "/api/read/backgroundTasks",
-  "/api/read/backgroundTaskRecords",
-  "/api/read/notifications",
-]);
+const P3_PATHS = new Set(["/api/read/sidePresence", "/api/read/backgroundTasks", "/api/read/backgroundTaskRecords", "/api/read/notifications"]);
 
 export function classifyApiPriority(path, { resourcePriority = "foreground" } = {}) {
   if (P0_PATHS.has(path) || path.startsWith("/api/action/") || path.startsWith("/api/receipts/")) {
@@ -341,8 +329,7 @@ function acquireHttpSlot({ priority, signal, isSidePanel, slotHandle = null }) {
   }
   const now = Date.now();
   const yieldingForP0 = coord.p0Active > 0 && now < coord.yieldUntil;
-  const canStartNow =
-    !(yieldingForP0 && priority >= REQUEST_PRIORITY.P2) && coord.auxActive < 2 && (!isSidePanel || coord.sideAuxActive < 1);
+  const canStartNow = !(yieldingForP0 && priority >= REQUEST_PRIORITY.P2) && coord.auxActive < 2 && (!isSidePanel || coord.sideAuxActive < 1);
   if (canStartNow) {
     coord.auxActive++;
     if (isSidePanel) coord.sideAuxActive++;

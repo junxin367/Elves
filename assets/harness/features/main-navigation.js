@@ -145,8 +145,7 @@ export function mountMainNavigation({ workspace, openSettings, openScheduledTask
     // 隐藏而不销毁会话 DOM，实时消息和会话操作继续使用原来的实例与授权；显式通知工作区可见性变更。
     // 用户要求（2026-12-09）：手机端进入设置页 220ms 滑入期间保留底层原工作区可见（置 inert 禁交互），避免左侧露出空白区域；
     // 入场动画结束后再隐藏底层工作区。
-    const reducedMotion =
-      typeof globalThis.matchMedia === "function" && globalThis.matchMedia("(prefers-reduced-motion: reduce)")?.matches === true;
+    const reducedMotion = typeof globalThis.matchMedia === "function" && globalThis.matchMedia("(prefers-reduced-motion: reduce)")?.matches === true;
     const keepWorkspaceDuringEnter =
       mobileNavigation && prevWasConversation && id === "settings" && !reducedMotion && typeof settingsPage.addEventListener === "function";
     workspace.hidden = !nextIsConversation;
@@ -233,10 +232,7 @@ export function mountMainNavigation({ workspace, openSettings, openScheduledTask
   for (const item of items) {
     const control = button("", item.label, () => choose(item.id), "main-navigation-button");
     control.dataset.page = item.id;
-    control.setAttribute(
-      "aria-controls",
-      item.id === "conversation" ? "session-sidebar" : item.id === "scheduled" ? scheduledPage.id : remoteAccessPage.id,
-    );
+    control.setAttribute("aria-controls", item.id === "conversation" ? "session-sidebar" : item.id === "scheduled" ? scheduledPage.id : remoteAccessPage.id);
     control.append(icon(item.icon));
     if (item.id === current) {
       control.classList.add("selected");
@@ -319,11 +315,9 @@ export function mountMainNavigation({ workspace, openSettings, openScheduledTask
   let onDesktopUpdateFallback = null;
   const loadDesktopUpdateControl = () => {
     if (desktopUpdateDisposed || desktopUpdateUnmount) return;
-    void loadDeferredModule(
-      "desktop-update",
-      retry => (retry ? import(`./desktop-update.js?retry=${retry}`) : import("./desktop-update.js")),
-      { preloadDeps: ["/features/desktop-update.js"] },
-    )
+    void loadDeferredModule("desktop-update", retry => (retry ? import(`./desktop-update.js?retry=${retry}`) : import("./desktop-update.js")), {
+      preloadDeps: ["/features/desktop-update.js"],
+    })
       .then(mod => {
         if (desktopUpdateDisposed || desktopUpdateUnmount) return;
         if (desktopUpdateRetryTimer !== null) {

@@ -190,10 +190,8 @@ export function formatMockDomSummary(node) {
             ? "#fragment"
             : "node";
     const id = typeof node.id === "string" && node.id ? `#${node.id}` : "";
-    const cls =
-      typeof node.className === "string" && node.className.trim() ? `.${node.className.trim().split(/\s+/).slice(0, 4).join(".")}` : "";
-    const turnId =
-      node.dataset && typeof node.dataset.turnId === "string" && node.dataset.turnId ? ` data-turn-id="${node.dataset.turnId}"` : "";
+    const cls = typeof node.className === "string" && node.className.trim() ? `.${node.className.trim().split(/\s+/).slice(0, 4).join(".")}` : "";
+    const turnId = node.dataset && typeof node.dataset.turnId === "string" && node.dataset.turnId ? ` data-turn-id="${node.dataset.turnId}"` : "";
     const key = node.dataset && typeof node.dataset.key === "string" && node.dataset.key ? ` data-key="${node.dataset.key}"` : "";
     const childCount = Array.isArray(node.children) ? node.children.length : Array.isArray(node.childNodes) ? node.childNodes.length : 0;
     const childrenPart = childCount > 0 ? ` children=${childCount}` : "";
@@ -584,21 +582,13 @@ export function summarizeSafeAssertValue(value, limits = SAFE_ASSERT_LIMITS) {
             break;
           }
           let keyLabel;
-          if (
-            typeof k === "string" ||
-            typeof k === "number" ||
-            typeof k === "boolean" ||
-            typeof k === "bigint" ||
-            k === null ||
-            k === undefined
-          ) {
+          if (typeof k === "string" || typeof k === "number" || typeof k === "boolean" || typeof k === "bigint" || k === null || k === undefined) {
             keyLabel = String(k);
           } else if (typeof k === "symbol") {
             keyLabel = k.toString();
           } else {
             const projectedKey = project(k, depth + 1);
-            keyLabel =
-              typeof projectedKey === "string" ? projectedKey : inspect(projectedKey, { depth: 2, breakLength: Infinity, compact: true });
+            keyLabel = typeof projectedKey === "string" ? projectedKey : inspect(projectedKey, { depth: 2, breakLength: Infinity, compact: true });
           }
           if (Object.prototype.hasOwnProperty.call(out, keyLabel)) {
             keyLabel = `${keyLabel} (#${idx + 1})`;
@@ -727,11 +717,7 @@ export function buildSafeErrorMirror(err, depth = 0, seen = new Set()) {
         : rawErrors
             .slice(0, SAFE_ASSERT_LIMITS.summaryMaxItems)
             .map(item =>
-              exceedsAssertDiffBudget(item)
-                ? item instanceof Error
-                  ? buildSafeErrorMirror(item, depth + 1, seen)
-                  : summarizeSafeAssertValue(item)
-                : item,
+              exceedsAssertDiffBudget(item) ? (item instanceof Error ? buildSafeErrorMirror(item, depth + 1, seen) : summarizeSafeAssertValue(item)) : item,
             );
       if (rawErrors.length > SAFE_ASSERT_LIMITS.summaryMaxItems) {
         safeErrors.push(`... +${rawErrors.length - SAFE_ASSERT_LIMITS.summaryMaxItems} more errors`);
@@ -984,9 +970,7 @@ function validateSafeExpectedError({ origFn, ctx, actual, rest, operator, stackS
         : () => {
             throw new Error("placeholder");
           };
-      return isAsync
-        ? origFn.call(ctx, placeholder, ...rest)
-        : invokeNativeAssertCleanStack(origFn, ctx, [placeholder, ...rest], stackStartFn);
+      return isAsync ? origFn.call(ctx, placeholder, ...rest) : invokeNativeAssertCleanStack(origFn, ctx, [placeholder, ...rest], stackStartFn);
     }
     return;
   }
@@ -1047,17 +1031,11 @@ function validateSafeExpectedError({ origFn, ctx, actual, rest, operator, stackS
         : () => {
             throw new Error("placeholder");
           };
-      return isAsync
-        ? origFn.call(ctx, placeholder, ...rest)
-        : invokeNativeAssertCleanStack(origFn, ctx, [placeholder, ...rest], stackStartFn);
+      return isAsync ? origFn.call(ctx, placeholder, ...rest) : invokeNativeAssertCleanStack(origFn, ctx, [placeholder, ...rest], stackStartFn);
     }
     if (matchesErrorTemplate(actual, error)) return;
     const safeActual = buildSafeErrorMirror(actual);
-    const safeExpected = exceedsAssertDiffBudget(error)
-      ? error instanceof Error
-        ? buildSafeErrorMirror(error)
-        : summarizeSafeAssertValue(error)
-      : error;
+    const safeExpected = exceedsAssertDiffBudget(error) ? (error instanceof Error ? buildSafeErrorMirror(error) : summarizeSafeAssertValue(error)) : error;
     throwSafeAssertionError({
       AssertionError,
       actual: safeActual,
@@ -1088,9 +1066,7 @@ function throwSafeUnwantedError({ AssertionError, actual, message, operator, sta
   if (message !== undefined) {
     msgText = message instanceof Error ? `${message.name}: ${truncateSafeString(String(message.message ?? ""))}` : String(message);
   }
-  const fullMessage = msgText
-    ? `Got unwanted ${noun}: ${msgText}\nActual message: "${actualMsg}"`
-    : `Got unwanted ${noun}.\nActual message: "${actualMsg}"`;
+  const fullMessage = msgText ? `Got unwanted ${noun}: ${msgText}\nActual message: "${actualMsg}"` : `Got unwanted ${noun}.\nActual message: "${actualMsg}"`;
 
   throw new AssertionError({
     actual: safeActual,
@@ -1195,20 +1171,11 @@ function createSafeExceptionMethods(originals, AssertionError) {
         return invokeNativeAssertCleanStack(originals.strict.throws, this, [() => {}, ...rest], safeThrows);
       }
       if (typeof errorArg === "string" && rest.length >= 2) {
-        return invokeNativeAssertCleanStack(
-          originals.strict.throws,
-          this,
-          [() => {}, truncateSafeString(errorArg), ...rest.slice(1)],
-          safeThrows,
-        );
+        return invokeNativeAssertCleanStack(originals.strict.throws, this, [() => {}, truncateSafeString(errorArg), ...rest.slice(1)], safeThrows);
       }
       const userMsg = typeof errorArg === "string" ? truncateSafeString(errorArg) : rest[1];
       const missingMsg =
-        userMsg !== undefined
-          ? userMsg instanceof Error
-            ? userMsg
-            : `Missing expected exception: ${String(userMsg)}`
-          : "Missing expected exception.";
+        userMsg !== undefined ? (userMsg instanceof Error ? userMsg : `Missing expected exception: ${String(userMsg)}`) : "Missing expected exception.";
       throwSafeAssertionError({
         AssertionError,
         actual: undefined,
@@ -1325,11 +1292,7 @@ function createSafeExceptionMethods(originals, AssertionError) {
       }
       const userMsg = typeof errorArg === "string" ? truncateSafeString(errorArg) : rest[1];
       const missingMsg =
-        userMsg !== undefined
-          ? userMsg instanceof Error
-            ? userMsg
-            : `Missing expected rejection: ${String(userMsg)}`
-          : "Missing expected rejection.";
+        userMsg !== undefined ? (userMsg instanceof Error ? userMsg : `Missing expected rejection: ${String(userMsg)}`) : "Missing expected rejection.";
       throwSafeAssertionError({
         AssertionError,
         actual: undefined,

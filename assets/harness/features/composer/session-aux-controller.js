@@ -134,15 +134,10 @@ export function createSessionAuxController({
     const t = creating ? null : activeThread();
     const backend = activePaneBackend();
     const instanceId = activePaneInstanceId();
-    const activity = id
-      ? receiptActivityForThread(id)
-      : creating
-        ? receiptActivityForPayload({ backend, instanceId, projectId: creationProject })
-        : null;
+    const activity = id ? receiptActivityForThread(id) : creating ? receiptActivityForPayload({ backend, instanceId, projectId: creationProject }) : null;
     const activeQueuedEdit = capabilities.queuedEdit === true ? getPaneEditingQueuedMessage(pane) : null;
     const editingMsg = capabilities.allowEdit === true && Boolean(editingMessage);
-    const pendingReceiptRecord =
-      typeof getPendingReceipt === "function" ? getPendingReceipt() : id ? receiptForPayload({ threadId: id }) : null;
+    const pendingReceiptRecord = typeof getPendingReceipt === "function" ? getPendingReceipt() : id ? receiptForPayload({ threadId: id }) : null;
     const deleting = !creating && Boolean(id && (threadDeletionLocked(id) || threadDeleted(id)));
     return {
       thread: t,
@@ -295,8 +290,7 @@ export function createSessionAuxController({
     }
     const guard = evaluateScheduleGuard({ scheduledAtMs: null });
     if (!guard.allowed) {
-      const unsupportedCode =
-        typeof ACTION_GUARD_CODES !== "undefined" ? ACTION_GUARD_CODES.SCHEDULED_UNSUPPORTED : "scheduled_unsupported";
+      const unsupportedCode = typeof ACTION_GUARD_CODES !== "undefined" ? ACTION_GUARD_CODES.SCHEDULED_UNSUPPORTED : "scheduled_unsupported";
       if (guard.code !== unsupportedCode && guard.reason) {
         notice(guard.reason, true);
       }
@@ -370,11 +364,7 @@ export function createSessionAuxController({
           if (controller.signal.aborted || !isScopeValid() || isMissing() || currentThreadId() !== id) return;
           scheduledMessages = Array.isArray(result?.messages) ? result.messages : [];
           scheduledLoaded = true;
-          if (
-            pane.state.thread?.id === id &&
-            Number.isSafeInteger(result?.revision) &&
-            result.revision >= (pane.state.thread.scheduledMessageRevision ?? -1)
-          ) {
+          if (pane.state.thread?.id === id && Number.isSafeInteger(result?.revision) && result.revision >= (pane.state.thread.scheduledMessageRevision ?? -1)) {
             pane.applyScheduledMessagesSummary?.(result.summary, result.revision, { threadId: id });
           }
           renderSessionScheduledArea();
@@ -535,10 +525,7 @@ export function createSessionAuxController({
       const claudeOrAgyMessage =
         !unavailable &&
         ["send", "editMessage"].includes(receipt.action) &&
-        (backend === "claude" ||
-          backend === "antigravity" ||
-          claudeThreadId(receipt.payload?.threadId) ||
-          antigravityThreadId(receipt.payload?.threadId));
+        (backend === "claude" || backend === "antigravity" || claudeThreadId(receipt.payload?.threadId) || antigravityThreadId(receipt.payload?.threadId));
       const box = element(
         "div",
         "pending-banner",
@@ -631,13 +618,7 @@ export function createSessionAuxController({
             compact: true,
             onClick: async () => {
               const generation = recoveryGeneration;
-              const title = pendingWithdrawal
-                ? "解除定时撤回锁定"
-                : pendingQueueItem
-                  ? "解除队列操作锁定"
-                  : pendingGoal
-                    ? "核对目标提交"
-                    : "解除发送锁定";
+              const title = pendingWithdrawal ? "解除定时撤回锁定" : pendingQueueItem ? "解除队列操作锁定" : pendingGoal ? "核对目标提交" : "解除发送锁定";
               const body = pendingWithdrawal
                 ? "请先检查定时消息列表与输入框草稿。解除锁定不会重复撤回或发送；仅在已核对结果后继续。"
                 : pendingQueueItem
@@ -646,13 +627,7 @@ export function createSessionAuxController({
                     ? "请先检查本机或网页会话中的目标状态。解除锁定不会重复提交该目标；仅在已核对结果后继续。"
                     : "请先检查本机或网页会话。解除锁定不会重发，但再次发送可能重复执行；仅在已核对结果后继续。";
               if (!(await confirmAction(title, body, "已核对，解除锁定", true))) return;
-              if (
-                isDisposed() ||
-                receiptById(receipt.id) !== receipt ||
-                privateInputScope(session) !== scope ||
-                generation !== recoveryGeneration
-              )
-                return;
+              if (isDisposed() || receiptById(receipt.id) !== receipt || privateInputScope(session) !== scope || generation !== recoveryGeneration) return;
               savePending(null, receipt);
               updateComposer();
               const paneOnlineNow = pane.primaryMain ? getConnected() : backendConnected(activePaneBackend());
@@ -690,9 +665,7 @@ export function createSessionAuxController({
               )
                 return;
               const previousEdit =
-                capabilities.allowEdit && receipt.action === "editMessage" && editingMessage?.threadId === receipt.payload?.threadId
-                  ? editingMessage
-                  : null;
+                capabilities.allowEdit && receipt.action === "editMessage" && editingMessage?.threadId === receipt.payload?.threadId ? editingMessage : null;
               if (previousEdit) setEditingMessage(null);
               try {
                 await recoverFailedInput(receipt);
@@ -714,15 +687,10 @@ export function createSessionAuxController({
     // 用户明确要求移除“排队消息已在其他操作中完成”提示，不再渲染任何 queue-edit-ended 恢复横幅。
     // 失败输入恢复横幅（覆盖普通发送失败、历史编辑失败、定时撤回与定时备份）。
     if (key) {
-      const activity = id
-        ? receiptActivityForThread(id)
-        : creating
-          ? receiptActivityForPayload({ backend, instanceId, projectId: creationProject })
-          : null;
+      const activity = id ? receiptActivityForThread(id) : creating ? receiptActivityForPayload({ backend, instanceId, projectId: creationProject }) : null;
       const hasPending = !!receipt || (!!id && goalComposerRecoveries.get(id)?.recoveryState === "unknown");
       for (const [recId, failed] of failedInputRecoveries) {
-        const failedKey =
-          failed?.payload?.threadId || newDraftKey(failed?.payload?.projectId, failed?.payload?.backend, failed?.payload?.instanceId);
+        const failedKey = failed?.payload?.threadId || newDraftKey(failed?.payload?.projectId, failed?.payload?.backend, failed?.payload?.instanceId);
         if (failedKey !== key || failed.deviceId !== session?.device?.id) continue;
         if (failed.recoveryScope && failed.recoveryScope !== scope) continue;
         if (failed.recoveryReason === "queue-edit-ended") continue;
@@ -1048,11 +1016,8 @@ export function createSessionAuxController({
     const showSnapshot = sameTurn || hasMetricsSnapshot;
     const currentThread = activeThread();
     const sourceTurn = value.turnId ? (pane.state.turns.get(value.turnId) ?? null) : null;
-    const matchedTurn =
-      sameTurn && latest && (!value.turnId || latest.id === value.turnId) ? latest : hasMetricsSnapshot ? sourceTurn : null;
-    const passiveActive = Boolean(
-      sameTurn && matchedTurn?.id && currentThread?.passiveActiveTurnId === matchedTurn.id && !compactionLocked(currentThreadId()),
-    );
+    const matchedTurn = sameTurn && latest && (!value.turnId || latest.id === value.turnId) ? latest : hasMetricsSnapshot ? sourceTurn : null;
+    const passiveActive = Boolean(sameTurn && matchedTurn?.id && currentThread?.passiveActiveTurnId === matchedTurn.id && !compactionLocked(currentThreadId()));
     const passiveStartedAtMs = passiveActive ? (currentThread.passiveStartedAtMs ?? null) : null;
     const turnDuration = showSnapshot
       ? composerMetricsTurnDuration(matchedTurn, value, {
@@ -1072,10 +1037,7 @@ export function createSessionAuxController({
     const content = showSnapshot ? composerMetricsDetail(value, timingData) : null;
     metricsNode.setAttribute("role", "button");
     metricsNode.setAttribute("aria-haspopup", "dialog");
-    metricsNode.setAttribute(
-      "aria-label",
-      [labels.join("，"), content?.label, modelDurationDetail, description].filter(Boolean).join("。"),
-    );
+    metricsNode.setAttribute("aria-label", [labels.join("，"), content?.label, modelDurationDetail, description].filter(Boolean).join("。"));
     const stateRef = metricsState;
     composerTooltips?.setHooks?.(metricsNode, {
       beforeOpen() {
@@ -1194,9 +1156,7 @@ export function createSessionAuxController({
         if (
           normalized &&
           normalized.source === ctx.source &&
-          ((sameTurnAsPrevious && normalized.totalIncomplete) ||
-            !composerMetricsHasTurn(stateRef.value) ||
-            composerMetricsHasTurn(normalized))
+          ((sameTurnAsPrevious && normalized.totalIncomplete) || !composerMetricsHasTurn(stateRef.value) || composerMetricsHasTurn(normalized))
         ) {
           stateRef.value = normalized;
           const timingUnavailable = result.metrics?.requestTimingUnavailable === true;

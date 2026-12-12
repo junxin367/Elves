@@ -1152,10 +1152,7 @@ test("本机会话列表右键菜单固定六项顺序，复制子菜单使用�
     }),
     "wsl-cc-us antigravity abc123",
   );
-  assert.equal(
-    formatSessionIdForCopy({ id: "antigravity-abc123", nativeId: "abc123", instanceId: "antigravity:local" }),
-    "antigravity abc123",
-  );
+  assert.equal(formatSessionIdForCopy({ id: "antigravity-abc123", nativeId: "abc123", instanceId: "antigravity:local" }), "antigravity abc123");
   assert.equal(
     formatSessionIdForCopy({
       id: "codex-thread-1",
@@ -1217,11 +1214,7 @@ test("本机会话列表右键菜单固定六项顺序，复制子菜单使用�
   );
   assert.equal(formatSessionIdForCopy({ nativeId: "only-native-id" }), "", "无法确认实例名称时不得生成不完整 ID");
   assert.equal(formatSessionIdForCopy({ id: "   ", nativeId: "  " }), "", "空白会话 ID 应返回空串");
-  assert.equal(
-    formatSessionIdForCopy({ id: "x", instanceId: ":wsl:fixture", wslDistribution: "wsl-cc-us" }),
-    "",
-    "冒号首位的畸形 instanceId 不得回退为 codex",
-  );
+  assert.equal(formatSessionIdForCopy({ id: "x", instanceId: ":wsl:fixture", wslDistribution: "wsl-cc-us" }), "", "冒号首位的畸形 instanceId 不得回退为 codex");
   assert.equal(formatSessionIdForCopy({ id: "x", instanceId: "claude" }), "", "缺少冒号的畸形 instanceId 应拒绝");
   assert.equal(formatSessionIdForCopy({ id: "x", instanceId: "claude:" }), "", "缺少作用域段的畸形 instanceId 应拒绝");
   assert.equal(
@@ -1229,11 +1222,7 @@ test("本机会话列表右键菜单固定六项顺序，复制子菜单使用�
     "",
     "缺少标识段的残缺 WSL instanceId 不得误判为本机会话",
   );
-  assert.equal(
-    formatSessionIdForCopy({ id: "x", instanceId: "claude:wsl:", wslDistribution: "wsl-cc-us" }),
-    "",
-    "尾随空段的残缺 WSL instanceId 应拒绝",
-  );
+  assert.equal(formatSessionIdForCopy({ id: "x", instanceId: "claude:wsl:", wslDistribution: "wsl-cc-us" }), "", "尾随空段的残缺 WSL instanceId 应拒绝");
   assert.equal(
     formatSessionIdForCopy({
       id: "antigravity-abc123",
@@ -1244,11 +1233,7 @@ test("本机会话列表右键菜单固定六项顺序，复制子菜单使用�
     "wsl-cc-us antigravity abc123",
     "多段 WSL instanceId 应正常识别为 WSL 会话",
   );
-  assert.equal(
-    formatSessionIdForCopy({ id: "x", backend: "codex", instanceId: "claude:local" }),
-    "",
-    "backend 与 instanceId 前缀矛盾时应拒绝",
-  );
+  assert.equal(formatSessionIdForCopy({ id: "x", backend: "codex", instanceId: "claude:local" }), "", "backend 与 instanceId 前缀矛盾时应拒绝");
   assert.equal(formatSessionIdForCopy({ id: "claude-123" }), "", "非标 claude- 前缀且缺少 backend/instanceId 时不得误归为 codex");
   assert.equal(
     formatSessionIdForCopy({
@@ -1314,10 +1299,7 @@ test("本机会话列表右键菜单固定六项顺序，复制子菜单使用�
     false,
   );
   assert.equal(
-    await copySessionId(
-      { id: "claude-01234567-89ab-4cde-8fab-0123456789ab", nativeId: "xxxxxxxx", instanceId: "claude:local" },
-      { writeText: null },
-    ),
+    await copySessionId({ id: "claude-01234567-89ab-4cde-8fab-0123456789ab", nativeId: "xxxxxxxx", instanceId: "claude:local" }, { writeText: null }),
     false,
   );
   assert.equal(
@@ -1585,19 +1567,7 @@ test("独立窗口只限可信本机，远程旧链接、文件右键和旧菜�
     loader.dispose();
 
     const fullLoader = openModules(
-      [
-        "button",
-        "dialog",
-        "input",
-        "popup",
-        "coreActions",
-        "util",
-        "drafts",
-        "promptEditor",
-        "quotesSelection",
-        "relatedState",
-        "deletionState",
-      ],
+      ["button", "dialog", "input", "popup", "coreActions", "util", "drafts", "promptEditor", "quotesSelection", "relatedState", "deletionState"],
       {
         clipboard: { copyText: value => copied.push(value) },
         dom: { button: dom.button, element: dom.element },
@@ -1635,12 +1605,7 @@ test("独立窗口只限可信本机，远程旧链接、文件右键和旧菜�
       createWindowGlobals(),
     );
 
-    const [stateMod, previewMod, sidePanelMod, actionsMod] = await loadModules(fullLoader, [
-      "coreState",
-      "workspacePreview",
-      "sidePanel",
-      "sidebarActions",
-    ]);
+    const [stateMod, previewMod, sidePanelMod, actionsMod] = await loadModules(fullLoader, ["coreState", "workspacePreview", "sidePanel", "sidebarActions"]);
     stateMod.setSession(sessionObj);
     stateMod.setSidebar({ recent: [item], pinnedThreads: [], projects: [] });
 
@@ -1668,11 +1633,7 @@ test("独立窗口只限可信本机，远程旧链接、文件右键和旧菜�
     if (supported) {
       assert.deepEqual(opened, [item.id]);
       // 代码变更（.rs）按 UI-005 隐藏「浏览器打开」，保留其余六项。
-      assert.deepEqual(
-        labels,
-        ["打开文件", "独立窗口打开", "在 File Explorer 打开", "打开方式", "复制路径", "复制相对路径"],
-        fixture.label,
-      );
+      assert.deepEqual(labels, ["打开文件", "独立窗口打开", "在 File Explorer 打开", "打开方式", "复制路径", "复制相对路径"], fixture.label);
       byValue("openFile").action();
       byValue("openPreviewWindow").action();
       byValue("revealFile").action();
@@ -1696,11 +1657,7 @@ test("独立窗口只限可信本机，远程旧链接、文件右键和旧菜�
         fixture.label,
       );
       trigger.menuOptions.find(option => option.value === "openBrowser").action();
-      assert.deepEqual(
-        browsers,
-        [[fixture.android ? "nested/pages/demo.html" : "E:/repo/nested/pages/demo.html", item.id, null]],
-        fixture.label,
-      );
+      assert.deepEqual(browsers, [[fixture.android ? "nested/pages/demo.html" : "E:/repo/nested/pages/demo.html", item.id, null]], fixture.label);
       sessionObj.transport = "remote";
       byValue("openPreviewWindow").action();
       assert.equal(previews.length, 1, "旧回调不能用变化后的授权打开独立窗口");
@@ -1725,18 +1682,11 @@ test("独立窗口只限可信本机，远程旧链接、文件右键和旧菜�
         fixture.label,
       );
       trigger.menuOptions.find(option => option.value === "openBrowser").action();
-      assert.deepEqual(
-        browsers,
-        [[fixture.android ? "nested/pages/demo.html" : "E:/repo/nested/pages/demo.html", item.id, null]],
-        fixture.label,
-      );
+      assert.deepEqual(browsers, [[fixture.android ? "nested/pages/demo.html" : "E:/repo/nested/pages/demo.html", item.id, null]], fixture.label);
       assert.deepEqual(opened, [], fixture.label);
     }
     const previewCount = previews.length;
-    previewMod.openWorkspacePreviewWindow(
-      { kind: "change", path: "src/main.rs", repository: "nested", section: "staged", threadId: item.id },
-      sessionObj,
-    );
+    previewMod.openWorkspacePreviewWindow({ kind: "change", path: "src/main.rs", repository: "nested", section: "staged", threadId: item.id }, sessionObj);
     assert.equal(previews.length, previewCount, fixture.label);
     assert.deepEqual(popups, [], fixture.label);
     assert.deepEqual(notices, [], fixture.label);
@@ -2015,8 +1965,7 @@ test("服务菜单实际展示子智能体并继续禁用侧边会话，旧侧�
   const menuLayer = dom.body.children.find(n => n.className.includes("session-related-menu-layer"));
   const menuButtons = () => collectNodes(menuLayer).filter(n => n.tag === "button");
   const buttonName = btn => btn.querySelector(".session-related-menu-name")?.textContent ?? btn.textContent;
-  const findGroup = title =>
-    collectNodes(menuLayer).find(n => n.classList.contains("session-related-menu-group") && n.getAttribute("aria-label") === title);
+  const findGroup = title => collectNodes(menuLayer).find(n => n.classList.contains("session-related-menu-group") && n.getAttribute("aria-label") === title);
 
   const runningSubagentBtn = menuButtons().find(btn => buttonName(btn) === "工作中的子智能体" && !btn.disabled);
   assert.ok(runningSubagentBtn);
@@ -2088,9 +2037,7 @@ test("服务菜单实际展示子智能体并继续禁用侧边会话，旧侧�
   loadReply = { ...loadReply, sideThreads: rows.map(item => ({ ...item, title: item.id })) };
   tickNow += 3000;
   await api.refresh({ background: true });
-  const sideBtns = collectNodes(findGroup("侧边会话")).filter(
-    n => n.tag === "button" && n.classList.contains("session-related-menu-thread"),
-  );
+  const sideBtns = collectNodes(findGroup("侧边会话")).filter(n => n.tag === "button" && n.classList.contains("session-related-menu-thread"));
   for (const item of rows) {
     const btn = sideBtns.find(node => buttonName(node) === item.id);
     assert.ok(btn, `侧边菜单缺少 ${item.id}`);
@@ -2098,8 +2045,7 @@ test("服务菜单实际展示子智能体并继续禁用侧边会话，旧侧�
     if (item.id === "idle") assert.equal(mark, undefined);
     else assert.equal(mark.classList.contains(item.id), true, `侧边菜单的 ${item.id} 状态`);
   }
-  const statusMark = id =>
-    sideBtns.find(btn => buttonName(btn) === id).children.find(child => child.classList.contains("session-related-menu-state"));
+  const statusMark = id => sideBtns.find(btn => buttonName(btn) === id).children.find(child => child.classList.contains("session-related-menu-state"));
   assert.equal(statusMark("approval").iconName, "textCheck");
   assert.equal(statusMark("reply").iconName, "chatMore");
   assert.equal(statusMark("occupied").iconName, "sessionLock");
@@ -2160,11 +2106,7 @@ test("会话菜单在 Android 横屏/平板宽屏容器下与 session-tools 保�
   assert.equal(await runDesktop({ narrow: false }), true, "PC 宽屏应识别为桌面模式");
   assert.equal(await runDesktop({ narrow: true }), false, "窄屏应识别为移动模式");
   assert.equal(await runDesktop({ narrow: false, androidFn: true }), false, "Android 横屏/平板（isAndroidContainer）须识别为移动模式");
-  assert.equal(
-    await runDesktop({ narrow: false, androidBridge: true }),
-    false,
-    "Android 宽屏容器桥（ElvesAndroid.postMessage）须识别为移动模式",
-  );
+  assert.equal(await runDesktop({ narrow: false, androidBridge: true }), false, "Android 宽屏容器桥（ElvesAndroid.postMessage）须识别为移动模式");
 });
 
 test("会话菜单轮询与无变化刷新原位保留按钮节点，避免 hover 高亮每秒闪烁", async () => {
@@ -2348,11 +2290,7 @@ test("会话菜单轮询与无变化刷新原位保留按钮节点，避免 hove
   const snapAfterPartialFail = api.getSubagentsSnapshot("thread-1");
   assert.equal(snapAfterPartialFail?.data.subagents[0]?.id, "new-sa");
   assert.equal(snapAfterPartialFail?.data.subagentsStale, true);
-  assert.equal(
-    snapAfterPartialFail?.loadedAtMs,
-    snapBeforePartialFail?.loadedAtMs,
-    "部分失败合并旧数据时必须保留原 loadedAtMs 防止计时回退",
-  );
+  assert.equal(snapAfterPartialFail?.loadedAtMs, snapBeforePartialFail?.loadedAtMs, "部分失败合并旧数据时必须保留原 loadedAtMs 防止计时回退");
   api.dispose();
 });
 
@@ -2629,11 +2567,7 @@ async function mountAppearanceDialogHarness({ appearanceOverrides = {}, canvasCo
     if (nodes.has(selector)) return nodes.get(selector);
     const id = selector.startsWith("#") ? selector.slice(1) : "";
     const tag =
-      selector.includes("input") ||
-      selector.includes("font") ||
-      selector.includes("opacity") ||
-      selector.includes("limit") ||
-      selector.includes("contrast")
+      selector.includes("input") || selector.includes("font") || selector.includes("opacity") || selector.includes("limit") || selector.includes("contrast")
         ? "input"
         : "div";
     const el = dom.element(tag);
@@ -2990,14 +2924,7 @@ test("外观恢复默认仅在确认后删除背景并保存默认设置，完�
   assert.equal(h.appearance.themePreset, h.defaults.themePreset);
   assert.deepEqual(JSON.parse(JSON.stringify(h.remoteBackground)), { dataUrl: "", name: "" });
   assert.equal(h.projectVisibleThreadCounts.size, 0);
-  assert.deepEqual(h.calls.slice(2), [
-    ["apply", true],
-    ["renderSidebar"],
-    ["updateComposer"],
-    ["closeMenu"],
-    ["loadSidebar", null, true],
-    ["syncControls"],
-  ]);
+  assert.deepEqual(h.calls.slice(2), [["apply", true], ["renderSidebar"], ["updateComposer"], ["closeMenu"], ["loadSidebar", null, true], ["syncControls"]]);
   assert.equal(h.remoteBackgroundBusy, false);
   assert.equal(h.screen.hidden, false);
 });
@@ -3212,8 +3139,7 @@ async function sidebarFiltersHarness({
         if (item?.backend === "claude" || item?.backend === "antigravity" || item?.backend === "codex") return item.backend;
         if (typeof item?.instanceId === "string" && item.instanceId.startsWith("claude:")) return "claude";
         if (typeof item?.instanceId === "string" && item.instanceId.startsWith("antigravity:")) return "antigravity";
-        if (typeof item?.id === "string" && /^claude-(?:[0-9a-f-]{36}|agent-[0-9a-f-]{36}-[A-Za-z0-9_-]{1,64})$/i.test(item.id))
-          return "claude";
+        if (typeof item?.id === "string" && /^claude-(?:[0-9a-f-]{36}|agent-[0-9a-f-]{36}-[A-Za-z0-9_-]{1,64})$/i.test(item.id)) return "claude";
         return "codex";
       },
     },
@@ -4211,9 +4137,7 @@ test("open-in 右键菜单共享同身份 30 秒短缓存供 peekSubmenu 即时�
 
 test("二级菜单按实际视口向右或向左避让，窄屏重叠保留八像素边距且不显示返回按钮", async () => {
   const h = await sessionFilterPopupHarness();
-  h.trigger.menuOptions = [
-    { value: "copy", label: "复制", submenuWidth: 200, submenu: [{ value: "id", label: "复制会话 ID", action() {} }] },
-  ];
+  h.trigger.menuOptions = [{ value: "copy", label: "复制", submenuWidth: 200, submenu: [{ value: "id", label: "复制会话 ID", action() {} }] }];
   h.popupMod.openPopup(h.trigger);
   h.activePopup.list.querySelector("button").click();
   const popup = h.activePopup;
@@ -4320,10 +4244,7 @@ test("优先事项菜单连续切换置顶并统一显示✓，不关闭或改�
   checked.click();
   assert.equal(selected, false);
   assert.equal(popup.list.querySelector("button").getAttribute("aria-checked"), "false");
-  assert.equal(
-    popup.list.querySelector("button").children.find(node => node.className.split(" ").includes("choice-check")).textContent,
-    "",
-  );
+  assert.equal(popup.list.querySelector("button").children.find(node => node.className.split(" ").includes("choice-check")).textContent, "");
 });
 
 test("只有一个已开启实例时点击关闭菜单，多个实例时留到点击或聚焦外部再关闭", async () => {
@@ -4970,18 +4891,7 @@ test("Open in 所有程序优先使用原生 PNG，无图标时保留对应备�
   assert.equal(choices[1].iconKey, iconPng);
   assert.equal(choices[2].iconKey, "", "非 PNG 数据不能进入图片地址");
 
-  for (const target of [
-    "vscode",
-    "visualStudio",
-    "sublimeText",
-    "intellij",
-    "rider",
-    "fileManager",
-    "githubDesktop",
-    "cmder",
-    "powershell",
-    "defaultApp",
-  ]) {
+  for (const target of ["vscode", "visualStudio", "sublimeText", "intellij", "rider", "fileManager", "githubDesktop", "cmder", "powershell", "defaultApp"]) {
     const img = applicationIcon({ target, icon: iconPng }).children[0];
     assert.equal(img.src, iconPng, target);
     assert.equal(img.tag, "img", target);
@@ -5313,10 +5223,7 @@ test("远程 PC、手机、PWA 和 Android 移除宿主机应用入口，伪造�
     const projectExplorer = openInMod.projectOpenInExplorer({ id: "project-1", cwd: "E:/repo" });
     assert.equal(projectExplorer, null, fixture.label);
     assert.deepEqual(
-      Array.from(
-        listMod.projectMenuOptions({ id: "project-1", cwd: "E:/repo" }, { openInExplorer: projectExplorer }),
-        option => option.value,
-      ),
+      Array.from(listMod.projectMenuOptions({ id: "project-1", cwd: "E:/repo" }, { openInExplorer: projectExplorer }), option => option.value),
       ["newChat", "pin"],
       fixture.label,
     );
@@ -5398,11 +5305,7 @@ test("项目右键菜单在本机桌面端提供“在资源管理器中打开�
   assert.equal(requests[0].path, "/api/workspace/open-in");
   assert.deepEqual(JSON.parse(JSON.stringify(requests[0].payload)), { projectId: "project-1", target: "fileManager" });
   assert.equal(requests[0].requestId, "req-project-explorer-1");
-  assert.equal(
-    localDisk.getItem('elves-open-in-v1:["device-a","E:\\\\repo"]'),
-    "vscode",
-    "项目右键打开资源管理器不得改写顶部 Open in 记住的首选 IDE",
-  );
+  assert.equal(localDisk.getItem('elves-open-in-v1:["device-a","E:\\\\repo"]'), "vscode", "项目右键打开资源管理器不得改写顶部 Open in 记住的首选 IDE");
   assert.equal(notices.length, 0);
 
   // 缺少 cwd 时保持禁用；项目移除后旧点击不再派发。
@@ -5785,8 +5688,7 @@ test("正文不同文件的打开回执分别保留，结果未知不自动重�
       return { state: "accepted" };
     },
   });
-  for (const path of ["src/first.ts", "./README.md"])
-    await h.openInMod.fileOpenInMenu(path, { getItem: () => item }).openTarget({ target: "fileManager" });
+  for (const path of ["src/first.ts", "./README.md"]) await h.openInMod.fileOpenInMenu(path, { getItem: () => item }).openTarget({ target: "fileManager" });
   assert.deepEqual(writes, [
     ["src/first.ts", "file-request-1"],
     ["./README.md", "file-request-2"],

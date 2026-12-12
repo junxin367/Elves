@@ -591,10 +591,7 @@ export function createWindowedTranscriptController(options = {}) {
     const input = params && typeof params === "object" ? params : {};
     mode = WINDOW_MODES.DETACHED;
     anchorTurnId = typeof input.anchorTurnId === "string" && input.anchorTurnId.trim() ? input.anchorTurnId.trim() : null;
-    anchorTurnSeq =
-      typeof input.anchorTurnSeq === "number" && Number.isInteger(input.anchorTurnSeq) && input.anchorTurnSeq >= 0
-        ? input.anchorTurnSeq
-        : null;
+    anchorTurnSeq = typeof input.anchorTurnSeq === "number" && Number.isInteger(input.anchorTurnSeq) && input.anchorTurnSeq >= 0 ? input.anchorTurnSeq : null;
     olderCursor = Object.hasOwn(input, "olderCursor") ? normalizeOlderCursor(input.olderCursor) : null;
     if (typeof input.hasOlder === "boolean") hasOlder = input.hasOlder;
     if (typeof input.hasNewer === "boolean") hasNewer = input.hasNewer;
@@ -630,10 +627,7 @@ export function createWindowedTranscriptController(options = {}) {
       setPinnedTurns("anchor", mode === WINDOW_MODES.DETACHED && anchorTurnId ? [anchorTurnId] : null);
     }
     if (Object.hasOwn(input, "anchorTurnSeq")) {
-      anchorTurnSeq =
-        typeof input.anchorTurnSeq === "number" && Number.isInteger(input.anchorTurnSeq) && input.anchorTurnSeq >= 0
-          ? input.anchorTurnSeq
-          : null;
+      anchorTurnSeq = typeof input.anchorTurnSeq === "number" && Number.isInteger(input.anchorTurnSeq) && input.anchorTurnSeq >= 0 ? input.anchorTurnSeq : null;
     }
   }
 
@@ -961,11 +955,7 @@ function navigationEntryAnchor(entry, fallbackIndex) {
   if (entry && typeof entry === "object") {
     const item = /** @type {NavigationEntryLike} */ (entry);
     const turnId =
-      typeof item.turnId === "string" && item.turnId.trim()
-        ? item.turnId.trim()
-        : typeof item.id === "string" && item.id.trim()
-          ? item.id.trim()
-          : null;
+      typeof item.turnId === "string" && item.turnId.trim() ? item.turnId.trim() : typeof item.id === "string" && item.id.trim() ? item.id.trim() : null;
     const turnSeq = typeof item.turnSeq === "number" && Number.isInteger(item.turnSeq) && item.turnSeq >= 0 ? item.turnSeq : null;
     const anchorKey = turnId || (turnSeq !== null ? `seq:${turnSeq}` : `idx:${fallbackIndex}`);
     return { turnId, turnSeq, anchorKey };
@@ -1129,10 +1119,9 @@ function isNodeWithinContainer(node, containerEl) {
  */
 function listContainerTurnElements(containerEl) {
   if (!containerEl || typeof containerEl !== "object") return [];
-  const container =
-    /** @type {{ querySelectorAll?: (selector: string) => Array<unknown>, children?: Array<unknown>, childNodes?: Array<unknown> }} */ (
-      containerEl
-    );
+  const container = /** @type {{ querySelectorAll?: (selector: string) => Array<unknown>, children?: Array<unknown>, childNodes?: Array<unknown> }} */ (
+    containerEl
+  );
   /** @type {Array<{ node: unknown, turnId: string }>} */
   const list = [];
   if (typeof container.querySelectorAll === "function") {
@@ -1166,10 +1155,9 @@ function resolveTurnElementFromEndpoint(node, offset, containerEl) {
 
   // 若端点本身正好落在 containerEl 上（例如全选或拖至边界），按 childNodes/children 偏移定位相邻轮次节点。
   if (containerEl && node === containerEl) {
-    const container =
-      /** @type {{ childNodes?: { length: number, [index: number]: unknown }, children?: { length: number, [index: number]: unknown } }} */ (
-        containerEl
-      );
+    const container = /** @type {{ childNodes?: { length: number, [index: number]: unknown }, children?: { length: number, [index: number]: unknown } }} */ (
+      containerEl
+    );
     const list = container.childNodes || container.children;
     if (list && list.length > 0 && typeof offset === "number" && Number.isInteger(offset)) {
       const idx = Math.max(0, Math.min(list.length - 1, offset >= list.length ? list.length - 1 : offset));
@@ -1193,9 +1181,7 @@ function resolveTurnElementFromEndpoint(node, offset, containerEl) {
 
   let cursor = /** @type {{ nodeType?: number, parentElement?: unknown, parentNode?: unknown } | null} */ (node);
   if (cursor && cursor.nodeType === 3) {
-    cursor = /** @type {{ nodeType?: number, parentElement?: unknown, parentNode?: unknown } | null} */ (
-      cursor.parentElement ?? cursor.parentNode ?? null
-    );
+    cursor = /** @type {{ nodeType?: number, parentElement?: unknown, parentNode?: unknown } | null} */ (cursor.parentElement ?? cursor.parentNode ?? null);
   }
   let guard = 0;
   while (cursor && guard < 2048) {
@@ -1207,9 +1193,7 @@ function resolveTurnElementFromEndpoint(node, offset, containerEl) {
       return null;
     }
     if (cursor === containerEl) break;
-    cursor = /** @type {{ nodeType?: number, parentElement?: unknown, parentNode?: unknown } | null} */ (
-      cursor.parentElement ?? cursor.parentNode ?? null
-    );
+    cursor = /** @type {{ nodeType?: number, parentElement?: unknown, parentNode?: unknown } | null} */ (cursor.parentElement ?? cursor.parentNode ?? null);
     guard++;
   }
   return null;
@@ -1235,12 +1219,7 @@ export function collectSelectionPinnedTurnIds(selection, containerEl) {
   let endNode = selection.focusNode ?? null;
   let endOffset = selection.focusOffset;
 
-  if (
-    (!startNode || !endNode) &&
-    typeof selection.rangeCount === "number" &&
-    selection.rangeCount > 0 &&
-    typeof selection.getRangeAt === "function"
-  ) {
+  if ((!startNode || !endNode) && typeof selection.rangeCount === "number" && selection.rangeCount > 0 && typeof selection.getRangeAt === "function") {
     try {
       const range = selection.getRangeAt(0);
       if (range) {

@@ -34,9 +34,7 @@ export function isSkillTargetWritable({ creating = null, threadId = null, thread
 // 统一执行 Claude/Antigravity 多实例归属确认（threadInstanceConfirmed）与可选的实例启用状态核对。
 export function resolveSkillTargetContext(options = null) {
   const mainState =
-    !options || options.creating === undefined || options.threadId === undefined || options.thread === undefined
-      ? readMainSessionState()
-      : null;
+    !options || options.creating === undefined || options.threadId === undefined || options.thread === undefined ? readMainSessionState() : null;
   const creating = options?.creating !== undefined ? options.creating === true : mainState.creating === true;
   const threadId = options?.threadId !== undefined ? options.threadId || "" : mainState.selectedId || "";
   const thread = options?.thread !== undefined ? options.thread : mainState.thread;

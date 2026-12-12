@@ -263,12 +263,7 @@ export function mountSessionToolPages({
     views.clearActiveLongPresses();
     store.resetWatchState();
     store.saveCurrentView(true);
-    if (
-      !preserveExit &&
-      !embedded &&
-      prevContextKey &&
-      (pageState !== "closed" || pageExitHandle?.active || !panel.hidden || !detailPanel.hidden)
-    ) {
+    if (!preserveExit && !embedded && prevContextKey && (pageState !== "closed" || pageExitHandle?.active || !panel.hidden || !detailPanel.hidden)) {
       // 移动端切会话或退回欢迎页时同步收起变更页，防止旧变更页滞留遮挡并维持 inert/covered。
       hideChangesImmediate({ restoreFocus: false });
     } else if (isDetailVisible()) {
@@ -402,8 +397,7 @@ export function mountSessionToolPages({
     enterMobileScreen(panel, { animate: !embedded && !wasOpened });
     if (recordHistory) recordRoute(name);
     updateContext();
-    if (refresh && name === "changes" && store.changeTarget() && (embedded || enteringChanges || !store.state.changesLoaded))
-      store.scheduleLive(0, true);
+    if (refresh && name === "changes" && store.changeTarget() && (embedded || enteringChanges || !store.state.changesLoaded)) store.scheduleLive(0, true);
     if (!embedded) backToConversation.focus({ preventScroll: true });
   }
 
@@ -433,8 +427,7 @@ export function mountSessionToolPages({
     restoreInert();
     changesOverlayActive = false;
     emitOverlay();
-    if (returnView?.context === store.state.contextKey && returnView.messages?.isConnected)
-      returnView.messages.scrollTop = returnView.scrollTop;
+    if (returnView?.context === store.state.contextKey && returnView.messages?.isConnected) returnView.messages.scrollTop = returnView.scrollTop;
     returnView = null;
     const shouldFocus = restoreFocusOnPageExit;
     restoreFocusOnPageExit = true;
@@ -738,10 +731,7 @@ export function mountSessionToolPages({
       // 特别地，当 targetEpoch !== detailEpoch 时表示新请求已接管详情视图，严禁过期请求清空新请求正在展示的加载骨架。
       const sameTarget = Boolean(store.state.selectedFile && detailKey(store.state.selectedFile) === targetKey);
       if (!store.liveActive() || detailState !== "open" || targetEpoch !== store.state.detailEpoch || !sameTarget) {
-        if (
-          !store.state.detailRecord &&
-          (detailState !== "open" || (targetEpoch === store.state.detailEpoch && (sameTarget || !store.state.selectedFile)))
-        ) {
+        if (!store.state.detailRecord && (detailState !== "open" || (targetEpoch === store.state.detailEpoch && (sameTarget || !store.state.selectedFile)))) {
           detail.replaceChildren();
           views.clearDetailControls();
         }

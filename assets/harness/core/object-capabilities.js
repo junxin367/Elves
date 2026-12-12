@@ -395,21 +395,7 @@
 const WORKSPACE_HTML_EXTS = new Set(["html", "htm", "xhtml"]);
 const WORKSPACE_RASTER_EXTS = new Set(["png", "jpg", "jpeg", "gif", "webp", "ico"]);
 const WORKSPACE_OFFICE_PREVIEW_EXTS = new Set(["xlsx", "xlsm", "xltx", "ods", "docx", "odt", "pptx"]);
-const WORKSPACE_MEDIA_PREVIEW_EXTS = new Set([
-  "mp4",
-  "m4v",
-  "mov",
-  "webm",
-  "ogv",
-  "ogg",
-  "oga",
-  "opus",
-  "mp3",
-  "m4a",
-  "aac",
-  "wav",
-  "flac",
-]);
+const WORKSPACE_MEDIA_PREVIEW_EXTS = new Set(["mp4", "m4v", "mov", "webm", "ogv", "ogg", "oga", "opus", "mp3", "m4a", "aac", "wav", "flac"]);
 const WORKSPACE_UNSUPPORTED_BINARY_EXTS = new Set([
   "xls",
   "doc",
@@ -675,9 +661,7 @@ export function describeWorkspaceTarget(target, env) {
   const isWsl = e.isWsl === true || t.isWsl === true || looksLikeWslPath(fullPath || path);
   const outsideWorkspace = t.capabilities?.outsideWorkspace === true || t.outsideWorkspace === true;
 
-  const quoteRaw = outsideWorkspace
-    ? ""
-    : String(t.capabilities?.workspaceRelativePath || t.workspaceRelativePath || relativePath || "").trim();
+  const quoteRaw = outsideWorkspace ? "" : String(t.capabilities?.workspaceRelativePath || t.workspaceRelativePath || relativePath || "").trim();
   const normalizer = typeof e.normalizeRelativePath === "function" ? e.normalizeRelativePath : defaultNormalizeRelativePath;
   const quotePath = quoteRaw ? String(normalizer(quoteRaw) || "").trim() : "";
 
@@ -700,8 +684,7 @@ export function describeWorkspaceTarget(target, env) {
   if (!canOpen) {
     if (!valid) disabledReasons.open = "目标归属已失效，请重新打开菜单";
     else if (!sessionAvailable) disabledReasons.open = "当前会话不可用";
-    else if (!canOpenFileFlag)
-      disabledReasons.open = targetKind === "directory" ? "目录不支持直接打开文件预览" : "当前入口未提供文件打开能力";
+    else if (!canOpenFileFlag) disabledReasons.open = targetKind === "directory" ? "目录不支持直接打开文件预览" : "当前入口未提供文件打开能力";
     else disabledReasons.open = probe.exists ? "当前文件格式或体积不支持内嵌预览" : "文件不存在，无法预览";
   }
 
@@ -738,9 +721,7 @@ export function describeWorkspaceTarget(target, env) {
     else if (!android && readOnly) disabledReasons.openBrowser = "当前会话为只读模式，禁止调用宿主机浏览器打开";
     else if (!probe.exists) disabledReasons.openBrowser = "文件不存在，无法在浏览器中打开";
     else if (!browserAllowedByFormat) {
-      disabledReasons.openBrowser = android
-        ? "当前文件格式或体积（>4 MiB）不支持在 Android 浏览器中打开"
-        : "当前文件格式不支持在浏览器中直接打开";
+      disabledReasons.openBrowser = android ? "当前文件格式或体积（>4 MiB）不支持在 Android 浏览器中打开" : "当前文件格式不支持在浏览器中直接打开";
     } else {
       disabledReasons.openBrowser = "当前入口不支持浏览器打开";
     }
@@ -774,13 +755,11 @@ export function describeWorkspaceTarget(target, env) {
     if (!supportsReveal) disabledReasons.revealInExplorer = "当前客户端不支持在资源管理器中定位";
     else if (!valid) disabledReasons.revealInExplorer = "目标归属已失效";
     else if (!sessionAvailable) disabledReasons.revealInExplorer = "当前会话不可用";
-    else if (!probe.canReveal)
-      disabledReasons.revealInExplorer = targetKind === "directory" ? "目录暂不支持定位" : "目标不存在，无法在资源管理器中定位";
+    else if (!probe.canReveal) disabledReasons.revealInExplorer = targetKind === "directory" ? "目录暂不支持定位" : "目标不存在，无法在资源管理器中定位";
     else disabledReasons.revealInExplorer = "当前工作区打开方式暂不可用";
   }
 
-  const canOpenInExternal =
-    valid && sessionAvailable && supportsOpenIn && probe.canOpenIn && probe.openInCategory !== "none" && !openInDisabled;
+  const canOpenInExternal = valid && sessionAvailable && supportsOpenIn && probe.canOpenIn && probe.openInCategory !== "none" && !openInDisabled;
   if (!canOpenInExternal) {
     if (!supportsOpenIn) disabledReasons.openInExternal = "当前客户端不支持本机外部应用打开";
     else if (!valid) disabledReasons.openInExternal = "目标归属已失效";
@@ -789,8 +768,7 @@ export function describeWorkspaceTarget(target, env) {
     else disabledReasons.openInExternal = "当前工作区打开方式暂不可用";
   }
 
-  const canDelete =
-    valid && sessionAvailable && e.supportsDelete === true && !readOnly && probe.exists && !outsideWorkspace && Boolean(path);
+  const canDelete = valid && sessionAvailable && e.supportsDelete === true && !readOnly && probe.exists && !outsideWorkspace && Boolean(path);
   if (!canDelete) {
     if (e.supportsDelete !== true) disabledReasons.delete = "当前入口不支持删除工作区目标";
     else if (!valid) disabledReasons.delete = "目标归属已失效";
@@ -930,8 +908,7 @@ export function buildWorkspaceTargetMenuDescriptors(target, env, handlers) {
       : opening
         ? () => (typeof opening.revealFile === "function" ? opening.revealFile() : opening.openTarget?.({ target: "fileManager" }))
         : null;
-  const canShowReveal =
-    Boolean(onReveal) && (descriptor.canRevealInExplorer || (invalidKeep && Boolean(opening) && probe.canReveal) || includeDisabled);
+  const canShowReveal = Boolean(onReveal) && (descriptor.canRevealInExplorer || (invalidKeep && Boolean(opening) && probe.canReveal) || includeDisabled);
   if (canShowReveal && onReveal) {
     const disabled = !descriptor.canRevealInExplorer;
     /** @type {ObjectMenuDescriptor} */
@@ -950,9 +927,7 @@ export function buildWorkspaceTargetMenuDescriptors(target, env, handlers) {
   const hasExternalDriver = Boolean(opening || onOpenInExternal);
   if (
     hasExternalDriver &&
-    (descriptor.canOpenInExternal ||
-      (invalidKeep && Boolean(opening) && probe.canOpenIn && probe.openInCategory !== "none") ||
-      includeDisabled)
+    (descriptor.canOpenInExternal || (invalidKeep && Boolean(opening) && probe.canOpenIn && probe.openInCategory !== "none") || includeDisabled)
   ) {
     const disabled = !descriptor.canOpenInExternal;
     /** @type {ObjectMenuDescriptor} */
@@ -1099,8 +1074,7 @@ export function describeMessageObject(message, env) {
 
   const status = typeof m.status === "string" ? m.status : "";
   const turnStatus = typeof e.turnStatus === "string" ? e.turnStatus : typeof m.turnStatus === "string" ? m.turnStatus : "";
-  const streaming =
-    typeof e.streaming === "boolean" ? e.streaming : m.streaming === true || status === "inProgress" || status === "running";
+  const streaming = typeof e.streaming === "boolean" ? e.streaming : m.streaming === true || status === "inProgress" || status === "running";
   const completed =
     !streaming &&
     (e.completed === true ||
@@ -1133,11 +1107,7 @@ export function describeMessageObject(message, env) {
           : metadata?.editable === true;
 
   const messageId =
-    typeof m.messageId === "string" && m.messageId
-      ? m.messageId
-      : typeof metadata?.messageId === "string" && metadata.messageId
-        ? metadata.messageId
-        : null;
+    typeof m.messageId === "string" && m.messageId ? m.messageId : typeof metadata?.messageId === "string" && metadata.messageId ? metadata.messageId : null;
   const turnId =
     typeof e.turnId === "string" && e.turnId
       ? e.turnId
@@ -1148,8 +1118,7 @@ export function describeMessageObject(message, env) {
           : null;
   const sentAtMs = resolveMessageSentAtMs(m);
 
-  const hasCopyableContent =
-    typeof m.hasCopyableContent === "boolean" ? m.hasCopyableContent : typeof m.text === "string" ? m.text.length > 0 : true;
+  const hasCopyableContent = typeof m.hasCopyableContent === "boolean" ? m.hasCopyableContent : typeof m.text === "string" ? m.text.length > 0 : true;
 
   /** @type {{ [key: string]: string }} */
   const disabledReasons = {};
@@ -1231,25 +1200,14 @@ export function describeMessageObject(message, env) {
 
   // 4) 分支到新聊天能力（严格对齐 history-view.js / fork.js / action-guards.js）
   const backendForkCapable =
-    typeof e.forkSupported === "boolean"
-      ? e.forkSupported
-      : backend === "claude"
-        ? e.capabilities?.fork === true
-        : e.capabilities?.fork !== false;
+    typeof e.forkSupported === "boolean" ? e.forkSupported : backend === "claude" ? e.capabilities?.fork === true : e.capabilities?.fork !== false;
   const forkHistorySupported = typeof e.forkHistorySupported === "boolean" ? e.forkHistorySupported : e.capabilities?.forkHistory !== false;
   const isLastVisibleTurn = e.isLastVisibleTurn !== false;
   const agyHistoryBlocked = backend === "antigravity" && !forkHistorySupported && (!isLastVisibleTurn || turnInProgress);
   const turnTerminal = !streaming && (completed || ["completed", "failed", "interrupted"].includes(turnStatus));
 
   const forkVisible =
-    role === "assistant" &&
-    !inActivity &&
-    !isSideThread &&
-    !isSubagent &&
-    backendForkCapable &&
-    Boolean(turnId) &&
-    turnTerminal &&
-    !agyHistoryBlocked;
+    role === "assistant" && !inActivity && !isSideThread && !isSubagent && backendForkCapable && Boolean(turnId) && turnTerminal && !agyHistoryBlocked;
 
   const forkDisabledByEnv =
     e.forkDisabled === true ||
@@ -1584,13 +1542,7 @@ export function describeTaskObject(task, env) {
   const stopOutcomeUnknown = stopReceiptState === "unknown";
   const stopPending = stopReceiptState === "requesting" || stopReceiptState === "requested" || stopOutcomeUnknown;
   const stopLabel =
-    stopReceiptState === "requesting"
-      ? "正在请求停止"
-      : stopReceiptState === "requested"
-        ? "已请求停止"
-        : stopOutcomeUnknown
-          ? "结果待确认"
-          : "停止任务";
+    stopReceiptState === "requesting" ? "正在请求停止" : stopReceiptState === "requested" ? "已请求停止" : stopOutcomeUnknown ? "结果待确认" : "停止任务";
 
   /** @type {{ [key: string]: string }} */
   const disabledReasons = {};
@@ -1829,16 +1781,7 @@ function safeSliceChars(text, maxChars) {
 
 // 与 crates/elves-session-store/src/blob_codec.rs 保持一致的延迟拆离字段白名单；
 // 严禁包含 `result`，防止拦截 mcpToolCall / dynamicToolCall / webSearch 的常规业务返回对象。
-const DEFERRED_TOP_LEVEL_FIELDS = Object.freeze([
-  "deferredOutput",
-  "backgroundOutput",
-  "aggregatedOutput",
-  "output",
-  "stdout",
-  "stderr",
-  "diff",
-  "content",
-]);
+const DEFERRED_TOP_LEVEL_FIELDS = Object.freeze(["deferredOutput", "backgroundOutput", "aggregatedOutput", "output", "stdout", "stderr", "diff", "content"]);
 const DEFERRED_CHANGE_FIELDS = Object.freeze(["diff", "patch", "content"]);
 
 /**
@@ -2017,8 +1960,7 @@ function extractDeferredStub(item) {
         const block = pathText && bodyPreview ? `${pathText}\n${bodyPreview}` : pathText || bodyPreview;
         if (block) previewBlocks.push(block);
       } else {
-        const plainBody =
-          typeof c.diff === "string" ? c.diff : typeof c.patch === "string" ? c.patch : typeof c.content === "string" ? c.content : "";
+        const plainBody = typeof c.diff === "string" ? c.diff : typeof c.patch === "string" ? c.patch : typeof c.content === "string" ? c.content : "";
         const block = pathText && plainBody ? `${pathText}\n${plainBody}` : pathText || plainBody;
         if (block) previewBlocks.push(block);
       }
@@ -2077,8 +2019,7 @@ function extractRegularToolText(item, fallbackJson) {
         : typeof obj.output === "string"
           ? obj.output
           : "";
-    const backendTruncated =
-      (isFinalBackground && obj.backgroundOutputTruncated === true) || obj.outputTruncated === true || obj.truncated === true;
+    const backendTruncated = (isFinalBackground && obj.backgroundOutputTruncated === true) || obj.outputTruncated === true || obj.truncated === true;
     return { text: raw, isFinalBackground, backendTruncated, declaredByteLen };
   }
 
@@ -2109,8 +2050,7 @@ function extractRegularToolText(item, fallbackJson) {
       .map(change => {
         const c = change && typeof change === "object" ? /** @type {{ [key: string]: unknown }} */ (change) : {};
         const pathText = typeof c.path === "string" ? c.path : "";
-        const bodyText =
-          typeof c.diff === "string" ? c.diff : typeof c.patch === "string" ? c.patch : typeof c.content === "string" ? c.content : "";
+        const bodyText = typeof c.diff === "string" ? c.diff : typeof c.patch === "string" ? c.patch : typeof c.content === "string" ? c.content : "";
         return `${pathText}\n${bodyText}`;
       })
       .join("\n\n");

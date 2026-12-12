@@ -42,12 +42,7 @@ import { catalogFallbackMs, catalogNeedsRefresh, catalogRetryMs, catalogUsable }
 import { scheduleCatalogRefresh } from "./skills.js";
 import { privateInputScope, syncAntigravityForkCapability, syncAntigravitySideCapability } from "../session/capabilities.js";
 import { activeInstanceId, sessionInstanceEnabled } from "../session/instances.js";
-import {
-  hasPersistentModelCatalogReader,
-  peekCachedModelCatalog,
-  readCachedModelCatalog,
-  rememberCachedModelCatalog,
-} from "../session/thread-cache.js";
+import { hasPersistentModelCatalogReader, peekCachedModelCatalog, readCachedModelCatalog, rememberCachedModelCatalog } from "../session/thread-cache.js";
 
 export async function loadModels(
   force = false,
@@ -66,14 +61,7 @@ export async function loadModels(
 
   // 主面板无覆盖首次直接调用 loadModels 时，若全局镜像尚为空且 modelsScope 尚未切到当前实例，先安全对齐 modelsScope，
   // 严禁在全局镜像仍持有上一实例数据时跨实例同步拷贝。
-  if (
-    !hasOverride &&
-    targetKey === modelContextKey() &&
-    typeof modelsScope === "string" &&
-    modelsScope !== targetKey &&
-    !modelsLoadedAt &&
-    !modelsPromise
-  ) {
+  if (!hasOverride && targetKey === modelContextKey() && typeof modelsScope === "string" && modelsScope !== targetKey && !modelsLoadedAt && !modelsPromise) {
     setModelsScope(targetKey);
   }
   const ownsMainMirror = () => (typeof modelsScope === "string" ? targetKey === modelsScope : targetKey === modelContextKey());
@@ -118,8 +106,7 @@ export async function loadModels(
     getModels: () => (entry ? entry.models : models),
     getDefaults: () => (entry ? entry.defaults : modelDefaults),
     getLoadedAt: () => (entry ? entry.loadedAt : modelsLoadedAt),
-    getNeedsRevalidate: () =>
-      entry ? entry.needsRevalidate === true : typeof modelsNeedsRevalidate === "boolean" && modelsNeedsRevalidate,
+    getNeedsRevalidate: () => (entry ? entry.needsRevalidate === true : typeof modelsNeedsRevalidate === "boolean" && modelsNeedsRevalidate),
     getRetryAt: () => (entry ? entry.retryAt : modelsRetryAt),
     getPromise: () => (entry ? entry.promise || (ownsMainMirror() ? modelsPromise : null) : modelsPromise),
     setCatalog(nextModels, nextDefaults, loadedAt, retryAt, needsRevalidate = false) {
@@ -251,9 +238,7 @@ export async function loadModels(
         }
         // 自动历史读取尚未结束时补读完整目录；切换实例后不能替另一环境发起探测。
         await inflight.catch(() => {});
-        return isCurrent()
-          ? loadModels(force, { includeAvailable: true, allowStaleCache, ...(hasOverride ? { context: overrideContext } : {}) })
-          : [];
+        return isCurrent() ? loadModels(force, { includeAvailable: true, allowStaleCache, ...(hasOverride ? { context: overrideContext } : {}) }) : [];
       }
       // 强制刷新（保存设置/手动刷新）或从历史会话切入新建会话时，不能被在途的非强刷/历史请求吞掉；
       // 立即中止旧请求、记录显式替代链（replacedBy）并保留 includeAvailable 并集后重发。
@@ -299,12 +284,7 @@ export async function loadModels(
     }
     effectiveForce = force || (slot.getLoadedAt() > 0 && needsBgRefresh());
     if (request) request.force = effectiveForce;
-    const result = await api(
-      "/api/read/models",
-      { ...context, forceReload: effectiveForce, includeAvailable },
-      undefined,
-      controller?.signal,
-    );
+    const result = await api("/api/read/models", { ...context, forceReload: effectiveForce, includeAvailable }, undefined, controller?.signal);
     if (controller?.signal?.aborted || !isInstanceValid() || slot.getPromise() !== request) return [];
     if (
       !Array.isArray(result.data) ||

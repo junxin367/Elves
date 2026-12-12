@@ -60,15 +60,7 @@ export function applyBadge(node, { variant = "neutral", size = "md", className =
 /**
  * 创建符合 DESIGN.md 的统一状态标签 / 徽章。
  */
-export function createBadge({
-  label = "",
-  variant = "neutral",
-  size = "md",
-  dot = false,
-  title = "",
-  ariaLabel = "",
-  className = "",
-} = {}) {
+export function createBadge({ label = "", variant = "neutral", size = "md", dot = false, title = "", ariaLabel = "", className = "" } = {}) {
   const node = createBadgeNode("span", "", dot ? undefined : label);
   applyBadge(node, { variant, size, className, title, ariaLabel });
   if (dot) {

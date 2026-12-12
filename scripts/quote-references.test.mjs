@@ -166,15 +166,7 @@ test("[OPT-011 单元测试] 数据模型：上限校验、隐私路径降级、
   assert.equal(isLeadingSlashSkillPrompt("/GOAL 目标"), false);
   assert.equal(isLeadingSlashSkillPrompt("/ goal"), false, "/ 后紧跟空白不应识别为句首斜杠技能");
   assert.equal(isLeadingSlashSkillPrompt("/"), false);
-  for (const allowed of [
-    "/fai-ops 123",
-    "/fai-ops",
-    "  /fai-ops 123",
-    "/root-cause-analysis 查日志",
-    "/ns:skill arg",
-    "/goals 列表",
-    "/status 检查",
-  ]) {
+  for (const allowed of ["/fai-ops 123", "/fai-ops", "  /fai-ops 123", "/root-cause-analysis 查日志", "/ns:skill arg", "/goals 列表", "/status 检查"]) {
     assert.equal(isLeadingSlashSkillPrompt(allowed), true, `${allowed} 应走句首指令在前、引用在后`);
   }
   assert.equal(isLeadingSlashSkillPrompt("$fai-ops 123"), false);
@@ -872,11 +864,7 @@ async function withSessionComposerHarness(
           return sendMessage?.();
         },
       };
-      const composer = createSessionComposer(
-        pane,
-        { queuedEdit: true, allowEdit: true, fixedThread: !currentGoalAllowed },
-        { deferInitialUpdate: true },
-      );
+      const composer = createSessionComposer(pane, { queuedEdit: true, allowEdit: true, fixedThread: !currentGoalAllowed }, { deferInitialUpdate: true });
       composer.refs.prompt.value = text;
       composer.state.selectedGoal = selectedGoal;
       composer.state.selectedSkills = selectedSkills;
@@ -981,11 +969,7 @@ test("[OPT-011 单元测试] queueMessageDisplayPrompt 还原技能芯片 & anti
           },
         },
       };
-      assert.equal(
-        queueMessageDisplayPrompt(codexQueued),
-        "$fai-ops 排查报错",
-        "Codex 队列项带引用展示必须经 composerPrompt 保留 $skill 名称",
-      );
+      assert.equal(queueMessageDisplayPrompt(codexQueued), "$fai-ops 排查报错", "Codex 队列项带引用展示必须经 composerPrompt 保留 $skill 名称");
 
       const claudeQueued = {
         text: "/fai-ops 排查报错\n\n> [AI] 日志",
@@ -1017,11 +1001,7 @@ test("[OPT-011 单元测试] queueMessageDisplayPrompt 还原技能芯片 & anti
           },
         },
       };
-      assert.equal(
-        queueMessageDisplayPrompt(agyQueued),
-        "/root-cause-analysis 定位超时",
-        "Antigravity 队列项带引用展示必须保留 /skill 名称",
-      );
+      assert.equal(queueMessageDisplayPrompt(agyQueued), "/root-cause-analysis 定位超时", "Antigravity 队列项带引用展示必须保留 /skill 名称");
     },
   );
 
@@ -1054,20 +1034,9 @@ test("[OPT-011 单元测试] queueMessageDisplayPrompt 还原技能芯片 & anti
     async loader => {
       const { antigravityUnsupportedGoalControl } = await loader.importModule("features/goal/state.js");
       // 主面板是 Antigravity 时，侧边 Codex/Claude 会话传入显式 backend 不得被误拦
-      assert.equal(
-        antigravityUnsupportedGoalControl("/goal clear", { backend: "codex" }),
-        "",
-        "主面板为 AGY 时显式 backend=codex 不得误拦 /goal clear",
-      );
-      assert.equal(
-        antigravityUnsupportedGoalControl("/goal pause", { backend: "claude" }),
-        "",
-        "主面板为 AGY 时显式 backend=claude 不得误拦 /goal pause",
-      );
-      assert.ok(
-        antigravityUnsupportedGoalControl("/goal clear", { backend: "antigravity" }),
-        "显式 backend=antigravity 必须拦截 /goal clear",
-      );
+      assert.equal(antigravityUnsupportedGoalControl("/goal clear", { backend: "codex" }), "", "主面板为 AGY 时显式 backend=codex 不得误拦 /goal clear");
+      assert.equal(antigravityUnsupportedGoalControl("/goal pause", { backend: "claude" }), "", "主面板为 AGY 时显式 backend=claude 不得误拦 /goal pause");
+      assert.ok(antigravityUnsupportedGoalControl("/goal clear", { backend: "antigravity" }), "显式 backend=antigravity 必须拦截 /goal clear");
       // 主面板是 Codex 时，侧边 Antigravity 会话传入显式 backend 必须照常拦截
       mainPanelIsAgy = false;
       assert.equal(antigravityUnsupportedGoalControl("/goal clear"), "", "未传 backend 且主面板非 AGY 时不拦截");
@@ -1181,8 +1150,7 @@ test("[OPT-011 第 2 轮回归] 队列编辑前导空白+Skill+/goal、统一 /g
         }),
       },
       "features/composer/drafts.js": {
-        inputDraftEmpty: draft =>
-          !draft?.text && !draft?.skills?.length && !draft?.attachments?.length && !draft?.quotes?.length && !draft?.goalMode,
+        inputDraftEmpty: draft => !draft?.text && !draft?.skills?.length && !draft?.attachments?.length && !draft?.quotes?.length && !draft?.goalMode,
         normalizeQueueInsertBeforeIds: x => x,
         persistQueuedEditDraft: async () => {},
         persistQueuedEdits: () => {},
@@ -1346,11 +1314,7 @@ test("[OPT-011 第 2 轮回归] 队列编辑前导空白+Skill+/goal、统一 /g
     queueHasOriginalImages: true,
   });
   assert.match(queuedBareGoal.quoteConflictReason, /目标模式暂不支持附带引用/, "队列编辑态裸 /goal + 引用必须拦截");
-  assert.equal(
-    queuedBareGoal.noteText,
-    queuedBareGoal.quoteConflictReason,
-    "阻塞错误 quoteConflictReason 必须优先于非阻塞说明 queueImageNote 展示",
-  );
+  assert.equal(queuedBareGoal.noteText, queuedBareGoal.quoteConflictReason, "阻塞错误 quoteConflictReason 必须优先于非阻塞说明 queueImageNote 展示");
   assert.equal(queuedBareGoal.noteHidden, false);
 
   const queuedNoConflictNote = await evalComposerState({
@@ -1361,11 +1325,7 @@ test("[OPT-011 第 2 轮回归] 队列编辑前导空白+Skill+/goal、统一 /g
     quotedReferences: sampleQuote,
     queueHasOriginalImages: true,
   });
-  assert.equal(
-    queuedNoConflictNote.noteText,
-    "当前运行的服务仅支持修改文字，原图片会保留；更新程序后可增删图片。",
-    "无引用冲突时应正常展示 queueImageNote",
-  );
+  assert.equal(queuedNoConflictNote.noteText, "当前运行的服务仅支持修改文字，原图片会保留；更新程序后可增删图片。", "无引用冲突时应正常展示 queueImageNote");
 
   const queuedSpaceSkill = await evalComposerState({
     text: "  /goal 说明",
@@ -1385,11 +1345,7 @@ test("[OPT-011 第 2 轮回归] 队列编辑前导空白+Skill+/goal、统一 /g
     selectedSkills: [{ name: "broken", path: "", _offset: 0 }],
     quotedReferences: sampleQuote,
   });
-  assert.match(
-    brokenSkillComposer.quoteConflictReason,
-    /目标模式暂不支持附带引用/,
-    "失效 Skill 剥离后暴露 /goal 时按钮态必须同步拦截，杜绝按钮启用但提交拒发",
-  );
+  assert.match(brokenSkillComposer.quoteConflictReason, /目标模式暂不支持附带引用/, "失效 Skill 剥离后暴露 /goal 时按钮态必须同步拦截，杜绝按钮启用但提交拒发");
 
   // 真实运行 session-send-controller.js（createSessionSendController）：校验统一 resolveTypedGoalPrefix 口径、/gooal 与 quotes/inlineQuotes 互斥拦截
   {
@@ -2074,20 +2030,12 @@ test("[OPT-011 第 3 轮回归] 队列编辑 fast/permissions-saving 拦截、se
   const editingQueuedSample = { state: "editing", threadId: "t-1", editId: "e-1", hydrating: false };
   for (const triggerViaKeydown of [false, true]) {
     const fastBlocked = await runSendController({ fastWriting: true, editingQueued: editingQueuedSample, triggerViaKeydown });
-    assert.equal(
-      fastBlocked.submitQueuedCalls,
-      0,
-      `队列编辑 fast-saving (keydown=${triggerViaKeydown}) 绝不得调用 submitQueuedMessageEdit`,
-    );
+    assert.equal(fastBlocked.submitQueuedCalls, 0, `队列编辑 fast-saving (keydown=${triggerViaKeydown}) 绝不得调用 submitQueuedMessageEdit`);
     assert.equal(fastBlocked.notices.length, 1);
     assert.match(fastBlocked.notices[0].msg, /正在保存 Fast 设置/);
 
     const permBlocked = await runSendController({ permissionsSaving: true, editingQueued: editingQueuedSample, triggerViaKeydown });
-    assert.equal(
-      permBlocked.submitQueuedCalls,
-      0,
-      `队列编辑 permissions-saving (keydown=${triggerViaKeydown}) 绝不得调用 submitQueuedMessageEdit`,
-    );
+    assert.equal(permBlocked.submitQueuedCalls, 0, `队列编辑 permissions-saving (keydown=${triggerViaKeydown}) 绝不得调用 submitQueuedMessageEdit`);
     assert.equal(permBlocked.notices.length, 1);
     assert.match(permBlocked.notices[0].msg, /正在保存权限/);
   }
@@ -3094,11 +3042,7 @@ test("[OPT-011 真实无头 Chromium 端到端验收] 划词工具条、弹性�
       };
     })()`);
 
-    assert.equal(
-      pcResult.contentCheckOk,
-      true,
-      "userDisplayContent / messageEditText / messageCopyText 解耦及排队撤回草稿无损还原必须全部通过",
-    );
+    assert.equal(pcResult.contentCheckOk, true, "userDisplayContent / messageEditText / messageCopyText 解耦及排队撤回草稿无损还原必须全部通过");
     assert.equal(pcResult.mergePreservesQuotes, true, "mergeItemProjection 必须保留既有 quotedReferences / quotePromptText");
     assert.equal(pcResult.fingerprintTracksQuotes, true, "queuedEditFingerprint 必须感知 quotes 变化");
     assert.equal(pcResult.steeringAndCrlfOk, true, "steeringUserMessage 的 input 提取与 CRLF 附件脱壳必须正确");
@@ -3110,11 +3054,7 @@ test("[OPT-011 真实无头 Chromium 端到端验收] 划词工具条、弹性�
     assert.equal(pcResult.codeLangOk, true, "经真实 markdown()+DOMPurify 渲染的代码块划词必须保留并提取 data-code-lang='rust'");
     assert.equal(pcResult.maliciousLangStripped, true, "非白名单恶意 data-code-lang 必须被 DOMPurify 拦截");
     assert.equal(pcResult.badRelRejected, true, "前端路径校验必须与后端一致拒绝 ./C:/、FILE:、.git. 与 NTFS ADS");
-    assert.equal(
-      pcResult.mentionDedupOk,
-      true,
-      "共享 mention 去重单源必须支持 Git 子目录、软链接 resolvedPath、WSL UNC 且绝不误删暂存上传附件",
-    );
+    assert.equal(pcResult.mentionDedupOk, true, "共享 mention 去重单源必须支持 Git 子目录、软链接 resolvedPath、WSL UNC 且绝不误删暂存上传附件");
     assert.equal(pcResult.focusInsidePopover, true, "打开预览 Popover 后焦点必须进入弹窗内部，确保键盘 Tab 可达");
     assert.equal(pcResult.resizeNoCrashAndAlive, true, "预览 Popover 打开期间触发 window.resize 必须零 TypeError 异常且维持打开");
     assert.equal(pcResult.inlinePopoverSurvivedMainRefresh, true, "主编辑框空重绘绝不能误杀同面板行内编辑器的引用预览 Popover");
@@ -3289,11 +3229,7 @@ test("已发送消息气泡内引用胶囊与编辑区视觉/结构一致、桌�
   }
 
   for (const sel of [".quote-pill", ".message-quotes-bar.is-single", ".message-quote-line", ".message-quote-chip"]) {
-    assert.equal(
-      css.getDeclarationValue(sel, "max-width", { media: "(max-width: 760px)" }),
-      "min(100%,140px)",
-      `手机端 <=760px 下 ${sel} 最大宽度须为 140px`,
-    );
+    assert.equal(css.getDeclarationValue(sel, "max-width", { media: "(max-width: 760px)" }), "min(100%,140px)", `手机端 <=760px 下 ${sel} 最大宽度须为 140px`);
   }
 
   const iconDecls = css.getDeclarations(".message-quote-icon", { media: null });
@@ -3646,11 +3582,7 @@ test("[OPT-011 行内短引用单元测试] 单源路由阈值、纯 Markdown �
   assert.equal(mixed.inlineQuotesWithRanges.length, 2);
   const chars = Array.from(mixed.prompt);
   const sliceRange = r => chars.slice(r[0], r[1]).join("");
-  assert.equal(
-    sliceRange(mixed.inlineQuotesWithRanges[0].promptRange),
-    "「暗色 2」",
-    "含 Emoji 前缀与前导空白 trim 后 Unicode 码点区间必须精确命中",
-  );
+  assert.equal(sliceRange(mixed.inlineQuotesWithRanges[0].promptRange), "「暗色 2」", "含 Emoji 前缀与前导空白 trim 后 Unicode 码点区间必须精确命中");
   assert.equal(sliceRange(mixed.inlineQuotesWithRanges[1].promptRange), "`darkThemeV2`", "代码类行内引用 Unicode 码点区间必须精确命中");
 
   // 4) splitQuotesByPlacement、formatQuotesForCopy 与历史纯文本编辑对账
@@ -4051,22 +3983,10 @@ test("[OPT-011 真实无头 Chromium 行内短引用 E2E 回归] 短引用插光
       };
     })()`);
 
-    assert.equal(
-      fileCaretResult.textAfterFileType,
-      "测试引用后的焦点 Z",
-      "失焦插入文件芯片并回焦后，直接键入文字必须落在芯片右侧末尾而非芯片之前",
-    );
+    assert.equal(fileCaretResult.textAfterFileType, "测试引用后的焦点 Z", "失焦插入文件芯片并回焦后，直接键入文字必须落在芯片右侧末尾而非芯片之前");
     assert.equal(fileCaretResult.fileOffset, 8, "文件芯片必须保持在「测试引用后的焦点」之后、新键入文字「Z」之前");
-    assert.equal(
-      fileCaretResult.pmSelAfterInlineQuote,
-      fileCaretResult.pmDocEndAfterInlineQuote,
-      "失焦插入行内短引用芯片后 ProseMirror 选区必须落在文档末尾",
-    );
-    assert.equal(
-      inlineAndWidthResult.textAfterInlineType,
-      "测试引用后的焦点 ZY",
-      "失焦插入行内短引用并回焦后，直接键入文字必须落在行内短引用芯片右侧末尾",
-    );
+    assert.equal(fileCaretResult.pmSelAfterInlineQuote, fileCaretResult.pmDocEndAfterInlineQuote, "失焦插入行内短引用芯片后 ProseMirror 选区必须落在文档末尾");
+    assert.equal(inlineAndWidthResult.textAfterInlineType, "测试引用后的焦点 ZY", "失焦插入行内短引用并回焦后，直接键入文字必须落在行内短引用芯片右侧末尾");
     assert.equal(inlineAndWidthResult.inlineOffset, 10, "行内短引用芯片必须保持在「Z」之后、新键入文字「Y」之前");
     assert.ok(inlineAndWidthResult.qChipW <= 200, `已发送行内短引用芯片宽度应 <= 200px，实际=${inlineAndWidthResult.qChipW}`);
     assert.ok(inlineAndWidthResult.fChipW <= 200, `已发送行内 @文件芯片宽度应 <= 200px，实际=${inlineAndWidthResult.fChipW}`);

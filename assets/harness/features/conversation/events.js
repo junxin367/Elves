@@ -5,12 +5,7 @@ import { handleRemoteChannelEvent } from "../../channels.js";
 import { receiveDiagnosticRequest } from "../../diagnostics.js";
 import { notice } from "../../ui/notice.js";
 import { loadSidebar, receiveSharedSettings, renderSidebar, requireAuthentication, resolvePending } from "../../core/actions.js";
-import {
-  dispatchToSubscribedPanes,
-  getMainConversationPane,
-  getSubscribedConversationPanes,
-  readMainSessionState,
-} from "../../core/pane-registry.js";
+import { dispatchToSubscribedPanes, getMainConversationPane, getSubscribedConversationPanes, readMainSessionState } from "../../core/pane-registry.js";
 import { getConnected, getNativeConnectionVersion, session, setNativeConnectionVersion } from "../../core/state.js";
 import { readCache, transcriptCache } from "../../core/stores.js";
 import { applyBlockingRequestsSnapshot, invalidateBlockingRequests, syncAsyncQuestionsInBlockingState } from "../approval-requests.js";
@@ -22,12 +17,7 @@ import { refreshSkillCatalog } from "../composer/skills.js";
 import { retireScheduledMessageRead } from "../composer/scheduled-message.js";
 import { receiveCompactionLifecycle } from "./compaction.js";
 import { scheduleSidebarRefresh } from "./event-sync.js";
-import {
-  clearThreadInlineError,
-  normalizeDisplayedTurnItems,
-  normalizeDisplayedUserMessage,
-  setRecentHistoryPage,
-} from "./history-state.js";
+import { clearThreadInlineError, normalizeDisplayedTurnItems, normalizeDisplayedUserMessage, setRecentHistoryPage } from "./history-state.js";
 import { applyAnchoredCompactionsToLiveStore, ingestBackgroundThreadEvent, pruneLiveStoreBranch } from "./live-ingest.js";
 import { markLiveThreadStale, removeLiveThreadStore } from "./live-store.js";
 import { flushStreamPacer } from "./stream-pacer.js";
@@ -133,8 +123,7 @@ function seedOptionsForThread(threadId) {
     initialClaudeOrder: Array.isArray(seed?.state?.claudeOrder) ? seed.state.claudeOrder : null,
     initialSideHistoryVersion: typeof seed?.state?.sideHistoryVersion === "number" ? seed.state.sideHistoryVersion : null,
     initialQueueSnapshotVersion: seed?.state?.queueSnapshotVersion ? { ...seed.state.queueSnapshotVersion } : null,
-    initialRetiredQueueEpochs:
-      seedRetiredEpochs && typeof seedRetiredEpochs[Symbol.iterator] === "function" ? [...seedRetiredEpochs] : null,
+    initialRetiredQueueEpochs: seedRetiredEpochs && typeof seedRetiredEpochs[Symbol.iterator] === "function" ? [...seedRetiredEpochs] : null,
   };
 }
 
@@ -180,12 +169,9 @@ function receiveClaudeHistory(params, dispatched = null) {
       (hasEditReceipt ? (activeEditReceipt.payload?.clientUserMessageId ?? activeEditReceipt.confirmationClientUserMessageId) : null) ||
       null;
     const confirmedEditTurn =
-      typeof activeEditClientId === "string" && activeEditClientId
-        ? params.turns.find(turn => acceptedSendItem(turn?.items || [], activeEditClientId))
-        : null;
+      typeof activeEditClientId === "string" && activeEditClientId ? params.turns.find(turn => acceptedSendItem(turn?.items || [], activeEditClientId)) : null;
     if (!confirmedEditTurn) {
-      const pendingTurnId =
-        (hasLocalEditor ? editingMessage.turnId : null) || (hasEditReceipt ? activeEditReceipt.payload?.turnId : null) || null;
+      const pendingTurnId = (hasLocalEditor ? editingMessage.turnId : null) || (hasEditReceipt ? activeEditReceipt.payload?.turnId : null) || null;
       if (pendingTurnId) {
         const snapshotIds = Array.isArray(params.turnIds) ? params.turnIds : params.turns.map(turn => turn?.id).filter(Boolean);
         if (!snapshotIds.includes(pendingTurnId)) {
@@ -197,8 +183,7 @@ function receiveClaudeHistory(params, dispatched = null) {
       return;
     }
     confirmedEditHandoff = true;
-    const editedTurnId =
-      (hasLocalEditor ? editingMessage.turnId : null) || (hasEditReceipt ? activeEditReceipt.payload?.turnId : null) || null;
+    const editedTurnId = (hasLocalEditor ? editingMessage.turnId : null) || (hasEditReceipt ? activeEditReceipt.payload?.turnId : null) || null;
     if (hasLocalEditor) setEditingMessage(null);
     clearSentMessageDisplays(id, { retire: true });
     setRecentHistoryPage(null);
@@ -333,11 +318,7 @@ export function receive(event) {
     return;
   }
   const eventThreadId = rawParams.threadId ?? rawParams.conversationId ?? rawParams.thread?.id;
-  if (
-    rawParams.item?.type === "commandExecution" ||
-    event.method === "turn/completed" ||
-    event.method === "item/commandExecution/terminalInteraction"
-  ) {
+  if (rawParams.item?.type === "commandExecution" || event.method === "turn/completed" || event.method === "item/commandExecution/terminalInteraction") {
     sessionMenu?.observeTaskEvent?.(eventThreadId, event.method, rawParams.item);
   }
   if (event.method === "claude/history/updated") {
@@ -445,8 +426,7 @@ export function receive(event) {
   const nativeError = (() => {
     if (event.method !== "error") return null;
     const error = params.error && typeof params.error === "object" ? params.error : params;
-    const message =
-      typeof error.message === "string" ? error.message.trim() : typeof params.message === "string" ? params.message.trim() : "";
+    const message = typeof error.message === "string" ? error.message.trim() : typeof params.message === "string" ? params.message.trim() : "";
     const threadId = typeof params.threadId === "string" ? params.threadId : typeof error.threadId === "string" ? error.threadId : "";
     const turnId =
       typeof params.turnId === "string"
@@ -457,14 +437,9 @@ export function receive(event) {
             ? error.turnId
             : "";
     const willRetry =
-      params.willRetry === true ||
-      params.will_retry === true ||
-      error.willRetry === true ||
-      error.will_retry === true ||
-      reconnectMessagePattern.test(message);
+      params.willRetry === true || params.will_retry === true || error.willRetry === true || error.will_retry === true || reconnectMessagePattern.test(message);
     if (!threadId || !turnId || !message) return null;
-    const isLocalFallback =
-      error.statusCodeSource === "localFallback" || (error.source === "antigravity" && typeof error.code === "number" && error.code < 0);
+    const isLocalFallback = error.statusCodeSource === "localFallback" || (error.source === "antigravity" && typeof error.code === "number" && error.code < 0);
     const statusCandidates = isLocalFallback
       ? [error.upstreamStatusCode]
       : [
@@ -486,8 +461,7 @@ export function receive(event) {
           error.codex_error_info?.response_too_many_failed_attempts?.http_status_code,
           typeof error.code === "number" || typeof error.code === "string" ? error.code : null,
         ];
-    const statusCode =
-      statusCandidates.map(value => Number(value)).find(value => Number.isInteger(value) && value >= 400 && value <= 599) || null;
+    const statusCode = statusCandidates.map(value => Number(value)).find(value => Number.isInteger(value) && value >= 400 && value <= 599) || null;
     const details =
       typeof error.additionalDetails === "string"
         ? error.additionalDetails.trim()
@@ -526,8 +500,7 @@ export function receive(event) {
   const displayItem = normalizeDisplayedUserMessage(params.item);
   const displayTurnItems = Array.isArray(params.turn?.items) ? normalizeDisplayedTurnItems(params.turn.items) : null;
   const turnChanged =
-    displayTurnItems &&
-    (displayTurnItems.length !== params.turn.items.length || displayTurnItems.some((item, index) => item !== params.turn.items[index]));
+    displayTurnItems && (displayTurnItems.length !== params.turn.items.length || displayTurnItems.some((item, index) => item !== params.turn.items[index]));
   if (displayItem !== params.item) params.item = displayItem;
   if (turnChanged) params.turn = { ...params.turn, items: displayTurnItems };
   if (event.method === "remote/diagnosticsRequested") {
@@ -539,8 +512,7 @@ export function receive(event) {
   if (
     typeof eventThreadId === "string" &&
     (["thread/started", "turn/started", "turn/completed"].includes(event.method) ||
-      (event.method === "thread/status/changed" &&
-        (["active", "inProgress", "running"].includes(eventStatusType) || params.passiveSettled === true)))
+      (event.method === "thread/status/changed" && (["active", "inProgress", "running"].includes(eventStatusType) || params.passiveSettled === true)))
   ) {
     sidebarReadRefreshSuppressions.delete(eventThreadId);
     sidebarReadRefreshSuppressions._tokens?.delete(eventThreadId);
@@ -684,8 +656,7 @@ export function receive(event) {
   const pending = params.threadId ? receiptForPayload({ threadId: params.threadId }) : null;
   const pendingClientId = pending?.payload?.clientUserMessageId ?? pending?.confirmationClientUserMessageId;
   const eventItems = params.item ? [params.item] : Array.isArray(params.turn?.items) ? params.turn.items : [];
-  const matchedPendingItem =
-    typeof pendingClientId === "string" && eventItems.length ? acceptedSendItem(eventItems, pendingClientId) : null;
+  const matchedPendingItem = typeof pendingClientId === "string" && eventItems.length ? acceptedSendItem(eventItems, pendingClientId) : null;
   const threadSending = params.threadId ? receiptActivityForThread(params.threadId)?.sending : sending;
   if (
     (!threadSending || threadSending.payload !== pending?.payload) &&
@@ -708,14 +679,8 @@ export function receive(event) {
         ? editingMessage.clientUserMessageId
         : null;
   const matchedEditItem =
-    params.threadId === selectedId && typeof activeEditClientId === "string" && eventItems.length
-      ? acceptedSendItem(eventItems, activeEditClientId)
-      : null;
-  const matchedEditPayload = matchedEditItem
-    ? pending?.action === "editMessage" && pending.payload?.threadId === selectedId
-      ? pending.payload
-      : null
-    : null;
+    params.threadId === selectedId && typeof activeEditClientId === "string" && eventItems.length ? acceptedSendItem(eventItems, activeEditClientId) : null;
+  const matchedEditPayload = matchedEditItem ? (pending?.action === "editMessage" && pending.payload?.threadId === selectedId ? pending.payload : null) : null;
   if (event.method === "remote/asyncQuestionsChanged") {
     scheduleSidebarRefresh();
     if (typeof params.threadId === "string" && Array.isArray(params.requests)) {
@@ -764,9 +729,8 @@ export function receive(event) {
       typeof pendingClientId === "string" &&
       (params.queuedMessages || []).some(
         message =>
-          (message.clientUserMessageId ??
-            message.submissionOptions?.clientUserMessageId ??
-            (!message.serverQueuedMessageId ? message.id : null)) === pendingClientId,
+          (message.clientUserMessageId ?? message.submissionOptions?.clientUserMessageId ?? (!message.serverQueuedMessageId ? message.id : null)) ===
+          pendingClientId,
       )
     )
       void resolvePending(pending, true);
@@ -821,8 +785,7 @@ export function receive(event) {
   if (typeof targetThreadId === "string" && targetThreadId) {
     // 所有会话（主会话/侧边/子智能体）唯一通过 live-ingest 写入共享 liveStore，
     // 再经 dispatchBusEvent 推送给各订阅面板隔离克隆拉取，确保每个 turn.items 只有一个所有者。
-    const foregroundUnread =
-      targetThreadId === selectedId ? !mainState.followMessages || (typeof document !== "undefined" && document.hidden) : undefined;
+    const foregroundUnread = targetThreadId === selectedId ? !mainState.followMessages || (typeof document !== "undefined" && document.hidden) : undefined;
     ingestResult = ingestForThread(eventScope, targetThreadId, event, params, {
       nativeError,
       allowUnloadedCreate: Boolean(matchedEditItem),
@@ -894,15 +857,7 @@ export function scheduleRelatedMenuRefresh(event, { suppressReadRefresh = false 
   if (suppressReadRefresh && event.method === "remote/sidebarChanged") return;
   const relevant = sessionMenu?.invalidate(event.method === "thread/deleted" ? null : id, params.parentThreadId);
   const { selectedId } = readMainSessionState();
-  if (
-    !relevant ||
-    relatedSessionView ||
-    !selectedId ||
-    !getConnected() ||
-    relatedMenuTimer ||
-    (typeof document !== "undefined" && document.hidden)
-  )
-    return;
+  if (!relevant || relatedSessionView || !selectedId || !getConnected() || relatedMenuTimer || (typeof document !== "undefined" && document.hidden)) return;
   const scope = privateInputScope(session),
     parent = selectedId;
   setRelatedMenuTimer(

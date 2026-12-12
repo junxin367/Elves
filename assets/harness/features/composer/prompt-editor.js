@@ -235,10 +235,7 @@ export function resolvePromptSelectionRange(prompt = getMainPaneRef("prompt"), r
   }
   const isValid = candidate =>
     Boolean(
-      candidate &&
-        (!requireNonCollapsed || !candidate.collapsed) &&
-        prompt.contains?.(candidate.startContainer) &&
-        prompt.contains?.(candidate.endContainer),
+      candidate && (!requireNonCollapsed || !candidate.collapsed) && prompt.contains?.(candidate.startContainer) && prompt.contains?.(candidate.endContainer),
     );
   if (isValid(rangeOverride)) return rangeOverride;
   const selection = typeof window !== "undefined" ? window.getSelection?.() : null;
@@ -344,13 +341,8 @@ export function setPromptSelection(prompt, start, end = start, afterSkills = tru
     // 仅显式标记 exactPmRange: true 时直接采用传入的 pmFrom/pmTo，并统一做 inline 钳位。
     const useExactPm = Boolean(afterSkills?.exactPmRange);
     const rawFrom =
-      useExactPm && Number.isInteger(afterSkills?.pmFrom)
-        ? afterSkills.pmFrom
-        : plainOffsetToPmPos(pmDoc, start, afterSkills?.startTokens ?? afterSkills);
-    const rawTo =
-      useExactPm && Number.isInteger(afterSkills?.pmTo)
-        ? afterSkills.pmTo
-        : plainOffsetToPmPos(pmDoc, end, afterSkills?.endTokens ?? afterSkills);
+      useExactPm && Number.isInteger(afterSkills?.pmFrom) ? afterSkills.pmFrom : plainOffsetToPmPos(pmDoc, start, afterSkills?.startTokens ?? afterSkills);
+    const rawTo = useExactPm && Number.isInteger(afterSkills?.pmTo) ? afterSkills.pmTo : plainOffsetToPmPos(pmDoc, end, afterSkills?.endTokens ?? afterSkills);
     const lo = Math.min(rawFrom, rawTo);
     const hi = Math.max(rawFrom, rawTo);
     const fromPos = clampInlinePos(pmDoc, lo, 1);
@@ -362,13 +354,7 @@ export function setPromptSelection(prompt, start, end = start, afterSkills = tru
       // 失焦期间改写文档（如「+」菜单点击「目标」/「定时发送」）不会写回浏览器 DOM Selection，且 ProseMirror domSel.synced 可能仍保持 true；
       // 若此时 nextSel 恰好与 view.state.selection 相等，updateStateInner 会跳过 domSel.sync() 导致可见光标滞留在标签左侧的旧 DOM 位置。
       // 编辑器已获焦且非输入法组合期间，显式调用 view.focus() 强制同步 DOM 选区，确保可见光标与 ProseMirror 权威选区一致。
-      if (
-        !ctrl.isComposing?.() &&
-        !view.composing &&
-        typeof view.hasFocus === "function" &&
-        view.hasFocus() &&
-        typeof view.focus === "function"
-      ) {
+      if (!ctrl.isComposing?.() && !view.composing && typeof view.hasFocus === "function" && view.hasFocus() && typeof view.focus === "function") {
         view.focus();
       }
     } catch {}
@@ -429,16 +415,14 @@ export function requestPromptEndFocus() {
   };
   const cancel = () => {
     if (requestedPromptEndFocus === request) requestedPromptEndFocus = null;
-    for (const name of ["pointerdown", "keydown", "beforeinput", "compositionstart", "visibilitychange"])
-      document.removeEventListener(name, cancel, true);
+    for (const name of ["pointerdown", "keydown", "beforeinput", "compositionstart", "visibilitychange"]) document.removeEventListener(name, cancel, true);
     window.removeEventListener("blur", cancel);
     window.removeEventListener("pagehide", cancel);
   };
   request.cancel = cancel;
   requestedPromptEndFocus = request;
   // 会话或实例补读可能晚于草稿恢复；等待可编辑时的新点击、键盘操作或离开页面优先，不能迟到抢回光标。
-  for (const name of ["pointerdown", "keydown", "beforeinput", "compositionstart", "visibilitychange"])
-    document.addEventListener(name, cancel, true);
+  for (const name of ["pointerdown", "keydown", "beforeinput", "compositionstart", "visibilitychange"]) document.addEventListener(name, cancel, true);
   window.addEventListener("blur", cancel);
   window.addEventListener("pagehide", cancel);
   syncRequestedPromptEndFocus();
@@ -538,14 +522,7 @@ export function writePromptContent(prompt, text, skills, goalMode, scheduledAt, 
   const effectiveInlineQuotes = explicitInlineQuotes !== undefined ? explicitInlineQuotes : state.getSelectedInlineQuotes();
   const effectiveGoalMode = goalMode !== undefined ? Boolean(goalMode) : Boolean(state.getSelectedGoal());
   const effectiveScheduledAt = scheduledAt !== undefined ? scheduledAt : state.getSelectedScheduledAt();
-  const nextDoc = buildDocFromParts(
-    String(text ?? ""),
-    effectiveSkills,
-    effectiveGoalMode,
-    effectiveScheduledAt,
-    effectiveFileMentions,
-    effectiveInlineQuotes,
-  );
+  const nextDoc = buildDocFromParts(String(text ?? ""), effectiveSkills, effectiveGoalMode, effectiveScheduledAt, effectiveFileMentions, effectiveInlineQuotes);
   const extracted = extractStateFromDoc(nextDoc);
 
   // 同步外部状态投影，确保 _offset 与单一文档树一致。
@@ -905,8 +882,7 @@ export function resizeEditorInput(input, { followEnd = false } = {}) {
     return;
   }
   const scrollTop = input.scrollTop;
-  const followCaret =
-    followEnd && document.activeElement === input && input.selectionStart === input.selectionEnd && input.selectionEnd === rawValue.length;
+  const followCaret = followEnd && document.activeElement === input && input.selectionStart === input.selectionEnd && input.selectionEnd === rawValue.length;
   input.style.height = "auto";
   const style = getComputedStyle(input);
   const minHeight = parseFloat(style.minHeight);
@@ -1003,11 +979,7 @@ export function focusPromptEditor(
     const hasDomCaretInside = Boolean(sel && sel.rangeCount > 0 && sel.anchorNode && prompt.contains?.(sel.anchorNode));
     if (!wasFocused || !hasDomCaretInside || syncPmSelection) {
       const curSel = ctrl.view.state.selection;
-      if (
-        Number.isInteger(expectedPmFrom) &&
-        Number.isInteger(expectedPmTo) &&
-        (curSel.from !== expectedPmFrom || curSel.to !== expectedPmTo)
-      ) {
+      if (Number.isInteger(expectedPmFrom) && Number.isInteger(expectedPmTo) && (curSel.from !== expectedPmFrom || curSel.to !== expectedPmTo)) {
         const doc = ctrl.view.state.doc;
         const safeFrom = clampInlinePos(doc, expectedPmFrom, 1);
         const safeTo = expectedPmTo === expectedPmFrom ? safeFrom : clampInlinePos(doc, expectedPmTo, -1);

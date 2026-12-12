@@ -109,15 +109,7 @@ function serializeDraft(draft, isClaude) {
   });
 }
 
-export function mountInstanceApiSettings({
-  container,
-  instanceId,
-  instanceLabel,
-  backend,
-  titleElement = null,
-  onBack = () => {},
-  onSaved = () => {},
-}) {
+export function mountInstanceApiSettings({ container, instanceId, instanceLabel, backend, titleElement = null, onBack = () => {}, onSaved = () => {} }) {
   const isClaude = backend === "claude";
   let disposed = false,
     loading = true,
@@ -198,9 +190,7 @@ export function mountInstanceApiSettings({
     type: "url",
     required: true,
     spellcheck: false,
-    placeholder: isClaude
-      ? "https://gateway.example.com 或 https://api.anthropic.com"
-      : "https://api.example.com/v1 或 http://127.0.0.1:45221/v1",
+    placeholder: isClaude ? "https://gateway.example.com 或 https://api.anthropic.com" : "https://api.example.com/v1 或 http://127.0.0.1:45221/v1",
     className: "instance-api-input",
   });
   const urlError = element("p", "instance-api-field-error is-reserved");
@@ -562,8 +552,7 @@ export function mountInstanceApiSettings({
     const currentCtx = String(row.context ?? "").trim();
     const prevKnown = knownDefaultContext(prevTrimmed);
     const nextKnown = knownDefaultContext(nextTrimmed);
-    const untouched =
-      !currentCtx || currentCtx === String(DEFAULT_CONTEXT_WINDOW) || (prevKnown != null && currentCtx === String(prevKnown));
+    const untouched = !currentCtx || currentCtx === String(DEFAULT_CONTEXT_WINDOW) || (prevKnown != null && currentCtx === String(prevKnown));
     if (untouched && nextKnown != null) {
       row.context = String(nextKnown);
       if (contextInput) contextInput.value = row.context;
@@ -718,8 +707,7 @@ export function mountInstanceApiSettings({
         if (!activeMenu || activeMenu.input !== reqInput) openComboMenu(reqInput, row, { contextInput, aliasInput });
         const total = activeMenu?.filtered?.length || 0;
         if (!total) return;
-        activeMenu.highlighted =
-          event.key === "ArrowDown" ? (activeMenu.highlighted + 1) % total : (activeMenu.highlighted - 1 + total) % total;
+        activeMenu.highlighted = event.key === "ArrowDown" ? (activeMenu.highlighted + 1) % total : (activeMenu.highlighted - 1 + total) % total;
         renderComboMenu();
         return;
       }

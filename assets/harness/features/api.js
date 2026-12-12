@@ -24,13 +24,7 @@ import { threadActionReadOnly } from "./session/capabilities.js";
 import { currentChannelMeasurements, markMessageChannelUnavailable } from "./session/connection-state.js";
 import { threadDeleted, threadDeletionLocked } from "./sidebar/deletion-state.js";
 
-const THREAD_READ_ERROR_PATHS = new Set([
-  "/api/read/thread",
-  "/api/read/history",
-  "/api/read/turnIndex",
-  "/api/read/turnsAround",
-  "/api/read/hydrateOutput",
-]);
+const THREAD_READ_ERROR_PATHS = new Set(["/api/read/thread", "/api/read/history", "/api/read/turnIndex", "/api/read/turnsAround", "/api/read/hydrateOutput"]);
 
 export function operationErrorState(error) {
   // 用户要求明确失败不再出现回执确认。原生明确未知优先，HTTP 状态码不能覆盖已派发的证据。
@@ -96,8 +90,7 @@ export async function api(
   let releaseForeground = null;
   let isMutatingRequest = false;
   try {
-    if (!["/api/read/models", "/api/read/skills"].includes(path))
-      releaseForeground = beginPwaForegroundWork({ priority: resourcePriority });
+    if (!["/api/read/models", "/api/read/skills"].includes(path)) releaseForeground = beginPwaForegroundWork({ priority: resourcePriority });
     const connectionProbe = path === "/api/session" && typeof onChannelLatency === "function";
     const request = connectionProbe ? raceRemoteRead : requestRemote;
     const measurements = currentChannelMeasurements();
@@ -116,25 +109,12 @@ export async function api(
       !Array.isArray(body) &&
       Object.keys(body).every(
         k =>
-          k === "instanceId" ||
-          k === "section" ||
-          k === "backend" ||
-          k === "scope" ||
-          k === "forceReload" ||
-          (k === "operation" && body.operation === "read"),
+          k === "instanceId" || k === "section" || k === "backend" || k === "scope" || k === "forceReload" || (k === "operation" && body.operation === "read"),
       );
     const isReadOnlyMcpQuery =
-      path === "/api/settings/mcp" &&
-      body &&
-      typeof body === "object" &&
-      !Array.isArray(body) &&
-      (body.action === "read" || body.action === "preview");
+      path === "/api/settings/mcp" && body && typeof body === "object" && !Array.isArray(body) && (body.action === "read" || body.action === "preview");
     const isReadOnlySkillsQuery =
-      path === "/api/settings/skills" &&
-      body &&
-      typeof body === "object" &&
-      !Array.isArray(body) &&
-      (body.action === "read" || body.action === "detail");
+      path === "/api/settings/skills" && body && typeof body === "object" && !Array.isArray(body) && (body.action === "read" || body.action === "detail");
     isMutatingRequest =
       body !== undefined &&
       !path.startsWith("/api/read/") &&
@@ -147,17 +127,12 @@ export async function api(
     if (isMutatingRequest) bumpReadMutationEpoch();
     const mutationEpoch = getReadMutationEpoch();
     const dedupeKey =
-      readAction && readAction !== "sidePresence"
-        ? JSON.stringify([deviceId || "", deviceCreatedAtMs ?? "", mutationEpoch, path, encodedBody || "{}"])
-        : null;
+      readAction && readAction !== "sidePresence" ? JSON.stringify([deviceId || "", deviceCreatedAtMs ?? "", mutationEpoch, path, encodedBody || "{}"]) : null;
     const wsReadAction = (() => {
       if (id) return null;
       if (readAction && readAction !== "harnessDiagnostics") return readAction;
       if (body !== undefined && workspaceReadEndpoint) return workspaceReadEndpoint.wsAction;
-      if (
-        body === undefined &&
-        ["/api/settings/shared", "/api/settings/conversation-naming", "/api/settings/prompt-optimization"].includes(path)
-      )
+      if (body === undefined && ["/api/settings/shared", "/api/settings/conversation-naming", "/api/settings/prompt-optimization"].includes(path))
         return path.slice("/api/".length);
       if (body !== undefined && path === "/api/settings/environments") return "settings/environments";
       if (isReadOnlySettingsQuery) return path.slice("/api/".length);
@@ -250,13 +225,10 @@ export async function api(
               // 在途去重期间仅检查共享 transportSignal，禁止拿单一调用方的私有 signal/controller 中断其他订阅方。
               if (transportSignal?.aborted) throw error;
               if (response.ok)
-                throw Object.assign(
-                  new Error(actionTimeout ? "未能读取操作回执，请核对原请求结果，勿重复提交。" : "响应读取失败，请检查网络后重试"),
-                  {
-                    responseReadFailed: true,
-                    ...(actionTimeout ? { outcomeUnknown: true } : {}),
-                  },
-                );
+                throw Object.assign(new Error(actionTimeout ? "未能读取操作回执，请核对原请求结果，勿重复提交。" : "响应读取失败，请检查网络后重试"), {
+                  responseReadFailed: true,
+                  ...(actionTimeout ? { outcomeUnknown: true } : {}),
+                });
               return { message: `HTTP ${response.status}` };
             });
             if (!response.ok) {
@@ -295,14 +267,7 @@ export async function api(
       bumpReadMutationEpoch();
     }
     // 仅真正的 Elves 设备/本机授权 401 才触发重新登录；下游模型 CLI 未登录（424 / backendAuthRequired）绝不能踢出设备会话。
-    if (
-      error.code === 401 &&
-      !error.backendAuthRequired &&
-      !error.secondaryChannel &&
-      !path.endsWith("/connect") &&
-      session &&
-      deviceId === session.device.id
-    )
+    if (error.code === 401 && !error.backendAuthRequired && !error.secondaryChannel && !path.endsWith("/connect") && session && deviceId === session.device.id)
       requireAuthentication();
     if (error.notSubmitted) throw error;
     if (timedOut && actionTimeout)

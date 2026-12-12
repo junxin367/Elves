@@ -89,10 +89,7 @@ export function validateLocalInputs(inputs, { allowStaged = false } = {}) {
     !/[\u0000-\u001f\u007f<>:"/\\|?*]/u.test(name) &&
     !/^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)/iu.test(name);
   const relative = path =>
-    typeof path === "string" &&
-    new TextEncoder().encode(path).length <= 4096 &&
-    path.split("/").length <= 32 &&
-    path.split("/").every(component);
+    typeof path === "string" && new TextEncoder().encode(path).length <= 4096 && path.split("/").length <= 32 && path.split("/").every(component);
   for (const input of inputs) {
     if (!isLocalInput(input) || !component(input.name) || !Number.isSafeInteger(input.size) || input.size < 0)
       throw new Error("文件或文件夹附件无效，请重新选择");

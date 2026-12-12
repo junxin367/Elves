@@ -187,11 +187,7 @@ test("真实无头 Chromium 验收：中文输入法上屏直接触发项目搜�
       labels: window.__menuSearchHarness.readLabels(),
     })`);
     assert.equal(afterCommit.value, "git");
-    assert.deepEqual(
-      afterCommit.labels,
-      ["GitNest"],
-      "输入法上屏 git 后必须立刻只命中项目名含 git 的 GitNest，不得匹配 github 路径或重名路径 description",
-    );
+    assert.deepEqual(afterCommit.labels, ["GitNest"], "输入法上屏 git 后必须立刻只命中项目名含 git 的 GitNest，不得匹配 github 路径或重名路径 description");
 
     // 3) 再补一个空格也不应命中 github 路径项目
     await cdp.send("Input.insertText", { text: " " });

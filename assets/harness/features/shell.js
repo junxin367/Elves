@@ -15,12 +15,8 @@ import { applyConversationGpuShift, classifyPushTransition, clearConversationGpu
 
 const MOTION_ENTER_MS = Number.isFinite(Number(motionModule?.MOTION_ENTER_MS)) ? Number(motionModule.MOTION_ENTER_MS) : 220;
 const MOTION_EXIT_MS = Number.isFinite(Number(motionModule?.MOTION_EXIT_MS)) ? Number(motionModule.MOTION_EXIT_MS) : 165;
-const MOTION_ENTER_FALLBACK_MS = Number.isFinite(Number(motionModule?.MOTION_ENTER_FALLBACK_MS))
-  ? Number(motionModule.MOTION_ENTER_FALLBACK_MS)
-  : 280;
-const MOTION_EXIT_FALLBACK_MS = Number.isFinite(Number(motionModule?.MOTION_EXIT_FALLBACK_MS))
-  ? Number(motionModule.MOTION_EXIT_FALLBACK_MS)
-  : 205;
+const MOTION_ENTER_FALLBACK_MS = Number.isFinite(Number(motionModule?.MOTION_ENTER_FALLBACK_MS)) ? Number(motionModule.MOTION_ENTER_FALLBACK_MS) : 280;
+const MOTION_EXIT_FALLBACK_MS = Number.isFinite(Number(motionModule?.MOTION_EXIT_FALLBACK_MS)) ? Number(motionModule.MOTION_EXIT_FALLBACK_MS) : 205;
 const canAnimateMotion = (...args) => motionModule.canAnimateMotion(...args);
 const waitForMotionEnd = (...args) => motionModule.waitForMotionEnd(...args);
 import { notice } from "../ui/notice.js";
@@ -525,8 +521,7 @@ export function shell() {
     syncSidebarLayout();
   };
   compactSidebarMedia.addEventListener("change", onSidebarMediaChange);
-  const sidebarScrollbarObserver =
-    sidebarContent && typeof ResizeObserver === "function" ? new ResizeObserver(syncSidebarScrollbarWidth) : null;
+  const sidebarScrollbarObserver = sidebarContent && typeof ResizeObserver === "function" ? new ResizeObserver(syncSidebarScrollbarWidth) : null;
   sidebarScrollbarObserver?.observe(sidebarContent);
   globalThis.addEventListener?.("resize", syncSidebarScrollbarWidth);
   // ARCH-003：由宿主外壳负责同步页面可见性至 coreStateStore（不在 core/state.js 顶层挂全局 DOM 监听），卸载时成对清理。
@@ -740,11 +735,7 @@ export function shell() {
   $("#new-chat").onclick = () => startNewChat();
   const logout = async () => {
     const deviceId = session.device.id;
-    if (
-      !(await confirmAction("退出", "将撤销当前浏览器的访问授权；再次进入需要重新输入访问密钥。", "退出", true)) ||
-      session?.device.id !== deviceId
-    )
-      return;
+    if (!(await confirmAction("退出", "将撤销当前浏览器的访问授权；再次进入需要重新输入访问密钥。", "退出", true)) || session?.device.id !== deviceId) return;
     const settingsButton = $("#appearance-button");
     settingsButton.disabled = true;
     try {
@@ -828,8 +819,7 @@ export function shell() {
         cur = mainThread();
       let sidebarChanged = false;
       if (taskContext().poll && Array.isArray(probed?.items) && id) {
-        if (cur?.id === id)
-          getMainConversationPane()?.patchThread?.({ backgroundTaskItems: probed.items }, { threadId: id, broadcast: false });
+        if (cur?.id === id) getMainConversationPane()?.patchThread?.({ backgroundTaskItems: probed.items }, { threadId: id, broadcast: false });
         sidebarChanged = applySidebarThreadBackgroundTasks(id, probed.items);
       } else if (!getConnected() && id) {
         // 断线时同步清理当前会话过期后台任务态，避免编辑框/菜单已熄灭但侧栏或侧边标签仍保留旧终端图标；
@@ -878,9 +868,7 @@ export function shell() {
         const id = mainThreadId(),
           cur = mainThread(),
           isCreating = mainCreating();
-        const subagentsAwaitingThread = Boolean(
-          !isCreating && id && !relatedSessionView && (isClaude() || isAntigravity()) && cur?.id !== id,
-        );
+        const subagentsAwaitingThread = Boolean(!isCreating && id && !relatedSessionView && (isClaude() || isAntigravity()) && cur?.id !== id);
         return {
           deviceId: session?.device.id,
           threadId: id,
@@ -919,9 +907,7 @@ export function shell() {
           const excludedOrigins = Array.isArray(measurementsOverride?.excludedOrigins)
             ? measurementsOverride.excludedOrigins.filter(origin => typeof origin === "string" && origin)
             : Array.isArray(measurementsOverride)
-              ? measurementsOverride
-                  .filter(item => item?.status === "unavailable" && typeof item.origin === "string")
-                  .map(item => item.origin)
+              ? measurementsOverride.filter(item => item?.status === "unavailable" && typeof item.origin === "string").map(item => item.origin)
               : [];
           const base = currentChannelMeasurements();
           for (const origin of excludedOrigins) {

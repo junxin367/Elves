@@ -11,13 +11,7 @@ import { createSegmented } from "../../ui/segmented.js";
 import { closeComposerMenus } from "../../core/actions.js";
 import { getMainPaneRef, readMainComposerState, readMainSessionState } from "../../core/pane-registry.js";
 import { getConnected, getPageLeaving, session, getSidebar } from "../../core/state.js";
-import {
-  formatDateTime,
-  formatExactTokenCount,
-  formatQuotaResetCompact,
-  formatQuotaResetDetailed,
-  formatTokenCount,
-} from "../../format.js";
+import { formatDateTime, formatExactTokenCount, formatQuotaResetCompact, formatQuotaResetDetailed, formatTokenCount } from "../../format.js";
 import { api } from "../api.js";
 import { composerMetricNumber, fitComposerMetrics } from "./metrics.js";
 import { modelDefaults } from "./options-state.js";
@@ -28,12 +22,9 @@ import { currentThreadDisplay } from "../session/thread-cache.js";
 export let claudeUsageState = null;
 function claudeUsageContext() {
   const owner = privateInputScope(session);
-  if (!owner || getPageLeaving() || document.hidden || (!readMainSessionState().creating && !readMainSessionState().selectedId))
-    return null;
+  if (!owner || getPageLeaving() || document.hidden || (!readMainSessionState().creating && !readMainSessionState().selectedId)) return null;
   const current =
-    !readMainSessionState().creating && readMainSessionState().thread?.id === readMainSessionState().selectedId
-      ? readMainSessionState().thread
-      : null;
+    !readMainSessionState().creating && readMainSessionState().thread?.id === readMainSessionState().selectedId ? readMainSessionState().thread : null;
   const cached = !readMainSessionState().creating && !current ? currentThreadDisplay() : null;
   const display =
     current ||
@@ -109,10 +100,7 @@ const claudeUsageRefreshMs = 60000,
 // 点击仍可核对账号并按需读取本地明细；当服务端回传剩余退避时间 retryAfterMs 时严格按该时长调度，避免手动点击顺延退避。
 function claudeUsageHasVisibleForecast(state, now = Date.now()) {
   if (!state?.tip || !state.value) return false;
-  const value =
-    state.backend === "antigravity" && state.profile
-      ? { ...state.value, ...state.profile, source: "antigravity-native-usage" }
-      : state.value;
+  const value = state.backend === "antigravity" && state.profile ? { ...state.value, ...state.profile, source: "antigravity-native-usage" } : state.value;
   const groups = claudeUsageGroups(value);
   const activeGroup = groups.length ? claudeUsageResolveGroup(value, state.tip.selectedGroup) : null;
   const windows = activeGroup ? claudeUsageWindows(value, now, activeGroup.id) : claudeUsageWindows(value, now);
@@ -145,10 +133,7 @@ function rememberClaudeUsage(state = claudeUsageState) {
   const owner = privateInputScope(session);
   // 用户明确要求账号和版本标签作为多端统一数据长期复用，仅在换号、退出或撤销授权时清空，不按 72 小时自动淘汰。
   const usable = entry =>
-    !!entry.failure?.message ||
-    claudeUsageAllWindows(entry.value).length ||
-    !!entry.profile?.accountEmail ||
-    !!entry.profile?.subscriptionType;
+    !!entry.failure?.message || claudeUsageAllWindows(entry.value).length || !!entry.profile?.accountEmail || !!entry.profile?.subscriptionType;
   for (const [key, cached] of claudeUsageCache) {
     if (cached.owner !== owner || !usable(cached)) claudeUsageCache.delete(key);
   }
@@ -223,8 +208,7 @@ function claudeUsageWindows(value, now = Date.now(), preferredGroup = "") {
     ];
   });
   // 窗口必须同次成对；5h 已重置时整对作为上次记录，不把旧值冒充当前值。
-  const historical =
-    bucketSource.historical === true || now - observedAt >= claudeUsageMaxAgeMs || rows.some(w => w.resetAt != null && w.resetAt <= now);
+  const historical = bucketSource.historical === true || now - observedAt >= claudeUsageMaxAgeMs || rows.some(w => w.resetAt != null && w.resetAt <= now);
   return rows.length === 2 ? rows.map(w => ({ ...w, historical })) : [];
 }
 function claudeUsageAllWindows(value, now = Date.now()) {
@@ -260,13 +244,7 @@ function claudeUsageWindowFullCompact(window) {
   return window?.short || (window?.key === "sevenDay" ? "7d" : window?.key === "fiveHour" ? "5h" : "");
 }
 function claudeUsageWindowFullDetailed(window) {
-  return window?.key === "sevenDay"
-    ? "7天"
-    : window?.key === "fiveHour"
-      ? "5小时"
-      : typeof window?.label === "string"
-        ? window.label.replace(/\s+/g, "")
-        : "";
+  return window?.key === "sevenDay" ? "7天" : window?.key === "fiveHour" ? "5小时" : typeof window?.label === "string" ? window.label.replace(/\s+/g, "") : "";
 }
 function claudeUsageWindowStaticFull(window, now = Date.now()) {
   if (!window) return false;
@@ -285,12 +263,7 @@ function claudeUsageResetCountdownText(resetAt, now = Date.now(), fullWindow = "
 }
 function claudeUsageTimeZone(value) {
   const timeZone = typeof value?.timeZone === "string" ? value.timeZone.trim() : "";
-  if (
-    !timeZone ||
-    timeZone.length > 128 ||
-    !/^[A-Za-z0-9._+-]+(?:\/[A-Za-z0-9._+-]+)*$/u.test(timeZone) ||
-    (timeZone !== "UTC" && !timeZone.includes("/"))
-  )
+  if (!timeZone || timeZone.length > 128 || !/^[A-Za-z0-9._+-]+(?:\/[A-Za-z0-9._+-]+)*$/u.test(timeZone) || (timeZone !== "UTC" && !timeZone.includes("/")))
     return "";
   try {
     new Intl.DateTimeFormat("en-US", { timeZone }).format();
@@ -404,9 +377,7 @@ function rememberClaudeUsageDetails(state, usage, windows) {
       const retained = claudeUsageMetricsMatch(previous, window) ? previous : null;
       const usable = claudeUsageMetricsMatch(incoming, window);
       const source =
-        [incoming?.source, retained?.source].find(item =>
-          ["antigravity-local-journal", "claude-local-journal", "claude-wsl-local-journal"].includes(item),
-        ) ||
+        [incoming?.source, retained?.source].find(item => ["antigravity-local-journal", "claude-local-journal", "claude-wsl-local-journal"].includes(item)) ||
         (usage?.source === "antigravity-native-usage"
           ? "antigravity-local-journal"
           : usage?.hostLocal === true
@@ -474,11 +445,9 @@ function rememberClaudeUsageForecasts(state, usage, windows) {
     const entry = {
       source: expectedSource,
       costUsd: claudeUsagePositiveNumber(previous?.costUsd) ? previous.costUsd : null,
-      costObservedAtMs:
-        claudeUsagePositiveNumber(previous?.costUsd) && claudeUsageNumber(previous?.costObservedAtMs) ? previous.costObservedAtMs : null,
+      costObservedAtMs: claudeUsagePositiveNumber(previous?.costUsd) && claudeUsageNumber(previous?.costObservedAtMs) ? previous.costObservedAtMs : null,
       tokens: claudeUsagePositiveNumber(previous?.tokens) ? previous.tokens : null,
-      tokensObservedAtMs:
-        claudeUsagePositiveNumber(previous?.tokens) && claudeUsageNumber(previous?.tokensObservedAtMs) ? previous.tokensObservedAtMs : null,
+      tokensObservedAtMs: claudeUsagePositiveNumber(previous?.tokens) && claudeUsageNumber(previous?.tokensObservedAtMs) ? previous.tokensObservedAtMs : null,
       observedAtMs: 0,
     };
     const absorb = (field, timeKey, value, at) => {
@@ -526,12 +495,8 @@ function claudeUsageWindowStats(window, now = Date.now(), state = claudeUsageSta
   const fallback = state?.lastForecasts?.[detailKey] ?? null;
   const costPct = window.usedPercentage > 0 ? (metrics?.costUsedPercentage ?? window.usedPercentage) : 0;
   const tokensPct = window.usedPercentage > 0 ? (metrics?.tokensUsedPercentage ?? window.usedPercentage) : 0;
-  const currentForecastCost = claudeUsagePositiveNumber(metrics?.usedCostUsd)
-    ? claudeUsageEstimatedTotal(metrics.usedCostUsd, costPct)
-    : null;
-  const currentForecastTokens = claudeUsagePositiveNumber(metrics?.usedTokens)
-    ? claudeUsageEstimatedTotal(metrics.usedTokens, tokensPct)
-    : null;
+  const currentForecastCost = claudeUsagePositiveNumber(metrics?.usedCostUsd) ? claudeUsageEstimatedTotal(metrics.usedCostUsd, costPct) : null;
+  const currentForecastTokens = claudeUsagePositiveNumber(metrics?.usedTokens) ? claudeUsageEstimatedTotal(metrics.usedTokens, tokensPct) : null;
   const hasCurrentForecast = claudeUsagePositiveNumber(currentForecastCost) || claudeUsagePositiveNumber(currentForecastTokens);
   const forecast = hasCurrentForecast
     ? {
@@ -647,8 +612,7 @@ function loadClaudeUsageDetails() {
   if (!allWindows.some(window => window.resetAt != null && window.resetAt > now)) return;
   const resettableWindows = allWindows.filter(window => window.resetAt != null);
   const signature = claudeUsageSignature(resettableWindows);
-  if (!resettableWindows.length || (state.detailsRead?.signature === signature && now - state.detailsRead.checkedAt < claudeUsageRefreshMs))
-    return;
+  if (!resettableWindows.length || (state.detailsRead?.signature === signature && now - state.detailsRead.checkedAt < claudeUsageRefreshMs)) return;
   const tip = state.tip,
     controller = new AbortController();
   state.detailsPending = true;
@@ -659,8 +623,7 @@ function loadClaudeUsageDetails() {
   })
     .then(result => {
       if (claudeUsageState !== state || state.tip !== tip || state.detailsController !== controller) return;
-      if (result?.ok !== true || result.backend !== context.backend || result.instanceId !== context.instanceId)
-        throw new Error("额度详情响应无效");
+      if (result?.ok !== true || result.backend !== context.backend || result.instanceId !== context.instanceId) throw new Error("额度详情响应无效");
       if (result.accountScope !== state.accountScope || result.invalidate === true) return;
       receiveUsageStatus(state, result);
       const currentWindows = claudeUsageAllWindows(state.value);
@@ -790,11 +753,7 @@ function renderClaudeUsageTip(defaultOrBarWindows) {
     windows.map(window => window.detailKey || window.key),
   ]);
   const isLocalHostUsage = value?.hostLocal === true;
-  const localLabel = isAntigravityUsage
-    ? "仅此实例本地原生转录日志"
-    : isLocalHostUsage
-      ? "仅此本机 Claude 原生日志"
-      : "仅此 WSL 本地原生日志";
+  const localLabel = isAntigravityUsage ? "仅此实例本地原生转录日志" : isLocalHostUsage ? "仅此本机 Claude 原生日志" : "仅此 WSL 本地原生日志";
   const usedKeys = new Set();
   const updateSection = (view, window) => {
     const remainingText = `剩余 ${window.remaining}%`;
@@ -809,10 +768,7 @@ function renderClaudeUsageTip(defaultOrBarWindows) {
         view.stats.replaceChildren(...desiredStats);
       }
       const desiredNumbers = [view.stats, view.reset];
-      if (
-        view.numbers.children.length !== desiredNumbers.length ||
-        desiredNumbers.some((child, index) => view.numbers.children[index] !== child)
-      ) {
+      if (view.numbers.children.length !== desiredNumbers.length || desiredNumbers.some((child, index) => view.numbers.children[index] !== child)) {
         view.numbers.replaceChildren(...desiredNumbers);
       }
     } else if (view.numbers.children.length !== 1 || view.numbers.children[0] !== view.reset) {
@@ -996,10 +952,7 @@ function renderClaudeUsage() {
       }
       if (view.shortNode.textContent !== window.short) view.shortNode.textContent = window.short;
       const desiredPercent = [numberNode, view.suffixNode];
-      if (
-        view.percentNode.children.length !== desiredPercent.length ||
-        desiredPercent.some((child, index) => view.percentNode.children[index] !== child)
-      ) {
+      if (view.percentNode.children.length !== desiredPercent.length || desiredPercent.some((child, index) => view.percentNode.children[index] !== child)) {
         view.percentNode.replaceChildren(...desiredPercent);
       }
       rows.push(view.row);
@@ -1034,11 +987,7 @@ function scheduleClaudeUsageUpdate() {
   const expiry = [
     state.value?.observedAtMs,
     ...(state.tip
-      ? Object.values(state.details?.value || {}).flatMap(metrics => [
-          metrics?.observedAtMs,
-          metrics?.costObservedAtMs,
-          metrics?.tokensObservedAtMs,
-        ])
+      ? Object.values(state.details?.value || {}).flatMap(metrics => [metrics?.observedAtMs, metrics?.costObservedAtMs, metrics?.tokensObservedAtMs])
       : []),
   ]
     .filter(claudeUsageNumber)
@@ -1136,8 +1085,7 @@ export function syncClaudeUsage({ manual = false } = {}) {
     void api("/api/read/claudeUsage", requestPayload, undefined, controller.signal, { resourcePriority: "background" })
       .then(result => {
         if (claudeUsageState !== state || state.controller !== controller || controller.signal.aborted) return;
-        if (result?.ok !== true || result.backend !== context.backend || result.instanceId !== context.instanceId)
-          throw new Error("额度响应无效");
+        if (result?.ok !== true || result.backend !== context.backend || result.instanceId !== context.instanceId) throw new Error("额度响应无效");
         // 电脑端先返回保留结果并在后台经 CLI/TUI 刷新时按 5 秒复查，新结果到达后恢复正常周期或按服务端退避调度。
         state.refreshing = result.refreshing === true || result.cacheStatus?.refreshing === true;
         const value = result.usage,
@@ -1203,9 +1151,7 @@ export function syncClaudeUsage({ manual = false } = {}) {
               label: typeof group.label === "string" ? group.label.slice(0, 32) : group.id,
               name: typeof group.name === "string" ? group.name.slice(0, 64) : "",
               description: typeof group.description === "string" ? group.description.slice(0, 240) : "",
-              ...Object.fromEntries(
-                gWindows.map(window => [window.key, { usedPercentage: window.usedPercentage, resetsAt: window.resetAt }]),
-              ),
+              ...Object.fromEntries(gWindows.map(window => [window.key, { usedPercentage: window.usedPercentage, resetsAt: window.resetAt }])),
             };
           })
           .filter(Boolean);
@@ -1227,9 +1173,7 @@ export function syncClaudeUsage({ manual = false } = {}) {
               ...(account ? { accountEmail: account } : {}),
               ...(Object.hasOwn(value, "subscriptionType") ? { subscriptionType: claudeUsageSubscription(value).type } : {}),
               ...(normalizedGroups.length ? { groups: normalizedGroups } : {}),
-              ...Object.fromEntries(
-                primaryWindows.map(window => [window.key, { usedPercentage: window.usedPercentage, resetsAt: window.resetAt }]),
-              ),
+              ...Object.fromEntries(primaryWindows.map(window => [window.key, { usedPercentage: window.usedPercentage, resetsAt: window.resetAt }])),
             }
           : null;
         const allWindows = claudeUsageAllWindows(state.value);
@@ -1249,10 +1193,7 @@ export function syncClaudeUsage({ manual = false } = {}) {
           );
           state.detailsRead = {
             signature: claudeUsageSignature(resettableWindows),
-            checkedAt: Math.max(
-              observed,
-              state.detailsRead?.signature === claudeUsageSignature(resettableWindows) ? state.detailsRead.checkedAt : 0,
-            ),
+            checkedAt: Math.max(observed, state.detailsRead?.signature === claudeUsageSignature(resettableWindows) ? state.detailsRead.checkedAt : 0),
           };
         }
       })

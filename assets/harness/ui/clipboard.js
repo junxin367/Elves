@@ -70,19 +70,7 @@ function escapeRichClipboardHtml(value) {
 }
 
 const RICH_CLIPBOARD_BLOCK_TAGS = new Set(["DIV", "P", "LI", "BLOCKQUOTE", "H1", "H2", "H3", "H4", "H5", "H6", "PRE"]);
-const RICH_CLIPBOARD_CONTAINER_BLOCKS = new Set([
-  "UL",
-  "OL",
-  "TABLE",
-  "TBODY",
-  "THEAD",
-  "TFOOT",
-  "TR",
-  "BLOCKQUOTE",
-  "DIV",
-  "SECTION",
-  "ARTICLE",
-]);
+const RICH_CLIPBOARD_CONTAINER_BLOCKS = new Set(["UL", "OL", "TABLE", "TBODY", "THEAD", "TFOOT", "TR", "BLOCKQUOTE", "DIV", "SECTION", "ARTICLE"]);
 
 // ui 层严禁反向依赖 features 层，此处内联极简同构路径校验与 Token 格式化供剪贴板富文本序列化使用
 // （同步核对：features/composer/file-mentions.js 与 features/quotes/model.js）。
@@ -162,12 +150,8 @@ export function serializeRichSkillSelection(range) {
     const text = String(el?.dataset?.inlineQuoteText || el?.getAttribute?.("data-inline-quote-text") || "").trim();
     const kind = (el?.dataset?.kind || el?.getAttribute?.("data-kind") || "message") === "code" ? "code" : "message";
     const role = String(el?.dataset?.role || el?.getAttribute?.("data-role") || "").trim();
-    const sourceMessageId = String(
-      el?.dataset?.inlineQuoteSourceMessageId || el?.getAttribute?.("data-inline-quote-source-message-id") || "",
-    ).trim();
-    const sourceThreadId = String(
-      el?.dataset?.inlineQuoteSourceThreadId || el?.getAttribute?.("data-inline-quote-source-thread-id") || "",
-    ).trim();
+    const sourceMessageId = String(el?.dataset?.inlineQuoteSourceMessageId || el?.getAttribute?.("data-inline-quote-source-message-id") || "").trim();
+    const sourceThreadId = String(el?.dataset?.inlineQuoteSourceThreadId || el?.getAttribute?.("data-inline-quote-source-thread-id") || "").trim();
     const language = String(el?.dataset?.inlineQuoteLanguage || el?.getAttribute?.("data-inline-quote-language") || "").trim();
     return { text, kind, role, sourceMessageId, sourceThreadId, language };
   };
@@ -240,12 +224,7 @@ export function serializeRichSkillSelection(range) {
     if (node.nodeType === 3) {
       const data = String(node.data ?? "").replace(/\r\n?/g, "\n");
       if (!data) return;
-      if (
-        !inPre &&
-        /^[ \t\n]+$/.test(data) &&
-        data.includes("\n") &&
-        (!hasContent || pendingBlockBreak || RICH_CLIPBOARD_CONTAINER_BLOCKS.has(parentTag))
-      ) {
+      if (!inPre && /^[ \t\n]+$/.test(data) && data.includes("\n") && (!hasContent || pendingBlockBreak || RICH_CLIPBOARD_CONTAINER_BLOCKS.has(parentTag))) {
         return;
       }
       if (pendingBlockBreak) flushBlockBreak();
@@ -448,12 +427,7 @@ async function rasterizeViaImage(blob, sourceDataUrl = "") {
 }
 
 async function imageBlob(image) {
-  const source =
-    image?.originalImageSource ||
-    image?.getAttribute?.("data-remote-media") ||
-    image?.currentSrc ||
-    image?.getAttribute?.("src") ||
-    image?.src;
+  const source = image?.originalImageSource || image?.getAttribute?.("data-remote-media") || image?.currentSrc || image?.getAttribute?.("src") || image?.src;
   if (!source) throw new Error("图片地址不可用");
   let blob = null,
     lastError = null;

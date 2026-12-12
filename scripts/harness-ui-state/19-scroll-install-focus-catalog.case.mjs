@@ -75,9 +75,7 @@ class MiniDomNode extends TestElement {
     this.dispatchEvent(ev);
   }
   fullText() {
-    return this.childNodes.length
-      ? this.childNodes.map(c => (typeof c.fullText === "function" ? c.fullText() : c.textContent || "")).join("")
-      : this._text;
+    return this.childNodes.length ? this.childNodes.map(c => (typeof c.fullText === "function" ? c.fullText() : c.textContent || "")).join("") : this._text;
   }
 }
 
@@ -200,13 +198,8 @@ const compactCssValue = value =>
     .trim();
 
 test("自动跟底滚动原语（ui/scroll-follow.js）：手势顺序、横滑过滤、RTL 滚动条、弹性越界、嵌套消费与隐藏态守护", async () => {
-  const {
-    createAutoFollowScroller,
-    isElementLayoutHidden,
-    isElementLayoutVisible,
-    isVerticalScrollbarPointerDown,
-    nestedVerticalScrollCanConsume,
-  } = await import("../../assets/harness/ui/scroll-follow.js");
+  const { createAutoFollowScroller, isElementLayoutHidden, isElementLayoutVisible, isVerticalScrollbarPointerDown, nestedVerticalScrollCanConsume } =
+    await import("../../assets/harness/ui/scroll-follow.js");
 
   // 1) 布局显隐辅助函数
   assert.equal(isElementLayoutHidden(null), true);
@@ -228,27 +221,11 @@ test("自动跟底滚动原语（ui/scroll-follow.js）：手势顺序、横滑�
   });
   try {
     const scrollerEl = { clientWidth: 400, clientHeight: 500, scrollHeight: 1200 };
-    assert.equal(
-      isVerticalScrollbarPointerDown(scrollerEl, { target: scrollerEl, offsetX: 405, offsetY: 100 }),
-      true,
-      "LTR 右侧滚动条应命中",
-    );
-    assert.equal(
-      isVerticalScrollbarPointerDown(scrollerEl, { target: scrollerEl, offsetX: -5, offsetY: 100 }),
-      false,
-      "LTR 左侧 gutter 留白槽不得误命中",
-    );
+    assert.equal(isVerticalScrollbarPointerDown(scrollerEl, { target: scrollerEl, offsetX: 405, offsetY: 100 }), true, "LTR 右侧滚动条应命中");
+    assert.equal(isVerticalScrollbarPointerDown(scrollerEl, { target: scrollerEl, offsetX: -5, offsetY: 100 }), false, "LTR 左侧 gutter 留白槽不得误命中");
     mockDirection = "rtl";
-    assert.equal(
-      isVerticalScrollbarPointerDown(scrollerEl, { target: scrollerEl, offsetX: -5, offsetY: 100 }),
-      true,
-      "RTL 左侧滚动条应命中",
-    );
-    assert.equal(
-      isVerticalScrollbarPointerDown(scrollerEl, { target: scrollerEl, offsetX: 405, offsetY: 100 }),
-      false,
-      "RTL 右侧 gutter 留白槽不得误命中",
-    );
+    assert.equal(isVerticalScrollbarPointerDown(scrollerEl, { target: scrollerEl, offsetX: -5, offsetY: 100 }), true, "RTL 左侧滚动条应命中");
+    assert.equal(isVerticalScrollbarPointerDown(scrollerEl, { target: scrollerEl, offsetX: 405, offsetY: 100 }), false, "RTL 右侧 gutter 留白槽不得误命中");
     mockDirection = "ltr";
 
     // 3) 嵌套纵向可滚容器（含 overscroll-behavior: contain）消费判定
@@ -409,11 +386,7 @@ test("自动跟底滚动原语（ui/scroll-follow.js）：手势顺序、横滑�
     );
     clientH = 400;
     top = 0;
-    assert.equal(
-      scroller.restorePosition({ force: false }),
-      true,
-      "clientHeight=0 且 scrollHeight>0 期间 withUpdate 须保留 pendingRestore",
-    );
+    assert.equal(scroller.restorePosition({ force: false }), true, "clientHeight=0 且 scrollHeight>0 期间 withUpdate 须保留 pendingRestore");
     assert.equal(top, 800, "容器恢复可见后应按原贴底态自动滚到底部");
     scroller.dispose();
 
@@ -819,18 +792,14 @@ test("会话实例页版本与升级卡片：版本/保尾路径/合并紧凑操
           : { hiddenModelIds: [], disableAutoUpdate: false },
         runtime: {
           version: payload.instanceId.startsWith("claude") ? "2.1.336" : "1.5.24",
-          path: payload.instanceId.startsWith("claude")
-            ? "/home/dev/.local/bin/claude"
-            : "C:\\Users\\dev\\AppData\\Local\\agy\\bin\\agy.exe",
+          path: payload.instanceId.startsWith("claude") ? "/home/dev/.local/bin/claude" : "C:\\Users\\dev\\AppData\\Local\\agy\\bin\\agy.exe",
           installSource: "原生安装器",
           updateStrategy: "one-step",
           latestVersion: null,
           hasUpdate: false,
           lastCheckedAtMs: null,
           updating: false,
-          blockedReason: payload.instanceId.startsWith("antigravity")
-            ? "当前有 1 个进行中的会话，为避免中断任务请待会话结束后再升级。"
-            : "",
+          blockedReason: payload.instanceId.startsWith("antigravity") ? "当前有 1 个进行中的会话，为避免中断任务请待会话结束后再升级。" : "",
           externalReason: "",
           versionError: "",
           autoUpdateDescription: "停止自动升级",
@@ -1207,11 +1176,7 @@ test("会话实例默认提供本机三实例：未安装实例显示安装按�
   assert.ok(loadInstancesCalls > callsBefore, "安装成功后必须强制刷新全局实例目录");
   assert.equal(page.querySelector(".instance-version-number").textContent, "v2.1.336");
   assert.equal(page.querySelector(".instance-path-tail").textContent, "\\claude.exe");
-  assert.equal(
-    page.querySelector(".instance-settings-target").querySelector(".ui-switch").disabled,
-    false,
-    "安装完成后应解锁「显示此实例」开关",
-  );
+  assert.equal(page.querySelector(".instance-settings-target").querySelector(".ui-switch").disabled, false, "安装完成后应解锁「显示此实例」开关");
   assert.ok(page.querySelector("#settings-general-disableAutoUpdate"), "安装完成后应展示禁用自动升级开关");
   assert.ok(
     page
@@ -1352,11 +1317,7 @@ test("会话实例多轮排查回归：冷启动未安装不持久化误启、�
   await catalogMod.setInstanceDisplay("claude:local", true);
   assert.equal(savedPatches.at(-1).sessionInstances["codex:local"], false, "冷启动未安装 Codex 绝不能被持久化为 true");
   assert.equal(savedPatches.at(-1).sessionInstances["claude:local"], true);
-  assert.equal(
-    creationStateModCold.creationInstanceId,
-    "claude:local",
-    "新建会话默认目标必须从未安装 codex:local 切到已安装就绪的 claude:local",
-  );
+  assert.equal(creationStateModCold.creationInstanceId, "claude:local", "新建会话默认目标必须从未安装 codex:local 切到已安装就绪的 claude:local");
   // 即使历史偏好里强行残留 codex:local=true，未安装时 sessionInstanceEnabled 仍返回 false
   coldAppearance.sessionInstances["codex:local"] = true;
   assert.equal(instancesMod.sessionInstanceEnabled("codex:local"), false, "历史偏好残留 true 也不得暴露未安装实例");
@@ -1478,9 +1439,7 @@ test("会话实例多轮排查回归：冷启动未安装不持久化误启、�
         preferenceRevision: "",
         readOnly: false,
         readOnlyReason: "",
-        settings: claudeInstalled
-          ? { awaySummaryEnabled: false, promptSuggestionEnabled: null, hiddenModelIds: [], disableAutoUpdate: false }
-          : {},
+        settings: claudeInstalled ? { awaySummaryEnabled: false, promptSuggestionEnabled: null, hiddenModelIds: [], disableAutoUpdate: false } : {},
         capabilities: {},
         capabilityError: "",
         extraSettings: [],
@@ -1593,11 +1552,7 @@ test("会话实例多轮排查回归：冷启动未安装不持久化误启、�
   await delay(15);
   assert.equal(page.querySelector(".instance-version-number").textContent, "v2.1.336");
   assert.equal(page.querySelector("#settings-general-version-action").textContent, "检查并升级");
-  assert.equal(
-    instSelect.selectOptions.find(o => o.value === "claude:local").description,
-    undefined,
-    "安装完成后下拉项应清除「未安装」且不显示版本号",
-  );
+  assert.equal(instSelect.selectOptions.find(o => o.value === "claude:local").description, undefined, "安装完成后下拉项应清除「未安装」且不显示版本号");
 
   mounted.dispose();
 
@@ -1637,9 +1592,7 @@ test("会话实例多轮排查回归：冷启动未安装不持久化误启、�
   // 5) 架构收口回归：:where() 禁用悬停降权、select 全禁用空选不回落禁用项、abortInstanceSettingsRead 与 syncInstanceCatalogAndStore
   const disabledHoverRules = styleSheet.findRules(
     (_raw, _rule, sel) =>
-      sel.startsWith(":where(button:disabled:hover") &&
-      sel.includes(":not(.instance-version-tag))") &&
-      sel.endsWith(":not(.ui-segmented-item)"),
+      sel.startsWith(":where(button:disabled:hover") && sel.includes(":not(.instance-version-tag))") && sel.endsWith(":not(.ui-segmented-item)"),
   );
   assert.ok(
     disabledHoverRules.some(rule => rule.declarations.some(d => d.prop === "background" && d.value === "transparent")),
@@ -1677,12 +1630,7 @@ test("会话实例多轮排查回归：冷启动未安装不持久化误启、�
   assert.equal(emptySel.value, "");
   assert.equal(emptySel.children[0].textContent, "尚未选择");
   // syncInstanceCatalogAndStore 在目录缺失目标实例或含 error 时必须返回 synced: false
-  const missingSync = await regHarness.cacheMod.syncInstanceCatalogAndStore(
-    "missing:local",
-    "general",
-    { ok: true },
-    { expectedInstalled: true },
-  );
+  const missingSync = await regHarness.cacheMod.syncInstanceCatalogAndStore("missing:local", "general", { ok: true }, { expectedInstalled: true });
   assert.equal(missingSync.synced, false, "目录同步后目标实例缺失时 synced 必须为 false");
 });
 
@@ -1703,11 +1651,7 @@ test("UI-003: 全库焦点治理（输入模态仲裁、动作/右键弹层回�
     true,
     "会话/项目行菜单按钮必须使用 1px 内描边，避免 2px 外描边被侧栏滚动条裁切",
   );
-  assert.equal(
-    styleSheet.hasDeclaration(".row-menu-button:focus-visible", "outline-offset", "-1px"),
-    true,
-    "会话/项目行菜单按钮必须使用 -1px 内偏移",
-  );
+  assert.equal(styleSheet.hasDeclaration(".row-menu-button:focus-visible", "outline-offset", "-1px"), true, "会话/项目行菜单按钮必须使用 -1px 内偏移");
   const threadRowHasFocusRules = styleSheet.findRules(
     ":where(:root:not([data-input-modality=pointer]) .thread-row:has(>:focus-visible)) .row-menu-button:not(:disabled)",
     { exact: true },
@@ -1716,27 +1660,18 @@ test("UI-003: 全库焦点治理（输入模态仲裁、动作/右键弹层回�
     threadRowHasFocusRules.some(rule => rule.declarations.some(d => d.prop === "opacity" && d.value === "1")),
     "侧栏行菜单 :has() 规则须以 :where() 降权且独立成块，避免压过 :disabled 与 PC :not(:hover) 互斥规则",
   );
-  for (const sel of [
-    ".workspace-reader-tab-select:focus-visible",
-    ".workspace-reader-tab-close:focus-visible",
-    ".workspace-reader-toggle:focus-visible",
-  ]) {
+  for (const sel of [".workspace-reader-tab-select:focus-visible", ".workspace-reader-tab-close:focus-visible", ".workspace-reader-toggle:focus-visible"]) {
     assert.equal(styleSheet.hasDeclaration(sel, "outline", "1px solid var(--focus-ring)"), true);
     assert.equal(styleSheet.hasDeclaration(sel, "outline-offset", "-1px"), true);
   }
   assert.equal(styleSheet.hasDeclaration(".session-files-list .session-tools-file:focus-visible", "position", "relative"), true);
   assert.equal(styleSheet.hasDeclaration(".session-files-list .session-tools-file:focus-visible", "z-index", "1"), true);
-  assert.equal(
-    styleSheet.hasDeclaration(".session-files-list .session-tools-file:focus-visible", "outline", "1px solid var(--focus-ring)"),
-    true,
-  );
+  assert.equal(styleSheet.hasDeclaration(".session-files-list .session-tools-file:focus-visible", "outline", "1px solid var(--focus-ring)"), true);
   assert.equal(styleSheet.hasDeclaration(".session-files-list .session-tools-file:focus-visible", "outline-offset", "-1px"), true);
   // 悬停操作栏与 :has(:focus-visible) 必须拆分为独立规则，防止旧 WebView 整条丢弃悬停显示
   const userMsgHoverRules = styleSheet.findRules(".user-message:hover > .message-action-space .user-message-action");
   assert.ok(
-    userMsgHoverRules.some(
-      rule => rule.declarations.some(d => d.prop === "opacity" && d.value === "1") && rule.selectors.every(sel => !sel.includes(":has(")),
-    ),
+    userMsgHoverRules.some(rule => rule.declarations.some(d => d.prop === "opacity" && d.value === "1") && rule.selectors.every(sel => !sel.includes(":has("))),
     ".user-message:hover 操作栏规则须声明 opacity:1 且不得与 :has() 混写在同一规则块",
   );
   const userMsgFocusHasRules = styleSheet.findRules(
@@ -1749,10 +1684,7 @@ test("UI-003: 全库焦点治理（输入模态仲裁、动作/右键弹层回�
   );
   assert.equal(
     compactCssValue(
-      styleSheet.getDeclarationValue(
-        ":root:not([data-input-modality=pointer]) .composer-toolbar .permission-button:focus-visible",
-        "background",
-      ),
+      styleSheet.getDeclarationValue(":root:not([data-input-modality=pointer]) .composer-toolbar .permission-button:focus-visible", "background"),
     ),
     "var(--composer-hover,var(--hover))",
   );
@@ -1761,12 +1693,7 @@ test("UI-003: 全库焦点治理（输入模态仲裁、动作/右键弹层回�
     "var(--composer-hover,var(--hover))",
   );
   assert.equal(
-    compactCssValue(
-      styleSheet.getDeclarationValue(
-        ":root:not([data-input-modality=pointer]) .appearance-screen .select-trigger:focus-visible",
-        "background",
-      ),
-    ),
+    compactCssValue(styleSheet.getDeclarationValue(":root:not([data-input-modality=pointer]) .appearance-screen .select-trigger:focus-visible", "background")),
     "var(--composer-hover,var(--hover))",
   );
   assert.equal(
@@ -2094,39 +2021,26 @@ test("UI-003: 全库焦点治理（输入模态仲裁、动作/右键弹层回�
   // 3) 核对 features/sidebar/actions.js 中右键按坐标与长按打开时显式禁止回焦“…”按钮，键盘 ContextMenu/Shift+F10 保持默认回焦
   const openedCalls = [];
   await withHarnessMocks(
-    mockModules(
-      [
-        "workspacePreview",
-        "notice",
-        "coreActions",
-        "paneRegistry",
-        "coreState",
-        "quotesSelection",
-        "relatedState",
-        "deletionState",
-        "sharedState",
-      ],
-      {
-        platform: { desktopWindowBridge: null },
-        button: { createButton: () => makeEl("button") },
-        clipboard: { copyText: async () => true },
-        dialog: { createModalDialog: () => ({ open: noop, close: noop }) },
-        dom: { button: () => makeEl("button"), element: makeEl },
-        icons: { icon: () => makeEl("span") },
-        input: { createTextInput: () => makeEl("input") },
-        popup: { openPopup: (target, opts) => openedCalls.push({ target, opts }) },
-        localFiles: {
-          buildFileContextMenuOptions: () => [],
-          openLocalFileInBrowser: noop,
-          openPopupWithFileCapabilities: noop,
-          prefetchFileMenuCapabilities: noop,
-          resolveFileCopyPaths: () => [],
-        },
-        drafts: { recoveryGeneration: () => 0 },
-        capabilities: createCapabilitiesMock(),
-        openIn: { fileOpenInMenu: () => [] },
+    mockModules(["workspacePreview", "notice", "coreActions", "paneRegistry", "coreState", "quotesSelection", "relatedState", "deletionState", "sharedState"], {
+      platform: { desktopWindowBridge: null },
+      button: { createButton: () => makeEl("button") },
+      clipboard: { copyText: async () => true },
+      dialog: { createModalDialog: () => ({ open: noop, close: noop }) },
+      dom: { button: () => makeEl("button"), element: makeEl },
+      icons: { icon: () => makeEl("span") },
+      input: { createTextInput: () => makeEl("input") },
+      popup: { openPopup: (target, opts) => openedCalls.push({ target, opts }) },
+      localFiles: {
+        buildFileContextMenuOptions: () => [],
+        openLocalFileInBrowser: noop,
+        openPopupWithFileCapabilities: noop,
+        prefetchFileMenuCapabilities: noop,
+        resolveFileCopyPaths: () => [],
       },
-    ),
+      drafts: { recoveryGeneration: () => 0 },
+      capabilities: createCapabilitiesMock(),
+      openIn: { fileOpenInMenu: () => [] },
+    }),
     async loader => {
       const actionsMod = await loader.importModule("features/sidebar/actions.js");
       const listeners = new Map();
@@ -2157,10 +2071,7 @@ test("UI-003: 全库焦点治理（输入模态仲裁、动作/右键弹层回�
   );
 
   // 4) 第 2/3 轮对抗排查修复回归：管理器 Tooltip 模态守卫与状态解耦、统一上下文菜单参数归一化与通用焦点兜底
-  const r2TooltipLayerTsx = await readFile(
-    new URL("../../apps/elves-management/src/components/ui/tooltip-layer.tsx", import.meta.url),
-    "utf8",
-  );
+  const r2TooltipLayerTsx = await readFile(new URL("../../apps/elves-management/src/components/ui/tooltip-layer.tsx", import.meta.url), "utf8");
   assert.deepEqual(
     JSON.parse(JSON.stringify(popupMod.resolveContextMenuPopupOptions({ clientX: 120, clientY: 80 }, { host: "H" }))),
     { host: "H", position: { x: 120, y: 80 }, focus: false, restoreFocus: false },
@@ -2173,29 +2084,20 @@ test("UI-003: 全库焦点治理（输入模态仲裁、动作/右键弹层回�
   );
   assert.deepEqual(
     JSON.parse(
-      JSON.stringify(
-        popupMod.resolveContextMenuPopupOptions({ clientX: 240, clientY: 160, button: -1, pointerType: "", pointerId: -1 }, { host: "H" }),
-      ),
+      JSON.stringify(popupMod.resolveContextMenuPopupOptions({ clientX: 240, clientY: 160, button: -1, pointerType: "", pointerId: -1 }, { host: "H" })),
     ),
     { host: "H", position: null, focus: true, restoreFocus: true },
     "真实 Chromium/WebView2 Shift+F10 派发的非零中心坐标 PointerEvent（button=-1）须识别为键盘触发",
   );
   assert.deepEqual(
     JSON.parse(
-      JSON.stringify(
-        popupMod.resolveContextMenuPopupOptions(
-          { clientX: 180, clientY: 260, button: -1, pointerType: "touch", pointerId: 2 },
-          { host: "H" },
-        ),
-      ),
+      JSON.stringify(popupMod.resolveContextMenuPopupOptions({ clientX: 180, clientY: 260, button: -1, pointerType: "touch", pointerId: 2 }, { host: "H" })),
     ),
     { host: "H", position: { x: 180, y: 260 }, focus: false, restoreFocus: false },
     "触屏长按 contextmenu（pointerType=touch 即使 button=-1）须识别为指针坐标触发，不得误判为键盘",
   );
   assert.deepEqual(
-    JSON.parse(
-      JSON.stringify(popupMod.resolveContextMenuPopupOptions({ clientX: -1, clientY: -1 }, { fallbackPosition: { x: 16, y: 16 } })),
-    ),
+    JSON.parse(JSON.stringify(popupMod.resolveContextMenuPopupOptions({ clientX: -1, clientY: -1 }, { fallbackPosition: { x: 16, y: 16 } }))),
     { position: { x: 16, y: 16 }, focus: true, restoreFocus: true },
     "负坐标应视为非指针坐标并回退 fallbackPosition",
   );
@@ -2209,22 +2111,16 @@ test("UI-003: 全库焦点治理（输入模态仲裁、动作/右键弹层回�
     /if \(!\(target instanceof Node\) \|\| !active\.anchor\.contains\(target\)\) return;/,
     "TooltipLayer handleMouseOut 必须校验 event.target 归属当前锚点，防无关元素 mouseout 误杀键盘 Tooltip",
   );
-  assert.match(
-    r2TooltipLayerTsx,
-    /new MutationObserver\(syncAnchor\)/,
-    "TooltipLayer 可见期间须经 MutationObserver 监测锚点卸载/禁用/隐藏并自动收起",
-  );
+  assert.match(r2TooltipLayerTsx, /new MutationObserver\(syncAnchor\)/, "TooltipLayer 可见期间须经 MutationObserver 监测锚点卸载/禁用/隐藏并自动收起");
   const permLastChildRules = styleSheet.findRules(".instance-permission-fields > .appearance-field:last-child");
   assert.ok(
     permLastChildRules.some(
-      rule =>
-        rule.declarations.some(d => d.prop === "border-bottom" && d.value === "0") && rule.selectors.every(sel => !sel.includes(":has(")),
+      rule => rule.declarations.some(d => d.prop === "border-bottom" && d.value === "0") && rule.selectors.every(sel => !sel.includes(":has(")),
     ),
     ".instance-permission-fields 末行去底边规则须与 :has() 拆分为独立规则",
   );
   const settingsInputRules = styleSheet.findRules(
-    (_raw, _rule, sel) =>
-      sel.startsWith(".appearance-screen input:not(") && sel.includes(".ui-input-action-field") && sel.includes(".ui-datetime-input"),
+    (_raw, _rule, sel) => sel.startsWith(".appearance-screen input:not(") && sel.includes(".ui-input-action-field") && sel.includes(".ui-datetime-input"),
   );
   assert.ok(settingsInputRules.length > 0, "设置页通用输入框规则须同步豁免 .ui-datetime-input");
   assert.match(
@@ -2282,11 +2178,7 @@ test("UI-003: 全库焦点治理（输入模态仲裁、动作/右键弹层回�
     "代理管理器指针抑制豁免须收窄到下拉与日期触发器，不得放行普通折叠按钮",
   );
   for (const sel of ["a:focus-visible", "summary:focus-visible"]) {
-    assert.equal(
-      styleSheet.hasDeclaration(sel, "outline", "1px solid var(--focus-ring)"),
-      true,
-      "Harness 全局基础焦点规则须覆盖 a 与 summary",
-    );
+    assert.equal(styleSheet.hasDeclaration(sel, "outline", "1px solid var(--focus-ring)"), true, "Harness 全局基础焦点规则须覆盖 a 与 summary");
     assert.equal(styleSheet.hasDeclaration(sel, "outline-offset", "-1px"), true, "Harness 全局基础焦点规则须覆盖 a 与 summary 内偏移");
   }
   const harnessTabindexRules = styleSheet.findRules(
@@ -2327,11 +2219,7 @@ test("UI-003: 全库焦点治理（输入模态仲裁、动作/右键弹层回�
   assert.equal(styleSheet.hasDeclaration(actionBtnFocusSel, "background", "transparent"), true);
   assert.equal(styleSheet.hasDeclaration(actionBtnFocusSel, "color", "var(--text)"), true);
   const actionBtnFocusBeforeSel = ":root:not([data-input-modality=pointer]) .ui-input-action-btn:focus-visible::before";
-  assert.equal(
-    styleSheet.hasDeclaration(actionBtnFocusBeforeSel, "border-radius", "50%"),
-    true,
-    "方案 C 键盘聚焦态须为输入框内后置按钮提供居中圆形焦点环提示",
-  );
+  assert.equal(styleSheet.hasDeclaration(actionBtnFocusBeforeSel, "border-radius", "50%"), true, "方案 C 键盘聚焦态须为输入框内后置按钮提供居中圆形焦点环提示");
   assert.equal(styleSheet.hasDeclaration(actionBtnFocusBeforeSel, "border", "1px solid var(--focus-ring)"), true);
   assert.equal(
     styleSheet.hasDeclaration(".ui-input-action-btn:hover:not(:disabled)", "background", "transparent"),
@@ -2344,10 +2232,7 @@ test("UI-003: 全库焦点治理（输入模态仲裁、动作/右键弹层回�
     true,
     "日期时间输入框内日历按钮同步对齐方案 C 纯净透明无底框",
   );
-  assert.equal(
-    styleSheet.hasDeclaration(".ui-datetime-trigger > .ui-datetime-icon-btn:hover:not(:disabled)", "color", "var(--text)"),
-    true,
-  );
+  assert.equal(styleSheet.hasDeclaration(".ui-datetime-trigger > .ui-datetime-icon-btn:hover:not(:disabled)", "color", "var(--text)"), true);
   assert.equal(
     styleSheet.hasDeclaration(".ui-datetime-trigger > .ui-datetime-icon-btn", "min-width", "32px"),
     true,
@@ -2495,11 +2380,7 @@ test("背景图片作用范围覆盖设置页、功能页与会话栏：主题�
       syncRemoteBackground();
 
       assert.equal(fakeDocument.documentElement.dataset.hasBackground, "true");
-      assert.equal(
-        sidebarHost.children[0].className,
-        "remote-background-layer",
-        "镜像层须前置插入，不破坏 sidebar.children.at(-1) 为 footer",
-      );
+      assert.equal(sidebarHost.children[0].className, "remote-background-layer", "镜像层须前置插入，不破坏 sidebar.children.at(-1) 为 footer");
       assert.equal(sidebarHost.children.at(-1), sidebarFooter);
       assert.equal(sidebarHost.children[0].style.opacity, "0.4");
       assert.equal(sidebarHost.children[0].style.objectFit, "contain");
@@ -2533,9 +2414,7 @@ test("背景图片作用范围覆盖设置页、功能页与会话栏：主题�
   const styleSheet = loadHarnessCss();
   for (const propName of ["--side-tint", "--appearance-card-translucent"]) {
     assert.ok(
-      styleSheet
-        .getProperties(propName)
-        .some(p => p.declarations.get("syntax") === '"<color>"' && p.declarations.get("inherits") === "true"),
+      styleSheet.getProperties(propName).some(p => p.declarations.get("syntax") === '"<color>"' && p.declarations.get("inherits") === "true"),
       `应注册 @property ${propName}`,
     );
   }
@@ -2605,11 +2484,7 @@ test("背景图片作用范围覆盖设置页、功能页与会话栏：主题�
   assert.equal(mobileBgLayerDecls.get("height"), "100%");
   assert.equal(mobileBgLayerDecls.get("z-index"), "-2");
   assert.equal(
-    styleSheet.hasDeclaration(
-      ":root[data-has-background=true] .workspace-reader-view > .session-tools-screen > .remote-background-layer",
-      "display",
-      "none",
-    ),
+    styleSheet.hasDeclaration(":root[data-has-background=true] .workspace-reader-view > .session-tools-screen > .remote-background-layer", "display", "none"),
     true,
   );
 });
@@ -2727,10 +2602,7 @@ test("session-files directory preview renders entries, supports drilldown, and m
 });
 
 test("全系统滚动条统一采用 Codex App 边框色逻辑，会话栏滚动条位于右侧边距内不占用内容区", async () => {
-  const bridgeCssText = await readFile(
-    new URL("../../apps/elves-management/src/components/harness/harness-bridge.css", import.meta.url),
-    "utf8",
-  );
+  const bridgeCssText = await readFile(new URL("../../apps/elves-management/src/components/harness/harness-bridge.css", import.meta.url), "utf8");
   const styleSheet = loadHarnessCss();
   const bridgeSheet = parseCss(bridgeCssText, {
     source: "apps/elves-management/src/components/harness/harness-bridge.css",
@@ -2742,16 +2614,10 @@ test("全系统滚动条统一采用 Codex App 边框色逻辑，会话栏滚动
     "不能继续用高对比 --muted 直接着色全局滚动条",
   );
   assert.ok(
-    styleSheet
-      .getProperties("--line-heavy")
-      .some(p => p.declarations.get("syntax") === '"<color>"' && p.declarations.get("inherits") === "true"),
+    styleSheet.getProperties("--line-heavy").some(p => p.declarations.get("syntax") === '"<color>"' && p.declarations.get("inherits") === "true"),
     "样式表应注册 --line-heavy 以支持主题切换同帧过渡",
   );
-  assert.equal(
-    styleSheet.getDeclarationValue(":root", "--scrollbar-thumb", { media: null }),
-    "var(--line)",
-    ":root 应定义基于 --line 的统一滚动条语义变量",
-  );
+  assert.equal(styleSheet.getDeclarationValue(":root", "--scrollbar-thumb", { media: null }), "var(--line)", ":root 应定义基于 --line 的统一滚动条语义变量");
   assert.equal(
     styleSheet.getDeclarationValue(":root", "--scrollbar-thumb-hover", { media: null }),
     "var(--line-heavy)",
@@ -2883,9 +2749,7 @@ test("文件与变更页非主要文字对比度（方案 B）与三道架构门
       assert.ok(secRatio >= 4.5, `${label} --text-secondary 在 ${surfaceName} 上应 >= 4.5:1，实测 ${secRatio.toFixed(2)}`);
     }
     // 自动遍历 appearanceSurfaceColors 产出的全部 *-bg / *-hover 表面（tooltip-bg 除外），以及选中/定位高亮底
-    const elevatedSurfaces = Object.entries(derivedSurfaces).filter(
-      ([key]) => key !== "tooltip-bg" && (key.endsWith("-bg") || key.endsWith("-hover")),
-    );
+    const elevatedSurfaces = Object.entries(derivedSurfaces).filter(([key]) => key !== "tooltip-bg" && (key.endsWith("-bg") || key.endsWith("-hover")));
     assert.ok(
       elevatedSurfaces.some(([k]) => k === "composer-hover"),
       "surface 枚举应包含 composer-hover",
@@ -2918,22 +2782,13 @@ test("文件与变更页非主要文字对比度（方案 B）与三道架构门
         assert.ok(ratio >= 4.5, `${label} --${token} (${colors[token]}) 在 ${surfaceName} 上应 >= 4.5:1，实测 ${ratio.toFixed(2)}`);
       }
     }
-    assert.ok(
-      appearanceContrastRatio(colors["green-text"], mixColor(colors.bg, colors.green, 0.1)) >= 4.5,
-      `${label} --green-text 徽章对比度应 >= 4.5:1`,
-    );
-    assert.ok(
-      appearanceContrastRatio(colors["skill-text"], mixColor(colors.bg, colors.skill, 0.1)) >= 4.5,
-      `${label} --skill-text 徽章对比度应 >= 4.5:1`,
-    );
+    assert.ok(appearanceContrastRatio(colors["green-text"], mixColor(colors.bg, colors.green, 0.1)) >= 4.5, `${label} --green-text 徽章对比度应 >= 4.5:1`);
+    assert.ok(appearanceContrastRatio(colors["skill-text"], mixColor(colors.bg, colors.skill, 0.1)) >= 4.5, `${label} --skill-text 徽章对比度应 >= 4.5:1`);
     assert.ok(
       appearanceContrastRatio(colors["skill-text"], mixColor(colors.bg, colors.skill, 0.12)) >= 4.5,
       `${label} --skill-text 激活工作表标签对比度应 >= 4.5:1`,
     );
-    assert.ok(
-      appearanceContrastRatio(colors["danger-text"], mixColor(colors.bg, colors.danger, 0.1)) >= 4.5,
-      `${label} --danger-text 徽章对比度应 >= 4.5:1`,
-    );
+    assert.ok(appearanceContrastRatio(colors["danger-text"], mixColor(colors.bg, colors.danger, 0.1)) >= 4.5, `${label} --danger-text 徽章对比度应 >= 4.5:1`);
     return { colors, muted, secondary };
   };
 
@@ -2961,10 +2816,7 @@ test("文件与变更页非主要文字对比度（方案 B）与三道架构门
     accent: "#0078d4",
     contrast: 0,
   });
-  assert.ok(
-    parseRgba(extreme["text-secondary"]).alpha >= parseRgba(extreme.muted).alpha,
-    "极端低对比自定义主题下 --text-secondary 不得低于 --muted",
-  );
+  assert.ok(parseRgba(extreme["text-secondary"]).alpha >= parseRgba(extreme.muted).alpha, "极端低对比自定义主题下 --text-secondary 不得低于 --muted");
   for (let contrastStep = 0; contrastStep <= 100; contrastStep += 1) {
     const sample = appearanceThemeColors("light", {
       background: "#f5f5f5",
@@ -3029,14 +2881,9 @@ test("文件与变更页非主要文字对比度（方案 B）与三道架构门
   for (const rule of auditedWorkspaceRules) {
     for (const decl of rule.declarations) {
       if (decl.prop !== "color") continue;
-      const normalizedValue = decl.value.replace(
-        /var\(--(green|warning|danger|skill)-text\s*,\s*var\(--\1(?:\s*,[^)]+)?\)\)/g,
-        "var(--$1-text)",
-      );
+      const normalizedValue = decl.value.replace(/var\(--(green|warning|danger|skill)-text\s*,\s*var\(--\1(?:\s*,[^)]+)?\)\)/g, "var(--$1-text)");
       if (/var\(--(?:green|warning|danger|skill)(?!-text)(?:\s*[,)])/.test(normalizedValue)) {
-        const offendingSelectors = rule.normalizedSelectors.filter(
-          sel => matchesWorkspaceAuditScope(sel) && !iconOnlyBareSemanticAllowlist.has(sel),
-        );
+        const offendingSelectors = rule.normalizedSelectors.filter(sel => matchesWorkspaceAuditScope(sel) && !iconOnlyBareSemanticAllowlist.has(sel));
         if (offendingSelectors.length > 0) {
           bareSemanticViolations.push(`${offendingSelectors.join(", ")} -> color:${decl.value.trim()}`);
         }
@@ -3194,10 +3041,7 @@ test("文件与变更页非主要文字对比度（方案 B）与三道架构门
 });
 
 test("会话菜单与弹出菜单统一使用方案 A 双层阴影 --menu-shadow 且按深浅主题四象限生效", async () => {
-  const bridgeCssText = await readFile(
-    new URL("../../apps/elves-management/src/components/harness/harness-bridge.css", import.meta.url),
-    "utf8",
-  );
+  const bridgeCssText = await readFile(new URL("../../apps/elves-management/src/components/harness/harness-bridge.css", import.meta.url), "utf8");
   const styleSheet = loadHarnessCss();
   const bridgeSheet = parseCss(bridgeCssText, {
     source: "apps/elves-management/src/components/harness/harness-bridge.css",
@@ -3321,10 +3165,7 @@ test("主内容区独占缺省效果统一采用 4:6 视觉重心定位且显式
 });
 
 test("OPT-002 契约：全部菜单组件与日期时间浮层统一接入 120ms 关闭淡出且逻辑立即关闭", async () => {
-  const modalDialogTsx = await readFile(
-    new URL("../../apps/elves-management/src/components/harness/HarnessModalDialog.tsx", import.meta.url),
-    "utf8",
-  );
+  const modalDialogTsx = await readFile(new URL("../../apps/elves-management/src/components/harness/HarnessModalDialog.tsx", import.meta.url), "utf8");
   const styleSheet = loadHarnessCss();
 
   const popupBlock = styleSheet.getSharedUiBlock("popup-menu");
@@ -3388,10 +3229,9 @@ test("OPT-002 契约：全部菜单组件与日期时间浮层统一接入 120ms
     compactCssValue(hiddenLayerDecls.get("transition")),
     "opacity var(--duration-menu-exit,120ms) var(--motion-ease-exit,cubic-bezier(0.4,0,1,1)),display var(--duration-menu-exit,120ms) allow-discrete,overlay var(--duration-menu-exit,120ms) allow-discrete",
   );
-  const hiddenLayerMenuDecls = styleSheet.getDeclarations(
-    ".session-related-menu-layer[hidden] > .session-related-menu:not(.session-related-menu-context)",
-    { media: null },
-  );
+  const hiddenLayerMenuDecls = styleSheet.getDeclarations(".session-related-menu-layer[hidden] > .session-related-menu:not(.session-related-menu-context)", {
+    media: null,
+  });
   assert.equal(compactCssValue(hiddenLayerMenuDecls.get("scale")), "var(--motion-scale-from,0.96)");
   assert.equal(compactCssValue(hiddenLayerMenuDecls.get("translate")), "0 var(--menu-exit-shift,-4px)");
   assert.equal(
@@ -3404,18 +3244,10 @@ test("OPT-002 契约：全部菜单组件与日期时间浮层统一接入 120ms
     ".session-related-menu-suspended > .session-related-menu",
     ".ui-menu-no-exit > .session-related-menu",
   ]) {
-    assert.equal(
-      styleSheet.hasDeclaration(sel, "transition", "none", { important: true }),
-      true,
-      `${sel} 须通过 transition:none !important 跳过退场动画`,
-    );
+    assert.equal(styleSheet.hasDeclaration(sel, "transition", "none", { important: true }), true, `${sel} 须通过 transition:none !important 跳过退场动画`);
   }
   assert.equal(
-    styleSheet.hasDeclaration(
-      ".session-related-menu-layer.session-menu-pinned:not([hidden]) > .session-related-menu:not([hidden])",
-      "pointer-events",
-      "auto",
-    ),
+    styleSheet.hasDeclaration(".session-related-menu-layer.session-menu-pinned:not([hidden]) > .session-related-menu:not([hidden])", "pointer-events", "auto"),
     true,
     "固定会话菜单的 pointer-events:auto 必须限定在 :not([hidden])，防止关闭 120ms 淡出期间拦截点击",
   );
@@ -3760,17 +3592,16 @@ test("OPT-001 回归：冷启动 syncSharedSettings 不得清空持久化模型�
       localStorage: createBrowserStorage(),
     },
   );
-  const [stateMod, creationMod, optStateMod, skillCatalogMod, instancesMod, threadCacheMod, threadDisplayMod, sharedMod] =
-    await loadModules(loader, [
-      "coreState",
-      "creationState",
-      "optionsState",
-      "skillCatalog",
-      "instances",
-      "threadCache",
-      "threadDisplay",
-      "shared",
-    ]);
+  const [stateMod, creationMod, optStateMod, skillCatalogMod, instancesMod, threadCacheMod, threadDisplayMod, sharedMod] = await loadModules(loader, [
+    "coreState",
+    "creationState",
+    "optionsState",
+    "skillCatalog",
+    "instances",
+    "threadCache",
+    "threadDisplay",
+    "shared",
+  ]);
   registerCatalogCleanup(skillCatalogMod);
 
   stateMod.setConnected(true);
@@ -3832,11 +3663,7 @@ test("OPT-001 回归：冷启动 syncSharedSettings 不得清空持久化模型�
   const warmResult = await slowWarm;
   readCache.get = origGet;
   assert.equal(warmResult?.models[0]?.model, "gemini-4-neon-new");
-  assert.equal(
-    threadCacheMod.peekCachedModelCatalog("antigravity:local")?.models[0]?.model,
-    "gemini-4-neon-new",
-    "慢速读盘旧快照不得回盖更新鲜的内存热缓存",
-  );
+  assert.equal(threadCacheMod.peekCachedModelCatalog("antigravity:local")?.models[0]?.model, "gemini-4-neon-new", "慢速读盘旧快照不得回盖更新鲜的内存热缓存");
 
   // 2) 运行中单实例 instanceRevision 递增（modelCatalogChanged !== false）：只驱逐受影响实例的内存与磁盘缓存
   nextSharedSnapshot = makeSnapshot("epoch-1", 1, 1);
@@ -3861,11 +3688,7 @@ test("OPT-001 回归：冷启动 syncSharedSettings 不得清空持久化模型�
   assert.equal(threadCacheMod.peekCachedModelCatalog("codex")?.models[0]?.model, "gpt-5.4");
   assert.equal(threadCacheMod.peekCachedModelCatalog("codex")?.needsRevalidate, true, "codex 应标记待后台核对");
   assert.equal(threadCacheMod.peekCachedModelCatalog("claude:local")?.needsRevalidate, true, "claude 应标记待后台核对");
-  assert.equal(
-    threadCacheMod.peekCachedModelCatalog("antigravity:wsl:unlisted")?.needsRevalidate,
-    true,
-    "未在实例列表的旧缓存也应标记待核对",
-  );
+  assert.equal(threadCacheMod.peekCachedModelCatalog("antigravity:wsl:unlisted")?.needsRevalidate, true, "未在实例列表的旧缓存也应标记待核对");
   assert.equal(forceReloads, 1, "运行中 epoch 变更应触发当前实例后台强制重读");
 
   // 4) 运行中 instanceRevision 跨版本跳号（无单实例 ID）：仍走全量硬驱逐，清理整类 models 缓存
@@ -4051,64 +3874,59 @@ test("OPT-001 回归：新建会话切换实例优先同步命中内存热缓存
       const id = modelChoiceModRef.currentModelId();
       const matched = modelCatalogModRef.modelForId(id);
       return (
-        matched?.displayName ||
-        id ||
-        (optStateModRef.modelsPromise || (mainSession.selectedId && !mainSession.thread) ? "正在读取模型…" : "模型信息暂不可用")
+        matched?.displayName || id || (optStateModRef.modelsPromise || (mainSession.selectedId && !mainSession.thread) ? "正在读取模型…" : "模型信息暂不可用")
       );
     };
-    const loader = loadFixture(
-      ["notice", "permissions", "creationState", "skills", "historyState", "relatedState", "threadDisplay", "deletionState"],
-      {
-        dom: { element: noop },
-        coreActions: {
-          loadModels: (...args) => modelsModRef.loadModels(...args),
-          updateComposer: () => {
-            modelCatalogModRef.syncBackendModels();
-            rendered.push(labelOf());
-          },
+    const loader = loadFixture(["notice", "permissions", "creationState", "skills", "historyState", "relatedState", "threadDisplay", "deletionState"], {
+      dom: { element: noop },
+      coreActions: {
+        loadModels: (...args) => modelsModRef.loadModels(...args),
+        updateComposer: () => {
+          modelCatalogModRef.syncBackendModels();
+          rendered.push(labelOf());
         },
-        paneRegistry: createPaneRegistryMock({
-          readMainSessionState: () => mainSession,
-          readMainComposerState: () => ({ selectedModel: "", selectedEffort: "" }),
-          notifySidePanesModelsUpdated: () => onSideModelsUpdated(),
-        }),
-        stores: {
-          readCache: {
-            async get(_s, kind, id) {
-              await delay(8);
-              return store.get(`${kind}:${id}`) ?? null;
-            },
-            async put(_s, kind, id, val) {
-              store.set(`${kind}:${id}`, val);
-              return true;
-            },
-            async remove(_s, kind, id) {
-              store.delete(`${kind}:${id}`);
-            },
-          },
-        },
-        api: {
-          api: async () => {
-            apiCalls += 1;
-            return await new Promise(r => {
-              resolveApi = r;
-            });
-          },
-        },
-        drafts: { draftKey: () => "" },
-        newChatSettings: {
-          rememberedNewChatSettings: () => ({ model: "gemini-4-neon", reasoningEffort: "xhigh" }),
-          rememberedNewChatModel: () => modelCatalogModRef.modelForId("gemini-4-neon"),
-        },
-        capabilities: createCapabilitiesMock({
-          activeBackend: () => "antigravity",
-          isClaude: () => false,
-          isAntigravity: () => true,
-          privateInputScope: scopeOf,
-        }),
-        instances: { activeInstanceId: () => "antigravity:local" },
       },
-    );
+      paneRegistry: createPaneRegistryMock({
+        readMainSessionState: () => mainSession,
+        readMainComposerState: () => ({ selectedModel: "", selectedEffort: "" }),
+        notifySidePanesModelsUpdated: () => onSideModelsUpdated(),
+      }),
+      stores: {
+        readCache: {
+          async get(_s, kind, id) {
+            await delay(8);
+            return store.get(`${kind}:${id}`) ?? null;
+          },
+          async put(_s, kind, id, val) {
+            store.set(`${kind}:${id}`, val);
+            return true;
+          },
+          async remove(_s, kind, id) {
+            store.delete(`${kind}:${id}`);
+          },
+        },
+      },
+      api: {
+        api: async () => {
+          apiCalls += 1;
+          return await new Promise(r => {
+            resolveApi = r;
+          });
+        },
+      },
+      drafts: { draftKey: () => "" },
+      newChatSettings: {
+        rememberedNewChatSettings: () => ({ model: "gemini-4-neon", reasoningEffort: "xhigh" }),
+        rememberedNewChatModel: () => modelCatalogModRef.modelForId("gemini-4-neon"),
+      },
+      capabilities: createCapabilitiesMock({
+        activeBackend: () => "antigravity",
+        isClaude: () => false,
+        isAntigravity: () => true,
+        privateInputScope: scopeOf,
+      }),
+      instances: { activeInstanceId: () => "antigravity:local" },
+    });
     const [stateMod, optStateMod, skillCatalogMod, threadCacheMod, modelCatalogMod, modelChoiceMod, modelsMod] = await loadModules(loader, [
       "coreState",
       "optionsState",
@@ -4204,68 +4022,65 @@ test("OPT-001 回归：Claude 历史会话仅返回 catalogComplete:false 后进
   };
   let modelsModRef = null;
   let modelCatalogModRef = null;
-  const loader = loadFixture(
-    ["notice", "permissions", "creationState", "skills", "historyState", "relatedState", "threadDisplay", "deletionState"],
-    {
-      dom: { element: noop },
-      coreActions: {
-        loadModels: (...args) => modelsModRef.loadModels(...args),
-        updateComposer: () => modelCatalogModRef.syncBackendModels(),
-      },
-      paneRegistry: createPaneRegistryMock({
-        readMainSessionState: () => mainSession,
-        readMainComposerState: () => ({ selectedModel: "", selectedEffort: "" }),
-      }),
-      stores: {
-        readCache: {
-          async get() {
-            return null;
-          },
-          async put() {
-            return true;
-          },
-          async remove() {},
-        },
-      },
-      api: {
-        api: async (_path, payload) => {
-          calls.push({ ...payload });
-          if (payload.threadId) {
-            return await new Promise(r => {
-              pendingHistory = r;
-            });
-          }
-          return {
-            ok: true,
-            backend: "claude",
-            catalogComplete: true,
-            defaultModel: "claude-opus-4-6",
-            defaultReasoningEffort: "high",
-            data: [
-              {
-                id: "claude-opus-4-6",
-                model: "claude-opus-4-6",
-                displayName: "Claude Opus 4.6",
-                supportedReasoningEfforts: [{ reasoningEffort: "high" }],
-              },
-            ],
-          };
-        },
-      },
-      drafts: { draftKey: () => "" },
-      newChatSettings: {
-        rememberedNewChatSettings: () => ({ model: "claude-opus-4-6", reasoningEffort: "high" }),
-        rememberedNewChatModel: () => modelCatalogModRef.modelForId("claude-opus-4-6"),
-      },
-      capabilities: createCapabilitiesMock({
-        activeBackend: () => "claude",
-        isClaude: () => true,
-        isAntigravity: () => false,
-        privateInputScope: scopeOf,
-      }),
-      instances: { activeInstanceId: () => "claude:local" },
+  const loader = loadFixture(["notice", "permissions", "creationState", "skills", "historyState", "relatedState", "threadDisplay", "deletionState"], {
+    dom: { element: noop },
+    coreActions: {
+      loadModels: (...args) => modelsModRef.loadModels(...args),
+      updateComposer: () => modelCatalogModRef.syncBackendModels(),
     },
-  );
+    paneRegistry: createPaneRegistryMock({
+      readMainSessionState: () => mainSession,
+      readMainComposerState: () => ({ selectedModel: "", selectedEffort: "" }),
+    }),
+    stores: {
+      readCache: {
+        async get() {
+          return null;
+        },
+        async put() {
+          return true;
+        },
+        async remove() {},
+      },
+    },
+    api: {
+      api: async (_path, payload) => {
+        calls.push({ ...payload });
+        if (payload.threadId) {
+          return await new Promise(r => {
+            pendingHistory = r;
+          });
+        }
+        return {
+          ok: true,
+          backend: "claude",
+          catalogComplete: true,
+          defaultModel: "claude-opus-4-6",
+          defaultReasoningEffort: "high",
+          data: [
+            {
+              id: "claude-opus-4-6",
+              model: "claude-opus-4-6",
+              displayName: "Claude Opus 4.6",
+              supportedReasoningEfforts: [{ reasoningEffort: "high" }],
+            },
+          ],
+        };
+      },
+    },
+    drafts: { draftKey: () => "" },
+    newChatSettings: {
+      rememberedNewChatSettings: () => ({ model: "claude-opus-4-6", reasoningEffort: "high" }),
+      rememberedNewChatModel: () => modelCatalogModRef.modelForId("claude-opus-4-6"),
+    },
+    capabilities: createCapabilitiesMock({
+      activeBackend: () => "claude",
+      isClaude: () => true,
+      isAntigravity: () => false,
+      privateInputScope: scopeOf,
+    }),
+    instances: { activeInstanceId: () => "claude:local" },
+  });
   const [stateMod, optStateMod, skillCatalogMod, threadCacheMod, modelCatalogMod, modelsMod] = await loadModules(loader, [
     "coreState",
     "optionsState",
@@ -4417,10 +4232,16 @@ test("OPT-001 回归：强刷升级不吞 forceReload、超 55 分钟发送不�
       relatedState: { sideCreationHistoryKey: "" },
     },
   );
-  const [stateMod, creationMod, optStateMod, skillCatalogMod, threadCacheMod, modelCatalogMod, modelsMod, selectionMod] = await loadModules(
-    loader,
-    ["coreState", "creationState", "optionsState", "skillCatalog", "threadCache", "modelCatalog", "models", "conversationSelection"],
-  );
+  const [stateMod, creationMod, optStateMod, skillCatalogMod, threadCacheMod, modelCatalogMod, modelsMod, selectionMod] = await loadModules(loader, [
+    "coreState",
+    "creationState",
+    "optionsState",
+    "skillCatalog",
+    "threadCache",
+    "modelCatalog",
+    "models",
+    "conversationSelection",
+  ]);
   modelsModRef = modelsMod;
   modelCatalogModRef = modelCatalogMod;
   registerCatalogCleanup(skillCatalogMod);
@@ -4589,11 +4410,7 @@ async function createSkillCatalogTestHarness({
   };
   let instancesModRef = null;
   const resolveActiveBackend = () =>
-    typeof activeBackendFn === "function"
-      ? activeBackendFn(viewState)
-      : viewState.creating
-        ? viewState.creationBackend
-        : viewState.thread?.backend || "claude";
+    typeof activeBackendFn === "function" ? activeBackendFn(viewState) : viewState.creating ? viewState.creationBackend : viewState.thread?.backend || "claude";
   const resolveActiveInstanceId = () =>
     typeof activeInstanceIdFn === "function"
       ? activeInstanceIdFn(viewState)
@@ -4813,10 +4630,16 @@ async function createClaudeSlashMenuHarness() {
     },
     { document: dom.document, window: dom.window, navigator: { onLine: true, platform: "Win32", userAgent: "" } },
   );
-  const [stateMod, creationMod, optStateMod, skillCatalogMod, skillContextMod, skillsMod, menuCtrlMod, menuPartsMod] = await loadModules(
-    loader,
-    ["coreState", "creationState", "optionsState", "skillCatalog", "skillContext", "skills", "sessionMenuController", "menuParts"],
-  );
+  const [stateMod, creationMod, optStateMod, skillCatalogMod, skillContextMod, skillsMod, menuCtrlMod, menuPartsMod] = await loadModules(loader, [
+    "coreState",
+    "creationState",
+    "optionsState",
+    "skillCatalog",
+    "skillContext",
+    "skills",
+    "sessionMenuController",
+    "menuParts",
+  ]);
   stateModRef = stateMod;
   skillsModRef = skillsMod;
 
@@ -5318,9 +5141,7 @@ test("Skill 缓存审查 R1 回归：能力补同步、慢盘防覆写、优先�
         sessionTypes: {},
       },
       activeBackendFn: vs =>
-        vs.creating
-          ? vs.creationBackend
-          : mainThread?.backend || (String(vs.selectedId || "").startsWith("claude-") ? "claude" : "antigravity"),
+        vs.creating ? vs.creationBackend : mainThread?.backend || (String(vs.selectedId || "").startsWith("claude-") ? "claude" : "antigravity"),
       conversationBackendFn: v => v?.backend || (String(v?.id || "").startsWith("claude-") ? "claude" : "antigravity"),
       getMainPaneMissing: () => mainPaneMissing,
       notifyAllPanesSkillsUpdated: scope => settledNotifies.push(scope),

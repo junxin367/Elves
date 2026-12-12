@@ -43,8 +43,7 @@ export function checkHarnessCoreTypes(root = DEFAULT_ROOT, options = {}) {
   const startedAt = performance.now();
   const repoRoot = resolve(root);
   const tsconfigPath = resolve(repoRoot, options.tsconfigPath || "tsconfig.harness-core.json");
-  const tsPackageJson =
-    options.tsPackageJson || process.env.HARNESS_TS_PACKAGE_JSON || resolve(repoRoot, "apps/elves-management/package.json");
+  const tsPackageJson = options.tsPackageJson || process.env.HARNESS_TS_PACKAGE_JSON || resolve(repoRoot, "apps/elves-management/package.json");
 
   const ts = loadTypeScript(tsPackageJson);
   if (!ts) {
@@ -147,9 +146,7 @@ function canonicalScriptPath(targetPath) {
   return process.platform === "win32" ? resolved.toLowerCase() : resolved;
 }
 
-const isDirectRun = Boolean(
-  process.argv[1] && canonicalScriptPath(process.argv[1]) === canonicalScriptPath(fileURLToPath(import.meta.url)),
-);
+const isDirectRun = Boolean(process.argv[1] && canonicalScriptPath(process.argv[1]) === canonicalScriptPath(fileURLToPath(import.meta.url)));
 
 if (isDirectRun) {
   const result = checkHarnessCoreTypes(DEFAULT_ROOT);

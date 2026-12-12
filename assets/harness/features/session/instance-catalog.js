@@ -34,8 +34,7 @@ function applySessionCatalog(result) {
   setSessionTypes(result.types.filter(kind => typeof kind.id === "string" && typeof kind.label === "string"));
   setSessionInstances(
     result.instances.filter(
-      instance =>
-        typeof instance.id === "string" && typeof instance.label === "string" && sessionTypes.some(kind => kind.id === instance.backend),
+      instance => typeof instance.id === "string" && typeof instance.label === "string" && sessionTypes.some(kind => kind.id === instance.backend),
     ),
   );
   // 若冷启动阶段在 /api/settings/environments 返回前仅基于回退目录做过预迁移，且服务端仍未保存 sessionInstances，
@@ -90,10 +89,7 @@ export async function loadSessionInstances(force = false) {
   const deviceId = session?.device.id;
   const request = api("/api/settings/environments", { force })
     .then(result => {
-      if (
-        session?.device.id === deviceId &&
-        JSON.stringify([privateInputScope(session), sharedSettingsState.epoch, getNativeConnectionVersion()]) === owner
-      ) {
+      if (session?.device.id === deviceId && JSON.stringify([privateInputScope(session), sharedSettingsState.epoch, getNativeConnectionVersion()]) === owner) {
         applySessionCatalog(result);
         reportClaudeRecapDefaults(result, scope);
       }

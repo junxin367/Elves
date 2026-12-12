@@ -1,11 +1,6 @@
 // 会话正文视图：调度并渲染消息列表、恢复已暂存的正文；滚动、跟随与分页按钮等视图状态在 history-state.js，正文暂存在 transcript.js，加载占位在 history.js。
 
-import {
-  clearScrollShrinkBuffer,
-  noteScrollShrinkBaseline,
-  settleScrollAfterContentChange,
-  stripGoalSentinelForDisplay,
-} from "../../markdown.js";
+import { clearScrollShrinkBuffer, noteScrollShrinkBaseline, settleScrollAfterContentChange, stripGoalSentinelForDisplay } from "../../markdown.js";
 import { renderMessageActions } from "../messages/message-actions.js";
 import { visibleTaskTurn } from "../../background-tasks.js";
 import { copyText } from "../../ui/clipboard.js";
@@ -26,14 +21,7 @@ import { resizeEditorInput } from "../composer/prompt-editor.js";
 import { skillRenderVersion } from "../composer/skill-catalog.js";
 import { observeSendTimingMessages } from "../composer/send-timing.js";
 import { forkAvailable, forkThread } from "./fork.js";
-import {
-  historyLoadButton,
-  legacySentDisplayTurn,
-  renderTurnPlan,
-  setRecentHistoryPage,
-  threadInlineError,
-  visibleMessageAnchor,
-} from "./history-state.js";
+import { historyLoadButton, legacySentDisplayTurn, renderTurnPlan, setRecentHistoryPage, threadInlineError, visibleMessageAnchor } from "./history-state.js";
 import { cloneTurnsMap, getLiveThreadStore, removeLiveThreadStore, takeLiveThreadView } from "./live-store.js";
 import { feedStreamText, pruneStreamPacer, seedStreamPacerFromTurns, streamPacerRenderState } from "./stream-pacer.js";
 import { pending } from "./pending-state.js";
@@ -47,13 +35,7 @@ import { renderEditedFiles } from "../messages/edited-files.js";
 import { reasoningPreviewText, reconcileChildren } from "../messages/item-presentation.js";
 import { itemMediaReadVersion, markdownRenderVersion, scheduleMermaidBlocks } from "../messages/media-state.js";
 import { resolvePendingFileReferencesInRoot } from "../messages/media.js";
-import {
-  abortIdleMessageEdit,
-  beginMessageEdit,
-  editingMessage,
-  isLocalMessageEditInFlight,
-  updateMessageEditor,
-} from "../messages/message-edit.js";
+import { abortIdleMessageEdit, beginMessageEdit, editingMessage, isLocalMessageEditInFlight, updateMessageEditor } from "../messages/message-edit.js";
 import { claudeQuestionReplies } from "../messages/question-reply.js";
 import { isSubagentItem, subagentTool } from "../messages/subagents.js";
 import { loadMessageSkillChoices, messageCopyText, textContent, userMessageHasSkills } from "../messages/user-content.js";
@@ -120,8 +102,7 @@ function buildItemMarkdownOptions(pane) {
 }
 
 function buildPaneFastPathItemCtx(pane, prefix) {
-  const onHydrate =
-    typeof pane?.onHydrate === "function" ? pane.onHydrate : typeof pane?.paneRef?.onHydrate === "function" ? pane.paneRef.onHydrate : null;
+  const onHydrate = typeof pane?.onHydrate === "function" ? pane.onHydrate : typeof pane?.paneRef?.onHydrate === "function" ? pane.paneRef.onHydrate : null;
   return {
     mode: pane.mode,
     threadId: pane.threadId,
@@ -233,14 +214,7 @@ export function flushStreamingTickFor(pane, dirtyKeys) {
     }
     const turnElForFast = cached.node.closest?.("[data-turn-id]") || null;
     const fastTurnId = turnElForFast?.dataset?.turnId || (key.includes(":") ? key.slice(0, key.lastIndexOf(":")) : "");
-    const nextNode = renderItem(
-      cached.item,
-      cached.node,
-      cached.inActivity,
-      cached.running,
-      key,
-      fastTurnId ? { ...itemCtx, turnId: fastTurnId } : itemCtx,
-    );
+    const nextNode = renderItem(cached.item, cached.node, cached.inActivity, cached.running, key, fastTurnId ? { ...itemCtx, turnId: fastTurnId } : itemCtx);
     if (nextNode !== cached.node) {
       needsFullRender = true;
       break;
@@ -299,14 +273,7 @@ export function flushPendingStreamItemsFor(pane, entries) {
     }
     const turnElForPending = cached.node.closest?.("[data-turn-id]") || null;
     const pendingTurnId = turnElForPending?.dataset?.turnId || (key.includes(":") ? key.slice(0, key.lastIndexOf(":")) : "");
-    const nextNode = renderItem(
-      nextItem,
-      cached.node,
-      cached.inActivity,
-      cached.running,
-      key,
-      pendingTurnId ? { ...itemCtx, turnId: pendingTurnId } : itemCtx,
-    );
+    const nextNode = renderItem(nextItem, cached.node, cached.inActivity, cached.running, key, pendingTurnId ? { ...itemCtx, turnId: pendingTurnId } : itemCtx);
     if (nextNode !== cached.node) {
       needsFullRender = true;
       break;
@@ -365,12 +332,7 @@ function turnHasActiveStreamingItem(turn, streamKeyPrefix = "") {
   const items = Array.isArray(turn?.items) ? turn.items : [];
   for (const item of items) {
     if (!item || typeof item !== "object") continue;
-    if (
-      ACTIVE_ITEM_STATUSES.has(item.status) ||
-      item._nativePreview === true ||
-      item.remotePendingInput === true ||
-      item.pendingSteering === true
-    ) {
+    if (ACTIVE_ITEM_STATUSES.has(item.status) || item._nativePreview === true || item.remotePendingInput === true || item.pendingSteering === true) {
       return true;
     }
     if (item.id) {
@@ -392,9 +354,7 @@ function turnHasBlockingApproval(turn, activeThread, lastRealTurn) {
 function turnNodeHasOpenOverlay(group) {
   if (!group || typeof group.querySelector !== "function") return false;
   return Boolean(
-    group.querySelector(
-      "dialog[open], .is-previewing, .message-actions-menu:not([hidden]), [aria-expanded='true'], .approval-card, .tool-hydrate-loading",
-    ),
+    group.querySelector("dialog[open], .is-previewing, .message-actions-menu:not([hidden]), [aria-expanded='true'], .approval-card, .tool-hydrate-loading"),
   );
 }
 
@@ -460,8 +420,7 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
   const oldHeight = root.scrollHeight,
     oldTop = root.scrollTop;
   const shrinkBaseline = keepScroll && bottom ? noteScrollShrinkBaseline(root) : null;
-  const prevOpenActivities =
-    keepScroll && bottom && typeof root.querySelectorAll === "function" ? [...root.querySelectorAll(".activity-group[open]")] : [];
+  const prevOpenActivities = keepScroll && bottom && typeof root.querySelectorAll === "function" ? [...root.querySelectorAll(".activity-group[open]")] : [];
   const anchor = !pendingJumpTargetId && (!keepScroll || !bottom) ? visibleMessageAnchor(root) : null;
   const children = [],
     itemKeys = new Set(),
@@ -504,8 +463,7 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
   const streamKeyPrefix = pane.streamKeyPrefix || "";
   const isThreadRunning = () => pane.isActiveThread();
   const isCompactionLocked = () => pane.compactionLocked();
-  const onHydrate =
-    typeof pane?.onHydrate === "function" ? pane.onHydrate : typeof pane?.paneRef?.onHydrate === "function" ? pane.paneRef.onHydrate : null;
+  const onHydrate = typeof pane?.onHydrate === "function" ? pane.onHydrate : typeof pane?.paneRef?.onHydrate === "function" ? pane.paneRef.onHydrate : null;
   const itemCtx = {
     mode: pane.mode,
     threadId: activeThreadId,
@@ -533,9 +491,7 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
       if (typeof editingMessage.turnId === "string" && editingMessage.turnId) {
         editingPins.push(editingMessage.turnId);
       } else if (typeof editingMessage.messageId === "string" && editingMessage.messageId) {
-        const matchedTurn = renderableTurns.find(turn =>
-          (turn.items || []).some(item => item?.type === "userMessage" && item.id === editingMessage.messageId),
-        );
+        const matchedTurn = renderableTurns.find(turn => (turn.items || []).some(item => item?.type === "userMessage" && item.id === editingMessage.messageId));
         if (matchedTurn?.id) editingPins.push(matchedTurn.id);
       }
     }
@@ -579,9 +535,7 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
     let viewportTop = Math.max(0, Number.isFinite(root.scrollTop) ? root.scrollTop : 0);
     if (pendingJumpTargetId) {
       const estimatedOffset =
-        typeof windowController.estimateTurnOffset === "function"
-          ? windowController.estimateTurnOffset(renderableTurns, pendingJumpTargetId)
-          : -1;
+        typeof windowController.estimateTurnOffset === "function" ? windowController.estimateTurnOffset(renderableTurns, pendingJumpTargetId) : -1;
       if (estimatedOffset >= 0) {
         viewportTop = Math.max(0, estimatedOffset - Math.round(viewportHeight / 3));
       }
@@ -615,14 +569,12 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
   );
 
   if (activeHistoryError && sorted.length) {
-    const retryLabel =
-      pane.historyErrorCode === SESSION_STORE_SYNCING_ERROR_CODE ? `${activeHistoryError} · 重试` : "最新记录加载失败，重试";
+    const retryLabel = pane.historyErrorCode === SESSION_STORE_SYNCING_ERROR_CODE ? `${activeHistoryError} · 重试` : "最新记录加载失败，重试";
     children.push(historyLoadButton(retryLabel, () => void pane.loadHistory(false)));
   }
   if (activeOlderCursor) {
     const load =
-      root.querySelector(":scope > .history-load[data-history-page='older']") ||
-      historyLoadButton("加载更早的消息", () => void pane.loadHistory(true));
+      root.querySelector(":scope > .history-load[data-history-page='older']") || historyLoadButton("加载更早的消息", () => void pane.loadHistory(true));
     load.dataset.turnId = "";
     load.dataset.historyPage = "older";
     children.push(load);
@@ -640,9 +592,7 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
     const turnItemCtx = { ...itemCtx, turnId: turn.id };
     let historyLoad = null;
     if (turn.itemsNextCursor) {
-      historyLoad =
-        group.querySelector(".history-load") ||
-        historyLoadButton("加载更早的过程记录", () => void pane.loadHistory(true, turn.id), turn.id);
+      historyLoad = group.querySelector(".history-load") || historyLoadButton("加载更早的过程记录", () => void pane.loadHistory(true, turn.id), turn.id);
       historyLoad.dataset.historyPage = "older";
     }
     const nativeErrorTexts = nativeTurnErrorTexts(turn.error);
@@ -668,17 +618,14 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
       isThreadRunning() &&
       turn.status !== "inProgress" &&
       !isCompactionLocked();
-    const turnRunning =
-      turn === lastRealTurn && (turn.status === "inProgress" || passiveAgyRunning) && (activeThread == null || isThreadRunning());
+    const turnRunning = turn === lastRealTurn && (turn.status === "inProgress" || passiveAgyRunning) && (activeThread == null || isThreadRunning());
     if (turnRunning) hasRunningTurn = true;
     // 用户要求（2026-12-07）：Antigravity 运行中引导采用双层状态模型、1:1 对齐 Antigravity App 外发版视觉：
     // 当前慢步骤未结束前，已接单的引导消息（pendingSteering: true）固定渲染在正文最底部，
     // 复用标准用户消息气泡（无文字徽章、无呼吸动画），并把进行中的“正在思考”指示器移至新气泡下方承接；
     // 旧慢步骤后续流式产生的思考/工具/正文继续在上方自然生长，待原生落盘晋升后气泡与指示器原地无缝衔接。
     const pendingSteerings = turnRunning ? turnItems.filter(item => item.type === "userMessage" && item.pendingSteering === true) : [];
-    const timelineItems = pendingSteerings.length
-      ? turnItems.filter(item => !(item.type === "userMessage" && item.pendingSteering === true))
-      : turnItems;
+    const timelineItems = pendingSteerings.length ? turnItems.filter(item => !(item.type === "userMessage" && item.pendingSteering === true)) : turnItems;
     const finalIndex = finalMessageIndex(turn, {
       ignoreItem: isDuplicateAgyErrorMessage,
       running: turnRunning,
@@ -698,8 +645,7 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
           (item.type === "reasoning" &&
             item === timelineItems.at(-1) &&
             !["completed", "failed", "interrupted", "cancelled", "canceled"].includes(item.status)));
-      const editing =
-        allowEdit && item.type === "userMessage" && editingMessage?.threadId === activeThreadId && editingMessage.messageId === item.id;
+      const editing = allowEdit && item.type === "userMessage" && editingMessage?.threadId === activeThreadId && editingMessage.messageId === item.id;
       const skillKey = userMessageHasSkills(item, activeThreadId, currentBackend)
         ? JSON.stringify([skillRenderVersion, (item.content || []).filter(part => part.type === "skill")])
         : "";
@@ -754,8 +700,7 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
       } else if (item.type === "userMessage" || item.type === "agentMessage") {
         const threadId = activeThreadId;
         const paneReadOnly = Boolean(pane.isReadOnly());
-        const isSideThread =
-          pane.mode === "side" || relatedViewKind === "side" || activeThread?.viewKind === "side" || activeThread?.serviceSide === true;
+        const isSideThread = pane.mode === "side" || relatedViewKind === "side" || activeThread?.viewKind === "side" || activeThread?.serviceSide === true;
         const isSubagent = pane.mode === "subagent" || relatedViewKind === "subagent" || activeThread?.viewKind === "subagent";
         const sessionAvailable = activeThread?.id === activeThreadId;
         const compacting = Boolean(isCompactionLocked());
@@ -764,16 +709,11 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
         const editingMsgActive = Boolean(editingMessage);
         const editingQueuedActive = Boolean(editingQueuedMessage);
         const sentMessageEditAllowed = Boolean(threadSentMessageEditAllowed(threadId));
-        const rawThreadCaps =
-          activeThread?.capabilities && typeof activeThread.capabilities === "object" ? activeThread.capabilities : null;
+        const rawThreadCaps = activeThread?.capabilities && typeof activeThread.capabilities === "object" ? activeThread.capabilities : null;
         const threadCapabilities = rawThreadCaps
           ? {
               ...rawThreadCaps,
-              ...(typeof rawThreadCaps.fork === "boolean"
-                ? {}
-                : typeof rawThreadCaps.forkThread === "boolean"
-                  ? { fork: rawThreadCaps.forkThread }
-                  : {}),
+              ...(typeof rawThreadCaps.fork === "boolean" ? {} : typeof rawThreadCaps.forkThread === "boolean" ? { fork: rawThreadCaps.forkThread } : {}),
             }
           : null;
         // Antigravity ACP 1.5.28+ 声明 `forkHistory: true` 开放任意已结束历史回复的 ⋯ → 分支到新聊天；
@@ -824,11 +764,7 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
             forkHistorySupported: Boolean(forkHistoryAllowed),
             isLastVisibleTurn,
             forkSupported: Boolean(
-              allowFork &&
-                threadForkAllowed(threadId) &&
-                !inActivity &&
-                ["completed", "failed", "interrupted"].includes(turn.status) &&
-                turnForkEligible,
+              allowFork && threadForkAllowed(threadId) && !inActivity && ["completed", "failed", "interrupted"].includes(turn.status) && turnForkEligible,
             ),
             forkDisabled,
           },
@@ -880,22 +816,13 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
         if (transcriptEventTypes.has(candidate.type) || candidate.remoteHistoryContext) return false;
         if (isDuplicateAgyErrorMessage(candidate)) return false;
         if (isSubagentItem(candidate) && ["wait", "wait_agent"].includes(subagentTool(candidate))) return false;
-        if (
-          candidate.type === "reasoning" &&
-          !reasoningPreviewText(candidate) &&
-          !(turnRunning && candidateIndex === timelineItems.length - 1)
-        )
-          return false;
-        if (
-          ["agentMessage", "plan"].includes(candidate.type) &&
-          !stripGoalSentinelForDisplay(textContent(candidate), { streaming: turnRunning }).trim()
-        )
+        if (candidate.type === "reasoning" && !reasoningPreviewText(candidate) && !(turnRunning && candidateIndex === timelineItems.length - 1)) return false;
+        if (["agentMessage", "plan"].includes(candidate.type) && !stripGoalSentinelForDisplay(textContent(candidate), { streaming: turnRunning }).trim())
           return false;
         return true;
       };
       const goalAfterTurn =
-        item.type === "goalCompleted" &&
-        !timelineItems.slice(index + 1).some((candidate, offset) => isVisibleNonEventItem(candidate, index + 1 + offset));
+        item.type === "goalCompleted" && !timelineItems.slice(index + 1).some((candidate, offset) => isVisibleNonEventItem(candidate, index + 1 + offset));
       if (
         ((timelineFinalIndex >= 0 || item.backend === "claude") && compactionAfterTurn(item, timelineItems, index)) ||
         goalAfterTurn ||
@@ -911,11 +838,7 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
       }
       if (isSubagentItem(item) && ["wait", "wait_agent"].includes(subagentTool(item))) continue;
       if (item.type === "reasoning" && !reasoningPreviewText(item) && !(turnRunning && item === timelineItems.at(-1))) continue;
-      if (
-        ["agentMessage", "plan"].includes(item.type) &&
-        !stripGoalSentinelForDisplay(textContent(item), { streaming: turnRunning }).trim()
-      )
-        continue;
+      if (["agentMessage", "plan"].includes(item.type) && !stripGoalSentinelForDisplay(textContent(item), { streaming: turnRunning }).trim()) continue;
       // 已回答的 Claude 与 Antigravity 提问是用户发出的回复，与用户消息一样在原位置单独显示，不并入折叠的工作分组。
       if (item.type === "userMessage" || transcriptEventTypes.has(item.type) || claudeQuestionReplies(item)) {
         flushActivity();
@@ -956,9 +879,7 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
       ...(pane ? { nativeDialog: pane.nativeDialog ?? null } : {}),
     }).live;
     const header = live ? activities[0] : activities.at(-1);
-    const upperActivityCtx = pendingSteerings.length
-      ? { ...(activityCtx || {}), thread: activeThread, deferWorkingBelow: true }
-      : activityCtx;
+    const upperActivityCtx = pendingSteerings.length ? { ...(activityCtx || {}), thread: activeThread, deferWorkingBelow: true } : activityCtx;
     for (const part of content) {
       if (part.item) {
         items.push(renderMessage(part.item));
@@ -989,8 +910,7 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
     // 三实例终态错误统一采用无边框扁平提示；已被后续原位重试接替或折叠的失败轮次不再展示旧错误。
     if (turn.error && !suppressedErrorTurnIds.has(turn.id)) {
       const existingNotice = group.querySelector?.(":scope > .turn-error-notice") || null;
-      const canRetry =
-        typeof pane.canRetryFailedTurn === "function" ? pane.canRetryFailedTurn(turn, lastRealTurn, currentBackend) === true : false;
+      const canRetry = typeof pane.canRetryFailedTurn === "function" ? pane.canRetryFailedTurn(turn, lastRealTurn, currentBackend) === true : false;
       const retrying = canRetry && pane.isRetryingTurn?.(turn.id) === true;
       const sig = turnErrorSignature(turn.error, { nativeTexts: nativeErrorTexts, canRetry, retrying });
       if (existingNotice && sig && existingNotice.dataset?.errorSignature === sig) {
@@ -1014,9 +934,7 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
         element(
           "small",
           "turn-end muted",
-          turn._nativeWithdrawn === true
-            ? "已撤回：Claude 在开始回复前停止，原文已放回原版终端输入框，不会进入对话"
-            : "本轮已结束，未生成回复",
+          turn._nativeWithdrawn === true ? "已撤回：Claude 在开始回复前停止，原文已放回原版终端输入框，不会进入对话" : "本轮已结束，未生成回复",
         ),
       );
     if (turn.status === "interrupted" && !turnRunning && (!turn._claudeAutoTurn || items.length || turn.nativeInterruption)) {
@@ -1072,8 +990,7 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
     // 避免流式生长或行内编辑轮次触发 content-visibility 固有高度抖动。
     const isTerminalStatus = TERMINAL_TURN_STATUSES.has(turn.status) && turn._nativeDone !== false;
     const isEditingTurn =
-      turnHasEditingNode ||
-      (allowEdit && activeThreadId && editingMessage?.threadId === activeThreadId && editingMessage?.turnId === turn.id);
+      turnHasEditingNode || (allowEdit && activeThreadId && editingMessage?.threadId === activeThreadId && editingMessage?.turnId === turn.id);
     const isActiveOrStreamingTurn =
       turnRunning ||
       awaitingClaude ||
@@ -1098,11 +1015,7 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
       if (segment.type === "spacer") {
         if (segment.heightPx > 0) {
           const spacerKey =
-            segment.startIdx === 0
-              ? "top"
-              : segment.endIdx === renderableTurns.length - 1
-                ? "bottom"
-                : `mid:${segment.startIdx}:${segment.endIdx}`;
+            segment.startIdx === 0 ? "top" : segment.endIdx === renderableTurns.length - 1 ? "bottom" : `mid:${segment.startIdx}:${segment.endIdx}`;
           usedSpacerKeys?.add(spacerKey);
           children.push(obtainWindowSpacerNode(spacerCache, spacerKey, segment, renderableTurns.length));
         }
@@ -1127,8 +1040,7 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
   // 底部始终渲染复用 .history-load 视觉的“回到最新消息”按钮，从结构上杜绝无出口 DETACHED 死锁。
   if (inDetachedWindow && renderableTurns.length > 0) {
     const loadNewer =
-      root.querySelector(":scope > .history-load[data-history-page='newer']") ||
-      historyLoadButton("回到最新消息", () => void pane.returnToLiveTail?.());
+      root.querySelector(":scope > .history-load[data-history-page='newer']") || historyLoadButton("回到最新消息", () => void pane.returnToLiveTail?.());
     loadNewer.classList?.add?.("history-load-newer");
     loadNewer.dataset.turnId = "";
     loadNewer.dataset.historyPage = "newer";
@@ -1182,11 +1094,7 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
   }
   if (!sorted.length && !inlineError) {
     if (!allowCreating) {
-      children.push(
-        !activeHistoryInitialized || activeHistoryError
-          ? pane.renderPlaceholder()
-          : element("div", "empty-conversation", "此会话暂无消息。"),
-      );
+      children.push(!activeHistoryInitialized || activeHistoryError ? pane.renderPlaceholder() : element("div", "empty-conversation", "此会话暂无消息。"));
     } else {
       children.push(
         activeCreating
@@ -1328,12 +1236,7 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
     // 非贴底锚点回拉 scrollTop 后，同步对齐新视口位置周围的虚拟窗口切片，避免被 Pin 锚点四周残留空白 spacer。
     pane.scheduleWindowSyncOnScroll?.();
   }
-  observeSendTimingMessages(
-    activeThreadId,
-    root,
-    activeRenderedItems,
-    (globalThis.performance?.now?.() ?? Date.now()) - timingRenderStarted,
-  );
+  observeSendTimingMessages(activeThreadId, root, activeRenderedItems, (globalThis.performance?.now?.() ?? Date.now()) - timingRenderStarted);
 }
 function restoreTranscriptViewport(mainPane, { followMessages, scrollTop, anchor }) {
   if (mainPane?.restoreViewportScroll) {
@@ -1348,8 +1251,7 @@ function restoreTranscriptViewport(mainPane, { followMessages, scrollTop, anchor
   root.scrollTop = followMessages ? root.scrollHeight : scrollTop || 0;
   const activeRendered = mainPane?.state?.renderedItems || readMainSessionState().renderedItems;
   const anchorNode = anchor && activeRendered.get(anchor.key)?.node;
-  if (!followMessages && anchorNode?.isConnected)
-    root.scrollTop += anchorNode.getBoundingClientRect().top - root.getBoundingClientRect().top - anchor.offset;
+  if (!followMessages && anchorNode?.isConnected) root.scrollTop += anchorNode.getBoundingClientRect().top - root.getBoundingClientRect().top - anchor.offset;
   if (typeof messagesWidthAnchor !== "undefined") messagesWidthAnchor?.noteProgrammaticScroll?.(root, beforeTop);
   mainPane?.setHistoryScrollTop?.(root.scrollTop);
   restoreTrackedScrollersIn(root, ".tool-output, .turn-plan");

@@ -123,9 +123,7 @@ const { stripGoalSentinelForDisplay, stabilizeStreamingMarkdown } = await import
 const { finalMessageIndex } = await import("../assets/harness/features/messages/activity-state.js");
 const { renderTranscriptEvent, renderTranscriptEventLine } = await import("../assets/harness/features/messages/item-presentation.js");
 const { messageCopyText } = await import("../assets/harness/features/messages/user-content.js");
-const { mergeItemProjection, storedTranscriptEventTypes, transcriptEventTypes } = await import(
-  "../assets/harness/features/conversation/transcript-events.js"
-);
+const { mergeItemProjection, storedTranscriptEventTypes, transcriptEventTypes } = await import("../assets/harness/features/conversation/transcript-events.js");
 const { isFingerprintItemCompleted } = await import("../assets/harness/features/conversation/live-store.js");
 const { sessionHasUnfinishedGoal } = await import("../assets/harness/features/composer/composer-rules.js");
 const {
@@ -385,11 +383,7 @@ test("style.css 全局为全部 .transcript-event 应用双侧渐变淡出横线
           { turnId: "t1", item: { id: "ev-goal", type: "goalCompleted" } },
         ],
       });
-      assert.equal(
-        store.transcriptEvents.has("t1:ev-custom"),
-        true,
-        "live-store 应实际读取 history-state.js 的 storedTranscriptEventTypes",
-      );
+      assert.equal(store.transcriptEvents.has("t1:ev-custom"), true, "live-store 应实际读取 history-state.js 的 storedTranscriptEventTypes");
       assert.equal(store.transcriptEvents.has("t1:ev-goal"), false);
     },
   );

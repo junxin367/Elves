@@ -677,10 +677,7 @@ async function startParityMockServer() {
               .filter(t => t.viewKind === "subagent" && t.parentThreadId === body.threadId && t.status?.type === "active")
               .map(t => ({ id: t.id, name: t.agentName || t.title, title: t.title, parentThreadId: t.parentThreadId, status: t.status }));
       const completedSubagents = [...state.threads.values()]
-        .filter(
-          t =>
-            t.viewKind === "subagent" && t.parentThreadId === body.threadId && t.id !== CLAUDE_SUBAGENT_ID && t.status?.type !== "active",
-        )
+        .filter(t => t.viewKind === "subagent" && t.parentThreadId === body.threadId && t.id !== CLAUDE_SUBAGENT_ID && t.status?.type !== "active")
         .map(t => ({ id: t.id, name: t.agentName || t.title, title: t.title, parentThreadId: t.parentThreadId, status: t.status }));
       const sideThreads =
         body.threadId === PARENT_ID
@@ -987,12 +984,7 @@ async function startParityMockServer() {
       return;
     }
     const accept = crypto.createHash("sha1").update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest("base64");
-    socket.write(
-      "HTTP/1.1 101 Switching Protocols\r\n" +
-        "Upgrade: websocket\r\n" +
-        "Connection: Upgrade\r\n" +
-        `Sec-WebSocket-Accept: ${accept}\r\n\r\n`,
-    );
+    socket.write("HTTP/1.1 101 Switching Protocols\r\n" + "Upgrade: websocket\r\n" + "Connection: Upgrade\r\n" + `Sec-WebSocket-Accept: ${accept}\r\n\r\n`);
     wsClients.add(socket);
     const decode = createWsFrameDecoder(async msg => {
       if (msg?.type === "rpc" && typeof msg.id === "string" && typeof msg.action === "string") {
@@ -1315,9 +1307,7 @@ test("主/侧对等矩阵（真实 index.html + PC/手机双宽度）：全量�
           });
           mock.pushEvent({ method: "turn/completed", params: { threadId: claudeTid, turn: { id: "cl-turn-2", status: "completed" } } });
 
-          await h.waitFor(
-            `(document.querySelector(${JSON.stringify(rootSel)})?.querySelector(".messages")?.textContent || "").includes("二轮跟进回复")`,
-          );
+          await h.waitFor(`(document.querySelector(${JSON.stringify(rootSel)})?.querySelector(".messages")?.textContent || "").includes("二轮跟进回复")`);
           await new Promise(resolve => setTimeout(resolve, 120));
           // Claude 会话级 sessionPlan 必须随最新轮次（cl-turn-2）迁移渲染在最后一个 .turn 内；
           // 若单源状态同步把 sessionPlan 回滚为 null，末轮将丢失 .turn-plan。
@@ -1402,9 +1392,7 @@ test("主/侧对等矩阵（真实 index.html + PC/手机双宽度）：全量�
             params: { threadId: CODEX_PARITY_ID, turn: { id: "p02-turn", status: "completed" } },
           });
 
-          await h.waitFor(
-            `(document.querySelector(${JSON.stringify(rootSel)})?.querySelector(".messages")?.textContent || "").includes("崩溃免疫流式正文")`,
-          );
+          await h.waitFor(`(document.querySelector(${JSON.stringify(rootSel)})?.querySelector(".messages")?.textContent || "").includes("崩溃免疫流式正文")`);
           assert.equal(cdp.exceptions.length, 0, `[${target.label}] 缺失 threadId 事件不得抛出 TypeError：${cdp.exceptions.join(" | ")}`);
         }
       });
@@ -1448,9 +1436,7 @@ test("主/侧对等矩阵（真实 index.html + PC/手机双宽度）：全量�
             params: { threadId: CODEX_PARITY_ID, turnId: "p03-turn", itemId: "p03-a1", delta: "单源片段B" },
           });
 
-          await h.waitFor(
-            `(document.querySelector(${JSON.stringify(rootSel)})?.querySelector(".messages")?.textContent || "").includes("单源片段B")`,
-          );
+          await h.waitFor(`(document.querySelector(${JSON.stringify(rootSel)})?.querySelector(".messages")?.textContent || "").includes("单源片段B")`);
           await new Promise(resolve => setTimeout(resolve, 120));
           const text = await cdp.eval(`document.querySelector(${JSON.stringify(rootSel)})?.querySelector(".messages")?.textContent || ""`);
           assert.equal((text.match(/单源片段A_/g) || []).length, 1, `[${target.label}] 增量片段A必须精确出现 1 次，实得：${text}`);
@@ -1465,9 +1451,7 @@ test("主/侧对等矩阵（真实 index.html + PC/手机双宽度）：全量�
         // 把主面板也切到同一线程 CODEX_PARITY_ID（此时 liveStore 与主面板同看该线程）
         await cdp.eval(`window.location.hash = ${JSON.stringify(`thread=${CODEX_PARITY_ID}`)};`);
         const mainSel = `main.conversation[data-pane-mode="main"][data-thread-id=${JSON.stringify(CODEX_PARITY_ID)}]`;
-        await h.waitFor(
-          `(document.querySelector(${JSON.stringify(mainSel)})?.querySelector(".messages")?.textContent || "").includes("保留基底消息")`,
-        );
+        await h.waitFor(`(document.querySelector(${JSON.stringify(mainSel)})?.querySelector(".messages")?.textContent || "").includes("保留基底消息")`);
 
         mock.state.threads.get(CODEX_PARITY_ID).turns.push({
           id: "p03-both",
@@ -1490,9 +1474,7 @@ test("主/侧对等矩阵（真实 index.html + PC/手机双宽度）：全量�
           method: "item/agentMessage/delta",
           params: { threadId: CODEX_PARITY_ID, turnId: "p03-both", itemId: "p03-ba1", delta: "同屏唯一增量X" },
         });
-        await h.waitFor(
-          `(document.querySelector(${JSON.stringify(mainSel)})?.querySelector(".messages")?.textContent || "").includes("同屏唯一增量X")`,
-        );
+        await h.waitFor(`(document.querySelector(${JSON.stringify(mainSel)})?.querySelector(".messages")?.textContent || "").includes("同屏唯一增量X")`);
 
         // 返回父会话使右侧侧边标签恢复可见，核对主曾看与侧恢复看均只有 1 份增量，且主面板与 liveStore 绝不共享 turn/items 引用
         const aliasing = await cdp.eval(`(async () => {
@@ -1530,9 +1512,7 @@ test("主/侧对等矩阵（真实 index.html + PC/手机双宽度）：全量�
           `document.getElementById("related-session-back")?.hidden === false && getComputedStyle(document.querySelector("main.conversation")).transform === "none"`,
         );
         await cdp.clickSelector("#related-session-back");
-        await h.waitFor(
-          `(document.querySelector(${JSON.stringify(sideSel)})?.querySelector(".messages")?.textContent || "").includes("同屏唯一增量X")`,
-        );
+        await h.waitFor(`(document.querySelector(${JSON.stringify(sideSel)})?.querySelector(".messages")?.textContent || "").includes("同屏唯一增量X")`);
         const sideCount = await cdp.eval(
           `((document.querySelector(${JSON.stringify(sideSel)})?.querySelector(".messages")?.textContent || "").match(/同屏唯一增量X/g) || []).length`,
         );
@@ -1563,13 +1543,9 @@ test("主/侧对等矩阵（真实 index.html + PC/手机双宽度）：全量�
             method: "item/agentMessage/delta",
             params: { threadId: REQUEST_PARITY_ID, turnId: "req-turn-1", itemId: "req-a1", delta: "·热同步" },
           });
-          await h.waitFor(
-            `(document.querySelector(${JSON.stringify(rootSel)})?.querySelector(".messages")?.textContent || "").includes("·热同步")`,
-          );
+          await h.waitFor(`(document.querySelector(${JSON.stringify(rootSel)})?.querySelector(".messages")?.textContent || "").includes("·热同步")`);
 
-          const approvalText = await cdp.eval(
-            `document.querySelector(${JSON.stringify(rootSel)})?.querySelector(".approval-area")?.textContent || ""`,
-          );
+          const approvalText = await cdp.eval(`document.querySelector(${JSON.stringify(rootSel)})?.querySelector(".approval-area")?.textContent || ""`);
           assert.ok(approvalText.includes("echo keep-p0"), `[${target.label}] 未解决审批 echo keep-p0 必须展示，实得：${approvalText}`);
           assert.ok(!approvalText.includes("echo done-p0"), `[${target.label}] 已解决审批 echo done-p0 不得复活，实得：${approvalText}`);
           assert.equal(cdp.exceptions.length, 0, `[${target.label}] requests===null 时不得抛 TypeError：${cdp.exceptions.join(" | ")}`);
@@ -1580,16 +1556,14 @@ test("主/侧对等矩阵（真实 index.html + PC/手机双宽度）：全量�
     // [Suite 5] 生命周期、历史分页、队列版本、回退、隔离与未读对等（R1-BUG2/4/5/6, R2-BUG07/09/10）
     // =========================================================================
     if (shouldRun("Suite5"))
-      await t.test(
-        "[Suite 5][R1-BUG2/4/5/6][R2-BUG07/09/10] 生命周期、过期分页、队列防覆写、回退、第三方隔离与未读（主/侧 × PC/手机）",
-        async () => {
-          for (const target of MATRIX_TARGETS) {
-            mock.resetThreads();
-            await h.bootPage(target);
+      await t.test("[Suite 5][R1-BUG2/4/5/6][R2-BUG07/09/10] 生命周期、过期分页、队列防覆写、回退、第三方隔离与未读（主/侧 × PC/手机）", async () => {
+        for (const target of MATRIX_TARGETS) {
+          mock.resetThreads();
+          await h.bootPage(target);
 
-            // 5.1 [R1-BUG2] 已过期临时侧边：显示过期横幅、只读、仍允许加载更早分页历史（自动触顶或手动点击），并在最后一页隐藏分页按钮，且忽略后续 WS 实时增量
-            const expSel = await h.openThreadInTarget(target, EXPIRED_PARITY_ID, "过期前保留末轮消息");
-            const expCheck = await cdp.eval(`(() => {
+          // 5.1 [R1-BUG2] 已过期临时侧边：显示过期横幅、只读、仍允许加载更早分页历史（自动触顶或手动点击），并在最后一页隐藏分页按钮，且忽略后续 WS 实时增量
+          const expSel = await h.openThreadInTarget(target, EXPIRED_PARITY_ID, "过期前保留末轮消息");
+          const expCheck = await cdp.eval(`(() => {
           const root = document.querySelector(${JSON.stringify(expSel)});
           const banner = root?.querySelector(".side-thread-expired-banner");
           const loadBtn = root?.querySelector(".history-load");
@@ -1597,510 +1571,461 @@ test("主/侧对等矩阵（真实 index.html + PC/手机双宽度）：全量�
           if (loadBtn && !text.includes("更早分页旧消息")) loadBtn.click();
           return { bannerVisible: banner && !banner.hidden, hasLoadBtn: !!loadBtn, olderAlreadyLoaded: text.includes("更早分页旧消息") };
         })()`);
-            assert.equal(expCheck.bannerVisible, true, `[${target.label}][R1-BUG2] 过期临时侧边必须展示过期横幅`);
-            assert.ok(
-              expCheck.hasLoadBtn || expCheck.olderAlreadyLoaded,
-              `[${target.label}][R1-BUG2] 过期临时侧边必须支持读取更早分页历史`,
-            );
-            await h.waitFor(
-              `(document.querySelector(${JSON.stringify(expSel)})?.querySelector(".messages")?.textContent || "").includes("更早分页旧消息")`,
-            );
-            // [R1-BUG4] 加载完最后一页（nextCursor: null）后更早加载按钮必须消失
-            await h.waitFor(`!document.querySelector(${JSON.stringify(`${expSel} .history-load`)})`);
-            // 推送实时增量给已过期线程：绝不得写入正文
-            mock.pushEvent({
-              method: "turn/started",
-              params: { threadId: EXPIRED_PARITY_ID, turn: { id: "exp-live", status: "inProgress", items: [] } },
-            });
-            mock.pushEvent({
-              method: "item/agentMessage/delta",
-              params: { threadId: EXPIRED_PARITY_ID, turnId: "exp-live", itemId: "exp-la", delta: "不应复活内容" },
-            });
-            await new Promise(resolve => setTimeout(resolve, 100));
-            const expTextAfterLive = await cdp.eval(
-              `document.querySelector(${JSON.stringify(expSel)})?.querySelector(".messages")?.textContent || ""`,
-            );
-            assert.ok(!expTextAfterLive.includes("不应复活内容"), `[${target.label}][R1-BUG2] 过期线程不得接收实时流复活`);
+          assert.equal(expCheck.bannerVisible, true, `[${target.label}][R1-BUG2] 过期临时侧边必须展示过期横幅`);
+          assert.ok(expCheck.hasLoadBtn || expCheck.olderAlreadyLoaded, `[${target.label}][R1-BUG2] 过期临时侧边必须支持读取更早分页历史`);
+          await h.waitFor(`(document.querySelector(${JSON.stringify(expSel)})?.querySelector(".messages")?.textContent || "").includes("更早分页旧消息")`);
+          // [R1-BUG4] 加载完最后一页（nextCursor: null）后更早加载按钮必须消失
+          await h.waitFor(`!document.querySelector(${JSON.stringify(`${expSel} .history-load`)})`);
+          // 推送实时增量给已过期线程：绝不得写入正文
+          mock.pushEvent({
+            method: "turn/started",
+            params: { threadId: EXPIRED_PARITY_ID, turn: { id: "exp-live", status: "inProgress", items: [] } },
+          });
+          mock.pushEvent({
+            method: "item/agentMessage/delta",
+            params: { threadId: EXPIRED_PARITY_ID, turnId: "exp-live", itemId: "exp-la", delta: "不应复活内容" },
+          });
+          await new Promise(resolve => setTimeout(resolve, 100));
+          const expTextAfterLive = await cdp.eval(`document.querySelector(${JSON.stringify(expSel)})?.querySelector(".messages")?.textContent || ""`);
+          assert.ok(!expTextAfterLive.includes("不应复活内容"), `[${target.label}][R1-BUG2] 过期线程不得接收实时流复活`);
 
-            // 5.2 打开普通对等线程，集中验证 R1-BUG5 / R1-BUG6 / R2-BUG07 / R2-BUG09 / R2-BUG10
-            const codexEntry = mock.state.threads.get(CODEX_PARITY_ID);
-            codexEntry.turns.push({
-              id: "c-turn-revert",
-              status: "completed",
-              items: [{ id: "c-rev-1", type: "agentMessage", status: "completed", text: "待回退消息" }],
-            });
-            codexEntry.transcriptEvents = [
-              { turnId: "c-turn-1", item: { id: "te-1", type: "contextCompaction", status: "completed", completed: true } },
-            ];
-            const rootSel = await h.openThreadInTarget(target, CODEX_PARITY_ID, "待回退消息");
+          // 5.2 打开普通对等线程，集中验证 R1-BUG5 / R1-BUG6 / R2-BUG07 / R2-BUG09 / R2-BUG10
+          const codexEntry = mock.state.threads.get(CODEX_PARITY_ID);
+          codexEntry.turns.push({
+            id: "c-turn-revert",
+            status: "completed",
+            items: [{ id: "c-rev-1", type: "agentMessage", status: "completed", text: "待回退消息" }],
+          });
+          codexEntry.transcriptEvents = [{ turnId: "c-turn-1", item: { id: "te-1", type: "contextCompaction", status: "completed", completed: true } }];
+          const rootSel = await h.openThreadInTarget(target, CODEX_PARITY_ID, "待回退消息");
 
-            // [R2-BUG09] 推送无关第三线程事件：不得串入当前面板 DOM
-            mock.pushEvent({
-              method: "turn/started",
-              params: { threadId: OTHER_THREAD_ID, turn: { id: "other-t2", status: "inProgress", items: [] } },
-            });
-            mock.pushEvent({
-              method: "item/started",
-              params: {
-                threadId: OTHER_THREAD_ID,
-                turnId: "other-t2",
-                item: { id: "other-a2", type: "agentMessage", status: "inProgress", text: "" },
-              },
-            });
-            mock.pushEvent({
-              method: "item/agentMessage/delta",
-              params: { threadId: OTHER_THREAD_ID, turnId: "other-t2", itemId: "other-a2", delta: "第三线程串页毒丸" },
-            });
-            mock.pushEvent({
-              method: "turn/completed",
-              params: { threadId: OTHER_THREAD_ID, turn: { id: "other-t2", status: "completed" } },
-            });
-            await new Promise(resolve => setTimeout(resolve, 80));
-            const afterOther = await cdp.eval(
-              `document.querySelector(${JSON.stringify(rootSel)})?.querySelector(".messages")?.textContent || ""`,
-            );
-            assert.ok(!afterOther.includes("第三线程串页毒丸"), `[${target.label}][R2-BUG09] 无关线程事件不得泄漏到当前面板`);
+          // [R2-BUG09] 推送无关第三线程事件：不得串入当前面板 DOM
+          mock.pushEvent({
+            method: "turn/started",
+            params: { threadId: OTHER_THREAD_ID, turn: { id: "other-t2", status: "inProgress", items: [] } },
+          });
+          mock.pushEvent({
+            method: "item/started",
+            params: {
+              threadId: OTHER_THREAD_ID,
+              turnId: "other-t2",
+              item: { id: "other-a2", type: "agentMessage", status: "inProgress", text: "" },
+            },
+          });
+          mock.pushEvent({
+            method: "item/agentMessage/delta",
+            params: { threadId: OTHER_THREAD_ID, turnId: "other-t2", itemId: "other-a2", delta: "第三线程串页毒丸" },
+          });
+          mock.pushEvent({
+            method: "turn/completed",
+            params: { threadId: OTHER_THREAD_ID, turn: { id: "other-t2", status: "completed" } },
+          });
+          await new Promise(resolve => setTimeout(resolve, 80));
+          const afterOther = await cdp.eval(`document.querySelector(${JSON.stringify(rootSel)})?.querySelector(".messages")?.textContent || ""`);
+          assert.ok(!afterOther.includes("第三线程串页毒丸"), `[${target.label}][R2-BUG09] 无关线程事件不得泄漏到当前面板`);
 
-            // [R2-BUG10] 后台第三线程完成后侧栏标 .thread-state.unread；同时前台可见且贴底的当前线程完成轮次后 liveStore 不得误标 unread
-            const otherUnread = await cdp.eval(`(() => {
+          // [R2-BUG10] 后台第三线程完成后侧栏标 .thread-state.unread；同时前台可见且贴底的当前线程完成轮次后 liveStore 不得误标 unread
+          const otherUnread = await cdp.eval(`(() => {
           return Boolean(document.querySelector('#sidebar-content .thread-row[data-thread-id="${OTHER_THREAD_ID}"] .thread-state.unread'));
         })()`);
-            assert.equal(otherUnread, true, `[${target.label}][R2-BUG10] 后台完成轮次必须在侧栏渲染 .thread-state.unread`);
-            mock.pushEvent({
-              method: "turn/started",
-              params: { threadId: CODEX_PARITY_ID, turn: { id: "c-fg-read", status: "inProgress", items: [] } },
-            });
-            mock.pushEvent({
-              method: "item/completed",
-              params: {
-                threadId: CODEX_PARITY_ID,
-                turnId: "c-fg-read",
-                item: { id: "c-fg-a", type: "agentMessage", status: "completed", text: "前台已读轮次" },
-              },
-            });
-            mock.pushEvent({
-              method: "turn/completed",
-              params: { threadId: CODEX_PARITY_ID, turn: { id: "c-fg-read", status: "completed" } },
-            });
-            await h.waitFor(
-              `(document.querySelector(${JSON.stringify(rootSel)})?.querySelector(".messages")?.textContent || "").includes("前台已读轮次")`,
-            );
-            if (target.mode === "main") {
-              const fgStoreUnread = await cdp.eval(`(async () => {
+          assert.equal(otherUnread, true, `[${target.label}][R2-BUG10] 后台完成轮次必须在侧栏渲染 .thread-state.unread`);
+          mock.pushEvent({
+            method: "turn/started",
+            params: { threadId: CODEX_PARITY_ID, turn: { id: "c-fg-read", status: "inProgress", items: [] } },
+          });
+          mock.pushEvent({
+            method: "item/completed",
+            params: {
+              threadId: CODEX_PARITY_ID,
+              turnId: "c-fg-read",
+              item: { id: "c-fg-a", type: "agentMessage", status: "completed", text: "前台已读轮次" },
+            },
+          });
+          mock.pushEvent({
+            method: "turn/completed",
+            params: { threadId: CODEX_PARITY_ID, turn: { id: "c-fg-read", status: "completed" } },
+          });
+          await h.waitFor(`(document.querySelector(${JSON.stringify(rootSel)})?.querySelector(".messages")?.textContent || "").includes("前台已读轮次")`);
+          if (target.mode === "main") {
+            const fgStoreUnread = await cdp.eval(`(async () => {
             const ls = await import("/features/conversation/live-store.js");
             const cap = await import("/features/session/capabilities.js");
             const st = await import("/core/state.js");
             const store = ls.getLiveThreadStore(cap.privateInputScope(st.session), ${JSON.stringify(CODEX_PARITY_ID)});
             return store?.thread?.priority?.attentionState === "unread" || store?.thread?.hasUnreadTurn === true;
           })()`);
-              assert.equal(fgStoreUnread, false, `[${target.label}][R2-BUG10] 前台可见且贴底的会话完成轮次后不得在 liveStore 误标未读`);
-            }
+            assert.equal(fgStoreUnread, false, `[${target.label}][R2-BUG10] 前台可见且贴底的会话完成轮次后不得在 liveStore 误标未读`);
+          }
 
-            // [R1-BUG5] 较新的 WS thread/queue/changed (rev=5) 不得被过时的 /api/read/thread (rev=1) 覆写回旧队列
-            mock.state.onReadThread = async body => {
-              if (body.threadId !== CODEX_PARITY_ID) return null;
-              const base = { ...codexEntry };
-              delete base.turns;
-              return {
-                status: 200,
-                body: {
-                  thread: {
-                    ...base,
-                    queueEpoch: "ep-q",
-                    queueRevision: 1,
-                    queuedMessages: [{ id: "q-old", prompt: "旧排队消息-rev1" }],
-                  },
+          // [R1-BUG5] 较新的 WS thread/queue/changed (rev=5) 不得被过时的 /api/read/thread (rev=1) 覆写回旧队列
+          mock.state.onReadThread = async body => {
+            if (body.threadId !== CODEX_PARITY_ID) return null;
+            const base = { ...codexEntry };
+            delete base.turns;
+            return {
+              status: 200,
+              body: {
+                thread: {
+                  ...base,
+                  queueEpoch: "ep-q",
+                  queueRevision: 1,
+                  queuedMessages: [{ id: "q-old", prompt: "旧排队消息-rev1" }],
                 },
-              };
-            };
-            mock.pushEvent({
-              method: "thread/queue/changed",
-              params: {
-                threadId: CODEX_PARITY_ID,
-                queueEpoch: "ep-q",
-                queueRevision: 5,
-                queuedMessages: [{ id: "q-new", prompt: "最新排队消息-rev5" }],
               },
-            });
-            await h.waitFor(
-              `(document.querySelector(${JSON.stringify(rootSel)})?.querySelector(".queued-area")?.textContent || "").includes("最新排队消息-rev5")`,
-            );
-            // 触发一次读线程（例如 remote/sidebarChanged）让旧快照返回
-            mock.pushEvent({ method: "remote/sidebarChanged", params: { threadId: CODEX_PARITY_ID, title: "对等核心线程" } });
-            await new Promise(resolve => setTimeout(resolve, 260));
-            const qText = await cdp.eval(
-              `document.querySelector(${JSON.stringify(rootSel)})?.querySelector(".queued-area")?.textContent || ""`,
-            );
-            assert.ok(qText.includes("最新排队消息-rev5"), `[${target.label}][R1-BUG5] 较新队列 rev=5 不得被旧线程快照 rev=1 覆盖`);
-            assert.ok(!qText.includes("旧排队消息-rev1"), `[${target.label}][R1-BUG5] 旧队列内容不得回流`);
-            mock.state.onReadThread = null;
-            // 清空队列以便后续步骤干净
-            mock.pushEvent({
-              method: "thread/queue/changed",
-              params: { threadId: CODEX_PARITY_ID, queueEpoch: "ep-q", queueRevision: 6, queuedMessages: [] },
-            });
+            };
+          };
+          mock.pushEvent({
+            method: "thread/queue/changed",
+            params: {
+              threadId: CODEX_PARITY_ID,
+              queueEpoch: "ep-q",
+              queueRevision: 5,
+              queuedMessages: [{ id: "q-new", prompt: "最新排队消息-rev5" }],
+            },
+          });
+          await h.waitFor(
+            `(document.querySelector(${JSON.stringify(rootSel)})?.querySelector(".queued-area")?.textContent || "").includes("最新排队消息-rev5")`,
+          );
+          // 触发一次读线程（例如 remote/sidebarChanged）让旧快照返回
+          mock.pushEvent({ method: "remote/sidebarChanged", params: { threadId: CODEX_PARITY_ID, title: "对等核心线程" } });
+          await new Promise(resolve => setTimeout(resolve, 260));
+          const qText = await cdp.eval(`document.querySelector(${JSON.stringify(rootSel)})?.querySelector(".queued-area")?.textContent || ""`);
+          assert.ok(qText.includes("最新排队消息-rev5"), `[${target.label}][R1-BUG5] 较新队列 rev=5 不得被旧线程快照 rev=1 覆盖`);
+          assert.ok(!qText.includes("旧排队消息-rev1"), `[${target.label}][R1-BUG5] 旧队列内容不得回流`);
+          mock.state.onReadThread = null;
+          // 清空队列以便后续步骤干净
+          mock.pushEvent({
+            method: "thread/queue/changed",
+            params: { threadId: CODEX_PARITY_ID, queueEpoch: "ep-q", queueRevision: 6, queuedMessages: [] },
+          });
 
-            // [R2-BUG07] + [R1-BUG6] remote/threadReverted 立即清除被回退轮次，且 history 刷新干净替换 transcriptEvents 不重复
-            codexEntry.turns = codexEntry.turns.filter(turn => turn.id !== "c-turn-revert");
-            codexEntry.transcriptEvents = [
-              { turnId: "c-turn-1", item: { id: "te-2", type: "contextCompaction", status: "completed", completed: true } },
-            ];
-            mock.pushEvent({ method: "remote/threadReverted", params: { threadId: CODEX_PARITY_ID } });
-            await h.waitFor(`(() => {
+          // [R2-BUG07] + [R1-BUG6] remote/threadReverted 立即清除被回退轮次，且 history 刷新干净替换 transcriptEvents 不重复
+          codexEntry.turns = codexEntry.turns.filter(turn => turn.id !== "c-turn-revert");
+          codexEntry.transcriptEvents = [{ turnId: "c-turn-1", item: { id: "te-2", type: "contextCompaction", status: "completed", completed: true } }];
+          mock.pushEvent({ method: "remote/threadReverted", params: { threadId: CODEX_PARITY_ID } });
+          await h.waitFor(`(() => {
           const text = document.querySelector(${JSON.stringify(rootSel)})?.querySelector(".messages")?.textContent || "";
           return !text.includes("待回退消息") && text.includes("保留基底消息");
         })()`);
-            const afterRevert = await cdp.eval(
-              `document.querySelector(${JSON.stringify(rootSel)})?.querySelector(".messages")?.textContent || ""`,
-            );
-            assert.ok(!afterRevert.includes("待回退消息"), `[${target.label}][R2-BUG07] 被回退轮次不得残留`);
-            assert.ok(afterRevert.includes("保留基底消息"), `[${target.label}][R2-BUG07] 回退后保留轮次必须继续可见`);
-            assert.equal(cdp.exceptions.length, 0, `[${target.label}] Suite 5 不得有异常：${cdp.exceptions.join(" | ")}`);
-          }
-        },
-      );
+          const afterRevert = await cdp.eval(`document.querySelector(${JSON.stringify(rootSel)})?.querySelector(".messages")?.textContent || ""`);
+          assert.ok(!afterRevert.includes("待回退消息"), `[${target.label}][R2-BUG07] 被回退轮次不得残留`);
+          assert.ok(afterRevert.includes("保留基底消息"), `[${target.label}][R2-BUG07] 回退后保留轮次必须继续可见`);
+          assert.equal(cdp.exceptions.length, 0, `[${target.label}] Suite 5 不得有异常：${cdp.exceptions.join(" | ")}`);
+        }
+      });
 
     // =========================================================================
     // [Suite 6] 发送约束、排队、停止、压缩锁、IME、防连点、/goal 与草稿对等
     // 覆盖 R2-BUG04/06/11, R3-BUG1/2/5/6/7/8/9
     // =========================================================================
     if (shouldRun("Suite6"))
-      await t.test(
-        "[Suite 6][R2-BUG04/06/11][R3-BUG1/2/5/6/7/8/9] 输入区发送/排队/停止/压缩锁/IME/连点/目标/草稿对等（主/侧 × PC/手机）",
-        async () => {
-          for (const target of MATRIX_TARGETS) {
-            mock.resetThreads();
-            await h.bootPage(target);
-            const rootSel = await h.openThreadInTarget(target, CODEX_PARITY_ID, "保留基底消息");
+      await t.test("[Suite 6][R2-BUG04/06/11][R3-BUG1/2/5/6/7/8/9] 输入区发送/排队/停止/压缩锁/IME/连点/目标/草稿对等（主/侧 × PC/手机）", async () => {
+        for (const target of MATRIX_TARGETS) {
+          mock.resetThreads();
+          await h.bootPage(target);
+          const rootSel = await h.openThreadInTarget(target, CODEX_PARITY_ID, "保留基底消息");
 
-            // 6.1 [R2-BUG04] + [R3-BUG6] + [R3-BUG9]:
-            // deliveryState:"accepted" + queuedMessages:[] 判为直发；发送中不提前插正文；连点只发 1 次；
-            // 成功回执后展示 1 次且不进 queued-area；原生 userMessage 到达去重仍为 1 次；草稿清零不复活
-            let sendCalls = 0;
-            let releaseSend = null;
-            let lastSendBody = null;
-            mock.state.onSendAction = async (body, requestId) => {
-              sendCalls += 1;
-              lastSendBody = body;
-              await new Promise(resolve => {
-                releaseSend = resolve;
-              });
-              const turnId = "turn-s6-direct-1";
-              return {
-                status: 200,
-                body: {
-                  requestId,
-                  state: "completed",
-                  result: {
-                    ok: true,
-                    threadId: body.threadId,
-                    turnId,
-                    clientUserMessageId: body.clientUserMessageId,
-                    deliveryState: "accepted",
-                    queuedMessages: [],
-                  },
-                },
-              };
-            };
-
-            await h.setPromptText(rootSel, "对等直发测试消息");
-            await h.waitFor(`document.querySelector(${JSON.stringify(`${rootSel} .send-button`)})?.disabled === false`);
-            // 连续快速点击两次发送按钮（R3-BUG6 并发防重入）
-            await cdp.clickSelector(`${rootSel} .send-button`);
-            await cdp.eval(`document.querySelector(${JSON.stringify(`${rootSel} .send-button`)})?.click()`);
-            await h.waitFor(
-              `(document.querySelector(${JSON.stringify(`${rootSel} .composer-send-status`)})?.textContent || "").includes("发送中")`,
-            );
-            const sendDeadline = Date.now() + 5000;
-            while (sendCalls < 1 && Date.now() < sendDeadline) {
-              await new Promise(resolve => setTimeout(resolve, 20));
-            }
-            await new Promise(resolve => setTimeout(resolve, 60));
-            const whileInFlight = await cdp.eval(`document.querySelector(${JSON.stringify(`${rootSel} .messages`)})?.textContent || ""`);
-            assert.ok(!whileInFlight.includes("对等直发测试消息"), `[${target.label}][AGENTS.md] 发送中未确认前不得提前插入正文`);
-            assert.equal(sendCalls, 1, `[${target.label}][R3-BUG6] 在途期间连点发送按钮只能发起 1 次请求`);
-
-            releaseSend();
-            await h.waitFor(
-              `(document.querySelector(${JSON.stringify(`${rootSel} .messages`)})?.textContent || "").includes("对等直发测试消息")`,
-            );
-            await h.waitFor(
-              `!(document.querySelector(${JSON.stringify(`${rootSel} .composer-send-status`)})?.textContent || "").includes("发送中")`,
-            );
-            const queuedTextAfterDirect = await cdp.eval(
-              `document.querySelector(${JSON.stringify(`${rootSel} .queued-area`)})?.textContent || ""`,
-            );
-            assert.ok(
-              !queuedTextAfterDirect.includes("对等直发测试消息"),
-              `[${target.label}][R2-BUG04] accepted+queuedMessages:[] 必须按直发而非排队处理`,
-            );
-            const promptAfterSubmit = await cdp.eval(`document.querySelector(${JSON.stringify(`${rootSel} .prompt-editor`)})?.value || ""`);
-            assert.equal(promptAfterSubmit, "", `[${target.label}][R3-BUG9] 成功发送后草稿必须清空`);
-
-            // 推送同 clientUserMessageId 的原生 userMessage，断言去重后仅出现 1 次
-            mock.state.threads.get(CODEX_PARITY_ID).turns.push({
-              id: "turn-s6-direct-1",
-              status: "completed",
-              items: [
-                {
-                  id: "native-u-s6-1",
-                  type: "userMessage",
-                  clientUserMessageId: lastSendBody.clientUserMessageId,
-                  content: [{ type: "text", text: "对等直发测试消息" }],
-                },
-              ],
+          // 6.1 [R2-BUG04] + [R3-BUG6] + [R3-BUG9]:
+          // deliveryState:"accepted" + queuedMessages:[] 判为直发；发送中不提前插正文；连点只发 1 次；
+          // 成功回执后展示 1 次且不进 queued-area；原生 userMessage 到达去重仍为 1 次；草稿清零不复活
+          let sendCalls = 0;
+          let releaseSend = null;
+          let lastSendBody = null;
+          mock.state.onSendAction = async (body, requestId) => {
+            sendCalls += 1;
+            lastSendBody = body;
+            await new Promise(resolve => {
+              releaseSend = resolve;
             });
-            mock.pushEvent({
-              method: "turn/started",
-              params: { threadId: CODEX_PARITY_ID, turn: { id: "turn-s6-direct-1", status: "inProgress", items: [] } },
-            });
-            mock.pushEvent({
-              method: "item/completed",
-              params: {
-                threadId: CODEX_PARITY_ID,
-                turnId: "turn-s6-direct-1",
-                item: {
-                  id: "native-u-s6-1",
-                  type: "userMessage",
-                  clientUserMessageId: lastSendBody.clientUserMessageId,
-                  content: [{ type: "text", text: "对等直发测试消息" }],
+            const turnId = "turn-s6-direct-1";
+            return {
+              status: 200,
+              body: {
+                requestId,
+                state: "completed",
+                result: {
+                  ok: true,
+                  threadId: body.threadId,
+                  turnId,
+                  clientUserMessageId: body.clientUserMessageId,
+                  deliveryState: "accepted",
+                  queuedMessages: [],
                 },
               },
-            });
-            mock.pushEvent({
-              method: "turn/completed",
-              params: { threadId: CODEX_PARITY_ID, turn: { id: "turn-s6-direct-1", status: "completed" } },
-            });
-            await new Promise(resolve => setTimeout(resolve, 140));
-            const dupCount = await cdp.eval(
-              `((document.querySelector(${JSON.stringify(`${rootSel} .messages`)})?.textContent || "").match(/对等直发测试消息/g) || []).length`,
-            );
-            assert.equal(dupCount, 1, `[${target.label}][R2-BUG04] 原生消息接替后必须精确显示 1 次`);
+            };
+          };
 
-            // 6.2 [R2-BUG04 finally] + [R2-BUG11]: 明确发送失败（HTTP 400）时清除发送中状态、不插正文并恢复草稿
-            mock.state.onSendAction = async () => ({ status: 400, body: { message: "模拟上游发送失败" } });
-            await h.setPromptText(rootSel, "失败待恢复草稿文本");
-            await h.waitFor(`document.querySelector(${JSON.stringify(`${rootSel} .send-button`)})?.disabled === false`);
-            await cdp.clickSelector(`${rootSel} .send-button`);
-            await h.waitFor(
-              `(document.querySelector(${JSON.stringify(`${rootSel} .prompt-editor`)})?.value || "") === "失败待恢复草稿文本" && !(document.querySelector(${JSON.stringify(`${rootSel} .composer-send-status`)})?.textContent || "").includes("发送中")`,
-            );
-            const textAfterFail = await cdp.eval(`document.querySelector(${JSON.stringify(`${rootSel} .messages`)})?.textContent || ""`);
-            assert.ok(!textAfterFail.includes("失败待恢复草稿文本"), `[${target.label}][R2-BUG04] 发送失败绝不得把消息写入正文`);
+          await h.setPromptText(rootSel, "对等直发测试消息");
+          await h.waitFor(`document.querySelector(${JSON.stringify(`${rootSel} .send-button`)})?.disabled === false`);
+          // 连续快速点击两次发送按钮（R3-BUG6 并发防重入）
+          await cdp.clickSelector(`${rootSel} .send-button`);
+          await cdp.eval(`document.querySelector(${JSON.stringify(`${rootSel} .send-button`)})?.click()`);
+          await h.waitFor(`(document.querySelector(${JSON.stringify(`${rootSel} .composer-send-status`)})?.textContent || "").includes("发送中")`);
+          const sendDeadline = Date.now() + 5000;
+          while (sendCalls < 1 && Date.now() < sendDeadline) {
+            await new Promise(resolve => setTimeout(resolve, 20));
+          }
+          await new Promise(resolve => setTimeout(resolve, 60));
+          const whileInFlight = await cdp.eval(`document.querySelector(${JSON.stringify(`${rootSel} .messages`)})?.textContent || ""`);
+          assert.ok(!whileInFlight.includes("对等直发测试消息"), `[${target.label}][AGENTS.md] 发送中未确认前不得提前插入正文`);
+          assert.equal(sendCalls, 1, `[${target.label}][R3-BUG6] 在途期间连点发送按钮只能发起 1 次请求`);
 
-            // 6.3 [R3-BUG5]: IME compositionstart/compositionend 保留规范文本不损坏撤销栈
-            await h.setPromptText(rootSel, "初始词");
-            await cdp.eval(`(() => {
+          releaseSend();
+          await h.waitFor(`(document.querySelector(${JSON.stringify(`${rootSel} .messages`)})?.textContent || "").includes("对等直发测试消息")`);
+          await h.waitFor(`!(document.querySelector(${JSON.stringify(`${rootSel} .composer-send-status`)})?.textContent || "").includes("发送中")`);
+          const queuedTextAfterDirect = await cdp.eval(`document.querySelector(${JSON.stringify(`${rootSel} .queued-area`)})?.textContent || ""`);
+          assert.ok(!queuedTextAfterDirect.includes("对等直发测试消息"), `[${target.label}][R2-BUG04] accepted+queuedMessages:[] 必须按直发而非排队处理`);
+          const promptAfterSubmit = await cdp.eval(`document.querySelector(${JSON.stringify(`${rootSel} .prompt-editor`)})?.value || ""`);
+          assert.equal(promptAfterSubmit, "", `[${target.label}][R3-BUG9] 成功发送后草稿必须清空`);
+
+          // 推送同 clientUserMessageId 的原生 userMessage，断言去重后仅出现 1 次
+          mock.state.threads.get(CODEX_PARITY_ID).turns.push({
+            id: "turn-s6-direct-1",
+            status: "completed",
+            items: [
+              {
+                id: "native-u-s6-1",
+                type: "userMessage",
+                clientUserMessageId: lastSendBody.clientUserMessageId,
+                content: [{ type: "text", text: "对等直发测试消息" }],
+              },
+            ],
+          });
+          mock.pushEvent({
+            method: "turn/started",
+            params: { threadId: CODEX_PARITY_ID, turn: { id: "turn-s6-direct-1", status: "inProgress", items: [] } },
+          });
+          mock.pushEvent({
+            method: "item/completed",
+            params: {
+              threadId: CODEX_PARITY_ID,
+              turnId: "turn-s6-direct-1",
+              item: {
+                id: "native-u-s6-1",
+                type: "userMessage",
+                clientUserMessageId: lastSendBody.clientUserMessageId,
+                content: [{ type: "text", text: "对等直发测试消息" }],
+              },
+            },
+          });
+          mock.pushEvent({
+            method: "turn/completed",
+            params: { threadId: CODEX_PARITY_ID, turn: { id: "turn-s6-direct-1", status: "completed" } },
+          });
+          await new Promise(resolve => setTimeout(resolve, 140));
+          const dupCount = await cdp.eval(
+            `((document.querySelector(${JSON.stringify(`${rootSel} .messages`)})?.textContent || "").match(/对等直发测试消息/g) || []).length`,
+          );
+          assert.equal(dupCount, 1, `[${target.label}][R2-BUG04] 原生消息接替后必须精确显示 1 次`);
+
+          // 6.2 [R2-BUG04 finally] + [R2-BUG11]: 明确发送失败（HTTP 400）时清除发送中状态、不插正文并恢复草稿
+          mock.state.onSendAction = async () => ({ status: 400, body: { message: "模拟上游发送失败" } });
+          await h.setPromptText(rootSel, "失败待恢复草稿文本");
+          await h.waitFor(`document.querySelector(${JSON.stringify(`${rootSel} .send-button`)})?.disabled === false`);
+          await cdp.clickSelector(`${rootSel} .send-button`);
+          await h.waitFor(
+            `(document.querySelector(${JSON.stringify(`${rootSel} .prompt-editor`)})?.value || "") === "失败待恢复草稿文本" && !(document.querySelector(${JSON.stringify(`${rootSel} .composer-send-status`)})?.textContent || "").includes("发送中")`,
+          );
+          const textAfterFail = await cdp.eval(`document.querySelector(${JSON.stringify(`${rootSel} .messages`)})?.textContent || ""`);
+          assert.ok(!textAfterFail.includes("失败待恢复草稿文本"), `[${target.label}][R2-BUG04] 发送失败绝不得把消息写入正文`);
+
+          // 6.3 [R3-BUG5]: IME compositionstart/compositionend 保留规范文本不损坏撤销栈
+          await h.setPromptText(rootSel, "初始词");
+          await cdp.eval(`(() => {
           const p = document.querySelector(${JSON.stringify(`${rootSel} .prompt-editor`)});
           p.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true, data: "拼音" }));
           p.value = "初始词中文";
           p.dispatchEvent(new Event("input", { bubbles: true }));
           p.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true, data: "中文" }));
         })()`);
-            const afterIme = await cdp.eval(`document.querySelector(${JSON.stringify(`${rootSel} .prompt-editor`)})?.value || ""`);
-            assert.equal(afterIme, "初始词中文", `[${target.label}][R3-BUG5] IME 结束必须完整保留规范文本`);
-            await h.setPromptText(rootSel, "");
+          const afterIme = await cdp.eval(`document.querySelector(${JSON.stringify(`${rootSel} .prompt-editor`)})?.value || ""`);
+          assert.equal(afterIme, "初始词中文", `[${target.label}][R3-BUG5] IME 结束必须完整保留规范文本`);
+          await h.setPromptText(rootSel, "");
 
-            // 6.4 [R2-BUG06] + [R3-BUG1]: 活跃态空输入切换为停止按钮（点击触发 interrupt），有输入发送入队并可即时清空
-            let stopCalls = 0;
-            mock.state.onStopAction = async (_b, reqId) => {
-              stopCalls += 1;
-              return { status: 200, body: { requestId: reqId, state: "completed", result: { ok: true } } };
-            };
-            mock.state.threads.get(CODEX_PARITY_ID).status = { type: "active" };
-            mock.pushEvent({ method: "thread/status/changed", params: { threadId: CODEX_PARITY_ID, status: { type: "active" } } });
-            await h.waitFor(`(() => {
+          // 6.4 [R2-BUG06] + [R3-BUG1]: 活跃态空输入切换为停止按钮（点击触发 interrupt），有输入发送入队并可即时清空
+          let stopCalls = 0;
+          mock.state.onStopAction = async (_b, reqId) => {
+            stopCalls += 1;
+            return { status: 200, body: { requestId: reqId, state: "completed", result: { ok: true } } };
+          };
+          mock.state.threads.get(CODEX_PARITY_ID).status = { type: "active" };
+          mock.pushEvent({ method: "thread/status/changed", params: { threadId: CODEX_PARITY_ID, status: { type: "active" } } });
+          await h.waitFor(`(() => {
           const btn = document.querySelector(${JSON.stringify(`${rootSel} .send-button`)});
           return btn && !btn.disabled && /停止/.test(btn.getAttribute("aria-label") || btn.title || "");
         })()`);
-            await cdp.clickSelector(`${rootSel} .send-button`);
-            await h.waitFor(`true`);
-            await new Promise(resolve => setTimeout(resolve, 120));
-            assert.ok(stopCalls >= 1, `[${target.label}][R3-BUG1] 活跃态空输入点击停止必须触发中断接口`);
+          await cdp.clickSelector(`${rootSel} .send-button`);
+          await h.waitFor(`true`);
+          await new Promise(resolve => setTimeout(resolve, 120));
+          assert.ok(stopCalls >= 1, `[${target.label}][R3-BUG1] 活跃态空输入点击停止必须触发中断接口`);
 
-            // 活跃态入队发送 + queueChanged 即时清空（R2-BUG06）
-            mock.state.onSendAction = async (body, requestId) => {
-              const entry = mock.state.threads.get(body.threadId);
-              const qItems = [{ id: "q-s6-1", prompt: body.prompt }];
-              if (entry) {
-                entry.queueEpoch = "ep-s6";
-                entry.queueRevision = 2;
-                entry.queuedMessages = qItems;
-              }
-              return {
-                status: 200,
-                body: {
-                  requestId,
-                  state: "completed",
-                  result: {
-                    ok: true,
-                    threadId: body.threadId,
-                    deliveryState: "queued",
-                    queueEpoch: "ep-s6",
-                    queueRevision: 2,
-                    queuedMessages: qItems,
-                  },
+          // 活跃态入队发送 + queueChanged 即时清空（R2-BUG06）
+          mock.state.onSendAction = async (body, requestId) => {
+            const entry = mock.state.threads.get(body.threadId);
+            const qItems = [{ id: "q-s6-1", prompt: body.prompt }];
+            if (entry) {
+              entry.queueEpoch = "ep-s6";
+              entry.queueRevision = 2;
+              entry.queuedMessages = qItems;
+            }
+            return {
+              status: 200,
+              body: {
+                requestId,
+                state: "completed",
+                result: {
+                  ok: true,
+                  threadId: body.threadId,
+                  deliveryState: "queued",
+                  queueEpoch: "ep-s6",
+                  queueRevision: 2,
+                  queuedMessages: qItems,
                 },
-              };
+              },
             };
-            await h.setPromptText(rootSel, "活跃入队消息A");
-            await h.waitFor(`(() => {
+          };
+          await h.setPromptText(rootSel, "活跃入队消息A");
+          await h.waitFor(`(() => {
           const btn = document.querySelector(${JSON.stringify(`${rootSel} .send-button`)});
           return btn && !btn.disabled && !/停止/.test(btn.getAttribute("aria-label") || "");
         })()`);
-            await cdp.clickSelector(`${rootSel} .send-button`);
-            await h.waitFor(
-              `(document.querySelector(${JSON.stringify(`${rootSel} .queued-area`)})?.textContent || "").includes("活跃入队消息A")`,
-            );
-            mock.state.threads.get(CODEX_PARITY_ID).queuedMessages = [];
-            mock.state.threads.get(CODEX_PARITY_ID).queueRevision = 3;
-            mock.pushEvent({
-              method: "thread/queue/changed",
-              params: { threadId: CODEX_PARITY_ID, queueEpoch: "ep-s6", queueRevision: 3, queuedMessages: [] },
-            });
-            await h.waitFor(
-              `!(document.querySelector(${JSON.stringify(`${rootSel} .queued-area`)})?.textContent || "").includes("活跃入队消息A")`,
-            );
-            mock.state.onSendAction = null;
+          await cdp.clickSelector(`${rootSel} .send-button`);
+          await h.waitFor(`(document.querySelector(${JSON.stringify(`${rootSel} .queued-area`)})?.textContent || "").includes("活跃入队消息A")`);
+          mock.state.threads.get(CODEX_PARITY_ID).queuedMessages = [];
+          mock.state.threads.get(CODEX_PARITY_ID).queueRevision = 3;
+          mock.pushEvent({
+            method: "thread/queue/changed",
+            params: { threadId: CODEX_PARITY_ID, queueEpoch: "ep-s6", queueRevision: 3, queuedMessages: [] },
+          });
+          await h.waitFor(`!(document.querySelector(${JSON.stringify(`${rootSel} .queued-area`)})?.textContent || "").includes("活跃入队消息A")`);
+          mock.state.onSendAction = null;
 
-            // 6.5 [R3-BUG2]: 压缩锁定且服务不支持 compactionQueueSend 时拦截发送，不得发出 /api/action/send
-            const cmpSel = await h.openThreadInTarget(target, COMPACT_PARITY_ID, "压缩中基底消息");
-            let compactSendCount = 0;
-            mock.state.onSendAction = async (_b, reqId) => {
-              compactSendCount += 1;
-              return { status: 200, body: { requestId: reqId, state: "completed", result: { ok: true } } };
-            };
-            await h.setPromptText(cmpSel, "压缩期间尝试发送");
-            await new Promise(resolve => setTimeout(resolve, 60));
-            await cdp.eval(`(() => {
+          // 6.5 [R3-BUG2]: 压缩锁定且服务不支持 compactionQueueSend 时拦截发送，不得发出 /api/action/send
+          const cmpSel = await h.openThreadInTarget(target, COMPACT_PARITY_ID, "压缩中基底消息");
+          let compactSendCount = 0;
+          mock.state.onSendAction = async (_b, reqId) => {
+            compactSendCount += 1;
+            return { status: 200, body: { requestId: reqId, state: "completed", result: { ok: true } } };
+          };
+          await h.setPromptText(cmpSel, "压缩期间尝试发送");
+          await new Promise(resolve => setTimeout(resolve, 60));
+          await cdp.eval(`(() => {
           const form = document.querySelector(${JSON.stringify(`${cmpSel} form.composer`)});
           form?.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
         })()`);
-            await new Promise(resolve => setTimeout(resolve, 120));
-            assert.equal(compactSendCount, 0, `[${target.label}][R3-BUG2] 压缩锁期间不得放行未经许可的 /api/action/send`);
-            mock.state.onSendAction = null;
+          await new Promise(resolve => setTimeout(resolve, 120));
+          assert.equal(compactSendCount, 0, `[${target.label}][R3-BUG2] 压缩锁期间不得放行未经许可的 /api/action/send`);
+          mock.state.onSendAction = null;
 
-            // 6.6 [R3-BUG7]:
-            // (1) 不支持 goalComposer 的线程按 72dc6824 语义关闭 /goal 前缀解析，输入 "/goal 目标校验" 作为普通正文完整发送、绝不静默剥离 /goal，也不得调用 /api/action/setGoal；
-            // (2) 支持 goalComposer 但存在阻断条件（已有未完成目标）的线程输入 "/goal 目标校验" 提交时必须拦截发送且完整保留输入框内 /goal 前缀，按线程校验 /api/action/send 与 /api/action/setGoal 均零新增请求。
-            const ngSel = await h.openThreadInTarget(target, NOGOAL_PARITY_ID, "禁目标基底消息");
-            const noGoalSentBodies = [];
-            mock.state.onSendAction = async (body, reqId) => {
-              noGoalSentBodies.push(body);
-              return {
-                status: 200,
-                body: {
-                  requestId: reqId,
-                  state: "completed",
-                  result: { ok: true, threadId: body.threadId, deliveryState: "accepted", queuedMessages: [] },
-                },
-              };
+          // 6.6 [R3-BUG7]:
+          // (1) 不支持 goalComposer 的线程按 72dc6824 语义关闭 /goal 前缀解析，输入 "/goal 目标校验" 作为普通正文完整发送、绝不静默剥离 /goal，也不得调用 /api/action/setGoal；
+          // (2) 支持 goalComposer 但存在阻断条件（已有未完成目标）的线程输入 "/goal 目标校验" 提交时必须拦截发送且完整保留输入框内 /goal 前缀，按线程校验 /api/action/send 与 /api/action/setGoal 均零新增请求。
+          const ngSel = await h.openThreadInTarget(target, NOGOAL_PARITY_ID, "禁目标基底消息");
+          const noGoalSentBodies = [];
+          mock.state.onSendAction = async (body, reqId) => {
+            noGoalSentBodies.push(body);
+            return {
+              status: 200,
+              body: {
+                requestId: reqId,
+                state: "completed",
+                result: { ok: true, threadId: body.threadId, deliveryState: "accepted", queuedMessages: [] },
+              },
             };
-            const ngLogStart = mock.apiLog.length;
-            await h.setPromptText(ngSel, "/goal 目标校验");
-            await h.waitFor(`document.querySelector(${JSON.stringify(`${ngSel} .send-button`)})?.disabled === false`);
-            await cdp.eval(`(() => {
+          };
+          const ngLogStart = mock.apiLog.length;
+          await h.setPromptText(ngSel, "/goal 目标校验");
+          await h.waitFor(`document.querySelector(${JSON.stringify(`${ngSel} .send-button`)})?.disabled === false`);
+          await cdp.eval(`(() => {
           const form = document.querySelector(${JSON.stringify(`${ngSel} form.composer`)});
           form?.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
         })()`);
-            const ngDeadline = Date.now() + 4000;
-            while (noGoalSentBodies.length < 1 && Date.now() < ngDeadline) {
-              await new Promise(resolve => setTimeout(resolve, 20));
-            }
-            assert.equal(noGoalSentBodies.length, 1, `[${target.label}][R3-BUG7] 禁目标线程应按普通消息完整发送`);
-            assert.equal(
-              noGoalSentBodies[0]?.prompt,
-              "/goal 目标校验",
-              `[${target.label}][R3-BUG7] 禁目标线程不得静默剥离 /goal 前缀，实得：${noGoalSentBodies[0]?.prompt}`,
-            );
-            const ngSetGoalCalls = mock.apiLog
-              .slice(ngLogStart)
-              .filter(entry => entry.path === "/api/action/setGoal" && entry.body?.threadId === NOGOAL_PARITY_ID);
-            assert.deepEqual(
-              ngSetGoalCalls,
-              [],
-              `[${target.label}][R3-BUG7] 禁目标线程不得调用 /api/action/setGoal，实得：${JSON.stringify(ngSetGoalCalls)}`,
-            );
-            mock.state.onSendAction = null;
+          const ngDeadline = Date.now() + 4000;
+          while (noGoalSentBodies.length < 1 && Date.now() < ngDeadline) {
+            await new Promise(resolve => setTimeout(resolve, 20));
+          }
+          assert.equal(noGoalSentBodies.length, 1, `[${target.label}][R3-BUG7] 禁目标线程应按普通消息完整发送`);
+          assert.equal(
+            noGoalSentBodies[0]?.prompt,
+            "/goal 目标校验",
+            `[${target.label}][R3-BUG7] 禁目标线程不得静默剥离 /goal 前缀，实得：${noGoalSentBodies[0]?.prompt}`,
+          );
+          const ngSetGoalCalls = mock.apiLog
+            .slice(ngLogStart)
+            .filter(entry => entry.path === "/api/action/setGoal" && entry.body?.threadId === NOGOAL_PARITY_ID);
+          assert.deepEqual(ngSetGoalCalls, [], `[${target.label}][R3-BUG7] 禁目标线程不得调用 /api/action/setGoal，实得：${JSON.stringify(ngSetGoalCalls)}`);
+          mock.state.onSendAction = null;
 
-            // 切到支持 goalComposer 的 CODEX_PARITY_ID 并写入进行中目标，校验 /goal 被阻断时不剥离前缀且不发 send/setGoal 请求
-            mock.state.threads.get(CODEX_PARITY_ID).status = { type: "idle" };
-            mock.state.threads.get(CODEX_PARITY_ID).goal = { objective: "进行中目标", status: "active" };
-            const goalBlockedSel = await h.openThreadInTarget(target, CODEX_PARITY_ID, "保留基底消息");
-            mock.pushEvent({
-              method: "thread/goal/updated",
-              params: { threadId: CODEX_PARITY_ID, goal: { objective: "进行中目标", status: "active" } },
-            });
-            await new Promise(resolve => setTimeout(resolve, 80));
-            let blockedGoalSendCalls = 0;
-            mock.state.onSendAction = async (_b, reqId) => {
-              blockedGoalSendCalls += 1;
-              return { status: 200, body: { requestId: reqId, state: "completed", result: { ok: true } } };
-            };
-            const blockedLogStart = mock.apiLog.length;
-            await h.setPromptText(goalBlockedSel, "/goal 目标校验");
-            await new Promise(resolve => setTimeout(resolve, 60));
-            await cdp.eval(`(() => {
+          // 切到支持 goalComposer 的 CODEX_PARITY_ID 并写入进行中目标，校验 /goal 被阻断时不剥离前缀且不发 send/setGoal 请求
+          mock.state.threads.get(CODEX_PARITY_ID).status = { type: "idle" };
+          mock.state.threads.get(CODEX_PARITY_ID).goal = { objective: "进行中目标", status: "active" };
+          const goalBlockedSel = await h.openThreadInTarget(target, CODEX_PARITY_ID, "保留基底消息");
+          mock.pushEvent({
+            method: "thread/goal/updated",
+            params: { threadId: CODEX_PARITY_ID, goal: { objective: "进行中目标", status: "active" } },
+          });
+          await new Promise(resolve => setTimeout(resolve, 80));
+          let blockedGoalSendCalls = 0;
+          mock.state.onSendAction = async (_b, reqId) => {
+            blockedGoalSendCalls += 1;
+            return { status: 200, body: { requestId: reqId, state: "completed", result: { ok: true } } };
+          };
+          const blockedLogStart = mock.apiLog.length;
+          await h.setPromptText(goalBlockedSel, "/goal 目标校验");
+          await new Promise(resolve => setTimeout(resolve, 60));
+          await cdp.eval(`(() => {
           const form = document.querySelector(${JSON.stringify(`${goalBlockedSel} form.composer`)});
           form?.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
         })()`);
-            await new Promise(resolve => setTimeout(resolve, 120));
-            const blockedGoalPrompt = await cdp.eval(
-              `document.querySelector(${JSON.stringify(`${goalBlockedSel} .prompt-editor`)})?.value || ""`,
-            );
-            assert.ok(
-              blockedGoalPrompt.includes("/goal"),
-              `[${target.label}][R3-BUG7] /goal 被阻断时不得静默剥离 /goal 前缀，实得：${blockedGoalPrompt}`,
-            );
-            assert.equal(blockedGoalSendCalls, 0, `[${target.label}][R3-BUG7] /goal 被阻断时不得调用 /api/action/send`);
-            const blockedGoalWriteCalls = mock.apiLog
-              .slice(blockedLogStart)
-              .filter(
-                entry =>
-                  (entry.path === "/api/action/send" || entry.path === "/api/action/setGoal") && entry.body?.threadId === CODEX_PARITY_ID,
-              );
-            assert.deepEqual(
-              blockedGoalWriteCalls,
-              [],
-              `[${target.label}][R3-BUG7] /goal 被阻断时目标线程不得产生 /api/action/send 或 /api/action/setGoal 请求，实得：${JSON.stringify(blockedGoalWriteCalls)}`,
-            );
-            await h.setPromptText(goalBlockedSel, "");
-            delete mock.state.threads.get(CODEX_PARITY_ID).goal;
-            mock.pushEvent({ method: "thread/goal/cleared", params: { threadId: CODEX_PARITY_ID } });
-            await new Promise(resolve => setTimeout(resolve, 60));
-            mock.state.onSendAction = null;
+          await new Promise(resolve => setTimeout(resolve, 120));
+          const blockedGoalPrompt = await cdp.eval(`document.querySelector(${JSON.stringify(`${goalBlockedSel} .prompt-editor`)})?.value || ""`);
+          assert.ok(blockedGoalPrompt.includes("/goal"), `[${target.label}][R3-BUG7] /goal 被阻断时不得静默剥离 /goal 前缀，实得：${blockedGoalPrompt}`);
+          assert.equal(blockedGoalSendCalls, 0, `[${target.label}][R3-BUG7] /goal 被阻断时不得调用 /api/action/send`);
+          const blockedGoalWriteCalls = mock.apiLog
+            .slice(blockedLogStart)
+            .filter(entry => (entry.path === "/api/action/send" || entry.path === "/api/action/setGoal") && entry.body?.threadId === CODEX_PARITY_ID);
+          assert.deepEqual(
+            blockedGoalWriteCalls,
+            [],
+            `[${target.label}][R3-BUG7] /goal 被阻断时目标线程不得产生 /api/action/send 或 /api/action/setGoal 请求，实得：${JSON.stringify(blockedGoalWriteCalls)}`,
+          );
+          await h.setPromptText(goalBlockedSel, "");
+          delete mock.state.threads.get(CODEX_PARITY_ID).goal;
+          mock.pushEvent({ method: "thread/goal/cleared", params: { threadId: CODEX_PARITY_ID } });
+          await new Promise(resolve => setTimeout(resolve, 60));
+          mock.state.onSendAction = null;
 
-            // 6.7 [R3-BUG8]: 发送在途期间切走后请求失败，不得把失败草稿污染到其他线程输入框
-            if (target.mode === "main") {
-              mock.state.threads.get(CODEX_PARITY_ID).status = { type: "idle" };
-              let failRelease = null;
-              let sendEntered = null;
-              const sendStarted = new Promise(resolve => {
-                sendEntered = resolve;
+          // 6.7 [R3-BUG8]: 发送在途期间切走后请求失败，不得把失败草稿污染到其他线程输入框
+          if (target.mode === "main") {
+            mock.state.threads.get(CODEX_PARITY_ID).status = { type: "idle" };
+            let failRelease = null;
+            let sendEntered = null;
+            const sendStarted = new Promise(resolve => {
+              sendEntered = resolve;
+            });
+            mock.state.onSendAction = async () => {
+              sendEntered?.();
+              await new Promise(resolve => {
+                failRelease = resolve;
               });
-              mock.state.onSendAction = async () => {
-                sendEntered?.();
-                await new Promise(resolve => {
-                  failRelease = resolve;
-                });
-                return { status: 400, body: { message: "切走后失败" } };
-              };
-              const sSel = await h.openThreadInTarget(target, CODEX_PARITY_ID, "保留基底消息");
-              await h.setPromptText(sSel, "旧线程失败草稿");
-              await h.waitFor(`(() => {
+              return { status: 400, body: { message: "切走后失败" } };
+            };
+            const sSel = await h.openThreadInTarget(target, CODEX_PARITY_ID, "保留基底消息");
+            await h.setPromptText(sSel, "旧线程失败草稿");
+            await h.waitFor(`(() => {
             const btn = document.querySelector(${JSON.stringify(`${sSel} .send-button`)});
             if (!btn || btn.disabled || /停止/.test(btn.getAttribute("aria-label") || "")) return false;
             const r = btn.getBoundingClientRect();
             const top = r.width > 0 && r.height > 0 ? document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2) : null;
             return !!top && (top === btn || btn.contains(top));
           })()`);
-              const clickInfo67 = await cdp.clickSelector(`${sSel} .send-button`);
-              await Promise.race([
-                sendStarted,
-                new Promise((_, rej) =>
-                  setTimeout(async () => {
-                    const d = await cdp
-                      .eval(`(async () => {
+            const clickInfo67 = await cdp.clickSelector(`${sSel} .send-button`);
+            await Promise.race([
+              sendStarted,
+              new Promise((_, rej) =>
+                setTimeout(async () => {
+                  const d = await cdp
+                    .eval(`(async () => {
                 const reg = await import("/core/pane-registry.js");
                 const ps = await import("/features/conversation/pending-state.js");
                 const st = await import("/core/state.js");
@@ -2128,74 +2053,68 @@ test("主/侧对等矩阵（真实 index.html + PC/手机双宽度）：全量�
                   notices: [...document.querySelectorAll("#notice, .notice, [role='alert']")].map(n => n.textContent.trim()).filter(Boolean),
                 };
               })()`)
-                      .catch(e => String(e));
-                    rej(
-                      new Error(
-                        `发送请求未进入在途 click=${JSON.stringify(clickInfo67)} diag=${JSON.stringify(d)} apiTail=${JSON.stringify(mock.apiLog.slice(-6))}`,
-                      ),
-                    );
-                  }, 2500),
-                ),
-              ]);
-              // 切到父会话并在父会话输入框写入内容
-              const pSel = await h.openThreadInTarget(target, PARENT_ID, "父会话初始正文");
-              await h.setPromptText(pSel, "父会话当前输入");
-              assert.ok(failRelease, `[${target.label}][R3-BUG8] 切走前发送请求必须确已进入在途`);
-              failRelease();
-              await new Promise(resolve => setTimeout(resolve, 180));
-              const pVal = await cdp.eval(`document.querySelector(${JSON.stringify(`${pSel} .prompt-editor`)})?.value || ""`);
-              assert.equal(pVal, "父会话当前输入", `[${target.label}][R3-BUG8] 旧线程失败恢复绝不得污染当前线程输入框`);
-              mock.state.onSendAction = null;
-            }
-
-            assert.equal(cdp.exceptions.length, 0, `[${target.label}] Suite 6 不得有异常：${cdp.exceptions.join(" | ")}`);
+                    .catch(e => String(e));
+                  rej(
+                    new Error(
+                      `发送请求未进入在途 click=${JSON.stringify(clickInfo67)} diag=${JSON.stringify(d)} apiTail=${JSON.stringify(mock.apiLog.slice(-6))}`,
+                    ),
+                  );
+                }, 2500),
+              ),
+            ]);
+            // 切到父会话并在父会话输入框写入内容
+            const pSel = await h.openThreadInTarget(target, PARENT_ID, "父会话初始正文");
+            await h.setPromptText(pSel, "父会话当前输入");
+            assert.ok(failRelease, `[${target.label}][R3-BUG8] 切走前发送请求必须确已进入在途`);
+            failRelease();
+            await new Promise(resolve => setTimeout(resolve, 180));
+            const pVal = await cdp.eval(`document.querySelector(${JSON.stringify(`${pSel} .prompt-editor`)})?.value || ""`);
+            assert.equal(pVal, "父会话当前输入", `[${target.label}][R3-BUG8] 旧线程失败恢复绝不得污染当前线程输入框`);
+            mock.state.onSendAction = null;
           }
-        },
-      );
+
+          assert.equal(cdp.exceptions.length, 0, `[${target.label}] Suite 6 不得有异常：${cdp.exceptions.join(" | ")}`);
+        }
+      });
 
     // =========================================================================
     // [Suite 7] PC 双面板同屏隔离 + 手机登出清理（R1-BUG3, R2-BUG05/08, R3-BUG3/4）
     // =========================================================================
     if (shouldRun("Suite7"))
-      await t.test(
-        "[Suite 7][R1-BUG3][R2-BUG05/08][R3-BUG3/4] 双面板同屏零抢焦点、登出清租约与清双附件、后台中断读与故障隔离（PC + 手机）",
-        async () => {
-          // --- 7A. PC 双面板同屏（1280×860） ---
-          mock.resetThreads();
-          await h.bootPage(MATRIX_TARGETS[0]);
-          const sideSel = await h.openThreadInTarget(MATRIX_TARGETS[1], CODEX_PARITY_ID, "保留基底消息");
-          const mainSel = `main.conversation[data-pane-mode="main"][data-thread-id=${JSON.stringify(PARENT_ID)}]`;
+      await t.test("[Suite 7][R1-BUG3][R2-BUG05/08][R3-BUG3/4] 双面板同屏零抢焦点、登出清租约与清双附件、后台中断读与故障隔离（PC + 手机）", async () => {
+        // --- 7A. PC 双面板同屏（1280×860） ---
+        mock.resetThreads();
+        await h.bootPage(MATRIX_TARGETS[0]);
+        const sideSel = await h.openThreadInTarget(MATRIX_TARGETS[1], CODEX_PARITY_ID, "保留基底消息");
+        const mainSel = `main.conversation[data-pane-mode="main"][data-thread-id=${JSON.stringify(PARENT_ID)}]`;
 
-          // [R3-BUG4 方向 1] 主面板发起异步提示词优化 → 立即聚焦侧边输入框并把光标放到偏移 3 → 主面板异步完成后侧边焦点与选区纹丝不动
-          let releaseMainOpt = null;
-          let mainOptStartedResolve = null;
-          const mainOptStarted = new Promise(resolve => {
-            mainOptStartedResolve = resolve;
+        // [R3-BUG4 方向 1] 主面板发起异步提示词优化 → 立即聚焦侧边输入框并把光标放到偏移 3 → 主面板异步完成后侧边焦点与选区纹丝不动
+        let releaseMainOpt = null;
+        let mainOptStartedResolve = null;
+        const mainOptStarted = new Promise(resolve => {
+          mainOptStartedResolve = resolve;
+        });
+        mock.state.onOptimizeAction = async (body, requestId) => {
+          mainOptStartedResolve();
+          await new Promise(resolve => {
+            releaseMainOpt = resolve;
           });
-          mock.state.onOptimizeAction = async (body, requestId) => {
-            mainOptStartedResolve();
-            await new Promise(resolve => {
-              releaseMainOpt = resolve;
-            });
-            return {
-              status: 200,
-              body: {
-                requestId,
-                state: "completed",
-                result: { ok: true, state: "completed", text: `主面板已优化：${body.input}`, totalTokens: 20 },
-              },
-            };
+          return {
+            status: 200,
+            body: {
+              requestId,
+              state: "completed",
+              result: { ok: true, state: "completed", text: `主面板已优化：${body.input}`, totalTokens: 20 },
+            },
           };
-          await h.setPromptText(mainSel, "主待优化");
-          await h.waitFor(`document.querySelector(${JSON.stringify(`${mainSel} .prompt-optimize-button`)})?.disabled === false`);
-          await cdp.clickSelector(`${mainSel} .prompt-optimize-button`);
-          await Promise.race([
-            mainOptStarted,
-            new Promise((_, rej) => setTimeout(() => rej(new Error("主面板 optimizePrompt 未触发")), 4000)),
-          ]);
+        };
+        await h.setPromptText(mainSel, "主待优化");
+        await h.waitFor(`document.querySelector(${JSON.stringify(`${mainSel} .prompt-optimize-button`)})?.disabled === false`);
+        await cdp.clickSelector(`${mainSel} .prompt-optimize-button`);
+        await Promise.race([mainOptStarted, new Promise((_, rej) => setTimeout(() => rej(new Error("主面板 optimizePrompt 未触发")), 4000))]);
 
-          // 聚焦侧边输入框、键入文本并用统一编辑器选区接口设置非折叠选区区间 [1, 4]
-          const preSideSel = await cdp.eval(`(async () => {
+        // 聚焦侧边输入框、键入文本并用统一编辑器选区接口设置非折叠选区区间 [1, 4]
+        const preSideSel = await cdp.eval(`(async () => {
         const pe = await import("/features/composer/prompt-editor.js");
         const p = document.querySelector(${JSON.stringify(`${sideSel} .prompt-editor`)});
         p.focus();
@@ -2204,11 +2123,11 @@ test("主/侧对等矩阵（真实 index.html + PC/手机双宽度）：全量�
         pe.setPromptSelection(p, 1, 4);
         return { start: p.selectionStart, end: p.selectionEnd };
       })()`);
-          assert.deepEqual(preSideSel, { start: 1, end: 4 }, "侧边输入框前置选区必须成功定位在 [1, 4]");
-          releaseMainOpt();
-          await h.waitFor(`(document.querySelector(${JSON.stringify(`${mainSel} .prompt-editor`)})?.value || "").includes("主面板已优化")`);
-          await new Promise(resolve => setTimeout(resolve, 100));
-          const focusAfterMainOpt = await cdp.eval(`(() => {
+        assert.deepEqual(preSideSel, { start: 1, end: 4 }, "侧边输入框前置选区必须成功定位在 [1, 4]");
+        releaseMainOpt();
+        await h.waitFor(`(document.querySelector(${JSON.stringify(`${mainSel} .prompt-editor`)})?.value || "").includes("主面板已优化")`);
+        await new Promise(resolve => setTimeout(resolve, 100));
+        const focusAfterMainOpt = await cdp.eval(`(() => {
         const sidePrompt = document.querySelector(${JSON.stringify(`${sideSel} .prompt-editor`)});
         return {
           activeIsSide: document.activeElement === sidePrompt,
@@ -2217,43 +2136,36 @@ test("主/侧对等矩阵（真实 index.html + PC/手机双宽度）：全量�
           selEnd: sidePrompt?.selectionEnd ?? -1
         };
       })()`);
-          assert.equal(focusAfterMainOpt.activeIsSide, true, "[PC][R3-BUG4] 主面板异步优化完成后绝不得从侧边输入框抢走焦点");
-          assert.equal(focusAfterMainOpt.sideVal, "侧边输入不变", "[PC][R3-BUG4] 主面板异步优化不得改写侧边输入框文本");
-          assert.deepEqual(
-            [focusAfterMainOpt.selStart, focusAfterMainOpt.selEnd],
-            [1, 4],
-            "[PC][R3-BUG4] 主面板异步优化不得破坏侧边非折叠选区 [1, 4]",
-          );
+        assert.equal(focusAfterMainOpt.activeIsSide, true, "[PC][R3-BUG4] 主面板异步优化完成后绝不得从侧边输入框抢走焦点");
+        assert.equal(focusAfterMainOpt.sideVal, "侧边输入不变", "[PC][R3-BUG4] 主面板异步优化不得改写侧边输入框文本");
+        assert.deepEqual([focusAfterMainOpt.selStart, focusAfterMainOpt.selEnd], [1, 4], "[PC][R3-BUG4] 主面板异步优化不得破坏侧边非折叠选区 [1, 4]");
 
-          // [R3-BUG4 方向 2] 侧边面板发起异步提示词优化 → 立即聚焦主面板输入框并设置非折叠选区 [1, 4] → 侧边完成后主面板焦点与选区纹丝不动
-          let releaseSideOpt = null;
-          let sideOptStartedResolve = null;
-          const sideOptStarted = new Promise(resolve => {
-            sideOptStartedResolve = resolve;
+        // [R3-BUG4 方向 2] 侧边面板发起异步提示词优化 → 立即聚焦主面板输入框并设置非折叠选区 [1, 4] → 侧边完成后主面板焦点与选区纹丝不动
+        let releaseSideOpt = null;
+        let sideOptStartedResolve = null;
+        const sideOptStarted = new Promise(resolve => {
+          sideOptStartedResolve = resolve;
+        });
+        mock.state.onOptimizeAction = async (body, requestId) => {
+          sideOptStartedResolve();
+          await new Promise(resolve => {
+            releaseSideOpt = resolve;
           });
-          mock.state.onOptimizeAction = async (body, requestId) => {
-            sideOptStartedResolve();
-            await new Promise(resolve => {
-              releaseSideOpt = resolve;
-            });
-            return {
-              status: 200,
-              body: {
-                requestId,
-                state: "completed",
-                result: { ok: true, state: "completed", text: `侧边已优化：${body.input}`, totalTokens: 20 },
-              },
-            };
+          return {
+            status: 200,
+            body: {
+              requestId,
+              state: "completed",
+              result: { ok: true, state: "completed", text: `侧边已优化：${body.input}`, totalTokens: 20 },
+            },
           };
-          await h.setPromptText(sideSel, "侧待优化");
-          await h.waitFor(`document.querySelector(${JSON.stringify(`${sideSel} .prompt-optimize-button`)})?.disabled === false`);
-          await cdp.clickSelector(`${sideSel} .prompt-optimize-button`);
-          await Promise.race([
-            sideOptStarted,
-            new Promise((_, rej) => setTimeout(() => rej(new Error("侧边面板 optimizePrompt 未触发")), 4000)),
-          ]);
+        };
+        await h.setPromptText(sideSel, "侧待优化");
+        await h.waitFor(`document.querySelector(${JSON.stringify(`${sideSel} .prompt-optimize-button`)})?.disabled === false`);
+        await cdp.clickSelector(`${sideSel} .prompt-optimize-button`);
+        await Promise.race([sideOptStarted, new Promise((_, rej) => setTimeout(() => rej(new Error("侧边面板 optimizePrompt 未触发")), 4000))]);
 
-          const preMainSel = await cdp.eval(`(async () => {
+        const preMainSel = await cdp.eval(`(async () => {
         const pe = await import("/features/composer/prompt-editor.js");
         const p = document.querySelector(${JSON.stringify(`${mainSel} .prompt-editor`)});
         p.focus();
@@ -2262,11 +2174,11 @@ test("主/侧对等矩阵（真实 index.html + PC/手机双宽度）：全量�
         pe.setPromptSelection(p, 1, 4);
         return { start: p.selectionStart, end: p.selectionEnd };
       })()`);
-          assert.deepEqual(preMainSel, { start: 1, end: 4 }, "主面板输入框前置选区必须成功定位在 [1, 4]");
-          releaseSideOpt();
-          await h.waitFor(`(document.querySelector(${JSON.stringify(`${sideSel} .prompt-editor`)})?.value || "").includes("侧边已优化")`);
-          await new Promise(resolve => setTimeout(resolve, 100));
-          const focusAfterSideOpt = await cdp.eval(`(() => {
+        assert.deepEqual(preMainSel, { start: 1, end: 4 }, "主面板输入框前置选区必须成功定位在 [1, 4]");
+        releaseSideOpt();
+        await h.waitFor(`(document.querySelector(${JSON.stringify(`${sideSel} .prompt-editor`)})?.value || "").includes("侧边已优化")`);
+        await new Promise(resolve => setTimeout(resolve, 100));
+        const focusAfterSideOpt = await cdp.eval(`(() => {
         const mainPrompt = document.querySelector(${JSON.stringify(`${mainSel} .prompt-editor`)});
         return {
           activeIsMain: document.activeElement === mainPrompt,
@@ -2275,17 +2187,13 @@ test("主/侧对等矩阵（真实 index.html + PC/手机双宽度）：全量�
           selEnd: mainPrompt?.selectionEnd ?? -1
         };
       })()`);
-          assert.equal(focusAfterSideOpt.activeIsMain, true, "[PC][R3-BUG4] 侧边面板异步优化完成后绝不得从主面板输入框抢走焦点");
-          assert.equal(focusAfterSideOpt.mainVal, "主区输入不变", "[PC][R3-BUG4] 侧边面板异步优化不得改写主面板输入框文本");
-          assert.deepEqual(
-            [focusAfterSideOpt.selStart, focusAfterSideOpt.selEnd],
-            [1, 4],
-            "[PC][R3-BUG4] 侧边面板异步优化不得破坏主面板非折叠选区 [1, 4]",
-          );
-          mock.state.onOptimizeAction = null;
+        assert.equal(focusAfterSideOpt.activeIsMain, true, "[PC][R3-BUG4] 侧边面板异步优化完成后绝不得从主面板输入框抢走焦点");
+        assert.equal(focusAfterSideOpt.mainVal, "主区输入不变", "[PC][R3-BUG4] 侧边面板异步优化不得改写主面板输入框文本");
+        assert.deepEqual([focusAfterSideOpt.selStart, focusAfterSideOpt.selEnd], [1, 4], "[PC][R3-BUG4] 侧边面板异步优化不得破坏主面板非折叠选区 [1, 4]");
+        mock.state.onOptimizeAction = null;
 
-          // [R2-BUG05] 双面板诊断零分发异常与零订阅异常
-          const diagBeforeLogout = await cdp.eval(`(async () => {
+        // [R2-BUG05] 双面板诊断零分发异常与零订阅异常
+        const diagBeforeLogout = await cdp.eval(`(async () => {
         const reg = await import("/core/pane-registry.js");
         const model = await import("/features/conversation/session-model.js");
         const cap = await import("/features/session/capabilities.js");
@@ -2300,17 +2208,17 @@ test("主/侧对等矩阵（真实 index.html + PC/手机双宽度）：全量�
           sideLease: model.getSessionLeaseCount(scope, ${JSON.stringify(CODEX_PARITY_ID)}),
         };
       })()`);
-          assert.equal(diagBeforeLogout.dispatchErrors, 0, "[PC][R2-BUG05] 双面板事件分发不得产生异常");
-          assert.equal(diagBeforeLogout.subscriberErrors, 0, "[PC][R2-BUG05] SessionModel 订阅不得产生异常");
-          assert.ok(diagBeforeLogout.mainLease >= 1 && diagBeforeLogout.sideLease >= 1, "[PC][R1-BUG3] 登出前主/侧面板均应持有租约");
+        assert.equal(diagBeforeLogout.dispatchErrors, 0, "[PC][R2-BUG05] 双面板事件分发不得产生异常");
+        assert.equal(diagBeforeLogout.subscriberErrors, 0, "[PC][R2-BUG05] SessionModel 订阅不得产生异常");
+        assert.ok(diagBeforeLogout.mainLease >= 1 && diagBeforeLogout.sideLease >= 1, "[PC][R1-BUG3] 登出前主/侧面板均应持有租约");
 
-          // [R2-BUG08] visibilitychange(hidden) 中断在途读取
-          let abortedOnHide = false;
-          mock.state.onReadHistory = async () => {
-            await new Promise(resolve => setTimeout(resolve, 600));
-            return null;
-          };
-          const hidAborted = await cdp.eval(`(async () => {
+        // [R2-BUG08] visibilitychange(hidden) 中断在途读取
+        let abortedOnHide = false;
+        mock.state.onReadHistory = async () => {
+          await new Promise(resolve => setTimeout(resolve, 600));
+          return null;
+        };
+        const hidAborted = await cdp.eval(`(async () => {
         const reg = await import("/core/pane-registry.js");
         const side = reg.getSideConversationPanes()[0];
         const main = reg.getMainConversationPane();
@@ -2326,15 +2234,15 @@ test("主/侧对等矩阵（真实 index.html + PC/手机双宽度）：全量�
         await Promise.allSettled([pSide, pMain]);
         return { inFlightBefore, inFlightAfter, mainInFlightBefore, mainInFlightAfter };
       })()`);
-          assert.equal(hidAborted.inFlightBefore, true, "[PC][R2-BUG08] 切后台前侧边必须确有在途读取");
-          assert.equal(hidAborted.mainInFlightBefore, true, "[PC][R2-BUG08] 切后台前主面板必须确有在途读取");
-          abortedOnHide = !hidAborted.inFlightAfter && !hidAborted.mainInFlightAfter;
-          assert.equal(abortedOnHide, true, "[PC][R2-BUG08] 页面进入后台时必须中止主/侧全部在途读取");
-          mock.state.onReadHistory = null;
+        assert.equal(hidAborted.inFlightBefore, true, "[PC][R2-BUG08] 切后台前侧边必须确有在途读取");
+        assert.equal(hidAborted.mainInFlightBefore, true, "[PC][R2-BUG08] 切后台前主面板必须确有在途读取");
+        abortedOnHide = !hidAborted.inFlightAfter && !hidAborted.mainInFlightAfter;
+        assert.equal(abortedOnHide, true, "[PC][R2-BUG08] 页面进入后台时必须中止主/侧全部在途读取");
+        mock.state.onReadHistory = null;
 
-          // [R1-BUG3] + [R3-BUG3] + [M2] 给主面板与侧边面板分别添加图片附件，验证实例级内存隔离后再触发未授权登出（remote/unauthorized）
-          await h.attachTinyImageToPane(mainSel, "main-pic.png");
-          const attIsolationMid = await cdp.eval(`(async () => {
+        // [R1-BUG3] + [R3-BUG3] + [M2] 给主面板与侧边面板分别添加图片附件，验证实例级内存隔离后再触发未授权登出（remote/unauthorized）
+        await h.attachTinyImageToPane(mainSel, "main-pic.png");
+        const attIsolationMid = await cdp.eval(`(async () => {
         const reg = await import("/core/pane-registry.js");
         const main = reg.getMainConversationPane();
         const side = reg.getSideConversationPanes()[0];
@@ -2344,11 +2252,11 @@ test("主/侧对等矩阵（真实 index.html + PC/手机双宽度）：全量�
           sameController: Boolean(main?.attachments && main.attachments === side?.attachments),
         };
       })()`);
-          assert.equal(attIsolationMid.sameController, false, "[PC][M2] 主面板与侧边面板必须持有独立的附件控制器实例");
-          assert.deepEqual(attIsolationMid.mainMem, ["main-pic.png"], "[PC][M2] 给主面板添加附件后主面板内存快照应仅含 main-pic.png");
-          assert.deepEqual(attIsolationMid.sideMem, [], "[PC][M2] 给主面板添加附件绝不得泄漏到侧边面板");
-          await h.attachTinyImageToPane(sideSel, "side-pic.png");
-          const attIsolationBoth = await cdp.eval(`(async () => {
+        assert.equal(attIsolationMid.sameController, false, "[PC][M2] 主面板与侧边面板必须持有独立的附件控制器实例");
+        assert.deepEqual(attIsolationMid.mainMem, ["main-pic.png"], "[PC][M2] 给主面板添加附件后主面板内存快照应仅含 main-pic.png");
+        assert.deepEqual(attIsolationMid.sideMem, [], "[PC][M2] 给主面板添加附件绝不得泄漏到侧边面板");
+        await h.attachTinyImageToPane(sideSel, "side-pic.png");
+        const attIsolationBoth = await cdp.eval(`(async () => {
         const reg = await import("/core/pane-registry.js");
         const main = reg.getMainConversationPane();
         const side = reg.getSideConversationPanes()[0];
@@ -2359,18 +2267,18 @@ test("主/侧对等矩阵（真实 index.html + PC/手机双宽度）：全量�
           sideMem: side?.attachments?.snapshot?.().map(x => x.name) || [],
         };
       })()`);
-          assert.deepEqual(attIsolationBoth.mainMem, ["main-pic.png"], "[PC][M2] 给侧边添加附件绝不得污染主面板附件列表");
-          assert.deepEqual(attIsolationBoth.sideMem, ["side-pic.png"], "[PC][M2] 侧边附件内存快照应仅含 side-pic.png");
+        assert.deepEqual(attIsolationBoth.mainMem, ["main-pic.png"], "[PC][M2] 给侧边添加附件绝不得污染主面板附件列表");
+        assert.deepEqual(attIsolationBoth.sideMem, ["side-pic.png"], "[PC][M2] 侧边附件内存快照应仅含 side-pic.png");
 
-          mock.state.authenticated = false;
-          mock.pushEvent({ method: "remote/unauthorized", params: {} });
-          await h.waitFor(`(async () => {
+        mock.state.authenticated = false;
+        mock.pushEvent({ method: "remote/unauthorized", params: {} });
+        await h.waitFor(`(async () => {
         const model = await import("/features/conversation/session-model.js");
         const m = model.getSessionLeaseCount(${JSON.stringify(diagBeforeLogout.scope)}, ${JSON.stringify(PARENT_ID)});
         const s = model.getSessionLeaseCount(${JSON.stringify(diagBeforeLogout.scope)}, ${JSON.stringify(CODEX_PARITY_ID)});
         return m === 0 && s === 0;
       })()`);
-          const afterLogout = await cdp.eval(`(async () => {
+        const afterLogout = await cdp.eval(`(async () => {
         const ls = await import("/features/conversation/live-store.js");
         return {
           mainAtts: document.querySelectorAll(${JSON.stringify(`${mainSel} .composer-attachment, ${mainSel} .attachment-item`)}).length,
@@ -2381,37 +2289,36 @@ test("主/侧对等矩阵（真实 index.html + PC/手机双宽度）：全量�
           liveStoreCount: ls.liveThreadStoreCount(${JSON.stringify(diagBeforeLogout.scope)}),
         };
       })()`);
-          assert.equal(afterLogout.mainAtts, 0, "[PC][R3-BUG3] 登出后主面板附件 DOM 必须清零");
-          assert.equal(afterLogout.sideAtts, 0, "[PC][R3-BUG3] 登出后侧边面板附件 DOM 必须清零");
-          assert.equal(afterLogout.mainMemAfter, 0, "[PC][M2] 登出后主面板附件控制器内存快照必须清零");
-          assert.equal(afterLogout.sideMemAfter, 0, "[PC][M2] 登出后侧边面板附件控制器内存快照必须清零");
-          assert.equal(afterLogout.dockHidden, true, "[PC][R2-BUG08] 登出/授权失效后必须释放侧边标签面板");
-          assert.equal(afterLogout.liveStoreCount, 0, "[PC][4A-P1-4] 登出销毁面板绝不得将敏感会话复活写回 liveStore");
-          assert.equal(cdp.exceptions.length, 0, `[PC] Suite 7A 不得有异常：${cdp.exceptions.join(" | ")}`);
+        assert.equal(afterLogout.mainAtts, 0, "[PC][R3-BUG3] 登出后主面板附件 DOM 必须清零");
+        assert.equal(afterLogout.sideAtts, 0, "[PC][R3-BUG3] 登出后侧边面板附件 DOM 必须清零");
+        assert.equal(afterLogout.mainMemAfter, 0, "[PC][M2] 登出后主面板附件控制器内存快照必须清零");
+        assert.equal(afterLogout.sideMemAfter, 0, "[PC][M2] 登出后侧边面板附件控制器内存快照必须清零");
+        assert.equal(afterLogout.dockHidden, true, "[PC][R2-BUG08] 登出/授权失效后必须释放侧边标签面板");
+        assert.equal(afterLogout.liveStoreCount, 0, "[PC][4A-P1-4] 登出销毁面板绝不得将敏感会话复活写回 liveStore");
+        assert.equal(cdp.exceptions.length, 0, `[PC] Suite 7A 不得有异常：${cdp.exceptions.join(" | ")}`);
 
-          // --- 7B. 手机宽度（390×844）登出清租约与清附件 ---
-          mock.resetThreads();
-          await h.bootPage(MATRIX_TARGETS[2]);
-          const mobMainSel = await h.openThreadInTarget(MATRIX_TARGETS[2], PARENT_ID, "父会话初始正文");
-          const mobScope = await cdp.eval(`(async () => {
+        // --- 7B. 手机宽度（390×844）登出清租约与清附件 ---
+        mock.resetThreads();
+        await h.bootPage(MATRIX_TARGETS[2]);
+        const mobMainSel = await h.openThreadInTarget(MATRIX_TARGETS[2], PARENT_ID, "父会话初始正文");
+        const mobScope = await cdp.eval(`(async () => {
         const cap = await import("/features/session/capabilities.js");
         const st = await import("/core/state.js");
         return cap.privateInputScope(st.session);
       })()`);
-          await h.attachTinyImageToPane(mobMainSel, "mobile-pic.png");
-          mock.state.authenticated = false;
-          mock.pushEvent({ method: "remote/unauthorized", params: {} });
-          await h.waitFor(`(async () => {
+        await h.attachTinyImageToPane(mobMainSel, "mobile-pic.png");
+        mock.state.authenticated = false;
+        mock.pushEvent({ method: "remote/unauthorized", params: {} });
+        await h.waitFor(`(async () => {
         const model = await import("/features/conversation/session-model.js");
         return model.getSessionLeaseCount(${JSON.stringify(mobScope)}, ${JSON.stringify(PARENT_ID)}) === 0;
       })()`);
-          const mobAtts = await cdp.eval(
-            `document.querySelectorAll(${JSON.stringify(`${mobMainSel} .composer-attachment, ${mobMainSel} .attachment-item`)}).length`,
-          );
-          assert.equal(mobAtts, 0, "[Mobile][R3-BUG3] 手机端登出后主面板附件必须清零");
-          assert.equal(cdp.exceptions.length, 0, `[Mobile] Suite 7B 不得有异常：${cdp.exceptions.join(" | ")}`);
-        },
-      );
+        const mobAtts = await cdp.eval(
+          `document.querySelectorAll(${JSON.stringify(`${mobMainSel} .composer-attachment, ${mobMainSel} .attachment-item`)}).length`,
+        );
+        assert.equal(mobAtts, 0, "[Mobile][R3-BUG3] 手机端登出后主面板附件必须清零");
+        assert.equal(cdp.exceptions.length, 0, `[Mobile] Suite 7B 不得有异常：${cdp.exceptions.join(" | ")}`);
+      });
 
     if (shouldRun("Suite8"))
       await t.test("[M1] 临时侧边 404 过期保留正文并可续读历史，持久侧边 503 notLoaded 不误判过期（PC/手机真浏览器回归）", async () => {
@@ -2421,8 +2328,7 @@ test("主/侧对等矩阵（真实 index.html + PC/手机双宽度）：全量�
         await h.bootPage(MATRIX_TARGETS[1]);
         const sideSel = await h.openThreadInTarget(MATRIX_TARGETS[1], CODEX_PARITY_ID, "保留基底消息");
         await h.setPromptText(sideSel, "过期前保留草稿");
-        mock.state.onReadThread = body =>
-          body.threadId === CODEX_PARITY_ID ? { status: 404, body: { ok: false, message: "会话已关闭或不存在" } } : null;
+        mock.state.onReadThread = body => (body.threadId === CODEX_PARITY_ID ? { status: 404, body: { ok: false, message: "会话已关闭或不存在" } } : null);
         await cdp.eval(`(async () => {
         const reg = await import("/core/pane-registry.js");
         const side = reg.getSideConversationPanes()[0];
@@ -2462,9 +2368,7 @@ test("主/侧对等矩阵（真实 index.html + PC/手机双宽度）：全量�
         const side = reg.getSideConversationPanes()[0];
         await side?.loadHistory?.(false);
       })()`);
-        await h.waitFor(
-          `(document.querySelector(${JSON.stringify(`${sideSel} .messages`)})?.textContent || "").includes("过期后补读到的最终回复")`,
-        );
+        await h.waitFor(`(document.querySelector(${JSON.stringify(`${sideSel} .messages`)})?.textContent || "").includes("过期后补读到的最终回复")`);
 
         // --- 8B. PC 侧边面板：持久侧边 503 thread not loaded 绝不误判过期 ---
         mock.resetThreads();
@@ -2494,8 +2398,7 @@ test("主/侧对等矩阵（真实 index.html + PC/手机双宽度）：全量�
         mock.state.threads.get(CODEX_PARITY_ID).ephemeral = true;
         await h.bootPage(MATRIX_TARGETS[3]);
         const mobSideSel = await h.openThreadInTarget(MATRIX_TARGETS[3], CODEX_PARITY_ID, "保留基底消息");
-        mock.state.onReadThread = body =>
-          body.threadId === CODEX_PARITY_ID ? { status: 404, body: { ok: false, message: "会话已关闭或不存在" } } : null;
+        mock.state.onReadThread = body => (body.threadId === CODEX_PARITY_ID ? { status: 404, body: { ok: false, message: "会话已关闭或不存在" } } : null);
         await cdp.eval(`(async () => {
         const hist = await import("/features/conversation/history.js");
         await hist.reloadThread();
@@ -2842,9 +2745,7 @@ test("主/侧对等矩阵（真实 index.html + PC/手机双宽度）：全量�
 
           // 1) 事件路径：推送跨 epoch 迟到 thread/queue/changed；先挂起权威 /api/read/queue，
           // 在权威响应返回之前断言排队区与 liveStore 未被错 epoch 覆写（杜绝假阳性盲区），再放行并校验总调用次数严格等于 1。
-          const readQueueCountBeforeEv = mock.apiLog.filter(
-            x => x.path === "/api/read/queue" && x.body?.threadId === CODEX_PARITY_ID,
-          ).length;
+          const readQueueCountBeforeEv = mock.apiLog.filter(x => x.path === "/api/read/queue" && x.body?.threadId === CODEX_PARITY_ID).length;
           let releaseEvQueueRead = null;
           const holdEvQueueRead = new Promise(resolve => {
             releaseEvQueueRead = resolve;
@@ -2866,8 +2767,7 @@ test("主/侧对等矩阵（真实 index.html + PC/手机双宽度）：全量�
           const evDeadline = Date.now() + 5000;
           let evReloadDelta = 0;
           while (Date.now() < evDeadline) {
-            evReloadDelta =
-              mock.apiLog.filter(x => x.path === "/api/read/queue" && x.body?.threadId === CODEX_PARITY_ID).length - readQueueCountBeforeEv;
+            evReloadDelta = mock.apiLog.filter(x => x.path === "/api/read/queue" && x.body?.threadId === CODEX_PARITY_ID).length - readQueueCountBeforeEv;
             if (evReloadDelta >= 1) break;
             await new Promise(resolve => setTimeout(resolve, 30));
           }
@@ -2892,32 +2792,15 @@ test("主/侧对等矩阵（真实 index.html + PC/手机双宽度）：全量�
             liveEpoch: live?.queueSnapshotVersion?.queueEpoch || null,
           };
         })()`);
-          assert.equal(
-            beforeEvRelease.queueText.includes("当前权威排队消息"),
-            true,
-            `[${target.label}][M4-10A] 权威重读返回前排队区必须保持当前权威消息`,
-          );
-          assert.equal(
-            beforeEvRelease.queueText.includes("迟到事件错epoch"),
-            false,
-            `[${target.label}][M4-10A] 权威重读返回前不得写入错 epoch 文本`,
-          );
-          assert.deepEqual(
-            beforeEvRelease.paneIds,
-            ["q-keep-1"],
-            `[${target.label}][M4-10A] 权威重读返回前面板排队状态不得被错 epoch 覆盖`,
-          );
-          assert.deepEqual(
-            beforeEvRelease.liveIds,
-            ["q-keep-1"],
-            `[${target.label}][M4-10A] 权威重读返回前 liveStore 排队状态不得被错 epoch 覆盖`,
-          );
+          assert.equal(beforeEvRelease.queueText.includes("当前权威排队消息"), true, `[${target.label}][M4-10A] 权威重读返回前排队区必须保持当前权威消息`);
+          assert.equal(beforeEvRelease.queueText.includes("迟到事件错epoch"), false, `[${target.label}][M4-10A] 权威重读返回前不得写入错 epoch 文本`);
+          assert.deepEqual(beforeEvRelease.paneIds, ["q-keep-1"], `[${target.label}][M4-10A] 权威重读返回前面板排队状态不得被错 epoch 覆盖`);
+          assert.deepEqual(beforeEvRelease.liveIds, ["q-keep-1"], `[${target.label}][M4-10A] 权威重读返回前 liveStore 排队状态不得被错 epoch 覆盖`);
           assert.equal(beforeEvRelease.paneEpoch, "ep-live", `[${target.label}][M4-10A] 权威重读返回前面板 queueEpoch 必须保持 ep-live`);
           releaseEvQueueRead();
           mock.state.onReadQueue = null;
           await new Promise(resolve => setTimeout(resolve, 140));
-          evReloadDelta =
-            mock.apiLog.filter(x => x.path === "/api/read/queue" && x.body?.threadId === CODEX_PARITY_ID).length - readQueueCountBeforeEv;
+          evReloadDelta = mock.apiLog.filter(x => x.path === "/api/read/queue" && x.body?.threadId === CODEX_PARITY_ID).length - readQueueCountBeforeEv;
           const afterEv = await cdp.eval(`(async () => {
           const reg = await import("/core/pane-registry.js");
           const storeMod = await import("/features/conversation/live-store.js");
@@ -2939,25 +2822,15 @@ test("主/侧对等矩阵（真实 index.html + PC/手机双宽度）：全量�
           };
         })()`);
           assert.equal(evReloadDelta, 1, `[${target.label}][M4-10A] 跨 epoch 事件必须触发恰好 1 次权威 /api/read/queue`);
-          assert.equal(
-            afterEv.queueText.includes("当前权威排队消息"),
-            true,
-            `[${target.label}][M4-10A] 跨 epoch 事件后排队区必须保持当前权威消息`,
-          );
-          assert.equal(
-            afterEv.queueText.includes("迟到事件错epoch"),
-            false,
-            `[${target.label}][M4-10A] 跨 epoch 事件不得写入错 epoch 排队文本`,
-          );
+          assert.equal(afterEv.queueText.includes("当前权威排队消息"), true, `[${target.label}][M4-10A] 跨 epoch 事件后排队区必须保持当前权威消息`);
+          assert.equal(afterEv.queueText.includes("迟到事件错epoch"), false, `[${target.label}][M4-10A] 跨 epoch 事件不得写入错 epoch 排队文本`);
           assert.deepEqual(afterEv.paneIds, ["q-keep-1"], `[${target.label}][M4-10A] 面板排队状态不得被错 epoch 事件覆盖`);
           assert.deepEqual(afterEv.liveIds, ["q-keep-1"], `[${target.label}][M4-10A] liveStore 排队状态不得被错 epoch 事件覆盖`);
           assert.equal(afterEv.paneEpoch, "ep-live", `[${target.label}][M4-10A] 面板 queueEpoch 必须保持 ep-live`);
 
           // 2) 回执路径：steerQueued 回执携带跨 epoch 迟到快照（同 epoch 时 steerQueued 不会额外调 /api/read/queue，仅 needsReload 时触发 1 次权威重读）
           // 同样挂起权威 /api/read/queue，先在放行前断言未被错 epoch 覆写，再放行校验严格触发 1 次。
-          const readQueueCountBeforeRcpt = mock.apiLog.filter(
-            x => x.path === "/api/read/queue" && x.body?.threadId === CODEX_PARITY_ID,
-          ).length;
+          const readQueueCountBeforeRcpt = mock.apiLog.filter(x => x.path === "/api/read/queue" && x.body?.threadId === CODEX_PARITY_ID).length;
           let releaseRcptQueueRead = null;
           const holdRcptQueueRead = new Promise(resolve => {
             releaseRcptQueueRead = resolve;
@@ -3007,9 +2880,7 @@ test("主/侧对等矩阵（真实 index.html + PC/手机双宽度）：全量�
           const rcptDeadline = Date.now() + 5000;
           let rcptReloadDelta = 0;
           while (Date.now() < rcptDeadline) {
-            rcptReloadDelta =
-              mock.apiLog.filter(x => x.path === "/api/read/queue" && x.body?.threadId === CODEX_PARITY_ID).length -
-              readQueueCountBeforeRcpt;
+            rcptReloadDelta = mock.apiLog.filter(x => x.path === "/api/read/queue" && x.body?.threadId === CODEX_PARITY_ID).length - readQueueCountBeforeRcpt;
             if (rcptReloadDelta >= 1) break;
             await new Promise(resolve => setTimeout(resolve, 30));
           }
@@ -3037,23 +2908,14 @@ test("主/侧对等矩阵（真实 index.html + PC/手机双宽度）：全量�
             true,
             `[${target.label}][M4-10A] 回执权威重读返回前排队区必须保持当前权威消息`,
           );
-          assert.equal(
-            beforeRcptRelease.queueText.includes("回执迟到错epoch"),
-            false,
-            `[${target.label}][M4-10A] 回执权威重读返回前不得写入错 epoch 内容`,
-          );
+          assert.equal(beforeRcptRelease.queueText.includes("回执迟到错epoch"), false, `[${target.label}][M4-10A] 回执权威重读返回前不得写入错 epoch 内容`);
           assert.deepEqual(beforeRcptRelease.paneIds, ["q-keep-1"], `[${target.label}][M4-10A] 回执权威重读返回前面板排队状态必须不变`);
-          assert.deepEqual(
-            beforeRcptRelease.liveIds,
-            ["q-keep-1"],
-            `[${target.label}][M4-10A] 回执权威重读返回前 liveStore 排队状态必须不变`,
-          );
+          assert.deepEqual(beforeRcptRelease.liveIds, ["q-keep-1"], `[${target.label}][M4-10A] 回执权威重读返回前 liveStore 排队状态必须不变`);
           assert.equal(beforeRcptRelease.paneEpoch, "ep-live", `[${target.label}][M4-10A] 回执权威重读返回前 queueEpoch 必须保持 ep-live`);
           releaseRcptQueueRead();
           mock.state.onReadQueue = null;
           await new Promise(resolve => setTimeout(resolve, 140));
-          rcptReloadDelta =
-            mock.apiLog.filter(x => x.path === "/api/read/queue" && x.body?.threadId === CODEX_PARITY_ID).length - readQueueCountBeforeRcpt;
+          rcptReloadDelta = mock.apiLog.filter(x => x.path === "/api/read/queue" && x.body?.threadId === CODEX_PARITY_ID).length - readQueueCountBeforeRcpt;
           const afterRcpt = await cdp.eval(`(async () => {
           const reg = await import("/core/pane-registry.js");
           const storeMod = await import("/features/conversation/live-store.js");
@@ -3073,16 +2935,8 @@ test("主/侧对等矩阵（真实 index.html + PC/手机双宽度）：全量�
           };
         })()`);
           assert.equal(rcptReloadDelta, 1, `[${target.label}][M4-10A] 跨 epoch 回执必须触发恰好 1 次权威 /api/read/queue`);
-          assert.equal(
-            afterRcpt.queueText.includes("当前权威排队消息"),
-            true,
-            `[${target.label}][M4-10A] 跨 epoch 回执后排队区必须保持当前权威消息`,
-          );
-          assert.equal(
-            afterRcpt.queueText.includes("回执迟到错epoch"),
-            false,
-            `[${target.label}][M4-10A] 跨 epoch 回执不得覆盖为错 epoch 内容`,
-          );
+          assert.equal(afterRcpt.queueText.includes("当前权威排队消息"), true, `[${target.label}][M4-10A] 跨 epoch 回执后排队区必须保持当前权威消息`);
+          assert.equal(afterRcpt.queueText.includes("回执迟到错epoch"), false, `[${target.label}][M4-10A] 跨 epoch 回执不得覆盖为错 epoch 内容`);
           assert.deepEqual(afterRcpt.paneIds, ["q-keep-1"], `[${target.label}][M4-10A] 回执跨 epoch 后面板排队状态必须不变`);
           assert.deepEqual(afterRcpt.liveIds, ["q-keep-1"], `[${target.label}][M4-10A] 回执跨 epoch 后 liveStore 排队状态必须不变`);
           assert.equal(afterRcpt.paneEpoch, "ep-live", `[${target.label}][M4-10A] 回执跨 epoch 后 queueEpoch 必须保持 ep-live`);
@@ -3243,35 +3097,15 @@ test("主/侧对等矩阵（真实 index.html + PC/手机双宽度）：全量�
 
           assert.equal(afterUnrelated.liveTokens, 12345, `[${target.label}][M4-10B] 前置：无关 tokenUsage 事件必须已到达 liveStore`);
           assert.equal(afterUnrelated.paneTokens, 12345, `[${target.label}][M4-10B] 前置：无关 tokenUsage 事件必须已回流到面板`);
-          assert.equal(
-            afterUnrelated.queueText.includes("权威重读新排队"),
-            true,
-            `[${target.label}][M4-10B] tokenUsage 事件后排队区显示不得回退`,
-          );
+          assert.equal(afterUnrelated.queueText.includes("权威重读新排队"), true, `[${target.label}][M4-10B] tokenUsage 事件后排队区显示不得回退`);
           assert.deepEqual(afterUnrelated.paneQueueIds, ["q-read-new"], `[${target.label}][M4-10B] tokenUsage 事件后面板排队状态不得回退`);
-          assert.deepEqual(
-            afterUnrelated.liveQueueIds,
-            ["q-read-new"],
-            `[${target.label}][M4-10B] tokenUsage 事件后 liveStore 排队状态不得回退`,
-          );
-          assert.equal(
-            afterUnrelated.goalText.includes("回执写入的持久目标"),
-            true,
-            `[${target.label}][M4-10B] tokenUsage 事件后目标区显示不得回退`,
-          );
+          assert.deepEqual(afterUnrelated.liveQueueIds, ["q-read-new"], `[${target.label}][M4-10B] tokenUsage 事件后 liveStore 排队状态不得回退`);
+          assert.equal(afterUnrelated.goalText.includes("回执写入的持久目标"), true, `[${target.label}][M4-10B] tokenUsage 事件后目标区显示不得回退`);
           assert.equal(afterUnrelated.paneGoal, "回执写入的持久目标", `[${target.label}][M4-10B] tokenUsage 事件后面板目标状态不得回退`);
-          assert.equal(
-            afterUnrelated.liveGoal,
-            "回执写入的持久目标",
-            `[${target.label}][M4-10B] tokenUsage 事件后 liveStore 目标状态不得回退`,
-          );
+          assert.equal(afterUnrelated.liveGoal, "回执写入的持久目标", `[${target.label}][M4-10B] tokenUsage 事件后 liveStore 目标状态不得回退`);
           assert.equal(afterUnrelated.panePerm, "full-access", `[${target.label}][M4-10B] tokenUsage 事件后面板 permissionMode 不得回退`);
           assert.equal(afterUnrelated.panePermRev, 5, `[${target.label}][M4-10B] tokenUsage 事件后面板 permissionRevision 不得回退`);
-          assert.equal(
-            afterUnrelated.livePerm,
-            "full-access",
-            `[${target.label}][M4-10B] tokenUsage 事件后 liveStore permissionMode 不得回退`,
-          );
+          assert.equal(afterUnrelated.livePerm, "full-access", `[${target.label}][M4-10B] tokenUsage 事件后 liveStore permissionMode 不得回退`);
 
           // 主面板（PC 与手机）额外验证真实 setPermissions 动作回执更新可见权限控件 DOM 后，紧接无关实时事件不回退
           if (target.mode === "main") {
@@ -3311,11 +3145,7 @@ test("主/侧对等矩阵（真实 index.html + PC/手机双宽度）：全量�
             return Boolean(btn && btn.dataset.permissionMode === "full-access" && btn.dataset.saving === "false");
           })()`);
             const setPermCountAfter = mock.apiLog.filter(x => x.path === "/api/action/setPermissions").length;
-            assert.equal(
-              setPermCountAfter - setPermCountBefore,
-              1,
-              `[${target.label}][M4-10B] 权限变更必须走真实 /api/action/setPermissions 回执`,
-            );
+            assert.equal(setPermCountAfter - setPermCountBefore, 1, `[${target.label}][M4-10B] 权限变更必须走真实 /api/action/setPermissions 回执`);
             mock.pushEvent({
               method: "thread/tokenUsage/updated",
               params: {
@@ -3343,11 +3173,7 @@ test("主/侧对等矩阵（真实 index.html + PC/手机双宽度）：全量�
             assert.equal(permDom.tokens, 54321, `[${target.label}][M4-10B] 主会话 tokenUsage 事件必须已落地`);
             assert.equal(permDom.domMode, "full-access", `[${target.label}][M4-10B] 主会话权限按钮 DOM 在 tokenUsage 事件后不得回退`);
             assert.equal(permDom.paneMode, "full-access", `[${target.label}][M4-10B] 主会话 permissionMode 在 tokenUsage 事件后不得回退`);
-            assert.equal(
-              permDom.liveMode,
-              "full-access",
-              `[${target.label}][M4-10B] 主会话 liveStore permissionMode 在 tokenUsage 事件后不得回退`,
-            );
+            assert.equal(permDom.liveMode, "full-access", `[${target.label}][M4-10B] 主会话 liveStore permissionMode 在 tokenUsage 事件后不得回退`);
           }
           assert.equal(cdp.exceptions.length, 0, `[${target.label}][M4-10B] 不得有异常：${cdp.exceptions.join(" | ")}`);
         }
@@ -3372,18 +3198,14 @@ test("主/侧对等矩阵（真实 index.html + PC/手机双宽度）：全量�
             const entry = mock.state.threads.get(CODEX_PARITY_ID);
             entry.queueEpoch = "ep-r1";
             entry.queueRevision = 1;
-            entry.queuedMessages = [
-              { id: "q-rcpt-1", text: "待暂停排队项", paused: false, manualPaused: false, submission: { status: "queued" } },
-            ];
+            entry.queuedMessages = [{ id: "q-rcpt-1", text: "待暂停排队项", paused: false, manualPaused: false, submission: { status: "queued" } }];
             entry.queuedEdits = [];
             await h.bootPage(target);
             const rootSel = await h.openThreadInTarget(target, CODEX_PARITY_ID, "保留基底消息");
             await h.waitFor(
               `(document.querySelector(${JSON.stringify(`${rootSel} .queued-area, ${rootSel} #queued-area`)})?.textContent || "").includes("待暂停排队项")`,
             );
-            const updatedQueue = [
-              { id: "q-rcpt-1", text: "待暂停排队项", paused: true, manualPaused: true, submission: { status: "queued" } },
-            ];
+            const updatedQueue = [{ id: "q-rcpt-1", text: "待暂停排队项", paused: true, manualPaused: true, submission: { status: "queued" } }];
             entry.queueRevision = 2;
             entry.queuedMessages = updatedQueue;
             const readBefore = mock.apiLog.filter(x => x.path === "/api/read/queue" && x.body?.threadId === CODEX_PARITY_ID).length;
@@ -3425,8 +3247,7 @@ test("主/侧对等矩阵（真实 index.html + PC/手机双宽度）：全量�
             return Boolean(area && (area.querySelector('button[aria-label="重试此队列消息"], button[aria-label="恢复此排队消息"]') || /(重试|恢复)/.test(area.textContent || "")));
           })()`);
             await new Promise(resolve => setTimeout(resolve, 100));
-            const readDelta =
-              mock.apiLog.filter(x => x.path === "/api/read/queue" && x.body?.threadId === CODEX_PARITY_ID).length - readBefore;
+            const readDelta = mock.apiLog.filter(x => x.path === "/api/read/queue" && x.body?.threadId === CODEX_PARITY_ID).length - readBefore;
             const snap = await cdp.eval(`(async () => {
             const reg = await import("/core/pane-registry.js");
             const rr = await import("/features/conversation/receipt-registry.js");
@@ -3491,8 +3312,7 @@ test("主/侧对等矩阵（真实 index.html + PC/手机双宽度）：全量�
             return !area || area.hidden === true || !(area.textContent || "").includes("即将失败清空项");
           })()`);
             await new Promise(resolve => setTimeout(resolve, 100));
-            const readDelta =
-              mock.apiLog.filter(x => x.path === "/api/read/queue" && x.body?.threadId === CODEX_PARITY_ID).length - readBefore;
+            const readDelta = mock.apiLog.filter(x => x.path === "/api/read/queue" && x.body?.threadId === CODEX_PARITY_ID).length - readBefore;
             const snap = await cdp.eval(`(async () => {
             const reg = await import("/core/pane-registry.js");
             const rr = await import("/features/conversation/receipt-registry.js");
@@ -3566,12 +3386,9 @@ test("主/侧对等矩阵（真实 index.html + PC/手机双宽度）：全量�
             store.savePending(record);
             await pendingMod.resolvePending(record);
           })()`);
-            await h.waitFor(
-              `(document.querySelector(${JSON.stringify(`${rootSel} .messages`)})?.textContent || "").includes("回执确认发送正文")`,
-            );
+            await h.waitFor(`(document.querySelector(${JSON.stringify(`${rootSel} .messages`)})?.textContent || "").includes("回执确认发送正文")`);
             await new Promise(resolve => setTimeout(resolve, 100));
-            const readThreadDelta =
-              mock.apiLog.filter(x => x.path === "/api/read/thread" && x.body?.threadId === CODEX_PARITY_ID).length - readThreadBefore;
+            const readThreadDelta = mock.apiLog.filter(x => x.path === "/api/read/thread" && x.body?.threadId === CODEX_PARITY_ID).length - readThreadBefore;
             const snap = await cdp.eval(`(async () => {
             const rr = await import("/features/conversation/receipt-registry.js");
             const text = document.querySelector(${JSON.stringify(`${rootSel} .messages`)})?.textContent || "";
@@ -3615,8 +3432,7 @@ test("主/侧对等矩阵（真实 index.html + PC/手机双宽度）：全量�
                 },
               ],
             });
-            mock.state.onReceipt = requestId =>
-              requestId === "r-steer-404" ? { status: 404, body: { ok: false, message: "receipt not found" } } : null;
+            mock.state.onReceipt = requestId => (requestId === "r-steer-404" ? { status: 404, body: { ok: false, message: "receipt not found" } } : null);
             const steerQueueReadBefore = mock.apiLog.filter(x => x.path === "/api/read/queue" && x.body?.threadId === claudeTid).length;
             const steerHistoryReadBefore = mock.apiLog.filter(x => x.path === "/api/read/history" && x.body?.threadId === claudeTid).length;
             await cdp.eval(`(async () => {
@@ -3638,10 +3454,8 @@ test("主/侧对等矩阵（真实 index.html + PC/手机双宽度）：全量�
             return !txt.includes("待引导的Claude消息") && txt.includes("剩余Claude排队") && msgTxt.includes("待引导的Claude消息");
           })()`);
             await new Promise(resolve => setTimeout(resolve, 100));
-            const checkedQueue =
-              mock.apiLog.filter(x => x.path === "/api/read/queue" && x.body?.threadId === claudeTid).length > steerQueueReadBefore;
-            const checkedHistory =
-              mock.apiLog.filter(x => x.path === "/api/read/history" && x.body?.threadId === claudeTid).length > steerHistoryReadBefore;
+            const checkedQueue = mock.apiLog.filter(x => x.path === "/api/read/queue" && x.body?.threadId === claudeTid).length > steerQueueReadBefore;
+            const checkedHistory = mock.apiLog.filter(x => x.path === "/api/read/history" && x.body?.threadId === claudeTid).length > steerHistoryReadBefore;
             const snap = await cdp.eval(`(async () => {
             const reg = await import("/core/pane-registry.js");
             const rr = await import("/features/conversation/receipt-registry.js");
@@ -3684,8 +3498,7 @@ test("主/侧对等矩阵（真实 index.html + PC/手机双宽度）：全量�
                 },
               ],
             });
-            mock.state.onReceipt = requestId =>
-              requestId === "r-send-404" ? { status: 404, body: { ok: false, message: "receipt not found" } } : null;
+            mock.state.onReceipt = requestId => (requestId === "r-send-404" ? { status: 404, body: { ok: false, message: "receipt not found" } } : null);
             mock.state.onReadSendState = body =>
               body.threadId === CODEX_PARITY_ID && body.clientUserMessageId === "cid-m4-404"
                 ? {
@@ -3713,12 +3526,9 @@ test("主/侧对等矩阵（真实 index.html + PC/手机双宽度）：全量�
             store.savePending(record);
             await pendingMod.resolvePending(record);
           })()`);
-            await h.waitFor(
-              `(document.querySelector(${JSON.stringify(`${rootSel} .messages`)})?.textContent || "").includes("404补认送达正文")`,
-            );
+            await h.waitFor(`(document.querySelector(${JSON.stringify(`${rootSel} .messages`)})?.textContent || "").includes("404补认送达正文")`);
             await new Promise(resolve => setTimeout(resolve, 100));
-            const readThreadDelta =
-              mock.apiLog.filter(x => x.path === "/api/read/thread" && x.body?.threadId === CODEX_PARITY_ID).length - readThreadBefore;
+            const readThreadDelta = mock.apiLog.filter(x => x.path === "/api/read/thread" && x.body?.threadId === CODEX_PARITY_ID).length - readThreadBefore;
             const sendStateCalled = mock.apiLog.some(x => x.path === "/api/read/sendState" && x.body?.clientUserMessageId === "cid-m4-404");
             const snap = await cdp.eval(`(async () => {
             const rr = await import("/features/conversation/receipt-registry.js");
@@ -3750,11 +3560,7 @@ test("主/侧对等矩阵（真实 index.html + PC/手机双宽度）：全量�
             },
             `[${pair.label}][M4-10C] 主面板 queue_completed 结果不符`,
           );
-          assert.deepEqual(
-            sideOutcome.queue_completed,
-            mainOutcome.queue_completed,
-            `[${pair.label}][M4-10C] queue_completed 主侧结果必须完全一致`,
-          );
+          assert.deepEqual(sideOutcome.queue_completed, mainOutcome.queue_completed, `[${pair.label}][M4-10C] queue_completed 主侧结果必须完全一致`);
 
           assert.deepEqual(
             mainOutcome.queue_failed,
@@ -3810,11 +3616,7 @@ test("主/侧对等矩阵（真实 index.html + PC/手机双宽度）：全量�
             },
             `[${pair.label}][M4-10C] 主面板 send_404_confirmed 结果不符`,
           );
-          assert.deepEqual(
-            sideOutcome.send_404_confirmed,
-            mainOutcome.send_404_confirmed,
-            `[${pair.label}][M4-10C] send_404_confirmed 主侧结果必须完全一致`,
-          );
+          assert.deepEqual(sideOutcome.send_404_confirmed, mainOutcome.send_404_confirmed, `[${pair.label}][M4-10C] send_404_confirmed 主侧结果必须完全一致`);
         }
       });
 
@@ -3901,10 +3703,7 @@ test("主/侧对等矩阵（真实 index.html + PC/手机双宽度）：全量�
           `开 480px 标签页后主会话应左右各 79px 对称居中，实际=${JSON.stringify(open480.msgsPad)}`,
         );
         assert.ok(Math.abs(open480.compPad.left - open480.compPad.right) <= 1, `输入区应左右对称居中：${JSON.stringify(open480.compPad)}`);
-        assert.ok(
-          Math.abs(open480.anchorMid - open480.convMid) <= 1,
-          `开标签页后主会话中轴(${open480.anchorMid})应对齐主会话列中轴(${open480.convMid})`,
-        );
+        assert.ok(Math.abs(open480.anchorMid - open480.convMid) <= 1, `开标签页后主会话中轴(${open480.anchorMid})应对齐主会话列中轴(${open480.convMid})`);
 
         // 3) 拖动分隔线收窄右侧标签到最小 320px（Home 键）：主会话列 1268px，左右各 159px 对称居中
         await cdp.eval(`(() => {
@@ -4485,9 +4284,7 @@ test("主/侧对等矩阵（真实 index.html + PC/手机双宽度）：全量�
               {
                 id: "cdx13-st2",
                 status: "completed",
-                items: [
-                  { id: "cdx13-sa2", type: "agentMessage", status: "completed", text: "已完成 Codex 子代理详情正文，查看 `src/demo.js`" },
-                ],
+                items: [{ id: "cdx13-sa2", type: "agentMessage", status: "completed", text: "已完成 Codex 子代理详情正文，查看 `src/demo.js`" }],
               },
             ],
           });
@@ -4565,11 +4362,7 @@ test("主/侧对等矩阵（真实 index.html + PC/手机双宽度）：全量�
           const microSample = entrySamples.find(item => item.phase === "microtask");
           assert.ok(microSample, "应采到点击子代理列表项后的同步过渡采样");
           assert.equal(microSample.relatedView, true, "点击后应立即进入关联子代理详情视图");
-          assert.equal(
-            microSample.panelHidden,
-            false,
-            `进入详情过渡期子代理列表不得提前隐藏露出主会话，实际=${JSON.stringify(entrySamples)}`,
-          );
+          assert.equal(microSample.panelHidden, false, `进入详情过渡期子代理列表不得提前隐藏露出主会话，实际=${JSON.stringify(entrySamples)}`);
           assert.equal(microSample.panelInert, true, "进入详情过渡期垫底列表须立即置 inert 禁交互");
           assert.equal(microSample.panelSuspendedClass, true, "进入详情过渡期垫底列表须挂载 subagents-mobile-suspended 类");
           assert.equal(microSample.panelLeft, 0, "进入详情过渡期垫底列表须留在视口 left=0 处覆盖下层");
@@ -4590,11 +4383,7 @@ test("主/侧对等矩阵（真实 index.html + PC/手机双宽度）：全量�
           menuCovered: !!document.querySelector('.session-related-menu-layer')?.inert,
           mainThreadId: document.querySelector('main.conversation')?.dataset.threadId
         })`);
-          assert.equal(
-            afterBackToList.listVisible,
-            true,
-            `UI-008：从列表整页进子智能体详情后返回必须回到列表整页，实际=${JSON.stringify(afterBackToList)}`,
-          );
+          assert.equal(afterBackToList.listVisible, true, `UI-008：从列表整页进子智能体详情后返回必须回到列表整页，实际=${JSON.stringify(afterBackToList)}`);
           assert.equal(afterBackToList.rowPresent, true);
           assert.equal(afterBackToList.hasListRoute, true);
           assert.equal(afterBackToList.menuCovered, true, "停留在列表整页时下层主会话菜单应保持覆盖冻结");
@@ -4623,9 +4412,7 @@ test("主/侧对等矩阵（真实 index.html + PC/手机双宽度）：全量�
 
           // 再经原生返回键退出列表整页：退回主会话并露出保持展开且从未清空的会话菜单
           await cdp.eval(`window.dispatchEvent(new CustomEvent('elves-native-back', { cancelable: true }))`);
-          await h.waitFor(
-            `!document.querySelector('.subagents-mobile') && document.querySelector('.session-related-menu-layer')?.inert === false`,
-          );
+          await h.waitFor(`!document.querySelector('.subagents-mobile') && document.querySelector('.session-related-menu-layer')?.inert === false`);
           await new Promise(resolve => setTimeout(resolve, 350));
 
           const listFlowDrops = await cdp.eval(`window.__menuDrops`);
@@ -4637,11 +4424,7 @@ test("主/侧对等矩阵（真实 index.html + PC/手机双宽度）：全量�
           const badRelatedCalls = mock.apiLog
             .slice(beforeRelatedCount)
             .filter(e => e.path === "/api/read/relatedThreads" && e.body?.threadId !== AGY_PARENT_ID);
-          assert.deepEqual(
-            badRelatedCalls,
-            [],
-            `进入/返回子智能体期间不得以子智能体 ID 发起 relatedThreads 请求，实际=${JSON.stringify(badRelatedCalls)}`,
-          );
+          assert.deepEqual(badRelatedCalls, [], `进入/返回子智能体期间不得以子智能体 ID 发起 relatedThreads 请求，实际=${JSON.stringify(badRelatedCalls)}`);
 
           // 2) 手机窄屏入口 2（会话菜单运行中条目直接进详情）：进入与返回过程菜单不清空、返回直接落回主会话（不误开列表页）
           await installMenuWatch();
@@ -4662,11 +4445,7 @@ test("主/侧对等矩阵（真实 index.html + PC/手机双宽度）：全量�
             [],
             `UI-007：从会话菜单直接点击运行中子智能体进出详情，菜单子智能体列表不得消失或置灰，实际=${JSON.stringify(directFlowDrops)}`,
           );
-          assert.equal(
-            await cdp.eval(`Boolean(document.querySelector('.subagents-mobile'))`),
-            false,
-            "从菜单直接进详情返回后不得误弹出子智能体列表页",
-          );
+          assert.equal(await cdp.eval(`Boolean(document.querySelector('.subagents-mobile'))`), false, "从菜单直接进详情返回后不得误弹出子智能体列表页");
 
           // 3) 手机窄屏入口 3（正文子智能体卡片）与入口切换往返：关闭菜单后点正文卡片 -> 返回主会话（菜单保持关闭且不误弹列表页）
           await cdp.clickSelector("#open-session-tools");
@@ -4684,11 +4463,7 @@ test("主/侧对等矩阵（真实 index.html + PC/手机双宽度）：全量�
           await h.waitFor(
             `document.querySelector('main.conversation')?.dataset.threadId === ${JSON.stringify(AGY_PARENT_ID)} && !document.querySelector('.related-session-exit-layer')`,
           );
-          assert.equal(
-            await cdp.eval(`Boolean(document.querySelector('.subagents-mobile'))`),
-            false,
-            "从正文卡片进详情返回后不得误弹出列表页",
-          );
+          assert.equal(await cdp.eval(`Boolean(document.querySelector('.subagents-mobile'))`), false, "从正文卡片进详情返回后不得误弹出列表页");
           assert.equal(
             await cdp.eval(`document.querySelector('.session-related-menu-layer')?.hidden === true`),
             true,
@@ -4714,11 +4489,7 @@ test("主/侧对等矩阵（真实 index.html + PC/手机双宽度）：全量�
             `document.querySelector('main.conversation')?.dataset.threadId === ${JSON.stringify(PARENT_ID)} && !document.querySelector('.related-session-exit-layer') && document.querySelector('.session-related-menu-layer')?.inert === false`,
           );
           const sideFlowDrops = await cdp.eval(`window.__menuDrops`);
-          assert.deepEqual(
-            sideFlowDrops,
-            [],
-            `手机进出侧边会话期间，主会话菜单子智能体列表不得消失，实际=${JSON.stringify(sideFlowDrops)}`,
-          );
+          assert.deepEqual(sideFlowDrops, [], `手机进出侧边会话期间，主会话菜单子智能体列表不得消失，实际=${JSON.stringify(sideFlowDrops)}`);
 
           // 4b) 手机打开“变更”、“文件”与“后台任务”全屏页期间，下层菜单与主会话均应冻结 inert；
           //     并验证变更退出 250ms 动画窗口内立即打开文件页不会发生脏 inert 解锁或抢焦
@@ -4882,16 +4653,8 @@ test("主/侧对等矩阵（真实 index.html + PC/手机双宽度）：全量�
             `document.querySelector('main.conversation')?.dataset.threadId === ${JSON.stringify(PARENT_ID)} && !document.querySelector('.related-session-exit-layer') && document.getElementById('related-session-back')?.hidden === true`,
             8000,
           );
-          assert.equal(
-            await cdp.eval(`Boolean(document.querySelector('.subagents-mobile'))`),
-            false,
-            "H2/H3 窄转宽后点击返回不得挂载移动端列表整页",
-          );
-          assert.equal(
-            await cdp.eval(`document.querySelector('main.conversation')?.inert === false`),
-            true,
-            "窄转宽返回主会话后主会话不得残留 inert",
-          );
+          assert.equal(await cdp.eval(`Boolean(document.querySelector('.subagents-mobile'))`), false, "H2/H3 窄转宽后点击返回不得挂载移动端列表整页");
+          assert.equal(await cdp.eval(`document.querySelector('main.conversation')?.inert === false`), true, "窄转宽返回主会话后主会话不得残留 inert");
 
           // 4f) 缺失主会话 404 退回欢迎页：打开移动端变更页期间触发缺失，须关闭变更页且重选正常会话后仍可打开会话菜单
           const MISSING_MAIN_ID = "thread-missing-suite13";
@@ -4949,11 +4712,7 @@ test("主/侧对等矩阵（真实 index.html + PC/手机双宽度）：全量�
           await h.waitFor(
             `!document.querySelector('.session-tools-screen.session-tools-visible:not(.subagents-mobile)') && document.querySelector('main.conversation')?.inert === false`,
           );
-          assert.equal(
-            await cdp.eval(`Boolean(history.state?.elvesTools)`),
-            false,
-            "跨断点隐藏变更页后应清除当前历史项的 elvesTools 路由键",
-          );
+          assert.equal(await cdp.eval(`Boolean(history.state?.elvesTools)`), false, "跨断点隐藏变更页后应清除当前历史项的 elvesTools 路由键");
           await cdp.send("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 2, mobile: true });
           await h.waitFor(`Boolean(document.querySelector('.session-related-menu [data-menu-key="task-records"]'))`);
           await cdp.clickSelector('.session-related-menu [data-menu-key="task-records"]');

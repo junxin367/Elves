@@ -4,14 +4,7 @@ import { closeHistory } from "../../vendor/prosemirror.esm.js";
 import { updateComposer } from "../../core/actions.js";
 import { getMainPaneComposer, getMainPaneRef, readMainComposerState } from "../../core/pane-registry.js";
 import { rememberDraft } from "./drafts.js";
-import {
-  getPromptPmView,
-  promptSelection,
-  promptSkillPlacements,
-  setPromptSelection,
-  skillNodeKey,
-  writePromptContent,
-} from "./prompt-editor.js";
+import { getPromptPmView, promptSelection, promptSkillPlacements, setPromptSelection, skillNodeKey, writePromptContent } from "./prompt-editor.js";
 
 export function renderSelectedSkills(promptOverride = null, options = {}) {
   const prompt = promptOverride || getMainPaneRef("prompt");

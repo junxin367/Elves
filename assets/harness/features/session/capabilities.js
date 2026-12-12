@@ -21,9 +21,7 @@ export function antigravityThreadId(id) {
   return typeof id === "string" && /^antigravity-[A-Za-z0-9_-]{1,100}$/i.test(id);
 }
 export function activeBackend() {
-  return readMainSessionState().creating
-    ? creationBackend
-    : conversationBackend(readMainSessionState().thread || { id: readMainSessionState().selectedId });
+  return readMainSessionState().creating ? creationBackend : conversationBackend(readMainSessionState().thread || { id: readMainSessionState().selectedId });
 }
 export function isClaude() {
   return activeBackend() === "claude";
@@ -37,9 +35,7 @@ export function claudeNativeQueue(targetThread = readMainSessionState().thread, 
 export function queueCapability(name, id = readMainSessionState().selectedId, targetThread = null) {
   const matchedThread = targetThread || (readMainSessionState().thread?.id === id ? readMainSessionState().thread : null);
   // Claude 与 Antigravity 队列能力由当前会话报告；Codex 桌面离线时也必须保留已支持的图片编辑与回执恢复。
-  return claudeThreadId(id) ||
-    antigravityThreadId(id) ||
-    (matchedThread?.id === id && ["claude", "antigravity"].includes(matchedThread?.backend))
+  return claudeThreadId(id) || antigravityThreadId(id) || (matchedThread?.id === id && ["claude", "antigravity"].includes(matchedThread?.backend))
     ? matchedThread?.id === id && matchedThread.capabilities?.[name] === true
     : session?.capabilities?.[name] === true;
 }
@@ -96,10 +92,8 @@ export function approvalsAllowed(target = null) {
   return session?.allowApprovals === true;
 }
 export function backendCapability(name, backend = activeBackend()) {
-  if (backend === "claude" && ["imageInput", "projectlessCreation", "sendText"].includes(name))
-    return session?.capabilities?.claudeSessions === true;
-  if (backend === "antigravity" && ["imageInput", "projectlessCreation", "sendText"].includes(name))
-    return session?.capabilities?.antigravitySessions === true;
+  if (backend === "claude" && ["imageInput", "projectlessCreation", "sendText"].includes(name)) return session?.capabilities?.claudeSessions === true;
+  if (backend === "antigravity" && ["imageInput", "projectlessCreation", "sendText"].includes(name)) return session?.capabilities?.antigravitySessions === true;
   return session?.capabilities?.[name] === true;
 }
 export function conversationBackend(item, fallbackId = "") {
@@ -144,8 +138,7 @@ export function subagentsEnabled(id = undefined) {
   const targetId = explicitId ? (typeof id === "string" ? id : "") : state.selectedId;
   if (state.creating && (!explicitId || !targetId)) return false;
   const matchedThread = state.thread && (!targetId || state.thread.id === targetId) ? state.thread : null;
-  const fallbackBackend =
-    typeof activeBackend === "function" ? activeBackend() : isClaude() ? "claude" : isAntigravity() ? "antigravity" : "codex";
+  const fallbackBackend = typeof activeBackend === "function" ? activeBackend() : isClaude() ? "claude" : isAntigravity() ? "antigravity" : "codex";
   const targetBackend = explicitId
     ? targetId && typeof conversationBackend === "function"
       ? conversationBackend(matchedThread || { id: targetId }, targetId)
@@ -171,8 +164,7 @@ export function sideThreadsEnabled(id = undefined) {
   const explicitId = id !== undefined;
   const targetId = explicitId ? (typeof id === "string" ? id : "") : state.selectedId;
   const matchedThread = state.thread && (!targetId || state.thread.id === targetId) ? state.thread : null;
-  const fallbackBackend =
-    typeof activeBackend === "function" ? activeBackend() : isClaude() ? "claude" : isAntigravity() ? "antigravity" : "codex";
+  const fallbackBackend = typeof activeBackend === "function" ? activeBackend() : isClaude() ? "claude" : isAntigravity() ? "antigravity" : "codex";
   const targetBackend = explicitId
     ? targetId && typeof conversationBackend === "function"
       ? conversationBackend(matchedThread || { id: targetId }, targetId)
@@ -359,8 +351,7 @@ export function syncAntigravityGoalCapability(instanceId, supported, { cwdKey = 
   const expectedCwdKey = typeof cwdKey === "string" ? cwdKey : "";
   for (const pane of getSubscribedConversationPanes(null, { includeMain: true })) {
     const thread = pane?.state?.thread;
-    if (!thread || pane.state?.creating || thread.backend !== "antigravity" || thread.viewKind === "subagent" || thread.ephemeral === true)
-      continue;
+    if (!thread || pane.state?.creating || thread.backend !== "antigravity" || thread.viewKind === "subagent" || thread.ephemeral === true) continue;
     // 严格按实例与归一化工作目录隔离（空仅匹配空，防止无项目探测与有项目会话互相串味）。
     if (instanceId && thread.instanceId !== instanceId) continue;
     if (typeof matchCwdKey === "function") {
@@ -462,8 +453,7 @@ export function threadActionReadOnly(action, id = readMainSessionState().selecte
   );
 }
 export function threadReadOnlyMessage(targetThread = null) {
-  const resolved =
-    targetThread || (readMainSessionState().thread?.id === readMainSessionState().selectedId ? readMainSessionState().thread : null);
+  const resolved = targetThread || (readMainSessionState().thread?.id === readMainSessionState().selectedId ? readMainSessionState().thread : null);
   return session?.readOnly
     ? "当前设备为只读模式"
     : typeof resolved?.readOnlyReason === "string" && resolved.readOnlyReason.trim()
@@ -479,16 +469,7 @@ export function isActiveThread() {
 function computerUseTool(item) {
   const surfaces = [item?.toolSurface, item?._meta?.["codex/toolSurface"], item?.result?._meta?.["codex/toolSurface"]];
   if (surfaces.some(surface => surface?.kind === "browserUse") || item?.pluginId === "unified-computer-use@openai-bundled") return true;
-  const names = [
-    item?.tool,
-    item?.name,
-    item?.server,
-    item?.pluginId,
-    item?.type,
-    item?.arguments?.name,
-    item?.arguments?.tool,
-    item?.result?.name,
-  ]
+  const names = [item?.tool, item?.name, item?.server, item?.pluginId, item?.type, item?.arguments?.name, item?.arguments?.tool, item?.result?.name]
     .filter(value => typeof value === "string")
     .join(" ");
   return /(?:computer|browser)[\s_-]*use/i.test(names);

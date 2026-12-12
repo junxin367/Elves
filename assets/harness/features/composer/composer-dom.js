@@ -57,8 +57,7 @@ export function createComposerDom({ pane, capabilities = {}, semanticIds = false
     ]);
     projectSelect.searchMode = "auto";
     // 用户要求项目搜索按数量自动显示；PC 在打开时有搜索框才直接聚焦，少量选项与触屏继续聚焦选项。
-    projectSelect.selectFocusSearch = () =>
-      !isAndroidContainer() && (isElvesClient() || matchMedia("(hover: hover) and (pointer: fine)").matches);
+    projectSelect.selectFocusSearch = () => !isAndroidContainer() && (isElvesClient() || matchMedia("(hover: hover) and (pointer: fine)").matches);
     projectSelect.popupClassName = "project-picker-popup";
     projectSelect.popupDirection = "up";
     projectSelect.popupWidth = 400;

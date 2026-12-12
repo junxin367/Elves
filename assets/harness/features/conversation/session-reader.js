@@ -16,22 +16,10 @@ import { antigravityThreadId, backendConnected, claudeThreadId, panePollingEnabl
 import { foregroundReadGeneration } from "../session/connection-state.js";
 import { rememberThreadDisplay } from "../session/thread-display.js";
 import { threadDeleted } from "../sidebar/deletion-state.js";
-import {
-  checkPendingCompactionReceipt,
-  compactionVersion,
-  currentCompaction,
-  normalizeCompaction,
-  reconcileCompaction,
-} from "./compaction.js";
+import { checkPendingCompactionReceipt, compactionVersion, currentCompaction, normalizeCompaction, reconcileCompaction } from "./compaction.js";
 import { clearThreadInlineError, legacySentDisplayTurn, visibleMessageAnchor } from "./history-state.js";
 import * as historyMod from "./history.js";
-import {
-  cloneTurnsMap,
-  getLiveThreadStore,
-  liveThreadMatchesFingerprint,
-  putLiveThreadStore,
-  removeLiveThreadStore,
-} from "./live-store.js";
+import { cloneTurnsMap, getLiveThreadStore, liveThreadMatchesFingerprint, putLiveThreadStore, removeLiveThreadStore } from "./live-store.js";
 import {
   applySideIdleReleasedToThread,
   canSessionAcceptEvents,
@@ -397,8 +385,7 @@ export function createSessionDataController({
 
   function maybeCheckPendingCompaction() {
     const threadId = activeThreadId();
-    if (!threadId || !writableMode || isDisposed() || !isVisible() || !isPaneOnline() || document.hidden || getPageLeaving() || isEnded())
-      return;
+    if (!threadId || !writableMode || isDisposed() || !isVisible() || !isPaneOnline() || document.hidden || getPageLeaving() || isEnded()) return;
     void checkPendingCompactionReceipt(threadId)?.catch?.(() => {});
   }
 
@@ -421,9 +408,7 @@ export function createSessionDataController({
         }
       }
     } else if ((reqState?.completed?.size > 0 || reqState?.resolvedRequestIds?.size > 0) && Array.isArray(targetThread.requests)) {
-      const remaining = targetThread.requests.filter(
-        req => !reqState.completed?.has(JSON.stringify(req?.id)) && !reqState.resolvedRequestIds?.has(req?.id),
-      );
+      const remaining = targetThread.requests.filter(req => !reqState.completed?.has(JSON.stringify(req?.id)) && !reqState.resolvedRequestIds?.has(req?.id));
       if (remaining.length !== targetThread.requests.length) {
         targetThread.requests = remaining;
         if (!remaining.length && targetThread.priority?.attentionState === "waiting") {
@@ -444,14 +429,7 @@ export function createSessionDataController({
     syncedLiveTouchRevision = liveStore?.touchRevision || 0;
   }
 
-  function syncLiveStore({
-    markFresh = false,
-    broadcast = false,
-    resetTouches = false,
-    touchTurns = null,
-    touchItems = null,
-    touchFields = null,
-  } = {}) {
+  function syncLiveStore({ markFresh = false, broadcast = false, resetTouches = false, touchTurns = null, touchItems = null, touchFields = null } = {}) {
     const threadId = activeThreadId();
     const scope = activeScope();
     // 离页挂起（suspendPage 先置 pageLeaving=true）仍须将最后阅读锚点落盘到本地内存 liveStore，
@@ -605,9 +583,7 @@ export function createSessionDataController({
     for (const epoch of liveStore?.retiredQueueEpochs || []) retired.add(epoch);
     const candidate =
       liveStore?.queueSnapshotVersion ||
-      (isVersionedQueueSnapshot(liveStore?.thread)
-        ? { queueEpoch: liveStore.thread.queueEpoch, queueRevision: liveStore.thread.queueRevision }
-        : null);
+      (isVersionedQueueSnapshot(liveStore?.thread) ? { queueEpoch: liveStore.thread.queueEpoch, queueRevision: liveStore.thread.queueRevision } : null);
     if (candidate) {
       const evaluation = evaluateQueueSnapshot({
         currentVersion: state.queueSnapshotVersion,
@@ -752,12 +728,7 @@ export function createSessionDataController({
       state.sideHistoryVersion = liveStore.sideHistoryVersion ?? state.sideHistoryVersion;
       const nextAvailability = state.thread ? resolveAvailabilityFromThread(state.thread) : "active";
       const nextFreshness = liveStore.syncState === "live" ? "fresh" : "stale";
-      if (
-        !fromLiveEvent ||
-        !state.historyInitialized ||
-        state.lifecycle.availability !== nextAvailability ||
-        state.lifecycle.freshness !== nextFreshness
-      ) {
+      if (!fromLiveEvent || !state.historyInitialized || state.lifecycle.availability !== nextAvailability || state.lifecycle.freshness !== nextFreshness) {
         dispatchLifecycle({ type: "HYDRATE_LIVE", thread: state.thread, syncState: liveStore.syncState });
       }
     }
@@ -806,33 +777,13 @@ export function createSessionDataController({
   function scheduleSessionPoll() {
     clearTimeout(pollTimer);
     pollTimer = null;
-    if (
-      !allowPoll ||
-      !activeThreadId() ||
-      isDisposed() ||
-      !isVisible() ||
-      !isPaneOnline() ||
-      document.hidden ||
-      getPageLeaving() ||
-      isEnded()
-    )
-      return;
+    if (!allowPoll || !activeThreadId() || isDisposed() || !isVisible() || !isPaneOnline() || document.hidden || getPageLeaving() || isEnded()) return;
     const allowed = panePollingEnabled(paneMode, activeThreadId(), state.thread);
     if (!allowed) return;
     // 与原关联会话保持一致：仅在当前面板可见且在线时每 2 秒只读补齐，隐藏/后台/关闭标签立即停止。
     pollTimer = setTimeout(async () => {
       pollTimer = null;
-      if (
-        !allowPoll ||
-        !activeThreadId() ||
-        isDisposed() ||
-        !isVisible() ||
-        !isPaneOnline() ||
-        document.hidden ||
-        getPageLeaving() ||
-        !isScopeValid()
-      )
-        return;
+      if (!allowPoll || !activeThreadId() || isDisposed() || !isVisible() || !isPaneOnline() || document.hidden || getPageLeaving() || !isScopeValid()) return;
       try {
         await reloadSessionThread();
       } catch {}
@@ -911,8 +862,7 @@ export function createSessionDataController({
       return { decision: "ignore", applied: false, needsReload: false, removedMessage: false, sentDisplayChanged: false };
     }
     const retired = ensureRetiredQueueEpochs();
-    const hadKnownQueue =
-      (state.thread?.id === targetId && Array.isArray(state.thread.queuedMessages)) || Array.isArray(state.notifiedQueue);
+    const hadKnownQueue = (state.thread?.id === targetId && Array.isArray(state.thread.queuedMessages)) || Array.isArray(state.notifiedQueue);
     const previousMessages =
       state.thread?.id === targetId && Array.isArray(state.thread.queuedMessages)
         ? state.thread.queuedMessages
@@ -963,9 +913,7 @@ export function createSessionDataController({
       const queuePatch = {
         queuedMessages: messages,
         ...(Array.isArray(edits) ? { queuedEdits: edits } : {}),
-        ...(evaluation.nextVersion
-          ? { queueEpoch: evaluation.nextVersion.queueEpoch, queueRevision: evaluation.nextVersion.queueRevision }
-          : {}),
+        ...(evaluation.nextVersion ? { queueEpoch: evaluation.nextVersion.queueEpoch, queueRevision: evaluation.nextVersion.queueRevision } : {}),
         ...(editReadinessChanged ? { messageEditReady: false, editableMessage: null } : {}),
       };
       state.thread = {
@@ -1092,8 +1040,7 @@ export function createSessionDataController({
       isVersionedQueueSnapshot(latest) &&
       state.queueSnapshotVersion.queueEpoch === latest.queueEpoch &&
       latest.queueRevision === state.queueSnapshotVersion.queueRevision &&
-      (hasRicherQueueAttachments(previousMessages, latest.queuedMessages) ||
-        hasRicherQueueEditAttachments(previousEdits, latest.queuedEdits));
+      (hasRicherQueueAttachments(previousMessages, latest.queuedMessages) || hasRicherQueueEditAttachments(previousEdits, latest.queuedEdits));
     if (evaluation.decision === "apply" || sameVersionEnrich) {
       if (evaluation.retireEpoch) retired.add(evaluation.retireEpoch);
       if (!sameVersionEnrich) {
@@ -1205,9 +1152,7 @@ export function createSessionDataController({
     // 未加载过正文的 404 unknown thread / no rollout 走 missing 占位（支持点击“重新检查”）；
     // 其余临时侧边缺失证据（410 / side_thread_expired / 503 / 中文404 / 已有正文）统一进 SIDE_EXPIRED 保留正文与草稿。
     const isUnknownNeverLoaded =
-      code === 404 &&
-      state.turns.size === 0 &&
-      /(?:unknown thread:|no rollout found for thread id |session not found|trajectory not found)/i.test(msg);
+      code === 404 && state.turns.size === 0 && /(?:unknown thread:|no rollout found for thread id |session not found|trajectory not found)/i.test(msg);
     const isExpiredError = effectiveSideMode() && ephemeral !== false && !isUnknownNeverLoaded;
     if (isExpiredError) {
       dispatchLifecycle(
@@ -1234,26 +1179,14 @@ export function createSessionDataController({
     if (!threadId || !scope || (expectedEpoch != null && expectedEpoch !== epoch)) {
       return { ok: false, reason: "unavailable" };
     }
-    if (
-      !isScopeValid() ||
-      !isVisible() ||
-      getPageLeaving() ||
-      document.hidden ||
-      threadDeleted(threadId) ||
-      !canSessionReadHistory(state.lifecycle)
-    ) {
+    if (!isScopeValid() || !isVisible() || getPageLeaving() || document.hidden || threadDeleted(threadId) || !canSessionReadHistory(state.lifecycle)) {
       return { ok: false, reason: "unavailable" };
     }
     const generation = foregroundReadGeneration;
     if ((older || itemsTurnId) && state.transcriptChecking) {
       return { ok: false, reason: "unavailable" };
     }
-    if (
-      historyRequest?.generation === generation &&
-      historyRequest.threadId === threadId &&
-      historyRequest.epoch === epoch &&
-      historyRequest.scope === scope
-    ) {
+    if (historyRequest?.generation === generation && historyRequest.threadId === threadId && historyRequest.epoch === epoch && historyRequest.scope === scope) {
       if (!older) historyRequest.latestPending = true;
       return historyRequest.promise;
     }
@@ -1391,14 +1324,7 @@ export function createSessionDataController({
    * 将共享 `liveStore` 中需要保留的实时尾叠加层轮次预灌入 `state`，统一借由 `applyHistoryPageToState -> mergeHistoryTurn`
    * 完成单调合并（同 ID 绝不截断且允许服务端终态自然推进，未落盘尾轮严格置于尾部不破坏 `refreshedTopCursor`）。
    */
-  function seedLiveTailOverlayBeforeHistoryApply({
-    scope,
-    threadId,
-    result,
-    readVersion,
-    liveStoreAtStart = null,
-    liveTouchRevAtStart = 0,
-  }) {
+  function seedLiveTailOverlayBeforeHistoryApply({ scope, threadId, result, readVersion, liveStoreAtStart = null, liveTouchRevAtStart = 0 }) {
     if (!scope || !threadId) return { overlayTurnIds: [], elevatedVersion: null };
     const liveStore = getLiveThreadStore(scope, threadId);
     if (!(liveStore?.turns instanceof Map) || liveStore.turns.size === 0) {
@@ -1413,11 +1339,7 @@ export function createSessionDataController({
     const windowLastTurnId = pageTurns.find(t => typeof t?.id === "string" && t.id)?.id || null;
     const maxWindowTurnSeq = computeMaxWindowTurnSeq(pageTurns);
     const authoritativeTurnIds = Array.isArray(result?.turnIds) ? new Set(result.turnIds) : null;
-    const claudeOrder = Array.isArray(state.claudeOrder)
-      ? state.claudeOrder
-      : Array.isArray(liveStore.claudeOrder)
-        ? liveStore.claudeOrder
-        : null;
+    const claudeOrder = Array.isArray(state.claudeOrder) ? state.claudeOrder : Array.isArray(liveStore.claudeOrder) ? liveStore.claudeOrder : null;
     const liveEntries = [...liveStore.turns.entries()];
     let lastSharedIdx = -1;
     for (let i = 0; i < liveEntries.length; i++) {
@@ -1443,13 +1365,10 @@ export function createSessionDataController({
       const touchedInLiveStore = Boolean(liveStore.touchedTurns?.has?.(liveTurnId));
       // 本地已终态而服务端快照仍未终态（如 Claude _nativeUserId 滞后快照）时，必须提升版本防倒退；
       // 反向（服务端已终态而本地仍 inProgress）保持不提升，自然采纳服务端终态不死锁。
-      const liveCompletedVsServerPending =
-        TERMINAL_TURN_STATUSES.has(liveTurn.status) && Boolean(serverTurn) && !TERMINAL_TURN_STATUSES.has(serverTurn.status);
+      const liveCompletedVsServerPending = TERMINAL_TURN_STATUSES.has(liveTurn.status) && Boolean(serverTurn) && !TERMINAL_TURN_STATUSES.has(serverTurn.status);
       const anyItemTouchedAfterStart =
         Array.isArray(liveTurn.items) &&
-        liveTurn.items.some(
-          item => typeof item?.id === "string" && item.id && afterStartProbe.isItemTouchedAfter(`${liveTurnId}:${item.id}`),
-        );
+        liveTurn.items.some(item => typeof item?.id === "string" && item.id && afterStartProbe.isItemTouchedAfter(`${liveTurnId}:${item.id}`));
       const elevatedFields = [];
       for (const field of ["diff", "plan"]) {
         if (afterStartProbe.isFieldTouchedAfter(`${liveTurnId}:${field}`)) elevatedFields.push(field);
@@ -1538,11 +1457,7 @@ export function createSessionDataController({
     const authoritativeTurnIds = Array.isArray(result?.turnIds) ? new Set(result.turnIds) : null;
 
     if (liveStore?.turns instanceof Map && liveStore.turns.size > 0) {
-      const claudeOrder = Array.isArray(state.claudeOrder)
-        ? state.claudeOrder
-        : Array.isArray(liveStore.claudeOrder)
-          ? liveStore.claudeOrder
-          : null;
+      const claudeOrder = Array.isArray(state.claudeOrder) ? state.claudeOrder : Array.isArray(liveStore.claudeOrder) ? liveStore.claudeOrder : null;
       const liveEntries = [...liveStore.turns.entries()];
       let lastSharedIdx = -1;
       for (let i = 0; i < liveEntries.length; i++) {
@@ -1620,8 +1535,7 @@ export function createSessionDataController({
         const inAround = serverTurn !== null;
         const isActiveOrPreview = isActiveOrPreviewLiveTurn(tid, turn, activeIds);
         const stateTurnNewer = (state.turnVersions.get(tid) || 0) > readVersion;
-        const localCompletedVsServerPending =
-          TERMINAL_TURN_STATUSES.has(turn.status) && Boolean(serverTurn) && !TERMINAL_TURN_STATUSES.has(serverTurn.status);
+        const localCompletedVsServerPending = TERMINAL_TURN_STATUSES.has(turn.status) && Boolean(serverTurn) && !TERMINAL_TURN_STATUSES.has(serverTurn.status);
         const elevatedItemKeys = new Set();
         if (Array.isArray(turn.items)) {
           for (const item of turn.items) {
@@ -1725,15 +1639,7 @@ export function createSessionDataController({
     return true;
   }
 
-  async function readSessionHistoryPage(
-    older,
-    itemsTurnId,
-    generation,
-    threadId,
-    epoch,
-    scope = activeScope(),
-    { replaceDetachedWindow = false } = {},
-  ) {
+  async function readSessionHistoryPage(older, itemsTurnId, generation, threadId, epoch, scope = activeScope(), { replaceDetachedWindow = false } = {}) {
     if (
       !isScopeValid() ||
       !scope ||
@@ -1841,8 +1747,7 @@ export function createSessionDataController({
       if (claudeThreadId(threadId)) {
         const liveStoreForPlan = replacingDetached ? getLiveThreadStore(scope, threadId) : null;
         const planTouchedAfterStart =
-          replacingDetached &&
-          createLiveStoreTouchProbe(liveStoreForPlan, liveStoreAtStart, liveTouchRevAtStart).isFieldTouchedAfter("$session:plan");
+          replacingDetached && createLiveStoreTouchProbe(liveStoreForPlan, liveStoreAtStart, liveTouchRevAtStart).isFieldTouchedAfter("$session:plan");
         if (planTouchedAfterStart && Array.isArray(liveStoreForPlan?.sessionPlan)) {
           // ARCH-004 Phase 4：DETACHED 回到最新尾挂起期间收到更新的 sessionPlan，优先采纳 liveStore 最新计划并推进字段版本防倒覆。
           state.sessionPlan = liveStoreForPlan.sessionPlan;
@@ -1927,14 +1832,7 @@ export function createSessionDataController({
         if (!isDetachedWindow()) {
           onAfterHistoryPage({ result, threadId, latestPage, older, itemsTurnId, wasInitialized, wakeEditReceipt });
         }
-      } else if (
-        !isDetachedWindow() &&
-        latestPage &&
-        paneMode === "side" &&
-        isVisible() &&
-        !isActiveThread() &&
-        state.thread?.hasUnreadTurn === true
-      ) {
+      } else if (!isDetachedWindow() && latestPage && paneMode === "side" && isVisible() && !isActiveThread() && state.thread?.hasUnreadTurn === true) {
         onMarkVisibleRead?.(!wasInitialized);
       }
       return { ok: true, applied: true };
@@ -1963,15 +1861,7 @@ export function createSessionDataController({
       if (onMissingThread) {
         const handledMissing = await onMissingThread(threadId, error);
         if (handledMissing) return { ok: false, reason: "missing_thread", error };
-      } else if (
-        isMissingThreadErrorForSession(
-          error,
-          threadId,
-          effectiveSideMode() ? "side" : paneMode,
-          effectiveThreadForMissingCheck(),
-          activeScope(),
-        )
-      ) {
+      } else if (isMissingThreadErrorForSession(error, threadId, effectiveSideMode() ? "side" : paneMode, effectiveThreadForMissingCheck(), activeScope())) {
         handleMissingOrExpired(error, threadId);
         return { ok: false, reason: "missing_thread", error };
       }
@@ -2012,12 +1902,7 @@ export function createSessionDataController({
     }
   }
 
-  async function reloadSessionThread({
-    allowMissingCheck = false,
-    skipInitialHistoryIfFresh = false,
-    expectedEpoch = null,
-    initialSelection = false,
-  } = {}) {
+  async function reloadSessionThread({ allowMissingCheck = false, skipInitialHistoryIfFresh = false, expectedEpoch = null, initialSelection = false } = {}) {
     const threadId = activeThreadId();
     const epoch = activeBindingEpoch();
     const scope = activeScope();
@@ -2036,12 +1921,7 @@ export function createSessionDataController({
       reloadSkipHistoryIfFresh = false;
     }
     const generation = foregroundReadGeneration;
-    if (
-      threadRequest?.generation === generation &&
-      threadRequest.threadId === threadId &&
-      threadRequest.epoch === epoch &&
-      threadRequest.scope === scope
-    ) {
+    if (threadRequest?.generation === generation && threadRequest.threadId === threadId && threadRequest.epoch === epoch && threadRequest.scope === scope) {
       threadRequest.again = true;
       threadRequest.nextAllowMissingCheck = threadRequest.nextAllowMissingCheck || allowMissingCheck;
       if (allowMissingCheck) threadRequest.allowMissingCheck = true;
@@ -2123,13 +2003,7 @@ export function createSessionDataController({
             });
             if (handledMissing) return;
           } else if (
-            isMissingThreadErrorForSession(
-              error,
-              threadId,
-              effectiveSideMode() ? "side" : paneMode,
-              effectiveThreadForMissingCheck(),
-              activeScope(),
-            )
+            isMissingThreadErrorForSession(error, threadId, effectiveSideMode() ? "side" : paneMode, effectiveThreadForMissingCheck(), activeScope())
           ) {
             if (request.again && request.nextAllowMissingCheck) continue;
             if (historyRead) {
@@ -2259,10 +2133,7 @@ export function createSessionDataController({
           return;
         }
         const wasActiveBeforeThreadLoaded = !isSessionHardEnded(state.lifecycle);
-        const { historyPromise: lifecycleHistoryRead } = dispatchLifecycle(
-          { type: "THREAD_LOADED", thread: latest, requestId: readVer },
-          { threadId, epoch },
-        );
+        const { historyPromise: lifecycleHistoryRead } = dispatchLifecycle({ type: "THREAD_LOADED", thread: latest, requestId: readVer }, { threadId, epoch });
         if (lifecycleHistoryRead && !historyRead) historyRead = lifecycleHistoryRead;
         onSyncSubagentMetaBar?.();
         onThreadLoaded?.(latest);
@@ -2293,9 +2164,7 @@ export function createSessionDataController({
             ? {
                 ...currentLive,
                 turns: state.turns,
-                knownTurnCount: Number.isInteger(currentLive.knownTurnCount)
-                  ? currentLive.knownTurnCount + addedTurns
-                  : currentLive.knownTurnCount,
+                knownTurnCount: Number.isInteger(currentLive.knownTurnCount) ? currentLive.knownTurnCount + addedTurns : currentLive.knownTurnCount,
               }
             : null;
           const matched = liveThreadMatchesFingerprint(effectiveStore, latest);
@@ -2473,8 +2342,7 @@ export function createSessionDataController({
       state.statusVersion++;
       state.notifiedStatus = params.status;
       if (Object.hasOwn(params, "passiveActiveTurnId")) {
-        state.notifiedPassiveTurnId =
-          typeof params.passiveActiveTurnId === "string" && params.passiveActiveTurnId ? params.passiveActiveTurnId : null;
+        state.notifiedPassiveTurnId = typeof params.passiveActiveTurnId === "string" && params.passiveActiveTurnId ? params.passiveActiveTurnId : null;
         state.notifiedPassiveStartedAtMs = Number.isFinite(params.passiveStartedAtMs) ? params.passiveStartedAtMs : null;
       }
     } else if (method === "thread/tokenUsage/updated") {

@@ -136,8 +136,7 @@ function prepareComposerPass(ctx, { followEnd = false } = {}) {
   const id = getThreadId();
   const creating = isCreating();
   const t = activeThread();
-  const subagentView =
-    !fixedThread && (pane.state.relatedView?.kind === "subagent" || relatedSessionView?.kind === "subagent" || t?.viewKind === "subagent");
+  const subagentView = !fixedThread && (pane.state.relatedView?.kind === "subagent" || relatedSessionView?.kind === "subagent" || t?.viewKind === "subagent");
   const mainExpiredBeforeLoad = !fixedThread && !creating && !!id && sideThreadExpired(id);
   const composerMode = subagentView
     ? "closed"
@@ -161,9 +160,7 @@ function prepareComposerPass(ctx, { followEnd = false } = {}) {
   if (expired) {
     const idleReleased = composerMode === "idle_released_banner";
     expiredTitle.textContent = idleReleased ? "临时侧边已闲置退订" : "侧边会话已过期";
-    expiredDesc.textContent = idleReleased
-      ? "已保留当前消息供查看；临时会话无法恢复执行，请新建侧边会话继续。"
-      : "该会话已结束，当前仅可查看已保留的消息。";
+    expiredDesc.textContent = idleReleased ? "已保留当前消息供查看；临时会话无法恢复执行，请新建侧边会话继续。" : "该会话已结束，当前仅可查看已保留的消息。";
   }
   ownershipBanner.hidden = !ownedElsewhere;
   pendingArea.hidden = subagentView;
@@ -187,10 +184,7 @@ function prepareComposerPass(ctx, { followEnd = false } = {}) {
   let activeSubmission = state.sendingSubmission || activity?.sending || null;
   // 用户要求修复 AGY 已有回复/思考中仍持续显示“同步中…”：同步阶段一旦本轮回复/思考到达，或目标会话已加载且进入执行/消息可见，
   // 必须在计算 busySending / attachments / sendBtn 禁用态之前立即释放，避免本次渲染遗留禁用态。
-  if (
-    activeSubmission?.phase === "syncing" &&
-    sendSyncSatisfied(activeSubmission, { creating, selectedId: id, thread: t, turns: pane.state.turns, active })
-  ) {
+  if (activeSubmission?.phase === "syncing" && sendSyncSatisfied(activeSubmission, { creating, selectedId: id, thread: t, turns: pane.state.turns, active })) {
     activeSubmission.release?.();
     activity = readCurrentActivity();
     activeSubmission = state.sendingSubmission || activity?.sending || null;
@@ -253,11 +247,7 @@ export function deriveComposerSnapshot(ctx, prepared) {
   const text = promptPlainText(prompt);
   const cmdCtx = { creating, threadId: id, thread: t, instanceId, projectId: projectSelect?.value || "" };
   const backendGoalReady =
-    backend === "claude"
-      ? claudeCommandSupported("goal", cmdCtx)
-      : backend === "antigravity"
-        ? antigravityCommandSupported("goal", cmdCtx)
-        : true;
+    backend === "claude" ? claudeCommandSupported("goal", cmdCtx) : backend === "antigravity" ? antigravityCommandSupported("goal", cmdCtx) : true;
   const goalAllowed = backendGoalReady && supportsSessionGoalComposer(t, { creating, fixedThread });
   const typedGoal = resolveTypedGoalPrefix(text, {
     backend,
@@ -312,8 +302,7 @@ export function deriveComposerSnapshot(ctx, prepared) {
   // 定时发送只是保存消息、到期才走普通发送：执行中或压缩中都能设置，不受下面的即时发送限制。
   const scheduling = !editing && !goalMode && !!state.selectedScheduledAt;
   const compactionSendReason = compacting && !goalMode && !editing && !scheduling ? compactionQueueSendReason(id) : "";
-  const queueOnly =
-    !scheduling && backend !== "claude" && backend !== "antigravity" && compacting && !goalMode && !editing && !compactionSendReason;
+  const queueOnly = !scheduling && backend !== "claude" && backend !== "antigravity" && compacting && !goalMode && !editing && !compactionSendReason;
 
   const unsupportedFiles = attachments.localInputsPayload().length > 0 && session?.capabilities?.localFileInput !== true;
   const inputImages = attachments.imagesPayload();
@@ -526,8 +515,7 @@ export function deriveComposerSnapshot(ctx, prepared) {
   // - 历史 Claude 侧边面板无缓存时保持只读（避免每 60s 反复发送必返 catalogComplete:false 的无效请求，留待点开菜单时传 includeAvailable:true）；
   // - 已有缓存且需后台核对/过期时（含 Claude），带 includeAvailable:true 与 background:true 后台刷新，绝不污染错误提示。
   const sideInstanceConfirmed = !id || threadInstanceConfirmed(id, backend, t);
-  const sideStaleCatalog =
-    paneCatalog.loadedAt > 0 && (paneCatalog.needsRevalidate === true || catalogNeedsRefresh({ loadedAt: paneCatalog.loadedAt }));
+  const sideStaleCatalog = paneCatalog.loadedAt > 0 && (paneCatalog.needsRevalidate === true || catalogNeedsRefresh({ loadedAt: paneCatalog.loadedAt }));
   const sideNeedsCatalog = sideStaleCatalog || (!paneCatalog.loadedAt && backend !== "claude");
   const shouldLoadSideCatalog = Boolean(
     fixedThread &&
@@ -557,8 +545,7 @@ export function deriveComposerSnapshot(ctx, prepared) {
     backend !== "claude" ||
     Boolean(typeof paneCatalog === "object" && paneCatalog ? paneCatalog.loadedAt : modelsLoadedAt) ||
     Boolean(t?.model || (!fixedThread && currentThreadDisplay()?.model));
-  const supportsQueueNow =
-    backend === "claude" ? Boolean(claudeNativeQ) : typeof t?.capabilities?.queue === "boolean" ? t.capabilities.queue : true;
+  const supportsQueueNow = backend === "claude" ? Boolean(claudeNativeQ) : typeof t?.capabilities?.queue === "boolean" ? t.capabilities.queue : true;
   // ARCH-003 单源收口：发送按钮禁用态（blockedBy）统一交由 core/action-guards.js::resolveComposerBlockedState 裁决，
   // 消除输入区视图层禁用态与 canSendMainComposerMessage() / sendSessionMessage() 之间的语义分裂。
   const rawBlockedGuardSnapshot = {
@@ -650,11 +637,7 @@ export function deriveComposerSnapshot(ctx, prepared) {
           : "";
       const modeState = typeof effectiveSendMode !== "undefined" ? effectiveSendMode : null;
       const runningPlaceholder =
-        modeState?.effective === "steer"
-          ? "继续输入，发送后将直接引导当前任务…"
-          : modeState?.restricted
-            ? `${modeState.restrictedReason}…`
-            : "";
+        modeState?.effective === "steer" ? "继续输入，发送后将直接引导当前任务…" : modeState?.restricted ? `${modeState.restrictedReason}…` : "";
       return typeof deleting === "boolean" && deleting
         ? "此会话正在删除或待核对删除结果，可在侧栏菜单核对…"
         : (typeof promptReadOnly === "boolean" ? promptReadOnly : readOnly)
@@ -681,8 +664,7 @@ export function deriveComposerSnapshot(ctx, prepared) {
                         ? sideIdlePlaceholder
                         : "给 Antigravity 发送消息，输入 / 选择命令…"
                     : active
-                      ? runningPlaceholder ||
-                        (t?.serviceSide === true ? "继续输入，消息会排队等待当前任务完成…" : "补充要求，会使用原生消息队列…")
+                      ? runningPlaceholder || (t?.serviceSide === true ? "继续输入，消息会排队等待当前任务完成…" : "补充要求，会使用原生消息队列…")
                       : sideIdlePlaceholder || capabilities?.promptPlaceholder || "给 Codex 发送消息，输入 / 选择命令或 Skill…";
     })(),
     bgTasks,
@@ -695,13 +677,7 @@ export function deriveComposerSnapshot(ctx, prepared) {
   const modelChange = !fixedThread ? claudePendingSetting("model") : null;
   const effortChange = !fixedThread ? claudePendingSetting("effort") : null;
   const nativeChange = (!state.selectedModel && modelChange) || (!state.selectedEffort && effortChange);
-  const nativeChangeState = nativeChange
-    ? nativeChange.state === "confirmation"
-      ? "待确认"
-      : nativeChange.state === "confirming"
-        ? "确认中"
-        : "待生效"
-    : "";
+  const nativeChangeState = nativeChange ? (nativeChange.state === "confirmation" ? "待确认" : nativeChange.state === "confirming" ? "确认中" : "待生效") : "";
   const effortText = formatReasoningEffortLabel(effort);
   const modelViewSig = JSON.stringify([modelName, effortText, nativeChangeState]);
   const modelTitle =
@@ -794,11 +770,7 @@ function applyComposerSnapshot(ctx, snap) {
   if (sendStatus.textContent !== snap.sendingLabel) sendStatus.textContent = snap.sendingLabel;
 
   sendBtn.dataset.queuedEditState = snap.editingQueuedState;
-  if (
-    sendBtn.dataset.action !== snap.action ||
-    sendBtn.dataset.loading !== String(snap.sendLoading) ||
-    sendBtn.dataset.sendIcon !== snap.sendIconKind
-  ) {
+  if (sendBtn.dataset.action !== snap.action || sendBtn.dataset.loading !== String(snap.sendLoading) || sendBtn.dataset.sendIcon !== snap.sendIconKind) {
     sendBtn.dataset.action = snap.action;
     sendBtn.dataset.loading = String(snap.sendLoading);
     sendBtn.dataset.sendIcon = snap.sendIconKind;
@@ -866,8 +838,7 @@ function applyComposerSnapshot(ctx, snap) {
     if (modelBtn.dataset) modelBtn.dataset.modelViewSig = snap.modelViewSig;
     modelBtn.replaceChildren(element("span", "model-name", snap.modelName));
     if (snap.effortText) modelBtn.append(document.createTextNode(" "), element("span", "model-effort", snap.effortText));
-    if (snap.nativeChangeState)
-      modelBtn.append(document.createTextNode(" "), element("span", "model-effort muted", snap.nativeChangeState));
+    if (snap.nativeChangeState) modelBtn.append(document.createTextNode(" "), element("span", "model-effort muted", snap.nativeChangeState));
   }
   if (modelBtn.dataset?.modelTitle !== snap.modelTitle) {
     if (modelBtn.dataset) modelBtn.dataset.modelTitle = snap.modelTitle;

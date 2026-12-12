@@ -18,12 +18,7 @@ if (/^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/.test(version) && existsSync(curated
 
 const previousTag = findPreviousTag(tag);
 const range = previousTag ? `${previousTag}..${tag}` : tag;
-const changesUrl =
-  previousTag && repo
-    ? `https://github.com/${repo}/compare/${previousTag}...${tag}`
-    : repo
-      ? `https://github.com/${repo}/commits/${tag}`
-      : "";
+const changesUrl = previousTag && repo ? `https://github.com/${repo}/compare/${previousTag}...${tag}` : repo ? `https://github.com/${repo}/commits/${tag}` : "";
 
 const commits = readCommits(range).filter(commit => !/^chore\(release\):/.test(commit.subject));
 const releaseNotes = [];

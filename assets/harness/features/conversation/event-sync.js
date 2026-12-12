@@ -24,8 +24,7 @@ let emptyTurnReload = null;
 export function scheduleReload(emptyTurn = null) {
   if (refreshTimer) {
     // 停止、补缺、重连等其他理由也要求重读时，不能被压缩小事件取消。
-    if (!emptyTurn || emptyTurn.threadId !== emptyTurnReload?.threadId || emptyTurn.turnId !== emptyTurnReload?.turnId)
-      emptyTurnReload = null;
+    if (!emptyTurn || emptyTurn.threadId !== emptyTurnReload?.threadId || emptyTurn.turnId !== emptyTurnReload?.turnId) emptyTurnReload = null;
     return;
   }
   emptyTurnReload = emptyTurn;

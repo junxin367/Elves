@@ -31,14 +31,7 @@ import {
 import { closeQuotePreviewPopover } from "../quotes/render.js";
 import { dismissQuoteSelectionOverlays } from "../quotes/toolbar.js";
 import { closeContextUsageTip } from "../composer/metrics.js";
-import {
-  setModelDefaults,
-  setModels,
-  setModelsLoadedAt,
-  setModelsPromise,
-  setSelectedEffort,
-  setSelectedModel,
-} from "../composer/options-state.js";
+import { setModelDefaults, setModels, setModelsLoadedAt, setModelsPromise, setSelectedEffort, setSelectedModel } from "../composer/options-state.js";
 import { setSelectedScheduledAt } from "../composer/scheduled-state.js";
 import {
   setMessageSkillLoadScope,
@@ -277,8 +270,7 @@ export function showLogin() {
     reveal.disabled = submitting || authenticated || loginLocked || !key.value;
     submit.disabled = submitting || checkingLoginStatus || loginLocked || (!authenticated && !key.value.trim());
     spinner.hidden = !submitting && !checkingLoginStatus;
-    if (!submitting)
-      submitText.textContent = loginLocked ? "登录已锁定" : checkingLoginStatus ? "正在检查…" : authenticated ? "重新加载会话" : "连接";
+    if (!submitting) submitText.textContent = loginLocked ? "登录已锁定" : checkingLoginStatus ? "正在检查…" : authenticated ? "重新加载会话" : "连接";
   }
   function setLoginLocked(locked) {
     if (loginLocked !== locked) {
@@ -317,14 +309,7 @@ export function showLogin() {
     request.timeout = setTimeout(() => request.controller.abort(), 10000);
     try {
       const result = await api("/api/login-status", undefined, undefined, request.controller.signal);
-      if (
-        statusRequest !== request ||
-        request.controller.signal.aborted ||
-        disposed ||
-        !panel.isConnected ||
-        authenticated ||
-        request.version !== lockVersion
-      )
+      if (statusRequest !== request || request.controller.signal.aborted || disposed || !panel.isConnected || authenticated || request.version !== lockVersion)
         return;
       if (typeof result.loginLocked === "boolean") setLoginLocked(result.loginLocked);
     } catch {
@@ -513,8 +498,7 @@ export function showLogin() {
       // 在动态加载 dialog.js 前即同步写入 settingsMobile，确保首次冷加载时手机端滑入底衬与缓存命中后一致。
       const loginMobile =
         isAndroidContainer() ||
-        (typeof globalThis.matchMedia === "function" &&
-          globalThis.matchMedia("(max-width: 760px), (hover: none) and (pointer: coarse)")?.matches === true);
+        (typeof globalThis.matchMedia === "function" && globalThis.matchMedia("(max-width: 760px), (hover: none) and (pointer: coarse)")?.matches === true);
       screen.dataset.settingsMobile = String(loginMobile);
       const unmount = mountLazyPage(
         screen,
@@ -532,8 +516,7 @@ export function showLogin() {
           }),
         { loadingText: "正在加载设置…", onBack: closeLoginSettings, preloadDeps: SETTINGS_PAGE_PRELOAD_DEPS },
       );
-      const reducedMotion =
-        typeof globalThis.matchMedia === "function" && globalThis.matchMedia("(prefers-reduced-motion: reduce)")?.matches === true;
+      const reducedMotion = typeof globalThis.matchMedia === "function" && globalThis.matchMedia("(prefers-reduced-motion: reduce)")?.matches === true;
       if (screen.dataset.settingsMobile === "true" && !reducedMotion && typeof screen.addEventListener === "function") {
         const finishHide = () => {
           cancelEnterHide();

@@ -92,8 +92,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     const t = activeThread();
     return conversationInstanceId(t || (id ? { id } : null)) || activeInstanceId();
   };
-  const getDraftKey = () =>
-    isCreating() ? newDraftKey(creationProject, activePaneBackend(), activePaneInstanceId()) : getThreadId() || "";
+  const getDraftKey = () => (isCreating() ? newDraftKey(creationProject, activePaneBackend(), activePaneInstanceId()) : getThreadId() || "");
   const isMissing = () => isSessionMissing(pane.state.lifecycle);
   // 业务只读（不含短暂/持续断网）：用户要求手机端 Wi-Fi 切换和断线波动不能直接踢焦收起软键盘
   // 或将断线误显示为“当前会话仅支持只读查看”；发送、停止、审批及联机写入仍由 isReadOnly() 与 !connected 严格保护。
@@ -118,13 +117,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     const id = getThreadId();
     if (!id) return !session || threadReadOnly("");
     const t = activeThread();
-    return (
-      isMissing() ||
-      t?.sideThreadClosed === true ||
-      (t?.ephemeral !== false && isSideThreadExpired(t)) ||
-      isThreadOwnedElsewhere(t) ||
-      threadReadOnly(id)
-    );
+    return isMissing() || t?.sideThreadClosed === true || (t?.ephemeral !== false && isSideThreadExpired(t)) || isThreadOwnedElsewhere(t) || threadReadOnly(id);
   };
   const isPaneConnected = () => (pane.primaryMain ? getConnected() : backendConnected(activePaneBackend()));
   const isReadOnly = () => !isPaneConnected() || isPromptReadOnly();
@@ -136,18 +129,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     onRetryOwnership: () => sendController.retryOwnership(),
     onReleaseOwnership: () => sendController.releaseOwnership(),
   });
-  const {
-    composerArea,
-    composerDockStage,
-    form,
-    prompt,
-    contextInfoBtn,
-    modelMenu,
-    skillMenu,
-    fileMentionMenu,
-    metricsNode,
-    claudeUsageBtn,
-  } = refs;
+  const { composerArea, composerDockStage, form, prompt, contextInfoBtn, modelMenu, skillMenu, fileMentionMenu, metricsNode, claudeUsageBtn } = refs;
 
   const isComposerReady = () => {
     if (disposed || !pane.visible || document.hidden || getPageLeaving() || isMissing() || isPromptReadOnly()) return false;
@@ -172,8 +154,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     allowDesktopImages: () => session?.capabilities?.desktopCodexImageInput === true && activePaneBackend() === "codex",
     canReadDesktopImages: () => session?.capabilities?.desktopCodexImageInput === true,
     canFocus: canTakeFocus,
-    focusPrompt: ({ intent = "passive-restore", requireFocusGuard = true } = {}) =>
-      focusPromptEditor(prompt, { intent, canTakeFocus, requireFocusGuard }),
+    focusPrompt: ({ intent = "passive-restore", requireFocusGuard = true } = {}) => focusPromptEditor(prompt, { intent, canTakeFocus, requireFocusGuard }),
     rootId: semanticIds ? "composer-attachments" : "",
     inputId: semanticIds ? "composer-image-input" : "",
   });
@@ -458,10 +439,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     clearSubmittedInput: (payload, opts) => sendController.clearSubmittedInput(payload, opts),
     restoreDraftFromRecovery: (payload, opts) => sendController.restoreDraftFromRecovery(payload, opts),
     updateContextUsage: () =>
-      updateContextUsageFor(
-        contextInfoBtn,
-        activeThread()?.tokenUsage || (!fixedThread ? currentThreadDisplay()?.tokenUsage || null : null),
-      ),
+      updateContextUsageFor(contextInfoBtn, activeThread()?.tokenUsage || (!fixedThread ? currentThreadDisplay()?.tokenUsage || null : null)),
     closeMenus: opts => {
       approvalFocus.closeOverlays();
       menuController.closeMenus(opts);

@@ -108,9 +108,7 @@ export function formatDesktopUpdateTooltip(snapshot) {
     case "checking":
       return "正在检查新版本…";
     default:
-      return snapshot?.currentVersion
-        ? `Elves ${formatDesktopUpdateVersionLabel(snapshot.currentVersion, snapshot.currentBuild)}（已是最新）`
-        : "检查更新";
+      return snapshot?.currentVersion ? `Elves ${formatDesktopUpdateVersionLabel(snapshot.currentVersion, snapshot.currentBuild)}（已是最新）` : "检查更新";
   }
 }
 

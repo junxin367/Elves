@@ -62,12 +62,7 @@ const renderedByRoot = new WeakMap(),
 // 输入区上下文从上到下固定为普通队列、定时消息、目标，视觉上从底部向上即目标、定时消息、队列。
 const statusLabels = { running: "发送中", error: "发送失败", unknown: "结果待确认" };
 function scheduledScope() {
-  return JSON.stringify([
-    privateInputScope(session),
-    getNativeConnectionVersion(),
-    readMainSessionState().selectedId,
-    readMainSessionState().selectionVersion,
-  ]);
+  return JSON.stringify([privateInputScope(session), getNativeConnectionVersion(), readMainSessionState().selectedId, readMainSessionState().selectionVersion]);
 }
 function editingSupported() {
   return session?.capabilities?.scheduledMessageWithdrawal === true;
@@ -339,8 +334,7 @@ async function restoreScheduledWithdrawal(record, result, { interactive = true }
   if (!validScheduledWithdrawal(record.payload, result)) throw new Error("定时消息撤回回执不完整或身份不匹配，原请求已保留，请核对回执");
   const scope = record.operationScope || record.recoveryScope,
     generation = recoveryGeneration;
-  const authorized = () =>
-    scope === privateInputScope(session) && record.deviceId === session?.device.id && generation === recoveryGeneration;
+  const authorized = () => scope === privateInputScope(session) && record.deviceId === session?.device.id && generation === recoveryGeneration;
   if (!authorized()) return;
   const key = record.payload.threadId,
     source = result.draft;
@@ -363,10 +357,7 @@ async function restoreScheduledWithdrawal(record, result, { interactive = true }
     skills: input.skills.map(skill => ({ ...skill, _offset: (skill._offset || 0) + shift })),
     fileMentions: (input.fileMentions || []).map(item => ({ ...item, _offset: (item._offset || 0) + shift })),
     inlineQuotes: (input.inlineQuotes || []).map(item => ({ ...item, _offset: (item._offset || 0) + shift })),
-    attachments: [
-      ...(source.images || []).map(image => ({ ...image, kind: image.staged ? "staged-image" : "inline" })),
-      ...(source.files || []),
-    ],
+    attachments: [...(source.images || []).map(image => ({ ...image, kind: image.staged ? "staged-image" : "inline" })), ...(source.files || [])],
     quotes: Array.isArray(input.quotes) ? input.quotes.map(entry => ({ ...entry })) : [],
     goalMode: null,
     scheduledAtMs: result.sendAtMs,
@@ -378,10 +369,7 @@ async function restoreScheduledWithdrawal(record, result, { interactive = true }
     },
   };
   const visible = () =>
-    key === readMainSessionState().selectedId &&
-    !editingMessage &&
-    !editingQueuedMessage &&
-    getMainPaneAttachments()?.isLoading?.() !== true;
+    key === readMainSessionState().selectedId && !editingMessage && !editingQueuedMessage && getMainPaneAttachments()?.isLoading?.() !== true;
   const current = () => (visible() ? snapshotDraft() : storedDraft(key));
   if (current().scheduledMessage?.withdrawalId === record.id) {
     await persistInputDraft(key);
@@ -407,9 +395,7 @@ async function restoreScheduledWithdrawal(record, result, { interactive = true }
   const before = current();
   const replaceable = () =>
     inputDraftEmpty(current()) ||
-    (visible() &&
-      record.selectionToken === readMainSessionState().selectionToken &&
-      JSON.stringify(current()) === JSON.stringify(record.draft));
+    (visible() && record.selectionToken === readMainSessionState().selectionToken && JSON.stringify(current()) === JSON.stringify(record.draft));
   const syncSidePanesAfterWithdrawal = ({ restore = false } = {}) => {
     for (const sidePane of getConversationPanesForThread(key)) {
       if (sidePane.primaryMain || sidePane.disposed) continue;
@@ -505,14 +491,7 @@ export async function reloadScheduledMessages(threadId = readMainSessionState().
     renderScheduledMessages();
     return;
   }
-  if (
-    document.hidden ||
-    getPageLeaving() ||
-    !getConnected() ||
-    threadId !== readMainSessionState().selectedId ||
-    !scheduledMessagesSupported()
-  )
-    return;
+  if (document.hidden || getPageLeaving() || !getConnected() || threadId !== readMainSessionState().selectedId || !scheduledMessagesSupported()) return;
   const scope = scheduledScope();
   // 同一轮前台恢复、选中会话和连接探测只补读一次；真实变更或写回执仍需要比在途快照更新的列表。
   if (scheduledRequest?.scope === scope) {
@@ -546,8 +525,7 @@ export async function reloadScheduledMessages(threadId = readMainSessionState().
             const normalizeSummary = value =>
               value && Number(value.count) > 0 ? { count: Number(value.count), nextSendAtMs: value.nextSendAtMs ?? null } : null;
             const summaryChanged =
-              JSON.stringify(normalizeSummary(readMainSessionState().thread.scheduledMessageSummary)) !==
-              JSON.stringify(normalizeSummary(result.summary));
+              JSON.stringify(normalizeSummary(readMainSessionState().thread.scheduledMessageSummary)) !== JSON.stringify(normalizeSummary(result.summary));
             getMainConversationPane()?.applyScheduledMessagesSummary?.(result.summary, result.revision, { threadId });
             if (summaryChanged) renderSidebar();
           }
@@ -569,18 +547,9 @@ export function renderScheduledMessages(rootOverride = null) {
   if (!root) return;
   if (scheduledDialog?.open && dialogScope !== scheduledScope()) scheduledDialog.close();
   const current =
-    scheduledLoadedThread === readMainSessionState().selectedId && scheduledLoadedScope === scheduledScope()
-      ? scheduledMessages
-      : noScheduledMessages;
+    scheduledLoadedThread === readMainSessionState().selectedId && scheduledLoadedScope === scheduledScope() ? scheduledMessages : noScheduledMessages;
   const readOnly = threadReadOnly(),
-    locked = !!(
-      getBusy() ||
-      getStopping() ||
-      pending ||
-      editingMessage ||
-      editingQueuedMessage ||
-      getMainPaneAttachments()?.isLoading?.() === true
-    ),
+    locked = !!(getBusy() || getStopping() || pending || editingMessage || editingQueuedMessage || getMainPaneAttachments()?.isLoading?.() === true),
     previous = renderedByRoot.get(root);
   const scope = scheduledScope();
   const signature = JSON.stringify([

@@ -23,11 +23,7 @@ import {
   verifyQueueDequeueRaceConsumption,
   verifyQueueDequeueRaceFacts,
 } from "./harness-e2e-evidence.mjs";
-import {
-  withRemoteAccessEnvironmentLease,
-  restoreRemoteAccessEnvironmentLease,
-  validateRemoteAccessEnvironmentScope,
-} from "./harness-e2e-environment.mjs";
+import { withRemoteAccessEnvironmentLease, restoreRemoteAccessEnvironmentLease, validateRemoteAccessEnvironmentScope } from "./harness-e2e-environment.mjs";
 
 export const REMOTE_ACCESS_E2E_VERSION = "2.5.13";
 
@@ -109,9 +105,7 @@ export async function verifyRemoteAccessE2EReport(path) {
     requiredCases: REMOTE_ACCESS_E2E_CASES,
     scriptVersion: REMOTE_ACCESS_E2E_VERSION,
     caseContracts: Object.fromEntries(
-      REMOTE_ACCESS_E2E_CASES.filter(
-        value => REMOTE_ACCESS_E2E_CONTRACTS[value.id] || REMOTE_ACCESS_E2E_REQUIRED_DRIVER_STEPS[value.id]?.length,
-      ).map(value => [
+      REMOTE_ACCESS_E2E_CASES.filter(value => REMOTE_ACCESS_E2E_CONTRACTS[value.id] || REMOTE_ACCESS_E2E_REQUIRED_DRIVER_STEPS[value.id]?.length).map(value => [
         value.id,
         {
           ...REMOTE_ACCESS_E2E_CONTRACTS[value.id],
@@ -241,9 +235,7 @@ async function state(ctx) {
       projectGroups: [...document.querySelectorAll(".project-group")].map(node => ({
         title: node.querySelector(".project-label")?.textContent || "",
         menuLabel: node.querySelector(".row-menu-button")?.getAttribute("aria-label") || "",
-        pinned:
-          node.closest(".sidebar-section-body")?.previousElementSibling?.querySelector(".section-label-text")?.textContent?.trim() ===
-          "置顶",
+        pinned: node.closest(".sidebar-section-body")?.previousElementSibling?.querySelector(".section-label-text")?.textContent?.trim() === "置顶",
         threadIds: [...node.querySelectorAll("[data-thread-id]")].map(row => row.dataset.threadId),
       })),
       selectedSkills: [...document.querySelectorAll("#prompt .inline-skill")].map(node => ({
@@ -269,9 +261,7 @@ async function state(ctx) {
       parentMenuUnread: document.querySelector("#open-session-tools")?.classList.contains("has-unread-side-thread") || false,
       editing: document.querySelector("#send")?.dataset.queuedEditState === "editing",
       queueEditBanner: visible(document.querySelector("#edit-message-area")),
-      queueEditCancel: [...document.querySelectorAll("#composer button")].some(
-        node => visible(node) && node.textContent?.trim() === "取消编辑",
-      ),
+      queueEditCancel: [...document.querySelectorAll("#composer button")].some(node => visible(node) && node.textContent?.trim() === "取消编辑"),
       confirmation: visible(document.querySelector("#confirmation-dialog"))
         ? { title: text("#confirmation-title"), message: text("#confirmation-message") }
         : null,
@@ -394,9 +384,7 @@ async function action(ctx, label, details, perform) {
   if (existing) block(`操作 ${id} 已进入 ${existing.status}，需人工核对原结果，不能在恢复时重发`);
   const record = { id, caseId: ctx.current.id, status: "unknown", startedAt: iso(), ...details };
   const contextThreadId = details.contextThreadId || details.threadId;
-  const actionContext = contextThreadId
-    ? Object.values(ctx.report.threads).find(value => value.id === contextThreadId && !value.deleted)
-    : null;
+  const actionContext = contextThreadId ? Object.values(ctx.report.threads).find(value => value.id === contextThreadId && !value.deleted) : null;
   if (contextThreadId) {
     if (!actionContext) block("动作目标不属于本轮脚本创建的测试数据");
     assertOwnedState(ctx, await state(ctx), actionContext);
@@ -485,12 +473,7 @@ async function flushNativeChecks(ctx) {
 
 function owned(ctx, key) {
   const record = ctx.report.threads[key];
-  if (
-    !record ||
-    record.runId !== ctx.report.runId ||
-    !["harness-e2e", "external-created-this-run"].includes(record.createdBy) ||
-    record.deleted
-  )
+  if (!record || record.runId !== ctx.report.runId || !["harness-e2e", "external-created-this-run"].includes(record.createdBy) || record.deleted)
     block(`缺少本轮脚本创建的有效测试会话：${key}`);
   const creation = ctx.report.actions[record.creationActionId];
   invariant(creation?.status === "confirmed", `测试会话 ${key} 的创建操作未确认`);
@@ -522,10 +505,7 @@ export async function adoptRemoteAccessE2EThread(ctx, input) {
   invariant(!Object.values(ctx.report.threads).some(value => value.id === input.threadId), "同一会话不能登记为两个测试对象");
   const proof = input.creationEvidence;
   invariant(proof?.path && ["rpc", "bridge", "native-log"].includes(proof.source), "必须提供原始创建回执的本机 JSON 文件和来源");
-  invariant(
-    typeof proof.outcomePointer === "string" && proof.rawFacts,
-    'v2 接入需显式 outcomePointer（平铺回执为 ""）和 rawFacts 原始来源/源码指纹等字段指针',
-  );
+  invariant(typeof proof.outcomePointer === "string" && proof.rawFacts, 'v2 接入需显式 outcomePointer（平铺回执为 ""）和 rawFacts 原始来源/源码指纹等字段指针');
   const rawText = await readFile(proof.path, "utf8");
   const receipt = JSON.parse(rawText.replace(/^\uFEFF/, ""));
   const actionName = proof.actionPointer ? jsonPointer(receipt, proof.actionPointer) : null;
@@ -537,8 +517,7 @@ export async function adoptRemoteAccessE2EThread(ctx, input) {
   const requestThreadId = proof.requestThreadIdPointer ? jsonPointer(receipt, proof.requestThreadIdPointer) : null;
   const creationResult = receipt.result ?? receipt;
   invariant(
-    ["create", "createThread"].includes(actionName) ||
-      (creationResult.status === "created" && creationResult.firstTurn?.status === "accepted"),
+    ["create", "createThread"].includes(actionName) || (creationResult.status === "created" && creationResult.firstTurn?.status === "accepted"),
     "原始动作必须创建普通会话，不能用已有会话的后续发送回执",
   );
   invariant(
@@ -547,8 +526,7 @@ export async function adoptRemoteAccessE2EThread(ctx, input) {
     "原始创建回执的 receipt ID 或结果 thread ID 不匹配",
   );
   invariant(requestThreadId == null || requestThreadId === "", "原请求指定了已有 thread ID，不能视为本轮创建证明");
-  if (proof.promptPointer)
-    invariant(typeof originalPrompt === "string" && originalPrompt.includes(input.marker), "原始创建请求未包含本轮完整唯一标记");
+  if (proof.promptPointer) invariant(typeof originalPrompt === "string" && originalPrompt.includes(input.marker), "原始创建请求未包含本轮完整唯一标记");
   const runStartedAt = Date.parse(ctx.report.runStartedAt || ctx.report.startedAt);
   invariant(
     Number.isFinite(runStartedAt) &&
@@ -660,8 +638,7 @@ async function ensureOwnedMarker(ctx, record) {
     const earlier = ctx.tab.playwright.getByRole("button", { name: "加载更早的消息", exact: true });
     if (!(await earlier.isVisible())) {
       observation = await state(ctx);
-      if (observation.threadId === record.id && observation.turns.some(turn => turn.users.some(user => user.text.includes(record.marker))))
-        return observation;
+      if (observation.threadId === record.id && observation.turns.some(turn => turn.users.some(user => user.text.includes(record.marker)))) return observation;
       block("当前已加载历史没有本轮测试标记");
     }
     const count = observation.turns.length;
@@ -669,16 +646,14 @@ async function ensureOwnedMarker(ctx, record) {
       await earlier.click();
     } catch (error) {
       observation = await state(ctx);
-      if (observation.threadId === record.id && observation.turns.some(turn => turn.users.some(user => user.text.includes(record.marker))))
-        return observation;
+      if (observation.threadId === record.id && observation.turns.some(turn => turn.users.some(user => user.text.includes(record.marker)))) return observation;
       throw error;
     }
     observation = await wait(
       ctx,
       "加载更早的测试消息",
       value =>
-        value.threadId === record.id &&
-        (value.turns.length > count || value.turns.some(turn => turn.users.some(user => user.text.includes(record.marker)))),
+        value.threadId === record.id && (value.turns.length > count || value.turns.some(turn => turn.users.some(user => user.text.includes(record.marker)))),
     );
   }
   block("超过本轮测试历史分页上限");
@@ -696,12 +671,9 @@ async function selectOwned(ctx, key) {
   if (record.kind === "side" && observation.threadId !== record.id) return openSide(ctx, key);
   if (observation.threadId !== record.id) {
     if (observation.confirmation) block("页面仍停留在确认界面，先核对该操作后再切换");
-    if (observation.prompt.trim() && !observation.prompt.includes(`[remote-e2e:${ctx.report.runId}:`))
-      block("输入框有非本轮草稿，停止切换以保留用户输入");
+    if (observation.prompt.trim() && !observation.prompt.includes(`[remote-e2e:${ctx.report.runId}:`)) block("输入框有非本轮草稿，停止切换以保留用户输入");
     await openSidebar(ctx);
-    observation = await wait(ctx, `侧栏同步显示本轮测试会话 ${key}`, value =>
-      value.sidebar.some(row => row.id === record.id && row.visible),
-    );
+    observation = await wait(ctx, `侧栏同步显示本轮测试会话 ${key}`, value => value.sidebar.some(row => row.id === record.id && row.visible));
     if (observation.confirmation) block("等待侧栏期间出现确认界面，停止切换");
     if (observation.prompt.trim() && !observation.prompt.includes(`[remote-e2e:${ctx.report.runId}:`))
       block("等待侧栏期间出现非本轮草稿，停止切换以保留用户输入");
@@ -738,11 +710,7 @@ function message(ctx, key, template) {
   return { key, marker: marker(ctx, key), expected, text: `${content}\n\n回归标识：${marker(ctx, key)}` };
 }
 
-async function send(
-  ctx,
-  spec,
-  { key = "main", creating = false, expectedThreadId = null, queued = false, prepared = false, compactionQueue = false } = {},
-) {
+async function send(ctx, spec, { key = "main", creating = false, expectedThreadId = null, queued = false, prepared = false, compactionQueue = false } = {}) {
   permit(ctx, "allowMessages");
   const limit = ctx.options.authorization?.maxMessageSubmissions;
   if (!Number.isInteger(limit) || limit < 1) block("必须显式设置正整数 maxMessageSubmissions");
@@ -947,8 +915,7 @@ async function queueRef(ctx, name) {
   await selectOwned(ctx, "main");
   const observation = await state(ctx);
   const matches = observation.queue.filter(row => row.text.includes(spec.marker));
-  if (!matches.length && observation.send.action !== "stop")
-    block(`真实活动轮已结束，队列对象 ${name} 可能已自动执行，需另开 runId 重建窗口`);
+  if (!matches.length && observation.send.action !== "stop") block(`真实活动轮已结束，队列对象 ${name} 可能已自动执行，需另开 runId 重建窗口`);
   invariant(matches.length === 1, `无法唯一定位本轮队列对象 ${name}`);
   spec.queueId = matches[0].id;
   return { spec, row: matches[0], observation };
@@ -984,8 +951,7 @@ async function openSide(ctx, key = "side") {
   observation = await wait(
     ctx,
     "切换到本轮侧边会话",
-    value =>
-      value.threadId === side.id && value.related && value.turns.some(turn => turn.users.some(user => user.text.includes(side.marker))),
+    value => value.threadId === side.id && value.related && value.turns.some(turn => turn.users.some(user => user.text.includes(side.marker))),
   );
   assertOwnedState(ctx, observation, side);
   invariant(main.id === side.parentThreadId, "侧边会话登记的主会话不一致");
@@ -1012,9 +978,7 @@ async function rowMenu(ctx, key) {
 
 async function closeRowMenu(ctx, key) {
   const record = owned(ctx, key);
-  const toggle = ctx.tab.playwright
-    .locator(`.thread-row[data-thread-id="${css(record.id)}"] .row-menu-button[aria-expanded="true"]`)
-    .filter({ visible: true });
+  const toggle = ctx.tab.playwright.locator(`.thread-row[data-thread-id="${css(record.id)}"] .row-menu-button[aria-expanded="true"]`).filter({ visible: true });
   invariant((await toggle.count()) === 1, "缺少准确会话已展开的菜单按钮");
   await click(ctx, toggle);
   await wait(ctx, "已打开的会话菜单关闭", value => value.menuItems.length === 0);
@@ -1097,22 +1061,14 @@ async function nativeReadState(ctx, expected) {
   proof =
     normalized.find(value => value.evidencePath === resolve(ctx.outputDir, proof.evidencePath)) ||
     normalized.find(value => value.threadId === expected.threadId && value.readStatePointers);
-  const fields = [
-    "threadId",
-    "hasUnreadTurn",
-    "turnId",
-    "turnStatus",
-    ...(expected.parentThreadId ? ["parentThreadId", "parentSideUnread"] : []),
-  ];
+  const fields = ["threadId", "hasUnreadTurn", "turnId", "turnStatus", ...(expected.parentThreadId ? ["parentThreadId", "parentSideUnread"] : [])];
   if (fields.some(field => typeof proof.readStatePointers[field] !== "string")) block("原生已读证据缺少准确字段的 JSON Pointer");
   const original = await readFile(proof.evidencePath, "utf8");
   const raw = JSON.parse(original.replace(/^\uFEFF/, ""));
   const actual = Object.fromEntries(fields.map(field => [field, jsonPointer(raw, proof.readStatePointers[field])]));
   if (fields.some(field => actual[field] === undefined)) block("原始原生证据中没有所指的已读/轮次字段");
   if (Array.isArray(actual.parentSideUnread))
-    actual.parentSideUnread = actual.parentSideUnread.some(
-      item => item?.id === expected.threadId && item.parentThreadId === expected.parentThreadId,
-    );
+    actual.parentSideUnread = actual.parentSideUnread.some(item => item?.id === expected.threadId && item.parentThreadId === expected.parentThreadId);
   invariant(actual.threadId === expected.threadId && actual.turnId === expected.turnId, "原生已读证据对应其他会话或其他轮次");
   invariant(actual.turnStatus === "completed", "原生轮次尚未正常完成，不能据未读徽标认定完成");
   invariant(actual.hasUnreadTurn === expected.hasUnreadTurn, "真实原生 hasUnreadTurn 与页面阶段不一致");
@@ -1157,8 +1113,7 @@ async function mainReadState(ctx) {
     await openSidebar(ctx);
     await click(ctx, ctx.tab.playwright.locator("#new-chat"));
     await wait(ctx, "只进入新建空白页面而不创建实际会话", value => {
-      if (!value.threadId && value.title === "新建会话" && value.prompt.trim())
-        block("新建空白页面恢复了已有草稿；保留该草稿，停止本轮未读场景");
+      if (!value.threadId && value.title === "新建会话" && value.prompt.trim()) block("新建空白页面恢复了已有草稿；保留该草稿，停止本轮未读场景");
       return !value.threadId && value.title === "新建会话" && !value.prompt.trim();
     });
     await openSidebar(ctx);
@@ -1177,11 +1132,7 @@ async function mainReadState(ctx) {
     await wait(ctx, "打开主会话后未读徽标清除且回复真实存在", value => replied(value, spec) && rowReadState(value, main.id, false));
     await nativeReadState(ctx, { phase: `main-${cycle}-opened`, threadId: main.id, turnId: spec.turnId, hasUnreadTurn: false });
     await reloadPage(ctx);
-    await wait(
-      ctx,
-      "整页刷新后主会话已读保持",
-      value => value.threadId === main.id && replied(value, spec) && rowReadState(value, main.id, false),
-    );
+    await wait(ctx, "整页刷新后主会话已读保持", value => value.threadId === main.id && replied(value, spec) && rowReadState(value, main.id, false));
     await ensureOwnedMarker(ctx, main);
     await nativeReadState(ctx, { phase: `main-${cycle}-reloaded`, threadId: main.id, turnId: spec.turnId, hasUnreadTurn: false });
     await capture(ctx, `main-${cycle}-read-after-reload`);
@@ -1384,10 +1335,7 @@ async function environmentLeaseOperation(ctx, operation, payload = {}, observe =
   const facts = environmentScopeFacts(ctx);
   if (operation === "acquire-environment-lease") facts.push(fact("leaseAcquired", true), fact("scopeKind", lease.scope.kind));
   if (restoring)
-    facts.push(
-      fact("resource", payload.resource),
-      fact("restoreDisposition", ["restored", "already-original", "lease-absent-no-mutation"], "oneOf"),
-    );
+    facts.push(fact("resource", payload.resource), fact("restoreDisposition", ["restored", "already-original", "lease-absent-no-mutation"], "oneOf"));
   if (observe) {
     facts.push(fact("stateMatchesOriginal", true));
     if (lease.originalState) facts.push(fact("currentState", lease.originalState));
@@ -1430,8 +1378,7 @@ async function environmentLeaseOperation(ctx, operation, payload = {}, observe =
     if (observe)
       invariant(
         result.records.some(
-          value =>
-            value.facts?.originalState && isDeepStrictEqual(value.facts.currentState, lease.originalState || value.facts.originalState),
+          value => value.facts?.originalState && isDeepStrictEqual(value.facts.currentState, lease.originalState || value.facts.originalState),
         ),
         "租约恢复后的实际 currentState 与驱动保存的原始 originalState 不一致或缺失",
       );
@@ -1509,14 +1456,7 @@ async function restoreLeasedResources(ctx, resources) {
  * 进程被终止后的独立恢复入口：即使源码指纹已变，也只恢复原租约，不获取新租约、不执行测试、
  * 不确认原 unknown 动作。调用方必须明确提供原 scope 与 allowFaults 授权。
  */
-export async function recoverRemoteAccessEnvironmentLease({
-  reportPath,
-  caseId,
-  environmentTarget,
-  drivers,
-  authorization,
-  authorizedTabId,
-} = {}) {
+export async function recoverRemoteAccessEnvironmentLease({ reportPath, caseId, environmentTarget, drivers, authorization, authorizedTabId } = {}) {
   if (authorization?.allowFaults !== true) block("原环境租约恢复需要明确 authorization.allowFaults");
   invariant(typeof reportPath === "string" && typeof caseId === "string", "恢复必须指定原 reportPath 与 caseId");
   const report = JSON.parse((await readFile(reportPath, "utf8")).replace(/^\uFEFF/, ""));
@@ -1567,12 +1507,7 @@ export async function recoverRemoteAccessEnvironmentLease({
 
 function driver(ctx, name, operations) {
   const value = ctx.options.drivers?.[name];
-  if (
-    !value ||
-    value.contractVersion !== REMOTE_ACCESS_DRIVER_VERSION ||
-    typeof value.perform !== "function" ||
-    typeof value.observe !== "function"
-  )
+  if (!value || value.contractVersion !== REMOTE_ACCESS_DRIVER_VERSION || typeof value.perform !== "function" || typeof value.observe !== "function")
     block(`缺少真实 ${name} 驱动：drivers.${name} 须实现 ${REMOTE_ACCESS_DRIVER_VERSION} perform/observe`);
   const missing = operations
     .map(operation => (name === "environment" && restoreResources[operation] ? "restore-environment-resource" : operation))
@@ -1592,8 +1527,7 @@ async function strictDriverEvidence(ctx, result, request, name) {
     await verifyEvidenceReference(item.dom, { baseDir: ctx.outputDir });
     await verifyEvidenceReference(item.screenshot, { baseDir: ctx.outputDir });
   }
-  if (["android", "files"].includes(name))
-    invariant(result.uiEvidence?.length, `${name} 操作必须保存真实设备或文件选择界面的 DOM/可访问性树与截图`);
+  if (["android", "files"].includes(name)) invariant(result.uiEvidence?.length, `${name} 操作必须保存真实设备或文件选择界面的 DOM/可访问性树与截图`);
   await note(ctx, "driver", {
     driver: name,
     operation: request.operation,
@@ -1604,20 +1538,14 @@ async function strictDriverEvidence(ctx, result, request, name) {
   return result;
 }
 
-async function driverStep(
-  ctx,
-  name,
-  operation,
-  { key = "main", mutation = false, facts = [], payload = {}, messageSpec = null, approval = null } = {},
-) {
+async function driverStep(ctx, name, operation, { key = "main", mutation = false, facts = [], payload = {}, messageSpec = null, approval = null } = {}) {
   if (name === "environment" && mutation && restoreResources[operation])
     return environmentLeaseOperation(ctx, "restore-environment-resource", {
       resource: restoreResources[operation],
       sequence: restoreResources[operation],
       restoreOnlyOwnedChanges: true,
     });
-  if (name === "environment" && mutation && !ctx.environmentLease)
-    block("故障动作缺少独立测试实例的已核验环境租约，禁止影响用户服务或进程");
+  if (name === "environment" && mutation && !ctx.environmentLease) block("故障动作缺少独立测试实例的已核验环境租约，禁止影响用户服务或进程");
   const adapter = driver(ctx, name, [operation]);
   const contextRecord = owned(ctx, key);
   const record = payload.targetThreadId
@@ -1670,9 +1598,7 @@ async function driverStep(
     ctx,
     name === "native" && operation === "create-project"
       ? "allowProjects"
-      : { android: "allowAndroid", files: "allowAttachments", text: "allowDrafts", native: "allowFaults", environment: "allowFaults" }[
-          name
-        ] || "allowFaults",
+      : { android: "allowAndroid", files: "allowAttachments", text: "allowDrafts", native: "allowFaults", environment: "allowFaults" }[name] || "allowFaults",
   );
   const label = `driver-${name}-${operation}-${payload.sequence || "once"}`;
   return action(ctx, label, { kind: operation, threadId: record.id, contextThreadId: contextRecord.id }, async () => {
@@ -1832,12 +1758,10 @@ async function contextCheck(ctx, key, phase, expected = null) {
   if (typeof used === "number" && used >= 0 && typeof total === "number" && total > 0) {
     const percent = Math.round((Math.min(used, total) / total) * 100);
     invariant(
-      observation.context.ring === `${percent}%` &&
-        observation.context.label.includes(`${used.toLocaleString()} / ${total.toLocaleString()} Token`),
+      observation.context.ring === `${percent}%` && observation.context.label.includes(`${used.toLocaleString()} / ${total.toLocaleString()} Token`),
       "上下文圆环或说明与当前原生最后请求用量不一致",
     );
-  } else
-    invariant(observation.context.ring === "—" && observation.context.tooltip === "上下文信息尚未提供", "缺少有效用量时没有显示明确缺失态");
+  } else invariant(observation.context.ring === "—" && observation.context.tooltip === "上下文信息尚未提供", "缺少有效用量时没有显示明确缺失态");
   await note(ctx, "context-observation", { phase, threadId: observation.threadId, used, total, ui: observation.context });
   await click(ctx, ctx.tab.playwright.locator("#context-info"));
   return { used, total };
@@ -1848,11 +1772,7 @@ const handlers = {
   "read.side_read_state": sideReadState,
   "session.model_effort_isolation": modelEffortIsolation,
   async "read.ready"(ctx) {
-    const observation = await wait(
-      ctx,
-      "真实远程页面具备连接与编辑控件",
-      value => value.canCreate && !!value.connection && !!value.send.label,
-    );
+    const observation = await wait(ctx, "真实远程页面具备连接与编辑控件", value => value.canCreate && !!value.connection && !!value.send.label);
     await note(ctx, "connected", { url: observation.url, threadId: observation.threadId, connection: observation.connection });
   },
   async "read.runtime_version"(ctx) {
@@ -1871,10 +1791,7 @@ const handlers = {
       !evidence.browserAssetEvidence
     )
       block("缺少当前安装程序、服务协议或浏览器实际加载脚本的证据；源码和另行下载的资源不能代替运行版本");
-    invariant(
-      /^[a-fA-F0-9]{64}$/.test(evidence.managerExecutableSha256) && /^[a-fA-F0-9]{64}$/.test(evidence.remoteAssetSha256),
-      "运行资产 SHA-256 格式无效",
-    );
+    invariant(/^[a-fA-F0-9]{64}$/.test(evidence.managerExecutableSha256) && /^[a-fA-F0-9]{64}$/.test(evidence.remoteAssetSha256), "运行资产 SHA-256 格式无效");
     await verifyRuntimeEvidence(
       evidence,
       {
@@ -1903,8 +1820,7 @@ const handlers = {
     assertOwnedState(ctx, observation, owned(ctx, "main"));
   },
   async "session.model"(ctx) {
-    if (!ctx.options.model?.id || !ctx.options.model?.protocol)
-      block("实际模型核验需 model.id 与 model.protocol，不能只凭显示名称判定通过");
+    if (!ctx.options.model?.id || !ctx.options.model?.protocol) block("实际模型核验需 model.id 与 model.protocol，不能只凭显示名称判定通过");
     await idle(ctx);
     await chooseModel(ctx);
     await capture(ctx, "selected-model-before-actual-send");
@@ -1940,8 +1856,7 @@ const handlers = {
       ctx.options.turnTimeoutMs ?? 180_000,
     );
     await note(ctx, "stream-samples", { samples, turnId: userTurn(observation, spec).id });
-    if (samples.length < 2 || !samples.some(sample => sample.active))
-      block("真实最终回复已出现，但未观察到至少两次内容变化及执行中样本；不能据此宣告流式通过");
+    if (samples.length < 2 || !samples.some(sample => sample.active)) block("真实最终回复已出现，但未观察到至少两次内容变化及执行中样本；不能据此宣告流式通过");
     await refreshOwned(ctx, "main");
     invariant(replied(await state(ctx), spec), "刷新后真实回复缺失");
     await verifyNative(ctx, { threadIds: [spec.threadId], turnIds: [userTurn(observation, spec).id] });
@@ -1952,10 +1867,7 @@ const handlers = {
     const specs = [];
     for (const suffix of ["A", "B"]) specs.push(await send(ctx, message(ctx, `automatic-next-${suffix}`), { queued: true }));
     const queued = await state(ctx);
-    invariant(
-      JSON.stringify(queued.queue.map(row => row.id)) === JSON.stringify(specs.map(spec => spec.queueId)),
-      "两条原消息未同时按提交顺序处于原生队列",
-    );
+    invariant(JSON.stringify(queued.queue.map(row => row.id)) === JSON.stringify(specs.map(spec => spec.queueId)), "两条原消息未同时按提交顺序处于原生队列");
     await capture(ctx, "queued-during-active-turn");
     // 从此只读等待；不能引导、停止、刷新、解除暂停或设置 deferAutomaticTurns。
     const observation = await wait(
@@ -1967,10 +1879,7 @@ const handlers = {
     const turns = specs.map(spec => userTurn(observation, spec));
     invariant(new Set([window.turnId, ...turns.map(turn => turn.id)]).size === 3, "两条队列消息没有各自进入独立后续轮次");
     for (const spec of specs)
-      invariant(
-        observation.turns.filter(value => value.users.some(user => user.text.includes(spec.marker))).length === 1,
-        "自动承接产生重复用户轮次",
-      );
+      invariant(observation.turns.filter(value => value.users.some(user => user.text.includes(spec.marker))).length === 1, "自动承接产生重复用户轮次");
     invariant(observation.turns.indexOf(turns[0]) < observation.turns.indexOf(turns[1]), "两条队列执行顺序颠倒");
     await note(ctx, "automatic-handoff", {
       queuedMessageIds: specs.map(spec => spec.queueId),
@@ -1984,8 +1893,7 @@ const handlers = {
         previousTurnId: window.turnId,
         entries: specs.map(spec => ({ actionId: spec.actionId, queueId: spec.queueId, prompt: spec.text, expectedReply: spec.expected })),
       },
-      requirement:
-        "逐条将原排队回执的 clientUserMessageId 关联至持久 userMessage.clientId；核对 FIFO 起止时间、准确正文、唯一回复及最终空队列",
+      requirement: "逐条将原排队回执的 clientUserMessageId 关联至持久 userMessage.clientId；核对 FIFO 起止时间、准确正文、唯一回复及最终空队列",
     });
   },
   async "queue.edit_draft"(ctx) {
@@ -2022,17 +1930,13 @@ const handlers = {
       return records[0].facts;
     };
     const before = await observe("before");
-    if (!before.queuedMessages?.some(value => value.id === stage.queueId))
-      block("原队列对象在取出前已离开，保留窗口错过结果，不重建或重发");
+    if (!before.queuedMessages?.some(value => value.id === stage.queueId)) block("原队列对象在取出前已离开，保留窗口错过结果，不重建或重发");
     await action(ctx, "edit-draft-A", { kind: "queue-race-edit", threadId: spec.threadId, queueId: spec.queueId }, async () => {
       await queueMenu(ctx, spec.queueId);
       await click(ctx, ctx.tab.playwright.getByRole("menuitem", { name: "编辑消息", exact: true }));
       await wait(ctx, "真实队列编辑进入输入框", value => value.editing && value.prompt.includes(spec.marker));
       const editing = await observe("editing");
-      invariant(
-        typeof editing.editId === "string" && editing.editId.length > 0 && editing.editState === "editing",
-        "缺少准确原生ED，不继续修改",
-      );
+      invariant(typeof editing.editId === "string" && editing.editId.length > 0 && editing.editState === "editing", "缺少准确原生ED，不继续修改");
       stage.editId = editing.editId;
       verifyQueueEditCancelEditingFacts(
         { before: stage.before.facts, editing },
@@ -2047,10 +1951,7 @@ const handlers = {
       await wait(ctx, "真实编辑器已改成与原文不同的正文", value => value.threadId === main.id && value.editing && value.prompt === changed);
       stage.draftUi = await captureObservation(ctx, "queue-unsent-draft");
       const draft = stage.draftUi.observation;
-      invariant(
-        !draft.queueEditBanner && !draft.queueEditCancel && draft.send.action === "send",
-        "排队草稿仍显示专用编辑栏、取消按钮或保存入口",
-      );
+      invariant(!draft.queueEditBanner && !draft.queueEditCancel && draft.send.action === "send", "排队草稿仍显示专用编辑栏、取消按钮或保存入口");
       invariant(!draft.queue.some(row => row.id === stage.queueId) && !userTurn(draft, spec), "未点击发送，原消息已经恢复队列或进入执行");
       return { queueId: stage.queueId, editId: stage.editId };
     });
@@ -2098,11 +1999,7 @@ const handlers = {
       await ctx.tab.playwright.getByRole("textbox", { name: "消息输入", exact: true }).fill(edited);
       await wait(ctx, "真实编辑器已改成待发送正文", value => value.editing && value.prompt === edited);
       await click(ctx, ctx.tab.playwright.getByRole("button", { name: "发送消息", exact: true }));
-      await wait(
-        ctx,
-        "发送后队列出现唯一修改消息",
-        value => !value.editing && value.queue.filter(row => row.text.trim() === edited.trim()).length === 1,
-      );
+      await wait(ctx, "发送后队列出现唯一修改消息", value => !value.editing && value.queue.filter(row => row.text.trim() === edited.trim()).length === 1);
       const observation = await refreshOwned(ctx, "main");
       const row = observation.queue.find(value => value.text.trim() === edited.trim());
       invariant(row, "刷新后队列修改丢失");
@@ -2145,33 +2042,21 @@ const handlers = {
     const before = await captureObservation(ctx, "queue-steer-before");
     const observation = before.observation;
     const row = observation.queue.find(value => value.id === spec.queueId);
-    if (observation.threadId !== spec.threadId || observation.loading || !row?.steerEnabled)
-      block("当前原生队列对象不能引导；需真实可引导的活动轮场景");
+    if (observation.threadId !== spec.threadId || observation.loading || !row?.steerEnabled) block("当前原生队列对象不能引导；需真实可引导的活动轮场景");
     const active = findQueueSteeringTurn(observation);
     if (!active) block("点击前没有唯一可确认的真实活动轮，不能以进入新轮代替引导验收");
     const targetTurnId = active.id;
-    await action(
-      ctx,
-      "steer-B",
-      { kind: "queue-steer", threadId: spec.threadId, queueId: spec.queueId, turnId: targetTurnId },
-      async () => {
-        await click(ctx, queueLocator(ctx, spec.queueId).getByRole("button", { name: "引导此队列消息", exact: true }));
-        const after = await wait(
-          ctx,
-          "引导消息进入真实轮次",
-          value =>
-            !value.queue.some(row => row.text.includes(spec.marker)) &&
-            !!userTurn(value, spec) &&
-            !userTurn(value, spec).id.startsWith("pending-"),
-        );
-        invariant(userTurn(after, spec).id === targetTurnId, "引导消息没有进入点击前的活动轮");
-        invariant(
-          after.turns.filter(turn => turn.users.some(user => user.text.includes(spec.marker))).length === 1,
-          "引导产生重复用户轮次",
-        );
-        return { turnId: targetTurnId };
-      },
-    );
+    await action(ctx, "steer-B", { kind: "queue-steer", threadId: spec.threadId, queueId: spec.queueId, turnId: targetTurnId }, async () => {
+      await click(ctx, queueLocator(ctx, spec.queueId).getByRole("button", { name: "引导此队列消息", exact: true }));
+      const after = await wait(
+        ctx,
+        "引导消息进入真实轮次",
+        value => !value.queue.some(row => row.text.includes(spec.marker)) && !!userTurn(value, spec) && !userTurn(value, spec).id.startsWith("pending-"),
+      );
+      invariant(userTurn(after, spec).id === targetTurnId, "引导消息没有进入点击前的活动轮");
+      invariant(after.turns.filter(turn => turn.users.some(user => user.text.includes(spec.marker))).length === 1, "引导产生重复用户轮次");
+      return { turnId: targetTurnId };
+    });
     await verifyNative(ctx, {
       threadIds: [spec.threadId],
       turnIds: [targetTurnId],
@@ -2188,17 +2073,12 @@ const handlers = {
     await wait(
       ctx,
       "出现真实停止按钮",
-      value =>
-        value.send.action === "stop" && value.send.enabled && !!userTurn(value, spec) && !userTurn(value, spec).id.startsWith("pending-"),
+      value => value.send.action === "stop" && value.send.enabled && !!userTurn(value, spec) && !userTurn(value, spec).id.startsWith("pending-"),
     );
     await action(ctx, "stop-active", { kind: "stop", threadId: spec.threadId }, async () => {
       assertOwnedState(ctx, await state(ctx), owned(ctx, "main"));
       await click(ctx, ctx.tab.playwright.getByRole("button", { name: "停止生成", exact: true }));
-      const after = await wait(
-        ctx,
-        "原生轮次停止并恢复编辑",
-        value => userTurn(value, spec)?.stopped && value.send.action !== "stop" && value.promptEditable,
-      );
+      const after = await wait(ctx, "原生轮次停止并恢复编辑", value => userTurn(value, spec)?.stopped && value.send.action !== "stop" && value.promptEditable);
       const draft = marker(ctx, "unsent-after-stop");
       await ctx.tab.playwright.getByRole("textbox", { name: "消息输入", exact: true }).fill(draft);
       const editable = await state(ctx);
@@ -2227,8 +2107,7 @@ const handlers = {
     const observation = await wait(
       ctx,
       "刷新后保持侧边身份与消息",
-      value =>
-        value.threadId === side.id && value.related && value.turns.some(turn => turn.users.some(user => user.text.includes(side.marker))),
+      value => value.threadId === side.id && value.related && value.turns.some(turn => turn.users.some(user => user.text.includes(side.marker))),
     );
     invariant(observation.model.trim(), "刷新后侧边会话模型显示为空");
     await backToMain(ctx);
@@ -2317,9 +2196,7 @@ const handlers = {
     const current = await state(ctx);
     assertOwnedState(ctx, current, main);
     invariant(
-      !current.related &&
-        current.confirmation?.title === "关闭侧边会话" &&
-        current.confirmation.message === pendingPreview.confirmationMessage,
+      !current.related && current.confirmation?.title === "关闭侧边会话" && current.confirmation.message === pendingPreview.confirmationMessage,
       "批准后关闭对象或确认框发生变化，需重新核对",
     );
     await note(ctx, "action-time-side-close-approval", { approval });
@@ -2338,10 +2215,7 @@ const handlers = {
         await wait(ctx, "刷新后主会话恢复", value => value.threadId === main.id && value.promptEditable);
         await ensureOwnedMarker(ctx, main);
         await ensureMenu(ctx);
-        invariant(
-          (await ctx.tab.playwright.locator(`[data-menu-key="side:${css(side.id)}"]`).count()) === 0,
-          "已关闭侧边会话刷新后仍在列表",
-        );
+        invariant((await ctx.tab.playwright.locator(`[data-menu-key="side:${css(side.id)}"]`).count()) === 0, "已关闭侧边会话刷新后仍在列表");
         side.closed = true;
         delete ctx.report.pendingSideClosePreview;
         return { closedThreadId: side.id, parentThreadId: main.id };
@@ -2362,10 +2236,7 @@ const handlers = {
       await reloadPage(ctx);
       await wait(ctx, "置顶后刷新恢复同一会话", value => value.threadId === owned(ctx, "main").id && value.promptEditable);
       await rowMenu(ctx, "main");
-      invariant(
-        (await ctx.tab.playwright.getByRole("menuitem", { name: "取消置顶会话", exact: true }).count()) === 1,
-        "刷新后菜单没有呈现已置顶状态",
-      );
+      invariant((await ctx.tab.playwright.getByRole("menuitem", { name: "取消置顶会话", exact: true }).count()) === 1, "刷新后菜单没有呈现已置顶状态");
       await ctx.tab.playwright.getByRole("menuitem", { name: "取消置顶会话", exact: true }).press("Escape");
       return { pinned: true };
     });
@@ -2578,9 +2449,7 @@ Object.assign(handlers, {
     const original = await send(ctx, message(ctx, "edit-original"));
     const before = await finalReply(ctx, original);
     const turnId = userTurn(before, original).id;
-    const button = ctx.tab.playwright
-      .locator(`.turn[data-turn-id="${css(turnId)}"]`)
-      .getByRole("button", { name: "编辑并再次发送", exact: true });
+    const button = ctx.tab.playwright.locator(`.turn[data-turn-id="${css(turnId)}"]`).getByRole("button", { name: "编辑并再次发送", exact: true });
     if ((await button.count()) !== 1) block("最新真实已发消息没有唯一可用编辑入口");
     await click(ctx, button);
     await wait(ctx, "最新已发消息进入真实编辑器", value => value.editor?.includes(original.marker));
@@ -2598,18 +2467,13 @@ Object.assign(handlers, {
       await click(ctx, ctx.tab.playwright.getByRole("button", { name: "发送修改后的消息", exact: true }));
       const final = await finalReply(ctx, changed);
       invariant(
-        !userTurn(final, original) &&
-          final.turns.filter(turn => turn.users.some(value => value.text.includes(changed.marker))).length === 1,
+        !userTurn(final, original) && final.turns.filter(turn => turn.users.some(value => value.text.includes(changed.marker))).length === 1,
         "重发后原消息未回滚或修改消息重复",
       );
       return { turnId: userTurn(final, changed).id, originalTurnId: turnId };
     });
     await reloadPage(ctx);
-    await wait(
-      ctx,
-      "刷新保持修改后的唯一消息",
-      value => value.threadId === original.threadId && replied(value, changed) && !userTurn(value, original),
-    );
+    await wait(ctx, "刷新保持修改后的唯一消息", value => value.threadId === original.threadId && replied(value, changed) && !userTurn(value, original));
     await verifyNative(ctx, { threadIds: [original.threadId], expectedFacts: { editedPrompt: changed.text, editSubmissionCount: 1 } });
   },
   async "context.switch_update"(ctx) {
@@ -2638,8 +2502,7 @@ Object.assign(handlers, {
 async function optimizationStart(ctx, key, suffix) {
   permit(ctx, "allowOptimizations");
   const limit = ctx.options.authorization?.maxOptimizations;
-  if (!Number.isInteger(limit) || (ctx.report.optimizationSubmissions || 0) >= limit)
-    block("提示词优化需要明确 maxOptimizations 剩余额度，独立于消息提交预算");
+  if (!Number.isInteger(limit) || (ctx.report.optimizationSubmissions || 0) >= limit) block("提示词优化需要明确 maxOptimizations 剩余额度，独立于消息提交预算");
   if (!ctx.options.messages?.optimization) block("缺少明确批准的 messages.optimization");
   await idle(ctx, key);
   const spec = message(ctx, `optimization-${suffix}`, ctx.options.messages.optimization);
@@ -2696,11 +2559,7 @@ Object.assign(handlers, {
       return { originalInput: spec.text };
     });
     await driverStep(ctx, "native", "wait-optimization-terminal", {
-      facts: [
-        fact("originalInput", spec.text),
-        fact("optimizationState", ["cancelled", "completed"], "oneOf"),
-        fact("threadSubmissionCount", 0),
-      ],
+      facts: [fact("originalInput", spec.text), fact("optimizationState", ["cancelled", "completed"], "oneOf"), fact("threadSubmissionCount", 0)],
     });
     invariant((await state(ctx)).prompt === spec.text, "取消后的迟到结果覆盖原文");
     await verifyNative(ctx, { threadIds: [owned(ctx, "main").id], expectedFacts: { originalInput: spec.text, threadSubmissionCount: 0 } });
@@ -2835,11 +2694,7 @@ Object.assign(handlers, {
     await wait(
       ctx,
       "图片和文字草稿跨会话刷新保持",
-      value =>
-        value.threadId === owned(ctx, "main").id &&
-        value.prompt === drafts.main &&
-        value.attachments.length === 1 &&
-        value.attachments[0].loaded,
+      value => value.threadId === owned(ctx, "main").id && value.prompt === drafts.main && value.attachments.length === 1 && value.attachments[0].loaded,
     );
     await driverStep(ctx, "native", "observe-draft", {
       facts: [fact("draftText", drafts.main), fact("imageSha256", ctx.options.imageFixture.sha256)],
@@ -2867,10 +2722,7 @@ Object.assign(handlers, {
     );
     await capture(ctx, "queue-cross-session-restored");
     const final = replied(restored, queued) ? restored : await finalReply(ctx, queued);
-    invariant(
-      final.turns.filter(turn => turn.users.some(user => user.text.includes(queued.marker))).length === 1,
-      "跨会话恢复导致重复消费队列",
-    );
+    invariant(final.turns.filter(turn => turn.users.some(user => user.text.includes(queued.marker))).length === 1, "跨会话恢复导致重复消费队列");
     await verifyNative(ctx, {
       threadIds: [queued.threadId],
       previousTurnId: active.turnId,
@@ -2937,18 +2789,10 @@ Object.assign(handlers, {
     await wait(
       ctx,
       "真实重新连接恢复相同会话和草稿",
-      value =>
-        value.threadId === owned(ctx, "main").id &&
-        value.promptEditable &&
-        value.prompt === draft &&
-        !/离线|断开|重连|连接中/.test(value.connection),
+      value => value.threadId === owned(ctx, "main").id && value.promptEditable && value.prompt === draft && !/离线|断开|重连|连接中/.test(value.connection),
     );
     await reloadPage(ctx);
-    await wait(
-      ctx,
-      "重连后刷新仍保持草稿",
-      value => value.threadId === owned(ctx, "main").id && value.prompt === draft && value.promptEditable,
-    );
+    await wait(ctx, "重连后刷新仍保持草稿", value => value.threadId === owned(ctx, "main").id && value.prompt === draft && value.promptEditable);
     await finalDriverContract(ctx, "environment", "observe-recovery", { draft });
     await ctx.tab.playwright.locator("#prompt").fill("");
   },
@@ -2968,10 +2812,7 @@ Object.assign(handlers, {
       value => value.threadId === active.threadId && value.promptEditable && value.prompt === draft && !!userTurn(value, active),
       ctx.options.turnTimeoutMs ?? 180_000,
     );
-    invariant(
-      after.turns.filter(turn => turn.users.some(value => value.text.includes(active.marker))).length === 1,
-      "重启恢复产生重复原消息",
-    );
+    invariant(after.turns.filter(turn => turn.users.some(value => value.text.includes(active.marker))).length === 1, "重启恢复产生重复原消息");
     await finalDriverContract(ctx, "environment", "observe-recovery", { draft, originalTurnId: active.turnId });
     await ctx.tab.playwright.locator("#prompt").fill("");
   },
@@ -3006,10 +2847,7 @@ Object.assign(handlers, {
     const receiptId = await rawDriverFact(proof, "originalReceiptId");
     invariant(typeof receiptId === "string" && receiptId, "缺少最初请求真实回执 ID");
     const final = await finalReply(ctx, spec);
-    invariant(
-      final.turns.filter(turn => turn.users.some(value => value.text.includes(spec.marker))).length === 1,
-      "原回执恢复产生重复消息",
-    );
+    invariant(final.turns.filter(turn => turn.users.some(value => value.text.includes(spec.marker))).length === 1, "原回执恢复产生重复消息");
     original.status = "confirmed";
     original.finishedAt = iso();
     original.result = { threadId: final.threadId, turnId: userTurn(final, spec).id, receiptId, reconciledFromUnknown: true };
@@ -3098,10 +2936,7 @@ async function finishQueueRecovery(ctx, { queued, activeTurnId, trigger, trigger
       expectedFacts: { queueId: queued.queueId, turnId: recovery.turnId },
     });
     if (
-      !recoveryProof.some(
-        record =>
-          record.actionId === recoveryActionId && record.facts.queueId === queued.queueId && record.facts.turnId === recovery.turnId,
-      )
+      !recoveryProof.some(record => record.actionId === recoveryActionId && record.facts.queueId === queued.queueId && record.facts.turnId === recovery.turnId)
     )
       block("原 Q 的显式恢复缺少同 queue/client 绑定的原生回执");
   }
@@ -3142,20 +2977,12 @@ async function steerRetained(ctx, spec) {
   const row = (await state(ctx)).queue.find(value => value.id === spec.queueId);
   if (!row?.steerEnabled) block("真实保留队列没有可用引导入口；不能通过重新发送冒充原队列恢复");
   const actionId = `${ctx.report.runId}:${ctx.current.id}:resume-${spec.key}`;
-  const result = await action(
-    ctx,
-    `resume-${spec.key}`,
-    { kind: "queue-steer", threadId: spec.threadId, queueId: spec.queueId },
-    async () => {
-      await click(ctx, queueLocator(ctx, spec.queueId).getByRole("button", { name: "引导此队列消息", exact: true }));
-      const final = await finalReply(ctx, spec);
-      invariant(
-        final.turns.filter(turn => turn.users.some(user => user.text.includes(spec.marker))).length === 1,
-        "保留队列恢复后产生重复执行",
-      );
-      return { turnId: userTurn(final, spec).id };
-    },
-  );
+  const result = await action(ctx, `resume-${spec.key}`, { kind: "queue-steer", threadId: spec.threadId, queueId: spec.queueId }, async () => {
+    await click(ctx, queueLocator(ctx, spec.queueId).getByRole("button", { name: "引导此队列消息", exact: true }));
+    const final = await finalReply(ctx, spec);
+    invariant(final.turns.filter(turn => turn.users.some(user => user.text.includes(spec.marker))).length === 1, "保留队列恢复后产生重复执行");
+    return { turnId: userTurn(final, spec).id };
+  });
   return { ...result, actionId };
 }
 
@@ -3285,10 +3112,7 @@ Object.assign(handlers, {
       { phase: "compacting" },
     );
     const final = await finalReply(ctx, queued);
-    invariant(
-      final.turns.filter(turn => turn.users.some(user => user.text.includes(queued.marker))).length === 1,
-      "压缩完成后队列重复执行",
-    );
+    invariant(final.turns.filter(turn => turn.users.some(user => user.text.includes(queued.marker))).length === 1, "压缩完成后队列重复执行");
     await finalDriverContract(ctx, "native", "observe-queue-boundary", {
       queueId: queued.queueId,
       marker: queued.marker,
@@ -3349,8 +3173,7 @@ Object.assign(handlers, {
     await wait(
       ctx,
       "两个侧边都阅读后父标识才清除",
-      value =>
-        !value.parentMenuUnread && [first.id, second.id].every(id => value.sideEntries.some(entry => entry.id === id && !entry.unread)),
+      value => !value.parentMenuUnread && [first.id, second.id].every(id => value.sideEntries.some(entry => entry.id === id && !entry.unread)),
     );
     await driverStep(ctx, "native", "observe-side-aggregate", { facts: [fact("unreadSideIds", []), fact("parentSideUnread", false)] });
     await reloadPage(ctx);
@@ -3380,11 +3203,7 @@ Object.assign(handlers, {
     const side = await createSideBlank(ctx, "runningSide");
     await markSide(ctx, "runningSide");
     const active = await send(ctx, message(ctx, "running-side-close", ctx.options.messages.stop), { key: "runningSide" });
-    await wait(
-      ctx,
-      "新侧边真实执行尚未完成",
-      value => value.threadId === side.id && value.send.action === "stop" && !!userTurn(value, active),
-    );
+    await wait(ctx, "新侧边真实执行尚未完成", value => value.threadId === side.id && value.send.action === "stop" && !!userTurn(value, active));
     await backToMain(ctx);
     ctx.current.sideCloseKey = "runningSide";
     await handlers["lifecycle.side_close"](ctx);
@@ -3423,8 +3242,7 @@ async function queueRace(ctx, kind) {
     "restore-environment-resource",
     "inspect-environment-lease",
   ]);
-  if (typeof ctx.options.nativeEvidence !== "function")
-    block("自然出队竞争缺少 nativeEvidence 原 queued 回执和旧 POST 原回执的只读核对能力");
+  if (typeof ctx.options.nativeEvidence !== "function") block("自然出队竞争缺少 nativeEvidence 原 queued 回执和旧 POST 原回执的只读核对能力");
   permit(ctx, "allowQueueChanges");
   await withEnvironment(ctx, ["receipts"], async () => {
     const active = await activeWindow(ctx, `race-${kind}`);
@@ -3446,9 +3264,7 @@ async function queueRace(ctx, kind) {
       return result.records[0].facts;
     };
     // queueRace.serverQueue 取服务端队列；nativeQueue 取原生组合显示投影，不推算独立本地物理队列。
-    const before = one(
-      await observeQueue(ctx, "observe-dequeue-window", queued, [fact("phase", "before")], { phase: "before", ...expected }),
-    );
+    const before = one(await observeQueue(ctx, "observe-dequeue-window", queued, [fact("phase", "before")], { phase: "before", ...expected }));
     await driverStep(ctx, "environment", "arm-queue-race-request", {
       mutation: true,
       payload: {
@@ -3465,49 +3281,42 @@ async function queueRace(ctx, kind) {
     });
     if ((await item.count()) !== 1 || !(await item.isEnabled())) block("原 Q 已不再可操作，未派发旧写；不暂停调度或重新入队制造窗口");
     const raceActionId = `${ctx.report.runId}:${ctx.current.id}:race-${kind}`;
-    const result = await action(
-      ctx,
-      `race-${kind}`,
-      { kind: `queue-race-${kind}`, threadId: queued.threadId, queueId: queued.queueId },
-      async () => {
-        await click(ctx, item);
-        const held = one(
-          await driverStep(ctx, "environment", "observe-queue-race-request", {
-            payload: { phase: "held", ...expected },
-            facts: [fact("phase", "held")],
-          }),
-        );
-        // 原请求仍在浏览器 Request 阶段；仅等待原 T 的有限任务自然结束，不设置调度暂停。
-        await wait(
-          ctx,
-          "旧写暂缓期间原 Q 自然得到真实回复",
-          value => value.threadId === queued.threadId && replied(value, queued),
-          ctx.options.turnTimeoutMs ?? 180_000,
-        );
-        const consumed = one(
-          await observeQueue(ctx, "observe-queue-race", queued, [fact("phase", "consumed")], { phase: "consumed", ...expected }),
-        );
-        try {
-          verifyQueueDequeueRaceConsumption({ before, held, consumed, receipt }, expected);
-        } catch (error) {
-          block(`放行前原 Q 自然消费证据不足：${error.message}`);
-        }
-        const released = one(
-          await driverStep(ctx, "environment", "release-queue-race-request", {
-            mutation: true,
-            payload: { phase: "released", ...expected },
-            facts: [fact("phase", "released")],
-          }),
-        );
-        const after = one(await observeQueue(ctx, "observe-queue-race", queued, [fact("phase", "after")], { phase: "after", ...expected }));
-        const data = { before, held, consumed, released, after, receipt };
-        try {
-          return verifyQueueDequeueRaceFacts(data, expected);
-        } catch (error) {
-          block(`同一旧 POST 与过期回执尚未闭环：${error.message}`);
-        }
-      },
-    );
+    const result = await action(ctx, `race-${kind}`, { kind: `queue-race-${kind}`, threadId: queued.threadId, queueId: queued.queueId }, async () => {
+      await click(ctx, item);
+      const held = one(
+        await driverStep(ctx, "environment", "observe-queue-race-request", {
+          payload: { phase: "held", ...expected },
+          facts: [fact("phase", "held")],
+        }),
+      );
+      // 原请求仍在浏览器 Request 阶段；仅等待原 T 的有限任务自然结束，不设置调度暂停。
+      await wait(
+        ctx,
+        "旧写暂缓期间原 Q 自然得到真实回复",
+        value => value.threadId === queued.threadId && replied(value, queued),
+        ctx.options.turnTimeoutMs ?? 180_000,
+      );
+      const consumed = one(await observeQueue(ctx, "observe-queue-race", queued, [fact("phase", "consumed")], { phase: "consumed", ...expected }));
+      try {
+        verifyQueueDequeueRaceConsumption({ before, held, consumed, receipt }, expected);
+      } catch (error) {
+        block(`放行前原 Q 自然消费证据不足：${error.message}`);
+      }
+      const released = one(
+        await driverStep(ctx, "environment", "release-queue-race-request", {
+          mutation: true,
+          payload: { phase: "released", ...expected },
+          facts: [fact("phase", "released")],
+        }),
+      );
+      const after = one(await observeQueue(ctx, "observe-queue-race", queued, [fact("phase", "after")], { phase: "after", ...expected }));
+      const data = { before, held, consumed, released, after, receipt };
+      try {
+        return verifyQueueDequeueRaceFacts(data, expected);
+      } catch (error) {
+        block(`同一旧 POST 与过期回执尚未闭环：${error.message}`);
+      }
+    });
     await note(ctx, "queue-dequeue-race", {
       ...expected,
       caseId: ctx.current.id,
@@ -3540,11 +3349,7 @@ async function projectFixture(ctx) {
     await checkpoint(ctx);
   }
   await driverStep(ctx, "native", "observe-project", {
-    facts: [
-      fact("projectId", ctx.report.project.id),
-      fact("projectName", ctx.report.project.name),
-      fact("projectPath", ctx.report.project.path),
-    ],
+    facts: [fact("projectId", ctx.report.project.id), fact("projectName", ctx.report.project.name), fact("projectPath", ctx.report.project.path)],
   });
   return ctx.report.project;
 }
@@ -3567,25 +3372,18 @@ Object.assign(handlers, {
         const menu = ctx.tab.playwright.getByRole("button", { name: `${project.name} 的项目菜单`, exact: true });
         if ((await menu.count()) !== 1) block("新专用项目尚未出现在当前真实侧栏");
         await click(ctx, menu);
-        await action(
-          ctx,
-          `project-${pinned ? "pin" : "unpin"}`,
-          { kind: "project-pin", threadId: owned(ctx, "main").id, projectId: project.id },
-          async () => {
-            await click(ctx, ctx.tab.playwright.getByRole("menuitem", { name: pinned ? "置顶项目" : "取消置顶项目", exact: true }));
-            await wait(ctx, "项目移动到准确分组", value =>
-              value.projectGroups.some(value => value.title === project.name && value.pinned === pinned),
-            );
-            await reloadPage(ctx);
-            await wait(ctx, "刷新恢复原测试会话", value => value.threadId === owned(ctx, "main").id && value.promptEditable);
-            await showProjectView(ctx);
-            invariant(
-              (await state(ctx)).projectGroups.filter(value => value.title === project.name && value.pinned === pinned).length === 1,
-              "刷新后的专用项目置顶状态不一致或重复",
-            );
-            return { projectId: project.id, pinned };
-          },
-        );
+        await action(ctx, `project-${pinned ? "pin" : "unpin"}`, { kind: "project-pin", threadId: owned(ctx, "main").id, projectId: project.id }, async () => {
+          await click(ctx, ctx.tab.playwright.getByRole("menuitem", { name: pinned ? "置顶项目" : "取消置顶项目", exact: true }));
+          await wait(ctx, "项目移动到准确分组", value => value.projectGroups.some(value => value.title === project.name && value.pinned === pinned));
+          await reloadPage(ctx);
+          await wait(ctx, "刷新恢复原测试会话", value => value.threadId === owned(ctx, "main").id && value.promptEditable);
+          await showProjectView(ctx);
+          invariant(
+            (await state(ctx)).projectGroups.filter(value => value.title === project.name && value.pinned === pinned).length === 1,
+            "刷新后的专用项目置顶状态不一致或重复",
+          );
+          return { projectId: project.id, pinned };
+        });
         await driverStep(ctx, "native", "observe-project", {
           facts: [fact("projectId", project.id), fact("projectName", project.name), fact("pinned", pinned)],
         });
@@ -3746,11 +3544,7 @@ async function questionScenario(ctx, completedOrigin) {
         fact("pending", true),
       ],
     });
-    await wait(
-      ctx,
-      "原轮完成后未答异步卡片仍在",
-      value => !!value.approvalText && !value.sidebar.some(row => row.id === spec.threadId && row.active),
-    );
+    await wait(ctx, "原轮完成后未答异步卡片仍在", value => !!value.approvalText && !value.sidebar.some(row => row.id === spec.threadId && row.active));
     await capture(ctx, "completed-turn-question-still-pending");
     await reloadPage(ctx);
     await wait(ctx, "刷新仍显示同一会话的未答异步卡片", value => value.threadId === spec.threadId && !!value.approvalText);
@@ -3868,10 +3662,7 @@ async function questionReceiptRecovery(ctx) {
   stage.questionReloadStartedAt = iso();
   await reloadPage(ctx);
   const pending = await observe("pending", { marker: spec.marker, waitForTurnCompletion: true });
-  invariant(
-    pending.requestId && pending.originatingTurnId && Array.isArray(pending.nativeQuestionStates),
-    "缺少准确原请求和逐题身份，不提交回答",
-  );
+  invariant(pending.requestId && pending.originatingTurnId && Array.isArray(pending.nativeQuestionStates), "缺少准确原请求和逐题身份，不提交回答");
   const answers = pending.nativeQuestionStates.map(value => {
     const original = value.state?.question;
     const fields = question.fields.filter(field => field.question === original?.title);
@@ -3946,9 +3737,7 @@ async function questionReceiptRecovery(ctx) {
         await click(ctx, ctx.tab.playwright.locator("#approval-area").getByRole("button", { name: question.submitName, exact: true }));
         const unknown = await observe("unknown", { questionRequestId: pending.requestId });
         invariant(
-          unknown.clientReceipts?.length === 1 &&
-            unknown.clientReceipts[0].state === "unknown" &&
-            unknown.clientReceipts[0].requestId === pending.requestId,
+          unknown.clientReceipts?.length === 1 && unknown.clientReceipts[0].state === "unknown" && unknown.clientReceipts[0].requestId === pending.requestId,
           "未捕获真实未知回答状态；不得补造或重复回答",
         );
         // 已点击必须保留 unknown；原生已完成也不能代替浏览器取得回执。
@@ -4114,10 +3903,7 @@ Object.assign(handlers, {
         });
         const id = await rawDriverFact(proof, "createdThreadId");
         invariant(
-          typeof id === "string" &&
-            id &&
-            !ctx.report.initialThreadIds.includes(id) &&
-            !Object.values(ctx.report.threads).some(value => value.id === id),
+          typeof id === "string" && id && !ctx.report.initialThreadIds.includes(id) && !Object.values(ctx.report.threads).some(value => value.id === id),
           "迟到创建没有产生准确全新侧边 ID",
         );
         invariant((await state(ctx)).threadId === control.id, "迟到创建抢占了后来选中的控制会话");
@@ -4140,23 +3926,13 @@ Object.assign(handlers, {
     await checkpoint(ctx);
     await selectOwned(ctx, "main");
     await ensureMenu(ctx);
-    await wait(
-      ctx,
-      "迟到侧边归入原父会话且只出现一次",
-      value => value.sideEntries.filter(entry => entry.id === result.threadId).length === 1,
-    );
+    await wait(ctx, "迟到侧边归入原父会话且只出现一次", value => value.sideEntries.filter(entry => entry.id === result.threadId).length === 1);
     await click(ctx, ctx.tab.playwright.locator(`[data-menu-key="side:${css(result.threadId)}"]`));
     await wait(ctx, "打开同一迟到侧边空会话", value => value.threadId === result.threadId && value.related && value.turns.length === 0);
     await markSide(ctx, "lateSide");
     await backToMain(ctx);
     await selectOwned(ctx, "control");
-    await finalDriverContract(
-      ctx,
-      "native",
-      "observe-late-side-create",
-      { parentThreadId: parent.id, createdThreadId: result.threadId },
-      "control",
-    );
+    await finalDriverContract(ctx, "native", "observe-late-side-create", { parentThreadId: parent.id, createdThreadId: result.threadId }, "control");
     await verifyNative(ctx, { threadIds: [parent.id, control.id, result.threadId], ...REMOTE_ACCESS_E2E_CONTRACTS["side.late_creation"] });
     await selectOwned(ctx, "main");
   },
@@ -4262,13 +4038,7 @@ Object.assign(handlers, {
       payload: { targetThreadId: main.id, marker: spec.marker },
       facts: [fact("visibleThreadId", main.id), fact("appForeground", true), fact("visibleReply", spec.expected, "includes")],
     });
-    await finalDriverContract(
-      ctx,
-      "android",
-      "observe-notification-navigation",
-      { targetThreadId: main.id, marker: spec.marker },
-      "control",
-    );
+    await finalDriverContract(ctx, "android", "observe-notification-navigation", { targetThreadId: main.id, marker: spec.marker }, "control");
     await wait(ctx, "Android 打开目标后桌面远程侧栏同步已读", value => rowReadState(value, main.id, false));
     await nativeReadState(ctx, { phase: "android-notification-opened", threadId: main.id, turnId: spec.turnId, hasUnreadTurn: false });
     await selectOwned(ctx, "main");
@@ -4298,9 +4068,7 @@ Object.assign(handlers, {
       !update.unavailableUpdateUrl ||
       !/^[a-f0-9]{64}$/i.test(update.assetSha256 || "")
     )
-      block(
-        "资源更新需明确真实测试更新服务：manifest/resourceArchive/version/previousVersion/assetSha256/unavailableUpdateUrl；不发布或伪造更新",
-      );
+      block("资源更新需明确真实测试更新服务：manifest/resourceArchive/version/previousVersion/assetSha256/unavailableUpdateUrl；不发布或伪造更新");
     await verifyEvidenceReference(update.manifest, { baseDir: ctx.outputDir });
     await verifyEvidenceReference(update.resourceArchive, { baseDir: ctx.outputDir });
     const draft = marker(ctx, "android-resource-update-draft");
@@ -4372,8 +4140,7 @@ export const REMOTE_ACCESS_E2E_REQUIRED_DRIVER_STEPS = Object.freeze(
       "recovery.question_receipt":
         "native:observe-question-recovery*5 environment:observe-question-recovery*2 environment:start-question-recovery-observation environment:drop-question-answer-receipt environment:release-question-receipt-on-reload",
       "recovery.draft": "files:choose-image native:observe-draft",
-      "side.late_creation":
-        "environment:delay-side-create-delivery environment:restore-side-create-delivery native:observe-late-side-create*2",
+      "side.late_creation": "environment:delay-side-create-delivery environment:restore-side-create-delivery native:observe-late-side-create*2",
       "queue.after_stop": "native:observe-queue-boundary*3",
       "queue.after_failure": "environment:fail-active-upstream environment:restore-upstream native:observe-queue-boundary*3",
       "queue.approval_wait": "native:observe-queue-boundary*2 native:observe-request",
@@ -4392,8 +4159,7 @@ export const REMOTE_ACCESS_E2E_REQUIRED_DRIVER_STEPS = Object.freeze(
       "android.installed_version": "android:observe-installed*2",
       "android.background_resume":
         "android:observe-installed android:open-thread android:fill-draft*2 android:background-app android:resume-app android:observe-resume",
-      "android.back_navigation":
-        "android:observe-installed android:open-thread*2 android:open-model-menu android:press-back*2 android:observe-navigation",
+      "android.back_navigation": "android:observe-installed android:open-thread*2 android:open-model-menu android:press-back*2 android:observe-navigation",
       "android.notification":
         "android:observe-installed android:open-thread android:background-app android:observe-notification android:tap-notification android:observe-notification-navigation",
       "android.resource_update":
@@ -4457,8 +4223,7 @@ export async function createRemoteAccessE2EContext(options) {
       "恢复报告的版本、runId 或 origin 不匹配",
     );
     invariant(previous.environment === environment, "运行版本证据已变化，请使用新 runId，不能沿用旧通过结果");
-    if (previous.sourceFingerprint)
-      invariant(previous.sourceFingerprint === fingerprint, "源代码已变化，请使用新 runId，不能沿用旧通过结果");
+    if (previous.sourceFingerprint) invariant(previous.sourceFingerprint === fingerprint, "源代码已变化，请使用新 runId，不能沿用旧通过结果");
     invariant(
       previous.cases.every(value => statuses.has(value.status)),
       "恢复报告存在未知案例状态",
@@ -4623,9 +4388,7 @@ export const testPermanentDeleteConfirmation = options => runRemoteAccessCase("l
 
 if (typeof process !== "undefined" && process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   if (process.argv[2] !== "--verify-report" || !process.argv[3]) {
-    console.error(
-      "真实浏览器案例请按 docs/harness-e2e.md 在 Chrome 插件运行。报告门禁：node scripts/harness-e2e.mjs --verify-report <report.json>",
-    );
+    console.error("真实浏览器案例请按 docs/harness-e2e.md 在 Chrome 插件运行。报告门禁：node scripts/harness-e2e.mjs --verify-report <report.json>");
     process.exitCode = 1;
   } else {
     try {

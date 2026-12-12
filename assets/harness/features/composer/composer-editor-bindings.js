@@ -273,8 +273,7 @@ export function bindComposerEditor({
     if (!parsedInline && !parsedSkills?.skills?.length) return false;
     event.preventDefault();
     const coords = activeView.posAtCoords({ left: event.clientX, top: event.clientY });
-    const dropRange =
-      coords && Number.isInteger(coords.pos) ? { pmFrom: coords.pos, pmTo: coords.pos } : resolvePromptSelectionRange(prompt);
+    const dropRange = coords && Number.isInteger(coords.pos) ? { pmFrom: coords.pos, pmTo: coords.pos } : resolvePromptSelectionRange(prompt);
     if (parsedInline) applyPastedInlineMentions(parsedInline, dropRange);
     else if (parsedSkills?.skills?.length) applyPastedCodexSkills(parsedSkills, dropRange);
     // 拖放本身即显式用户编辑手势，跨面板或从外部搜索框拖入时不受旧 focusedPane 门卫拦截
@@ -470,9 +469,7 @@ export function bindComposerEditor({
         chipClickDown = null;
         return;
       }
-      const chip = event.target?.closest?.(
-        ".inline-skill[data-skill-openable=true], .inline-file:not([data-file-mention-unresolved=true]), .inline-quote",
-      );
+      const chip = event.target?.closest?.(".inline-skill[data-skill-openable=true], .inline-file:not([data-file-mention-unresolved=true]), .inline-quote");
       chipClickDown = chip ? { chip, x: event.clientX, y: event.clientY } : null;
     },
     { signal: lifecycleAbort.signal },
@@ -500,8 +497,7 @@ export function bindComposerEditor({
           const targetPath = normalizeSkillFilePath(skillChip.dataset?.skillPath || "");
           if (isOpenableSkillPath(targetPath)) {
             const hasWorkspace = Boolean(getThreadId() || (isCreating() && projectSelect?.value));
-            const openFile =
-              typeof options?.onOpenFile === "function" ? options.onOpenFile : (path, line) => sessionTools?.openFile?.(path, line);
+            const openFile = typeof options?.onOpenFile === "function" ? options.onOpenFile : (path, line) => sessionTools?.openFile?.(path, line);
             menuController.closeSkillMenu();
             menuController.closeFileMentionMenu();
             if (!hasWorkspace) {
@@ -526,9 +522,7 @@ export function bindComposerEditor({
               .slice(0, 160);
             const hasWorkspace = Boolean(getThreadId() || mentionProjectId || (isCreating() && projectSelect?.value));
             const openFile =
-              typeof options?.onOpenFile === "function"
-                ? options.onOpenFile
-                : (path, line, openOpts) => sessionTools?.openFile?.(path, line, openOpts);
+              typeof options?.onOpenFile === "function" ? options.onOpenFile : (path, line, openOpts) => sessionTools?.openFile?.(path, line, openOpts);
             menuController.closeSkillMenu();
             menuController.closeFileMentionMenu();
             if (!hasWorkspace) {
@@ -658,12 +652,7 @@ export function bindComposerEditor({
     const afterSkillSig = JSON.stringify(state.selectedSkills.map(s => [skillIdentity(s), s._offset ?? 0]));
     const afterFileSig = JSON.stringify((state.selectedFileMentions || []).map(m => [m.path, m.isDir === true, m._offset ?? 0]));
     const afterQuoteSig = JSON.stringify((state.selectedInlineQuotes || []).map(q => [q.id || "", q.text || "", q._offset ?? 0]));
-    if (
-      promptPlainText(prompt) !== beforeValue ||
-      afterSkillSig !== beforeSkillSig ||
-      afterFileSig !== beforeFileSig ||
-      afterQuoteSig !== beforeQuoteSig
-    ) {
+    if (promptPlainText(prompt) !== beforeValue || afterSkillSig !== beforeSkillSig || afterFileSig !== beforeFileSig || afterQuoteSig !== beforeQuoteSig) {
       return { handled: true };
     }
     focusPromptEditor(prompt, { intent: "user-edit", requireFocusGuard: false });

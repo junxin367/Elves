@@ -43,9 +43,7 @@ function innerSvg(svgText) {
 }
 
 function sourceTag(svgText, tag, attribute) {
-  const matches = [...svgText.matchAll(new RegExp(`<${tag}\\b[^>]*>`, "g"))]
-    .map(match => match[0])
-    .filter(value => value.includes(attribute));
+  const matches = [...svgText.matchAll(new RegExp(`<${tag}\\b[^>]*>`, "g"))].map(match => match[0]).filter(value => value.includes(attribute));
   if (matches.length !== 1) throw new Error(`品牌单色图缺少唯一形状：${attribute}`);
   return matches[0];
 }

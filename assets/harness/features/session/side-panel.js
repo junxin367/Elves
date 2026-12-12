@@ -78,8 +78,7 @@ function sideComposerEditor(id) {
 let requestedSideInput = null;
 export function requestSideComposerFocus(id) {
   const scope = privateInputScope(session);
-  if (scope && id === readMainSessionState().selectedId)
-    requestedSideInput = { id, scope, version: readMainSessionState().selectionVersion };
+  if (scope && id === readMainSessionState().selectedId) requestedSideInput = { id, scope, version: readMainSessionState().selectionVersion };
 }
 export function syncRequestedSideInput() {
   const request = requestedSideInput;
@@ -161,13 +160,9 @@ export function syncSideThreadPresence(leaving = false) {
     now = Date.now();
   const send = (threadId, isVisible) => {
     sidePresenceViewId ||= randomId();
-    void api(
-      "/api/read/sidePresence",
-      { threadId, viewId: sidePresenceViewId, sequence: ++sidePresenceSequence, visible: isVisible },
-      undefined,
-      undefined,
-      { resourcePriority: "background" },
-    ).catch(() => {});
+    void api("/api/read/sidePresence", { threadId, viewId: sidePresenceViewId, sequence: ++sidePresenceSequence, visible: isVisible }, undefined, undefined, {
+      resourcePriority: "background",
+    }).catch(() => {});
   };
   if (previous?.scope === scope && previous.visible && (previous.id !== id || !visible)) send(previous.id, false);
   const changed = !previous || previous.scope !== scope || previous.id !== id || previous.visible !== visible;
@@ -182,11 +177,7 @@ export function syncSideThreadPresence(leaving = false) {
     visible,
     sentAt: visible && (changed || now - previous.sentAt >= SIDE_PRESENCE_INTERVAL) ? now : (previous?.sentAt ?? now),
   };
-  if (visible)
-    sidePresenceTimer = setTimeout(
-      () => syncSideThreadPresence(),
-      Math.max(1, SIDE_PRESENCE_INTERVAL - (Date.now() - sidePresenceRecord.sentAt)),
-    );
+  if (visible) sidePresenceTimer = setTimeout(() => syncSideThreadPresence(), Math.max(1, SIDE_PRESENCE_INTERVAL - (Date.now() - sidePresenceRecord.sentAt)));
 }
 
 // 多面板侧边在线租约管理器（按 ownerId 独立维护 viewId、sequence 与 30s 续租定时器）：
@@ -229,13 +220,9 @@ export function syncPaneSidePresence(
     now = Date.now();
   const send = (targetId, isVisibleNow) => {
     lease.viewId ||= randomId();
-    void api(
-      "/api/read/sidePresence",
-      { threadId: targetId, viewId: lease.viewId, sequence: ++lease.sequence, visible: isVisibleNow },
-      undefined,
-      undefined,
-      { resourcePriority: "background" },
-    ).catch(() => {});
+    void api("/api/read/sidePresence", { threadId: targetId, viewId: lease.viewId, sequence: ++lease.sequence, visible: isVisibleNow }, undefined, undefined, {
+      resourcePriority: "background",
+    }).catch(() => {});
   };
   if (previous?.scope === scope && previous.visible && (previous.id !== id || !visible)) send(previous.id, false);
   const changed = !previous || previous.scope !== scope || previous.id !== id || previous.visible !== visible;
@@ -276,13 +263,9 @@ export function releasePaneSidePresence(ownerId) {
   const scope = privateInputScope(session);
   if (lease.record?.scope === scope && lease.record.visible && lease.record.id) {
     lease.viewId ||= randomId();
-    void api(
-      "/api/read/sidePresence",
-      { threadId: lease.record.id, viewId: lease.viewId, sequence: ++lease.sequence, visible: false },
-      undefined,
-      undefined,
-      { resourcePriority: "background" },
-    ).catch(() => {});
+    void api("/api/read/sidePresence", { threadId: lease.record.id, viewId: lease.viewId, sequence: ++lease.sequence, visible: false }, undefined, undefined, {
+      resourcePriority: "background",
+    }).catch(() => {});
   }
   sidePresenceLeases.delete(ownerId);
 }

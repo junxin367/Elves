@@ -1837,10 +1837,7 @@ test("侧边标签向同文档面板同步显示状态，隐藏标签不会继�
 
 test("会话标签栏和面板内按 Escape 保持展开，文件标签仍沿用原快捷键", async () => {
   const h = await harness();
-  for (const open of [
-    () => h.api.openSideThread({ id: "side-a", title: "侧边 A" }),
-    () => h.api.openSubagent({ id: "agent-a", name: "子智能体 A" }),
-  ]) {
+  for (const open of [() => h.api.openSideThread({ id: "side-a", title: "侧边 A" }), () => h.api.openSubagent({ id: "agent-a", name: "子智能体 A" })]) {
     open();
     const selected = h.selected(),
       paneRoot = h.visibleViews()[0].children[0];
@@ -2059,8 +2056,7 @@ async function imagePreviewHarness({ onPaneNote } = {}) {
         }
       }
     },
-    open: source =>
-      openImagePreview({ getAttribute: () => null, isConnected: true, focus() {} }, { originalImageSource: source, alt: "图片.png" }),
+    open: source => openImagePreview({ getAttribute: () => null, isConnected: true, focus() {} }, { originalImageSource: source, alt: "图片.png" }),
   };
 }
 
@@ -2121,11 +2117,7 @@ test("图片预览加载态不再渲染取消按钮，超时读取不到图片�
     false,
     "加载浮层不得存在取消按钮",
   );
-  assert.equal(
-    page.mediaPreviewContainsPoint(preview, viewport, 10, 10),
-    false,
-    "加载中无自然尺寸的图片不得占据命中区域，确保点击空白遮罩随时可关闭",
-  );
+  assert.equal(page.mediaPreviewContainsPoint(preview, viewport, 10, 10), false, "加载中无自然尺寸的图片不得占据命中区域，确保点击空白遮罩随时可关闭");
   assert.equal(loading.hidden, true);
   page.runTimersUpTo(150);
   assert.equal(loading.hidden, false, "超过 150ms 后应显示加载状态提示");
@@ -2314,12 +2306,7 @@ test("侧边标签按统一九状态显示，后台异常与定时更新保留�
 });
 
 test("占用锁只认明确外部持有，解除后恢复剩余状态且隐藏标签同步菜单", async () => {
-  for (const detail of [
-    { readOnly: true },
-    { externalWriter: "true" },
-    { externalWriter: null },
-    { sideThreadAttention: { externalWriter: true } },
-  ])
+  for (const detail of [{ readOnly: true }, { externalWriter: "true" }, { externalWriter: null }, { sideThreadAttention: { externalWriter: true } }])
     assert.equal(sessionStatusPresentation(detail).state, "idle");
   const schedule = { count: 1, nextSendAtMs: Date.now() + 60_000 };
   for (const [detail, expected] of [
@@ -2497,9 +2484,7 @@ test("PC 标签开关位于会话菜单右侧，展开空面板默认打开新�
   assert.equal(h.renderers[0].kind, "launcher");
   assert.equal(h.toolbar.children.filter(child => child.getAttribute("aria-label") === "新建标签页").length, 1);
   assert.equal(
-    h.toolbar.children.some(
-      child => child.classList.contains("workspace-reader-add") || child.classList.contains("workspace-reader-close"),
-    ),
+    h.toolbar.children.some(child => child.classList.contains("workspace-reader-add") || child.classList.contains("workspace-reader-close")),
     false,
   );
   // 隐藏再重新展开复用既有新标签页，不重复新建
@@ -3119,11 +3104,7 @@ test("手机任务详情页头固定显示任务详情与返回，不带原生�
   assert.equal(head.children[1].textContent, "返回");
   assert.equal(h.find("task-detail-name").textContent, h.row.name);
   h.page.back();
-  assert.equal(
-    h.host.children[0]?.classList.contains("session-tools-visible"),
-    false,
-    "返回时应先移除 session-tools-visible 播放 165ms 退场动画",
-  );
+  assert.equal(h.host.children[0]?.classList.contains("session-tools-visible"), false, "返回时应先移除 session-tools-visible 播放 165ms 退场动画");
   flushExitTimers(h);
   assert.equal(h.host.children.length, 0);
   assert.equal(h.stops.length, 0);
@@ -3133,11 +3114,7 @@ test("手机任务详情页头固定显示任务详情与返回，不带原生�
   await listH.start();
   assert.equal(listH.find("session-tools-heading").children[0].textContent, "后台任务");
   listH.page.back();
-  assert.equal(
-    listH.host.children[0]?.classList.contains("session-tools-visible"),
-    false,
-    "列表返回时应先移除 session-tools-visible 播放 165ms 退场动画",
-  );
+  assert.equal(listH.host.children[0]?.classList.contains("session-tools-visible"), false, "列表返回时应先移除 session-tools-visible 播放 165ms 退场动画");
   flushExitTimers(listH);
   assert.equal(listH.host.children.length, 0);
 });
@@ -3615,11 +3592,7 @@ test("标签页去除 hover 底色高亮，并支持右键菜单关闭其他、�
   const closeOthersSvg = await renderRealIconMarkup("closeOthers");
   const css = loadHarnessCss();
   assert.equal(css.hasAnyDeclaration(".workspace-reader-tab:hover", "background"), false, "标签页本身不再渲染 hover 底色高亮");
-  assert.equal(
-    css.hasAnyDeclaration(".workspace-reader-tab:hover", "background-color"),
-    false,
-    "标签页本身不再渲染 hover background-color",
-  );
+  assert.equal(css.hasAnyDeclaration(".workspace-reader-tab:hover", "background-color"), false, "标签页本身不再渲染 hover background-color");
   const buttonHoverRule = css.findRules(
     (_sel, _rule, normSel) =>
       normSel.startsWith(":where(button:not(:disabled):not(") &&
@@ -4248,8 +4221,7 @@ test("文件页图片仅静态完整展示且禁止滚动，点击复用现有�
                 before: { exists: false, size: 0 },
                 after: {
                   exists: true,
-                  dataUrl:
-                    "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+                  dataUrl: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
                   mime: "image/png",
                   size: 128,
                 },
@@ -4350,10 +4322,7 @@ test("文件页图片仅静态完整展示且禁止滚动，点击复用现有�
     "含非 hex 字符的 workspace 媒体路径应被拒绝",
   );
   const validDialogHandle = realOpenImagePreview(null, { originalImageSource: validWorkspaceMedia, alt: "ok.png" });
-  assert.ok(
-    validDialogHandle && mediaBody.querySelector("#image-preview-dialog"),
-    "media-state.js 应放行合法 64 位 hex 的 /api/workspace/media/ 图片",
-  );
+  assert.ok(validDialogHandle && mediaBody.querySelector("#image-preview-dialog"), "media-state.js 应放行合法 64 位 hex 的 /api/workspace/media/ 图片");
   validDialogHandle.close?.();
 
   let wpMountedOpts = null;
@@ -4424,15 +4393,9 @@ test("文件页图片仅静态完整展示且禁止滚动，点击复用现有�
   await new Promise(resolve => setImmediate(resolve));
   await new Promise(resolve => setImmediate(resolve));
   assert.ok(wpMountedOpts, "独立预览页应动态装配 mountWorkspacePreview");
-  assert.equal(
-    wpMountedOpts.openImagePreview(null, { originalImageSource: `/api/workspace/media/${"b".repeat(63)}`, alt: "bad" }),
-    undefined,
-  );
+  assert.equal(wpMountedOpts.openImagePreview(null, { originalImageSource: `/api/workspace/media/${"b".repeat(63)}`, alt: "bad" }), undefined);
   const wpImgHandle = wpMountedOpts.openImagePreview(null, { originalImageSource: validWorkspaceMedia, alt: "ok.png" });
-  assert.ok(
-    wpImgHandle && wpBody.querySelector("#image-preview-dialog"),
-    "workspace-preview.js 应放行合法 64 位 hex 的 /api/workspace/media/ 图片",
-  );
+  assert.ok(wpImgHandle && wpBody.querySelector("#image-preview-dialog"), "workspace-preview.js 应放行合法 64 位 hex 的 /api/workspace/media/ 图片");
   wpImgHandle.close?.();
   wpMountedOpts.openVideoPreview("trig", validWorkspaceMedia, `${validWorkspaceMedia}/poster`, "v.mp4", { position: 9 });
   assert.equal(wpVideoCalls.length, 1, "workspace-preview.js 应将 openVideoPreview 透传至 attachments.js");
@@ -6438,11 +6401,7 @@ test("subagent-views.js：首读骨架、缓存秒开、执行中与已完成同
   assert.match(offHost.findAll("task-view-note")[0].textContent, /连接已断开/);
   const activeIntervalsBeforeOfflinePush = intervals.filter(item => !item.cleared).length;
   offView.applySnapshot(payload, fakeNow + 1000);
-  assert.equal(
-    intervals.filter(item => !item.cleared).length,
-    activeIntervalsBeforeOfflinePush,
-    "离线期间通过 applySnapshot 推送活跃快照不得启动 1 秒计时器",
-  );
+  assert.equal(intervals.filter(item => !item.cleared).length, activeIntervalsBeforeOfflinePush, "离线期间通过 applySnapshot 推送活跃快照不得启动 1 秒计时器");
   offView.dispose();
 
   // 仅有 completedSubagentCount > 0 而缺少明细数组时不得误报“暂无子智能体”
@@ -6571,11 +6530,7 @@ test("subagent-views.js：首读骨架、缓存秒开、执行中与已完成同
     },
     fakeNow + 1000,
   );
-  assert.equal(
-    emptyErrHost.findAll("task-view-note")[0].textContent,
-    "子智能体读取失败：接口超时",
-    "空列表后失败不得误显示“当前显示上次结果”",
-  );
+  assert.equal(emptyErrHost.findAll("task-view-note")[0].textContent, "子智能体读取失败：接口超时", "空列表后失败不得误显示“当前显示上次结果”");
   emptyErrView.dispose();
 
   // 2) 手机端独立整页：排除 .workspace-reader、锁定同级 .main-navigation、Tab 焦点环、dialog 拦截、挂起不抖动菜单、同步 focusin 不误清待补焦、前进回 H2 失败兜底
@@ -6622,11 +6577,7 @@ test("subagent-views.js：首读骨架、缓存秒开、执行中与已完成同
       // 模拟手机 selectThread 进入子智能体详情（推入 elvesRelatedSession 的 H2 并更新上下文）
       ctxState.threadId = item.id;
       ctxState.relatedViewKind = "subagent";
-      sandbox.history.pushState(
-        { elvesRelatedSession: { kind: "subagent", threadId: item.id, openedFromThreadId: "thread-a" } },
-        "",
-        `#thread=${item.id}`,
-      );
+      sandbox.history.pushState({ elvesRelatedSession: { kind: "subagent", threadId: item.id, openedFromThreadId: "thread-a" } }, "", `#thread=${item.id}`);
     },
     onClose: detail => {
       closedEvents.push(detail);
@@ -6945,8 +6896,7 @@ test("subagent-views.js：首读骨架、缓存秒开、执行中与已完成同
     const toolsLoader = createHarnessModuleLoader({
       mocks: {
         "ui/button.js": {
-          createButton: ({ label, onClick, className }) =>
-            Object.assign(makeBehaviorNode("button", className), { textContent: label, onclick: onClick }),
+          createButton: ({ label, onClick, className }) => Object.assign(makeBehaviorNode("button", className), { textContent: label, onclick: onClick }),
           setButtonLabel() {},
           setButtonLoading() {},
         },
@@ -7246,8 +7196,7 @@ test("subagent-views.js：首读骨架、缓存秒开、执行中与已完成同
           }),
         },
         "ui/button.js": {
-          createButton: ({ label, onClick, className }) =>
-            Object.assign(makeBehaviorNode("button", className), { textContent: label, onclick: onClick }),
+          createButton: ({ label, onClick, className }) => Object.assign(makeBehaviorNode("button", className), { textContent: label, onclick: onClick }),
           setButtonLabel() {},
           setButtonLoading() {},
         },
@@ -7350,11 +7299,7 @@ test("方案 B 样式契约：主会话未开标签保留整窗 50vw 居中，�
   const expectedPaddingStart = "max(var(--layout-content-gutter),calc(100% - 50vw - var(--content-half-width)))";
   for (const sel of [".workspace", ".appearance-panels"]) {
     const decls = css.getDeclarations(sel, { media: "min-width: 761px" });
-    assert.equal(
-      decls.get("--content-half-width"),
-      expectedHalfWidth,
-      `未开右侧标签页时 ${sel} 须保留空间不足自动收窄的 --content-half-width 规则`,
-    );
+    assert.equal(decls.get("--content-half-width"), expectedHalfWidth, `未开右侧标签页时 ${sel} 须保留空间不足自动收窄的 --content-half-width 规则`);
     assert.equal(decls.get("--content-padding-start"), expectedPaddingStart, `未开右侧标签页时 ${sel} 须保留整窗 50vw 居中规则`);
   }
 });
@@ -7451,10 +7396,8 @@ test("UI-007/UI-008 模块级行为回归：后台任务/子智能体覆盖隔�
         const out = [];
         const walk = node => {
           for (const child of node.children || []) {
-            if (sel.includes(".session-related-menu-group-header") && child.classList.contains("session-related-menu-group-header"))
-              out.push(child);
-            else if (sel.includes(".session-related-menu-status") && child.classList.contains("session-related-menu-status"))
-              out.push(child);
+            if (sel.includes(".session-related-menu-group-header") && child.classList.contains("session-related-menu-group-header")) out.push(child);
+            else if (sel.includes(".session-related-menu-status") && child.classList.contains("session-related-menu-status")) out.push(child);
             else if (sel.includes("button:not(:disabled)") && child.tagName === "BUTTON" && !child.disabled) out.push(child);
             walk(child);
           }
@@ -8333,10 +8276,7 @@ test("UI-007/UI-008 模块级行为回归：后台任务/子智能体覆盖隔�
     const targetPane = { disposed: false, composer: { state: { quotedReferences: [{ id: "q1" }], selectedInlineQuotes: [] } } };
     qtMod.syncMobileQuoteDock(targetPane);
     const dockWhileSuspended = qtBody.querySelector(".quote-mobile-dock");
-    assert.ok(
-      !dockWhileSuspended || dockWhileSuspended.hidden === true,
-      "挂起垫底态 .subagents-mobile-suspended 不得误触发移动端全屏引用返回条",
-    );
+    assert.ok(!dockWhileSuspended || dockWhileSuspended.hidden === true, "挂起垫底态 .subagents-mobile-suspended 不得误触发移动端全屏引用返回条");
     qtScreen.classList.remove("subagents-mobile-suspended");
     qtMod.syncMobileQuoteDock(targetPane);
     const dockWhileActive = qtBody.querySelector(".quote-mobile-dock");
@@ -8484,11 +8424,7 @@ test("UI-007/UI-008 模块级行为回归：后台任务/子智能体覆盖隔�
       threadId: "side-view-1",
       parentThreadId: "parent-side",
     });
-    assert.equal(
-      shellProbe.sessionMenuOpts.getContext().threadId,
-      "parent-side",
-      "UI-007：side 关联视图下 sessionMenu.getContext 须保留 parentThreadId",
-    );
+    assert.equal(shellProbe.sessionMenuOpts.getContext().threadId, "parent-side", "UI-007：side 关联视图下 sessionMenu.getContext 须保留 parentThreadId");
   }
 
   // 5g) features/conversation/history.js：onThreadReadError 须同步通知 sessionTools 与 sessionMenu 退出 subagentsPending
@@ -8868,11 +8804,7 @@ test("手机端统一整页底座 ui/mobile-screen.js：后台任务双层进出
   );
 
   for (const sel of [".session-tools-screen", ".session-tools-screen.session-tools-visible"]) {
-    assert.equal(
-      css.getDeclarationValue(sel, "transition-duration", { media: "prefers-reduced-motion: reduce" }),
-      "1ms",
-      `reduced-motion 须同时覆盖 ${sel}`,
-    );
+    assert.equal(css.getDeclarationValue(sel, "transition-duration", { media: "prefers-reduced-motion: reduce" }), "1ms", `reduced-motion 须同时覆盖 ${sel}`);
   }
 
   const embeddedToolsDecls = css.getDeclarations(".workspace-reader-view > .session-tools-screen", { media: null });
@@ -9187,11 +9119,7 @@ test("手机端统一整页底座 ui/mobile-screen.js：后台任务双层进出
 
   // 从任务详情返回列表：详情屏先播退场动画（去 session-tools-visible、尚未移除），底层列表立刻恢复可交互
   mobileTasks.back();
-  assert.equal(
-    detailPanel.classList.contains("session-tools-visible"),
-    false,
-    "详情返回列表时应移除 session-tools-visible 触发 220ms 滑出动画",
-  );
+  assert.equal(detailPanel.classList.contains("session-tools-visible"), false, "详情返回列表时应移除 session-tools-visible 触发 220ms 滑出动画");
   assert.equal(detailPanel.parent, workspace, "详情退场动画未结束前面板应留在 DOM 播放滑出");
   assert.equal(listPanel.inert, false, "返回列表时底层列表应恢复可交互且不重建节点");
   detailPanel.dispatch("transitionend", { target: detailPanel, propertyName: "transform" });
@@ -9200,11 +9128,7 @@ test("手机端统一整页底座 ui/mobile-screen.js：后台任务双层进出
   // 从后台任务列表返回主会话：列表屏先播退场动画，结束后才移除 DOM、解锁底层工作区并触发 onClose(restoreFocus: true)
   mobileTasks.back();
   assert.equal(mobileTasks.isClosing(), true, "后台任务列表退回主会话期间应标记 closing");
-  assert.equal(
-    listPanel.classList.contains("session-tools-visible"),
-    false,
-    "后台任务列表退出时须移除 session-tools-visible 播放 220ms 滑出动画",
-  );
+  assert.equal(listPanel.classList.contains("session-tools-visible"), false, "后台任务列表退出时须移除 session-tools-visible 播放 220ms 滑出动画");
   assert.equal(listPanel.inert, true);
   assert.equal(listPanel.parent, workspace, "退场动画结束前列表面板不得瞬时移除");
   assert.equal(conv.inert, true, "退场动画结束前底层主会话应保持锁态");
@@ -9243,11 +9167,7 @@ test("手机端统一整页底座 ui/mobile-screen.js：后台任务双层进出
   // 主动返回主会话：触发 220ms 滑出动画而非瞬间消失
   mobileSub.back();
   assert.equal(mobileSub.isClosing(), true);
-  assert.equal(
-    subPanel.classList.contains("session-tools-visible"),
-    false,
-    "子代理列表退出主会话时须移除 session-tools-visible 播放 220ms 滑出动画",
-  );
+  assert.equal(subPanel.classList.contains("session-tools-visible"), false, "子代理列表退出主会话时须移除 session-tools-visible 播放 220ms 滑出动画");
   assert.equal(subPanel.inert, true);
   assert.equal(subPanel.parent, workspace, "子代理列表退场动画完成前不得瞬时移除 DOM");
   assert.equal(conv.inert, true, "子代理列表退场动画完成前应保持底层锁定防止闪烁或误点");
@@ -9334,11 +9254,7 @@ test("手机端统一整页底座 ui/mobile-screen.js：后台任务双层进出
   assert.equal(workspace.children.filter(n => n.classList.contains("task-mobile-detail")).length, 0);
   historyIdx += 1;
   for (const { fn } of [...(winListeners.get("popstate") || [])]) fn({ state: detailRouteState });
-  assert.equal(
-    workspace.children.filter(n => n.classList.contains("task-mobile-detail")).length,
-    1,
-    "浏览器前进回到任务详情路由时应重建详情层",
-  );
+  assert.equal(workspace.children.filter(n => n.classList.contains("task-mobile-detail")).length, 1, "浏览器前进回到任务详情路由时应重建详情层");
   mobileTasks2.dispose();
 });
 
@@ -9380,11 +9296,7 @@ test("PC 端右侧多标签面板方案 A（OPT-013 零逐帧重排纯 GPU 推�
   );
 
   // 2) 正向纯 GPU 合成层规则断言
-  assert.equal(
-    css.getDeclarationValue(".workspace", "position", { media: null }),
-    "relative",
-    ".workspace 须声明 position:relative 作为离流面板绝对定位参照",
-  );
+  assert.equal(css.getDeclarationValue(".workspace", "position", { media: null }), "relative", ".workspace 须声明 position:relative 作为离流面板绝对定位参照");
   const readerClosingPanelDecls = css.getDeclarations(".workspace.workspace-reader-closing > .workspace-reader", {
     media: "min-width: 761px",
   });
@@ -9398,10 +9310,9 @@ test("PC 端右侧多标签面板方案 A（OPT-013 零逐帧重排纯 GPU 推�
   assert.equal(readerClosingPanelDecls.get("transform-origin"), "right center");
   assert.equal(readerClosingPanelDecls.get("will-change"), "transform,opacity");
 
-  const readerEnterStartDecls = css.getDeclarations(
-    ".workspace.workspace-reader-entering:not(.workspace-reader-open) > .workspace-reader",
-    { media: "min-width: 761px" },
-  );
+  const readerEnterStartDecls = css.getDeclarations(".workspace.workspace-reader-entering:not(.workspace-reader-open) > .workspace-reader", {
+    media: "min-width: 761px",
+  });
   assert.equal(readerEnterStartDecls.get("opacity"), "0", "方案 A 右侧面板弹入起始态须绑定透明度 0");
   assert.equal(
     readerEnterStartDecls.get("transform"),
@@ -9965,29 +9876,13 @@ test("PC 端右侧多标签面板方案 A（OPT-013 零逐帧重排纯 GPU 推�
   assert.equal(dock.hidden, false);
   assert.equal(workspace.classList.contains("workspace-reader-entering"), true, "展开时须挂载 workspace-reader-entering");
   assert.equal(workspace.classList.contains("workspace-reader-open"), true);
-  assert.equal(
-    conversation.classList.contains("push-motion-gpu-shift"),
-    true,
-    "宽屏未缩窄路径 A1 须挂载 push-motion-gpu-shift 驱动子块平移",
-  );
+  assert.equal(conversation.classList.contains("push-motion-gpu-shift"), true, "宽屏未缩窄路径 A1 须挂载 push-motion-gpu-shift 驱动子块平移");
   assert.equal(conversation.classList.contains("push-motion-gpu-shift-from"), false, "锁定首帧后须立即移除 -from 类启动子块归零过渡");
   assert.equal(conversation.style.getPropertyValue("--push-shift-from"), "100px", "宽屏 1920 展开右栏反向初始位移须为 +100px");
-  assert.equal(
-    conversation.style.getPropertyValue("transform"),
-    "",
-    ".conversation 外壳自身严禁设置内联 transform，确保顶栏与滚动条槽零位移",
-  );
+  assert.equal(conversation.style.getPropertyValue("transform"), "", ".conversation 外壳自身严禁设置内联 transform，确保顶栏与滚动条槽零位移");
   assert.equal(toggle.classList.contains("workspace-reader-toggle-pinned"), true, "展开动画期间右上角开关须固定坐标不跳动");
-  assert.equal(
-    toolbar.classList.contains("workspace-reader-toolbar-toggle-detached"),
-    true,
-    "toggle 移出期间 toolbar 须保留右内边距占位类",
-  );
-  assert.strictEqual(
-    toggle.parentElement,
-    workspace,
-    "推栏动画期间开关须挂在 workspace 下，避免被 dock.inert 或 header backdrop-filter 干扰",
-  );
+  assert.equal(toolbar.classList.contains("workspace-reader-toolbar-toggle-detached"), true, "toggle 移出期间 toolbar 须保留右内边距占位类");
+  assert.strictEqual(toggle.parentElement, workspace, "推栏动画期间开关须挂在 workspace 下，避免被 dock.inert 或 header backdrop-filter 干扰");
   assert.strictEqual(workspace.children.at(-1), dock, "临时挂载 toggle 不得破坏 dock 作为 workspace 末节点的契约");
   assert.equal(toggle.style.values.get("right"), "24px");
   assert.deepEqual(dragCalls, [], "方案 A 展开推栏不得挂 beginHostWidthDrag 逐帧锚点锁");
@@ -10119,10 +10014,7 @@ test("弹窗、遮罩层与顶部 Toast 统一 220ms 弹入 / 165ms 弹出（75%
   const confirmCloseDecls = css.getDeclarations(".confirmation-dialog[open].ui-modal-closing", { media: null });
   assert.equal(confirmCloseDecls.get("animation"), `ui-modal-out ${exitAnim} forwards`);
   assert.equal(confirmCloseDecls.get("pointer-events"), "none");
-  assert.equal(
-    css.getDeclarationValue(".confirmation-dialog[open]::backdrop", "animation", { media: null }),
-    `ui-backdrop-in ${enterAnim}`,
-  );
+  assert.equal(css.getDeclarationValue(".confirmation-dialog[open]::backdrop", "animation", { media: null }), `ui-backdrop-in ${enterAnim}`);
   assert.equal(
     css.getDeclarationValue(".confirmation-dialog[open].ui-modal-closing::backdrop", "animation", { media: null }),
     `ui-backdrop-out ${exitAnim} forwards`,
@@ -10437,27 +10329,15 @@ test("PC 端左侧会话列表方案 A（OPT-013 零逐帧重排纯 GPU 推栏�
   // 1) CSS 反向红线 + 纯 GPU 合成层契约
   const sidebarEnteringDecls = css.getDeclarations(".workspace.sidebar-entering", { media: "min-width: 761px" });
   const sidebarClosingDecls = css.getDeclarations(".workspace.sidebar-closing", { media: "min-width: 761px" });
-  assert.equal(
-    sidebarEnteringDecls.has("transition"),
-    false,
-    "红线：.workspace.sidebar-entering 严禁逐帧过渡 --sidebar-layout-width / grid-template-columns",
-  );
-  assert.equal(
-    sidebarClosingDecls.has("transition"),
-    false,
-    "红线：.workspace.sidebar-closing 严禁逐帧过渡 --sidebar-layout-width / grid-template-columns",
-  );
+  assert.equal(sidebarEnteringDecls.has("transition"), false, "红线：.workspace.sidebar-entering 严禁逐帧过渡 --sidebar-layout-width / grid-template-columns");
+  assert.equal(sidebarClosingDecls.has("transition"), false, "红线：.workspace.sidebar-closing 严禁逐帧过渡 --sidebar-layout-width / grid-template-columns");
   const forbiddenTransitionPropRe = /(?:--sidebar-layout-width|--workspace-reader-track|grid-template-columns|padding-left|padding-right)/i;
   for (const rule of css.allRules) {
     const selText = Array.isArray(rule.selectors) ? rule.selectors.join(",") : String(rule.selector || "");
     if (!/(?:sidebar-entering|sidebar-closing)/.test(selText)) continue;
     for (const decl of rule.declarations || []) {
       if (decl.prop === "transition" || decl.prop === "transition-property") {
-        assert.equal(
-          forbiddenTransitionPropRe.test(decl.value),
-          false,
-          `红线：左侧栏推栏规则 ${selText} 禁止过渡布局属性（实得 ${decl.prop}: ${decl.value}）`,
-        );
+        assert.equal(forbiddenTransitionPropRe.test(decl.value), false, `红线：左侧栏推栏规则 ${selText} 禁止过渡布局属性（实得 ${decl.prop}: ${decl.value}）`);
       }
     }
   }
@@ -10479,10 +10359,7 @@ test("PC 端左侧会话列表方案 A（OPT-013 零逐帧重排纯 GPU 推栏�
   // 侧栏动画离流期间显式锁定主会话第 2 列与右栏第 3 列，防止网格自动排布错位且不干扰非动画双列宿主
   assert.equal(css.getDeclarationValue(".workspace.sidebar-entering > .conversation", "grid-column", { media: "min-width: 761px" }), "2");
   assert.equal(css.getDeclarationValue(".workspace.sidebar-closing > .conversation", "grid-column", { media: "min-width: 761px" }), "2");
-  assert.equal(
-    css.getDeclarationValue(".workspace.sidebar-closing > .workspace-reader", "grid-column", { media: "min-width: 761px" }),
-    "3",
-  );
+  assert.equal(css.getDeclarationValue(".workspace.sidebar-closing > .workspace-reader", "grid-column", { media: "min-width: 761px" }), "3");
 
   const sidebarClosingShellDecls = css.getDeclarations(".workspace.sidebar-closing > .sidebar", { media: "min-width: 761px" });
   assert.equal(sidebarClosingShellDecls.get("position"), "absolute", "桌面侧栏收起动画期间须脱离网格列流，防止主列逐帧重排");
@@ -10520,10 +10397,7 @@ test("PC 端左侧会话列表方案 A（OPT-013 零逐帧重排纯 GPU 推栏�
     media: "min-width: 761px",
   });
   assert.equal(sidebarClosingEndDecls.get("opacity"), "0");
-  assert.equal(
-    sidebarClosingEndDecls.get("transform"),
-    "scale(var(--motion-scale-from)) translate3d(calc(var(--motion-shift-panel) * -1),0,0)",
-  );
+  assert.equal(sidebarClosingEndDecls.get("transform"), "scale(var(--motion-scale-from)) translate3d(calc(var(--motion-shift-panel) * -1),0,0)");
   assert.equal(
     sidebarClosingEndDecls.get("transition"),
     "transform var(--motion-exit-ms) var(--motion-ease-exit),opacity var(--motion-exit-ms) var(--motion-ease-exit)",
@@ -10882,10 +10756,7 @@ test("PC 端左侧会话列表方案 A（OPT-013 零逐帧重排纯 GPU 推栏�
     },
   });
   trackLoader(loader);
-  const [shellState, { shell }] = await Promise.all([
-    loader.importModule("features/shell-state.js"),
-    loader.importModule("features/shell.js"),
-  ]);
+  const [shellState, { shell }] = await Promise.all([loader.importModule("features/shell-state.js"), loader.importModule("features/shell.js")]);
   shell();
   const ws = nodes.get(".workspace");
   const sidebarEl = nodes.get("#session-sidebar");
@@ -10974,11 +10845,7 @@ test("PC 端左侧会话列表方案 A（OPT-013 零逐帧重排纯 GPU 推栏�
   searchToggle.onclick();
   assert.equal(searchControl.hidden, false);
   assert.equal(newChatBtn.hidden, true);
-  assert.equal(
-    searchControl.classList.contains("sidebar-search-entering"),
-    true,
-    "点击搜索须挂载 sidebar-search-entering 播放 220ms 微缩放淡入",
-  );
+  assert.equal(searchControl.classList.contains("sidebar-search-entering"), true, "点击搜索须挂载 sidebar-search-entering 播放 220ms 微缩放淡入");
   assert.equal(searchInput.focused, 1, "展开搜索框须立即聚焦输入框");
   searchControl.emit("animationend", { animationName: "sidebar-search-in" });
   assert.equal(searchControl.classList.contains("sidebar-search-entering"), false);
@@ -11629,11 +11496,7 @@ test("[Fix2-2 / P1-4 & P2-7] 移动端异步 openChange 期间返回不泄漏 mo
   // 随即打开主会话自身的文件页与变更页：上下文必须已恢复为 thread-main-1，绝不能泄漏 proj-cross-99！
   const filesRenderer = m.renderers.find(r => r.kind === "files");
   assert.ok(filesRenderer, "移动端应已挂载共享文件页实例");
-  assert.equal(
-    filesRenderer.options.getContext().threadId,
-    "thread-main-1",
-    "退出跨项目变更页后 mobileOverride 必须立即清零恢复主会话 threadId",
-  );
+  assert.equal(filesRenderer.options.getContext().threadId, "thread-main-1", "退出跨项目变更页后 mobileOverride 必须立即清零恢复主会话 threadId");
   assert.equal(filesRenderer.options.getContext().projectId || "", "", "退出跨项目变更页后不得残留 projectId 覆写");
 
   m.api.open("changes");
@@ -11855,11 +11718,7 @@ test("[StructFix-3 / 用例 1] 移动端 openChange 挂起期间返回：保留 
   assert.ok(detailExit && panelExit, "requestBack 必须为详情页与列表页启动异步退场动画");
   assert.equal(panelExit.active, true, "异步退场启动后 panel 退场句柄须处于活跃态");
   assert.equal(panel.hidden, false, "退场动画播完前 panel 须保持可见");
-  assert.equal(
-    filesRenderer.options.getContext().projectId,
-    "proj-async-1",
-    "165ms 退场播放期间不得提前清空 mobileOverride，避免退场画面闪变标题/内容",
-  );
+  assert.equal(filesRenderer.options.getContext().projectId, "proj-async-1", "165ms 退场播放期间不得提前清空 mobileOverride，避免退场画面闪变标题/内容");
 
   // 3) 等待同 tick AbortError 微任务回流：因 onOverlayExitStart 已在 abort 前递增代次，外层绝不能调 mobile.hide()
   assert.equal(await openPromise, false, "被用户返回中断的 openChange 须返回 false");
@@ -11869,11 +11728,7 @@ test("[StructFix-3 / 用例 1] 移动端 openChange 挂起期间返回：保留 
   assert.equal(detailExit.flushed, false, "AbortError 微任务绝不得经 mobile.hide() 强刷 flush() 砍断详情退场动画");
   assert.equal(panelExit.active, true, "等待微任务后列表退场动画仍应平滑进行中");
   assert.equal(panel.hidden, false, "退场动画结束前 panel 不得被 0ms 强隐");
-  assert.equal(
-    filesRenderer.calls.filter(c => c[0] === "close").length,
-    closeCallsBeforeBack,
-    "外层绝不能因 AbortError 再次调用 mobile.hide() 强关",
-  );
+  assert.equal(filesRenderer.calls.filter(c => c[0] === "close").length, closeCallsBeforeBack, "外层绝不能因 AbortError 再次调用 mobile.hide() 强关");
   assert.equal(restoreFocusCalls.length, 0, "退场动画结束前尚未触发主会话回焦");
   assert.equal(overlayEvents.at(-1), true, "165ms 视觉退场未结束前覆盖层仍应维持激活态");
 
@@ -12109,11 +11964,7 @@ test("[StructFix-3 / 用例 2] 移动端跨项目 openChange 异步退场期内 
   assert.equal(await crossOpen, false, "被返回中断的旧跨项目 openChange 须返回 false");
   assert.equal(overlayEvents.at(-1), true, "旧跨项目 openChange 迟到返回 false 绝不能关闭经 popstate 重进的变更页");
   assert.equal(panel.hidden, false, "重进后的变更页须保持可见");
-  assert.equal(
-    filesRenderer.calls.filter(c => c[0] === "close").length,
-    closeCallsBeforeLate,
-    "旧跨项目 openChange 迟到返回 false 绝不能调用 mobile.hide()",
-  );
+  assert.equal(filesRenderer.calls.filter(c => c[0] === "close").length, closeCallsBeforeLate, "旧跨项目 openChange 迟到返回 false 绝不能调用 mobile.hide()");
 
   // 6) 额外闭合验证：165ms 异步退场期内外部调用 closeAllMobileScreens / updateContext 切会话 / hideMobileOverlays
   // 6a) closeAllMobileScreens 立即结算在途退场并清零 mobileOverride
@@ -12230,8 +12081,7 @@ test("[F1-A / OPT-013 回归] 52px 主导航像素级公式、子块纯 GPU 平�
     },
   });
   trackLoader(unitLoader);
-  const { classifyPushTransition, applyConversationGpuShift, clearConversationGpuShift } =
-    await unitLoader.importModule("ui/panel-push-motion.js");
+  const { classifyPushTransition, applyConversationGpuShift, clearConversationGpuShift } = await unitLoader.importModule("ui/panel-push-motion.js");
 
   // 1a) 1920 视口 + 52px 主导航（hostWidth = 1868），sidebar = 280, reader = 480：
   //     打开右栏前：padStart = max(24, 1588 - 960 - 475) = 153 -> center = 280 + 153 + 475 = 908；
@@ -12773,10 +12623,7 @@ test("[F2-A / OPT-013 回归] @layer overrides 胜过 @layer features、#model-s
       `红线：push-motion-gpu-shift 规则禁止无差别匹配 .composer-area > *（必须排除 :not(.model-settings)），违规选择器：${selText}`,
     );
   }
-  for (const ancestorSel of [
-    ".workspace > .conversation.push-motion-gpu-shift",
-    ".workspace > .conversation.push-motion-gpu-shift > .composer-area",
-  ]) {
+  for (const ancestorSel of [".workspace > .conversation.push-motion-gpu-shift", ".workspace > .conversation.push-motion-gpu-shift > .composer-area"]) {
     const decls = css.getDeclarations(ancestorSel, { media: "min-width: 761px" });
     assert.equal(decls.has("transform"), false, `红线：#model-settings 祖先 ${ancestorSel} 严禁挂载 transform`);
     assert.equal(decls.has("will-change"), false, `红线：#model-settings 祖先 ${ancestorSel} 严禁挂载 will-change`);
@@ -12975,16 +12822,8 @@ test("[F2-A / OPT-013 回归] @layer overrides 胜过 @layer features、#model-s
     capabilities: { allowCreating: true, permissions: true, claudeUsage: true, floatingModelPopover: true },
     semanticIds: true,
   });
-  assert.strictEqual(
-    built.refs.modelMenu.parentElement,
-    built.refs.composerArea,
-    "modelMenu 须挂载在 composerArea 直接子级，与 composerAnchor 同级",
-  );
-  assert.equal(
-    built.refs.form.contains(built.refs.modelMenu),
-    false,
-    "modelMenu 严禁留在 form（.composer）内部以免继承 composer-anchor 的平移 transform",
-  );
+  assert.strictEqual(built.refs.modelMenu.parentElement, built.refs.composerArea, "modelMenu 须挂载在 composerArea 直接子级，与 composerAnchor 同级");
+  assert.equal(built.refs.form.contains(built.refs.modelMenu), false, "modelMenu 严禁留在 form（.composer）内部以免继承 composer-anchor 的平移 transform");
   assert.equal(built.refs.composerArea.children.includes(built.refs.composerAnchor), true);
   assert.equal(built.refs.composerArea.children.includes(built.refs.modelMenu), true);
   assert.equal(built.refs.modelMenu.id, "model-settings");
@@ -13023,8 +12862,7 @@ test("[F2-A / OPT-013 回归] @layer overrides 胜过 @layer features、#model-s
     globals: { performance: { now: () => 1000 } },
   });
   trackLoader(motionLoader);
-  const { classifyPushTransition, applyConversationGpuShift, clearConversationGpuShift } =
-    await motionLoader.importModule("ui/panel-push-motion.js");
+  const { classifyPushTransition, applyConversationGpuShift, clearConversationGpuShift } = await motionLoader.importModule("ui/panel-push-motion.js");
 
   // 1000px + 右栏 600px -> 展开左栏 280px 后右栏钳制到 360px：主会话从 400px 缩窄至 360px -> 路径 A2
   const clampedShrink = classifyPushTransition({
@@ -13552,11 +13390,7 @@ test("[F2-A / OPT-013 回归] @layer overrides 胜过 @layer features、#model-s
   assert.equal(jointShellState.desktopSidebarOpen, true);
   assert.equal(jointWorkspace.classList.contains("sidebar-collapsed"), false);
   assert.equal(jointPreserveCount, preservesBeforeOpen + 1, "左栏展开联动右栏重算须合并进同帧单次 widthAnchor.preserve");
-  assert.equal(
-    jointWorkspace.style.getPropertyValue("--workspace-reader-width"),
-    "360px",
-    "1000px + 左栏 280px 下右栏须立即钳制至 360px 守住主会话 360px",
-  );
+  assert.equal(jointWorkspace.style.getPropertyValue("--workspace-reader-width"), "360px", "1000px + 左栏 280px 下右栏须立即钳制至 360px 守住主会话 360px");
   assert.equal(jointSep.getAttribute("aria-valuemax"), "360");
   assert.equal(jointSep.getAttribute("aria-valuenow"), "360");
   assert.equal(jointConv.classList.contains("push-motion-gpu-shift"), false, "右栏钳制致主会话 400 -> 360 缩窄须精确走路径 A2");
@@ -13634,11 +13468,7 @@ test("[F2-A / OPT-013 回归] @layer overrides 胜过 @layer features、#model-s
   // 4b) 非零位移 (+60) + 过期 tokenA 恰好抵消当前 currentTx (+60)（startOffset = 0）：
   //     元素已精准落位终态，无论 previousToken 是否过期均必须强制清除残留平移与全部 --push-* 变量！
   assert.equal(p2Motion.applyConversationGpuShift(p2Conv, 60, { durationMs: 165, previousToken: tokenA }), null);
-  assert.equal(
-    p2Conv.classList.contains("push-motion-gpu-shift"),
-    false,
-    "非零位移抵消 currentTx 时即使 previousToken 已过期也须强制清除残留平移",
-  );
+  assert.equal(p2Conv.classList.contains("push-motion-gpu-shift"), false, "非零位移抵消 currentTx 时即使 previousToken 已过期也须强制清除残留平移");
   assert.equal(p2Conv.style.getPropertyValue("--push-shift-from"), "");
   assert.equal(p2Conv.style.getPropertyValue("--push-motion-duration"), "");
   assert.equal(p2Conv.style.getPropertyValue("--push-motion-easing"), "");

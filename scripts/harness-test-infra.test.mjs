@@ -504,16 +504,8 @@ test("harness-test-hygiene：当前仓库基线零错误，VM/harness-source 与
   assert.deepEqual(errors, [], `当前仓库应当通过测试卫生门禁，实得错误：\n${errors.join("\n")}`);
   assert.equal(Object.keys(LEGACY_VM_AND_HARNESS_SOURCE_CEILINGS).length, 0, "全仓 harness-source.mjs 与 VM 测试棘轮基线必须保持清零");
   assert.equal(Object.keys(LEGACY_DIRECT_STYLE_CSS_READ_CEILINGS).length, 0, "全仓 style.css 直接读取棘轮基线必须保持清零");
-  assert.equal(
-    HYGIENE_INFRA_WHITELIST.has("scripts/harness-source.mjs"),
-    false,
-    "已退役的 scripts/harness-source.mjs 不得继续留在门禁白名单",
-  );
-  for (const retiredRelPath of [
-    "scripts/harness-source.mjs",
-    "scripts/harness-ui-state/shared-core.mjs",
-    "scripts/harness-ui-state/shared-harnesses.mjs",
-  ]) {
+  assert.equal(HYGIENE_INFRA_WHITELIST.has("scripts/harness-source.mjs"), false, "已退役的 scripts/harness-source.mjs 不得继续留在门禁白名单");
+  for (const retiredRelPath of ["scripts/harness-source.mjs", "scripts/harness-ui-state/shared-core.mjs", "scripts/harness-ui-state/shared-harnesses.mjs"]) {
     assert.equal(existsSync(resolve(REPO_ROOT, retiredRelPath)), false, `已退役的遗留 VM 切片文件 ${retiredRelPath} 不得重新出现在磁盘`);
   }
 });
@@ -693,10 +685,9 @@ test("harness-test-hygiene：拦截多参数 join/resolve 拆段绕过，按括�
 
 test("harness-test-hygiene（TS AST）：免疫正则字面量引号/反引号失明、排除非路径 resolve/join 误报且不吞嵌套 readFile", () => {
   // 1) 单引号/双引号/反引号正则字面量后紧跟 readFile 必须精准检出 1（修复手写扫描器末尾失明根因）
-  const afterSingleQuoteRegex = [
-    "const re1 = /closeOthers:\\s*'<path /;",
-    'const css = await readFile("assets/harness/styles/features.css", "utf8");',
-  ].join("\n");
+  const afterSingleQuoteRegex = ["const re1 = /closeOthers:\\s*'<path /;", 'const css = await readFile("assets/harness/styles/features.css", "utf8");'].join(
+    "\n",
+  );
   assert.equal(
     countTestHygieneDebt(afterSingleQuoteRegex).directStyleCssReadCount,
     1,
@@ -715,10 +706,9 @@ test("harness-test-hygiene（TS AST）：免疫正则字面量引号/反引号�
   );
 
   // 2) 单引号正则后紧跟普通字符串提及 readFile 必须为 0（不反相误报）
-  const stringAfterSingleQuoteRegex = [
-    "const re = /closeOthers:\\s*'<path /;",
-    "const hint = 'do not call readFile(\"assets/harness/style.css\") here';",
-  ].join("\n");
+  const stringAfterSingleQuoteRegex = ["const re = /closeOthers:\\s*'<path /;", "const hint = 'do not call readFile(\"assets/harness/style.css\") here';"].join(
+    "\n",
+  );
   assert.equal(countTestHygieneDebt(stringAfterSingleQuoteRegex).directStyleCssReadCount, 0, "单引号正则后的普通字符串字面量不得反相误报");
 
   // 3) 参数内伴随含引号正则字面量的调用必须精准检出 1
@@ -752,11 +742,7 @@ test("harness-test-hygiene（TS AST）：免疫正则字面量引号/反引号�
     '  readFile("assets/harness/styles/tokens.css", "utf8"),',
     "]);",
   ].join("\n");
-  assert.equal(
-    countTestHygieneDebt(nestedReadFilesInPromiseResolve).directStyleCssReadCount,
-    2,
-    "Promise.resolve([...]) 内嵌两个 readFile 必须精准计为 2",
-  );
+  assert.equal(countTestHygieneDebt(nestedReadFilesInPromiseResolve).directStyleCssReadCount, 2, "Promise.resolve([...]) 内嵌两个 readFile 必须精准计为 2");
 
   // 6) 路径模块变体、文件读取属性调用、模板字面量与 `+` 拼接均须精准识别且不重复计数
   const pathVariantsAndConcat = [
@@ -1558,11 +1544,7 @@ test("harness-test-safety（ARCH-R08 门禁）：NaN/-0/Set/Map/原型/Symbol/Da
     ["strict.strictEqual", (a, b) => assert.strictEqual(a, b), (a, b) => originals.strict.strictEqual(a, b, NATIVE_SENTINEL)],
     ["strict.notStrictEqual", (a, b) => assert.notStrictEqual(a, b), (a, b) => originals.strict.notStrictEqual(a, b, NATIVE_SENTINEL)],
     ["strict.deepStrictEqual", (a, b) => assert.deepStrictEqual(a, b), (a, b) => originals.strict.deepStrictEqual(a, b, NATIVE_SENTINEL)],
-    [
-      "strict.notDeepStrictEqual",
-      (a, b) => assert.notDeepStrictEqual(a, b),
-      (a, b) => originals.strict.notDeepStrictEqual(a, b, NATIVE_SENTINEL),
-    ],
+    ["strict.notDeepStrictEqual", (a, b) => assert.notDeepStrictEqual(a, b), (a, b) => originals.strict.notDeepStrictEqual(a, b, NATIVE_SENTINEL)],
     ["loose.equal", (a, b) => assertLoose.equal(a, b), (a, b) => originals.loose.equal(a, b, "__probe__")],
     ["loose.notEqual", (a, b) => assertLoose.notEqual(a, b), (a, b) => originals.loose.notEqual(a, b, "__probe__")],
     ["loose.deepEqual", (a, b) => assertLoose.deepEqual(a, b), (a, b) => originals.loose.deepEqual(a, b, "__probe__")],
@@ -1581,12 +1563,7 @@ test("harness-test-safety（ARCH-R08 门禁）：NaN/-0/Set/Map/原型/Symbol/Da
       fn();
       return true;
     } catch (err) {
-      if (
-        err === NATIVE_SENTINEL ||
-        err instanceof assert.AssertionError ||
-        err instanceof originals.strict.AssertionError ||
-        err?.code === "ERR_ASSERTION"
-      ) {
+      if (err === NATIVE_SENTINEL || err instanceof assert.AssertionError || err instanceof originals.strict.AssertionError || err?.code === "ERR_ASSERTION") {
         return false;
       }
       throw err;
@@ -1693,11 +1670,7 @@ test("harness-browser-launcher：Local State 预置格式与 Chromium ValueToInt
   const fixedNowMs = 1796992500000;
   const state = buildSafeLocalState(fixedNowMs);
   assert.equal(state.password_manager.os_password_blank, false, "生产预置必须标记 os_password_blank=false");
-  assert.equal(
-    typeof state.password_manager.os_password_last_changed,
-    "string",
-    "Chromium PrefService::GetInt64 经由 base::ValueToInt64 要求十进制字符串",
-  );
+  assert.equal(typeof state.password_manager.os_password_last_changed, "string", "Chromium PrefService::GetInt64 经由 base::ValueToInt64 要求十进制字符串");
   assert.match(state.password_manager.os_password_last_changed, /^\d+$/);
 
   const expectedMicros = (BigInt(fixedNowMs) + WINDOWS_EPOCH_OFFSET_MS + LOCAL_STATE_FUTURE_SKEW_MS) * 1000n;

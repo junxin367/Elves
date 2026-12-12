@@ -352,22 +352,12 @@ function mountTaskDetail(section, note, onStop, owned) {
       exit.setAttribute("aria-label", exit.title);
       exitLabel.hidden = exitValue.textContent.length > 6;
       entries = new Map([
-        [
-          "output",
-          { label: caption, text: typeof output === "string" ? output : "", empty: row.outputPending ? "正在读取输出…" : "暂无输出" },
-        ],
+        ["output", { label: caption, text: typeof output === "string" ? output : "", empty: row.outputPending ? "正在读取输出…" : "暂无输出" }],
       ]);
       if (typeof row.command === "string" && row.command.length) entries.set("command", { label: "命令", text: row.command });
-      if (typeof row.summary === "string" && row.summary.length && row.summary !== output)
-        entries.set("summary", { label: "结果摘要", text: row.summary });
+      if (typeof row.summary === "string" && row.summary.length && row.summary !== output) entries.set("summary", { label: "结果摘要", text: row.summary });
       if (!entries.has(selected))
-        selected = entries.get("output").text
-          ? "output"
-          : entries.has("summary")
-            ? "summary"
-            : entries.has("command")
-              ? "command"
-              : "output";
+        selected = entries.get("output").text ? "output" : entries.has("summary") ? "summary" : entries.has("command") ? "command" : "output";
       for (const [key, b] of tabButtons) {
         b.hidden = !entries.has(key);
         if (!b.hidden) {
@@ -577,17 +567,10 @@ export function mountTaskView(host, { item, getContext, read, stop, pending, ope
   function paint(row) {
     const state = pending.get(key());
     // 原始输出与摘要独立；实时读取失败或任务刚结束时保留最后成功读到的输出，绝不把它标成最终 stdout。
-    if (!readFailed && row.outputKind === "live" && typeof row.output === "string")
-      liveOutput = { text: row.output, truncated: row.outputTruncated };
+    if (!readFailed && row.outputKind === "live" && typeof row.output === "string") liveOutput = { text: row.output, truncated: row.outputTruncated };
     const hasOutput = typeof row.output === "string";
     const output = hasOutput ? row.output : liveOutput?.text;
-    const live =
-      !readFailed &&
-      !readReason &&
-      !row.outputError &&
-      getContext().connected === true &&
-      row.status === "running" &&
-      row.outputKind === "live";
+    const live = !readFailed && !readReason && !row.outputError && getContext().connected === true && row.status === "running" && row.outputKind === "live";
     const caption = live ? "实时输出" : hasOutput && row.outputKind === "final" ? "输出" : output !== undefined ? "最近输出" : "输出";
     const { stopAction } = resolveDetailTaskActions(row);
     // 在错误提示或名称改变可用高度前记录阅读位置，避免提示出现时误判用户已离开输出底部。
@@ -723,11 +706,7 @@ export function mountTaskView(host, { item, getContext, read, stop, pending, ope
       setHeadingSync(true);
     }
     try {
-      const r = await read(
-        isDetail ? "backgroundTaskDetail" : "backgroundTaskRecords",
-        { threadId: id, ...(task ? { taskId: task } : {}) },
-        abort.signal,
-      );
+      const r = await read(isDetail ? "backgroundTaskDetail" : "backgroundTaskRecords", { threadId: id, ...(task ? { taskId: task } : {}) }, abort.signal);
       if (!owned() || epoch !== seq || scope() !== identity) return;
       if (
         r?.ok !== true ||

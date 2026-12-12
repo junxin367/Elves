@@ -27,13 +27,7 @@ import {
 } from "./options-state.js";
 import { activeBackend, isClaude, privateInputScope, validRelatedThreadId } from "../session/capabilities.js";
 import { activeInstanceId, sessionInstanceEnabled } from "../session/instances.js";
-import {
-  applyCachedModelCatalog,
-  currentThreadDisplay,
-  peekCachedModelCatalog,
-  threadDisplayKey,
-  threadDisplays,
-} from "../session/thread-cache.js";
+import { applyCachedModelCatalog, currentThreadDisplay, peekCachedModelCatalog, threadDisplayKey, threadDisplays } from "../session/thread-cache.js";
 import { rememberThreadDisplay } from "../session/thread-display.js";
 import { threadDeleted } from "../sidebar/deletion-state.js";
 export { modelForId, modelIdentityMatches } from "./model-identity.js";

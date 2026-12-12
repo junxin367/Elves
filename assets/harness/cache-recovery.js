@@ -86,8 +86,7 @@ import { sha256Hex } from "./sha256.js";
       priority: "low",
       signal,
     });
-    if (!response.ok || response.redirected || new URL(response.url).origin !== location.origin)
-      throw new Error("无法读取同源网页资源清单");
+    if (!response.ok || response.redirected || new URL(response.url).origin !== location.origin) throw new Error("无法读取同源网页资源清单");
     const manifest = await response.json();
     if (
       manifest?.schemaVersion !== 1 ||
@@ -121,8 +120,7 @@ import { sha256Hex } from "./sha256.js";
       total += file.size;
       if (total > 64 * 1024 * 1024) throw new Error("网页资源清单超过大小限制");
     }
-    if (manifest.files[0].path !== "/" || (await manifestDigest(manifest.files)) !== manifest.version)
-      throw new Error("网页资源清单摘要无效");
+    if (manifest.files[0].path !== "/" || (await manifestDigest(manifest.files)) !== manifest.version) throw new Error("网页资源清单摘要无效");
     return manifest;
   }
 
@@ -161,8 +159,7 @@ import { sha256Hex } from "./sha256.js";
             subscriptions.push(() => worker.removeEventListener("statechange", inspect));
           }
           const candidate = registration.installing;
-          if (candidate && workerVersion(candidate) === version && candidate.state === "redundant")
-            reject(new Error("网页资源安装失败，请稍后重新检查"));
+          if (candidate && workerVersion(candidate) === version && candidate.state === "redundant") reject(new Error("网页资源安装失败，请稍后重新检查"));
         };
         const abort = () => reject(new Error("网页资源仍在后台准备，可稍后重新检查"));
         signal.addEventListener("abort", abort, { once: true });

@@ -120,15 +120,7 @@ function buildInstanceDiffsSection({ diffs = [], instances = [], note = "", acti
  * 打开新增或编辑统一 MCP 服务弹窗（遵循 DESIGN.md：表单弹窗禁止点击遮罩关闭、未保存关闭二次确认；
  * 上方字段保留 18px 预留错误槽，底部 KV 校验与表单提交错误按需挂载以避免空占位留白）。
  */
-export function openMcpEditModal({
-  mode = "create",
-  server = null,
-  instances = [],
-  existingIds = new Set(),
-  onSave,
-  onClose = null,
-  returnFocus = null,
-}) {
+export function openMcpEditModal({ mode = "create", server = null, instances = [], existingIds = new Set(), onSave, onClose = null, returnFocus = null }) {
   const isEdit = mode === "update" && Boolean(server);
   const draft = {
     id: isEdit ? String(server.id || "") : "",
@@ -140,9 +132,7 @@ export function openMcpEditModal({
     url: isEdit ? String(server.url || "") : "",
     headerRows: isEdit ? objectToRows(server.headers) : [],
     enabledInstances: new Set(
-      isEdit
-        ? instances.filter(i => server?.enabled?.[i.id]).map(i => i.id)
-        : instances.filter(i => i.available && !i.isWsl).map(i => i.id),
+      isEdit ? instances.filter(i => server?.enabled?.[i.id]).map(i => i.id) : instances.filter(i => i.available && !i.isWsl).map(i => i.id),
     ),
   };
 

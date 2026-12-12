@@ -75,9 +75,7 @@ function createHarnessProgram(ts, sources) {
   const byName = new Map([...sources].map(([name, source]) => [name.replaceAll("\\", "/"), source]));
   const text = name => (name === virtualGlobals ? globals : byName.get(name));
   host.getSourceFile = (name, languageVersion, ...rest) =>
-    text(name) !== undefined
-      ? ts.createSourceFile(name, text(name), languageVersion, true)
-      : originals.getSourceFile(name, languageVersion, ...rest);
+    text(name) !== undefined ? ts.createSourceFile(name, text(name), languageVersion, true) : originals.getSourceFile(name, languageVersion, ...rest);
   host.fileExists = name => text(name) !== undefined || originals.fileExists(name);
   host.readFile = name => text(name) ?? originals.readFile(name);
   // 只做名称解析，不需要跟进导入：直接当作未解析，省掉对每个相对路径逐个探测磁盘（Windows 盘上数千次查询要十几秒）。
@@ -381,10 +379,7 @@ function findUnusedUnderscoreImports(ts, sourceFile) {
   };
   const collectLexicalNames = (statements, set) => {
     for (const stmt of statements) {
-      if (
-        ts.isVariableStatement(stmt) &&
-        ((stmt.declarationList.flags & ts.NodeFlags.Let) !== 0 || (stmt.declarationList.flags & ts.NodeFlags.Const) !== 0)
-      ) {
+      if (ts.isVariableStatement(stmt) && ((stmt.declarationList.flags & ts.NodeFlags.Let) !== 0 || (stmt.declarationList.flags & ts.NodeFlags.Const) !== 0)) {
         for (const decl of stmt.declarationList.declarations) addBindingNames(decl.name, set);
       } else if ((ts.isFunctionDeclaration(stmt) || ts.isClassDeclaration(stmt)) && stmt.name) {
         set.add(stmt.name.text);
@@ -397,15 +392,11 @@ function findUnusedUnderscoreImports(ts, sourceFile) {
     if (ts.isPropertyAccessExpression(parent) && parent.name === node) return false;
     if (ts.isPropertyAssignment(parent) && parent.name === node) return false;
     if (
-      (ts.isMethodDeclaration(parent) ||
-        ts.isPropertyDeclaration(parent) ||
-        ts.isGetAccessorDeclaration(parent) ||
-        ts.isSetAccessorDeclaration(parent)) &&
+      (ts.isMethodDeclaration(parent) || ts.isPropertyDeclaration(parent) || ts.isGetAccessorDeclaration(parent) || ts.isSetAccessorDeclaration(parent)) &&
       parent.name === node
     )
       return false;
-    if ((ts.isLabeledStatement(parent) || ts.isBreakStatement(parent) || ts.isContinueStatement(parent)) && parent.label === node)
-      return false;
+    if ((ts.isLabeledStatement(parent) || ts.isBreakStatement(parent) || ts.isContinueStatement(parent)) && parent.label === node) return false;
     if (ts.isBindingElement(parent) && (parent.name === node || parent.propertyName === node)) return false;
     if (
       (ts.isVariableDeclaration(parent) ||

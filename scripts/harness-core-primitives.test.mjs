@@ -642,19 +642,13 @@ test("core/action-guards：运行态、压缩态、未完成 /goal、无草稿�
   assert.equal(emptyDraft.editLastMessage.allowed, true);
   assert.equal(emptyDraft.startGoal.allowed, true);
   assert.equal(emptyDraft.forkOrRewind.allowed, true);
-  assert.equal(
-    canScheduleMessage({ hasThread: true, hasDraft: false, requireDraftForSchedule: true }).code,
-    ACTION_GUARD_CODES.EMPTY_DRAFT,
-  );
+  assert.equal(canScheduleMessage({ hasThread: true, hasDraft: false, requireDraftForSchedule: true }).code, ACTION_GUARD_CODES.EMPTY_DRAFT);
   assert.equal(canSteerRunningTurn({ hasThread: true, running: true, hasDraft: false }).code, ACTION_GUARD_CODES.EMPTY_DRAFT);
   assert.equal(canStopTurn({ hasThread: true, running: true, hasDraft: false }).allowed, true);
 
   // 5) 各能力标志关闭与新建/侧边边界
   assert.equal(canScheduleMessage({ hasThread: true, supportsScheduled: false }).code, ACTION_GUARD_CODES.SCHEDULED_UNSUPPORTED);
-  assert.equal(
-    canSteerRunningTurn({ hasThread: true, running: true, hasDraft: true, supportsSteer: false }).code,
-    ACTION_GUARD_CODES.STEER_UNSUPPORTED,
-  );
+  assert.equal(canSteerRunningTurn({ hasThread: true, running: true, hasDraft: true, supportsSteer: false }).code, ACTION_GUARD_CODES.STEER_UNSUPPORTED);
   assert.equal(canForkOrRewind({ hasThread: true, supportsFork: false }).code, ACTION_GUARD_CODES.FORK_UNSUPPORTED);
   assert.equal(canEditLastMessage({ hasThread: true, supportsEdit: false }).code, ACTION_GUARD_CODES.EDIT_UNSUPPORTED);
   assert.equal(canStartGoal({ hasThread: true, supportsGoal: false }).code, ACTION_GUARD_CODES.GOAL_UNSUPPORTED);
@@ -793,10 +787,7 @@ test("composer-rules.js：resolveEffectiveSessionSendMode 与 core/action-guards
   });
   assert.equal(compactRes.effective, "queue");
   assert.equal(compactRes.restricted, true);
-  assert.equal(
-    compactRes.restrictedReason,
-    canSteerRunningTurn({ hasThread: true, running: true, compacting: true, requireDraftForSteer: false }).reason,
-  );
+  assert.equal(compactRes.restrictedReason, canSteerRunningTurn({ hasThread: true, running: true, compacting: true, requireDraftForSteer: false }).reason);
 
   const agyPassiveRes = resolveEffectiveSessionSendMode({
     preference: "steer",
@@ -839,15 +830,7 @@ test("core/state.js：全部 setter 仅写入 coreStateStore、读取函数与 S
     async loader => {
       const stateMod = await loader.importModule("core/state.js");
       // ARCH-R09 硬门禁：core/state.js 不再导出任何与 coreStateStore 同名的模块级 export let 副本
-      for (const retiredExport of [
-        "sidebar",
-        "connected",
-        "transportConnected",
-        "busy",
-        "stopping",
-        "pageLeaving",
-        "nativeConnectionVersion",
-      ]) {
+      for (const retiredExport of ["sidebar", "connected", "transportConnected", "busy", "stopping", "pageLeaving", "nativeConnectionVersion"]) {
         assert.equal(retiredExport in stateMod, false, `core/state.js 不得再保留与 Store 同名的导出变量 ${retiredExport}`);
       }
       assert.equal(stateMod.getCoreStateRevision(), 0);
@@ -1148,8 +1131,7 @@ test("UI-010 真实模块集成：额度受限 + 排队消息 / 队列暂停 / �
         button: (label, ariaLabel, onClick, cls) => Object.assign(makeMiniEl("button", cls, label), { ariaLabel, onClick }),
       },
       "ui/button.js": {
-        createButton: ({ label, accessibleLabel, onClick }) =>
-          Object.assign(makeMiniEl("button", "", label), { ariaLabel: accessibleLabel, onClick }),
+        createButton: ({ label, accessibleLabel, onClick }) => Object.assign(makeMiniEl("button", "", label), { ariaLabel: accessibleLabel, onClick }),
       },
       "ui/dialog.js": {
         createModalDialog: ({ id, className, onClose }) => {
@@ -1463,8 +1445,7 @@ test("UI-010 真实模块集成：session-send-controller.js 与 session-aux-con
       "core/stores.js": { recoveryStore: { put: async () => {}, remove: async () => {} } },
       "core/util.js": { randomId: () => "rand-ui010" },
       "ui/button.js": {
-        createButton: ({ label, accessibleLabel, onClick }) =>
-          Object.assign(makeMiniEl("button", "", label), { ariaLabel: accessibleLabel, onClick }),
+        createButton: ({ label, accessibleLabel, onClick }) => Object.assign(makeMiniEl("button", "", label), { ariaLabel: accessibleLabel, onClick }),
       },
       "ui/datetime.js": {
         closeDateTimePicker() {},
@@ -2011,8 +1992,7 @@ test("UI-010 四入口单源一致回归：session-menu-controller / scheduled-m
       "core/stores.js": { recoveryStore: { put: async () => {}, remove: async () => {} } },
       "core/util.js": { randomId: () => "rand-four-entry" },
       "ui/button.js": {
-        createButton: ({ label, accessibleLabel, onClick }) =>
-          Object.assign(makeMiniEl("button", "", label), { ariaLabel: accessibleLabel, onClick }),
+        createButton: ({ label, accessibleLabel, onClick }) => Object.assign(makeMiniEl("button", "", label), { ariaLabel: accessibleLabel, onClick }),
       },
       "ui/datetime.js": {
         activeDateTimePicker: null,
@@ -2700,11 +2680,7 @@ test("[P1-1] core/store：监听器重入 setState 后动态注册的订阅者�
   );
 
   // 2) 在 rev=3 注册的普通 subscribe：跳过排队中的 rev=2 与 rev=3，仅收到之后的 rev=4
-  assert.deepEqual(
-    lateSubEvents,
-    [{ rev: 4, count: 4, meta: "reenter-4" }],
-    "在 rev=3 动态注册的 subscribe 绝不得收到过时 rev=2 或已生效的 rev=3",
-  );
+  assert.deepEqual(lateSubEvents, [{ rev: 4, count: 4, meta: "reenter-4" }], "在 rev=3 动态注册的 subscribe 绝不得收到过时 rev=2 或已生效的 rev=3");
 
   // 3) 在 rev=3 注册的 subscribeSelector(fireImmediately=false)：
   //    无 minRevision 时排队中的 rev=2 会导致 3->2->3 倒退抖动；有门禁时直接跳过 rev=2/3，仅收到 3->4
@@ -3405,31 +3381,19 @@ test("[P2-5] UI-010 四入口 instanceEnabled 三态边界（undefined/null/true
 
       for (const val of [undefined, null, true]) {
         rawEnabledReturn = val;
-        assert.equal(
-          composerMod.canScheduleMainComposerMessage().allowed,
-          true,
-          `composer 兜底 sessionInstanceEnabled=${String(val)} 必须放行`,
-        );
+        assert.equal(composerMod.canScheduleMainComposerMessage().allowed, true, `composer 兜底 sessionInstanceEnabled=${String(val)} 必须放行`);
         assert.equal(
           composerMod.canScheduleMainComposerMessage({ instanceEnabled: val }).allowed,
           true,
           `composer 兜底 overrides.instanceEnabled=${String(val)} 必须放行`,
         );
-        assert.equal(
-          schedMod.evaluateMainScheduleGuard().allowed,
-          true,
-          `scheduled-message 兜底 sessionInstanceEnabled=${String(val)} 必须放行`,
-        );
+        assert.equal(schedMod.evaluateMainScheduleGuard().allowed, true, `scheduled-message 兜底 sessionInstanceEnabled=${String(val)} 必须放行`);
         assert.equal(
           schedMod.evaluateMainScheduleGuard({ instanceEnabled: val }).allowed,
           true,
           `scheduled-message 兜底 overrides.instanceEnabled=${String(val)} 必须放行`,
         );
-        assert.equal(
-          auxCtrl.evaluateScheduleGuard().allowed,
-          true,
-          `session-aux-controller 兜底 sessionInstanceEnabled=${String(val)} 必须放行`,
-        );
+        assert.equal(auxCtrl.evaluateScheduleGuard().allowed, true, `session-aux-controller 兜底 sessionInstanceEnabled=${String(val)} 必须放行`);
         assert.equal(
           auxCtrl.evaluateScheduleGuard({ instanceEnabled: val }).allowed,
           true,
@@ -3795,15 +3759,7 @@ test("[P2-6] core/state.js：遗留 harness-source/VM 夹具已永久删除，7 
 
   // 2) 通过原生 ESM Loader 加载真实 core/state.js，依次调用 7 个真实导出 setter，
   //    断言每次调用均实时同步 coreStateStore、推进 getCoreStateRevision() 7 次，且 getCoreState() 与模块导出活绑定完全一致。
-  const expectedCoreSetters = [
-    "setSession",
-    "setSidebar",
-    "setConnected",
-    "setBusy",
-    "setNativeConnectionVersion",
-    "setPageLeaving",
-    "setStopping",
-  ];
+  const expectedCoreSetters = ["setSession", "setSidebar", "setConnected", "setBusy", "setNativeConnectionVersion", "setPageLeaving", "setStopping"];
 
   await withHarnessMocks(
     { "ui/dom.js": { $: () => null } },
@@ -3929,11 +3885,7 @@ test("[R2-Rust P2-3] features/sidebar/list-state.js：normalizeTurnOutcome 限�
         ["424 backendAuthRequired + rate limit", { statusCode: 424, backendAuthRequired: true, message: "rate limit" }],
         ["localFallback 429", { statusCode: 429, statusCodeSource: "localFallback", message: "unknown error" }],
       ]) {
-        assert.equal(
-          normalizeTurnOutcome({ id: "bl-1", status: "failed", error }).kind,
-          "failed",
-          `${label} 必须被排除并归类为 failed，不得误标为 rateLimit`,
-        );
+        assert.equal(normalizeTurnOutcome({ id: "bl-1", status: "failed", error }).kind, "failed", `${label} 必须被排除并归类为 failed，不得误标为 rateLimit`);
       }
     },
   );
@@ -3978,16 +3930,8 @@ test("[Fix Wave 3 · StructFix-2] 跨语言防漂移契约：list-state.js 与 s
       // 1) 词表 1:1 严格镜像校验（顺序与元素完全一致，杜绝前后端再次漂移）
       assert.ok(rustBillingPhrases.length > 0, "后端 BILLING_EXCLUSION_PHRASES 不能为空");
       assert.ok(rustRateLimitPhrases.length > 0, "后端 RATE_LIMIT_SIGNAL_PHRASES 不能为空");
-      assert.deepEqual(
-        [...BILLING_EXCLUSION_PHRASES],
-        rustBillingPhrases,
-        "前端 BILLING_EXCLUSION_PHRASES 必须与 service_history.rs 完全一致",
-      );
-      assert.deepEqual(
-        [...RATE_LIMIT_SIGNAL_PHRASES],
-        rustRateLimitPhrases,
-        "前端 RATE_LIMIT_SIGNAL_PHRASES 必须与 service_history.rs 完全一致",
-      );
+      assert.deepEqual([...BILLING_EXCLUSION_PHRASES], rustBillingPhrases, "前端 BILLING_EXCLUSION_PHRASES 必须与 service_history.rs 完全一致");
+      assert.deepEqual([...RATE_LIMIT_SIGNAL_PHRASES], rustRateLimitPhrases, "前端 RATE_LIMIT_SIGNAL_PHRASES 必须与 service_history.rs 完全一致");
 
       // 2) 词表规范化不变式校验：所有词条均须无重复且处于已归一化形式
       for (const [name, list] of [
@@ -4015,14 +3959,8 @@ test("[Fix Wave 3 · StructFix-2] 跨语言防漂移契约：list-state.js 与 s
         ["usage-limit 连字符", { message: "workspace usage-limit hit" }],
         ["usage limit 空格", { message: "usage limit reached" }],
         ["usageLimitExceeded 驼峰字符串", { codexErrorInfo: "usageLimitExceeded", message: "reached plan cap" }],
-        [
-          "codexErrorInfo 对象变体 usageLimitExceeded",
-          { codexErrorInfo: { usageLimitExceeded: { resetsAt: 1700000000 } }, message: "cap" },
-        ],
-        [
-          "codexErrorInfo httpStatusCode 429",
-          { codexErrorInfo: { httpConnectionFailed: { httpStatusCode: 429 } }, message: "connection failed" },
-        ],
+        ["codexErrorInfo 对象变体 usageLimitExceeded", { codexErrorInfo: { usageLimitExceeded: { resetsAt: 1700000000 } }, message: "cap" }],
+        ["codexErrorInfo httpStatusCode 429", { codexErrorInfo: { httpConnectionFailed: { httpStatusCode: 429 } }, message: "connection failed" }],
         ["rate_limit 下划线", { code: "rate_limit", message: "slow down" }],
         ["rate-limit 连字符", { message: "API rate-limit hit" }],
         ["rate limit 空格", { message: "Rate   limit hit" }],
@@ -4044,10 +3982,7 @@ test("[Fix Wave 3 · StructFix-2] 跨语言防漂移契约：list-state.js 与 s
         ["纯字符串 API error: 429", "API error: 429 overloaded"],
         ["内嵌 JSON 429", { message: '{"error":{"status":429,"message":"slow down"}}' }],
         ["跨字段 account_id + credits 防误排（对象）", { account_id: "1", code: "rate_limit_exceeded", hint: "see credits page" }],
-        [
-          "跨字段 account_id + 429 + credit faq 防误排（对象）",
-          { account_id: "acct_1", statusCode: 429, message: "Too many requests; see credit faq" },
-        ],
+        ["跨字段 account_id + 429 + credit faq 防误排（对象）", { account_id: "acct_1", statusCode: 429, message: "Too many requests; see credit faq" }],
         [
           "跨字段 account_id + 429 + credit faq 防误排（内嵌 JSON 字符串）",
           { message: JSON.stringify({ account_id: "acct_1", statusCode: 429, message: "Too many requests; see credit faq" }) },
@@ -4055,11 +3990,7 @@ test("[Fix Wave 3 · StructFix-2] 跨语言防漂移契约：list-state.js 与 s
         ["无关对象键 account_balance 不得误排真实 429", { account_balance: 42.5, statusCode: 429, message: "Too many requests" }],
       ];
       for (const [label, error] of rateLimitCases) {
-        assert.equal(
-          normalizeTurnOutcome({ id: "rl-contract", status: "failed", error }).kind,
-          "rateLimit",
-          `${label} 必须判为 rateLimit（与后端一致）`,
-        );
+        assert.equal(normalizeTurnOutcome({ id: "rl-contract", status: "failed", error }).kind, "rateLimit", `${label} 必须判为 rateLimit（与后端一致）`);
       }
 
       // 4) 全套共享账单/余额/鉴权排除负例（含全分隔符变体、明确账户余额/信用短语与 4xx 文本前缀）
@@ -4101,17 +4032,10 @@ test("[Fix Wave 3 · StructFix-2] 跨语言防漂移契约：list-state.js 与 s
         ["424 字符串状态码 + rate limit", { statusCode: "424", message: "rate limit exceeded" }],
         ["backendAuthRequired + rate limit", { backendAuthRequired: true, statusCode: 429, message: "rate limit" }],
         ["localFallback 429", { statusCode: 429, statusCodeSource: "localFallback", message: "internal error" }],
-        [
-          "内嵌 JSON 含 insufficient_quota 与 429",
-          { message: JSON.stringify({ error: { status: 429, code: "insufficient_quota", message: "rate limit" } }) },
-        ],
+        ["内嵌 JSON 含 insufficient_quota 与 429", { message: JSON.stringify({ error: { status: 429, code: "insufficient_quota", message: "rate limit" } }) }],
       ];
       for (const [label, error] of billingAndAuthCases) {
-        assert.equal(
-          normalizeTurnOutcome({ id: "bl-contract", status: "failed", error }).kind,
-          "failed",
-          `${label} 必须判为 failed（与后端一致）`,
-        );
+        assert.equal(normalizeTurnOutcome({ id: "bl-contract", status: "failed", error }).kind, "failed", `${label} 必须判为 failed（与后端一致）`);
       }
     },
   );
@@ -4184,10 +4108,7 @@ test("[R1-P0] related.js：collectStyleSheetCssText 递归展开 @import / @laye
       { type: 3, href: "./cycle.css", layerName: "", styleSheet: cycleSheet, cssText: '@import "./cycle.css" layer;' },
     ],
   };
-  cycleSheet.cssRules.push(
-    { type: 3, href: "./style.css", layerName: null, styleSheet: rootSheet },
-    { cssText: ".anon-rule { display: block; }" },
-  );
+  cycleSheet.cssRules.push({ type: 3, href: "./style.css", layerName: null, styleSheet: rootSheet }, { cssText: ".anon-rule { display: block; }" });
 
   class MockCSSStyleSheet {
     replaceSync(text) {
@@ -4404,16 +4325,10 @@ test("[R1-P1] ARCH-003：action-guards 残缺快照收紧、editingQueued/pendin
 
   // 2) checkSendMessage 补齐 editingQueued 与 claudeModelsReady 拦截
   assert.equal(canSendMessage({ hasThread: true, hasDraft: true, editingQueued: true }).code, ACTION_GUARD_CODES.EDITING);
-  assert.equal(
-    canSendMessage({ hasThread: true, hasDraft: true, backend: "claude", claudeModelsReady: false }).code,
-    ACTION_GUARD_CODES.CLAUDE_MODELS_LOADING,
-  );
+  assert.equal(canSendMessage({ hasThread: true, hasDraft: true, backend: "claude", claudeModelsReady: false }).code, ACTION_GUARD_CODES.CLAUDE_MODELS_LOADING);
 
   // 3) checkForkOrRewind 补齐 hasPendingRequests 与 editingMessage/editingQueued 拦截
-  assert.equal(
-    canForkOrRewind({ hasThread: true, hasForkTarget: true, hasPendingRequests: true }).code,
-    ACTION_GUARD_CODES.PENDING_REQUESTS,
-  );
+  assert.equal(canForkOrRewind({ hasThread: true, hasForkTarget: true, hasPendingRequests: true }).code, ACTION_GUARD_CODES.PENDING_REQUESTS);
   assert.equal(canForkOrRewind({ hasThread: true, hasForkTarget: true, editingMessage: true }).code, ACTION_GUARD_CODES.EDITING);
   assert.equal(canForkOrRewind({ hasThread: true, hasForkTarget: true, editingQueued: true }).code, ACTION_GUARD_CODES.EDITING);
 

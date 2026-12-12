@@ -429,11 +429,7 @@ function scheduledCollectRecentRuns(task) {
 }
 
 function scheduledSelectTriggerContent(selected, fallbackLabel) {
-  return [
-    ...(selected?.icon ? [icon(selected.icon)] : []),
-    element("span", "select-label", selected?.label || fallbackLabel),
-    icon("chevron"),
-  ];
+  return [...(selected?.icon ? [icon(selected.icon)] : []), element("span", "select-label", selected?.label || fallbackLabel), icon("chevron")];
 }
 
 export function mountScheduledTasksPage(root) {
@@ -652,10 +648,7 @@ export function mountScheduledTasksPage(root) {
   const historyCard = element("div", "scheduled-card scheduled-history-card");
   historyCard.hidden = true;
   const historyHead = element("div", "scheduled-card-head");
-  historyHead.append(
-    element("h3", "scheduled-card-title", "最近运行记录"),
-    element("span", "scheduled-card-desc", "保留最近 5 次执行记录"),
-  );
+  historyHead.append(element("h3", "scheduled-card-title", "最近运行记录"), element("span", "scheduled-card-desc", "保留最近 5 次执行记录"));
   const historyList = element("div", "scheduled-history-list");
   historyCard.append(historyHead, historyList);
 
@@ -687,8 +680,7 @@ export function mountScheduledTasksPage(root) {
   ]);
   projectSelect.searchMode = "auto";
   projectSelect.selectFocusSearch = () =>
-    !isAndroidContainer() &&
-    (isElvesClient() || (typeof matchMedia === "function" && matchMedia("(hover: hover) and (pointer: fine)").matches));
+    !isAndroidContainer() && (isElvesClient() || (typeof matchMedia === "function" && matchMedia("(hover: hover) and (pointer: fine)").matches));
   projectSelect.popupClassName = "project-picker-popup";
   projectSelect.popupWidth = 400;
   projectSelect.popupMaxHeight = 400;
@@ -735,21 +727,13 @@ export function mountScheduledTasksPage(root) {
   targetNotice.hidden = true;
 
   const targetGrid = element("div", "scheduled-target-grid");
-  targetGrid.append(
-    field("会话实例", instanceSelect),
-    field("工作区项目", projectSelect),
-    field("请求模型", modelSelect),
-    field("思考深度", effortSelect),
-  );
+  targetGrid.append(field("会话实例", instanceSelect), field("工作区项目", projectSelect), field("请求模型", modelSelect), field("思考深度", effortSelect));
   targetCard.append(targetCardHead, targetGrid, targetNotice);
 
   // 执行计划卡片
   const scheduleCard = element("div", "scheduled-card");
   const scheduleCardHead = element("div", "scheduled-card-head");
-  scheduleCardHead.append(
-    element("h3", "scheduled-card-title", "执行计划"),
-    element("span", "scheduled-card-desc", "按本机 IANA 时区精确计算触发时刻"),
-  );
+  scheduleCardHead.append(element("h3", "scheduled-card-title", "执行计划"), element("span", "scheduled-card-desc", "按本机 IANA 时区精确计算触发时刻"));
 
   const pausedNotice = element("small", "scheduled-field-hint scheduled-paused-notice");
   pausedNotice.hidden = true;
@@ -807,22 +791,14 @@ export function mountScheduledTasksPage(root) {
   intervalField.hidden = true;
 
   // 每天 / 工作日 / 每周 时刻选择
-  const hourSelect = selectControl(
-    "scheduled-hour",
-    "执行小时",
-    SCHEDULED_HOUR_OPTIONS,
-    "09",
-    "scheduled-select select-trigger--md",
-    selected => [element("span", "select-label", selected?.label || "09 时"), icon("chevron")],
-  );
-  const minuteSelect = selectControl(
-    "scheduled-minute",
-    "执行分钟",
-    SCHEDULED_MINUTE_OPTIONS,
-    "00",
-    "scheduled-select select-trigger--md",
-    selected => [element("span", "select-label", selected?.label || "00 分"), icon("chevron")],
-  );
+  const hourSelect = selectControl("scheduled-hour", "执行小时", SCHEDULED_HOUR_OPTIONS, "09", "scheduled-select select-trigger--md", selected => [
+    element("span", "select-label", selected?.label || "09 时"),
+    icon("chevron"),
+  ]);
+  const minuteSelect = selectControl("scheduled-minute", "执行分钟", SCHEDULED_MINUTE_OPTIONS, "00", "scheduled-select select-trigger--md", selected => [
+    element("span", "select-label", selected?.label || "00 分"),
+    icon("chevron"),
+  ]);
   const clockRow = element("div", "scheduled-clock-row");
   clockRow.append(hourSelect, element("span", "scheduled-clock-colon", ":"), minuteSelect);
   const clockField = field("触发时间", clockRow, "", { interactiveLabel: false });
@@ -891,17 +867,7 @@ export function mountScheduledTasksPage(root) {
   const previewList = element("ol", "scheduled-preview-runs");
   previewBox.append(previewHead, previewSummary, previewList);
 
-  scheduleCard.append(
-    scheduleCardHead,
-    pausedNotice,
-    scheduleModeSegmented.root,
-    timeField,
-    intervalField,
-    weekdayField,
-    clockField,
-    cronField,
-    previewBox,
-  );
+  scheduleCard.append(scheduleCardHead, pausedNotice, scheduleModeSegmented.root, timeField, intervalField, weekdayField, clockField, cronField, previewBox);
 
   colSide.append(targetCard, scheduleCard);
 
@@ -1094,10 +1060,7 @@ export function mountScheduledTasksPage(root) {
       const currentInput = String(runAtInput.value || "");
       // 仅编辑原 interval 任务且用户未改动首次执行时间时，保留原 startAtMs 锚点。
       const keepOriginalInterval =
-        editingId &&
-        editingTask?.schedule?.kind === "interval" &&
-        editingOriginalIntervalStartMs > 0 &&
-        currentInput === editingOriginalIntervalInput;
+        editingId && editingTask?.schedule?.kind === "interval" && editingOriginalIntervalStartMs > 0 && currentInput === editingOriginalIntervalInput;
       const startAtMs = keepOriginalInterval ? editingOriginalIntervalStartMs : scheduledReadDateTimeMs(runAtInput);
       return {
         kind: "interval",
@@ -1132,9 +1095,7 @@ export function mountScheduledTasksPage(root) {
     const runs = Array.isArray(result?.nextRunsMs) ? result.nextRunsMs : [];
     if (!runs.length) {
       const note =
-        !editingEnabled && schedule.kind === "once"
-          ? "该一次性任务当前已结束或已暂停，重新启用前需设置新的未来时间"
-          : "保存后由调度器按设定时区计算触发时刻";
+        !editingEnabled && schedule.kind === "once" ? "该一次性任务当前已结束或已暂停，重新启用前需设置新的未来时间" : "保存后由调度器按设定时区计算触发时刻";
       previewList.replaceChildren(element("li", "scheduled-preview-empty", note));
       return;
     }
@@ -1277,9 +1238,7 @@ export function mountScheduledTasksPage(root) {
     const epoch = ++modelEpoch;
     modelRows = [];
     modelUltraEnabled = true;
-    const instanceAvailable = availableSessionInstances().some(
-      instance => instance.id === instanceId && instance.ready && sessionInstanceEnabled(instance.id),
-    );
+    const instanceAvailable = availableSessionInstances().some(instance => instance.id === instanceId && instance.ready && sessionInstanceEnabled(instance.id));
     loadingModels = Boolean(instanceId && instancesReady && instanceAvailable);
     setSelectOptions(modelSelect, [], "");
     modelSelect.disabled = true;
@@ -1496,9 +1455,7 @@ export function mountScheduledTasksPage(root) {
       editingOriginalIntervalStartMs = Number(schedule.startAtMs) || 0;
       // 历史周期任务（含已暂停且 nextRunAtMs 为空者）展示推进后的未来槽位，同时保留原锚点避免未改时间被拒。
       const displayStart =
-        schedule.startAtMs > Date.now()
-          ? schedule.startAtMs
-          : task?.nextRunAtMs || scheduledAdvanceIntervalSlot(schedule.startAtMs, minutes);
+        schedule.startAtMs > Date.now() ? schedule.startAtMs : task?.nextRunAtMs || scheduledAdvanceIntervalSlot(schedule.startAtMs, minutes);
       editingOriginalIntervalInput = scheduledToLocalInput(displayStart);
       setDateTimeValue(runAtInput, editingOriginalIntervalInput);
       setScheduleMode("interval", { syncCronFromPrevious: false });
@@ -1889,12 +1846,7 @@ export function mountScheduledTasksPage(root) {
       const effectiveEnabled = isToggling ? Boolean(togglingTaskTargets.get(task.id)) : Boolean(task.enabled);
       const statusInfo = scheduledStatusInfo(task);
       const isMuted = statusInfo.variant === "neutral";
-      const rowClass = [
-        "scheduled-row",
-        task.status === "error" ? "has-error" : "",
-        isRunning ? "is-running" : "",
-        isMuted ? "is-muted" : "",
-      ]
+      const rowClass = ["scheduled-row", task.status === "error" ? "has-error" : "", isRunning ? "is-running" : "", isMuted ? "is-muted" : ""]
         .filter(Boolean)
         .join(" ");
 
@@ -2337,11 +2289,7 @@ export function mountScheduledTasksPage(root) {
 
   const onWindowKeyDown = event => {
     if (disposed || !editorOpen || event?.key !== "Escape" || event.defaultPrevented || event.isComposing) return;
-    if (
-      document.querySelector?.(
-        "dialog[open], .ui-popup:not([hidden]):not(.ui-menu-closing), .ui-datetime-popover:not([hidden]):not(.ui-menu-closing)",
-      )
-    )
+    if (document.querySelector?.("dialog[open], .ui-popup:not([hidden]):not(.ui-menu-closing), .ui-datetime-popover:not([hidden]):not(.ui-menu-closing)"))
       return;
     event.preventDefault?.();
     void closeEditorPanel();

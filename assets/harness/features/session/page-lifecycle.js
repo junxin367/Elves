@@ -66,12 +66,7 @@ import { relatedExitTransition, relatedHistoryKey, relatedSessionView } from "./
 import { scheduleRelatedOperationCheck, scheduleRelatedSessionCheck } from "./related.js";
 import { rememberReadingPosition } from "./thread-cache.js";
 import { sessionTools } from "../shell-state.js";
-import {
-  flushDeferredSidebarRender,
-  startClientUnreadBadgePolling,
-  stopClientUnreadBadgePolling,
-  syncClientUnreadBadge,
-} from "../sidebar/list.js";
+import { flushDeferredSidebarRender, startClientUnreadBadgePolling, stopClientUnreadBadgePolling, syncClientUnreadBadge } from "../sidebar/list.js";
 
 let promptFocusSnapshot = null;
 function rememberPromptFocus(target = document.activeElement) {
@@ -145,8 +140,7 @@ function installPromptFocusTracking() {
     "focusin",
     event => {
       const prompt = getMainPaneRef("prompt");
-      if (event.target !== prompt && event.target !== document.body && event.target !== document.documentElement)
-        promptFocusSnapshot = null;
+      if (event.target !== prompt && event.target !== document.body && event.target !== document.documentElement) promptFocusSnapshot = null;
     },
     true,
   );
@@ -193,13 +187,7 @@ function resumePage({ fromVisibility = false } = {}) {
     .catch(() => {})
     .finally(drainPendingNotificationOpen);
 }
-export function retryConnectionRecovery({
-  suppressStreamErrors = false,
-  recoveryProbe = false,
-  quiet = false,
-  preserveGrace = false,
-  reason = "online",
-} = {}) {
+export function retryConnectionRecovery({ suppressStreamErrors = false, recoveryProbe = false, quiet = false, preserveGrace = false, reason = "online" } = {}) {
   const networkOnline = isNetworkOnline();
   if (getPageLeaving() || document.hidden || !networkOnline || initialAuthenticationRequired || connecting) return;
   if (!session) {
@@ -243,17 +231,10 @@ function installNetworkEnvironmentListeners() {
     return `${conn.type || ""}|${conn.effectiveType || ""}|${conn.downlink === 0 ? 0 : 1}`;
   };
   let lastBrowserNetworkSignature = readBrowserNetworkSignature();
-  const triggerNetworkEnvironmentProbe = ({
-    reason = "route-change",
-    authoritative = false,
-    online = null,
-    changed = true,
-    generation = null,
-  } = {}) => {
+  const triggerNetworkEnvironmentProbe = ({ reason = "route-change", authoritative = false, online = null, changed = true, generation = null } = {}) => {
     if (getPageLeaving() || document.hidden || initialAuthenticationRequired || connecting || !session) return;
     // 若在防抖窗内已收到更新的网络权威事件（如 window.online/offline 或更新一轮原生事件），丢弃陈旧回调。
-    if (generation !== null && typeof networkAuthority === "object" && networkAuthority && generation !== networkAuthority.generation)
-      return;
+    if (generation !== null && typeof networkAuthority === "object" && networkAuthority && generation !== networkAuthority.generation) return;
     // 仅原生权威事件可携带固定 online 语义；浏览器 navigator.connection 路由线索必须实时读取权威在线态，
     // 杜绝 300ms 前闪断快照过期 online=false 在恢复后反杀健康连接。
     const effectiveOnline = authoritative && typeof online === "boolean" ? online : isNetworkOnline();
@@ -570,13 +551,8 @@ export function installPageLifecycle() {
     sessionTools?.preparePopState?.(event);
     const id = new URLSearchParams(location.hash.slice(1)).get("thread");
     const view = normalizeRelatedView(event.state?.[relatedHistoryKey], id);
-    if (
-      id &&
-      (relatedExitTransition || id !== readMainSessionState().selectedId || JSON.stringify(view) !== JSON.stringify(relatedSessionView))
-    )
-      void selectThread(id, { closeSidebar: false, relatedView: view, focusSideInput: view?.kind === "side" }).catch(error =>
-        notice(error.message, true),
-      );
+    if (id && (relatedExitTransition || id !== readMainSessionState().selectedId || JSON.stringify(view) !== JSON.stringify(relatedSessionView)))
+      void selectThread(id, { closeSidebar: false, relatedView: view, focusSideInput: view?.kind === "side" }).catch(error => notice(error.message, true));
     else if (!id && readMainSessionState().selectedId) showWelcome();
   });
 }

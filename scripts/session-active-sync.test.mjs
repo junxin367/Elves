@@ -1063,10 +1063,7 @@ test("真实无头 Chromium 验收：分时挂载与隐藏重显的星轨彗星�
     assert.equal(afterPauseResume.f.rotorTransform, afterPauseResume.g.rotorTransform, "F 与 G 旋转矩阵必须一致");
     assert.equal(afterPauseResume.a.haloOpacity, afterPauseResume.e.haloOpacity, "A 与 E 光晕透明度必须一致");
     assert.equal(afterPauseResume.e.haloOpacity, afterPauseResume.g.haloOpacity, "E 与 G 光晕透明度必须一致");
-    assert.ok(
-      afterPauseResume.lateSpinnerStart > 0,
-      `隐藏恢复重对齐不得影响无关动画 thread-spin，实测=${afterPauseResume.lateSpinnerStart}`,
-    );
+    assert.ok(afterPauseResume.lateSpinnerStart > 0, `隐藏恢复重对齐不得影响无关动画 thread-spin，实测=${afterPauseResume.lateSpinnerStart}`);
 
     // 切换 prefers-reduced-motion: reduce 验证仍在 1.4s 轨道保持一致且经隐藏恢复不漂移、不报错
     await cdp.send("Emulation.setEmulatedMedia", {

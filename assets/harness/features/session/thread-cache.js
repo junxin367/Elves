@@ -112,9 +112,7 @@ export function persistentThreadDisplayAllowed(id, value) {
   const ephemeral = threadEphemeralState(id, value);
   if (ephemeral === true) return false;
   const view =
-    normalizeRelatedView(value?.relatedView, id) ||
-    normalizeRelatedView(relatedSessionView, id) ||
-    normalizeRelatedView(relatedThreadViews.get(id), id);
+    normalizeRelatedView(value?.relatedView, id) || normalizeRelatedView(relatedSessionView, id) || normalizeRelatedView(relatedThreadViews.get(id), id);
   const subagent =
     view?.kind === "subagent" ||
     value?.viewKind === "subagent" ||
@@ -126,8 +124,7 @@ export function cacheDisplayData(kind, id, value, options) {
   if (!readScope || readScope !== privateInputScope(session)) return;
   if (["thread", "transcript", "view"].includes(kind)) {
     const threadId = kind === "view" ? value?.threadId : id;
-    if (!persistentThreadDisplayAllowed(threadId, value) || value?.viewKind === "side" || relatedThreadViews.get(threadId)?.kind === "side")
-      return;
+    if (!persistentThreadDisplayAllowed(threadId, value) || value?.viewKind === "side" || relatedThreadViews.get(threadId)?.kind === "side") return;
   }
   if (kind === "sidebar") value = { ...value, sideThreadIds: [], unreadSideThreads: [] };
   if (kind === "view") readingPositionRevision++;
@@ -139,9 +136,7 @@ export function threadDisplayKey(id) {
 export function currentThreadDisplay() {
   if (!readMainSessionState().selectedId) return null;
   const cached = threadDisplays.get(threadDisplayKey(readMainSessionState().selectedId));
-  return readMainSessionState().thread?.id === readMainSessionState().selectedId
-    ? { ...cached, ...readMainSessionState().thread }
-    : cached || null;
+  return readMainSessionState().thread?.id === readMainSessionState().selectedId ? { ...cached, ...readMainSessionState().thread } : cached || null;
 }
 function ownsWorkspaceCache(scope, kind) {
   return !!scope && scope === readScope && scope === privateInputScope(session) && ["workspace-list", "workspace-detail"].includes(kind);
@@ -168,14 +163,10 @@ export const relatedMenuCache = {
     return generation === readGeneration && scope === readScope && scope === privateInputScope(session) ? value : null;
   },
   put(scope, id, value) {
-    return scope && scope === readScope && scope === privateInputScope(session)
-      ? readCache.put(scope, "session-menu", id, value)
-      : Promise.resolve(false);
+    return scope && scope === readScope && scope === privateInputScope(session) ? readCache.put(scope, "session-menu", id, value) : Promise.resolve(false);
   },
   remove(scope, id) {
-    return scope && scope === readScope && scope === privateInputScope(session)
-      ? readCache.remove(scope, "session-menu", id)
-      : Promise.resolve();
+    return scope && scope === readScope && scope === privateInputScope(session) ? readCache.remove(scope, "session-menu", id) : Promise.resolve();
   },
 };
 // 用户要求模型能力共用目录；缺失 Fast 元数据或未过滤 Ultra 的早期旧缓存（< minDisplayableModelCatalogVersion）必须拒收重读。
@@ -248,19 +239,16 @@ function modelCatalogMemoryKey(owner, cacheId) {
 }
 function softStaleWatermark(owner, cacheId) {
   const scopeSeq = typeof modelCatalogSoftStaleAll !== "undefined" ? modelCatalogSoftStaleAll.get(owner) || 0 : 0;
-  const keySeq =
-    typeof modelCatalogSoftStaleByKey !== "undefined" ? modelCatalogSoftStaleByKey.get(modelCatalogMemoryKey(owner, cacheId)) || 0 : 0;
+  const keySeq = typeof modelCatalogSoftStaleByKey !== "undefined" ? modelCatalogSoftStaleByKey.get(modelCatalogMemoryKey(owner, cacheId)) || 0 : 0;
   return `${scopeSeq}:${keySeq}`;
 }
 function latestSoftStaleAt(owner, cacheId) {
   const allAt = typeof modelCatalogSoftStaleAllAt !== "undefined" ? modelCatalogSoftStaleAllAt.get(owner) || 0 : 0;
-  const keyAt =
-    typeof modelCatalogSoftStaleByKeyAt !== "undefined" ? modelCatalogSoftStaleByKeyAt.get(modelCatalogMemoryKey(owner, cacheId)) || 0 : 0;
+  const keyAt = typeof modelCatalogSoftStaleByKeyAt !== "undefined" ? modelCatalogSoftStaleByKeyAt.get(modelCatalogMemoryKey(owner, cacheId)) || 0 : 0;
   return Math.max(allAt, keyAt);
 }
 export function captureModelCatalogRestoreState(scope) {
-  const evictVersions =
-    typeof modelCatalogMemoryCache.snapshotEvictVersions === "function" ? modelCatalogMemoryCache.snapshotEvictVersions() : new Map();
+  const evictVersions = typeof modelCatalogMemoryCache.snapshotEvictVersions === "function" ? modelCatalogMemoryCache.snapshotEvictVersions() : new Map();
   const writeSeqs = new Map();
   if (typeof cachedModelCatalogs !== "undefined" && evictVersions.size === 0) {
     for (const memKey of cachedModelCatalogs.keys()) {
@@ -296,13 +284,8 @@ export function restoreCachedModelCatalogEntry(scope, contextKey, value, capture
   }
   const staleAt = latestSoftStaleAt(scope, cacheId);
   const scopeSoftStaleChanged =
-    Boolean(captured) &&
-    typeof modelCatalogSoftStaleAll !== "undefined" &&
-    (modelCatalogSoftStaleAll.get(scope) || 0) !== captured.softStaleAllSeq;
-  const effective =
-    scopeSoftStaleChanged || (staleAt > 0 && Number(normalized.loadedAt) <= staleAt)
-      ? { ...normalized, needsRevalidate: true }
-      : normalized;
+    Boolean(captured) && typeof modelCatalogSoftStaleAll !== "undefined" && (modelCatalogSoftStaleAll.get(scope) || 0) !== captured.softStaleAllSeq;
+  const effective = scopeSoftStaleChanged || (staleAt > 0 && Number(normalized.loadedAt) <= staleAt) ? { ...normalized, needsRevalidate: true } : normalized;
   modelCatalogMemoryCache.put(memKey, effective, { force: false });
   return effective;
 }
@@ -366,9 +349,7 @@ export function clearCachedModelCatalogs(scope, fallbackTargets = []) {
     return readCache.invalidate(scope, "models");
   }
   return Promise.all(
-    (Array.isArray(fallbackTargets) ? fallbackTargets : []).map(target =>
-      readCache.remove(scope, "models", modelCatalogCacheKey(target)).catch(() => {}),
-    ),
+    (Array.isArray(fallbackTargets) ? fallbackTargets : []).map(target => readCache.remove(scope, "models", modelCatalogCacheKey(target)).catch(() => {})),
   );
 }
 // 软失效：保留当前可展示的模型目录并打上 needsRevalidate 标记，同时仅在剩余有效期内回写持久化快照（绝不延长 7 天回退上限），
@@ -395,8 +376,7 @@ export function markCachedModelCatalogStale(scope, targetId = null) {
   }
   const writeSeqSnapshot = new Map(typeof modelCatalogWriteSeq !== "undefined" ? modelCatalogWriteSeq.entries() : []);
   const globalEvictSnapshot = modelCatalogMemoryCache.getGlobalEvictVersion();
-  const evictSnapshot =
-    typeof modelCatalogMemoryCache.snapshotEvictVersions === "function" ? modelCatalogMemoryCache.snapshotEvictVersions() : new Map();
+  const evictSnapshot = typeof modelCatalogMemoryCache.snapshotEvictVersions === "function" ? modelCatalogMemoryCache.snapshotEvictVersions() : new Map();
   const persistStale = (cacheId, record) => {
     if (!record || record.version !== modelCatalogCacheVersion) return null;
     if (scope !== readScope || scope !== privateInputScope(session) || typeof readCache?.put !== "function") return null;
@@ -574,16 +554,14 @@ export function scheduleReadingPosition() {
 }
 export function cachedReadingPosition(snapshot, position) {
   const anchor = position?.anchor;
-  const containsAnchor =
-    anchor && snapshot.turns.some(turn => Array.isArray(turn?.items) && turn.items.some(item => `${turn.id}:${item?.id}` === anchor.key));
+  const containsAnchor = anchor && snapshot.turns.some(turn => Array.isArray(turn?.items) && turn.items.some(item => `${turn.id}:${item?.id}` === anchor.key));
   if (!position || position.followMessages || (anchor && !containsAnchor) || (snapshot.cacheWindowOnly && !containsAnchor))
     return { followMessages: true, scrollTop: 0, anchor: null };
   return { followMessages: false, scrollTop: position.scrollTop || 0, anchor: containsAnchor ? anchor : null };
 }
 export function sidebarSnapshot(value) {
   // 保留最后确认的优先事项显示；本地冷启动缓存不携带允许清除的状态证据与进程内代次（防服务重启后代次归零误判过期）。
-  const { unreadSideThreads, recentPriorityClearableIds, recentPriorityClearableComplete, priorityRevision, priorityEpoch, ...snapshot } =
-    value;
+  const { unreadSideThreads, recentPriorityClearableIds, recentPriorityClearableComplete, priorityRevision, priorityEpoch, ...snapshot } = value;
   // 用户要求项目对齐桌面已保存项目；升级后的离线缓存也只保留已保存项目，旧合成项目的会话回到最近列表。
   const projects = value.projects.filter(project => !project.synthetic);
   const projectIds = new Set(projects.map(project => project.id));

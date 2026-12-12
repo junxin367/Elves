@@ -297,8 +297,7 @@ export function syncCoreStateStore(patch = null, meta) {
   /** @type {CoreRuntimeStatePatch} */
   const next = {
     pageVisible: typeof document !== "undefined" ? !document.hidden : current.pageVisible,
-    serverVersion:
-      typeof s?.serverVersion === "string" ? s.serverVersion : typeof s?.version === "string" ? s.version : current.serverVersion,
+    serverVersion: typeof s?.serverVersion === "string" ? s.serverVersion : typeof s?.version === "string" ? s.version : current.serverVersion,
     appVersion: typeof s?.appVersion === "string" ? s.appVersion : current.appVersion,
     readOnly: Boolean(session?.readOnly === true || session?.device?.readOnly === true),
     deviceId: typeof session?.device?.id === "string" ? session.device.id : "",

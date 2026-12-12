@@ -1,11 +1,6 @@
 // 回执的界面归属：已有会话用原线程，新建首条还没有线程时用原项目和实例。授权变化不能借用旧记录。
 import { getBusy, session, setBusy, setStopping, getStopping } from "../../core/state.js";
-import {
-  getConversationPanesForThread,
-  getMainConversationPane,
-  notifySidePanesReceiptChanged,
-  readMainSessionState,
-} from "../../core/pane-registry.js";
+import { getConversationPanesForThread, getMainConversationPane, notifySidePanesReceiptChanged, readMainSessionState } from "../../core/pane-registry.js";
 import { notice, syncNoticeOwner } from "../../ui/notice.js";
 import { creationBackend, creationInstanceId, creationProject } from "../composer/creation-state.js";
 import { sending, setSending } from "../composer/send-state.js";
@@ -98,9 +93,7 @@ function receiptInVisibleSidePane(record) {
 }
 function canShowReceipt(record) {
   return (
-    !globalThis.document?.hidden &&
-    !globalThis.document?.querySelector?.(".workspace")?.hidden &&
-    (receiptInView(record) || receiptInVisibleSidePane(record))
+    !globalThis.document?.hidden && !globalThis.document?.querySelector?.(".workspace")?.hidden && (receiptInView(record) || receiptInVisibleSidePane(record))
   );
 }
 export function captureReceiptOwner(payload) {

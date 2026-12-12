@@ -15,14 +15,7 @@ import {
 } from "../../core/pane-registry.js";
 import { session } from "../../core/state.js";
 import { recoveryStore, transcriptCache } from "../../core/stores.js";
-import {
-  approvalDrafts,
-  approvalReplies,
-  blockingRequestStates,
-  questionDrafts,
-  questionReceiptChecks,
-  questionReplyReceipts,
-} from "../approval-state.js";
+import { approvalDrafts, approvalReplies, blockingRequestStates, questionDrafts, questionReceiptChecks, questionReplyReceipts } from "../approval-state.js";
 import {
   NEW_DRAFT_KEY,
   attachmentDrafts,
@@ -206,13 +199,9 @@ export function clearPrivateInputs({ persisted = true } = {}) {
   }
   return persisted ? recoveryStore.clear(previousScope) : Promise.resolve();
 }
-export async function restorePrivateInputs(
-  value,
-  { expected = null, requestGeneration = recoveryGeneration, onAuthorizedScopeReady = null } = {},
-) {
+export async function restorePrivateInputs(value, { expected = null, requestGeneration = recoveryGeneration, onAuthorizedScopeReady = null } = {}) {
   const scope = privateInputScope(value);
-  if (requestGeneration !== recoveryGeneration)
-    throw Object.assign(new Error("会话读取已取消，当前授权状态已改变。"), { name: "RecoveryAuthorizationError" });
+  if (requestGeneration !== recoveryGeneration) throw Object.assign(new Error("会话读取已取消，当前授权状态已改变。"), { name: "RecoveryAuthorizationError" });
   // 先在同一 IDB 事务核对读取开始时的 owner/代次，再允许清理旧授权数据。
   await recoveryStore.activate(scope, { replace: !!expected, expected });
   if (requestGeneration !== recoveryGeneration || privateInputScope(session) !== scope) return;
@@ -220,11 +209,7 @@ export async function restorePrivateInputs(
   try {
     previousScope = sessionStorage.getItem("elves-input-owner");
   } catch {}
-  if (
-    (recoveryScope && recoveryScope !== scope) ||
-    (previousScope && previousScope !== scope) ||
-    (pending?.deviceId && pending.deviceId !== value.device.id)
-  ) {
+  if ((recoveryScope && recoveryScope !== scope) || (previousScope && previousScope !== scope) || (pending?.deviceId && pending.deviceId !== value.device.id)) {
     await clearPrivateInputs({ persisted: false });
   }
   const currentGeneration = recoveryGeneration;
@@ -357,8 +342,7 @@ export async function restorePrivateInputs(
       if (validQuotes.length) quoteDrafts.set(id, validQuotes);
     }
     if (persistedDraft.goalMode) goalDrafts.set(id, persistedDraft.goalMode);
-    if (Number.isSafeInteger(persistedDraft.scheduledAtMs) && persistedDraft.scheduledAtMs > 0)
-      scheduledAtDrafts.set(id, persistedDraft.scheduledAtMs);
+    if (Number.isSafeInteger(persistedDraft.scheduledAtMs) && persistedDraft.scheduledAtMs > 0) scheduledAtDrafts.set(id, persistedDraft.scheduledAtMs);
     const hasVisibleDraftContent = Boolean(
       persistedDraft.text ||
         persistedDraft.skills.length ||
@@ -406,18 +390,13 @@ export async function restorePrivateInputs(
   }
 }
 export async function recoverFailedInput(record) {
-  if (
-    !ordinaryInputRecord(record) ||
-    record.deviceId !== session?.device.id ||
-    (record.recoveryScope && record.recoveryScope !== privateInputScope(session))
-  )
+  if (!ordinaryInputRecord(record) || record.deviceId !== session?.device.id || (record.recoveryScope && record.recoveryScope !== privateInputScope(session)))
     return;
   if (record.recoveryRef && !record.draft) throw new Error("本地草稿暂时无法读取，原回执已保留。请恢复存储后再核对，勿重新发送。");
   const scope = recoveryScope || privateInputScope(session),
     generation = recoveryGeneration;
   const key = record.payload.threadId || newDraftKey(record.payload.projectId, record.payload.backend, record.payload.instanceId);
-  const fallbackText =
-    typeof record.payload?.composerDraft?.text === "string" ? record.payload.composerDraft.text : record.payload.prompt || "";
+  const fallbackText = typeof record.payload?.composerDraft?.text === "string" ? record.payload.composerDraft.text : record.payload.prompt || "";
   const fallbackFileMentions = Array.isArray(record.payload?.composerDraft?.fileMentions)
     ? record.payload.composerDraft.fileMentions
         .map(entry => {

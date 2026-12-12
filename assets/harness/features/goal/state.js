@@ -140,9 +140,7 @@ export function syncGoalLiveTimer() {
     }
     const goal = binding.getGoal?.();
     const online =
-      typeof binding.isOnline === "function"
-        ? binding.isOnline()
-        : goalTimerOnline(binding.getBackend?.() || (goal?.source ? { backend: goal.source } : null));
+      typeof binding.isOnline === "function" ? binding.isOnline() : goalTimerOnline(binding.getBackend?.() || (goal?.source ? { backend: goal.source } : null));
     if (!online || root.hidden || binding.isActive?.() === false || !goalSupportsLiveTimer(goal)) {
       continue;
     }
@@ -327,13 +325,7 @@ export function goalEditBaseline(goal) {
 }
 export function sameGoalEditBaseline(goal, baseline) {
   const current = goalEditBaseline(goal);
-  return (
-    !!current &&
-    !!baseline &&
-    current.objective === baseline.objective &&
-    current.status === baseline.status &&
-    current.createdAt === baseline.createdAt
-  );
+  return !!current && !!baseline && current.objective === baseline.objective && current.status === baseline.status && current.createdAt === baseline.createdAt;
 }
 export function fitGoalEditor() {
   const viewport = window.visualViewport;
@@ -467,11 +459,9 @@ export function goalRecordThreadId(record) {
 export function goalReceiptOutcome(receipt, action) {
   const result = receipt?.result || {},
     state = goalSubmissionState(result.goalSubmission, action);
-  if (receipt?.state === "completed" && result.ok === true && state?.phase === "complete" && state.goalSet === "succeeded")
-    return "succeeded";
+  if (receipt?.state === "completed" && result.ok === true && state?.phase === "complete" && state.goalSet === "succeeded") return "succeeded";
   if (receipt?.state === "pending") return "pending";
-  if (receipt?.state === "unknown" || state?.goalSet === "unknown" || (result.outcomeUnknown === true && state?.goalSet !== "failed"))
-    return "unknown";
+  if (receipt?.state === "unknown" || state?.goalSet === "unknown" || (result.outcomeUnknown === true && state?.goalSet !== "failed")) return "unknown";
   if (receipt?.state === "failed" || (receipt?.state === "completed" && result.ok === false)) return "failed";
   return "unknown";
 }

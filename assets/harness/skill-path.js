@@ -11,8 +11,7 @@ export const COMMAND_SKILL_NAME_RE = /^[\p{L}\p{N}\p{M}_.:-]{1,256}$/u;
 export const WINDOWS_DRIVE_PATH_RE = /^[a-z]:[\\/]/i;
 export const WSL_UNC_PATH_RE = /^(?:\\\\|\/\/)(?:wsl\.localhost|wsl\$)[\\/][^\\/\s]+[\\/]/i;
 export const POSIX_ABS_PATH_RE = /^\/[^/\\]/;
-const LOCAL_SKILL_REF_SLASH_UNC_RE =
-  /^\/\/(?:(?:wsl\.localhost|wsl\$)\/[^/\s]+\/|\?\/(?:UNC\/(?:wsl\.localhost|wsl\$)\/[^/\s]+\/|[a-z]:\/))/iu;
+const LOCAL_SKILL_REF_SLASH_UNC_RE = /^\/\/(?:(?:wsl\.localhost|wsl\$)\/[^/\s]+\/|\?\/(?:UNC\/(?:wsl\.localhost|wsl\$)\/[^/\s]+\/|[a-z]:\/))/iu;
 
 // 用户要求将 Codex App 风格的无底框行内 Skill 标签统一到全部会话实例（Codex / Claude / Antigravity）：
 // Claude 与 Antigravity 的目录项采用虚拟命令路径 `claude-skill:<command>` / `antigravity-skill:<command>`，

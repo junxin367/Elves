@@ -287,12 +287,7 @@ export function selectAppearanceThemePreset(presetId) {
   if (!THEME_ID_PATTERN.test(String(presetId || ""))) return false;
   if (builtinThemesLoaded && !Object.hasOwn(appearanceThemes, presetId)) return false;
   if (!appearance.palettes[presetId]) appearance.palettes[presetId] = resolveThemePalette(presetId);
-  if (
-    builtinThemesLoaded &&
-    lastHydratedBuiltinPalettes &&
-    !lastHydratedBuiltinPalettes[presetId] &&
-    Object.hasOwn(appearanceThemes, presetId)
-  ) {
+  if (builtinThemesLoaded && lastHydratedBuiltinPalettes && !lastHydratedBuiltinPalettes[presetId] && Object.hasOwn(appearanceThemes, presetId)) {
     lastHydratedBuiltinPalettes[presetId] = cloneThemeColors(appearanceThemes[presetId].colors);
   }
   appearance.themePreset = presetId;
@@ -320,9 +315,7 @@ export function reconcileAppearanceWithThemes() {
   } else if (appearancePalettesHydrated && isPlainRecord(appearance.palettes)) {
     // 仅抽取与上一版内置主题基准不同的真实用户自定义差量，叠加到新版内置默认色板上，
     // 确保后台 SWR 拉取到新版内置主题时未自定义字段自动生效，且用户已修改配色完整保留。
-    const customDelta = lastHydratedBuiltinPalettes
-      ? diffPaletteOverrides(appearance.palettes, lastHydratedBuiltinPalettes)
-      : appearance.palettes;
+    const customDelta = lastHydratedBuiltinPalettes ? diffPaletteOverrides(appearance.palettes, lastHydratedBuiltinPalettes) : appearance.palettes;
     applyPaletteOverrides(palettes, customDelta, { allowUnregistered: false });
   }
   const desiredPreset = pendingThemeHydration?.savedPreset || appearance.themePreset;
@@ -365,9 +358,7 @@ export const automaticThemeLightLuxMin = 5,
   automaticThemeLightLuxMax = 40,
   automaticThemeLightLuxDefault = 10;
 function normalizeAutomaticThemeLightLux(value) {
-  return Number.isInteger(value)
-    ? Math.min(automaticThemeLightLuxMax, Math.max(automaticThemeLightLuxMin, value))
-    : automaticThemeLightLuxDefault;
+  return Number.isInteger(value) ? Math.min(automaticThemeLightLuxMax, Math.max(automaticThemeLightLuxMin, value)) : automaticThemeLightLuxDefault;
 }
 export function systemAppearanceTheme() {
   // 用户要求 PC 端与独立 Harness 网页的自动主题根据系统颜色判断；仅 Android App 使用本地时间与光线阈值。
@@ -754,11 +745,7 @@ export function clearThemeDiagnosticTimers() {
   for (const timer of themeDiagnosticTimers) clearTimeout(timer);
   themeDiagnosticTimers.clear();
 }
-export function beginThemeDiagnosticTransition(
-  targetTheme,
-  reason,
-  { previousTheme = appearance.theme, previousMode = appearance.themeMode } = {},
-) {
+export function beginThemeDiagnosticTransition(targetTheme, reason, { previousTheme = appearance.theme, previousMode = appearance.themeMode } = {}) {
   if (!isAndroidContainer()) return null;
   clearThemeDiagnosticTimers();
   const transition = {
@@ -875,11 +862,7 @@ export function appearanceTextColors(theme, { background, foreground, contrast: 
   // 保持各层表面与背景图自然透出，但均按真实页面表面集合兜底 ≥ 4.5:1 对比度；
   // 当 --muted 为满足 4.5:1 上调时，--text-secondary 保持 >= mutedAlpha 且尽量维持 +0.09 alpha 阶差。
   const checkSurfaces =
-    Array.isArray(surfaces) && surfaces.length
-      ? surfaces
-      : typeof background === "string" && /^#[0-9a-f]{6}$/i.test(background)
-        ? [background]
-        : [];
+    Array.isArray(surfaces) && surfaces.length ? surfaces : typeof background === "string" && /^#[0-9a-f]{6}$/i.test(background) ? [background] : [];
   const checkSecondarySurfaces = Array.isArray(secondarySurfaces) && secondarySurfaces.length ? secondarySurfaces : checkSurfaces;
   const baseMuted = dark ? 0.42 + 0.13 * contrast : 0.45 + 0.1 * contrast;
   const baseSecondary = 0.65 + 0.1 * contrast;
@@ -1168,11 +1151,7 @@ export function appearanceThemeColors(theme, palette, options = {}) {
   const dark = theme === "dark",
     contrast = appearanceContrast(theme, setting);
   const surfaces = appearanceSurfaceColors(theme, palette);
-  const configuredContrast = Number.isInteger(setting)
-    ? Math.min(appearanceContrastMax, Math.max(appearanceContrastMin, setting))
-    : dark
-      ? 60
-      : 45;
+  const configuredContrast = Number.isInteger(setting) ? Math.min(appearanceContrastMax, Math.max(appearanceContrastMin, setting)) : dark ? 60 : 45;
   // 用户要求整体参考 Codex：对比度同时驱动侧栏、边框、辅助文字、控件及强调底色。
   // 45/60 为浅/深默认值；侧栏是原生 surfaceUnder，代码区是 editorBackground，不能继续共用固定 3.5%/5% 混色。
   // 用户要求背景图片在会话栏、主导航、设置页与功能页同样生效：--side-tint 使用与 --side 同源的透明色罩，

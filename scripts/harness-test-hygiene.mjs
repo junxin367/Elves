@@ -30,9 +30,7 @@ function requireTypeScript(explicitPackageJson = "") {
     ts = loadTypeScript(import.meta.url);
   }
   if (!ts) {
-    throw new Error(
-      `未找到 TypeScript（解析路径：${cacheKey}），无法执行前端测试卫生 CSS 直接读取 AST 检查（请先在 apps/elves-management 执行 npm ci）。`,
-    );
+    throw new Error(`未找到 TypeScript（解析路径：${cacheKey}），无法执行前端测试卫生 CSS 直接读取 AST 检查（请先在 apps/elves-management 执行 npm ci）。`);
   }
   tsModuleCache.set(cacheKey, ts);
   return ts;
@@ -91,30 +89,7 @@ const REGEX_PREV_KEYWORDS = new Set([
 ]);
 // 双字符 ++ / -- 刻意不纳入此集合，避免 count++ / 2 被误判为正则字面量起点；
 // "control)" 代表 if/while/for/with 条件括号闭合，其后紧跟 `/` 属于新语句正则字面量。
-const REGEX_PREV_PUNCT = new Set([
-  "(",
-  "[",
-  "{",
-  ",",
-  ";",
-  ":",
-  "=",
-  "!",
-  "&",
-  "|",
-  "?",
-  "+",
-  "-",
-  "*",
-  "%",
-  "^",
-  "~",
-  "<",
-  ">",
-  "\n",
-  "...",
-  "control)",
-]);
+const REGEX_PREV_PUNCT = new Set(["(", "[", "{", ",", ";", ":", "=", "!", "&", "|", "?", "+", "-", "*", "%", "^", "~", "<", ">", "\n", "...", "control)"]);
 
 // 前瞻检查从 slashIdx 开始在本行是否存在合法正则字面量闭合 `/`（排除跨行除法撞上行尾 // 或 /* 注释）
 function hasValidRegexEndOnLine(src, slashIdx) {
@@ -902,8 +877,11 @@ export function countTestHygieneDebt(source, options = {}) {
     vmContextCalls = (stripped.match(VM_CONTEXT_CALL_RE) || []).length;
   }
 
-  const { directStyleCssReads, directSharedUiFixtureReads, importsNodeAssert, importsSafeAssertGuard, directBrowserLaunchCount } =
-    scanDirectStyleCssReadsAst(ts, raw, filePath);
+  const { directStyleCssReads, directSharedUiFixtureReads, importsNodeAssert, importsSafeAssertGuard, directBrowserLaunchCount } = scanDirectStyleCssReadsAst(
+    ts,
+    raw,
+    filePath,
+  );
   return {
     harnessSourceImports,
     vmContextCalls,
@@ -1003,9 +981,7 @@ export function checkTestHygieneEntries(
     if (directStyleCssReadCount > 0) {
       const sharedUiAllowed = Object.prototype.hasOwnProperty.call(sharedUiFixtureCeilings, relPath) ? sharedUiFixtureCeilings[relPath] : 0;
       const effectiveDirectCount =
-        sharedUiAllowed > 0
-          ? directNonSharedStyleCssReadCount + Math.max(0, directSharedUiFixtureReadCount - sharedUiAllowed)
-          : directStyleCssReadCount;
+        sharedUiAllowed > 0 ? directNonSharedStyleCssReadCount + Math.max(0, directSharedUiFixtureReadCount - sharedUiAllowed) : directStyleCssReadCount;
       if (effectiveDirectCount > 0) {
         const ceiling = Object.prototype.hasOwnProperty.call(cssReadCeilings, relPath) ? cssReadCeilings[relPath] : 0;
         if (ceiling === 0) {

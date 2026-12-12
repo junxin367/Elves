@@ -37,15 +37,7 @@ function openNotificationThread(threadId) {
   void selectThread(threadId).catch(error => notice(`无法打开通知关联的会话：${error.message}`, true));
 }
 export function drainPendingNotificationOpen() {
-  if (
-    !pendingNotificationOpen ||
-    !session ||
-    initialAuthenticationRequired ||
-    getPageLeaving() ||
-    !getMainPaneRef("prompt") ||
-    !$("#messages")
-  )
-    return;
+  if (!pendingNotificationOpen || !session || initialAuthenticationRequired || getPageLeaving() || !getMainPaneRef("prompt") || !$("#messages")) return;
   const threadId = pendingNotificationOpen;
   pendingNotificationOpen = null;
   openNotificationThread(threadId);

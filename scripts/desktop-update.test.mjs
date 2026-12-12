@@ -194,10 +194,7 @@ test("自动更新显隐策略、进度文案与圆环偏移纯函数准确", ()
   assert.equal(formatDesktopUpdateVersionLabel("0.1.3", 2), "v0.1.3 (build 2)");
   assert.match(formatDesktopUpdateTooltip(patchSnap), /发现补丁更新 v0\.1\.3 \(build 2\)/);
   assert.match(formatDesktopUpdateTooltip({ ...patchSnap, status: "ready" }), /v0\.1\.3 \(build 2\) 补丁安装包已下载/);
-  assert.match(
-    formatDesktopUpdateTooltip({ status: "idle", currentVersion: "0.1.3", currentBuild: 2 }),
-    /Elves v0\.1\.3 \(build 2\)（已是最新）/,
-  );
+  assert.match(formatDesktopUpdateTooltip({ status: "idle", currentVersion: "0.1.3", currentBuild: 2 }), /Elves v0\.1\.3 \(build 2\)（已是最新）/);
   // 跨更高版本（即使 build > 1）仍显示版本号角标
   assert.equal(formatDesktopUpdateBadge({ currentVersion: "0.1.2", currentBuild: 1, latestVersion: "0.1.3", latestBuild: 2 }), "0.1.3");
 });

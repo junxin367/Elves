@@ -1,19 +1,10 @@
 import * as motionModule from "../ui/motion.js";
-import {
-  applyConversationGpuShift,
-  classifyPushTransition,
-  clearConversationGpuShift,
-  createRafCoalescer,
-} from "../ui/panel-push-motion.js";
+import { applyConversationGpuShift, classifyPushTransition, clearConversationGpuShift, createRafCoalescer } from "../ui/panel-push-motion.js";
 
 const MOTION_ENTER_MS = Number.isFinite(Number(motionModule?.MOTION_ENTER_MS)) ? Number(motionModule.MOTION_ENTER_MS) : 220;
 const MOTION_EXIT_MS = Number.isFinite(Number(motionModule?.MOTION_EXIT_MS)) ? Number(motionModule.MOTION_EXIT_MS) : 165;
-const MOTION_ENTER_FALLBACK_MS = Number.isFinite(Number(motionModule?.MOTION_ENTER_FALLBACK_MS))
-  ? Number(motionModule.MOTION_ENTER_FALLBACK_MS)
-  : 280;
-const MOTION_EXIT_FALLBACK_MS = Number.isFinite(Number(motionModule?.MOTION_EXIT_FALLBACK_MS))
-  ? Number(motionModule.MOTION_EXIT_FALLBACK_MS)
-  : 205;
+const MOTION_ENTER_FALLBACK_MS = Number.isFinite(Number(motionModule?.MOTION_ENTER_FALLBACK_MS)) ? Number(motionModule.MOTION_ENTER_FALLBACK_MS) : 280;
+const MOTION_EXIT_FALLBACK_MS = Number.isFinite(Number(motionModule?.MOTION_EXIT_FALLBACK_MS)) ? Number(motionModule.MOTION_EXIT_FALLBACK_MS) : 205;
 
 // PC 右侧标签面板布局与推栏动效控制器：
 // 管理显式动效状态机（motionPhase: "idle-closed" | "entering" | "idle-open" | "closing"）、
@@ -198,12 +189,7 @@ export function createReaderLayout({
       sidebarEl.style?.display === "none" ||
       sidebarEl.style?.getPropertyValue?.("display") === "none" ||
       sidebarComputedDisplay === "none";
-    if (
-      isSessionWindow ||
-      sidebarHidden ||
-      workspace.classList.contains("sidebar-collapsed") ||
-      workspace.classList.contains("related-session-view")
-    ) {
+    if (isSessionWindow || sidebarHidden || workspace.classList.contains("sidebar-collapsed") || workspace.classList.contains("related-session-view")) {
       return { open: false, width: 0, trackWidth: 280 };
     }
     const trackWidth = readCssPx(workspace, "--sidebar-layout-width", 280);
@@ -351,8 +337,7 @@ export function createReaderLayout({
       const sameContext = displayedContext === currentContext;
       const wasVisible = !dock.hidden && (workspace.classList.contains("workspace-reader-open") || motionPhase === "entering");
       const wasShowingAny = !dock.hidden;
-      const shouldAnimateEnter =
-        animate && visible && !wasVisible && desktop() && canAnimateReader() && (sameContext || displayedContext === null);
+      const shouldAnimateEnter = animate && visible && !wasVisible && desktop() && canAnimateReader() && (sameContext || displayedContext === null);
       const shouldAnimateExit = animate && !visible && wasVisible && sameContext && desktop() && canAnimateReader();
       const crossContextToggle = !sameContext && displayedContext !== null && visible !== wasVisible;
 

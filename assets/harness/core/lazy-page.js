@@ -59,13 +59,7 @@ async function ensureDepsReachable(preloadDeps) {
       } catch {
         return { path, ok: false, reason: "网络未连接或请求被拦截" };
       }
-      if (
-        !response?.ok ||
-        response.redirected ||
-        response.type === "opaque" ||
-        response.type === "opaqueredirect" ||
-        !isSameOriginUrl(response.url)
-      ) {
+      if (!response?.ok || response.redirected || response.type === "opaque" || response.type === "opaqueredirect" || !isSameOriginUrl(response.url)) {
         return { path, ok: false, reason: `HTTP ${response?.status || "redirect"}` };
       }
       const contentType = String(response.headers?.get?.("content-type") || "").trim();
@@ -120,13 +114,7 @@ export function loadDeferredModule(cacheKey, loadModule, { preloadDeps = [] } = 
   return request;
 }
 
-export function mountLazyPage(
-  container,
-  cacheKey,
-  loadModule,
-  mountLoaded,
-  { loadingText = "正在加载…", onBack = null, preloadDeps = [] } = {},
-) {
+export function mountLazyPage(container, cacheKey, loadModule, mountLoaded, { loadingText = "正在加载…", onBack = null, preloadDeps = [] } = {}) {
   const cached = moduleCache.get(cacheKey);
   if (cached) {
     return mountLoaded(cached, container);

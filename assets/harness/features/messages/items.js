@@ -23,11 +23,7 @@ import { renderToolOutput } from "./tool-output.js";
 import { textContent, userDisplayContent, userMessageSkillOptions } from "./user-content.js";
 
 export function renderItem(item, previous, inActivity = false, running = false, itemKey = "", ctx = null) {
-  const currentThreadId = ctx
-    ? ctx.threadId
-    : typeof readMainSessionState().selectedId !== "undefined"
-      ? readMainSessionState().selectedId
-      : null;
+  const currentThreadId = ctx ? ctx.threadId : typeof readMainSessionState().selectedId !== "undefined" ? readMainSessionState().selectedId : null;
   const streamKey = ctx?.streamKeyPrefix ? `${ctx.streamKeyPrefix}${itemKey}` : itemKey;
   const mdBase = ctx?.markdownOptions || null;
   if (item.type === "userMessage") {
@@ -58,10 +54,7 @@ export function renderItem(item, previous, inActivity = false, running = false, 
     // 用户拍板 OPT-011（第 2 项）：工作区原位整文件/目录引用归入紧凑静态引用条展示，
     // 复用 quotes/model.js 单一去重真源（优先命中后端 resolvedPath，兼容 Git 子目录、软链接与 WSL UNC，绝不误删上传附件）。
     const activeThreadCwd = String(
-      ctx?.pane?.state?.thread?.cwd ??
-        ctx?.pane?.thread?.cwd ??
-        (!ctx?.pane || ctx?.mode === "main" ? readMainSessionState()?.thread?.cwd : "") ??
-        "",
+      ctx?.pane?.state?.thread?.cwd ?? ctx?.pane?.thread?.cwd ?? (!ctx?.pane || ctx?.mode === "main" ? readMainSessionState()?.thread?.cwd : "") ?? "",
     ).trim();
     // 用户要求已发送用户消息采用「图片 → 文件 → 引用 → 会话」四层结构：
     // 图片/视频缩略图（.user-attachments）与文件/文件夹胶囊（.user-file-attachments）分属独立层，
@@ -189,16 +182,11 @@ export function renderItem(item, previous, inActivity = false, running = false, 
   }
   if (transcriptEventTypes.has(item.type)) return renderTranscriptEvent(item, previous, ctx);
   const reconnect =
-    item.type === "error" && typeof item.message === "string"
-      ? item.message.trim().match(/^Reconnecting(?:\.{3}|…)?\s+(\d+)\s*\/\s*(\d+)$/i)
-      : null;
+    item.type === "error" && typeof item.message === "string" ? item.message.trim().match(/^Reconnecting(?:\.{3}|…)?\s+(\d+)\s*\/\s*(\d+)$/i) : null;
   if (reconnect) {
     const description = typeof item.additionalDetails === "string" ? item.additionalDetails.trim() : "";
     if (!description) {
-      const row =
-        previous?.tagName === "DIV" && previous.classList.contains("reconnecting-status")
-          ? previous
-          : element("div", "reconnecting-status muted");
+      const row = previous?.tagName === "DIV" && previous.classList.contains("reconnecting-status") ? previous : element("div", "reconnecting-status muted");
       if (item.id && row.dataset) row.dataset.itemId = String(item.id);
       row.className = "reconnecting-status muted is-plain";
       row.textContent = `正在重新连接 ${reconnect[1]}/${reconnect[2]}`;
@@ -210,12 +198,7 @@ export function renderItem(item, previous, inActivity = false, running = false, 
     const summaryText = `正在重新连接 ${reconnect[1]}/${reconnect[2]}`;
     const existingSummary = node.querySelector?.(":scope > summary") || null;
     const existingDetail = node.querySelector?.(":scope > .reconnecting-error") || null;
-    if (
-      existingSummary &&
-      existingDetail &&
-      existingSummary.dataset.reconnectLabel === summaryText &&
-      existingDetail.dataset.reconnectDetail === description
-    ) {
+    if (existingSummary && existingDetail && existingSummary.dataset.reconnectLabel === summaryText && existingDetail.dataset.reconnectDetail === description) {
       return node;
     }
     if (existingSummary && existingDetail) {
@@ -276,8 +259,7 @@ export function renderItem(item, previous, inActivity = false, running = false, 
     // 用户确认流光采用方案 C 恒速无缝流体波：原地复用通用工具项 summary 与 .tool-description 节点，
     // 防止流式增量更新触发 replaceChildren 重建 span 打断 CSS 动画周期导致抽搐。
     let view = details.genericToolView;
-    const summaryAttached =
-      !!view && (details.firstChild === view.summary || (Array.isArray(details.children) && details.children[0] === view.summary));
+    const summaryAttached = !!view && (details.firstChild === view.summary || (Array.isArray(details.children) && details.children[0] === view.summary));
     if (!summaryAttached) {
       const summary = element("summary");
       const visual = icon(iconName);
@@ -361,24 +343,8 @@ export function renderItem(item, previous, inActivity = false, running = false, 
       !active && !failed && !interrupted && !unknown && ["commandExecution", "fileChange"].includes(item.type)
         ? icon(item.type === "commandExecution" ? "terminal" : "fileChange")
         : (() => {
-            const stateIcon = active
-              ? "sessionActive"
-              : failed
-                ? "toolFailed"
-                : interrupted
-                  ? "toolInterrupted"
-                  : unknown
-                    ? "toolUnknown"
-                    : "toolDone";
-            const stateKind = active
-              ? "is-active"
-              : failed
-                ? "is-failed"
-                : interrupted
-                  ? "is-interrupted"
-                  : unknown
-                    ? "is-unknown"
-                    : "is-done";
+            const stateIcon = active ? "sessionActive" : failed ? "toolFailed" : interrupted ? "toolInterrupted" : unknown ? "toolUnknown" : "toolDone";
+            const stateKind = active ? "is-active" : failed ? "is-failed" : interrupted ? "is-interrupted" : unknown ? "is-unknown" : "is-done";
             const node = icon(stateIcon);
             node.classList.add("tool-state", stateKind);
             return node;

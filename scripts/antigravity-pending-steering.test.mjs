@@ -589,11 +589,7 @@ test("真实无头 Chromium DOM 验收：双层引导 1:1 对齐 Antigravity App
       `底部待生效引导下方仍应保留独立的 pending-thinking 节点：${JSON.stringify(phase1d.children)}`,
     );
     const thinkingLabels1d = phase1d.workingLabels.filter(item => item.text === "正在思考");
-    assert.equal(
-      thinkingLabels1d.length,
-      1,
-      `带 historyLoad 的空占位内部不得渲染第二个“正在思考”：${JSON.stringify(phase1d.workingLabels)}`,
-    );
+    assert.equal(thinkingLabels1d.length, 1, `带 historyLoad 的空占位内部不得渲染第二个“正在思考”：${JSON.stringify(phase1d.workingLabels)}`);
     assert.ok(thinkingLabels1d[0].top >= phase1d.steerStyle.bottom - 4, "唯一“正在思考”应位于底部待生效气泡下方");
 
     // 阶段 2：慢步骤在 45s 后开始流式吐出正文 -> 必须长在引导气泡上方
@@ -615,10 +611,7 @@ test("真实无头 Chromium DOM 验收：双层引导 1:1 对齐 Antigravity App
     const steer2 = phase2.children.find(c => c.key === "turn-1:turn-1-steer-q1");
     const tailThink2 = phase2.children.find(c => c.activityKey === "turn-1:pending-thinking");
     assert.ok(oldReply2 && steer2 && tailThink2);
-    assert.ok(
-      oldReply2.bottom <= steer2.top + 2,
-      `旧慢步骤回复必须在引导气泡上方：reply.bottom=${oldReply2.bottom}, steer.top=${steer2.top}`,
-    );
+    assert.ok(oldReply2.bottom <= steer2.top + 2, `旧慢步骤回复必须在引导气泡上方：reply.bottom=${oldReply2.bottom}, steer.top=${steer2.top}`);
     assert.ok(tailThink2.top >= steer2.bottom - 2, "待生效引导气泡下方仍保持“正在思考”承接");
 
     // 阶段 3：慢步骤结束、后台转录晋升引导气泡（移除 pendingSteering）-> 原地零跳动转正
@@ -661,10 +654,7 @@ test("真实无头 Chromium DOM 验收：双层引导 1:1 对齐 Antigravity App
     })()`);
     const steer4 = phase4.children.find(c => c.key === "turn-1:turn-1-steer-q1");
     const newReply4 = phase4.children.find(c => c.key === "turn-1:m2");
-    assert.ok(
-      newReply4.top >= steer4.bottom - 2,
-      `新回复必须出现在已转正引导气泡下方：steer.bottom=${steer4.bottom}, reply.top=${newReply4.top}`,
-    );
+    assert.ok(newReply4.top >= steer4.bottom - 2, `新回复必须出现在已转正引导气泡下方：steer.bottom=${steer4.bottom}, reply.top=${newReply4.top}`);
     assert.equal(cdp.exceptions.length, 0, `真实浏览器验收不得产生未捕获异常：${cdp.exceptions.join(" | ")}`);
   } finally {
     await browser.close();

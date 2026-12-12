@@ -11,10 +11,8 @@ const branchNode = (tag, className = "", text = "") => {
 export function workspaceBranchLabel(git) {
   if (!git || typeof git !== "object") return "";
   if (git.unavailable === true) return "分支不可用";
-  if (typeof git.branch === "string" && git.branch.length > 0 && git.branch.length <= 16384 && !/[\u0000-\u001f\u007f]/u.test(git.branch))
-    return git.branch;
-  if (typeof git.detachedHead === "string" && /^(?:[a-f\d]{40}|[a-f\d]{64})$/iu.test(git.detachedHead))
-    return `分离 HEAD · ${git.detachedHead.slice(0, 8)}`;
+  if (typeof git.branch === "string" && git.branch.length > 0 && git.branch.length <= 16384 && !/[\u0000-\u001f\u007f]/u.test(git.branch)) return git.branch;
+  if (typeof git.detachedHead === "string" && /^(?:[a-f\d]{40}|[a-f\d]{64})$/iu.test(git.detachedHead)) return `分离 HEAD · ${git.detachedHead.slice(0, 8)}`;
   return git.branch === null && git.detachedHead === null ? "无 Git 分支" : "分支不可用";
 }
 

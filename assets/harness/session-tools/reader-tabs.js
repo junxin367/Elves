@@ -15,8 +15,7 @@ export function tabKey(item) {
   if (item.kind === "task") return JSON.stringify(["task", item.taskId]);
   if (item.kind === "side" || item.kind === "subagent") return JSON.stringify([item.kind, item.threadId]);
   if (item.kind === "side-creation") return JSON.stringify(["side-creation", item.requestId]);
-  if (item.kind === "file")
-    return JSON.stringify(["file", item.sourceThreadId || "", item.sourceProjectId || "", item.path.replaceAll("\\", "/")]);
+  if (item.kind === "file") return JSON.stringify(["file", item.sourceThreadId || "", item.sourceProjectId || "", item.path.replaceAll("\\", "/")]);
   if (item.kind === "change") return JSON.stringify(["change", item.sourceProjectId || "", detailKey(item.file)]);
   if ((item.kind === "files" || item.kind === "changes") && item.sourceProjectId) {
     return JSON.stringify([item.kind, item.sourceProjectId]);
@@ -48,8 +47,7 @@ export function mountWorkspaceSideCreation(workspace) {
       const customMessage = typeof detail?.message === "string" ? detail.message.trim() : "";
       message.textContent = unknown ? customMessage || "正在确认创建结果，可继续使用主会话。" : "正在创建侧边会话…";
       spinner.hidden = unknown;
-      clearAction =
-        unknown && detail?.terminalUnknown === true && typeof detail?.onConfirmClear === "function" ? detail.onConfirmClear : null;
+      clearAction = unknown && detail?.terminalUnknown === true && typeof detail?.onConfirmClear === "function" ? detail.onConfirmClear : null;
       clearBtn.hidden = !clearAction;
     },
     dispose() {
@@ -105,10 +103,7 @@ export function createReaderTabs({
   // 仅关闭归属正在移除的标签（tab 或其 view 子树）的弹层与待展开探测，避免后台标签关闭越权打断当前激活标签的菜单操作。
   function closeRecordsPopup(records) {
     const ownsTrigger = trigger =>
-      !!trigger &&
-      records.some(
-        record => record.tab === trigger || record.tab?.contains?.(trigger) === true || record.view?.contains?.(trigger) === true,
-      );
+      !!trigger && records.some(record => record.tab === trigger || record.tab?.contains?.(trigger) === true || record.view?.contains?.(trigger) === true);
     const pendingTrigger = typeof pendingPopup !== "undefined" ? pendingPopup?.trigger : null;
     const pendingOwned = ownsTrigger(pendingTrigger);
     if (pendingOwned) cancelPendingPopup();
@@ -387,11 +382,7 @@ export function createReaderTabs({
     views.append(view);
     let record = null;
     const retainsTab = () =>
-      !isDisposed() &&
-      !!record &&
-      tabs.get(key) === record &&
-      contexts.get(context.key) === context &&
-      getAuthorizationKey() === authorizationIdentity();
+      !isDisposed() && !!record && tabs.get(key) === record && contexts.get(context.key) === context && getAuthorizationKey() === authorizationIdentity();
     const ownsTab = () => retainsTab() && getCurrentContext() === context && context.key === identity();
     // 用户要求 PC 中键点击关闭标签；按下时阻止浏览器自动滚屏，松开后复用正常关闭，不关闭服务端会话。
     tab.addEventListener("mousedown", event => {
@@ -540,17 +531,14 @@ export function createReaderTabs({
                     displayStatus: presentation,
                     running: threadRunning,
                     hasUnreadTurn: threadUnread,
-                    ...(scheduledRevision >= 0
-                      ? { scheduledMessageSummary: scheduledSummary, scheduledMessageRevision: scheduledRevision }
-                      : {}),
+                    ...(scheduledRevision >= 0 ? { scheduledMessageSummary: scheduledSummary, scheduledMessageRevision: scheduledRevision } : {}),
                   });
               },
               onOpenFile: (path, line, targetOptions = null) => {
                 // 用户要求侧边正文文件打开在外层同级标签，保留原侧边面板、输入草稿和阅读位置；
                 // 侧边输入区点击跨项目 `@file` 芯片时优先按来源 projectId 打开，否则沿用侧边线程上下文。
                 if (ownsTab() && desktop() && context.active === key) {
-                  const crossProjectId =
-                    typeof targetOptions?.projectId === "string" && targetOptions.projectId.trim() ? targetOptions.projectId.trim() : "";
+                  const crossProjectId = typeof targetOptions?.projectId === "string" && targetOptions.projectId.trim() ? targetOptions.projectId.trim() : "";
                   openTab(
                     crossProjectId
                       ? { kind: "file", path, line, sourceProjectId: crossProjectId }
@@ -744,18 +732,12 @@ export function createReaderTabs({
     const activeRecord = currentContext?.tabs.get(currentContext.active);
     // 优先经由宿主注入的单一 overlay-coordinator 仲裁当前面板及全局浮层（tooltip 10 -> popup 20 -> datetime 30 -> model 40 -> skill 45），
     // 不再保留平行的 renderer Esc 分支，同时遵守 root 模块不直接依赖 core/ 的分层边界。
-    if (
-      typeof options.handleOverlayEscape === "function" &&
-      options.handleOverlayEscape(event, { preferredOwnerPaneId: activeRecord?.renderer?.id || null })
-    ) {
+    if (typeof options.handleOverlayEscape === "function" && options.handleOverlayEscape(event, { preferredOwnerPaneId: activeRecord?.renderer?.id || null })) {
       event.stopPropagation();
       return;
     }
     // 存在日期时间选择器或全局用量提示等外层浮层时，放行冒泡交由 global-input.js 先关闭浮层，不提前收起标签栏。
-    if (
-      (typeof activeDateTimePicker !== "undefined" && activeDateTimePicker) ||
-      document.querySelector?.(".context-usage-tooltip, .claude-usage-tooltip")
-    )
+    if ((typeof activeDateTimePicker !== "undefined" && activeDateTimePicker) || document.querySelector?.(".context-usage-tooltip, .claude-usage-tooltip"))
       return;
     // 用户取消会话标签的 Esc 收起；标签栏聚焦时也保持原页面，并阻止冒泡误操作主会话。
     if (["side", "subagent"].includes(activeRecord?.item.kind)) {

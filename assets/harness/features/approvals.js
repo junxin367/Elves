@@ -365,9 +365,7 @@ function renderApprovalCards(root, activeThread, target = null) {
         updateBlockingApprovalControls(
           previous,
           approvalReplyKey(requestThreadId, request),
-          custom
-            ? { onReload: target.onReload, threadId: requestThreadId, thread: activeThread }
-            : { threadId: requestThreadId, thread: activeThread },
+          custom ? { onReload: target.onReload, threadId: requestThreadId, thread: activeThread } : { threadId: requestThreadId, thread: activeThread },
         );
       previous.setAttribute("aria-label", `第 ${index + 1} 项待处理请求，共 ${requests.length} 项`);
       cards.push(previous);
@@ -431,14 +429,10 @@ function renderApprovalCards(root, activeThread, target = null) {
     } else {
       card.append(element("strong", "", "等待你的授权"));
       const description = request.params?.command || request.params?.reason || request.params?.message || request.method;
-      card.append(
-        element("pre", "approval-description", typeof description === "string" ? description : JSON.stringify(description, null, 2)),
-      );
+      card.append(element("pre", "approval-description", typeof description === "string" ? description : JSON.stringify(description, null, 2)));
     }
     if (readOnly || !approvalsAllowed(activeThread || requestThreadId)) {
-      card.append(
-        element("small", "muted", questionCard ? "此设备没有问答回复权限，请使用有权限的远程设备处理。" : "此设备没有远程审批权限。"),
-      );
+      card.append(element("small", "muted", questionCard ? "此设备没有问答回复权限，请使用有权限的远程设备处理。" : "此设备没有远程审批权限。"));
       cards.push(card);
       continue;
     }
@@ -522,19 +516,10 @@ function renderApprovalCards(root, activeThread, target = null) {
             onClick: async () => {
               const deviceId = session?.device.id;
               if (
-                !(await confirmAction(
-                  "关闭终端回退菜单",
-                  "将取消原版终端里打开的回退菜单，不会回退任何内容。如果终端那边有人正在操作，会被打断。",
-                  "关闭菜单",
-                ))
+                !(await confirmAction("关闭终端回退菜单", "将取消原版终端里打开的回退菜单，不会回退任何内容。如果终端那边有人正在操作，会被打断。", "关闭菜单"))
               )
                 return;
-              if (
-                !card.isConnected ||
-                session?.device.id !== deviceId ||
-                threadReadOnly(requestThreadId) ||
-                !approvalsAllowed(activeThread || requestThreadId)
-              )
+              if (!card.isConnected || session?.device.id !== deviceId || threadReadOnly(requestThreadId) || !approvalsAllowed(activeThread || requestThreadId))
                 return;
               void reply("approve", { decision: "decline" });
             },
@@ -557,9 +542,7 @@ function renderApprovalCards(root, activeThread, target = null) {
       const pickSingleNative = decision => {
         if (decision === "accept") {
           return (
-            nativeOptions.find(opt => opt.kind === "allow_once") ||
-            nativeOptions.find(opt => opt.decision === "accept" && opt.kind !== "allow_always") ||
-            null
+            nativeOptions.find(opt => opt.kind === "allow_once") || nativeOptions.find(opt => opt.decision === "accept" && opt.kind !== "allow_always") || null
           );
         }
         if (decision === "decline") {
@@ -577,8 +560,7 @@ function renderApprovalCards(root, activeThread, target = null) {
         const chars = Array.from(text);
         return chars.length > max ? `${chars.slice(0, max - 1).join("")}…` : text;
       };
-      const isGenericAlwaysAllowName = name =>
-        /^(?:always\s+allow|allow\s+always|allow\s+for\s+(?:this\s+)?session|本会话允许)$/i.test(name);
+      const isGenericAlwaysAllowName = name => /^(?:always\s+allow|allow\s+always|allow\s+for\s+(?:this\s+)?session|本会话允许)$/i.test(name);
       const appendDecisionButton = ({ label, decision, optionId = "", nativeName = "", confirmDetail = "" }) => {
         const cleanName = typeof nativeName === "string" ? nativeName.trim() : "";
         const btn = createButton({
@@ -594,12 +576,7 @@ function renderApprovalCards(root, activeThread, target = null) {
                 : "允许此会话后续同类操作，不再逐次询问。请确认已了解该操作范围。";
               if (!(await confirmAction("本会话允许", promptText, "允许本会话"))) return;
             }
-            if (
-              !card.isConnected ||
-              session?.device.id !== deviceId ||
-              threadReadOnly(requestThreadId) ||
-              !approvalsAllowed(activeThread || requestThreadId)
-            )
+            if (!card.isConnected || session?.device.id !== deviceId || threadReadOnly(requestThreadId) || !approvalsAllowed(activeThread || requestThreadId))
               return;
             void reply("approve", optionId ? { decision, optionId } : { decision });
           },
@@ -663,8 +640,7 @@ function renderApprovalCards(root, activeThread, target = null) {
           }),
         );
         const optionList = Array.isArray(question.options) ? question.options : [];
-        const disallowOther =
-          question.optionsOnly === true || (optionList.length > 0 && (question.isOther === false || question.allowOther === false));
+        const disallowOther = question.optionsOnly === true || (optionList.length > 0 && (question.isOther === false || question.allowOther === false));
         const optionValues = optionList.map(option => (question.optionsOnly ? (option.value ?? option.label) : option.label));
         const structuredKey = `${question.id}\0structured`;
         const rawDraft = String(draft.get(question.id) ?? "");
@@ -729,10 +705,7 @@ function renderApprovalCards(root, activeThread, target = null) {
             onClick: () => {
               if (question.multiSelect) {
                 selected.has(optionValue) ? selected.delete(optionValue) : selected.add(optionValue);
-              } else if (
-                selected.has(optionValue) &&
-                !(typeof custom !== "undefined" && custom ? activeThread?.backend === "claude" : isClaude())
-              ) {
+              } else if (selected.has(optionValue) && !(typeof custom !== "undefined" && custom ? activeThread?.backend === "claude" : isClaude())) {
                 // AGY 选项提问与 Codex 同步问答允许再次点击已选项取消选择，避免误选后只能去输入栏删改。
                 selected.clear();
               } else {
@@ -751,9 +724,7 @@ function renderApprovalCards(root, activeThread, target = null) {
         if (optionList.length) field.append(choices);
         if (disallowOther) {
           // 协议明确禁止自由输入（AGY optionsOnly 或 Codex isOther/allowOther===false）时透明告知边界。
-          field.append(
-            element("p", "question-limit-hint muted", question.optionsOnly ? "仅支持选择 Antigravity 提供的选项" : "请从上方选项中选择"),
-          );
+          field.append(element("p", "question-limit-hint muted", question.optionsOnly ? "仅支持选择 Antigravity 提供的选项" : "请从上方选项中选择"));
         } else if (question.isSecret) {
           const secret = createSecretQuestionControl({
             ariaLabel: title,
@@ -774,11 +745,7 @@ function renderApprovalCards(root, activeThread, target = null) {
             rows: 1,
             ariaLabel: `${title}${optionList.length ? "：其他回答" : ""}`,
             value: freeText,
-            placeholder: optionList.length
-              ? question.multiSelect
-                ? "或补充其他说明…（可与上方多选同时提交）"
-                : "或输入其他回答…"
-              : "输入你的回答…",
+            placeholder: optionList.length ? (question.multiSelect ? "或补充其他说明…（可与上方多选同时提交）" : "或输入其他回答…") : "输入你的回答…",
             className: "async-question-input question-other-input",
           });
           input.oninput = () => {
@@ -814,9 +781,7 @@ function renderApprovalCards(root, activeThread, target = null) {
           onClick: () => {
             const targetIsClaude = typeof custom !== "undefined" && custom ? activeThread?.backend === "claude" : isClaude();
             const values = fields.map(([id, getAnswer, question]) => [id, getAnswer(), question]);
-            const missingIndex = values.findIndex(
-              ([, answer, question]) => (targetIsClaude || question.optionsOnly) && !String(answer || "").trim(),
-            );
+            const missingIndex = values.findIndex(([, answer, question]) => (targetIsClaude || question.optionsOnly) && !String(answer || "").trim());
             if (missingIndex >= 0) {
               card._jumpToQuestionIndex?.(missingIndex);
               notice("请回答所有问题", true);
@@ -934,9 +899,7 @@ function renderApprovalCards(root, activeThread, target = null) {
     updateBlockingApprovalControls(
       card,
       approvalReplyKey(requestThreadId, request),
-      custom
-        ? { onReload: target.onReload, threadId: requestThreadId, thread: activeThread }
-        : { threadId: requestThreadId, thread: activeThread },
+      custom ? { onReload: target.onReload, threadId: requestThreadId, thread: activeThread } : { threadId: requestThreadId, thread: activeThread },
     );
     cards.push(card);
   }

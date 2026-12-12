@@ -119,11 +119,7 @@ export function historyLoadButton(label, action, turnId = "") {
 }
 export function visibleMessageAnchor(root) {
   const box = root.getBoundingClientRect();
-  const candidates = [
-    ...root.querySelectorAll("[data-key]"),
-    ...root.querySelectorAll("[data-activity-key]"),
-    ...root.querySelectorAll(".turn"),
-  ];
+  const candidates = [...root.querySelectorAll("[data-key]"), ...root.querySelectorAll("[data-activity-key]"), ...root.querySelectorAll(".turn")];
   for (const node of candidates) {
     const rect = node.getBoundingClientRect();
     if (rect.height && rect.bottom > box.top && rect.top < box.bottom) return { node, key: node.dataset.key, offset: rect.top - box.top };
@@ -140,12 +136,7 @@ export function renderTurnPlanTitle(plan) {
   );
 }
 // 用户要求恢复原有的轮次尾部布局；折叠只改变当前轮次任务明细的可见性，不改变任务快照归属。
-export function renderTurnPlan(
-  plan,
-  turnId,
-  expansionId = turnId,
-  { threadId = readMainSessionState().selectedId, nodesMap = turnPlanNodes } = {},
-) {
+export function renderTurnPlan(plan, turnId, expansionId = turnId, { threadId = readMainSessionState().selectedId, nodesMap = turnPlanNodes } = {}) {
   if (!Array.isArray(plan) || !plan.length) return null;
   const key = `${threadId || ""}:${expansionId || turnId || ""}`;
   const existing = nodesMap.get(key);
@@ -210,9 +201,7 @@ export function renderTurnPlan(
   const visibleNow = block.open && isElementLayoutVisible(list);
   if (block.open) setTrackedScrollRestoring(list, true);
   list.replaceChildren(
-    ...plan.map(step =>
-      element("li", step.status, `${step.status === "completed" ? "✓" : step.status === "inProgress" ? "◌" : "○"} ${step.step}`),
-    ),
+    ...plan.map(step => element("li", step.status, `${step.status === "completed" ? "✓" : step.status === "inProgress" ? "◌" : "○"} ${step.step}`)),
   );
   if (visibleNow) {
     // 可见节点原位更新后同步落位并释放 restoring，消除下一帧 rAF 闪跳及拖拽滚动条丢事件窗口。
@@ -291,8 +280,7 @@ export function mergeLiveText(snapshot, live, partial = false, newer = true) {
   return snapshot + live.slice(overlap);
 }
 export function normalizeDisplayedUserMessage(item) {
-  if (!item || item.type !== "steeringUserMessage" || (item.status !== "accepted" && typeof item.serverUserMessageId !== "string"))
-    return item;
+  if (!item || item.type !== "steeringUserMessage" || (item.status !== "accepted" && typeof item.serverUserMessageId !== "string")) return item;
   const id = typeof item.serverUserMessageId === "string" && item.serverUserMessageId ? item.serverUserMessageId : item.id;
   if (typeof id !== "string" || !id) return item;
   const content = Array.isArray(item.input) ? item.input : Array.isArray(item.content) ? item.content : [];

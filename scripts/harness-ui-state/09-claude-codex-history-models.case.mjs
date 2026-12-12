@@ -797,8 +797,7 @@ async function createExecutionFeedbackHarness(turn) {
     "activityState",
   ]);
 
-  activityPresentationFn = (value, running) =>
-    activityStateMod.activityPresentation(value, running, Date.now(), { nativeDialog: state.thread?.nativeDialog });
+  activityPresentationFn = (value, running) => activityStateMod.activityPresentation(value, running, Date.now(), { nativeDialog: state.thread?.nativeDialog });
 
   stateMod.setConnected(true);
   stateMod.setBusy(false);
@@ -1312,12 +1311,7 @@ async function createQuestionApprovalHarness({ threadId, isClaude = true, questi
     createWindowGlobals(doc),
   );
 
-  const [coreStateMod, actionsMod, approvalStateMod, approvalsMod] = await loadModules(loader, [
-    "coreState",
-    "coreActions",
-    "approvalState",
-    "approvals",
-  ]);
+  const [coreStateMod, actionsMod, approvalStateMod, approvalsMod] = await loadModules(loader, ["coreState", "coreActions", "approvalState", "approvals"]);
 
   coreStateMod.setConnected(true);
   coreStateMod.setSession({ device: { id: "device-q" } });
@@ -1405,18 +1399,7 @@ async function createQueueDeliveryHarness(messages) {
   };
   const domMod = createDomModule(doc, sel => (sel === "#queued-area" ? root : undefined));
   const loader = loadFixture(
-    [
-      "attachments",
-      "diagnostics",
-      "liveStore",
-      "receiptContext",
-      "drafts",
-      "sendTiming",
-      "compaction",
-      "eventSync",
-      "messageEdit",
-      "queuedEdit",
-    ],
+    ["attachments", "diagnostics", "liveStore", "receiptContext", "drafts", "sendTiming", "compaction", "eventSync", "messageEdit", "queuedEdit"],
     {
       platform: createPlatformMock(),
       dom: domMod,
@@ -1494,17 +1477,7 @@ async function createSessionComposerSendHarness({
   let busyFlag = false;
   let promptValue = promptText;
   const loader = loadFixture(
-    [
-      "clipboard",
-      "notice",
-      "mainNavigation",
-      "queuedEdit",
-      "modelChoice",
-      "composerPermissions",
-      "scheduledState",
-      "selectedSkills",
-      "render",
-    ],
+    ["clipboard", "notice", "mainNavigation", "queuedEdit", "modelChoice", "composerPermissions", "scheduledState", "selectedSkills", "render"],
     {
       attachments: {
         LONG_PASTE_TEXT_THRESHOLD: 16 * 1024,
@@ -2048,27 +2021,18 @@ async function createUnifiedModelMenuHarness({
     { ...createWindowGlobals(doc), localStorage: disk },
   );
 
-  const [
-    coreStateMod,
-    actionsMod,
-    optionsStateMod,
-    creationStateMod,
-    modelCatalogMod,
-    modelChoiceMod,
-    newChatSettingsMod,
-    menuCtrlMod,
-    permissionsMod,
-  ] = await Promise.all([
-    loader.importModule("core/state.js"),
-    loader.importModule("core/actions.js"),
-    loader.importModule("features/composer/options-state.js"),
-    loader.importModule("features/composer/creation-state.js"),
-    loader.importModule("features/composer/model-catalog.js"),
-    loader.importModule("features/composer/model-choice.js"),
-    loader.importModule("features/composer/new-chat-settings.js"),
-    loader.importModule("features/composer/session-menu-controller.js"),
-    withPermissions ? loader.importModule("features/composer/permissions.js") : Promise.resolve(null),
-  ]);
+  const [coreStateMod, actionsMod, optionsStateMod, creationStateMod, modelCatalogMod, modelChoiceMod, newChatSettingsMod, menuCtrlMod, permissionsMod] =
+    await Promise.all([
+      loader.importModule("core/state.js"),
+      loader.importModule("core/actions.js"),
+      loader.importModule("features/composer/options-state.js"),
+      loader.importModule("features/composer/creation-state.js"),
+      loader.importModule("features/composer/model-catalog.js"),
+      loader.importModule("features/composer/model-choice.js"),
+      loader.importModule("features/composer/new-chat-settings.js"),
+      loader.importModule("features/composer/session-menu-controller.js"),
+      withPermissions ? loader.importModule("features/composer/permissions.js") : Promise.resolve(null),
+    ]);
 
   coreStateRef = coreStateMod;
   draftPermissionChoicesRef = optionsStateMod.draftPermissionChoices;
@@ -2928,10 +2892,7 @@ test("Codex 历史合并实际执行确认输入的原生顺序纠正", async ()
   const native = { id: "native", type: "userMessage", clientId: "guide", content: preview.content };
   const reply = { id: "reply", type: "agentMessage", text: "回复", phase: "final_answer" };
   turn.items = [reply, preview, native];
-  const merged = h.mergeHistoryTurn(
-    { id: turn.id, status: "completed", items: [native, reply], itemsPageComplete: true, itemsComplete: true },
-    0,
-  );
+  const merged = h.mergeHistoryTurn({ id: turn.id, status: "completed", items: [native, reply], itemsPageComplete: true, itemsComplete: true }, 0);
   assert.equal(calls, 1, "历史合并必须调用原生顺序纠正，而不是只定义孤立函数");
   assert.deepEqual(
     Array.from(merged.items, item => item.id),
@@ -3389,10 +3350,7 @@ test("最终助手回复后的尾部报错独占主会话流一行以红字呈�
 
   const sheet = loadHarnessCss();
   assert.equal(sheet.hasDeclaration(".turn > .activity-error-row.tone-danger", "color", /^var\(--danger-text,\s*var\(--danger\)\)$/), true);
-  assert.equal(
-    sheet.hasDeclaration(".turn > .activity-error-row.tone-warning", "color", /^var\(--warning-text,\s*var\(--warning\)\)$/),
-    true,
-  );
+  assert.equal(sheet.hasDeclaration(".turn > .activity-error-row.tone-warning", "color", /^var\(--warning-text,\s*var\(--warning\)\)$/), true);
 });
 
 test("会话报错双级语义直染（方案 A）：样式与正文区分，且 --danger-text 与 --warning-text 满足 4.5:1 对比度", async () => {
@@ -3471,17 +3429,9 @@ test("会话报错双级语义直染（方案 A）：样式与正文区分，且
     ".turn > .activity-error-row > .activity-error-icon",
     ".turn > .activity-error-details > .activity-error-summary > .activity-error-icon",
   ]) {
-    assert.equal(
-      sheet.hasDeclaration(sel, "flex", "0 0 16px"),
-      true,
-      "主会话流顶层过程错误图标容器须按首行行高 1lh（回退 1.65em）垂直居中",
-    );
+    assert.equal(sheet.hasDeclaration(sel, "flex", "0 0 16px"), true, "主会话流顶层过程错误图标容器须按首行行高 1lh（回退 1.65em）垂直居中");
     assert.equal(sheet.hasDeclaration(sel, "width", "16px"), true);
-    assert.deepEqual(
-      sheet.getDeclarationValues(sel, "height"),
-      ["1.65em", "1lh"],
-      "主会话流顶层过程错误图标容器须按首行行高 1lh（回退 1.65em）垂直居中",
-    );
+    assert.deepEqual(sheet.getDeclarationValues(sel, "height"), ["1.65em", "1lh"], "主会话流顶层过程错误图标容器须按首行行高 1lh（回退 1.65em）垂直居中");
   }
 
   assert.equal(
@@ -3510,11 +3460,7 @@ test("会话报错双级语义直染（方案 A）：样式与正文区分，且
     "过程错误折叠箭头悬停须作用于槽位内图标",
   );
   assert.equal(
-    sheet.hasDeclaration(
-      ".activity-error-details[open] > summary > .activity-error-chevron > .reconnecting-chevron",
-      "transform",
-      "rotate(0deg)",
-    ),
+    sheet.hasDeclaration(".activity-error-details[open] > summary > .activity-error-chevron > .reconnecting-chevron", "transform", "rotate(0deg)"),
     true,
     "过程错误折叠箭头展开旋转须作用于槽位内图标",
   );
@@ -3541,27 +3487,15 @@ test("会话报错双级语义直染（方案 A）：样式与正文区分，且
     "展开过程明细行须使用无单位行高 1.45 适配全字号",
   );
   const detailLeadIconSel = ".command-group-panel > .tool-item > summary > .ui-icon:not(.tool-chevron):not(.command-chevron)";
-  assert.equal(
-    sheet.hasDeclaration(detailLeadIconSel, "width", "14px"),
-    true,
-    "展开过程明细前置图标须限定排除折叠箭头并固定 14px 正方形槽位",
-  );
+  assert.equal(sheet.hasDeclaration(detailLeadIconSel, "width", "14px"), true, "展开过程明细前置图标须限定排除折叠箭头并固定 14px 正方形槽位");
   assert.equal(sheet.hasDeclaration(detailLeadIconSel, "height", "14px"), true);
   assert.equal(sheet.hasDeclaration(detailLeadIconSel, "flex", "0 0 14px"), true);
 
-  assert.equal(
-    sheet.hasDeclaration(".tool-state.is-active > svg", "width", "12px"),
-    true,
-    "展开过程明细进行中采用 12px 同源微缩星轨彗星并在 14px 左槽中居中",
-  );
+  assert.equal(sheet.hasDeclaration(".tool-state.is-active > svg", "width", "12px"), true, "展开过程明细进行中采用 12px 同源微缩星轨彗星并在 14px 左槽中居中");
   assert.equal(sheet.hasDeclaration(".tool-state.is-active > svg", "height", "12px"), true);
   assert.equal(sheet.hasDeclaration(".tool-state.is-active > svg", "overflow", "visible"), true);
 
-  assert.equal(
-    sheet.hasDeclaration(".command-item > summary > .command-chevron", "width", "12px"),
-    true,
-    "命令折叠箭头须锁定 12px 正方形尺寸",
-  );
+  assert.equal(sheet.hasDeclaration(".command-item > summary > .command-chevron", "width", "12px"), true, "命令折叠箭头须锁定 12px 正方形尺寸");
   assert.equal(sheet.hasDeclaration(".command-item > summary > .command-chevron", "height", "12px"), true);
   assert.equal(sheet.hasDeclaration(".command-item > summary > .command-chevron", "flex", "0 0 12px"), true);
 
@@ -3571,28 +3505,16 @@ test("会话报错双级语义直染（方案 A）：样式与正文区分，且
   assert.equal(sheet.hasDeclaration(".fork-source", "line-height", "1.5"), true);
   assert.equal(sheet.hasDeclaration(".fork-source", "text-align", "left"), true);
 
-  assert.equal(
-    sheet.hasDeclaration(".fork-source-icon", "display", "inline-flex"),
-    true,
-    "继续自聊天左侧图标槽位须按首行行高 1lh（回退 1.5em）垂直居中",
-  );
+  assert.equal(sheet.hasDeclaration(".fork-source-icon", "display", "inline-flex"), true, "继续自聊天左侧图标槽位须按首行行高 1lh（回退 1.5em）垂直居中");
   assert.equal(sheet.hasDeclaration(".fork-source-icon", "align-items", "center"), true);
   assert.equal(sheet.hasDeclaration(".fork-source-icon", "justify-content", "center"), true);
   assert.equal(sheet.hasDeclaration(".fork-source-icon", "flex", "0 0 16px"), true);
   assert.equal(sheet.hasDeclaration(".fork-source-icon", "width", "16px"), true);
-  assert.deepEqual(
-    sheet.getDeclarationValues(".fork-source-icon", "height"),
-    ["1.5em", "1lh"],
-    "继续自聊天左侧图标槽位须按首行行高 1lh（回退 1.5em）垂直居中",
-  );
+  assert.deepEqual(sheet.getDeclarationValues(".fork-source-icon", "height"), ["1.5em", "1lh"], "继续自聊天左侧图标槽位须按首行行高 1lh（回退 1.5em）垂直居中");
 
   assert.equal(sheet.hasDeclaration(".fork-source-icon > .ui-icon", "width", "16px"), true, "继续自聊天左侧 .ui-icon 仅保留 16px 图形尺寸");
   assert.equal(sheet.hasDeclaration(".fork-source-icon > .ui-icon", "height", "16px"), true);
-  assert.equal(
-    sheet.hasDeclaration(".fork-source-label", "min-width", "0"),
-    true,
-    "继续自聊天标题容器须设 min-width:0 避免长无空格标题溢出",
-  );
+  assert.equal(sheet.hasDeclaration(".fork-source-label", "min-width", "0"), true, "继续自聊天标题容器须设 min-width:0 避免长无空格标题溢出");
   for (const sel of [".fork-source > .ui-icon", ".reconnecting-chevron"])
     assert.equal(sheet.hasAnyDeclaration(sel, "margin-top"), false, "继续自聊天与过程错误折叠图标本体均不得使用 margin-top 承担布局职责");
 
@@ -3630,14 +3552,8 @@ test("会话报错双级语义直染（方案 A）：样式与正文区分，且
       const colors = themeApi.appearanceThemeColors(mode, palette);
       const dangerRatio = themeApi.appearanceContrastRatio(colors["danger-text"], palette.background);
       const warningRatio = themeApi.appearanceContrastRatio(colors["warning-text"], palette.background);
-      assert.ok(
-        dangerRatio >= 4.5,
-        `${label} 下 --danger-text (${colors["danger-text"]}) 对比度应 >= 4.5:1，实测 ${dangerRatio.toFixed(2)}`,
-      );
-      assert.ok(
-        warningRatio >= 4.5,
-        `${label} 下 --warning-text (${colors["warning-text"]}) 对比度应 >= 4.5:1，实测 ${warningRatio.toFixed(2)}`,
-      );
+      assert.ok(dangerRatio >= 4.5, `${label} 下 --danger-text (${colors["danger-text"]}) 对比度应 >= 4.5:1，实测 ${dangerRatio.toFixed(2)}`);
+      assert.ok(warningRatio >= 4.5, `${label} 下 --warning-text (${colors["warning-text"]}) 对比度应 >= 4.5:1，实测 ${warningRatio.toFixed(2)}`);
     }
   });
 });
@@ -3649,11 +3565,7 @@ test("Codex turn/completed 通过真实事件入口纠正引导位置", async ()
   });
   const turn = { id: "turn", status: "inProgress", items: [] };
   h.state.turns.set(turn.id, turn);
-  h.confirmSendDisplay(
-    { threadId: "main", clientUserMessageId: "guide", prompt: "引导" },
-    { ok: true, threadId: "main", turnId: turn.id },
-    { steering: true },
-  );
+  h.confirmSendDisplay({ threadId: "main", clientUserMessageId: "guide", prompt: "引导" }, { ok: true, threadId: "main", turnId: turn.id }, { steering: true });
   const preview = [...h.sentMessageDisplays.values()][0].item;
   const native = { id: "native", type: "userMessage", clientId: "guide", content: preview.content };
   const reply = { id: "reply", type: "agentMessage", text: "回复", phase: "final_answer" };
@@ -4181,16 +4093,8 @@ test("任务列表所有实例默认收起，用户展开/收起状态按轮次�
   const sheet = loadHarnessCss();
   assert.equal(sheet.hasDeclaration(".turn-plan-block", "width", "fit-content", { media: null }), true, "任务列表块按内容宽度占位");
   assert.equal(sheet.hasDeclaration(".turn-plan-block", "max-width", "100%", { media: null }), true, "任务列表块按内容宽度占位");
-  assert.equal(
-    sheet.hasDeclaration(".turn-plan-block > summary", "width", "fit-content", { media: null }),
-    true,
-    "任务列表标题行按内容宽度占位",
-  );
-  assert.equal(
-    sheet.hasDeclaration(".turn-plan-block > summary", "max-width", "100%", { media: null }),
-    true,
-    "任务列表标题行按内容宽度占位",
-  );
+  assert.equal(sheet.hasDeclaration(".turn-plan-block > summary", "width", "fit-content", { media: null }), true, "任务列表标题行按内容宽度占位");
+  assert.equal(sheet.hasDeclaration(".turn-plan-block > summary", "max-width", "100%", { media: null }), true, "任务列表标题行按内容宽度占位");
   assert.equal(
     sheet.hasDeclaration(".turn-plan-block > .turn-plan", "width", "fit-content", { media: null }),
     true,
@@ -5586,11 +5490,7 @@ test("Codex 新建按模型记住思考深度，刷新和再次新建不恢复�
   const reopened = await createCodexDefaultModelHarness(h.disk);
   assert.equal(reopened.context.currentEffort(), "high");
   reopened.context.rememberNewChatSettings({ model: "gpt-fixture", reasoningEffort: "low" });
-  assert.equal(
-    (await createCodexDefaultModelHarness(h.disk)).context.currentEffort(),
-    "low",
-    "未选择权限的空字段不能使第二次刷新时的模型深度记忆失效",
-  );
+  assert.equal((await createCodexDefaultModelHarness(h.disk)).context.currentEffort(), "low", "未选择权限的空字段不能使第二次刷新时的模型深度记忆失效");
   reopened.context.models[0].supportedReasoningEfforts = [{ reasoningEffort: "medium" }];
   reopened.context.models[0].defaultReasoningEffort = "medium";
   // 目录能力变化后不复用已失效的记忆等级，即使全局配置还保存着 xhigh。

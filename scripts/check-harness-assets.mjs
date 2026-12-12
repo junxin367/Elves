@@ -134,9 +134,7 @@ export function validateStyleEntryLayerPrelude(entryStyleText, expectedStyleLaye
       if (isExactExpectedLayerOrder(item)) {
         validLayerOrderCount++;
         if (validLayerOrderCount > 1) {
-          findings.push(
-            `assets/harness/style.css: 首个 @import 之前禁止重复声明 @layer 顺序语句（仅允许唯一一条 @layer ${expectedStyleLayers.join(", ")};）`,
-          );
+          findings.push(`assets/harness/style.css: 首个 @import 之前禁止重复声明 @layer 顺序语句（仅允许唯一一条 @layer ${expectedStyleLayers.join(", ")};）`);
         }
       } else {
         findings.push(
@@ -198,9 +196,7 @@ export function validateLayeredCssRules(allRules, expectedStyleLayers = EXPECTED
       .slice(0, 5)
       .map(rule => `${rule.source} -> ${rule.normalizedSelectorText}`)
       .join("；");
-    findings.push(
-      `assets/harness/styles/: 禁止存在未分层（layer.length === 0）普通样式规则（共 ${unlayeredRules.length} 条，示例：${sample}）`,
-    );
+    findings.push(`assets/harness/styles/: 禁止存在未分层（layer.length === 0）普通样式规则（共 ${unlayeredRules.length} 条，示例：${sample}）`);
   }
 
   if (invalidLayerRules.length > 0) {
@@ -470,14 +466,7 @@ export function validateNoLegacyIframeSideThread(textByFile) {
   return findings;
 }
 
-const DIRECT_STATE_SETTER_IMPORTS = new Set([
-  "setSelectedId",
-  "setThread",
-  "setTurns",
-  "setSelectionVersion",
-  "setSelectionToken",
-  "setCreating",
-]);
+const DIRECT_STATE_SETTER_IMPORTS = new Set(["setSelectedId", "setThread", "setTurns", "setSelectionVersion", "setSelectionToken", "setCreating"]);
 
 const SHELL_MAIN_STATE_IMPORTS = new Set([
   "selectedId",
@@ -606,12 +595,7 @@ export function validateSingleSourceMainSessionBoundary(sources, tsOverride = nu
             hasLegacyMirrorExport = true;
           }
         }
-      } else if (
-        ts.isFunctionDeclaration(node) &&
-        hasExportModifier(ts, node) &&
-        node.name &&
-        LEGACY_MIRROR_EXPORT_NAMES.has(node.name.text)
-      ) {
+      } else if (ts.isFunctionDeclaration(node) && hasExportModifier(ts, node) && node.name && LEGACY_MIRROR_EXPORT_NAMES.has(node.name.text)) {
         hasLegacyMirrorExport = true;
       } else if (ts.isExportDeclaration(node) && node.exportClause && ts.isNamedExports(node.exportClause)) {
         for (const spec of node.exportClause.elements) {
@@ -697,10 +681,7 @@ function isPromptEditorFocusTarget(ts, recvNode) {
 // 4. 禁止在 display-labels.js 之外重复定义 effortLabels、英文思考深度选项表或思考深度映射字典，禁止回流旧称（UI-004）；
 // 5. 业务模块禁止绕过 focusPromptEditor 裸调编辑器 .focus()。
 // 全部结构规则经 TypeScript AST 解析，不受 Biome 多行折行、尾逗号或超长对象属性展开影响。
-export function validateStaticArchitectureContracts(
-  sources,
-  { registeredIcons = new Set(), allowedActions = new Set(), ts: tsOverride = null } = {},
-) {
+export function validateStaticArchitectureContracts(sources, { registeredIcons = new Set(), allowedActions = new Set(), ts: tsOverride = null } = {}) {
   const findings = [];
   const entries = sources instanceof Map ? sources.entries() : Object.entries(sources || {});
   const ts = getCheckAssetsTypeScript(tsOverride);
@@ -743,8 +724,7 @@ export function validateStaticArchitectureContracts(
           }
           const isCreateMenuItem =
             callee &&
-            ((ts.isIdentifier(callee) && callee.text === "createMenuItem") ||
-              (ts.isPropertyAccessExpression(callee) && callee.name.text === "createMenuItem"));
+            ((ts.isIdentifier(callee) && callee.text === "createMenuItem") || (ts.isPropertyAccessExpression(callee) && callee.name.text === "createMenuItem"));
           if (isCreateMenuItem) {
             for (const arg of node.arguments) {
               const obj = unwrapParens(ts, arg);
@@ -857,9 +837,7 @@ async function runCheckHarnessAssets() {
 
   const errors = [];
   const resources = await listHarnessUiResources(assetRoot);
-  const jsFiles = resources
-    .filter(resource => resource.file.endsWith(".js") || resource.file.endsWith(".mjs"))
-    .map(resource => resource.file);
+  const jsFiles = resources.filter(resource => resource.file.endsWith(".js") || resource.file.endsWith(".mjs")).map(resource => resource.file);
   for (const file of separatelyServedResources) if (file.endsWith(".js")) jsFiles.push(file);
   const sources = new Map();
 
@@ -1003,9 +981,7 @@ async function runCheckHarnessAssets() {
       const importers = missing
         ? [...sources]
             .filter(([, text]) =>
-              new RegExp(`import\\s*\\{[^}]*\\b${escapeRegExp(missing[2])}\\b[^}]*\\}\\s*from\\s*["']${escapeRegExp(missing[1])}["']`).test(
-                text,
-              ),
+              new RegExp(`import\\s*\\{[^}]*\\b${escapeRegExp(missing[2])}\\b[^}]*\\}\\s*from\\s*["']${escapeRegExp(missing[1])}["']`).test(text),
             )
             .map(([file]) => `assets/harness/${file}`)
         : [];
@@ -1019,13 +995,9 @@ async function runCheckHarnessAssets() {
   const tsPackageJson = process.env.HARNESS_TS_PACKAGE_JSON || resolve(root, "apps/elves-management/package.json");
   const loadedTs = loadTypeScript(tsPackageJson);
   if (!loadedTs) {
-    errors.push(
-      "未找到 TypeScript，无法执行网页模块的未声明名字、重复属性键、重复声明与未使用变量/导入检查（请先在 apps/elves-management 执行 npm ci）。",
-    );
+    errors.push("未找到 TypeScript，无法执行网页模块的未声明名字、重复属性键、重复声明与未使用变量/导入检查（请先在 apps/elves-management 执行 npm ci）。");
   } else {
-    const checked = new Map(
-      [...sources].filter(([file]) => !file.startsWith("vendor/")).map(([file, text]) => [resolve(assetRoot, file), text]),
-    );
+    const checked = new Map([...sources].filter(([file]) => !file.startsWith("vendor/")).map(([file, text]) => [resolve(assetRoot, file), text]));
     const { undeclared, duplicates, redeclared, unused } = analyzeHarnessModules(loadedTs, checked);
     const fmt = finding => (finding.file.includes(":") ? finding.file : relative(root, finding.file));
     for (const finding of undeclared) errors.push(`${fmt(finding)}:${finding.line}: 使用了没有导入也没有声明的名字 ${finding.name}`);
@@ -1049,9 +1021,7 @@ async function runCheckHarnessAssets() {
     const httpApiRs = await readFile(resolve(root, "crates/elves-harness/src/http_api.rs"), "utf8");
     // 使用 [^)]* 严格限定在 action() 的 matches! 块内，避免跨函数误吞 execute_read_value 中的读动作；提取为空必须报错，禁止静默跳过校验。
     const actionBlock =
-      httpApiRs.match(
-        /if !matches!\(\s*action\.as_str\(\),([^)]*)\)\s*\{\s*return Err\(ApiError::new\(404,\s*"不支持的会话操作"\)\);/,
-      )?.[1] || "";
+      httpApiRs.match(/if !matches!\(\s*action\.as_str\(\),([^)]*)\)\s*\{\s*return Err\(ApiError::new\(404,\s*"不支持的会话操作"\)\);/)?.[1] || "";
     const allowedActions = new Set([...actionBlock.matchAll(/"([a-zA-Z0-9_]+)"/g)].map(m => m[1]));
     if (!allowedActions.size) {
       errors.push("未能从 crates/elves-harness/src/http_api.rs 提取 HTTP 写动作白名单，无法校验网页动作名");
@@ -1208,13 +1178,7 @@ async function runCheckHarnessAssets() {
   // 4. 校验 @property 全部置于顶层（不包在 @layer 内），styles/shared-ui.css 自身不含外层 @layer，且全量 fullSheet.allRules 全部归属 7 层白名单（零未分层、零匿名 @layer {}、零拼错层名）。
   {
     const expectedStyleLayers = EXPECTED_STYLE_LAYERS;
-    const expectedLayeredCssFiles = [
-      "styles/tokens.css",
-      "styles/shared-ui.css",
-      "styles/layout.css",
-      "styles/conversation.css",
-      "styles/features.css",
-    ];
+    const expectedLayeredCssFiles = ["styles/tokens.css", "styles/shared-ui.css", "styles/layout.css", "styles/conversation.css", "styles/features.css"];
     const resourceFileSet = new Set(resources.map(resource => resource.file));
 
     for (const relCss of ["style.css", ...expectedLayeredCssFiles]) {
@@ -1250,14 +1214,9 @@ async function runCheckHarnessAssets() {
         if (targetRel === "styles/shared-ui.css") {
           foundSharedUiImport = true;
           // 剥离开头 URL 字面量后再匹配 layer(components)，避免文件名误匹配
-          const conditionsText = String(atRule.prelude || "").replace(
-            /^(?:url\(\s*(?:"[^"]*"|'[^']*'|[^)]*)\s*\)|"[^"]*"|'[^']*')\s*/i,
-            "",
-          );
+          const conditionsText = String(atRule.prelude || "").replace(/^(?:url\(\s*(?:"[^"]*"|'[^']*'|[^)]*)\s*\)|"[^"]*"|'[^']*')\s*/i, "");
           if (!/\blayer\s*\(\s*components\s*\)/i.test(conditionsText)) {
-            errors.push(
-              `assets/harness/style.css: @import "${atRule.href}" 必须显式携带 layer(components)（当前：@import ${atRule.prelude};）`,
-            );
+            errors.push(`assets/harness/style.css: @import "${atRule.href}" 必须显式携带 layer(components)（当前：@import ${atRule.prelude};）`);
           }
         }
       }
@@ -1300,9 +1259,7 @@ async function runCheckHarnessAssets() {
             continue;
           }
           const cleanHref = href.split(/[?#]/)[0];
-          const targetPath = cleanHref.startsWith("/")
-            ? resolve(assetRoot, cleanHref.replace(/^\/+/, ""))
-            : resolve(dirname(fullPath), cleanHref);
+          const targetPath = cleanHref.startsWith("/") ? resolve(assetRoot, cleanHref.replace(/^\/+/, "")) : resolve(dirname(fullPath), cleanHref);
           if (!targetPath.startsWith(`${assetRoot}${sep}`)) {
             errors.push(`assets/harness/${relFile}: @import 越过网页资源目录：${href}`);
             continue;

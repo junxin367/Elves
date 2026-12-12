@@ -86,16 +86,7 @@ const websocketRequestHeaders = [
   "sec-websocket-extensions",
   "sec-websocket-protocol",
 ];
-const hopHeaders = new Set([
-  "connection",
-  "keep-alive",
-  "proxy-authenticate",
-  "proxy-authorization",
-  "te",
-  "trailer",
-  "transfer-encoding",
-  "upgrade",
-]);
+const hopHeaders = new Set(["connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailer", "transfer-encoding", "upgrade"]);
 const securityHeaders = {
   "cache-control": "no-store",
   "x-content-type-options": "nosniff",
@@ -115,8 +106,7 @@ function updateVersionField(hash, value) {
   hash.update(bytes);
 }
 async function staticBody(path, file) {
-  let body =
-    eventsTransport === "sse" && path === "/events-client.js" ? Buffer.from(sseEventsClient) : await readFile(resolve(assets, file[0]));
+  let body = eventsTransport === "sse" && path === "/events-client.js" ? Buffer.from(sseEventsClient) : await readFile(resolve(assets, file[0]));
   if (path === "/") body = Buffer.from(body.toString("utf8").replace("<title>Elves</title>", "<title>Elves · 本机调试</title>"));
   return body;
 }
@@ -176,13 +166,7 @@ function rejectUpgrade(socket, status, message) {
 function allowedApi(method, path) {
   return (
     (method === "GET" &&
-      ([
-        "/api/session",
-        "/api/events",
-        "/api/settings/shared",
-        "/api/settings/conversation-naming",
-        "/api/settings/prompt-optimization",
-      ].includes(path) ||
+      (["/api/session", "/api/events", "/api/settings/shared", "/api/settings/conversation-naming", "/api/settings/prompt-optimization"].includes(path) ||
         /^\/api\/(?:receipts|images)\/[a-zA-Z0-9_-]+$/.test(path))) ||
     (["GET", "HEAD"].includes(method) && /^\/api\/workspace\/media\/[a-fA-F0-9]{64}(?:\/poster)?$/.test(path)) ||
     // 设置仅转发固定路径，优化配置经 /api/settings/shared 保存，只读默认值经 GET /api/settings/prompt-optimization 读取。

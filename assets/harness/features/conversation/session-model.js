@@ -382,12 +382,7 @@ export function canSessionAcceptEvents(lc) {
  */
 export function canSessionReadHistory(lc) {
   // 执行过期/闲置退订仅禁止继续发送和事件写入，仍保留只读历史与翻页读取能力；仅 missing 与 closed 禁止历史读取。
-  return (
-    lc?.availability === "unknown" ||
-    lc?.availability === "active" ||
-    lc?.availability === "expired" ||
-    lc?.availability === "idle_released"
-  );
+  return lc?.availability === "unknown" || lc?.availability === "active" || lc?.availability === "expired" || lc?.availability === "idle_released";
 }
 
 /**
@@ -507,8 +502,7 @@ export function reduceSessionLifecycle(current, action) {
   }
 
   if (type === "THREAD_FETCH_START") {
-    const requestId =
-      typeof action?.requestId === "number" && Number.isInteger(action.requestId) ? action.requestId : prev.threadFetch.requestId + 1;
+    const requestId = typeof action?.requestId === "number" && Number.isInteger(action.requestId) ? action.requestId : prev.threadFetch.requestId + 1;
     return {
       state: {
         ...prev,
@@ -540,9 +534,7 @@ export function reduceSessionLifecycle(current, action) {
         missingReason: "",
         threadFetch: { status: "idle", requestId: action?.requestId ?? prev.threadFetch.requestId, error: "" },
         historyFetch:
-          nextAvailability === "closed" && action?.historySettled === true
-            ? { ...prev.historyFetch, status: "idle", initialized: true }
-            : prev.historyFetch,
+          nextAvailability === "closed" && action?.historySettled === true ? { ...prev.historyFetch, status: "idle", initialized: true } : prev.historyFetch,
         trace: appendTrace(prev, type, nextAvailability),
       },
       effects,
@@ -676,16 +668,7 @@ export function reduceSessionLifecycle(current, action) {
         freshness: "fresh",
         trace: appendTrace(prev, type, "expired"),
       },
-      effects: [
-        "abortHistory",
-        "stopPolling",
-        "markThreadExpired",
-        "syncLiveStore",
-        "releasePresence",
-        "updateComposer",
-        "renderMessages",
-        "syncTabState",
-      ],
+      effects: ["abortHistory", "stopPolling", "markThreadExpired", "syncLiveStore", "releasePresence", "updateComposer", "renderMessages", "syncTabState"],
     };
   }
 
@@ -847,8 +830,7 @@ export function isMissingThreadErrorForSession(error, id, mode = "side", thread 
   const message = typeof error?.message === "string" ? error.message : "";
   const missing = [...message.matchAll(/(thread not loaded:|unknown thread:|no rollout found for thread id )\s*["']?([A-Za-z0-9_-]+)/gi)];
   if (missing.length && !missing.some(match => match[2] === id)) return false;
-  const isAgyHardMissing404 =
-    code === 404 && id.startsWith("antigravity-") && (message.includes("会话已永久删除") || message.includes("会话不存在或已删除"));
+  const isAgyHardMissing404 = code === 404 && id.startsWith("antigravity-") && (message.includes("会话已永久删除") || message.includes("会话不存在或已删除"));
   if (mode === "side" && thread?.ephemeral === false) return code === 410 || isAgyHardMissing404;
   if (code === 410) return true;
   if (code === 503) return mode === "side" && missing.some(match => match[2] === id);
@@ -911,10 +893,8 @@ export function mergeThreadMetaEvent(thread, method, params = {}, { nativeError 
     /** @type {ThreadRecord} */
     const next = { ...thread, status: params.status };
     if (Object.hasOwn(params, "passiveActiveTurnId")) {
-      next.passiveActiveTurnId =
-        typeof params.passiveActiveTurnId === "string" && params.passiveActiveTurnId ? params.passiveActiveTurnId : null;
-      next.passiveStartedAtMs =
-        typeof params.passiveStartedAtMs === "number" && Number.isFinite(params.passiveStartedAtMs) ? params.passiveStartedAtMs : null;
+      next.passiveActiveTurnId = typeof params.passiveActiveTurnId === "string" && params.passiveActiveTurnId ? params.passiveActiveTurnId : null;
+      next.passiveStartedAtMs = typeof params.passiveStartedAtMs === "number" && Number.isFinite(params.passiveStartedAtMs) ? params.passiveStartedAtMs : null;
     }
     return next;
   }
@@ -956,20 +936,15 @@ export function mergeThreadMetaEvent(thread, method, params = {}, { nativeError 
           ? next.nativeCapabilities.fork && hasNativeId && isMainThread
           : next.capabilities?.forkThread === true;
       const nextForkHistory =
-        (typeof next.nativeCapabilities.forkHistory === "boolean"
-          ? next.nativeCapabilities.forkHistory
-          : next.capabilities?.forkHistory === true) && nextForkThread;
+        (typeof next.nativeCapabilities.forkHistory === "boolean" ? next.nativeCapabilities.forkHistory : next.capabilities?.forkHistory === true) &&
+        nextForkThread;
       next.capabilities = {
         ...(next.capabilities || {}),
-        ...(typeof params.nativeCapabilities.goal === "boolean"
-          ? { goalComposer: params.nativeCapabilities.goal && !isEphemeralSide }
-          : {}),
+        ...(typeof params.nativeCapabilities.goal === "boolean" ? { goalComposer: params.nativeCapabilities.goal && !isEphemeralSide } : {}),
         ...(typeof params.nativeCapabilities.compact === "boolean" ? { compact: params.nativeCapabilities.compact } : {}),
         ...(hasForkUpdate ? { forkThread: nextForkThread } : {}),
         ...(hasForkUpdate || hasForkHistoryUpdate ? { forkHistory: nextForkHistory } : {}),
-        ...(typeof params.nativeCapabilities.side === "boolean"
-          ? { sideThreads: params.nativeCapabilities.side && hasNativeId && isMainThread }
-          : {}),
+        ...(typeof params.nativeCapabilities.side === "boolean" ? { sideThreads: params.nativeCapabilities.side && hasNativeId && isMainThread } : {}),
       };
     }
     return next;
@@ -1031,11 +1006,7 @@ export function evaluateQueueSnapshot({
     if (retiredEpochs && typeof retiredEpochs.has === "function" && retiredEpochs.has(snapshot.queueEpoch)) {
       return { decision: "ignore", nextVersion: normalizedCurrent, retireEpoch: null };
     }
-    if (
-      normalizedCurrent &&
-      normalizedCurrent.queueEpoch === snapshot.queueEpoch &&
-      snapshot.queueRevision <= normalizedCurrent.queueRevision
-    ) {
+    if (normalizedCurrent && normalizedCurrent.queueEpoch === snapshot.queueEpoch && snapshot.queueRevision <= normalizedCurrent.queueRevision) {
       return { decision: "ignore", nextVersion: normalizedCurrent, retireEpoch: null };
     }
     if (normalizedCurrent && normalizedCurrent.queueEpoch !== snapshot.queueEpoch) {
@@ -1103,20 +1074,14 @@ function messageHasRicherAttachments(previous, next) {
  * @returns {boolean}
  */
 export function hasRicherQueueAttachments(previousMessages, nextMessages) {
-  if (
-    !Array.isArray(previousMessages) ||
-    !Array.isArray(nextMessages) ||
-    !previousMessages.length ||
-    previousMessages.length !== nextMessages.length
-  )
+  if (!Array.isArray(previousMessages) || !Array.isArray(nextMessages) || !previousMessages.length || previousMessages.length !== nextMessages.length)
     return false;
   let improved = false;
   for (let index = 0; index < previousMessages.length; index++) {
     const prev = previousMessages[index],
       next = nextMessages[index];
     if (!prev?.id || prev.id !== next?.id) return false;
-    if (validRemoteImageCount(next) < validRemoteImageCount(prev) || validFileAttachmentCount(next) < validFileAttachmentCount(prev))
-      return false;
+    if (validRemoteImageCount(next) < validRemoteImageCount(prev) || validFileAttachmentCount(next) < validFileAttachmentCount(prev)) return false;
     if (messageHasRicherAttachments(prev, next)) improved = true;
   }
   return improved;
@@ -1128,8 +1093,7 @@ export function hasRicherQueueAttachments(previousMessages, nextMessages) {
  * @returns {boolean}
  */
 export function hasRicherQueueEditAttachments(previousEdits, nextEdits) {
-  if (!Array.isArray(previousEdits) || !Array.isArray(nextEdits) || !previousEdits.length || previousEdits.length !== nextEdits.length)
-    return false;
+  if (!Array.isArray(previousEdits) || !Array.isArray(nextEdits) || !previousEdits.length || previousEdits.length !== nextEdits.length) return false;
   let improved = false;
   for (let index = 0; index < previousEdits.length; index++) {
     const prev = previousEdits[index],
@@ -1152,9 +1116,7 @@ export function hasRicherQueueEditAttachments(previousEdits, nextEdits) {
 export function isQueueMessageUnconfirmed(message) {
   return Boolean(
     message &&
-      (message.submission?.status === "sending" ||
-        message.submission?.status === "outcome-unknown" ||
-        message.remoteDeliveryState === "outcome-unknown"),
+      (message.submission?.status === "sending" || message.submission?.status === "outcome-unknown" || message.remoteDeliveryState === "outcome-unknown"),
   );
 }
 
@@ -1163,11 +1125,7 @@ export function isQueueMessageUnconfirmed(message) {
  * @returns {string | null}
  */
 function visibleQueueMessageKey(message) {
-  return (
-    message?.clientUserMessageId ??
-    message?.submissionOptions?.clientUserMessageId ??
-    (!message?.serverQueuedMessageId ? (message?.id ?? null) : null)
-  );
+  return message?.clientUserMessageId ?? message?.submissionOptions?.clientUserMessageId ?? (!message?.serverQueuedMessageId ? (message?.id ?? null) : null);
 }
 
 /**
@@ -1266,12 +1224,7 @@ export function reconcileThreadReadSnapshot(
   }
   // 详情响应未携带 backgroundTaskItems（如 Codex 临时超时未回填）时保留当前同会话轮询快照，
   // 防止 2 秒轮询把后台终端状态周期性抹除（与主会话 history.js 保持一致）。
-  if (
-    !runtimeChanged &&
-    prevThread?.id === latest.id &&
-    !Object.hasOwn(latest, "backgroundTaskItems") &&
-    Array.isArray(prevThread?.backgroundTaskItems)
-  ) {
+  if (!runtimeChanged && prevThread?.id === latest.id && !Object.hasOwn(latest, "backgroundTaskItems") && Array.isArray(prevThread?.backgroundTaskItems)) {
     latest.backgroundTaskItems = prevThread.backgroundTaskItems;
   }
   if (goalChanged && notifiedGoal !== undefined) {
@@ -1299,8 +1252,7 @@ export function reconcileThreadReadSnapshot(
   }
   if (prevThread && prevThread.id === latest.id) {
     // 单调保护：在途 /api/read/thread 返回旧 revision 时不得回退刚更新的权限模式与定时消息摘要。
-    const latestPermRev =
-      typeof latest.permissionRevision === "number" && Number.isSafeInteger(latest.permissionRevision) ? latest.permissionRevision : -1;
+    const latestPermRev = typeof latest.permissionRevision === "number" && Number.isSafeInteger(latest.permissionRevision) ? latest.permissionRevision : -1;
     if (
       typeof prevThread.permissionRevision === "number" &&
       Number.isSafeInteger(prevThread.permissionRevision) &&
@@ -1311,9 +1263,7 @@ export function reconcileThreadReadSnapshot(
       latest.permissionRevision = prevThread.permissionRevision;
     }
     const latestSchedRev =
-      typeof latest.scheduledMessageRevision === "number" && Number.isSafeInteger(latest.scheduledMessageRevision)
-        ? latest.scheduledMessageRevision
-        : -1;
+      typeof latest.scheduledMessageRevision === "number" && Number.isSafeInteger(latest.scheduledMessageRevision) ? latest.scheduledMessageRevision : -1;
     if (
       typeof prevThread.scheduledMessageRevision === "number" &&
       Number.isSafeInteger(prevThread.scheduledMessageRevision) &&

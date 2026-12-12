@@ -33,9 +33,7 @@ export function replaceTranscriptEvents(
       turnId: entry.turnId,
       // 切换会话已清空映射；这里只升级新快照中仍存在的同一条目，不复活已回退的压缩。
       item:
-        (item.type === "contextCompaction" || item.type === "goalCompleted") && retained.has(key)
-          ? mergeItemProjection(retained.get(key).item, item)
-          : item,
+        (item.type === "contextCompaction" || item.type === "goalCompleted") && retained.has(key) ? mergeItemProjection(retained.get(key).item, item) : item,
       beforeItemId: typeof entry.beforeItemId === "string" ? entry.beforeItemId : null,
     });
   }
@@ -73,9 +71,7 @@ export function compactionAfterTurn(item, items, index) {
   if (item?.type === "contextCompaction" && item.backend === "claude") {
     const anchor = item.compactionAnchor;
     const after = anchor?.afterTurn === true ? items.findIndex(candidate => candidate.id === anchor.afterItemId) : -1;
-    return (
-      after >= 0 && !items.slice(after + 1).some(candidate => !transcriptEventTypes.has(candidate.type) && !candidate.remoteHistoryContext)
-    );
+    return after >= 0 && !items.slice(after + 1).some(candidate => !transcriptEventTypes.has(candidate.type) && !candidate.remoteHistoryContext);
   }
   return (
     item?.type === "contextCompaction" &&
@@ -148,8 +144,7 @@ export function enrichTurnTranscriptEvents(turn, eventsMap = readMainSessionStat
     }
     if (inserted) continue;
     for (const entry of pending.splice(0)) {
-      const insertion =
-        ["modelChanged", "modelRerouted"].includes(entry.item.type) && !entry.item.remoteInlineEvent ? beforeInput() : items.length;
+      const insertion = ["modelChanged", "modelRerouted"].includes(entry.item.type) && !entry.item.remoteInlineEvent ? beforeInput() : items.length;
       items.splice(insertion, 0, entry.item);
     }
   }
@@ -286,23 +281,14 @@ export function mergeItemProjection(previous, item, options = null) {
     // 原生检查点替换旧的 AGY 手动标签；只有步骤和原生时间都相同才合并迟到的型号。
     const cp = Number.isSafeInteger(item.nativeCheckpointStep),
       oldCp = Number.isSafeInteger(previous.nativeCheckpointStep);
-    if (
-      cp !== oldCp ||
-      (cp && (item.nativeCheckpointStep !== previous.nativeCheckpointStep || item.recordedAtMs !== previous.recordedAtMs))
-    )
+    if (cp !== oldCp || (cp && (item.nativeCheckpointStep !== previous.nativeCheckpointStep || item.recordedAtMs !== previous.recordedAtMs)))
       return cp ? { ...item, beforeItemId: item.beforeItemId || previous.beforeItemId } : previous;
     const merged = { ...previous, ...item };
     // 同一 Claude 压缩已确认的位置不被终态或迟到快照改写；旧记录缺少定位信息时才接收本次原生投影。
-    if (previous.backend === "claude" && typeof previous.compactionAnchor?.afterItemId === "string")
-      merged.compactionAnchor = previous.compactionAnchor;
+    if (previous.backend === "claude" && typeof previous.compactionAnchor?.afterItemId === "string") merged.compactionAnchor = previous.compactionAnchor;
     const evidence = v => {
       const model = [v.compactionModel, v.model].find(
-        s =>
-          typeof s === "string" &&
-          s.trim() &&
-          s.length <= 200 &&
-          !["<synthetic>", "unknown"].includes(s.trim()) &&
-          !/[\u0000-\u001f\u007f-\u009f]/u.test(s),
+        s => typeof s === "string" && s.trim() && s.length <= 200 && !["<synthetic>", "unknown"].includes(s.trim()) && !/[\u0000-\u001f\u007f-\u009f]/u.test(s),
       );
       const source = v.compactionModelSource || (v.backend === "antigravity" && v.source === "manual" ? "inferred" : "native");
       return { model, source, rank: model ? { native: 3, specified: 2, inferred: 1 }[source] || 0 : 0 };
@@ -399,11 +385,9 @@ export function mergeItemProjection(previous, item, options = null) {
     item.type === "userMessage" &&
     previous?.id === item.id &&
     previous.type === "userMessage" &&
-    (item.content == null ||
-      (Array.isArray(item.content) && (!item.content.length || JSON.stringify(previous.content) === JSON.stringify(item.content))));
+    (item.content == null || (Array.isArray(item.content) && (!item.content.length || JSON.stringify(previous.content) === JSON.stringify(item.content))));
   // 附件展示原文只能跟随同一条未改变正文的消息，不能让旧缓存遮住编辑后的新内容。
-  if (!Object.hasOwn(item, "displayText") && typeof previous?.displayText === "string" && sameFileInput)
-    projection.displayText = previous.displayText;
+  if (!Object.hasOwn(item, "displayText") && typeof previous?.displayText === "string" && sameFileInput) projection.displayText = previous.displayText;
   // OPT-011：后续轻量状态更新或不含旁路投影字段的事件不能抹除同一条用户消息已解析的 quotedReferences / quotePromptText。
   if (sameFileInput) {
     if (!Object.hasOwn(item, "quotedReferences") && Array.isArray(previous?.quotedReferences) && previous.quotedReferences.length) {

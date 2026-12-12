@@ -25,16 +25,7 @@ function persistedSettingsKey(id, section) {
   if (!persistedSettingsSections.has(section)) return "";
   const instance = availableSessionInstances().find(instance => instance.id === id);
   if (!instance || instance.error) return "";
-  return JSON.stringify([
-    id,
-    section,
-    instance.backend,
-    instance.environmentId,
-    instance.distribution,
-    instance.user,
-    instance.home,
-    instance.executable,
-  ]);
+  return JSON.stringify([id, section, instance.backend, instance.environmentId, instance.distribution, instance.user, instance.home, instance.executable]);
 }
 function persistSettingsSnapshot(id, section, value) {
   const scope = privateInputScope(session);
@@ -43,8 +34,7 @@ function persistSettingsSnapshot(id, section, value) {
   // 若安装状态已变化但本地实例目录尚未同步（仍挂着旧 executable 键），或当前处于瞬时 updating 中，绝不写入持久缓存。
   if (section === "general" && value?.runtime?.updating === true) return;
   const instance = availableSessionInstances().find(item => item.id === id);
-  if (section === "general" && instance && value?.runtime != null && (instance.installed !== false) !== (value.runtime.installed !== false))
-    return;
+  if (section === "general" && instance && value?.runtime != null && (instance.installed !== false) !== (value.runtime.installed !== false)) return;
   try {
     void readCache.put(scope, "instance-settings", key, value, { maxAge: persistedSettingsMaxAgeMs }).catch(() => {});
   } catch {}
@@ -62,8 +52,7 @@ export async function hydratePersistedInstanceSettings(id, section, { signal = n
   const key = persistedSettingsKey(id, section);
   const entry = settingsEntry(id, section);
   if (!scope || !key || !entry || signal?.aborted || typeof readCache?.get !== "function") return null;
-  if (entry.value)
-    return { value: entry.value, blocked: entry.blocked, fresh: !entry.stale && Date.now() - entry.loadedAt < settingsFreshMs };
+  if (entry.value) return { value: entry.value, blocked: entry.blocked, fresh: !entry.stale && Date.now() - entry.loadedAt < settingsFreshMs };
   const owner = settingsOwner,
     entryKey = settingsEntryKey(id, section);
   let snapshot = null;
@@ -75,8 +64,7 @@ export async function hydratePersistedInstanceSettings(id, section, { signal = n
   if (signal?.aborted || !snapshot || typeof snapshot !== "object" || Array.isArray(snapshot)) return null;
   if (owner !== settingsCacheOwner() || settingsEntryKey(id, section) !== entryKey || settingsEntries.get(entryKey) !== entry) return null;
   // 若并发的实时接口已经先返回，绝不用持久化旧快照倒退覆盖。
-  if (entry.value)
-    return { value: entry.value, blocked: entry.blocked, fresh: !entry.stale && Date.now() - entry.loadedAt < settingsFreshMs };
+  if (entry.value) return { value: entry.value, blocked: entry.blocked, fresh: !entry.stale && Date.now() - entry.loadedAt < settingsFreshMs };
   const instance = availableSessionInstances().find(item => item.id === id);
   const removeCorrupt = () => {
     try {
@@ -186,9 +174,7 @@ export function instanceSettingsIdentity(id, section) {
 }
 export function cachedInstanceSettings(id, section) {
   const entry = settingsEntry(id, section);
-  return entry?.value
-    ? { value: entry.value, blocked: entry.blocked, fresh: !entry.stale && Date.now() - entry.loadedAt < settingsFreshMs }
-    : null;
+  return entry?.value ? { value: entry.value, blocked: entry.blocked, fresh: !entry.stale && Date.now() - entry.loadedAt < settingsFreshMs } : null;
 }
 export function invalidateInstanceSettings(id) {
   settingsEntryKey(id, "general");
@@ -309,22 +295,14 @@ export function readInstanceSettings(id, section, options = {}) {
 }
 // 其他设置页复用相同的授权、实例、版本及在途隔离；权限组件通过注入使用，根目录组件不反向依赖业务模块。
 export function settingsPageCache(name) {
-  if (!["permissions", "instructions", "naming-models", "naming-info", "prompt-opt-info"].includes(name))
-    throw new Error("设置缓存分类无效");
+  if (!["permissions", "instructions", "naming-models", "naming-info", "prompt-opt-info"].includes(name)) throw new Error("设置缓存分类无效");
   const section = `page:${name}`;
   return {
     identity: id => instanceSettingsIdentity(id, section),
     // 草稿随真实实例和授权隔离，服务重连不删除未保存文本；读取版本仍负责检测文件冲突。
     draftIdentity(id) {
       const instance = availableSessionInstances().find(instance => instance.id === id);
-      return JSON.stringify([
-        privateInputScope(session),
-        id,
-        instance?.environmentId,
-        instance?.distribution,
-        instance?.user,
-        instance?.executable,
-      ]);
+      return JSON.stringify([privateInputScope(session), id, instance?.environmentId, instance?.distribution, instance?.user, instance?.executable]);
     },
     peek: id => cachedInstanceSettings(id, section),
     invalidate: id => invalidateInstanceSettings(id),
@@ -359,9 +337,7 @@ export function settingsPageCache(name) {
           ),
         result =>
           models
-            ? result.catalogComplete !== false &&
-              Array.isArray(result.data) &&
-              result.data.every(model => model && typeof model.model === "string")
+            ? result.catalogComplete !== false && Array.isArray(result.data) && result.data.every(model => model && typeof model.model === "string")
             : info
               ? !!result.defaults && typeof result.defaults.systemPrompt === "string"
               : optInfo
@@ -369,9 +345,7 @@ export function settingsPageCache(name) {
                 : typeof result.revision === "string" &&
                   typeof result.path === "string" &&
                   (name === "instructions"
-                    ? typeof result.content === "string" &&
-                      typeof result.exists === "boolean" &&
-                      (result.instanceId == null || result.instanceId === id)
+                    ? typeof result.content === "string" && typeof result.exists === "boolean" && (result.instanceId == null || result.instanceId === id)
                     : result.instanceId === id &&
                       result.backend === backend &&
                       result.settings &&
@@ -432,14 +406,7 @@ subscribeSharedSettings(change => {
     )
       continue;
     // 保存回执已含本次服务版本时，随后到达的同版本事件无需再读；更晚的其他客户端变更仍须核对。
-    if (
-      epoch &&
-      Number.isSafeInteger(revision) &&
-      revision >= 0 &&
-      entry.value?.settingsEpoch === epoch &&
-      entry.value.instanceRevision >= revision
-    )
-      continue;
+    if (epoch && Number.isSafeInteger(revision) && revision >= 0 && entry.value?.settingsEpoch === epoch && entry.value.instanceRevision >= revision) continue;
     entry.requiredChange = { epoch, revision };
     entry.stale = true;
     entry.blocked = true;

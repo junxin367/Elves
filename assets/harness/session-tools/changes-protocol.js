@@ -25,8 +25,7 @@ export const statusLabels = {
 };
 
 export const imageSource = value =>
-  typeof value === "string" &&
-  /^data:image\/(?:png|jpe?g|gif|webp|avif|bmp|x-icon|vnd\.microsoft\.icon|svg\+xml);base64,[a-zA-Z0-9+/=\s]+$/.test(value);
+  typeof value === "string" && /^data:image\/(?:png|jpe?g|gif|webp|avif|bmp|x-icon|vnd\.microsoft\.icon|svg\+xml);base64,[a-zA-Z0-9+/=\s]+$/.test(value);
 
 export function node(tag, className = "", text = "") {
   const result = document.createElement(tag);
@@ -69,8 +68,7 @@ export const validRoot = value => safeString(value) && value.length > 0;
 export const validRepository = value =>
   safeString(value, 16384) &&
   (value === "" ||
-    (!/[\\:\0]/.test(value) &&
-      value.split("/").every(part => part && part !== "." && part !== ".." && part.toLowerCase() !== ".git" && !/[ .]$/.test(part))));
+    (!/[\\:\0]/.test(value) && value.split("/").every(part => part && part !== "." && part !== ".." && part.toLowerCase() !== ".git" && !/[ .]$/.test(part))));
 
 // 用户要求多仓库全部可查：列表、详情缓存和历史导航都包含仓库身份，隔离各仓库的同名文件。
 export const detailKey = file => JSON.stringify([file.repository || "", file.section, file.path]);
@@ -133,8 +131,7 @@ export function listResponse(value) {
     });
     if (repositories.includes(null)) return null;
     const paths = new Set(repositories.map(repository => repository.path));
-    if (paths.size !== repositories.length || value.files.some(file => typeof file.repository !== "string" || !paths.has(file.repository)))
-      return null;
+    if (paths.size !== repositories.length || value.files.some(file => typeof file.repository !== "string" || !paths.has(file.repository))) return null;
   } else if (value.files.some(file => file.repository != null)) return null;
   return {
     ok: true,
@@ -243,11 +240,7 @@ export function summary(p) {
     const count = `${p.list.repositories.length} 个仓库 · ${p.list.files.length} 项变更`;
     return p.list.truncated ? `${count}\n${p.list.message || "部分数据未完整读取。"}` : count;
   }
-  return p.list?.truncated
-    ? "变更较多，仅显示部分文件。"
-    : p.list?.files.length
-      ? `${p.list.files.length} 项变更`
-      : "当前项目没有未提交变更。";
+  return p.list?.truncated ? "变更较多，仅显示部分文件。" : p.list?.files.length ? `${p.list.files.length} 项变更` : "当前项目没有未提交变更。";
 }
 
 export function missingChangeMessage(response, file) {

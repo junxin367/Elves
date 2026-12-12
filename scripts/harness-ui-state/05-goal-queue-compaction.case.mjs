@@ -273,12 +273,7 @@ async function createGoalControlHarness({ status = "active", readOnly = false } 
     globals,
   );
 
-  const [coreStateMod, actionsMod, goalStateMod, goalStatusMod] = await loadModules(loader, [
-    "coreState",
-    "coreActions",
-    "goalState",
-    "status",
-  ]);
+  const [coreStateMod, actionsMod, goalStateMod, goalStatusMod] = await loadModules(loader, ["coreState", "coreActions", "goalState", "status"]);
 
   coreStateMod.setConnected(true);
   coreStateMod.setSession({ device: { id: "device-a" }, readOnly });
@@ -946,10 +941,15 @@ async function createComposerFeedbackHarness({ editingQueued = true } = {}) {
   );
 
   let coreStateModRef = null;
-  const [coreStateMod, actionsMod, queueStateMod, pendingStateMod, compactionMod, optionsStateMod, composerMod] = await loadModules(
-    loader,
-    ["coreState", "coreActions", "queueState", "pendingState", "compaction", "optionsState", "sessionComposer"],
-  );
+  const [coreStateMod, actionsMod, queueStateMod, pendingStateMod, compactionMod, optionsStateMod, composerMod] = await loadModules(loader, [
+    "coreState",
+    "coreActions",
+    "queueState",
+    "pendingState",
+    "compaction",
+    "optionsState",
+    "sessionComposer",
+  ]);
   coreStateModRef = coreStateMod;
 
   coreStateMod.setConnected(true);
@@ -1222,11 +1222,7 @@ test("已接受的本地队列残留不算待执行，不提供引导、编辑�
   assert.equal(accepted.dataset.reorderable, "false");
   const waiting = queue.children.find(row => row.dataset.messageId === "waiting");
   assert.equal(waiting.children.find(node => node.className === "queued-steer-button").disabled, false);
-  h.queueMod.applyQueuedSendResult(
-    "main",
-    { threadId: "main", deliveryState: "accepted", queueSyncPending: true, queuedMessages: messages },
-    1,
-  );
+  h.queueMod.applyQueuedSendResult("main", { threadId: "main", deliveryState: "accepted", queueSyncPending: true, queuedMessages: messages }, 1);
   assert.deepEqual(h.notices, [], "已发送状态由队列条目展示，不额外弹出提示");
 });
 
@@ -1888,12 +1884,7 @@ test("排队消息取回即普通草稿：经 removeQueued(returnDraft: true) �
     globals,
   );
 
-  const [coreStateMod, actionsMod, queueStateMod, queuedEditMod] = await loadModules(loader, [
-    "coreState",
-    "coreActions",
-    "queueState",
-    "queuedEdit",
-  ]);
+  const [coreStateMod, actionsMod, queueStateMod, queuedEditMod] = await loadModules(loader, ["coreState", "coreActions", "queueState", "queuedEdit"]);
   coreStateMod.setConnected(true);
   coreStateMod.setSession({ device: { id: "dev-a" }, capabilities: { queuedWithdrawDraft: true } });
   actionsMod.registerActions({
@@ -2017,12 +2008,7 @@ test("排队消息取回位置锚定：真实 drafts+queued-edit 链路、队尾
     globals,
   );
 
-  const [coreStateMod, actionsMod, draftsMod, queuedEditMod] = await loadModules(loader, [
-    "coreState",
-    "coreActions",
-    "drafts",
-    "queuedEdit",
-  ]);
+  const [coreStateMod, actionsMod, draftsMod, queuedEditMod] = await loadModules(loader, ["coreState", "coreActions", "drafts", "queuedEdit"]);
   draftsModRef = draftsMod;
   coreStateMod.setConnected(true);
   coreStateMod.setSession({
@@ -2068,11 +2054,7 @@ test("排队消息取回位置锚定：真实 drafts+queued-edit 链路、队尾
   draftsMod.submittedDrafts.set(payloadWithAnchor, draftsMod.snapshotDraft());
   assert.equal(draftsMod.matchingDraft(draftsMod.snapshotDraft(), payloadWithAnchor), true);
   const payloadNoAnchor = { prompt: "第一条\n第三条" };
-  assert.equal(
-    draftsMod.matchingDraft(draftsMod.snapshotDraft(), payloadNoAnchor),
-    true,
-    "刷新后无 submittedDrafts 且转为定时/目标/旧后端时不得误判失配",
-  );
+  assert.equal(draftsMod.matchingDraft(draftsMod.snapshotDraft(), payloadNoAnchor), true, "刷新后无 submittedDrafts 且转为定时/目标/旧后端时不得误判失配");
 
   // 4) 清空可见内容：真实 inputDraftEmpty 忽略残留锚点，真实 storeDraft 自动清除 queueAnchorDrafts
   assert.equal(
@@ -2141,11 +2123,7 @@ test("排队消息取回位置锚定：真实 drafts+queued-edit 链路、队尾
     ),
     true,
   );
-  assert.deepEqual(
-    [...draftsMod.storedDraft("t-anchor").queueInsertBeforeIds],
-    ["q-b", "q-a"],
-    "过期回执不得将存活队列的最新锚点顺序倒排回旧顺序",
-  );
+  assert.deepEqual([...draftsMod.storedDraft("t-anchor").queueInsertBeforeIds], ["q-b", "q-a"], "过期回执不得将存活队列的最新锚点顺序倒排回旧顺序");
 
   // 7) 运行时行为验证：发送控制器 queueInsertAnchor 能力门控与非普通发送隔离 + login.js 登出时同步清空 queueAnchorDrafts
   const runAnchorSendCase = async ({ queueInsertAnchor = true, creating = false, goalMode = null, scheduledAt = null }) => {
@@ -2212,12 +2190,7 @@ test("排队消息取回位置锚定：真实 drafts+queued-edit 链路、队尾
       },
       createBaseBrowserGlobals(),
     );
-    const [sCoreState, sActions, sDraftState, sSendCtrlMod] = await loadModules(sendLoader, [
-      "coreState",
-      "coreActions",
-      "drafts",
-      "sessionSendController",
-    ]);
+    const [sCoreState, sActions, sDraftState, sSendCtrlMod] = await loadModules(sendLoader, ["coreState", "coreActions", "drafts", "sessionSendController"]);
     sCoreState.setConnected(true);
     sCoreState.setSession({
       device: { id: "dev-anchor" },
@@ -2323,11 +2296,7 @@ test("排队消息取回位置锚定：真实 drafts+queued-edit 链路、队尾
     undefined,
     "定时发送不得附带队列位置锚点",
   );
-  assert.equal(
-    (await runAnchorSendCase({ queueInsertAnchor: true, creating: true })).queueInsertBeforeIds,
-    undefined,
-    "新建会话发送不得附带队列位置锚点",
-  );
+  assert.equal((await runAnchorSendCase({ queueInsertAnchor: true, creating: true })).queueInsertBeforeIds, undefined, "新建会话发送不得附带队列位置锚点");
 
   // login.js 登出回登录页时同步清空 queueAnchorDrafts
   const loginApp = makeEl("div");
@@ -2455,12 +2424,7 @@ test("排队消息取回接入真实 receipt-context 活动锁：主/侧面板�
     globals,
   );
 
-  const [coreStateMod, actionsMod, receiptCtxMod, queuedEditMod] = await loadModules(loader, [
-    "coreState",
-    "coreActions",
-    "receiptContext",
-    "queuedEdit",
-  ]);
+  const [coreStateMod, actionsMod, receiptCtxMod, queuedEditMod] = await loadModules(loader, ["coreState", "coreActions", "receiptContext", "queuedEdit"]);
   coreStateModRef = coreStateMod;
   receiptCtxModRef = receiptCtxMod;
   coreStateMod.setConnected(true);
@@ -2856,19 +2820,7 @@ test("Codex 执行或压缩期间发送不把新模型冻结进队列，停止�
     };
 
     const loader = openModules(
-      [
-        "notice",
-        "dialog",
-        "tooltip",
-        "platform",
-        "diagnostics",
-        "capabilities",
-        "instances",
-        "threadDisplay",
-        "deletionState",
-        "streamPacer",
-        "sendTiming",
-      ],
+      ["notice", "dialog", "tooltip", "platform", "diagnostics", "capabilities", "instances", "threadDisplay", "deletionState", "streamPacer", "sendTiming"],
       {
         util: { randomId: () => "same-message" },
         paneRegistry: {
@@ -3218,9 +3170,7 @@ test("客户端重启后仅恢复普通草稿，旧版持久化 queue-edit 记�
           activate: asyncNoop,
           list: async (_scope, kind) => {
             if (kind === "draft")
-              return [...disk]
-                .filter(([id]) => !id.startsWith("$queue-edit:"))
-                .map(([id, value]) => ({ id, value: structuredClone(value) }));
+              return [...disk].filter(([id]) => !id.startsWith("$queue-edit:")).map(([id, value]) => ({ id, value: structuredClone(value) }));
             if (kind === "queue-edit")
               return [...disk]
                 .filter(([id]) => id.startsWith("$queue-edit:"))
@@ -3402,12 +3352,7 @@ test("启动恢复与输入恢复横幅自动清理并忽略历史遗留的 queu
     globals,
   );
 
-  const [coreStateMod, draftsMod, draftRestoreMod, auxCtrlMod] = await loadModules(loader, [
-    "coreState",
-    "drafts",
-    "draftRestore",
-    "sessionAuxController",
-  ]);
+  const [coreStateMod, draftsMod, draftRestoreMod, auxCtrlMod] = await loadModules(loader, ["coreState", "drafts", "draftRestore", "sessionAuxController"]);
 
   const session = { device: { id: "dev", createdAtMs: 1 } };
   coreStateMod.setConnected(true);
@@ -3662,9 +3607,7 @@ test("AGY 点击停止后释放 stopping 必须补调 scheduleMessages 重绘消
   const renderSnapshots = [];
   const computeCanEdit = phase => {
     const allowed =
-      h.mainState.thread?.capabilities?.messageEdit === true &&
-      h.mainState.thread?.messageEditReady === true &&
-      !h.mainState.thread?.requests?.length;
+      h.mainState.thread?.capabilities?.messageEdit === true && h.mainState.thread?.messageEditReady === true && !h.mainState.thread?.requests?.length;
     const state = messageActionState({
       item: userItem,
       readOnly: !allowed,
@@ -3846,12 +3789,7 @@ test("排队消息取回失败（409/网络错误）时不改动普通草稿并�
     globals,
   );
 
-  const [coreStateMod, actionsMod, queueStateMod, queuedEditMod] = await loadModules(loader, [
-    "coreState",
-    "coreActions",
-    "queueState",
-    "queuedEdit",
-  ]);
+  const [coreStateMod, actionsMod, queueStateMod, queuedEditMod] = await loadModules(loader, ["coreState", "coreActions", "queueState", "queuedEdit"]);
   coreStateMod.setConnected(true);
   coreStateMod.setSession({ device: { id: "dev-s" }, capabilities: { queuedWithdrawDraft: true } });
   actionsMod.registerActions({
@@ -4713,11 +4651,10 @@ test("服务历史先补回继续消息，再翻页时保留顺序且不重复�
     [items.slice(34, 74), "page-3"],
     [items.slice(0, 34), null],
   ]) {
-    turn = historyMod.mergeHistoryTurn(
-      { id: "turn", items: pageItems, itemsPageComplete: true, itemsComplete: next == null, itemsNextCursor: next },
-      0,
-      { older: true, beforeId: turn.itemsCursorAnchor },
-    );
+    turn = historyMod.mergeHistoryTurn({ id: "turn", items: pageItems, itemsPageComplete: true, itemsComplete: next == null, itemsNextCursor: next }, 0, {
+      older: true,
+      beforeId: turn.itemsCursorAnchor,
+    });
     mainState.turns.set(turn.id, turn);
   }
   assert.equal(turn.items.length, 114);
@@ -4863,10 +4800,7 @@ test("Claude 终端回退菜单提示说明消息排队与回退后的执行位�
   const loader = createHarnessModuleLoader({ globals: createBaseBrowserGlobals() });
   const { claudeRewindDialogText } = await loader.importModule("features/claude-notices.js");
   const queued = "此时发送的消息会先排队，等终端完成或取消回退后再执行；如果终端确认回退，这些消息会接在回退点之后执行。";
-  assert.deepEqual(
-    [...claudeRewindDialogText({ kind: "rewind", step: "select", description: "" })],
-    ["终端正在选择要回退到哪条消息之前。", queued],
-  );
+  assert.deepEqual([...claudeRewindDialogText({ kind: "rewind", step: "select", description: "" })], ["终端正在选择要回退到哪条消息之前。", queued]);
   assert.deepEqual(
     [...claudeRewindDialogText({ kind: "rewind", step: "confirm", description: "只回复\n  R2-OK" })],
     ["终端正在确认回退到这条消息之前：只回复 R2-OK", queued],
@@ -4888,10 +4822,7 @@ test("Claude 自动续跑提示使用中文，recap 沿用原生前缀，未知�
     label: "定时任务已触发",
     description: "只回复“定时触发成功”。\nRunning scheduled task (Nov 14 12:27am)",
   });
-  assert.equal(
-    text({ type: "backgroundTaskContinuation", kind: "agent", status: "completed" }).label,
-    "后台子代理已完成 · Claude 自动继续",
-  );
+  assert.equal(text({ type: "backgroundTaskContinuation", kind: "agent", status: "completed" }).label, "后台子代理已完成 · Claude 自动继续");
   assert.equal(text({ kind: "task", status: "killed" }), null);
   assert.equal(text({}), null);
   const backgroundLabel = value =>
@@ -4966,10 +4897,7 @@ test("单项原生读取返回业务503后，主会话状态读取和单次发�
       result: { ok: true, threadId: "owned" },
     });
   });
-  await assert.rejects(
-    api("/api/read/relatedThreads", { threadId: "owned" }),
-    error => error.code === 503 && error.message === "侧边会话暂不可用",
-  );
+  await assert.rejects(api("/api/read/relatedThreads", { threadId: "owned" }), error => error.code === 503 && error.message === "侧边会话暂不可用");
   assert.equal((await api("/api/session")).serviceConnected, true);
   assert.equal((await api("/api/action/send", { threadId: "owned", prompt: "测试" }, "only-once")).state, "completed");
   assert.deepEqual(
@@ -5007,16 +4935,10 @@ test("迟到的业务503保持中性，不能清除并发服务状态失败建�
   await Promise.all([sessionStarted.promise, featureStarted.promise]);
   replySession(jsonResponse({ ok: false, message: "服务暂不可用" }, 503));
   assert.equal((await sessionRead).code, 503);
-  await assert.rejects(
-    api("/api/action/send", { threadId: "owned", prompt: "测试" }, "before-feature"),
-    error => error.notSubmitted === true,
-  );
+  await assert.rejects(api("/api/action/send", { threadId: "owned", prompt: "测试" }, "before-feature"), error => error.notSubmitted === true);
   replyFeature(jsonResponse({ ok: false, message: "侧边会话暂不可用" }, 503));
   assert.equal((await featureRead).code, 503);
-  await assert.rejects(
-    api("/api/action/send", { threadId: "owned", prompt: "测试" }, "after-feature"),
-    error => error.notSubmitted === true,
-  );
+  await assert.rejects(api("/api/action/send", { threadId: "owned", prompt: "测试" }, "after-feature"), error => error.notSubmitted === true);
   assert.deepEqual(
     calls.map(call => call.path),
     ["/api/session", "/api/read/relatedThreads"],

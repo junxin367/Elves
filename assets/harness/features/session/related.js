@@ -179,9 +179,7 @@ export function syncRelatedSessionLayout() {
     back.disabled = relatedBackPending;
     const returnParentId = view?.openedFromThreadId || view?.parentThreadId || "";
     const returnsToSubagentList = Boolean(
-      view?.kind === "subagent" &&
-        typeof sessionTools !== "undefined" &&
-        sessionTools?.hasSuspendedMobileSubagents?.(returnParentId) === true,
+      view?.kind === "subagent" && typeof sessionTools !== "undefined" && sessionTools?.hasSuspendedMobileSubagents?.(returnParentId) === true,
     );
     back.setAttribute("aria-label", returnsToSubagentList ? "返回子智能体列表" : "返回主会话");
   }
@@ -251,9 +249,7 @@ export function collectStyleSheetCssText(sheet, visited = new Set()) {
   for (const rule of rules) {
     if (!rule) continue;
     const isImportRule =
-      (typeof CSSImportRule === "function" && rule instanceof CSSImportRule) ||
-      rule.type === 3 ||
-      ("styleSheet" in rule && typeof rule.href === "string");
+      (typeof CSSImportRule === "function" && rule instanceof CSSImportRule) || rule.type === 3 || ("styleSheet" in rule && typeof rule.href === "string");
     if (isImportRule) {
       let importedSheet = null;
       try {
@@ -392,8 +388,7 @@ export function applyRelatedThreadMetadata(value) {
       : null;
   if (inferred) {
     // 原生直接父会话和本次打开来源不同：主会话菜单也会列出孙级子代理。
-    const source =
-      previous?.kind === inferred.kind ? previous.openedFromThreadId || (previous.returnToParent ? previous.parentThreadId : null) : null;
+    const source = previous?.kind === inferred.kind ? previous.openedFromThreadId || (previous.returnToParent ? previous.parentThreadId : null) : null;
     // 打开来源只用于返回，不作为原生类型或父关系的证据；完成后退出运行列表也不改变来源。
     setRelatedSessionView({
       ...rememberRelatedView(value.id, inferred.kind, inferred.parentThreadId, inferred.name, {
@@ -434,8 +429,7 @@ export function handleTransientHistoryPop(event) {
   const from = conversationHistoryPosition(saved.state),
     to = conversationHistoryPosition(event.state);
   const depth = state => (state?.elvesTools?.route === "detail" ? 2 : state?.elvesTools ? 1 : 0);
-  const direction =
-    from !== to ? (from > to ? 1 : -1) : depth(saved.state) !== depth(event.state) ? (depth(saved.state) > depth(event.state) ? 1 : -1) : 0;
+  const direction = from !== to ? (from > to ? 1 : -1) : depth(saved.state) !== depth(event.state) ? (depth(saved.state) > depth(event.state) ? 1 : -1) : 0;
   if (!direction) return;
   event.stopImmediatePropagation();
   preview.close();
@@ -467,11 +461,7 @@ export function scheduleRelatedSessionCheck() {
         try {
           await reloadThread();
         } catch {}
-        if (
-          scope === privateInputScope(session) &&
-          readMainSessionState().selectedId === id &&
-          version === readMainSessionState().selectionVersion
-        )
+        if (scope === privateInputScope(session) && readMainSessionState().selectedId === id && version === readMainSessionState().selectionVersion)
           scheduleRelatedSessionCheck();
       }, 2000),
     );
@@ -493,17 +483,14 @@ export function isMissingThreadError(error, id) {
   const missing = [...message.matchAll(/(thread not loaded:|unknown thread:|no rollout found for thread id )\s*["']?([A-Za-z0-9_-]+)/gi)];
   const isAntigravityMissing =
     antigravityThreadId(id) &&
-    /(?:session not found|trajectory not found|conversation\s+["']?[A-Za-z0-9_-]+["']?\s+not found|会话不存在或已删除|会话已永久删除)/i.test(
-      message,
-    );
+    /(?:session not found|trajectory not found|conversation\s+["']?[A-Za-z0-9_-]+["']?\s+not found|会话不存在或已删除|会话已永久删除)/i.test(message);
   if (missing.length && !missing.some(match => match[2] === id)) return false;
   if (error?.readThreadId !== id && !missing.some(match => match[2] === id)) return false;
   const view = normalizeRelatedView(relatedSessionView, id),
     side = view?.kind === "side";
   // 用户要求持久侧边重启后可恢复；暂未加载或瞬态读取失败不能套用临时侧边的不可恢复过期态，
   // 但后端明确返回 410 或 Antigravity 中文永久删除/不存在 404 时须收敛回父会话，避免无限 2 秒轮询。
-  const isAgyHardMissing404 =
-    code === 404 && antigravityThreadId(id) && (message.includes("会话已永久删除") || message.includes("会话不存在或已删除"));
+  const isAgyHardMissing404 = code === 404 && antigravityThreadId(id) && (message.includes("会话已永久删除") || message.includes("会话不存在或已删除"));
   if (side && (view.ephemeral === false || (readMainSessionState().thread?.id === id && readMainSessionState().thread.ephemeral === false)))
     return code === 410 || isAgyHardMissing404;
   // 原生 -32600 目前经服务层映射为 HTTP 503；仅准确侧边 ID 的缺失原因可作为过期证据。
@@ -511,9 +498,7 @@ export function isMissingThreadError(error, id) {
   if (code === 410) return true;
   if (error?.reason === "side_thread_expired") return side;
   if (missing.some(match => !match[1].toLowerCase().startsWith("thread not loaded:"))) return true;
-  return (
-    side && (missing.some(match => match[2] === id) || (code === 404 && (message.includes("会话已关闭或不存在") || isAntigravityMissing)))
-  );
+  return side && (missing.some(match => match[2] === id) || (code === 404 && (message.includes("会话已关闭或不存在") || isAntigravityMissing)));
 }
 export function sideThreadExpired(id = readMainSessionState().selectedId) {
   const view = normalizeRelatedView(relatedSessionView, id) || normalizeRelatedView(relatedThreadViews.get(id), id);
@@ -584,8 +569,7 @@ export async function clearMissingThreadSelection(id) {
     removeLiveThreadStore(privateInputScope(session), id);
     const parentId = current?.openedFromThreadId || current?.parentThreadId || "";
     const hasNestedToolRoute = Boolean(history?.state?.elvesFiles || history?.state?.elvesTools || history?.state?.elvesTaskView);
-    const backToList =
-      !hasNestedToolRoute && typeof sessionTools !== "undefined" && sessionTools?.hasSuspendedMobileSubagents?.(parentId) === true;
+    const backToList = !hasNestedToolRoute && typeof sessionTools !== "undefined" && sessionTools?.hasSuspendedMobileSubagents?.(parentId) === true;
     // 只读子智能体已释放时按进入来源回到子智能体列表或原主会话，不能为查看历史重新运行或遗留可编辑输入框。
     await returnToParentSession();
     notice(backToList ? "子智能体已不可读取，已返回子智能体列表" : "子智能体已不可读取，已返回主会话", true);
@@ -675,8 +659,7 @@ export async function loadRelatedThreads(parentThreadId, signal) {
   const scope = privateInputScope(session);
   const result = await api("/api/read/relatedThreads", { threadId: parentThreadId }, undefined, signal);
   if (scope !== privateInputScope(session)) throw new Error("当前授权已变化");
-  if (result?.threadId !== parentThreadId || !Array.isArray(result.subagents) || !Array.isArray(result.sideThreads))
-    throw new Error("关联会话返回内容无效");
+  if (result?.threadId !== parentThreadId || !Array.isArray(result.subagents) || !Array.isArray(result.sideThreads)) throw new Error("关联会话返回内容无效");
   if (
     (result.sideThreadsComplete != null && typeof result.sideThreadsComplete !== "boolean") ||
     (result.sideThreadsError != null && typeof result.sideThreadsError !== "string")
@@ -744,13 +727,7 @@ export async function retireNativeSideThreads(ids, { notify = true, reason = "cl
     activeMainPane?.setHistoryState?.({ initialized: false });
     updateComposer();
     if (notify)
-      notice(
-        reason === "expired"
-          ? "侧边会话已过期，已返回主会话"
-          : antigravityThreadId(current.threadId)
-            ? "此侧边会话已关闭"
-            : "此侧边会话已在 Codex 关闭",
-      );
+      notice(reason === "expired" ? "侧边会话已过期，已返回主会话" : antigravityThreadId(current.threadId) ? "此侧边会话已关闭" : "此侧边会话已在 Codex 关闭");
     await returnToParentSession();
   }
 }
@@ -758,22 +735,13 @@ export async function openRelatedThread(
   item,
   kind,
   parentThreadId = readMainSessionState().selectedId,
-  {
-    owner = relatedNavigationOwner,
-    initialThread = null,
-    replaceHistory = false,
-    preparedView = false,
-    onViewReady = null,
-    revealSidePanel = true,
-  } = {},
+  { owner = relatedNavigationOwner, initialThread = null, replaceHistory = false, preparedView = false, onViewReady = null, revealSidePanel = true } = {},
 ) {
   if (kind === "subagent" ? !subagentsEnabled() : !sideThreadsEnabled()) return;
   if (relatedSessionView || !validRelatedThreadId(item?.id) || parentThreadId !== readMainSessionState().selectedId) return;
   // 用户要求 PC 子会话也进入侧边标签；原生只读规则和手机/Android 整页导航保留，不改变主会话选中状态。
   const openedInPanel =
-    kind === "subagent"
-      ? sessionTools?.openSubagent?.(item, { reveal: revealSidePanel })
-      : sessionTools?.openSideThread?.(item, { reveal: revealSidePanel });
+    kind === "subagent" ? sessionTools?.openSubagent?.(item, { reveal: revealSidePanel }) : sessionTools?.openSideThread?.(item, { reveal: revealSidePanel });
   if (openedInPanel) {
     onViewReady?.();
     return;
@@ -805,8 +773,7 @@ export async function returnToParentSession() {
   const parentThreadId = view.openedFromThreadId || view.parentThreadId;
   if (!validRelatedThreadId(parentThreadId)) return;
   // 若存在打开的媒体预览弹窗（如异步缺失/关闭回调触发返回），先关闭预览避免 handleTransientHistoryPop 截停并弹回 H2 造成死锁。
-  const openPreview =
-    typeof document !== "undefined" ? document.querySelector?.("#image-preview-dialog[open], #video-preview-dialog[open]") : null;
+  const openPreview = typeof document !== "undefined" ? document.querySelector?.("#image-preview-dialog[open], #video-preview-dialog[open]") : null;
   if (openPreview) openPreview.close?.();
   const historyView = normalizeRelatedView(history.state?.[relatedHistoryKey], readMainSessionState().selectedId);
   // 若当前历史指针停在 H2 之上的工具覆盖条目（如 H2 打开文件 H3 后拉宽到桌面，或停在 H3 期间异步失联），
@@ -951,9 +918,7 @@ export function updateSideCreationStatus(record) {
     return;
   }
   const customMessage = detail.message.trim();
-  sideCreationView.status.querySelector("p").textContent = unknown
-    ? customMessage || "正在确认创建结果，可返回主会话查看。"
-    : "正在创建侧边会话…";
+  sideCreationView.status.querySelector("p").textContent = unknown ? customMessage || "正在确认创建结果，可返回主会话查看。" : "正在创建侧边会话…";
   sideCreationView.status.querySelector(".spinner").hidden = unknown;
   let clearBtn = sideCreationView.status.querySelector(".side-creation-clear-btn");
   if (unknown && detail.terminalUnknown) {
@@ -1022,9 +987,7 @@ export function dismissSideCreation({ canceled = false, animate = false } = {}) 
 export function requestSideCreationBack() {
   const view = sideCreationView;
   if (!view) return;
-  const owned =
-    history.state?.[sideCreationHistoryKey]?.owner === relatedNavigationOwner &&
-    history.state[sideCreationHistoryKey].requestId === view.record.id;
+  const owned = history.state?.[sideCreationHistoryKey]?.owner === relatedNavigationOwner && history.state[sideCreationHistoryKey].requestId === view.record.id;
   dismissSideCreation({ canceled: true, animate: true });
   if (owned) history.back();
 }
@@ -1059,16 +1022,13 @@ export function scheduleRelatedOperationCheck() {
   clearTimeout(relatedOperationTimer);
   setRelatedOperationTimer(null);
   if (!session || !getConnected() || getPageLeaving() || document.hidden) return;
-  const records = [...relatedThreadOperations.values()].filter(
-    record => ownsRelatedOperation(record) && record.state === "pending" && !record.request,
-  );
+  const records = [...relatedThreadOperations.values()].filter(record => ownsRelatedOperation(record) && record.state === "pending" && !record.request);
   if (!records.length) return;
   setRelatedOperationTimer(
     setTimeout(() => {
       setRelatedOperationTimer(null);
       for (const record of records)
-        if (ownsRelatedOperation(record))
-          void resolveRelatedOperation(record, { allowSelection: record.autoOpen === true }).catch(() => {});
+        if (ownsRelatedOperation(record)) void resolveRelatedOperation(record, { allowSelection: record.autoOpen === true }).catch(() => {});
     }, 2000),
   );
 }
@@ -1210,9 +1170,7 @@ export async function runRelatedOperation(action, item = null) {
     if (
       !(await confirmAction(
         "关闭侧边会话",
-        persistent
-          ? "关闭标签后保留持久侧边历史，可从会话菜单重新打开；正在执行的任务继续运行。"
-          : "关闭后，此临时侧边会话及其内容将无法恢复。确定关闭吗？",
+        persistent ? "关闭标签后保留持久侧边历史，可从会话菜单重新打开；正在执行的任务继续运行。" : "关闭后，此临时侧边会话及其内容将无法恢复。确定关闭吗？",
         "关闭会话",
         !persistent,
       )) ||
@@ -1276,8 +1234,7 @@ export async function runRelatedOperation(action, item = null) {
   updateComposer();
   if (action === "createSideThread") showSideCreation(record);
   try {
-    const payload =
-      action === "createSideThread" ? { threadId: parentThreadId, ...creationSettings } : { threadId: item.id, parentThreadId };
+    const payload = action === "createSideThread" ? { threadId: parentThreadId, ...creationSettings } : { threadId: item.id, parentThreadId };
     const result = await mutate(action, payload, { receiptId: record.id });
     await finishRelatedOperation(record, result, { allowSelection: true });
   } catch (error) {

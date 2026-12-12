@@ -2002,28 +2002,14 @@ export function countTestHarnessJsSourceReads(source, fileRelPath) {
       }
 
       // 本地薄封装调用（如 readHarnessAsset("features/foo.js")）
-      if (
-        t.kind === "ident" &&
-        helpers.has(t.text) &&
-        tokens[i + 1]?.text === "(" &&
-        tokens[i - 1]?.text !== "." &&
-        tokens[i - 1]?.text !== "function"
-      ) {
+      if (t.kind === "ident" && helpers.has(t.text) && tokens[i + 1]?.text === "(" && tokens[i - 1]?.text !== "." && tokens[i - 1]?.text !== "function") {
         const helper = helpers.get(t.text);
         const closeCall = findMatchingJsDelim(tokens, i + 1, "(", ")");
         const args = splitTopLevelArgs(tokens, i + 2, closeCall);
         if (args.length >= 1) {
           const argVal = evalJsPathSlice(tokens, args[0][0], args[0][1], relPath, env, loopEnv, true);
           if (argVal !== null) {
-            const resolved = evalJsPathSlice(
-              tokens,
-              helper.argStart,
-              helper.argEnd,
-              relPath,
-              env,
-              new Map([[helper.paramName, argVal]]),
-              false,
-            );
+            const resolved = evalJsPathSlice(tokens, helper.argStart, helper.argEnd, relPath, env, new Map([[helper.paramName, argVal]]), false);
             if (isHarnessJsRepoPath(resolved)) {
               hits.push({ line: t.line, target: resolved, kind: `helper:${t.text}` });
             }
@@ -2314,11 +2300,7 @@ export function evaluateArchRatchets(metrics, baselineDoc) {
       details.push(`未格式化文件数上升：${currentFiles.length} > ${bm.maxUnformattedFiles}`);
     }
     const ok = !metrics.rustfmt.toolError && unexpected.length === 0 && currentFiles.length <= bm.maxUnformattedFiles;
-    const conclusion = !ok
-      ? "违规（出现未格式化回归或工具失败）"
-      : currentFiles.length === 0
-        ? "通过"
-        : "通过（未超基线；目标 0，待 R08 清零）";
+    const conclusion = !ok ? "违规（出现未格式化回归或工具失败）" : currentFiles.length === 0 ? "通过" : "通过（未超基线；目标 0，待 R08 清零）";
     pushItem(
       "rustfmt",
       "cargo fmt --all -- --check",
@@ -2342,9 +2324,7 @@ export function evaluateArchRatchets(metrics, baselineDoc) {
       details.push(fm.toolError);
     }
     if (unexpected.length > 0) {
-      details.push(
-        `新增未格式化文件(${unexpected.length})：${unexpected.join(", ")}（请运行 npm --prefix apps/elves-management run format:changed 修复）`,
-      );
+      details.push(`新增未格式化文件(${unexpected.length})：${unexpected.join(", ")}（请运行 npm --prefix apps/elves-management run format:changed 修复）`);
     }
     if (currentFiles.length > bm.maxUnformattedFiles) {
       details.push(`未格式化文件数上升：${currentFiles.length} > ${bm.maxUnformattedFiles}`);
@@ -2382,20 +2362,8 @@ export function evaluateArchRatchets(metrics, baselineDoc) {
     if (metrics.rustFunctionsGte500.count > bm.maxCount) {
       details.push(`数量超基线：${metrics.rustFunctionsGte500.count} > ${bm.maxCount}`);
     }
-    const conclusion = !ok
-      ? "违规（新增或超出 ≥500 行生产函数）"
-      : metrics.rustFunctionsGte500.count === 0
-        ? "通过"
-        : "通过（未超基线；目标 0，待 R06 清零）";
-    pushItem(
-      "rustFunctionsGte500",
-      "≥500 行生产函数",
-      `${metrics.rustFunctionsGte500.count}`,
-      `≤ ${bm.maxCount}（目标 0）`,
-      ok,
-      conclusion,
-      details,
-    );
+    const conclusion = !ok ? "违规（新增或超出 ≥500 行生产函数）" : metrics.rustFunctionsGte500.count === 0 ? "通过" : "通过（未超基线；目标 0，待 R06 清零）";
+    pushItem("rustFunctionsGte500", "≥500 行生产函数", `${metrics.rustFunctionsGte500.count}`, `≤ ${bm.maxCount}（目标 0）`, ok, conclusion, details);
   }
 
   // 3) ≥300 行生产函数
@@ -2422,9 +2390,7 @@ export function evaluateArchRatchets(metrics, baselineDoc) {
     const ok = newKeys.length === 0 && metrics.internalUnderscoreKeys.occurrences <= bm.maxOccurrences;
     const details = [];
     if (newKeys.length > 0) {
-      details.push(
-        `新增未登记内部键(${newKeys.length})：${newKeys.map(k => `${k} @ ${metrics.internalUnderscoreKeys.firstLocationByKey[k]}`).join(", ")}`,
-      );
+      details.push(`新增未登记内部键(${newKeys.length})：${newKeys.map(k => `${k} @ ${metrics.internalUnderscoreKeys.firstLocationByKey[k]}`).join(", ")}`);
     }
     if (metrics.internalUnderscoreKeys.occurrences > bm.maxOccurrences) {
       details.push(`出现次数超基线：${metrics.internalUnderscoreKeys.occurrences} > ${bm.maxOccurrences}`);
@@ -2496,9 +2462,7 @@ export function evaluateArchRatchets(metrics, baselineDoc) {
     for (const [file, cnt] of Object.entries(metrics.testHarnessJsSourceReads.byFile).sort((a, b) => compareAscii(a[0], b[0]))) {
       const cap = Object.prototype.hasOwnProperty.call(maxByFile, file) ? maxByFile[file] : 0;
       if (cnt > cap) {
-        details.push(
-          cap === 0 ? `新文件/清零文件禁止读取 assets/harness/**/*.js：${file}（${cnt} 处）` : `${file} 超过文件封顶：${cnt} > ${cap}`,
-        );
+        details.push(cap === 0 ? `新文件/清零文件禁止读取 assets/harness/**/*.js：${file}（${cnt} 处）` : `${file} 超过文件封顶：${cnt} > ${cap}`);
       }
     }
     if (metrics.testHarnessJsSourceReads.total > bm.maxTotal) {
@@ -2669,12 +2633,7 @@ export function evaluateArchRatchets(metrics, baselineDoc) {
       `≤ ${bm.maxCount}（目标 0）`,
       ok,
       ok ? "通过" : "违规（相对导入兜底次数上升）",
-      ok
-        ? []
-        : [
-            `数量超基线：${cur} > ${bm.maxCount}`,
-            ...metrics.importFallbackChecks.hits.slice(0, 10).map(h => `${h.file}:${h.line} ${h.expr}`),
-          ],
+      ok ? [] : [`数量超基线：${cur} > ${bm.maxCount}`, ...metrics.importFallbackChecks.hits.slice(0, 10).map(h => `${h.file}:${h.line} ${h.expr}`)],
     );
   }
 
@@ -2732,10 +2691,7 @@ export function buildTightenedBaseline(metrics, baselineDoc, meta = {}) {
   // 1b) frontendFormat
   if (prev.frontendFormat && metrics.frontendFormat) {
     const curFrontendFmtFiles = [...metrics.frontendFormat.unformattedFiles].sort(compareAscii);
-    if (
-      curFrontendFmtFiles.length < prev.frontendFormat.maxUnformattedFiles ||
-      curFrontendFmtFiles.length < (prev.frontendFormat.allowedFiles || []).length
-    ) {
+    if (curFrontendFmtFiles.length < prev.frontendFormat.maxUnformattedFiles || curFrontendFmtFiles.length < (prev.frontendFormat.allowedFiles || []).length) {
       nextMetrics.frontendFormat.maxUnformattedFiles = Math.min(prev.frontendFormat.maxUnformattedFiles, curFrontendFmtFiles.length);
       nextMetrics.frontendFormat.allowedFiles = curFrontendFmtFiles;
       changed = true;
@@ -2744,10 +2700,7 @@ export function buildTightenedBaseline(metrics, baselineDoc, meta = {}) {
 
   // 2) ≥500 行生产函数
   const cur500Ids = metrics.rustFunctionsGte500.functions.map(f => f.id).sort(compareAscii);
-  if (
-    metrics.rustFunctionsGte500.count < prev.rustFunctionsGte500.maxCount ||
-    cur500Ids.length < (prev.rustFunctionsGte500.allowedFunctions || []).length
-  ) {
+  if (metrics.rustFunctionsGte500.count < prev.rustFunctionsGte500.maxCount || cur500Ids.length < (prev.rustFunctionsGte500.allowedFunctions || []).length) {
     nextMetrics.rustFunctionsGte500.maxCount = Math.min(prev.rustFunctionsGte500.maxCount, metrics.rustFunctionsGte500.count);
     nextMetrics.rustFunctionsGte500.allowedFunctions = cur500Ids;
     changed = true;
@@ -2765,10 +2718,7 @@ export function buildTightenedBaseline(metrics, baselineDoc, meta = {}) {
     metrics.internalUnderscoreKeys.occurrences < prev.internalUnderscoreKeys.maxOccurrences ||
     curKeys.length < (prev.internalUnderscoreKeys.allowedKeys || []).length
   ) {
-    nextMetrics.internalUnderscoreKeys.maxOccurrences = Math.min(
-      prev.internalUnderscoreKeys.maxOccurrences,
-      metrics.internalUnderscoreKeys.occurrences,
-    );
+    nextMetrics.internalUnderscoreKeys.maxOccurrences = Math.min(prev.internalUnderscoreKeys.maxOccurrences, metrics.internalUnderscoreKeys.occurrences);
     nextMetrics.internalUnderscoreKeys.allowedKeys = curKeys;
     changed = true;
   }

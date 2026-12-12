@@ -3,16 +3,7 @@ import assert from "node:assert/strict";
 import { mockAuxController, mockComposerController, plainPromptParts } from "./composer-fixture.mjs";
 import { forwardPaneEvent } from "./history-fixture.mjs";
 import { moduleLoader, stub, mockModules, loadModules } from "./modules.mjs";
-import {
-  operationErrorState,
-  jsonResponse,
-  linkState,
-  fixtureLoader,
-  cleanupStack,
-  deferred,
-  nextTick as settle,
-  createMemoryStorage,
-} from "./fixtures.mjs";
+import { operationErrorState, jsonResponse, linkState, fixtureLoader, cleanupStack, deferred, nextTick as settle, createMemoryStorage } from "./fixtures.mjs";
 import { TestElement } from "./element.mjs";
 import { loadHarnessCss } from "../harness-css-helper.mjs";
 import { createHarnessModuleLoader, withHarnessMocks } from "../harness-esm-loader.mjs";
@@ -294,8 +285,7 @@ function createCommonBaseMocks({ doc = null, paneRegMock = null, api = asyncNoop
         if (node && opts.label != null) node.textContent = opts.label;
         return node;
       },
-      createButton: ({ label = "", accessibleLabel = "", onClick = noop, className = "" } = {}) =>
-        makeBtn(label, accessibleLabel, onClick, className),
+      createButton: ({ label = "", accessibleLabel = "", onClick = noop, className = "" } = {}) => makeBtn(label, accessibleLabel, onClick, className),
     },
     datetime: {
       DATETIME_HEIGHTS: {},
@@ -469,8 +459,7 @@ function createCommonBaseMocks({ doc = null, paneRegMock = null, api = asyncNoop
         currentClaudeHistoryOrder: () => [],
         completedItem: () => false,
       }),
-    "features/session/instances.js": () =>
-      stub("instances", { enabledInstanceIds: () => ["codex:local"], migrateSessionInstances: p => p }),
+    "features/session/instances.js": () => stub("instances", { enabledInstanceIds: () => ["codex:local"], migrateSessionInstances: p => p }),
     "features/composer/metrics.js": () =>
       stub("metrics", {
         composerMetricsNumber: () => null,
@@ -641,8 +630,7 @@ function createCommonBaseMocks({ doc = null, paneRegMock = null, api = asyncNoop
         draftKey: () => "main",
       }),
     "features/composer/model-identity.js": () => stub("modelIdentity", { modelForId: () => null, modelIdentityMatches: () => false }),
-    "features/messages/message-edit.js": () =>
-      stub("messageEdit", { prepareHistoryPageEditHandoff: noop, queuedEditSubmittingAction: () => null }),
+    "features/messages/message-edit.js": () => stub("messageEdit", { prepareHistoryPageEditHandoff: noop, queuedEditSubmittingAction: () => null }),
     "features/session/related.js": () =>
       stub("related", {
         prepareRelatedSessionExit: () => null,
@@ -691,8 +679,7 @@ function createCommonBaseMocks({ doc = null, paneRegMock = null, api = asyncNoop
         formatScheduledTime: () => "",
         formatMessageTimestamp: () => "",
       }),
-    "features/composer/model-catalog.js": () =>
-      stub("modelCatalog", { modelContextKey: () => "codex:local", reconcileRemoteFastPreference: value => value }),
+    "features/composer/model-catalog.js": () => stub("modelCatalog", { modelContextKey: () => "codex:local", reconcileRemoteFastPreference: value => value }),
     "features/composer/model-choice.js": () => stub("modelChoice"),
     "features/composer/new-chat.js": () => stub("newChat"),
     "features/composer/scheduled-message.js": () =>
@@ -871,8 +858,7 @@ function createCommonBaseMocks({ doc = null, paneRegMock = null, api = asyncNoop
       }),
   };
   const result = { ...base };
-  for (const [key, value] of Object.entries(extra || {}))
-    result[key] = partialMockDefaults[key] ? { ...partialMockDefaults[key](), ...value } : value;
+  for (const [key, value] of Object.entries(extra || {})) result[key] = partialMockDefaults[key] ? { ...partialMockDefaults[key](), ...value } : value;
   return result;
 }
 
@@ -1778,11 +1764,7 @@ async function sideCreationNavigationHarness() {
     handler({
       ...paneReg.pane,
       handleBusEvent(payload) {
-        if (
-          payload?.event?.method === "thread/name/updated" &&
-          typeof payload.params?.name === "string" &&
-          mainState.thread?.id === threadId
-        ) {
+        if (payload?.event?.method === "thread/name/updated" && typeof payload.params?.name === "string" && mainState.thread?.id === threadId) {
           mainState.thread.title = payload.params.name;
         }
       },
@@ -2355,9 +2337,7 @@ async function approvalAreaHarness({
   const stageClasses = new Set();
   if (inDockStage) stageClasses.add("composer-dock-stage");
   if (qaOverlap) stageClasses.add("is-qa-overlap");
-  const queueEl = queueContext
-    ? { hidden: queueContext.hidden === true, getBoundingClientRect: () => ({ height: queueContext.height ?? 0 }) }
-    : null;
+  const queueEl = queueContext ? { hidden: queueContext.hidden === true, getBoundingClientRect: () => ({ height: queueContext.height ?? 0 }) } : null;
   const anchorEl = { getBoundingClientRect: () => ({ height: anchorHeight }) };
   const composerArea = { querySelector: selector => (selector === ".composer-anchor" ? anchorEl : null) };
   const stage = {
@@ -2802,13 +2782,7 @@ async function cachedControlsHarness() {
     globals: { document: doc, window: { addEventListener: noop, removeEventListener: noop } },
   });
 
-  const [stateMod, cacheMod, displayMod, goalStatusMod, queueMod] = await loadModules(loader, [
-    "coreState",
-    "threadCache",
-    "threadDisplay",
-    "status",
-    "queue",
-  ]);
+  const [stateMod, cacheMod, displayMod, goalStatusMod, queueMod] = await loadModules(loader, ["coreState", "threadCache", "threadDisplay", "status", "queue"]);
 
   stateMod.setSession({ device: { id: "display-device", createdAtMs: 1 } });
   stateMod.setConnected(true);
@@ -5737,9 +5711,7 @@ test("普通输入及Skill位置、附件和目标模式的实际改动继续持
   a.context.rememberDraft();
   await a.settled();
   assert.equal(shared.disk.get("main").skills[0]._offset, 2);
-  a.context.currentAttachments = [
-    { kind: "inline", name: "draft.png", mime: "image/png", dataUrl: "data:image/png;base64,ZHJhZnQ=", size: 5 },
-  ];
+  a.context.currentAttachments = [{ kind: "inline", name: "draft.png", mime: "image/png", dataUrl: "data:image/png;base64,ZHJhZnQ=", size: 5 }];
   a.context.rememberDraft();
   await a.settled();
   assert.equal(shared.disk.get("main").attachments[0].dataUrl, a.context.currentAttachments[0].dataUrl);
@@ -5856,10 +5828,7 @@ test("后台迟到的旧队列事件不能覆盖已清空的较新展示快照",
   });
   context.selectedId = "side";
   for (const version of [{ queueEpoch: "native-a", queueRevision: 19 }, {}])
-    context.rememberBackgroundThreadDisplay(
-      { method: "thread/queue/changed" },
-      { threadId: "main", queuedMessages: display.queuedMessages, ...version },
-    );
+    context.rememberBackgroundThreadDisplay({ method: "thread/queue/changed" }, { threadId: "main", queuedMessages: display.queuedMessages, ...version });
   context.selectedId = "main";
   assert.equal(context.currentThreadDisplay().queuedMessages.length, 0);
 });
@@ -6169,10 +6138,7 @@ test("压缩完成的回执和实时事件静默解除锁定，失败仍给出�
     assert.deepEqual(h.notices, []);
   }
   h.context.compactions.set("main", { state: "running", turnId: "turn", itemId: "compact" });
-  h.context.receiveCompactionLifecycle(
-    { method: "turn/completed" },
-    { threadId: "main", turn: { id: "turn", status: "completed", items: [] } },
-  );
+  h.context.receiveCompactionLifecycle({ method: "turn/completed" }, { threadId: "main", turn: { id: "turn", status: "completed", items: [] } });
   assert.equal(h.context.compactionLocked("main"), false);
   assert.deepEqual(h.notices, []);
   h.context.compactions.set("main", { state: "running", turnId: "turn", itemId: "compact" });
@@ -6228,10 +6194,7 @@ test("压缩完成的回执和实时事件静默解除锁定，失败仍给出�
 
   // 进行中且尚未收到条目终态的压缩随所属轮次失败结束时，仍须提示压缩失败。
   h.context.compactions.set("main", { state: "running", turnId: "compact-turn", itemId: "compact-in-flight" });
-  h.context.receiveCompactionLifecycle(
-    { method: "turn/completed" },
-    { threadId: "main", turn: { id: "compact-turn", status: "failed", items: [] } },
-  );
+  h.context.receiveCompactionLifecycle({ method: "turn/completed" }, { threadId: "main", turn: { id: "compact-turn", status: "failed", items: [] } });
   assert.equal(h.context.compactionLocked("main"), false);
   assert.deepEqual(h.notices, [{ message: "上下文压缩失败，请查看原生会话。", error: true }]);
 
@@ -6479,12 +6442,7 @@ test("模型目录统一保存 Fast 档位、实例限制和缓存身份，Ultra
   await withHarnessMocks(
     mocks,
     async loader => {
-      const [stateMod, actionsMod, optStateMod, modelsMod] = await loadModules(loader, [
-        "coreState",
-        "coreActions",
-        "optionsState",
-        "models",
-      ]);
+      const [stateMod, actionsMod, optStateMod, modelsMod] = await loadModules(loader, ["coreState", "coreActions", "optionsState", "models"]);
       actionsMod.registerActions({ updateComposer: noop, scheduleMessages: noop });
       stateMod.setSession({ device: { id: "device-a" } });
       const models = await modelsMod.loadModels(true);
@@ -6735,12 +6693,7 @@ test("服务连接变化后，旧模型读取晚到不能覆盖新目录", async
   await withHarnessMocks(
     mocks,
     async loader => {
-      const [stateMod, actionsMod, optStateMod, modelsMod] = await loadModules(loader, [
-        "coreState",
-        "coreActions",
-        "optionsState",
-        "models",
-      ]);
+      const [stateMod, actionsMod, optStateMod, modelsMod] = await loadModules(loader, ["coreState", "coreActions", "optionsState", "models"]);
       actionsMod.registerActions({ updateComposer: noop, scheduleMessages: noop });
       stateMod.setSession({ device: { id: "model-device" } });
       const oldRead = modelsMod.loadModels(true);

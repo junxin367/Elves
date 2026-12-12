@@ -190,11 +190,7 @@ test("流式输出优化（阶段 2 · 3A）：展开态思考与命令输出原
       firstOutput.scrollHeight = 260;
       firstOutput.scrollTop = 12;
       syncTrackedUserScroll(firstOutput, -148, 12, 160);
-      renderToolOutput(
-        reasonDetails,
-        { id: "r1", type: "reasoning", content: ["第一段思考\n\n第二段增量思考"] },
-        { streaming: true, streamKey: "t1:r1" },
-      );
+      renderToolOutput(reasonDetails, { id: "r1", type: "reasoning", content: ["第一段思考\n\n第二段增量思考"] }, { streaming: true, streamKey: "t1:r1" });
       assert.equal(syncCalls[1].seedIfNew, false, "原位复用期间的新增量才启用平滑匀吐（seedIfNew=false）");
       assert.strictEqual(reasonDetails.querySelector(":scope > .tool-body"), firstBody, "流式增量不得销毁重建 .tool-body");
       assert.strictEqual(firstBody.querySelector(".reasoning-output"), firstOutput, "流式增量不得销毁重建 .reasoning-output");
@@ -202,22 +198,14 @@ test("流式输出优化（阶段 2 · 3A）：展开态思考与命令输出原
 
       // 收起详情后应释放对应的 StreamTextPacer key，防止残留游标导致再次展开重播
       reasonDetails.open = false;
-      renderToolOutput(
-        reasonDetails,
-        { id: "r1", type: "reasoning", content: ["第一段思考\n\n第二段增量思考"] },
-        { streaming: true, streamKey: "t1:r1" },
-      );
+      renderToolOutput(reasonDetails, { id: "r1", type: "reasoning", content: ["第一段思考\n\n第二段增量思考"] }, { streaming: true, streamKey: "t1:r1" });
       assert.deepEqual(droppedKeys, ["t1:r1"]);
 
       // 2) 命令输出展开态原位复用：保留用户点击「显示更多」后的 shown 阈值，并在完成态尾部追加输出时保持贴底
       const cmdDetails = makeNode("details", "tool-item command-item running");
       cmdDetails.open = true;
       const longOut = "a".repeat(25_000);
-      renderToolOutput(
-        cmdDetails,
-        { id: "c1", type: "commandExecution", command: "cargo test", aggregatedOutput: longOut },
-        { streaming: true },
-      );
+      renderToolOutput(cmdDetails, { id: "c1", type: "commandExecution", command: "cargo test", aggregatedOutput: longOut }, { streaming: true });
       const cmdBody = cmdDetails.querySelector(":scope > .tool-body");
       const cmdPre = cmdBody.querySelector(".command-output");
       const cmdMore = cmdBody.children.find(el => el.tagName === "BUTTON" && el.textContent === "显示更多输出");
@@ -1014,9 +1002,7 @@ test("AGY 分页窗口准入与连续后缀不变量：未加载旧轮次更新�
   });
 
   // 1) 前台 events.js + history-state.js + 单源主面板：首屏仅加载最后 4 轮 [6..9]，收到旧轮 [2]/[4] 各类事件均不得尾插建壳
-  const fgTurns = new Map(
-    [6, 7, 8, 9].map(i => [`agy-turn-${i}`, makeTurn(i, i === 8 ? [subCard("card-8", "Recent Reviewer", null)] : [])]),
-  );
+  const fgTurns = new Map([6, 7, 8, 9].map(i => [`agy-turn-${i}`, makeTurn(i, i === 8 ? [subCard("card-8", "Recent Reviewer", null)] : [])]));
   const fgTranscriptEvents = new Map();
   let paneStateRef = null;
 
@@ -1094,17 +1080,10 @@ test("AGY 分页窗口准入与连续后缀不变量：未加载旧轮次更新�
       },
     ),
     async loader => {
-      const [stateMod, paneRegistry, sessionModel, historyStateMod, historyMod, sessionReaderMod, eventsMod, windowedTranscriptMod] =
-        await loadModules(loader, [
-          "coreState",
-          "paneRegistry",
-          "sessionModel",
-          "historyState",
-          "history",
-          "features/conversation/session-reader.js",
-          "events",
-          "windowedTranscript",
-        ]);
+      const [stateMod, paneRegistry, sessionModel, historyStateMod, historyMod, sessionReaderMod, eventsMod, windowedTranscriptMod] = await loadModules(
+        loader,
+        ["coreState", "paneRegistry", "sessionModel", "historyState", "history", "features/conversation/session-reader.js", "events", "windowedTranscript"],
+      );
       const windowController = windowedTranscriptMod.createWindowedTranscriptController();
       windowController.setOlderCursor("6");
 
@@ -1238,9 +1217,7 @@ test("AGY 分页窗口准入与连续后缀不变量：未加载旧轮次更新�
       dataController = sessionReaderMod.createSessionDataController({
         ...mainReaderOptions(fgPane, () => "scope-1"),
         ...callbacks,
-        onEventApplied: callbacks.onEventApplied
-          ? (event, params, detail) => callbacks.onEventApplied(event, params, detail, fgPane)
-          : null,
+        onEventApplied: callbacks.onEventApplied ? (event, params, detail) => callbacks.onEventApplied(event, params, detail, fgPane) : null,
       });
       paneRegistry.registerMainConversationPane(fgPane);
 
@@ -1288,11 +1265,7 @@ test("AGY 分页窗口准入与连续后缀不变量：未加载旧轮次更新�
           item: { id: "cmp-4", type: "contextCompaction", completed: true },
         },
       });
-      assert.deepEqual(
-        [...fgTurns.keys()],
-        ["agy-turn-6", "agy-turn-7", "agy-turn-8", "agy-turn-9"],
-        "已知未加载历史轮次收到任何实时事件均不得追加到会话末尾",
-      );
+      assert.deepEqual([...fgTurns.keys()], ["agy-turn-6", "agy-turn-7", "agy-turn-8", "agy-turn-9"], "已知未加载历史轮次收到任何实时事件均不得追加到会话末尾");
       assert.equal(fgTranscriptEvents.has("agy-turn-4:cmp-4"), false, "被忽略的未加载旧轮次不得污染 transcriptEvents");
 
       // 已加载在首屏的 turn[8] 收到 item/updated 时照常原位更新 agentThreadId 与 completed 终态
@@ -1420,11 +1393,7 @@ test("AGY 分页窗口准入与连续后缀不变量：未加载旧轮次更新�
       const bgStore = liveStore.getLiveThreadStore("scope-bg", agyId);
       assert.equal(ignoredBg, false);
       assert.equal(ignoredBgCompleted, false);
-      assert.deepEqual(
-        [...bgStore.turns.keys()],
-        ["agy-turn-6", "agy-turn-7", "agy-turn-8", "agy-turn-9"],
-        "后台状态池不得把未加载历史轮次的事件尾插为新轮次",
-      );
+      assert.deepEqual([...bgStore.turns.keys()], ["agy-turn-6", "agy-turn-7", "agy-turn-8", "agy-turn-9"], "后台状态池不得把未加载历史轮次的事件尾插为新轮次");
       assert.equal(bgStore.knownTurnCount, 10, "忽略未加载旧轮次不得误增 knownTurnCount");
 
       const updatedBg = liveIngest.ingestBackgroundThreadEvent(
@@ -1544,20 +1513,12 @@ test("切会话响应优化回归：流式 delta 走局部快路径、0ms 立即
       assert.equal(pendingQueued.get("turn-1:cmd-1"), nextCmd, "展开态命令应进入合帧队列");
       assert.strictEqual(renderedItems.get("turn-1:cmd-1").item, oldCmd, "展开态命令在 RAF 实际渲染前不得提前覆盖 cached.item");
       pane.scheduleMessages();
-      assert.strictEqual(
-        renderedItems.get("turn-1:cmd-1").item,
-        oldCmd,
-        "同帧被 scheduleMessages() 抢占取消后 cached.item 仍须保留旧引用以便全量重绘",
-      );
+      assert.strictEqual(renderedItems.get("turn-1:cmd-1").item, oldCmd, "同帧被 scheduleMessages() 抢占取消后 cached.item 仍须保留旧引用以便全量重绘");
       const unseededMsg = { id: "msg-2", type: "agentMessage", text: "旧文本" };
       renderedItems.set("turn-1:msg-2", { item: unseededMsg, node: { isConnected: true, tagName: "ARTICLE" } });
       const updatedUnseeded = { id: "msg-2", type: "agentMessage", text: "新文本" };
       scheduleStreamItemUpdateFor(pane, "turn-1", updatedUnseeded);
-      assert.strictEqual(
-        renderedItems.get("turn-1:msg-2").item,
-        unseededMsg,
-        "feedStreamText 未接管回退全量渲染时不得提前覆写 cached.item",
-      );
+      assert.strictEqual(renderedItems.get("turn-1:msg-2").item, unseededMsg, "feedStreamText 未接管回退全量渲染时不得提前覆写 cached.item");
     },
   );
   pacer.clearStreamPacer();
@@ -1721,10 +1682,7 @@ test("切会话响应优化回归：流式 delta 走局部快路径、0ms 立即
       assert.equal(nodes.get("#thread-title").textContent, "目标会话", "未等 50ms IDB 就应立即展示摘要标题");
       assert.ok(timeline.includes("renderSidebar"), "未等 50ms IDB 就应立即高亮目标侧栏行");
       assert.ok(timeline.indexOf("history") < timeline.indexOf("updateComposer"), "核心 history 须抢先于 updateComposer 辅助请求发出");
-      assert.ok(
-        timeline.indexOf("/api/read/thread") < timeline.indexOf("updateComposer"),
-        "核心 thread 须抢先于 updateComposer 辅助请求发出",
-      );
+      assert.ok(timeline.indexOf("/api/read/thread") < timeline.indexOf("updateComposer"), "核心 thread 须抢先于 updateComposer 辅助请求发出");
       assert.deepEqual(timeline[0], ["rememberTranscript", true], "切会话须以 deferPersist: true 延后旧会话重型落盘");
       releaseDiskRead(null);
       await switching;
@@ -2420,10 +2378,7 @@ test("三轮深审回归：单通道 WS 应用层 504 不标脏主通道、只�
         origin: "http://127.0.0.1:45223",
         secondaryChannel: false,
       };
-      await assert.rejects(
-        api("/api/read/thread", { threadId: "agy-1" }),
-        err => err?.code === 504 && /Antigravity ACP 请求超时/.test(err.message),
-      );
+      await assert.rejects(api("/api/read/thread", { threadId: "agy-1" }), err => err?.code === 504 && /Antigravity ACP 请求超时/.test(err.message));
       assert.deepEqual(unavailableOrigins, [], "单通道应用层 504 严禁标记唯一主通道为 unavailable");
       assert.equal(httpCalls.length, 0, "应用层 504 不得回落 HTTP 重放");
 
@@ -2488,11 +2443,7 @@ test("三轮深审回归：单通道 WS 应用层 504 不标脏主通道、只�
     });
     assert.deepEqual(observed[0], { hasCfg: false, explicitClear: false }, "冷启动初始注册 null 不得标为 explicitClear");
     channels.clearRemoteChannels();
-    assert.deepEqual(
-      observed.at(-1),
-      { hasCfg: false, explicitClear: true },
-      "即便冷启动尚未发现配置，显式 clearRemoteChannels 也必须发出 explicitClear",
-    );
+    assert.deepEqual(observed.at(-1), { hasCfg: false, explicitClear: true }, "即便冷启动尚未发现配置，显式 clearRemoteChannels 也必须发出 explicitClear");
     stopObs();
 
     const cfgBase = {
@@ -2544,11 +2495,7 @@ test("三轮深审回归：单通道 WS 应用层 504 不标脏主通道、只�
       },
       { preserveReadyMeasurements: false },
     );
-    assert.equal(
-      latestMeasurements.find(m => m.origin === "http://127.0.0.1:45223")?.status,
-      "unknown",
-      "主动重置必须清除过期 unavailable",
-    );
+    assert.equal(latestMeasurements.find(m => m.origin === "http://127.0.0.1:45223")?.status, "unknown", "主动重置必须清除过期 unavailable");
     stopObs2();
     channels.clearRemoteChannels();
   } finally {
@@ -2705,11 +2652,7 @@ test("五轮深审回归：requestRemote remainingRoutes 尊重调用方 unavail
       ),
       /primary network error/,
     );
-    assert.deepEqual(
-      fetchedUrls,
-      ["http://127.0.0.1:45223/api/read/thread"],
-      "remainingRoutes 必须尊重调用方标脏的 unavailable，严禁再次打向刚故障次通道",
-    );
+    assert.deepEqual(fetchedUrls, ["http://127.0.0.1:45223/api/read/thread"], "remainingRoutes 必须尊重调用方标脏的 unavailable，严禁再次打向刚故障次通道");
     channels.clearRemoteChannels();
   } finally {
     globalThis.fetch = origFetch;
@@ -3595,11 +3538,7 @@ test("Antigravity 被动异步唤醒时末轮 completed 轮次可联动运行态
 
         // 命中权威 passiveActiveTurnId 且非子代理、非压缩锁定：turnRunning=true 传给 finalMessageIndex，不展示“已停止”
         const activeHit = runRender({ viewKind: "thread", passiveActiveTurnId: "t-last", compaction: false });
-        assert.deepEqual(
-          activeHit.lastCall,
-          { turnId: "t-last", running: true },
-          "命中 passiveActiveTurnId 须向 finalMessageIndex 传入 running: true",
-        );
+        assert.deepEqual(activeHit.lastCall, { turnId: "t-last", running: true }, "命中 passiveActiveTurnId 须向 finalMessageIndex 传入 running: true");
         assert.equal(activeHit.hasStoppedMarker, false, "被唤醒续跑中的 interrupted 末轮不得同时展示“已停止”");
 
         // 子代理视图不得误把旧末轮复活
@@ -3681,9 +3620,7 @@ test("Antigravity 被动异步唤醒时末轮 completed 轮次可联动运行态
   );
 
   // 2) seedStreamPacerFromTurns 对 completed 末轮内的 inProgress 流式消息同样打底，切回不从第 0 字重播。
-  const { clearStreamPacer, seedStreamPacerFromTurns, syncStreamText } = await import(
-    "../../assets/harness/features/conversation/stream-pacer.js"
-  );
+  const { clearStreamPacer, seedStreamPacerFromTurns, syncStreamText } = await import("../../assets/harness/features/conversation/stream-pacer.js");
   const prevMatchMedia = globalThis.matchMedia;
   const prevDoc = globalThis.document;
   const prevRaf = globalThis.requestAnimationFrame;
@@ -3986,11 +3923,7 @@ test("Antigravity 被动异步唤醒时末轮 completed 轮次可联动运行态
         const listMod = await loader.importModule("features/sidebar/list.js");
         await listMod.loadSidebar(null, { fresh: true });
         await new Promise(r => realSetTimeout(r, 0));
-        assert.deepEqual(
-          markReadPayloads,
-          [{ threadId: "proj-only-thread" }],
-          "sidebar/list.js 自动已读检查必须覆盖 projects[].threads 内的当前会话",
-        );
+        assert.deepEqual(markReadPayloads, [{ threadId: "proj-only-thread" }], "sidebar/list.js 自动已读检查必须覆盖 projects[].threads 内的当前会话");
       },
       {
         globals: {
@@ -4449,12 +4382,7 @@ test("Antigravity 被动异步唤醒时末轮 completed 轮次可联动运行态
       syncEditableCalls = 0;
       scheduleReloadCalls.length = 0;
       mockMainPane.state.historyInitialized = false;
-      cbs.onEventApplied(
-        { method: "thread/status/changed" },
-        { status: { type: "active" }, passiveActiveTurnId: "t-missing" },
-        {},
-        mockMainPane,
-      );
+      cbs.onEventApplied({ method: "thread/status/changed" }, { status: { type: "active" }, passiveActiveTurnId: "t-missing" }, {}, mockMainPane);
       assert.equal(syncEditableCalls, 1, "主面板进入被动唤醒必须同步撤下旧编辑态");
       assert.equal(scheduleReloadCalls.length, 1, "冷切在途进入被动唤醒必须调度补拉");
 

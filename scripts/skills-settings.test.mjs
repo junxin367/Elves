@@ -80,30 +80,18 @@ test("Skills 筛选、大小格式化与表单校验", () => {
   assert.equal(dup.valid, false);
   assert.match(dup.errors.id, /已存在/);
 
-  const reserved = validateSkillDraft(
-    { id: "CON", name: "Bad", description: "", body: "# Steps" },
-    { mode: "create", existingIds: new Set() },
-  );
+  const reserved = validateSkillDraft({ id: "CON", name: "Bad", description: "", body: "# Steps" }, { mode: "create", existingIds: new Set() });
   assert.equal(reserved.valid, false);
   assert.match(reserved.errors.id, /保留/);
 
-  const dotStart = validateSkillDraft(
-    { id: ".hidden", name: "Bad", description: "", body: "# Steps" },
-    { mode: "create", existingIds: new Set() },
-  );
+  const dotStart = validateSkillDraft({ id: ".hidden", name: "Bad", description: "", body: "# Steps" }, { mode: "create", existingIds: new Set() });
   assert.equal(dotStart.valid, false);
 
-  const emptyBody = validateSkillDraft(
-    { id: "valid-skill", name: "Valid", description: "ok", body: "   " },
-    { mode: "create", existingIds: new Set() },
-  );
+  const emptyBody = validateSkillDraft({ id: "valid-skill", name: "Valid", description: "ok", body: "   " }, { mode: "create", existingIds: new Set() });
   assert.equal(emptyBody.valid, false);
   assert.match(emptyBody.errors.body, /正文/);
 
-  const ok = validateSkillDraft(
-    { id: "valid-skill", name: "Valid", description: "ok", body: "# Run\nDo stuff." },
-    { mode: "create", existingIds: new Set() },
-  );
+  const ok = validateSkillDraft({ id: "valid-skill", name: "Valid", description: "ok", body: "# Run\nDo stuff." }, { mode: "create", existingIds: new Set() });
   assert.equal(ok.valid, true);
 });
 
@@ -519,10 +507,7 @@ test("Skills 设置菜单、空态图标统一为 skillCard，环境分组 WSL �
 
   // 2) 真实挂载 skills-settings.js：校验桌面与移动端 WSL 图标复用原生 wslIcon，以及列表空态与搜索空态图标统一为 skillCard
   const stateBlockCalls = [];
-  const instancesWithCustomWsl = [
-    ...LOCAL_3,
-    { id: "claude:wsl:arch", backend: "claude", name: "Claude", distribution: "Arch", isWsl: true, available: true },
-  ];
+  const instancesWithCustomWsl = [...LOCAL_3, { id: "claude:wsl:arch", backend: "claude", name: "Claude", distribution: "Arch", isWsl: true, available: true }];
   let mockInstances = instancesWithCustomWsl;
   let mockSkills = [{ id: "demo-skill", name: "Demo Skill", description: "desc", enabled: { "codex:local": true } }];
   const h = await mountRealSettingsPageHarness({
@@ -692,9 +677,7 @@ test("直读 ~/.agents/skills 的实例（Codex / Antigravity）在矩阵与新�
       remoteMasked: false,
       readOnly: false,
       instances: directInstances,
-      skills: [
-        { id: "root-cause", name: "Root Cause", enabled: { "codex:local": true, "claude:local": false, "antigravity:local": false } },
-      ],
+      skills: [{ id: "root-cause", name: "Root Cause", enabled: { "codex:local": true, "claude:local": false, "antigravity:local": false } }],
       discovered: [],
     }),
   });
@@ -969,10 +952,7 @@ test("Skill 与 MCP 管理名称右侧标签与名称等高（18px）并保持�
   for (const sel of [".mcp-name-main > .ui-badge.mcp-badge-mono", ".mcp-import-item-top > .ui-badge.mcp-badge-mono"]) {
     assert.equal(css.getDeclarationValue(sel, "padding"), "0 5px", `${sel} 等宽标签内边距应为 0 5px`);
   }
-  assert.equal(
-    css.getDeclarationValue(".mcp-name-main > .ui-badge.skill-id-badge", "line-height"),
-    "calc(var(--mcp-name-line-height,18px) - 2px)",
-  );
+  assert.equal(css.getDeclarationValue(".mcp-name-main > .ui-badge.skill-id-badge", "line-height"), "calc(var(--mcp-name-line-height,18px) - 2px)");
 });
 
 test("Skills 并发调度器支持跨实例并发、同实例串行、批量按目标汇合与源目录独占互斥，并校验 snapshotSeq 防回滚", async () => {
@@ -1086,9 +1066,7 @@ test("Skills 并发调度器支持跨实例并发、同实例串行、批量按�
         snapshotSeq: 12,
         batchReport: {
           succeeded: ["codex:local"],
-          failed: [
-            { instanceId: "claude:local", errorCode: "revisionConflict", conflictInstanceId: "claude:local", message: "目录已变化" },
-          ],
+          failed: [{ instanceId: "claude:local", errorCode: "revisionConflict", conflictInstanceId: "claude:local", message: "目录已变化" }],
         },
       };
     },
@@ -1220,11 +1198,7 @@ test("Skills 并发调度器支持跨实例并发、同实例串行、批量按�
     resolveCodex();
     await new Promise(resolve => setTimeout(resolve, 0));
     assert.equal(hConc.host.querySelector('[data-mcp-focus="cell:root-cause::claude:local"]')?.checked, false);
-    assert.equal(
-      hConc.host.querySelector('[data-mcp-focus="cell:root-cause::codex:local"]')?.checked,
-      true,
-      "较旧 snapshotSeq 响应不得覆盖较新快照",
-    );
+    assert.equal(hConc.host.querySelector('[data-mcp-focus="cell:root-cause::codex:local"]')?.checked, true, "较旧 snapshotSeq 响应不得覆盖较新快照");
 
     // 冲突锁定态忽略广播，点击重新读取 forceSeq=true 强制覆盖并解除冲突
     conflictNext = true;

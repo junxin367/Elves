@@ -555,11 +555,7 @@ test("[行内 @文件提及] 纯规则：格式化、提取、防误伤、同名
 
   // 6) Codex 原生 UserInput::Mention 去重（保护暂存上传目录不被误吞）
   assert.equal(
-    isMentionOwnedByInlineFileMentions(
-      "E:\\repo\\crates\\elves-harness\\src\\quote_refs.rs",
-      "对比 @crates/elves-harness/src/quote_refs.rs",
-      "E:\\repo",
-    ),
+    isMentionOwnedByInlineFileMentions("E:\\repo\\crates\\elves-harness\\src\\quote_refs.rs", "对比 @crates/elves-harness/src/quote_refs.rs", "E:\\repo"),
     true,
   );
   assert.equal(
@@ -866,8 +862,7 @@ test("[会话右键引用提速] 预热在途去重、缓存同步命中、WSL/m
       querySelectorAll(sel) {
         const res = [];
         for (const c of children) {
-          if (sel === "button" ? c.tag === "button" : sel === "button:not(:disabled)" ? c.tag === "button" && !c.disabled : false)
-            res.push(c);
+          if (sel === "button" ? c.tag === "button" : sel === "button:not(:disabled)" ? c.tag === "button" && !c.disabled : false) res.push(c);
           res.push(...(c.querySelectorAll?.(sel) || []));
         }
         return res;
@@ -1545,11 +1540,7 @@ test("[行内 @文件提及] @ 候选弹窗菜单项禁用 hover 提示（移除
         className: "file-mention-option",
       });
       assert.deepEqual(collectTitles(item), [], "suppressTooltip=true 时按钮、文件名与路径描述均不得带 title 属性");
-      assert.equal(
-        item.getAttribute("aria-label"),
-        "文件 scripts/harness-source.mjs（变更 M）",
-        "移除 hover 提示时须保留 aria-label 无障碍朗读",
-      );
+      assert.equal(item.getAttribute("aria-label"), "文件 scripts/harness-source.mjs（变更 M）", "移除 hover 提示时须保留 aria-label 无障碍朗读");
 
       const defaultItem = createMenuItem({
         label: "demo",
@@ -2248,11 +2239,7 @@ test("[跨项目 @file 收口] 绝对路径气泡渲染与去重、跨项目重�
           getContext: () => ({ authorizationKey: "auth-1", contextKey: "thread-1", threadId: "thread-1", projectId: "proj-main" }),
         });
         tools.open("files", { projectId: "proj-a" });
-        assert.deepEqual(
-          openedTabs.at(-1),
-          { kind: "files", sourceProjectId: "proj-a" },
-          "session-tools.open 应将跨项目 projectId 透传为 sourceProjectId",
-        );
+        assert.deepEqual(openedTabs.at(-1), { kind: "files", sourceProjectId: "proj-a" }, "session-tools.open 应将跨项目 projectId 透传为 sourceProjectId");
         tools.open("files");
         assert.deepEqual(openedTabs.at(-1), { kind: "files" }, "未指定跨项目 projectId 时不附加 sourceProjectId");
         tools.dispose?.();
@@ -2323,11 +2310,7 @@ test("[第 2 轮架构收敛回归] WSL UNC 气泡属性保留与安全边界、
 
   // 3) WSL UNC 与 //wsl$/ 去重归一化
   assert.equal(
-    isMentionOwnedByInlineFileMentions(
-      "\\\\wsl.localhost\\Ubuntu\\home\\u\\projA\\app.ts",
-      "看下 @//wsl$/Ubuntu/home/u/projA/app.ts",
-      "E:/code/projB",
-    ),
+    isMentionOwnedByInlineFileMentions("\\\\wsl.localhost\\Ubuntu\\home\\u\\projA\\app.ts", "看下 @//wsl$/Ubuntu/home/u/projA/app.ts", "E:/code/projB"),
     true,
   );
 

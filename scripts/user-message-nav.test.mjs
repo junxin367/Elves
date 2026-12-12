@@ -306,10 +306,7 @@ function createMiniElement(tagName, ownerDocument, className = "") {
     append(...nodes) {
       for (const raw of nodes) {
         if (raw == null || raw === false) continue;
-        const node =
-          typeof raw === "string" || typeof raw === "number"
-            ? { nodeType: 3, nodeValue: String(raw), parentNode: this, parentElement: this }
-            : raw;
+        const node = typeof raw === "string" || typeof raw === "number" ? { nodeType: 3, nodeValue: String(raw), parentNode: this, parentElement: this } : raw;
         if (node.parentNode && node.parentNode !== this) node.remove?.();
         node.parentNode = this;
         node.parentElement = this;
@@ -1502,10 +1499,7 @@ test("user-message-nav: 预览卡产出芯片（最多 2 项 + +N / 无产出隐
     assert.equal(replyEl.classList.contains("is-loading"), true);
     assert.match(replyEl.textContent, /正在加载/);
 
-    localTurns = [
-      makeTurn(0, { id: "t-0", turnSeq: 0, userText: "远端未加载第 0 轮", replyText: "补载回来的真实历史回复" }),
-      ...localTurns,
-    ];
+    localTurns = [makeTurn(0, { id: "t-0", turnSeq: 0, userText: "远端未加载第 0 轮", replyText: "补载回来的真实历史回复" }), ...localTurns];
     nodeMap = attachRenderedTurnNodes(doc, messagesEl, localTurns, { contentLeft: 80 });
     resolveJump({ ok: true });
     await sleep(10);
@@ -1596,22 +1590,10 @@ test("user-message-nav: features.css 样式均严格归属合法 @layer 并包�
 
   // 邻项波浪长度进度（默认 6px，3/2/1/0 对应 10/14/20/26px）
   assert.equal(sheet.getDeclarationValue(".user-msg-nav-bar", "width", { layer: "features" }), "6px");
-  assert.equal(
-    sheet.getDeclarationValue('.user-msg-nav-tick[data-proximity="3"] > .user-msg-nav-bar', "width", { layer: "features" }),
-    "10px",
-  );
-  assert.equal(
-    sheet.getDeclarationValue('.user-msg-nav-tick[data-proximity="2"] > .user-msg-nav-bar', "width", { layer: "features" }),
-    "14px",
-  );
-  assert.equal(
-    sheet.getDeclarationValue('.user-msg-nav-tick[data-proximity="1"] > .user-msg-nav-bar', "width", { layer: "features" }),
-    "20px",
-  );
-  assert.equal(
-    sheet.getDeclarationValue('.user-msg-nav-tick[data-proximity="0"] > .user-msg-nav-bar', "width", { layer: "features" }),
-    "26px",
-  );
+  assert.equal(sheet.getDeclarationValue('.user-msg-nav-tick[data-proximity="3"] > .user-msg-nav-bar', "width", { layer: "features" }), "10px");
+  assert.equal(sheet.getDeclarationValue('.user-msg-nav-tick[data-proximity="2"] > .user-msg-nav-bar', "width", { layer: "features" }), "14px");
+  assert.equal(sheet.getDeclarationValue('.user-msg-nav-tick[data-proximity="1"] > .user-msg-nav-bar', "width", { layer: "features" }), "20px");
+  assert.equal(sheet.getDeclarationValue('.user-msg-nav-tick[data-proximity="0"] > .user-msg-nav-bar', "width", { layer: "features" }), "26px");
 
   // 预览卡脱离文档流且支持 prefers-reduced-motion 降级
   assert.equal(sheet.getDeclarationValue(".user-msg-nav-preview", "position", { layer: "features" }), "absolute");

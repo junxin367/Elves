@@ -74,8 +74,7 @@ export function applyBlockingRequestsSnapshot(id, requests, snapshot = null, { r
       if (state.epoch) {
         state.retiredEpochs.add(state.epoch);
         ++state.sourceVersion;
-        for (const [key, reply] of approvalReplies)
-          if (reply.deviceId === session?.device.id && reply.threadId === id) approvalReplies.delete(key);
+        for (const [key, reply] of approvalReplies) if (reply.deviceId === session?.device.id && reply.threadId === id) approvalReplies.delete(key);
       }
       state.epoch = snapshot.requestsEpoch;
       state.completed.clear();
@@ -88,8 +87,7 @@ export function applyBlockingRequestsSnapshot(id, requests, snapshot = null, { r
   // 必须连同异步问答保存并核对，不能在阻塞请求筛选时丢掉；旧的未声明完整快照仍只替换阻塞部分。
   state.includesAsyncQuestions = requestsSnapshotIsVersioned(snapshot) || snapshot?.requestsKnown === true;
   state.requests = requests.filter(
-    request =>
-      (state.epoch && (readVersion === null || readVersion === state.generation)) || !state.completed.has(JSON.stringify(request.id)),
+    request => (state.epoch && (readVersion === null || readVersion === state.generation)) || !state.completed.has(JSON.stringify(request.id)),
   );
   ++state.generation;
   for (const [key, reply] of approvalReplies) {
@@ -201,13 +199,7 @@ export async function submitBlockingRequest(
 ) {
   const activeThread = options?.thread || readMainSessionState().thread;
   const targetOnline = backendConnected(activeThread || requestThreadId);
-  if (
-    !targetOnline ||
-    threadReadOnly(requestThreadId) ||
-    !approvalsAllowed(activeThread || requestThreadId) ||
-    activeThread?.id !== requestThreadId
-  )
-    return;
+  if (!targetOnline || threadReadOnly(requestThreadId) || !approvalsAllowed(activeThread || requestThreadId) || activeThread?.id !== requestThreadId) return;
   const current = (activeThread.requests || []).find(value => value.id === request.id && value.method === request.method);
   if (!current || blockingApprovalIdentity(requestThreadId, current) !== identity) return;
   const deviceId = session.device.id,
@@ -373,13 +365,7 @@ export async function submitAsyncQuestion(
 ) {
   const activeThread = targetThread || readMainSessionState().thread;
   const targetOnline = backendConnected(activeThread || requestThreadId);
-  if (
-    !targetOnline ||
-    threadReadOnly(requestThreadId) ||
-    !approvalsAllowed(activeThread || requestThreadId) ||
-    activeThread?.id !== requestThreadId
-  )
-    return;
+  if (!targetOnline || threadReadOnly(requestThreadId) || !approvalsAllowed(activeThread || requestThreadId) || activeThread?.id !== requestThreadId) return;
   const key = JSON.stringify([session.device.id, requestThreadId, request.id]);
   if (questionReplyReceipts.has(key) || request.params?.submissionState) return;
   const record = {
@@ -390,8 +376,7 @@ export async function submitAsyncQuestion(
     state: "pending",
     ...(skip ? { skip: true } : {}),
   };
-  const notice = (message, error = false) =>
-    receiptNotice({ deviceId: record.deviceId, payload: { threadId: requestThreadId } }, message, error);
+  const notice = (message, error = false) => receiptNotice({ deviceId: record.deviceId, payload: { threadId: requestThreadId } }, message, error);
   try {
     setQuestionReceipt(key, record);
   } catch (error) {

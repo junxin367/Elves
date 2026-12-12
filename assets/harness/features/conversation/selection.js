@@ -265,8 +265,7 @@ export async function selectThread(
   const focusRelatedInput = focusSideInput && nextRelatedView?.kind === "side";
   if (nextRelatedView && !canSelectRelatedView(nextRelatedView, id)) {
     const parent = nextRelatedView.openedFromThreadId || nextRelatedView.parentThreadId;
-    if (validRelatedThreadId(parent) && parent !== id)
-      return selectThread(parent, { closeSidebar, force, relatedView: null, replaceHistory: true });
+    if (validRelatedThreadId(parent) && parent !== id) return selectThread(parent, { closeSidebar, force, relatedView: null, replaceHistory: true });
     return showWelcome();
   }
   const currentRelatedView = normalizeRelatedView(relatedSessionView, mainState.selectedId);
@@ -287,10 +286,7 @@ export async function selectThread(
       ? initialThread
       : null;
   if (threadDeleted(id)) {
-    const relatedParentDeleted = !!(
-      currentRelatedView &&
-      (currentRelatedView.openedFromThreadId === id || currentRelatedView.parentThreadId === id)
-    );
+    const relatedParentDeleted = !!(currentRelatedView && (currentRelatedView.openedFromThreadId === id || currentRelatedView.parentThreadId === id));
     if (!mainState.selectedId || mainState.selectedId === id) {
       applyThreadDeletion(id);
     } else if (relatedParentDeleted) {
@@ -349,8 +345,7 @@ export async function selectThread(
     rememberTranscript({
       retainView: true,
       deferPersist: true,
-      retainRelatedParent:
-        !!nextRelatedView && mainState.selectedId === (nextRelatedView.openedFromThreadId || nextRelatedView.parentThreadId),
+      retainRelatedParent: !!nextRelatedView && mainState.selectedId === (nextRelatedView.openedFromThreadId || nextRelatedView.parentThreadId),
     });
   else removeLiveThreadStore(privateInputScope(session), id);
   if (
@@ -431,8 +426,7 @@ export async function selectThread(
   const readDisplay = !hadCachedDisplay && nextRelatedView?.kind !== "side";
   // 用户明确要求：首次阅读会话（含重启/刷新后首次打开）在线时直接从「加载中」过渡到服务端最新内容，
   // 不先闪现 IndexedDB 里的旧轮次；仅首次冷启动 SSE 正常握手（非错误重连退避）视作在线态，明确离线或断连退避时回退持久化快照。
-  const inErrorBackoff =
-    (typeof streamRetry !== "undefined" && streamRetry != null) || (typeof streamBackoff === "number" && streamBackoff > 1000);
+  const inErrorBackoff = (typeof streamRetry !== "undefined" && streamRetry != null) || (typeof streamBackoff === "number" && streamBackoff > 1000);
   const streamConnecting = typeof EventSource !== "undefined" && stream?.readyState === EventSource.CONNECTING && !inErrorBackoff;
   const offlineFallback = (typeof navigator !== "undefined" && navigator.onLine === false) || (!getConnected() && !streamConnecting);
   const readTranscript = !force && !initialSide && !preparedView && !cached && offlineFallback;
@@ -447,8 +441,7 @@ export async function selectThread(
   // 立即呈现侧栏高亮与顶栏摘要标题（不等待 50ms 磁盘缓存补读），满足点击后即时视觉反馈并消除误判未点击的二次重入。
   const applySelectionHeader = () => {
     const curThread = mainState.thread;
-    $("#thread-title").textContent =
-      initialSide?.title || relatedSessionView?.name || curThread?.title || summary?.title || cached?.title || "正在打开会话";
+    $("#thread-title").textContent = initialSide?.title || relatedSessionView?.name || curThread?.title || summary?.title || cached?.title || "正在打开会话";
     $("#thread-path").textContent =
       threadLocation(initialSide) || threadLocation(curThread) || threadLocation(summary) || threadLocation(cached) || "正在读取会话设置…";
   };
@@ -504,9 +497,7 @@ export async function selectThread(
           ...reconcileRemoteFastPreference(display, fastReadVersion, mainPane),
           ...(usageChanged ? { tokenUsage: nextUsage } : {}),
           ...(goalChanged ? { goal: nextGoal } : {}),
-          ...(queueChanged && Array.isArray(nextQueue)
-            ? { queuedMessages: nextQueue, queueSnapshotVersion: mainState.queueSnapshotVersion }
-            : {}),
+          ...(queueChanged && Array.isArray(nextQueue) ? { queuedMessages: nextQueue, queueSnapshotVersion: mainState.queueSnapshotVersion } : {}),
         },
         { persist: usageChanged },
       );

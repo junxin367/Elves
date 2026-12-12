@@ -75,8 +75,7 @@ export function splitQuestionOptionDisplay(rawLabel, explicitDescription = "") {
 // 使用内联 span 节点包裹正文以同时兼容浏览器 DOM 与无 document.createTextNode 的单元测试环境。
 export function appendQuestionOptionLabel(container, display) {
   const label = typeof display === "string" ? display : String(display?.label ?? "");
-  const position =
-    display && typeof display === "object" && display.recommended ? (display.recommendedPosition === "prefix" ? "prefix" : "suffix") : null;
+  const position = display && typeof display === "object" && display.recommended ? (display.recommendedPosition === "prefix" ? "prefix" : "suffix") : null;
   const textNode = element("span", "question-option-label-text", label);
   if (!position) {
     container.append(textNode);
@@ -225,17 +224,12 @@ export function elicitationContent(questions, draft) {
     const values = (question.options || []).map(option => option.value);
     if (question.kind === "multiSelect") {
       if (!Array.isArray(value) || new Set(value).size !== value.length || value.some(item => !values.includes(item))) fail();
-      if (
-        (question.minItems != null && value.length < question.minItems) ||
-        (question.maxItems != null && value.length > question.maxItems)
-      )
-        fail();
+      if ((question.minItems != null && value.length < question.minItems) || (question.maxItems != null && value.length > question.maxItems)) fail();
       value = [...value];
     } else if (question.kind === "boolean") {
       if (typeof value !== "boolean") fail();
     } else if (question.kind === "integer" || question.kind === "number") {
-      if (typeof value !== "number" && (typeof value !== "string" || !/^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/.test(value.trim())))
-        fail();
+      if (typeof value !== "number" && (typeof value !== "string" || !/^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/.test(value.trim()))) fail();
       value = Number(value);
       if (
         !Number.isFinite(value) ||
@@ -247,8 +241,7 @@ export function elicitationContent(questions, draft) {
     } else if (question.kind === "string" || question.kind === "singleSelect") {
       if (typeof value !== "string" || (question.kind === "singleSelect" && !values.includes(value))) fail();
       const length = Array.from(value).length;
-      if ((question.minLength != null && length < question.minLength) || (question.maxLength != null && length > question.maxLength))
-        fail();
+      if ((question.minLength != null && length < question.minLength) || (question.maxLength != null && length > question.maxLength)) fail();
     } else fail();
     entries.push([question.id, value]);
   }
@@ -263,8 +256,7 @@ export function renderElicitationForm(card, actions, request, draft, reply) {
     // 仅采用原生显式默认值；false、0 和空数组有效，不能自动选中第一项。
     if (!draft.has(question.id) && Object.hasOwn(question, "default"))
       draft.set(question.id, Array.isArray(question.default) ? [...question.default] : question.default);
-    if (otherQuestion && !draft.has(otherQuestion.id) && Object.hasOwn(otherQuestion, "default"))
-      draft.set(otherQuestion.id, otherQuestion.default);
+    if (otherQuestion && !draft.has(otherQuestion.id) && Object.hasOwn(otherQuestion, "default")) draft.set(otherQuestion.id, otherQuestion.default);
     const title = question.question || question.id;
     const field = element("div", "question-label question-field");
     field.setAttribute("role", "group");
@@ -280,10 +272,7 @@ export function renderElicitationForm(card, actions, request, draft, reply) {
     );
     if (question.description) field.append(element("p", "question-field-desc muted", question.description));
     if (["singleSelect", "multiSelect", "boolean"].includes(question.kind)) {
-      const choices = element(
-        "div",
-        `question-options question-options--list${question.kind === "boolean" ? " question-options--inline-pair" : ""}`,
-      );
+      const choices = element("div", `question-options question-options--list${question.kind === "boolean" ? " question-options--inline-pair" : ""}`);
       const nodes = [];
       let otherInput = null;
       // 仅对非必填单选与 qN_other 做互斥清空；若主单选字段 required===true，清空会触发前后校验死锁，须保持共存。
@@ -378,9 +367,7 @@ export function renderElicitationForm(card, actions, request, draft, reply) {
         content = elicitationContent(questions, draft);
       } catch (error) {
         if (error?.questionId && typeof card._jumpToQuestionIndex === "function") {
-          const badIdx = pairedEntries.findIndex(
-            entry => entry.question?.id === error.questionId || entry.otherQuestion?.id === error.questionId,
-          );
+          const badIdx = pairedEntries.findIndex(entry => entry.question?.id === error.questionId || entry.otherQuestion?.id === error.questionId);
           if (badIdx >= 0) card._jumpToQuestionIndex(badIdx);
         }
         notice(error.message, true);

@@ -40,20 +40,10 @@ function unwrapSingleJsonObject(rawJson) {
   try {
     const parsed = JSON.parse(rawJson);
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
-    const inner = firstNonEmptyString(
-      parsed?.error?.message,
-      parsed?.message,
-      parsed?.detail,
-      typeof parsed?.error === "string" ? parsed.error : null,
-    );
+    const inner = firstNonEmptyString(parsed?.error?.message, parsed?.message, parsed?.detail, typeof parsed?.error === "string" ? parsed.error : null);
     if (!inner) return null;
     const innerCode = validHttpStatusCode(
-      parsed?.statusCode ??
-        parsed?.status_code ??
-        parsed?.status ??
-        parsed?.error?.statusCode ??
-        parsed?.error?.status_code ??
-        parsed?.error?.status,
+      parsed?.statusCode ?? parsed?.status_code ?? parsed?.status ?? parsed?.error?.statusCode ?? parsed?.error?.status_code ?? parsed?.error?.status,
     );
     const errorType = firstNonEmptyString(parsed?.error?.type, parsed?.error?.code, parsed?.type, parsed?.code) || "";
     return { message: inner, httpCode: innerCode, errorType };
@@ -120,8 +110,7 @@ function extractRealUpstreamHttpCode(error, unwrappedCode) {
   // 用户明确要求仅显示真实上游 HTTP 错误码（400–599）：
   // 1) Antigravity 将任意负 JSON-RPC 错误码（如 -32603 / -32000）本地映射出的 statusCode 不得当作上游码；
   // 2) 场景 04b 本地 Harness 拒收错误（statusCodeSource: "localFallback"）同样不得伪造上游前缀。
-  const isLocalFallback =
-    error?.statusCodeSource === "localFallback" || (isAntigravity && typeof error?.code === "number" && error.code < 0);
+  const isLocalFallback = error?.statusCodeSource === "localFallback" || (isAntigravity && typeof error?.code === "number" && error.code < 0);
 
   const candidates = isLocalFallback
     ? [error?.upstreamStatusCode, unwrappedCode]
@@ -182,24 +171,10 @@ function classifyErrorTone(error, httpCode, message, extraDetails, unwrappedType
     error?.statusCode === 424 ||
     error?.code === 424 ||
     [400, 401, 402, 403, 404, 413, 422, 424].includes(httpCode) ||
-    [
-      "unauthorized",
-      "contextwindowexceeded",
-      "context_window_exceeded",
-      "badrequest",
-      "bad_request",
-      "sandboxerror",
-      "sandbox_error",
-    ].includes(variant) ||
-    [
-      "authentication_failed",
-      "authentication_error",
-      "billing_error",
-      "subscription_required",
-      "permission_error",
-      "forbidden",
-      "insufficient_quota",
-    ].includes(errorCode) ||
+    ["unauthorized", "contextwindowexceeded", "context_window_exceeded", "badrequest", "bad_request", "sandboxerror", "sandbox_error"].includes(variant) ||
+    ["authentication_failed", "authentication_error", "billing_error", "subscription_required", "permission_error", "forbidden", "insufficient_quota"].includes(
+      errorCode,
+    ) ||
     blockingErrorTextPattern.test(combined)
   ) {
     return "danger";
@@ -243,15 +218,9 @@ export function isRetryableTurnError(error, parsed = null) {
   const combined = `${info.message}\n${info.details.join("\n")}\n${error.additionalDetails || ""}\n${errorCode}`.toLowerCase();
 
   if (
-    [
-      "authentication_failed",
-      "authentication_error",
-      "billing_error",
-      "subscription_required",
-      "permission_error",
-      "forbidden",
-      "insufficient_quota",
-    ].includes(errorCode) ||
+    ["authentication_failed", "authentication_error", "billing_error", "subscription_required", "permission_error", "forbidden", "insufficient_quota"].includes(
+      errorCode,
+    ) ||
     blockingErrorTextPattern.test(combined)
   ) {
     return false;
@@ -270,17 +239,7 @@ export function isRetryableTurnError(error, parsed = null) {
     ].includes(variant)
   )
     return true;
-  if (
-    [
-      "contextwindowexceeded",
-      "context_window_exceeded",
-      "unauthorized",
-      "badrequest",
-      "bad_request",
-      "sandboxerror",
-      "sandbox_error",
-    ].includes(variant)
-  )
+  if (["contextwindowexceeded", "context_window_exceeded", "unauthorized", "badrequest", "bad_request", "sandboxerror", "sandbox_error"].includes(variant))
     return false;
 
   return retryableTextPattern.test(combined);
@@ -457,15 +416,7 @@ export function renderTurnErrorNotice(error, { nativeTexts = null, canRetry = fa
   node.setAttribute("role", "alert");
   const errorId = (typeof error?.id === "string" && error.id) || (typeof itemId === "string" && itemId) || "";
   if (errorId) node.dataset.itemId = errorId;
-  node.dataset.errorSignature = JSON.stringify([
-    parsed.tone,
-    parsed.displayCode,
-    parsed.message,
-    parsed.details,
-    parsed.verbatim,
-    !!canRetry,
-    !!retrying,
-  ]);
+  node.dataset.errorSignature = JSON.stringify([parsed.tone, parsed.displayCode, parsed.message, parsed.details, parsed.verbatim, !!canRetry, !!retrying]);
 
   const mark = element("span", "turn-error-icon");
   mark.setAttribute("aria-hidden", "true");
@@ -519,8 +470,7 @@ export function renderActivityErrorItem(item, previous = null) {
   const signature = JSON.stringify([parsed.tone, parsed.displayCode, parsed.message, parsed.verbatim, extraDetail]);
 
   if (!extraDetail.length) {
-    const row =
-      previous?.tagName === "DIV" && previous.classList.contains("activity-error-row") ? previous : element("div", "activity-error-row");
+    const row = previous?.tagName === "DIV" && previous.classList.contains("activity-error-row") ? previous : element("div", "activity-error-row");
     if (row === previous && row.dataset.errorSignature === signature) return row;
     row.className = `activity-error-row${toneClass}`;
     row.dataset.errorSignature = signature;
@@ -536,9 +486,7 @@ export function renderActivityErrorItem(item, previous = null) {
   }
 
   const details =
-    previous?.tagName === "DETAILS" && previous.classList.contains("activity-error-details")
-      ? previous
-      : element("details", "activity-error-details");
+    previous?.tagName === "DETAILS" && previous.classList.contains("activity-error-details") ? previous : element("details", "activity-error-details");
   if (details === previous && details.dataset.errorSignature === signature) return details;
   details.className = `activity-error-details${toneClass}`;
   details.dataset.errorSignature = signature;

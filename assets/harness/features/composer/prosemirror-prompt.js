@@ -132,8 +132,7 @@ export function createSkillChipElement(skill) {
   const label = pmSkillVisibleName(skill);
   const rawName = String(skill?.name || "").trim();
   const rawPath = typeof skill?.path === "string" ? skill.path.trim() : "";
-  const rawBackend =
-    commandSkillBackendFromPath(rawPath) || (skill?.backend === "claude" || skill?.backend === "antigravity" ? skill.backend : "");
+  const rawBackend = commandSkillBackendFromPath(rawPath) || (skill?.backend === "claude" || skill?.backend === "antigravity" ? skill.backend : "");
   const isCommand = isCommandSkillPath(rawPath) || rawBackend === "claude" || rawBackend === "antigravity";
   node.contentEditable = "false";
   node.dataset.elvesSkill = "1";
@@ -294,10 +293,7 @@ export const promptSchema = new Schema({
         backend: { default: "" },
       },
       leafText(node) {
-        if (
-          (isCommandSkillPath(node.attrs.path) || node.attrs.backend === "claude" || node.attrs.backend === "antigravity") &&
-          node.attrs.name
-        ) {
+        if ((isCommandSkillPath(node.attrs.path) || node.attrs.backend === "claude" || node.attrs.backend === "antigravity") && node.attrs.name) {
           return `/${node.attrs.name}`;
         }
         return pmSkillVisibleName(node.attrs);
@@ -307,9 +303,7 @@ export const promptSchema = new Schema({
           tag: "span[data-skill-path][data-skill-name]",
           getAttrs(dom) {
             const hasElvesMarker = Boolean(
-              dom.classList?.contains("inline-skill") ||
-                dom.classList?.contains("message-skill") ||
-                dom.getAttribute?.("data-elves-skill") === "1",
+              dom.classList?.contains("inline-skill") || dom.classList?.contains("message-skill") || dom.getAttribute?.("data-elves-skill") === "1",
             );
             if (!hasElvesMarker) return false;
             const rawName = String(dom.getAttribute?.("data-skill-name") || "").trim();
@@ -340,8 +334,7 @@ export const promptSchema = new Schema({
         const rawPath = String(node.attrs.path || "").trim();
         const label = pmSkillVisibleName(node.attrs);
         const cmdBackend =
-          commandSkillBackendFromPath(rawPath) ||
-          (node.attrs.backend === "claude" || node.attrs.backend === "antigravity" ? node.attrs.backend : "");
+          commandSkillBackendFromPath(rawPath) || (node.attrs.backend === "claude" || node.attrs.backend === "antigravity" ? node.attrs.backend : "");
         return [
           "span",
           {
@@ -578,8 +571,7 @@ export function extractStateFromDoc(doc) {
         const path = String(child.attrs.path || "");
         const displayName = String(child.attrs.displayName || "").trim();
         const cmdBackend =
-          commandSkillBackendFromPath(path) ||
-          (child.attrs.backend === "claude" || child.attrs.backend === "antigravity" ? child.attrs.backend : "");
+          commandSkillBackendFromPath(path) || (child.attrs.backend === "claude" || child.attrs.backend === "antigravity" ? child.attrs.backend : "");
         skills.push({
           name,
           path,
@@ -877,8 +869,7 @@ export function buildDocFromParts(text = "", skills = [], goalMode = false, sche
         const rawPath = typeof entry.item.path === "string" ? entry.item.path.trim() : "";
         const displayName = typeof entry.item.displayName === "string" ? entry.item.displayName.trim() : "";
         const rawBackend =
-          commandSkillBackendFromPath(rawPath) ||
-          (entry.item.backend === "claude" || entry.item.backend === "antigravity" ? entry.item.backend : "");
+          commandSkillBackendFromPath(rawPath) || (entry.item.backend === "claude" || entry.item.backend === "antigravity" ? entry.item.backend : "");
         inlineNodes.push(
           promptSchema.nodes.skillMention.create({
             name: rawName,
@@ -998,9 +989,7 @@ export function syncDomSelectionToView(view, prompt) {
     const cur = view.state.selection;
     const nextSel = TextSelection.create(doc, from, to);
     if (cur.from !== nextSel.from || cur.to !== nextSel.to) {
-      view.updateState(
-        view.state.apply(view.state.tr.setSelection(nextSel).setMeta("addToHistory", false).setMeta(META_SYNC_SOURCE, "silent")),
-      );
+      view.updateState(view.state.apply(view.state.tr.setSelection(nextSel).setMeta("addToHistory", false).setMeta(META_SYNC_SOURCE, "silent")));
     }
   } catch {}
 }
@@ -1412,9 +1401,7 @@ function syncFileMentionDisplays(editorView, hooks = null) {
     const display = displayMap.get(fileMentionDisplayKey(entry.path, entry.projectId)) || displayMap.get(entry.path);
     if (nameEl && display) renderFileMentionNameElement(nameEl, display);
     const displayPath = entry.path ? (entry.isDir ? `${entry.path}/` : entry.path) : "";
-    const showProjectLabel = Boolean(
-      entry.projectName && (distinctProjects.size > 1 || (entry.projectId && entry.projectId !== currentProjectId)),
-    );
+    const showProjectLabel = Boolean(entry.projectName && (distinctProjects.size > 1 || (entry.projectId && entry.projectId !== currentProjectId)));
     const fullTitle = showProjectLabel ? `${entry.projectName} · ${displayPath}` : displayPath;
     if (dom.title !== fullTitle) dom.title = fullTitle;
     const ariaLabel = `${entry.isDir ? "目录" : "文件"}：${fullTitle}`;
@@ -1712,12 +1699,7 @@ export function mountProseMirrorPrompt(prompt, hooks = {}) {
             if (isUndo && !handled) resolvedHooks.onUndoAtEmptyHistory();
             return true;
           }
-          if (
-            !event.isComposing &&
-            !activeView.composing &&
-            !manualComposing &&
-            ["insertParagraph", "insertLineBreak"].includes(event.inputType)
-          ) {
+          if (!event.isComposing && !activeView.composing && !manualComposing && ["insertParagraph", "insertLineBreak"].includes(event.inputType)) {
             event.preventDefault();
             splitBlock(activeView.state, tr => activeView.dispatch(closeHistory(tr).scrollIntoView()));
             return true;
@@ -1926,12 +1908,7 @@ export function resolvePmDocRange(prompt, rangeOverride = null, { requireNonColl
   ) {
     if (!requireNonCollapsed || !rangeOverride.collapsed) {
       try {
-        const a = resolveDomPointToPmPos(
-          view,
-          rangeOverride.startContainer,
-          rangeOverride.startOffset,
-          rangeOverride.collapsed ? "collapsed" : "start",
-        );
+        const a = resolveDomPointToPmPos(view, rangeOverride.startContainer, rangeOverride.startOffset, rangeOverride.collapsed ? "collapsed" : "start");
         const b = rangeOverride.collapsed ? a : resolveDomPointToPmPos(view, rangeOverride.endContainer, rangeOverride.endOffset, "end");
         const snapped = snapRange(a, b);
         if (!requireNonCollapsed || snapped.to > snapped.from) return snapped;
@@ -1988,8 +1965,7 @@ export function insertPmSkillAtSlash(prompt, { pmFrom, pmTo, queryStart, queryEn
   const rawName = String(skill?.name || "").trim();
   const rawPath = typeof skill?.path === "string" ? skill.path.trim() : "";
   const displayName = typeof skill?.displayName === "string" ? skill.displayName.trim() : "";
-  const rawBackend =
-    commandSkillBackendFromPath(rawPath) || (skill?.backend === "claude" || skill?.backend === "antigravity" ? skill.backend : "");
+  const rawBackend = commandSkillBackendFromPath(rawPath) || (skill?.backend === "claude" || skill?.backend === "antigravity" ? skill.backend : "");
   const skillNode = promptSchema.nodes.skillMention.create({
     name: rawName,
     path: rawPath,
@@ -2014,12 +1990,8 @@ export function insertPmFileMentionAtRange(prompt, range, fileMention) {
   if (!parsed.path) return null;
   const view = ctrl.view;
   const { doc } = view.state;
-  const from = Number.isInteger(range?.pmFrom)
-    ? clampInlinePos(doc, range.pmFrom, 1)
-    : plainOffsetToPmPos(doc, range?.queryStart ?? 0, true);
-  const to = Number.isInteger(range?.pmTo)
-    ? clampInlinePos(doc, range.pmTo, -1)
-    : plainOffsetToPmPos(doc, range?.queryEnd ?? range?.queryStart ?? 0, true);
+  const from = Number.isInteger(range?.pmFrom) ? clampInlinePos(doc, range.pmFrom, 1) : plainOffsetToPmPos(doc, range?.queryStart ?? 0, true);
+  const to = Number.isInteger(range?.pmTo) ? clampInlinePos(doc, range.pmTo, -1) : plainOffsetToPmPos(doc, range?.queryEnd ?? range?.queryStart ?? 0, true);
   if (from > to || from < 1 || to > doc.content.size) return null;
 
   let existingCount = 0;
@@ -2076,12 +2048,8 @@ export function insertPmInlineQuoteAtRange(prompt, range, rawQuote) {
   if (!normalized || !isInlineQuoteCandidate(normalized)) return null;
   const view = ctrl.view;
   const { doc } = view.state;
-  const from = Number.isInteger(range?.pmFrom)
-    ? clampInlinePos(doc, range.pmFrom, 1)
-    : plainOffsetToPmPos(doc, range?.queryStart ?? 0, true);
-  const to = Number.isInteger(range?.pmTo)
-    ? clampInlinePos(doc, range.pmTo, -1)
-    : plainOffsetToPmPos(doc, range?.queryEnd ?? range?.queryStart ?? 0, true);
+  const from = Number.isInteger(range?.pmFrom) ? clampInlinePos(doc, range.pmFrom, 1) : plainOffsetToPmPos(doc, range?.queryStart ?? 0, true);
+  const to = Number.isInteger(range?.pmTo) ? clampInlinePos(doc, range.pmTo, -1) : plainOffsetToPmPos(doc, range?.queryEnd ?? range?.queryStart ?? 0, true);
   if (from > to || from < 1 || to > doc.content.size) return null;
 
   let existingCount = 0;
@@ -2566,8 +2534,7 @@ export function syncPmSkillMentions(prompt, availableSkills, { backend = "" } = 
     const rawPath = String(node.attrs.path || "").trim();
     const rawDisplayName = String(node.attrs.displayName || "").trim();
     const nodeCmdBackend =
-      commandSkillBackendFromPath(rawPath) ||
-      (node.attrs.backend === "claude" || node.attrs.backend === "antigravity" ? node.attrs.backend : "");
+      commandSkillBackendFromPath(rawPath) || (node.attrs.backend === "claude" || node.attrs.backend === "antigravity" ? node.attrs.backend : "");
     // 只同步归属于当前后端的 Skill 节点，避免在跨后端瞬间误处理。
     if (normBackend === "claude" || normBackend === "antigravity") {
       if (nodeCmdBackend && nodeCmdBackend !== normBackend) return;
@@ -2587,8 +2554,7 @@ export function syncPmSkillMentions(prompt, availableSkills, { backend = "" } = 
       const nextPath = String(matched.path || "").trim();
       const matchedDisplay = typeof matched.displayName === "string" ? matched.displayName.trim() : "";
       const nextDisplayName = matchedDisplay && matchedDisplay !== nextName ? matchedDisplay : "";
-      const nextBackend =
-        commandSkillBackendFromPath(nextPath) || (normBackend === "claude" || normBackend === "antigravity" ? normBackend : "");
+      const nextBackend = commandSkillBackendFromPath(nextPath) || (normBackend === "claude" || normBackend === "antigravity" ? normBackend : "");
       if (rawName !== nextName || rawPath !== nextPath || rawDisplayName !== nextDisplayName || nodeCmdBackend !== nextBackend) {
         nextAttrs = { name: nextName, path: nextPath, displayName: nextDisplayName, backend: nextBackend };
       }

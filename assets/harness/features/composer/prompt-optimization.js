@@ -83,11 +83,9 @@ function mergePromptOptimizationSettings(defaults, stored) {
   return {
     instanceId: src.instanceId || defaults?.instanceId || DEFAULT_OPTIMIZATION_INSTANCE_ID,
     model: typeof src.model === "string" ? src.model : defaults?.model || "",
-    reasoningEffort:
-      typeof src.reasoningEffort === "string" && src.reasoningEffort ? src.reasoningEffort : defaults?.reasoningEffort || "medium",
+    reasoningEffort: typeof src.reasoningEffort === "string" && src.reasoningEffort ? src.reasoningEffort : defaults?.reasoningEffort || "medium",
     style: typeof src.style === "string" && src.style ? src.style : defaults?.style || "concise",
-    includeRecentContext:
-      typeof src.includeRecentContext === "boolean" ? src.includeRecentContext : Boolean(defaults?.includeRecentContext),
+    includeRecentContext: typeof src.includeRecentContext === "boolean" ? src.includeRecentContext : Boolean(defaults?.includeRecentContext),
     prompts: {
       concise: srcPrompts.concise || defPrompts.concise || "",
       structured: srcPrompts.structured || defPrompts.structured || "",
@@ -597,18 +595,9 @@ export async function openPromptOptimizationSettings({ initialStatus = "" } = {}
       setStatus("所选实例暂不可用，请重新选择 Codex 或 Claude 实例。", true);
       return;
     }
-    if (
-      !modelControl.value.trim() ||
-      !effortControl.value ||
-      empty ||
-      Object.values(draft.prompts).some(text => Array.from(text).length > 20000)
-    ) {
+    if (!modelControl.value.trim() || !effortControl.value || empty || Object.values(draft.prompts).some(text => Array.from(text).length > 20000)) {
       setStatus(
-        empty
-          ? "各风格系统提示词不能为空"
-          : !modelControl.value.trim()
-            ? "请选择模型或输入模型名称"
-            : "请检查思考深度及模板长度（最多 20000 字）",
+        empty ? "各风格系统提示词不能为空" : !modelControl.value.trim() ? "请选择模型或输入模型名称" : "请检查思考深度及模板长度（最多 20000 字）",
         true,
       );
       return;
@@ -734,8 +723,7 @@ export async function openPromptOptimizationSettings({ initialStatus = "" } = {}
       if (draft.instanceId && !instanceChoices.some(option => option.value === draft.instanceId)) {
         const allCatalog = hasEnvCatalog ? envResult.instances : availableSessionInstances();
         const known = allCatalog.find(item => item && item.id === draft.instanceId);
-        const fallbackLabel =
-          known?.installed === false ? `${known.label || draft.instanceId}（未安装）` : `${known?.label || draft.instanceId}（暂不可用）`;
+        const fallbackLabel = known?.installed === false ? `${known.label || draft.instanceId}（未安装）` : `${known?.label || draft.instanceId}（暂不可用）`;
         instanceChoices.unshift({
           value: draft.instanceId,
           label: fallbackLabel,
@@ -768,14 +756,7 @@ export async function openPromptOptimizationSettings({ initialStatus = "" } = {}
         items.push(icon("chevron"));
         return items;
       };
-      modelControl = selectControl(
-        "prompt-optimization-model",
-        "优化模型",
-        [{ value: "", label: "正在读取模型…" }],
-        "",
-        "",
-        renderModelSelectValue,
-      );
+      modelControl = selectControl("prompt-optimization-model", "优化模型", [{ value: "", label: "正在读取模型…" }], "", "", renderModelSelectValue);
       // 用户要求模型输入同时支持搜索与手填名称，不能在目录很少或为空时隐藏搜索框。
       modelControl.searchMode = "on";
       configureModelMenuWidth(modelControl);
@@ -783,9 +764,7 @@ export async function openPromptOptimizationSettings({ initialStatus = "" } = {}
       modelControl.selectSearchLabel = "搜索或输入优化模型";
       modelControl.selectCustomOption = value => {
         value = value.trim();
-        return value && Array.from(value).length <= 256 && !value.includes("\0")
-          ? { value, label: value, description: "使用此模型名称" }
-          : null;
+        return value && Array.from(value).length <= 256 && !value.includes("\0") ? { value, label: value, description: "使用此模型名称" } : null;
       };
 
       effortControl = selectControl(
