@@ -1,5 +1,25 @@
-import test, { afterEach } from "node:test";
+import test from "node:test";
 import assert from "node:assert/strict";
+import {
+  mockAuxController,
+  mockComposerController,
+  idleSendController,
+  plainPromptParts,
+} from "./composer-fixture.mjs";
+import { createHistoryState, mountHistoryPane } from "./history-fixture.mjs";
+import { moduleLoader, stub, mockModules, loadModules } from "./modules.mjs";
+import {
+  readOnlyState,
+  linkSessionState,
+  withTestDocument,
+  linkState,
+  fixtureLoader,
+  cleanupStack,
+  deferred,
+  nextTick as settle,
+  createMemoryStorage as storage,
+} from "./fixtures.mjs";
+import { TestElement } from "./element.mjs";
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { loadHarnessCss } from "../harness-css-helper.mjs";
@@ -19,248 +39,40 @@ import {
 const HARNESS_ASSET_ROOT = resolve(import.meta.dirname, "../../assets/harness");
 const noop = () => {};
 const asyncNoop = async () => {};
-const activeCleanups = [];
-
-function registerCleanup(fn) {
-  activeCleanups.push(fn);
-  return fn;
-}
-
-afterEach(async () => {
-  while (activeCleanups.length) {
-    const fn = activeCleanups.pop();
-    try { await fn(); } catch {}
-  }
-});
+const registerCleanup = cleanupStack({ async: true });
+const loadConfigured = fixtureLoader(createHarnessModuleLoader, registerCleanup);
+const loadFixture = moduleLoader(createHarnessModuleLoader, registerCleanup);
 
 async function readHarnessAsset(relPath) {
   return readFile(resolve(HARNESS_ASSET_ROOT, relPath), "utf8");
 }
 
-function deferred() {
-  let resolvePromise, rejectPromise;
-  const promise = new Promise((res, rej) => {
-    resolvePromise = res;
-    rejectPromise = rej;
-  });
-  return { promise, resolve: resolvePromise, reject: rejectPromise };
-}
-
-function settle() {
-  return new Promise(resolvePromise => setImmediate(resolvePromise));
-}
-
-function storage(initial = {}) {
-  const records = new Map(Object.entries(initial));
-  return {
-    records,
-    get length() { return records.size; },
-    key(index) { return [...records.keys()][index] ?? null; },
-    getItem(key) { return records.has(String(key)) ? records.get(String(key)) : null; },
-    setItem(key, value) { records.set(String(key), String(value)); },
-    removeItem(key) { records.delete(String(key)); },
-    clear() { records.clear(); },
-  };
-}
-
-function createClassList(node) {
-  const tokens = () => String(node.className || "").split(/\s+/).filter(Boolean);
-  return {
-    add(...names) {
-      const set = new Set(tokens());
-      for (const name of names) if (name) set.add(String(name));
-      node.className = [...set].join(" ");
-    },
-    remove(...names) {
-      const drop = new Set(names.map(String));
-      node.className = tokens().filter(name => !drop.has(name)).join(" ");
-    },
-    toggle(name, force) {
-      const present = tokens().includes(String(name));
-      const next = force === undefined ? !present : Boolean(force);
-      if (next) this.add(name);
-      else this.remove(name);
-      return next;
-    },
-    contains(name) {
-      return tokens().includes(String(name));
-    },
-  };
-}
-
-function matchesSimpleSelector(node, rawSelector) {
-  if (!node || typeof node !== "object" || !node.tag) return false;
-  const parts = String(rawSelector || "").split(",").map(part => part.trim()).filter(Boolean);
-  const matchToken = (el, token) => {
-    if (!el || typeof el !== "object" || !el.tag) return false;
-    let seg = token;
-    if (seg.includes(":not(:disabled)")) {
-      if (el.disabled) return false;
-      seg = seg.replace(/:not\(:disabled\)/g, "");
-    }
-    const attrMatches = [...seg.matchAll(/\[([^\]=]+)(?:=["']?([^\]"']*)["']?)?\]/g)];
-    for (const [, attr, expected] of attrMatches) {
-      if (attr === "open" && expected === undefined) {
-        if (!el.open && !el.hasAttribute?.("open")) return false;
-      } else if (expected === undefined) {
-        if (!el.hasAttribute?.(attr)) return false;
-      } else if (String(el.getAttribute?.(attr) ?? "") !== expected) {
-        return false;
-      }
-    }
-    seg = seg.replace(/\[[^\]]+\]/g, "");
-    const idMatch = seg.match(/#([A-Za-z0-9_-]+)/);
-    if (idMatch && el.id !== idMatch[1]) return false;
-    seg = seg.replace(/#[A-Za-z0-9_-]+/g, "");
-    const tagMatch = seg.match(/^([A-Za-z][A-Za-z0-9-]*)/);
-    if (tagMatch && el.tag !== tagMatch[1].toLowerCase()) return false;
-    const classMatches = [...seg.matchAll(/\.([A-Za-z0-9_-]+)/g)].map(m => m[1]);
-    const nodeClasses = String(el.className || "").split(/\s+/).filter(Boolean);
-    return classMatches.every(cls => nodeClasses.includes(cls));
-  };
-  for (const part of parts) {
-    const chain = part.split(/\s+/).filter(Boolean);
-    if (!chain.length) continue;
-    if (!matchToken(node, chain.at(-1))) continue;
-    let ok = true;
-    let cur = node.parentNode;
-    for (let i = chain.length - 2; i >= 0; i--) {
-      let found = false;
-      while (cur) {
-        if (matchToken(cur, chain[i])) {
-          found = true;
-          cur = cur.parentNode;
-          break;
-        }
-        cur = cur.parentNode;
-      }
-      if (!found) { ok = false; break; }
-    }
-    if (ok) return true;
-  }
-  return false;
-}
-
-class FakeNode {
+class FakeNode extends TestElement {
   constructor(tag = "div", className = "", text = "", ownerDoc = null) {
-    this.tag = String(tag || "div").toLowerCase();
-    this.tagName = this.tag.toUpperCase();
-    this.className = className ? String(className) : "";
-    this.children = [];
-    this.childNodes = this.children;
-    this.parentNode = null;
-    this.parentElement = null;
-    this.attributes = {};
-    this.dataset = {};
-    this.style = {
-      setProperty(k, v) { this[k] = String(v); },
-      removeProperty(k) { delete this[k]; },
-      getPropertyValue(k) { return this[k] || ""; },
-    };
-    this.hidden = false;
-    this.disabled = false;
-    this.inert = false;
-    this.open = false;
-    this.value = "";
-    this.title = "";
-    this.id = "";
-    this.type = "";
-    this.href = "";
-    this.target = "";
-    this.rel = "";
-    this.placeholder = "";
-    this.isConnected = true;
-    this.scrollTop = 0;
-    this.scrollHeight = 0;
-    this.clientHeight = 120;
-    this.selectionStart = 0;
-    this.selectionEnd = 0;
-    this.listeners = {};
-    this._ownerDoc = ownerDoc;
-    this._text = text ? String(text) : "";
-    this.classList = createClassList(this);
-  }
-  get text() { return this._text; }
-  set text(v) { this.textContent = v; }
-  get textContent() {
-    return this._text + (this.children.length ? this.children.map(child => child?.textContent || "").join("") : "");
-  }
-  set textContent(v) {
-    this.children.length = 0;
-    this._text = v == null ? "" : String(v);
-  }
-  get firstChild() { return this.children[0] || null; }
-  get lastChild() { return this.children.at(-1) || null; }
-  _attach(child) {
-    if (typeof child === "string" || typeof child === "number") {
-      const textNode = new FakeNode("#text", "", String(child), this._ownerDoc);
-      textNode.nodeType = 3;
-      textNode.parentNode = this;
-      return textNode;
-    }
-    if (child && typeof child === "object") {
-      child.parentNode = this;
-      child.parentElement = this;
-    }
-    return child;
-  }
-  append(...nodes) {
-    for (const node of nodes) {
-      if (node == null) continue;
-      this.children.push(this._attach(node));
-    }
-  }
-  appendChild(node) {
-    if (node == null) return node;
-    const attached = this._attach(node);
-    this.children.push(attached);
-    return attached;
-  }
-  prepend(...nodes) {
-    const items = [];
-    for (const node of nodes) {
-      if (node == null) continue;
-      items.push(this._attach(node));
-    }
-    this.children.unshift(...items);
-  }
-  after(...nodes) {
-    const parent = this.parentNode;
-    if (!parent || !Array.isArray(parent.children)) return;
-    const idx = parent.children.indexOf(this);
-    if (idx < 0) return;
-    const items = [];
-    for (const node of nodes) {
-      if (node == null) continue;
-      items.push(parent._attach(node));
-    }
-    parent.children.splice(idx + 1, 0, ...items);
-  }
-  before(...nodes) {
-    const parent = this.parentNode;
-    if (!parent || !Array.isArray(parent.children)) return;
-    const idx = parent.children.indexOf(this);
-    if (idx < 0) return;
-    const items = [];
-    for (const node of nodes) {
-      if (node == null) continue;
-      items.push(parent._attach(node));
-    }
-    parent.children.splice(idx, 0, ...items);
-  }
-  replaceChildren(...nodes) {
-    this._text = "";
-    this.children.length = 0;
-    this.append(...nodes);
-  }
-  removeChild(node) {
-    const idx = this.children.indexOf(node);
-    if (idx >= 0) this.children.splice(idx, 1);
-    if (node) { node.parentNode = null; node.parentElement = null; }
-    return node;
-  }
-  remove() {
-    this.parentNode?.removeChild?.(this);
+    super(tag, className, text);
+    Object.assign(this, {
+      attributes: {},
+      dataset: {},
+      hidden: false,
+      disabled: false,
+      inert: false,
+      open: false,
+      value: "",
+      title: "",
+      id: "",
+      type: "",
+      href: "",
+      target: "",
+      rel: "",
+      placeholder: "",
+      scrollTop: 0,
+      scrollHeight: 0,
+      clientHeight: 120,
+      selectionStart: 0,
+      selectionEnd: 0,
+      listeners: {},
+      _ownerDoc: ownerDoc,
+    });
   }
   setAttribute(name, value) {
     const str = String(value);
@@ -293,35 +105,6 @@ class FakeNode {
   removeAttribute(name) {
     delete this.attributes[name];
     if (name === "disabled") this.disabled = false;
-  }
-  contains(target) {
-    return Boolean(target && (this === target || this.children.some(child => child?.contains?.(target))));
-  }
-  matches(selector) {
-    return matchesSimpleSelector(this, selector);
-  }
-  closest(selector) {
-    let cur = this;
-    while (cur) {
-      if (matchesSimpleSelector(cur, selector)) return cur;
-      cur = cur.parentNode;
-    }
-    return null;
-  }
-  querySelectorAll(selector) {
-    const out = [];
-    const walk = parent => {
-      for (const child of parent.children || []) {
-        if (!child || typeof child !== "object") continue;
-        if (matchesSimpleSelector(child, selector)) out.push(child);
-        walk(child);
-      }
-    };
-    walk(this);
-    return out;
-  }
-  querySelector(selector) {
-    return this.querySelectorAll(selector)[0] || null;
   }
   addEventListener(type, fn) {
     this.listeners[type] = fn;
@@ -400,245 +183,108 @@ function createMockDocument(selectorMap = {}) {
 }
 
 function createPaneRegistryMock(overrides = {}) {
-  return {
-    abortAllPaneReads: noop,
+  return stub("paneRegistry", {
     canMainPaneTakeFocus: () => true,
-    canPaneTakeFocus: () => true,
-    cancelPaneOptimizationsForThread: noop,
-    clearAllPaneAttachments: noop,
-    clearPaneDispatchErrors: noop,
-    closeAllPaneMenus: noop,
-    closeAllSidePaneMenus: noop,
-    conversationPaneFromNode: () => null,
     dispatchToSubscribedPanes: () => ({ deliveredPanes: [], mainDelivered: false, errors: [] }),
-    disposeAllConversationPanes: noop,
-    getAllRegisteredConversationPanes: () => [],
-    getConversationPanesForThread: () => [],
-    getFocusedConversationPane: () => null,
-    getLastActiveWritablePane: () => null,
-    getMainConversationPane: () => null,
-    getMainPaneAttachments: () => null,
-    getMainPaneComposer: () => null,
-    getMainPaneRef: () => null,
-    getPaneDispatchErrors: () => [],
-    getProtectedLiveThreadIds: () => new Set(),
-    getSideConversationPanes: () => [],
-    getSubscribedConversationPanes: () => [],
-    isProtectedLiveThread: () => false,
-    isWorkspaceVisible: () => true,
-    notifyAllPanesModelsUpdated: noop,
-    notifyAllPanesSkillsUpdated: noop,
-    notifyAllPanesWorkspaceVisibility: noop,
-    notifySidePanesApprovalChanged: noop,
-    notifySidePanesCompactionChanged: noop,
-    notifySidePanesConnectionChanged: noop,
-    notifySidePanesMarkdownRefresh: noop,
-    notifySidePanesModelsUpdated: noop,
-    notifySidePanesReceiptChanged: noop,
-    notifySidePanesSkillsUpdated: noop,
-    notifySidePanesThemeOrLayoutChanged: noop,
-    notifySidePanesVisibilityChanged: noop,
-    readMainComposerState: () => ({ selectedModel: "", selectedEffort: "", selectedSkills: [], selectedFileMentions: [], selectedInlineQuotes: [], quotedReferences: [] }),
-    readMainSessionState: () => ({ selectedId: null, creating: false, thread: null, turns: new Map(), selectionVersion: 1, selectionToken: 1 }),
-    refitAllPaneMenus: noop,
-    refitAllSidePaneMenus: noop,
-    registerConversationPane: noop,
-    registerMainConversationPane: noop,
-    reportPaneHandlerError: noop,
-    setFocusedConversationPane: noop,
-    syncAllSidePanePresences: noop,
-    unregisterConversationPane: noop,
-    unregisterMainConversationPane: noop,
+    readMainComposerState: () => ({
+      selectedModel: "",
+      selectedEffort: "",
+      selectedSkills: [],
+      selectedFileMentions: [],
+      selectedInlineQuotes: [],
+      quotedReferences: [],
+    }),
+    readMainSessionState: () => ({
+      selectedId: null,
+      creating: false,
+      thread: null,
+      turns: new Map(),
+      selectionVersion: 1,
+      selectionToken: 1,
+    }),
     ...overrides,
-  };
+  });
 }
 
 function createCapabilitiesMock(overrides = {}) {
-  return {
-    activeBackend: () => "codex",
+  return stub("capabilities", {
     antigravityThreadId: id => String(id || "").startsWith("antigravity-"),
-    anyBackendConnected: () => true,
-    approvalsAllowed: () => true,
-    backendAvailable: () => true,
-    backendAvailableFor: () => true,
-    backendCapability: () => true,
-    backendConnected: () => true,
-    claudeNativeQueue: () => false,
     claudeThreadId: id => String(id || "").startsWith("claude-"),
-    conversationBackend: () => "codex",
-    isActiveThread: () => false,
-    isAntigravity: () => false,
-    isClaude: () => false,
-    isComputerUseActive: () => false,
-    isTransportConnected: () => true,
     normalizeRelatedView: v => v || null,
-    panePollingEnabled: () => false,
     privateInputScope: value => value?.device?.id || "scope",
     queueCapability: () => false,
-    serviceSideThread: () => false,
-    sideThreadsEnabled: () => true,
-    subagentsEnabled: () => false,
     syncAntigravityForkCapability: () => false,
     syncAntigravityGoalCapability: () => false,
     syncAntigravitySideCapability: () => false,
-    temporarySideThread: () => false,
-    threadActionReadOnly: () => false,
-    threadForkAllowed: () => false,
-    threadForkHistoryAllowed: () => false,
-    threadOwnedElsewhere: () => false,
-    threadReadOnly: () => false,
-    threadReadOnlyApartFromOwnership: () => false,
-    threadReadOnlyMessage: () => "",
     validRelatedThreadId: () => false,
     ...overrides,
-  };
+  });
 }
 
 function createChannelsMock(overrides = {}) {
-  return {
+  return stub("channels", {
     ChannelEventMerger: class {},
-    WORKSPACE_READ_ENDPOINTS: [],
-    WORKSPACE_READ_ENDPOINT_BY_PATH: new Map(),
-    activateRemoteChannels: noop,
-    applyChannelConfiguration: noop,
-    clearRemoteChannels: noop,
-    createChannelEventStream: () => null,
     decodeWsBinaryJsonFrame: () => null,
-    handleRemoteChannelEvent: () => false,
-    measurementsExcludingOrigin: () => [],
     observeChannelConfiguration: noop,
     prepareRemoteTunnelAccess: asyncNoop,
     raceRemoteRead: async () => null,
-    remoteChannelRoutes: () => [],
-    remoteMediaCandidates: () => [],
     remoteMediaUrl: url => url || "",
-    requestReadOverWs: async () => null,
     requestRemote: async () => null,
     sendRemoteMessage: async () => null,
-    setReadOverWsBridge: noop,
-    setRemoteChannelMeasurements: noop,
     validateRemoteReceipt: () => true,
     ...overrides,
-  };
-}
-
-function createDiagnosticsMock(overrides = {}) {
-  return {
-    configureAndroidDiagnostics: noop,
-    diagnosticLocation: () => "",
-    exportAndroidDiagnostics: asyncNoop,
-    newDiagnosticRequestId: () => "diag-1",
-    receiveDiagnosticRequest: noop,
-    recordDiagnostic: noop,
-    sendAndroidDiagnostics: asyncNoop,
-    setDiagnosticSink: noop,
-    traceDiagnosticRequest: asyncNoop,
-    ...overrides,
-  };
+  });
 }
 
 function createPlatformMock(overrides = {}) {
-  return {
-    desktopWindowBridge: () => null,
-    getAndroidAppInfo: () => null,
+  return stub("platform", {
     getAndroidNotificationSettings: () => null,
-    installAndroidClickHapticFeedback: noop,
-    isAndroidContainer: () => false,
     openAndroidBrowser: noop,
-    openAndroidNotificationSystemSettings: noop,
-    performAndroidHapticFeedback: noop,
-    postPlatformMessage: noop,
     requestAndroidNotificationPermission: async () => false,
     setAndroidNotificationSettings: noop,
-    subscribeAndroidAmbientLight: () => noop,
-    subscribeAndroidNotificationSettings: () => noop,
-    syncAndroidSystemBars: noop,
     ...overrides,
-  };
+  });
 }
 
 function createPopupMock(overrides = {}) {
-  return {
+  return stub("popup", {
     activePopup: () => null,
-    cancelPendingPopup: noop,
-    closeAppMenus: noop,
-    closePopup: noop,
     contextMenuPointerPosition: () => null,
-    fitPopup: noop,
-    hasPendingPopup: () => false,
-    isKeyboardContextMenuEvent: () => false,
-    openDeferredPopup: noop,
-    openPopup: noop,
     pendingPopup: () => null,
-    registerAppMenuCloser: noop,
-    registerSelectCommitter: noop,
-    renderPopup: noop,
     resolveContextMenuPopupOptions: o => o || {},
-    setActivePopup: noop,
-    togglePopup: noop,
     ...overrides,
-  };
+  });
 }
 
 function createPromptEditorMock(overrides = {}) {
-  return {
-    blurPromptForApproval: noop,
+  return stub("promptEditor", {
     clampInlinePos: v => v || 0,
     composerPrompt: text => String(text ?? "").trim(),
     createFileMentionChipElement: () => new FakeNode("span"),
     createInlineQuoteChipElement: () => new FakeNode("span"),
-    destroyProseMirrorPrompt: noop,
     effortLabels: { low: "轻度", medium: "中", high: "高", xhigh: "极高", max: "Max", ultra: "Ultra" },
-    ensureScheduledPromptSpacing: noop,
-    focusPromptEditor: noop,
-    focusPromptEnd: noop,
-    getPromptPmView: () => null,
-    insertPmFileMentionAtCaret: noop,
-    insertPmFileMentionAtRange: noop,
-    insertPmGoalAtSlash: noop,
-    insertPmInlineQuoteAtCaret: noop,
-    insertPmInlineQuoteAtRange: noop,
-    insertPmSkillAtSlash: noop,
-    invalidateEditorHeightCache: noop,
-    mountProseMirrorPrompt: () => ({ view: { state: { doc: { textContent: "" } } }, destroy: noop }),
-    pastePmCodexSkills: noop,
-    pastePmInlineMentions: noop,
     pmFileMentionNodeKey: item => item?.path || "",
     pmInlineQuoteNodeKey: item => item?.id || "",
-    promptBoundaryOffset: () => 0,
     promptDomText: el => String(el?.value ?? ""),
-    promptFileMentionPlacements: () => [],
     promptPlainText: el => String(el?.value ?? ""),
-    promptSelection: () => ({ start: 0, end: 0 }),
-    promptSkillPlacements: () => [],
-    promptSlashSegmentStart: () => 0,
     promptSlashSnapshot: () => ({ text: "", offset: 0 }),
-    promptTokenPlacements: () => [],
-    promptTokensBeforeBoundary: () => [],
-    removePmInlineQuoteById: noop,
-    replacePromptRange: noop,
-    requestPromptEndFocus: noop,
-    resizeComposerInput: noop,
-    resizeEditorInput: noop,
-    resolvePmDocRange: () => null,
     resolvePromptSelectionRange: () => null,
     sameSkills: (left, right) =>
-      JSON.stringify((left || []).map(skill => `${skill?.name || ""}\0${skill?.path || ""}`))
-      === JSON.stringify((right || []).map(skill => `${skill?.name || ""}\0${skill?.path || ""}`)),
-    serializeComposerPromptParts: text => ({ prompt: String(text ?? "").trim(), skills: [], fileMentions: [], inlineQuotesWithRanges: [] }),
-    serializePromptSelectionForClipboard: () => null,
-    setPromptSelection: noop,
+      JSON.stringify((left || []).map(skill => `${skill?.name || ""}\0${skill?.path || ""}`)) ===
+      JSON.stringify((right || []).map(skill => `${skill?.name || ""}\0${skill?.path || ""}`)),
+    serializeComposerPromptParts: text => ({
+      prompt: String(text ?? "").trim(),
+      skills: [],
+      fileMentions: [],
+      inlineQuotesWithRanges: [],
+    }),
     skillIdentity: s => s?.path || s?.name || "",
     skillNodeKey: s => s?.path || s?.name || "",
-    skillToken: s => `$${s?.name || ""}`,
-    skillVisibleName: s => s?.name || "",
-    syncPmSkillMentions: noop,
-    syncPromptTrailingBreak: noop,
-    syncRequestedPromptEndFocus: noop,
-    syncSelectedSkillsFromPrompt: noop,
-    writePromptContent: (el, text) => { if (el) el.value = String(text ?? ""); },
+    writePromptContent: (el, text) => {
+      if (el) el.value = String(text ?? "");
+    },
     ...overrides,
-  };
+  });
 }
 
 function createDomModule(doc, selectorLookup = null) {
@@ -678,7 +324,10 @@ function createWindowGlobals(doc, extra = {}) {
     removeEventListener: noop,
     dispatchEvent: noop,
     matchMedia: () => ({ matches: false, addEventListener: noop, removeEventListener: noop }),
-    requestAnimationFrame: cb => { cb(); return 1; },
+    requestAnimationFrame: cb => {
+      cb();
+      return 1;
+    },
     cancelAnimationFrame: noop,
     getComputedStyle: () => ({ getPropertyValue: () => "" }),
     document: doc,
@@ -703,210 +352,52 @@ function createWindowGlobals(doc, extra = {}) {
 }
 
 function createIconsMock(doc) {
-  return {
+  return stub("icons", {
     icon: name => new FakeNode("svg", name || "", "", doc),
-    installSessionActiveAnimationSync: noop,
     productLogo: () => new FakeNode("img", "", "", doc),
-    productLogoSrc: () => "",
     promptOptimizationIcon: () => new FakeNode("svg", "sparkles", "", doc),
-    syncProductLogos: noop,
-    syncSessionActiveAnimations: noop,
-  };
+  });
 }
 
 function createCompactionMock(overrides = {}) {
-  return {
+  return stub("compaction", {
     checkPendingCompactionReceipt: asyncNoop,
-    compactContextForThread: asyncNoop,
-    compactionInProgress: () => false,
-    compactionLocked: () => false,
     compactionModelChoice: () => "",
-    compactionQueueSendReason: () => "",
-    compactionVersion: 0,
-    compactions: new Map(),
     currentCompaction: () => ({ state: "idle" }),
     manuallyUnlockCompaction: noop,
-    normalizeCompaction: v => v,
-    persistCompactions: noop,
-    receiveCompactionLifecycle: noop,
-    reconcileCompaction: noop,
     renderCompactionBanner: () => null,
     resolveCompactionReceipt: noop,
-    restoreCompactions: noop,
     ...overrides,
-  };
+  });
 }
 
 function createShellStateMock(overrides = {}) {
-  return {
-    announceAppReady: noop,
-    composerScroll: null,
-    desktopSidebarOpen: true,
-    messagesResizeObserver: null,
-    messagesWidthAnchor: null,
-    sessionMenu: { invalidate: () => null },
-    sessionTools: null,
-    setCloseMobileSidebar: noop,
-    setComposerScroll: noop,
-    setDesktopSidebarOpen: noop,
-    setMessagesResizeObserver: noop,
-    setMessagesWidthAnchor: noop,
-    setSessionMenu: noop,
-    setSessionTools: noop,
-    setSidebarLayoutCleanup: noop,
-    setSyncRelatedSidebarLayout: noop,
-    setTaskPlanScroll: noop,
-    setWorkspaceOpenIn: noop,
-    taskPlanScroll: null,
-    workspaceOpenIn: null,
-    ...overrides,
-  };
+  return stub("shellState", { sessionMenu: { invalidate: () => null }, ...overrides });
 }
 
 function createGoalStateMock(overrides = {}) {
-  return {
-    antigravityUnsupportedGoalControl: () => false,
-    assignGoalEditPending: noop,
-    clearAllGoalEditState: noop,
+  return stub("goalState", {
     editableGoalStatuses: new Set(),
-    fitGoalEditor: noop,
-    formatGoalDuration: () => "",
-    goalCommandMatches: () => false,
     goalComposerAction: () => "",
     goalComposerPlaceholder: "描述你的目标，定义可衡量的成果，以获得最佳效果",
     goalComposerReason: () => "",
-    goalComposerReceiptMessage: () => "",
-    goalComposerRecoveries: new Map(),
-    goalDurationSeconds: () => 0,
-    goalEditBaseline: () => null,
-    goalEditDraft: null,
-    goalEditDraftFor: () => null,
-    goalEditDrafts: new Map(),
-    goalEditPending: null,
-    goalEditPendingFor: () => null,
-    goalEditPendings: new Map(),
-    goalEditPollTimer: null,
-    goalEditPollTimers: new Map(),
-    goalEditReceiptRequest: null,
-    goalEditReceiptRequestFor: () => null,
-    goalEditReceiptRequests: new Map(),
-    goalReceiptOutcome: () => null,
     goalRecordThreadId: () => "",
     goalStatusView: () => null,
-    goalSubmissionState: () => null,
-    goalSupportsLiveTimer: () => false,
     hydrateGoalComposerRecord: noop,
-    registerGoalLiveTimer: noop,
-    sameGoalEditBaseline: () => true,
-    setGoalEditDraft: noop,
-    setGoalEditDraftFor: noop,
-    setGoalEditPending: noop,
-    setGoalEditPendingFor: noop,
-    setGoalEditPollTimer: noop,
-    setGoalEditPollTimerFor: noop,
-    setGoalEditReceiptRequest: noop,
-    setGoalEditReceiptRequestFor: noop,
-    setSelectedGoal: noop,
-    stopGoalLiveTimer: noop,
-    stopGoalLiveTimerFor: noop,
-    syncGoalLiveTimer: noop,
-    unfinishedGoal: () => null,
-    unregisterGoalLiveTimer: noop,
-    updateGoalDurationView: noop,
-    updateGoalLiveView: noop,
-    validGoalEditPayload: () => false,
-    updateGoalDurationView: noop,
-    updateGoalLiveView: noop,
-    validGoalEditPayload: () => false,
     ...overrides,
-  };
+  });
 }
 
 function createConnectionStateMock(overrides = {}) {
-  return {
-    cancelConnectionProbe: noop,
-    cancelPendingNetworkProbeTimer: noop,
-    channelRtts: new Map(),
-    clearNetworkAuthority: noop,
+  return stub("connectionState", {
     connecting: false,
-    connectionCycleVersion: 0,
-    connectionErrorMessage: "",
-    connectionFastProbeStep: 0,
-    connectionFastProbeTimer: null,
-    connectionGraceDeadline: 0,
-    connectionGraceExpireHandler: null,
-    connectionLatencyFloor: 0,
     connectionLatencyRefresh: 0,
-    connectionLatencyVersion: 0,
-    connectionOfflineGraceTimer: null,
-    connectionOfflinePending: false,
-    connectionPollPending: false,
-    connectionPollVersion: 0,
-    connectionReconnecting: false,
-    connectionRecoveryRequest: null,
-    connectionRouteSignature: "",
     connectionRtt: 0,
-    connectionRttDescription: () => "",
-    connectionWasReconnectingBeforeHide: false,
-    currentChannelMeasurements: () => [],
-    foregroundReadGeneration: 0,
-    foregroundReadsRetired: false,
-    initialAuthenticationRequired: false,
-    isNativeAuthorityProtected: () => false,
-    isNetworkOnline: () => true,
-    loginPageCleanup: null,
-    markMessageChannelUnavailable: noop,
-    networkAuthority: null,
-    noteHttpNetworkReachable: noop,
-    recordRuntimeDiagnostic: noop,
-    recoveryErrorSilenceDepth: 0,
-    refreshAll: asyncNoop,
-    refreshTimer: null,
     remoteLoginClientId: "",
-    renderConnectionIndicator: noop,
-    restoreAuthenticationRequirement: noop,
     sessionRecoveryReads: new Map(),
-    sessionRequest: null,
-    setAuthenticationRequired: noop,
-    setConnecting: noop,
-    setConnectionCycleVersion: noop,
     setConnectionErrorMessage: noop,
-    setConnectionFastProbeStep: noop,
-    setConnectionFastProbeTimer: noop,
-    setConnectionGraceDeadline: noop,
-    setConnectionGraceExpireHandler: noop,
-    setConnectionLatencyFloor: noop,
-    setConnectionLatencyRefresh: noop,
-    setConnectionLatencyVersion: noop,
-    setConnectionOfflineGraceTimer: noop,
-    setConnectionOfflinePending: noop,
-    setConnectionPollPending: noop,
-    setConnectionPollVersion: noop,
-    setConnectionReconnecting: noop,
-    setConnectionRecoveryRequest: noop,
-    setConnectionRouteSignature: noop,
-    setConnectionRtt: noop,
-    setConnectionWasReconnectingBeforeHide: noop,
-    setForegroundReadGeneration: noop,
-    setForegroundReadsRetired: noop,
-    setLoginPageCleanup: noop,
-    setNetworkAuthority: noop,
-    setPendingNetworkProbeCancel: noop,
-    setRefreshRequest: noop,
-    setRefreshTimer: noop,
-    setSessionRequest: noop,
-    setSidebarTimer: noop,
-    setStream: noop,
-    setStreamBackoff: noop,
-    setStreamRetry: noop,
-    sidebarTimer: null,
-    stream: null,
-    streamBackoff: 0,
-    streamRetry: null,
-    syncNativeHoldOverride: noop,
-    withRecoveryErrorSilence: fn => fn(),
     ...overrides,
-  };
+  });
 }
 
 function elementMock(tag = "div") {
@@ -915,15 +406,7 @@ function elementMock(tag = "div") {
 }
 
 function withMockDom(run) {
-  const prevDocument = globalThis.document;
-  const doc = createMockDocument();
-  globalThis.document = doc;
-  try {
-    return run();
-  } finally {
-    if (prevDocument === undefined) delete globalThis.document;
-    else globalThis.document = prevDocument;
-  }
+  return withTestDocument(createMockDocument(), run);
 }
 
 function collectText(node) {
@@ -958,8 +441,22 @@ function defaultSharedSettingsData() {
     sidebar: { mode: null, chats: null, projects: null, pinned: null, showPinned: false, prioritySort: "default" },
     newChat: {},
     notifications: { enabled: false, approval: true, question: true, completed: true, failed: false },
-    conversationNaming: { enabled: false, instanceId: "codex:local", model: "", systemPrompt: "", maxTitleChars: 36, refreshEnabled: true },
-    promptOptimization: { instanceId: "codex:local", model: "", reasoningEffort: "medium", style: "concise", includeRecentContext: false, prompts: { concise: "", structured: "", coding: "" } },
+    conversationNaming: {
+      enabled: false,
+      instanceId: "codex:local",
+      model: "",
+      systemPrompt: "",
+      maxTitleChars: 36,
+      refreshEnabled: true,
+    },
+    promptOptimization: {
+      instanceId: "codex:local",
+      model: "",
+      reasoningEffort: "medium",
+      style: "concise",
+      includeRecentContext: false,
+      prompts: { concise: "", structured: "", coding: "" },
+    },
   };
 }
 
@@ -1006,505 +503,178 @@ function readSharedSettingsForDisk(disk, scope) {
 }
 
 function createMediaStateMock(overrides = {}) {
-  return {
-    abortMessageImageRefreshes: noop,
-    assetMediaReadVersion: () => 0,
-    currentMessageImageOwner: () => null,
-    itemMediaReadVersion: () => 0,
-    markdownRenderVersion: 0,
-    messageImageMediaReads: new WeakMap(),
-    messageImageOwner: new WeakMap(),
-    messageImageReadSequence: 0,
-    openImagePreview: noop,
-    remoteImagesMediaVersion: () => 0,
-    scheduleMermaidBlocks: noop,
-    setMarkdownRenderVersion: noop,
-    setMessageImageReadSequence: noop,
-    ...overrides,
-  };
+  return stub("mediaState", { currentMessageImageOwner: () => null, messageImageOwner: new WeakMap(), ...overrides });
 }
 
 function createQueueStateMock(overrides = {}) {
-  return {
-    clearPaneEditingQueuedMessages: noop,
-    clearQueueReorders: noop,
-    editingQueuedMessage: null,
-    editingQueuedPanesForEdit: () => [],
-    getPaneEditingQueuedMessage: () => null,
-    getQueueReorderFor: () => null,
-    hasQueuedActionBusyForThread: () => false,
-    moveQueueDrag: noop,
-    moveQueueItem: v => v,
-    pendingSteer: null,
-    queueDrag: null,
-    queueReorder: null,
+  return stub("queueState", {
     queueMessageDisplayPrompt: item => item?.prompt || item?.text || "",
-    queueMessageIdentity: item => item?.clientUserMessageId || item?.id || "",
     queueMessageQuotes: item => item?.quotes || [],
     queueMessageText: item => item?.text || item?.prompt || "",
-    queueReorders: new Map(),
-    queueSnapshotIsVersioned: () => false,
-    queueSnapshotRemovedMessage: () => false,
     queuedActionBusy: new Map(),
     queuedEditActions: new Map(),
     queuedEditAttachmentKeys: new Map(),
-    queuedEditById: () => null,
     queuedEditChain: new Map(),
-    queuedEditCheckVersion: 0,
-    queuedEditChecks: new Map(),
-    queuedEditContainsMessage: () => false,
     queuedEditFingerprint: () => "",
-    queuedEdits: new Map(),
-    restoreQueuedEdits: noop,
-    sameQueueOrder: () => true,
-    sanitizeQueuedEdit: v => v,
-    scrollQueueDrag: noop,
-    setEditingQueuedMessage: noop,
-    setPaneEditingQueuedMessage: noop,
-    setPendingSteer: noop,
-    setQueueDrag: noop,
-    setQueueReorder: noop,
-    setQueueReorderFor: noop,
-    setQueuedEditCheckVersion: noop,
-    syncEditableMessageMetadata: noop,
-    validQueuedMessageEdit: () => false,
     ...overrides,
-  };
+  });
 }
 
 function createRelatedStateMock(overrides = {}) {
-  return {
+  return stub("relatedState", {
     conversationHistoryKey: () => "",
     conversationHistoryPosition: 0,
-    persistRelatedOperations: noop,
-    relatedBackPending: false,
-    relatedExitTransition: null,
     relatedHistoryKey: () => "",
-    relatedMenuTimer: null,
-    relatedNavigationOwner: null,
-    relatedOperationKey: () => "",
-    relatedOperationStorageKey: "elves-related-operations",
-    relatedOperationTimer: null,
-    relatedSessionCheckTimer: null,
-    relatedSessionView: null,
-    relatedThreadOperations: new Map(),
-    relatedThreadViews: new Map(),
-    restoringTransientHistory: null,
-    sessionMenuIsOpen: () => false,
-    setRelatedBackPending: noop,
-    setRelatedExitTransition: noop,
-    setRelatedMenuTimer: noop,
-    setRelatedOperationTimer: noop,
-    setRelatedSessionCheckTimer: noop,
-    setRelatedSessionView: noop,
-    setRestoringTransientHistory: noop,
-    setSideCreationView: noop,
-    setTransientHistoryView: noop,
     sideCreationHistoryKey: () => "",
-    sideCreationView: null,
-    stopRelatedSessionTimers: noop,
-    syncRelatedMenuCapabilities: noop,
-    syncSideThreadUnread: noop,
-    threadSideCapabilities: new Map(),
-    threadSubagentCapabilities: new Map(),
-    transientHistoryView: null,
     ...overrides,
-  };
+  });
 }
 
 function createRelatedMock(overrides = {}) {
-  return {
-    adoptRelatedMenu: noop,
-    animateRelatedSessionExit: noop,
-    applyRelatedThreadMetadata: noop,
+  return stub("related", {
     clearMissingThreadSelection: noop,
-    createDesktopSideThread: asyncNoop,
-    dismissSideCreation: noop,
-    finishRelatedSessionExit: noop,
     handleSideThreadShortcut: noop,
-    handleTransientHistoryPop: noop,
-    isMissingThreadError: () => false,
-    loadRelatedThreads: asyncNoop,
-    openRelatedThread: asyncNoop,
-    ownsRelatedOperation: () => false,
-    prepareRelatedSessionExit: noop,
-    relatedViewForThread: () => null,
-    rememberTransientHistory: noop,
-    renderRelatedOperationStatus: noop,
-    requestSideCreationBack: noop,
-    resetRelatedSessions: noop,
-    restoreRelatedOperations: noop,
-    retireNativeSideThreads: noop,
     returnToParentSession: noop,
-    runRelatedOperation: asyncNoop,
-    scheduleRelatedOperationCheck: noop,
-    scheduleRelatedSessionCheck: noop,
-    showSideCreation: noop,
-    sideThreadExpired: () => false,
-    syncRelatedSessionLayout: noop,
-    updateSideCreationStatus: noop,
     ...overrides,
-  };
+  });
 }
 
 function createMetricsMock(overrides = {}) {
-  return {
-    closeContextUsageTip: noop,
-    compactUsageDescription: () => "",
+  return stub("metrics", {
     composerMetricNumber: v => v || 0,
-    composerMetricsCacheCountdown: () => "",
     composerMetricsCompact: () => null,
-    composerMetricsContext: () => null,
     composerMetricsDetail: () => "",
-    composerMetricsDuration: () => "",
-    composerMetricsHasTurn: () => false,
-    composerMetricsLatestTurn: () => null,
     composerMetricsNumber: v => v || 0,
-    composerMetricsState: null,
-    composerMetricsTimingSummary: () => "",
     composerMetricsTurnDuration: () => "",
-    composerMetricsTurnTimings: () => null,
     composerRequestDuration: () => "",
     composerRequestDurationDetail: () => "",
-    contextUsage: () => null,
-    contextUsageTip: null,
-    fitComposerMetrics: noop,
-    fitContextUsageTip: noop,
-    mountContextUsage: noop,
-    mountContextUsageFor: noop,
     normalizeComposerMetrics: v => v || null,
-    renderComposerMetrics: noop,
-    resetComposerMetrics: noop,
-    setComposerMetricsState: noop,
-    tokenCount: () => 0,
-    updateContextUsage: noop,
-    updateContextUsageFor: noop,
     ...overrides,
-  };
+  });
 }
 
 function createThreadCacheMock(overrides = {}) {
-  return {
+  return stub("threadCache", {
     applyCachedModelCatalog: () => false,
-    cacheDisplayData: noop,
-    cachedModelCatalogs: new Map(),
-    cachedReadingPosition: () => null,
     captureModelCatalogRestoreState: () => null,
-    clearCachedModelCatalogs: noop,
-    clearReadViews: noop,
-    currentThreadDisplay: () => null,
-    discardPersistentThreadDisplay: noop,
-    hasPersistentModelCatalogReader: () => false,
-    invalidateModelCatalog: noop,
-    markCachedModelCatalogStale: noop,
     modelCatalogCacheKey: k => k || "",
-    normalizeCachedModelCatalog: v => v,
     optionalCachedRead: async () => null,
-    peekCachedModelCatalog: () => null,
-    persistentThreadDisplayAllowed: () => false,
     readCachedInstanceModels: async () => null,
-    readCachedModelCatalog: async () => null,
-    readGeneration: 0,
     readScope: "scope",
-    readingPosition: () => null,
     relatedMenuCache: new Map(),
-    rememberCachedModelCatalog: noop,
-    rememberReadingPosition: noop,
-    removeCachedModelCatalog: noop,
-    restoreCachedModelCatalogEntry: noop,
-    scheduleReadingPosition: noop,
-    setReadGeneration: noop,
-    setReadScope: noop,
-    sidebarSnapshot: v => v,
-    threadDisplayKey: id => id,
-    threadDisplays: new Map(),
     threadEphemeralState: () => null,
-    validModelCatalogSnapshot: () => false,
     warmCachedModelCatalogs: asyncNoop,
     workspaceViewCache: new Map(),
     ...overrides,
-  };
+  });
 }
 
 function createApprovalRequestsMock(overrides = {}) {
-  return {
-    applyBlockingRequestsSnapshot: noop,
+  return stub("approvalRequests", {
     applyResolvedApprovalEvent: noop,
     applyServerRequestEvent: noop,
     applyServerRequestResolvedEvent: noop,
-    invalidateBlockingRequests: noop,
-    mergeBlockingRequestsRead: noop,
     reconcileQuestionReceipts: noop,
-    recoverQuestionReceipts: asyncNoop,
-    submitAsyncQuestion: asyncNoop,
-    submitBlockingRequest: asyncNoop,
-    syncAsyncQuestionsInBlockingState: noop,
     ...overrides,
-  };
+  });
 }
 
 function createMessageEditMock(overrides = {}) {
-  return {
-    abortIdleMessageEdit: noop,
-    applyAcceptedMessageEdit: noop,
-    applyAgyOnboardingFailure: noop,
-    applyMessageEditProgress: noop,
-    beginMessageEdit: noop,
-    cancelMessageEdit: noop,
-    clearCompletedLocalEditReverts: noop,
-    consumeLocalEditRevertEcho: () => false,
-    editingMessage: null,
-    isLocalMessageEditInFlight: () => false,
-    isMessageEditApplied: () => false,
-    markMessageEditApplied: noop,
-    messageEditor: null,
-    noteLocalEditReverted: noop,
-    noteLocalMessageEditFailed: noop,
-    noteLocalMessageEditStarted: noop,
-    prepareHistoryPageEditHandoff: () => null,
-    queuedEditSubmittingAction: () => null,
-    registerMessageEditRecovery: noop,
-    registerTranscriptPersistCanceler: noop,
-    setEditingMessage: noop,
-    settleLocalEditRevertAfterApply: noop,
-    updateMessageEditor: noop,
-    ...overrides,
-  };
+  return stub("messageEdit", { messageEditor: null, queuedEditSubmittingAction: () => null, ...overrides });
 }
 
 function createReceiptRegistryMock(overrides = {}) {
-  return {
-    allReceipts: () => [],
-    clearReceiptRegistry: noop,
-    installReceipt: noop,
-    receiptById: () => null,
-    receiptForPayload: () => null,
-    removeReceipt: noop,
-    reserveReceipt: () => null,
-    retryReceipt: asyncNoop,
-    settleReceiptForPayload: noop,
-    stopReceiptChecks: noop,
-    syncReceiptSelection: noop,
-    syncReceiptView: noop,
-    ...overrides,
-  };
+  return stub("receiptRegistry", { retryReceipt: asyncNoop, settleReceiptForPayload: noop, ...overrides });
 }
 
 function createPromptOptimizationStateMock(overrides = {}) {
-  return {
-    cancelPromptOptimizationForScope: noop,
-    cancelPromptOptimizationsForThread: noop,
+  return stub("promptOptimizationState", {
     clampPromptOptimizationFileMentions: v => v || [],
     clampPromptOptimizationInlineQuotes: v => v || [],
     clampPromptOptimizationSkills: v => v || [],
     clearAllPromptOptimizations: noop,
-    clearPromptOptimizations: noop,
-    getPromptOptimizationSettingsDialog: () => null,
     normalizePromptOptimizationText: t => String(t ?? ""),
-    promptOptimizationHosts: new Set(),
     promptOptimizationScopeKey: (s, k) => `${s}:${k}`,
-    promptOptimizationSignature: () => "",
     promptOptimizationState: new Map(),
-    promptOptimizations: new Map(),
-    prunePromptOptimizations: noop,
-    registerPromptOptimizationHost: () => noop,
-    setPromptOptimizationSettingsDialog: noop,
     subscribePromptOptimization: () => noop,
     ...overrides,
-  };
+  });
 }
 
 function createApprovalStateMock(overrides = {}) {
-  return {
-    approvalDrafts: new Map(),
-    approvalReplies: new Map(),
-    approvalReplyKey: () => "",
-    blockingApprovalDraft: () => new Map(),
-    blockingApprovalDraftKey: () => "",
-    blockingApprovalIdentity: () => "",
-    blockingRequestState: () => ({ epoch: 0, sourceVersion: 0 }),
-    blockingRequestStates: new Map(),
-    disconnectApprovalResizeObserver: noop,
-    mcpToolApprovalPresentation: () => null,
-    observeApprovalCommands: noop,
-    questionDrafts: new Map(),
-    questionReceiptChecks: new Map(),
-    questionReplyReceipts: new Map(),
-    renderCommandApproval: noop,
-    renderMcpToolApproval: noop,
-    replaceAsyncQuestions: noop,
-    replaceBlockingRequests: noop,
-    requestsSnapshotIsVersioned: () => false,
-    restoreQuestionReceipts: noop,
-    setApprovalSignature: noop,
-    setQuestionReceipt: noop,
-    updateBlockingApprovalControls: noop,
-    ...overrides,
-  };
+  return stub("approvalState", { blockingRequestState: () => ({ epoch: 0, sourceVersion: 0 }), ...overrides });
 }
 
 function createSentDisplayMock(overrides = {}) {
-  return {
-    clearSentMessageDisplays: noop,
-    confirmSendDisplay: noop,
+  return stub("sentDisplay", {
     confirmedSendDisplayFor: () => null,
-    finishSendDisplay: noop,
-    reconcileConfirmedInputOrder: () => false,
-    reconcileSentMessageDisplays: () => false,
-    rememberSendDisplay: noop,
-    retiredSendPayloads: new WeakSet(),
-    sentMessageDisplayFor: () => null,
-    sentMessageDisplays: new Map(),
-    settleSentMessageDisplays: noop,
     withSentMessageDisplays: list => list || [],
     ...overrides,
-  };
+  });
 }
 
 function createDeletionStateMock(overrides = {}) {
-  return {
-    clearAllThreadDeletionPolls: noop,
-    clearThreadDeletionPoll: noop,
-    filterDeletedSidebar: v => v,
-    restoreThreadDeletions: noop,
-    setThreadDeletion: noop,
-    threadDeleted: () => false,
-    threadDeletionChecks: new Set(),
-    threadDeletionKey: id => id,
-    threadDeletionLocked: () => false,
-    threadDeletionPollTimers: new Map(),
-    threadDeletionStorageKey: "elves-thread-deletions",
-    threadDeletions: new Map(),
-    ...overrides,
-  };
+  return stub("deletionState", { filterDeletedSidebar: v => v, ...overrides });
 }
 
 function createInstancesMock(overrides = {}) {
-  return {
-    activeInstanceId: () => "codex:local",
-    availableSessionInstances: () => [],
-    conversationInstanceId: () => "codex:local",
-    creationLocationText: () => "",
+  return stub("instances", {
     enabledInstanceIds: () => ["codex:local"],
-    installedSessionInstances: () => [],
-    migrateSessionInstances: noop,
-    newChatBackendOptions: () => [],
-    reportClaudeRecapDefaults: noop,
-    sessionInstanceEnabled: () => true,
     sessionInstances: {},
     sessionTypes: { codex: true, claude: true, antigravity: true },
-    setSessionInstanceRequest: noop,
-    setSessionInstances: noop,
-    setSessionTypes: noop,
-    threadInstanceConfirmed: () => true,
-    threadLocation: () => "",
     ...overrides,
-  };
+  });
 }
 
 function createSendStateMock(overrides = {}) {
-  return {
-    claudeGiveUpDelayMs: 180000,
-    clearPendingFeedbackTimer: noop,
-    composerDiagnosticState: "",
+  return stub("sendState", {
     composerRecoveryKey: "elves-failed-inputs",
     failedInputRecoveries: new Map(),
-    pendingFeedbackReady: () => false,
-    prepareClaudeProjectCreation: async () => true,
-    queuedEditHasOriginalImages: () => false,
-    sendSyncSatisfied: () => false,
-    sending: null,
-    setComposerDiagnosticState: noop,
-    setPendingFeedbackTimer: noop,
-    setSending: noop,
     setSendingSubmission: noop,
-    setThreadOwnershipRetry: noop,
-    threadOwnershipRetry: null,
     ...overrides,
-  };
+  });
 }
 
 function createModelCatalogMock(overrides = {}) {
-  return {
-    claudePendingSetting: () => null,
-    modelContext: () => ({ backend: "codex", instanceId: "codex:local", projectId: "" }),
+  return stub("modelCatalog", {
     modelContextKey: id => (id === "codex:local" ? "codex" : id || "codex"),
-    modelForId: () => null,
     modelIdentityMatches: (a, b) => Boolean(a && b && a === b),
     readModelCatalogForInstance: () => ({ models: [], loadedAt: 1, promise: null, error: "" }),
-    reconcileRemoteFastPreference: noop,
-    rememberRemoteFastPreference: noop,
-    syncBackendModels: noop,
     ...overrides,
-  };
+  });
 }
 
 function createScheduledMessageMock(overrides = {}) {
-  return {
+  return stub("scheduledMessage", {
     applyScheduledMessageWithdrawal: noop,
-    cancelScheduledMessage: asyncNoop,
     clearScheduledSelection: noop,
     evaluateMainScheduleGuard: () => ({ ok: true }),
-    getScheduledMessageDialog: () => null,
     openSchedulePicker: noop,
-    openScheduledMessageEditor: noop,
-    openScheduledMessagePicker: noop,
-    reloadScheduledMessages: asyncNoop,
     renderScheduledChip: noop,
-    renderScheduledMessages: noop,
-    retireScheduledMessageRead: noop,
-    scheduledMessagesSupported: () => false,
-    submitScheduledMessage: asyncNoop,
     syncScheduleButton: noop,
     ...overrides,
-  };
+  });
 }
 
 function createSendTimingMock(overrides = {}) {
-  return {
-    beginSendTiming: noop,
-    detectClientSurface: () => "desktop",
-    observeSendTimingMessages: noop,
-    observeSendTimingQueue: noop,
-    reportSendTiming: noop,
-    ...overrides,
-  };
+  return stub("sendTiming", { detectClientSurface: () => "desktop", reportSendTiming: noop, ...overrides });
 }
 
 function createStreamPacerMock(overrides = {}) {
-  return {
-    clearStreamPacer: noop,
-    dropStreamPacerKey: noop,
-    feedStreamText: noop,
-    flushMainStreamPacer: noop,
-    flushStreamPacer: noop,
-    installStreamPacer: noop,
-    prefersReducedMotion: () => true,
-    pruneStreamPacer: noop,
+  return stub("streamPacer", {
     registerStreamPacerListener: () => noop,
-    seedStreamPacerFromTurns: noop,
-    setStreamPacerTickHandler: noop,
-    stepStreamPacerForTest: noop,
     streamPacerRenderState: () => ({ displayedLength: -1, active: false }),
-    syncStreamText: noop,
-    unregisterStreamPacerListener: noop,
     ...overrides,
-  };
+  });
 }
 
 function createSkillsMock(overrides = {}) {
-  return {
+  return stub("skills", {
     ensureAntigravityCommandCatalog: asyncNoop,
-    loadPaneSkillChoices: asyncNoop,
-    loadSkillChoices: asyncNoop,
     refreshCachedCatalogs: asyncNoop,
     refreshSkillCatalog: noop,
-    scheduleCatalogRefresh: noop,
-    subscribeSkillCatalog: () => noop,
-    syncBackendSkills: noop,
-    syncPaneSkills: noop,
     ...overrides,
-  };
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -1536,7 +706,8 @@ async function createExecutionFeedbackHarness(turn) {
   const hooks = {
     renderItem: item => new FakeNode("div", "", item.text || item.type, doc),
     renderEditedFiles: () => null,
-    renderTurnErrorNotice: (error, options = {}) => new FakeNode("div", "", options?.nativeTexts?.[0] || error?.message || "", doc),
+    renderTurnErrorNotice: (error, options = {}) =>
+      new FakeNode("div", "", options?.nativeTexts?.[0] || error?.message || "", doc),
     reasoningPreviewText: () => "",
     renderActivity: (value, work, running) => {
       const presentation = activityPresentationFn(value, running);
@@ -1548,120 +719,67 @@ async function createExecutionFeedbackHarness(turn) {
   };
 
   const domMod = createDomModule(doc, sel => (sel === "#messages" ? root : undefined));
-  const loader = createHarnessModuleLoader({
-    globals: createWindowGlobals(doc),
-    mocks: {
-      "markdown.js": {
-        clearScrollShrinkBuffer: noop,
-        noteScrollShrinkBaseline: () => null,
-        settleScrollAfterContentChange: noop,
-        stripGoalSentinelForDisplay: text => text,
-      },
-      "features/messages/message-actions.js": { renderMessageActions: noop },
-      "ui/clipboard.js": { copyText: asyncNoop },
-      "ui/dom.js": domMod,
-      "ui/icons.js": { icon: () => new FakeNode("svg", "", "", doc) },
-      "ui/notice.js": { notice: noop },
-      "ui/scroll-follow.js": {
-        attachDelegatedScrollFollow: noop,
-        createAutoFollowScroller: () => ({ update: noop, dispose: noop }),
-        getTrackedScrollState: () => null,
-        initTrackedScroll: noop,
-        isElementLayoutHidden: () => false,
-        isElementLayoutVisible: () => true,
-        isVerticalScrollbarPointerDown: () => false,
-        markTrackedScrollHidden: noop,
-        markTrackedScrollersHiddenIn: noop,
-        nestedVerticalScrollCanConsume: () => false,
-        restoreTrackedScrollPosition: noop,
-        restoreTrackedScrollersIn: noop,
-        setTrackedScrollFollow: noop,
-        setTrackedScrollRestoring: noop,
-        syncTrackedUserScroll: noop,
-        withTrackedScrollUpdate: (_el, fn) => fn?.(),
-      },
-      "ui/state-block.js": { syncExclusiveEmptyStage: noop },
-      "core/object-capabilities.js": { describeMessageObject: () => ({}) },
-      "core/stores.js": {
-        readCache: { get: async () => null, put: asyncNoop, remove: asyncNoop },
+  const loader = loadFixture(
+    [
+      "markdown",
+      "messageActions",
+      "clipboard",
+      "notice",
+      "scrollFollow",
+      "stateBlock",
+      "objectCapabilities",
+      "optionsState",
+      "skillCatalog",
+      "sendTiming",
+      "fork",
+      "pendingState",
+      "selectionState",
+      "media",
+      "subagents",
+      "queueState",
+      "actionCapabilities",
+      "relatedState",
+      "related",
+    ],
+    {
+      dom: domMod,
+      icons: { icon: () => new FakeNode("svg", "", "", doc) },
+      stores: {
         recoveryStore: { get: async () => null, put: asyncNoop, remove: asyncNoop, list: async () => [] },
         transcriptCache: { get: () => null, takeView: () => null, put: noop, remove: noop },
       },
-      "features/approval-state.js": {
-        blockingRequestState: () => null,
-        replaceBlockingRequests: noop,
-      },
-      "features/composer/options-state.js": {
-        setSelectedEffort: noop,
-        setSelectedModel: noop,
-      },
-      "features/composer/prompt-editor.js": createPromptEditorMock(),
-      "features/composer/skill-catalog.js": {
-        skillRenderVersion: 0,
-        readSkillsForScope: () => [],
-        skillChoices: [],
-        skillScope: "",
-      },
-      "features/composer/send-timing.js": { observeSendTimingMessages: noop },
-      "features/conversation/fork.js": { forkAvailable: () => false, forkThread: asyncNoop },
-      "features/conversation/live-store.js": {
-        cloneTurnsMap: turns => new Map(turns || []),
-        getLiveThreadStore: () => null,
-        removeLiveThreadStore: noop,
-        takeLiveThreadView: () => null,
-      },
-      "features/conversation/stream-pacer.js": {
-        feedStreamText: noop,
-        pruneStreamPacer: noop,
-        seedStreamPacerFromTurns: noop,
-        streamPacerRenderState: () => ({ displayedLength: -1, active: false }),
-      },
-      "features/conversation/pending-state.js": { pending: null },
-      "features/conversation/selection-state.js": {
-        relatedReturnTranscript: null,
-        setRelatedReturnTranscript: noop,
-        welcomeNode: null,
-      },
-      "features/conversation/turn-error.js": {
+      approvalState: { blockingRequestState: () => null },
+      promptEditor: createPromptEditorMock(),
+      liveStore: { cloneTurnsMap: turns => new Map(turns || []) },
+      streamPacer: { streamPacerRenderState: () => ({ displayedLength: -1, active: false }) },
+      turnError: {
         computeRetryChainState,
         isRetryableTurnError,
         nativeTurnErrorTexts,
         renderTurnErrorNotice: (error, options) => hooks.renderTurnErrorNotice(error, options),
-        turnErrorSignature: (error, nativeTexts) => JSON.stringify([error?.message || "", error?.nativeMessage || "", nativeTexts || []]),
+        turnErrorSignature: (error, nativeTexts) =>
+          JSON.stringify([error?.message || "", error?.nativeMessage || "", nativeTexts || []]),
       },
-      "features/messages/activity.js": {
-        renderActivity: (...args) => hooks.renderActivity(...args),
-      },
-      "features/messages/edited-files.js": {
-        renderEditedFiles: (...args) => hooks.renderEditedFiles(...args),
-      },
-      "features/messages/item-presentation.js": {
+      activity: { renderActivity: (...args) => hooks.renderActivity(...args) },
+      editedFiles: { renderEditedFiles: (...args) => hooks.renderEditedFiles(...args) },
+      itemPresentation: {
         antigravityToolPresentation: () => ({ label: "工具", detail: "" }),
         claudeToolPresentation: () => ({ label: "工具", detail: "" }),
         genericToolPresentation: () => ({ label: "工具", detail: "" }),
         reasoningPreviewText: item => hooks.reasoningPreviewText(item),
-        reconcileChildren: (node, children) => { node.children = children; node.childNodes = children; },
+        reconcileChildren: (node, children) => {
+          node.children = children;
+          node.childNodes = children;
+        },
         renderTranscriptEvent: () => new FakeNode("div", "", "", doc),
         renderTranscriptEventLine: () => new FakeNode("div", "", "", doc),
         transcriptModelName: () => "",
       },
-      "features/messages/media-state.js": createMediaStateMock(),
-      "features/messages/media.js": { resolvePendingFileReferencesInRoot: noop },
-      "features/messages/message-edit.js": createMessageEditMock(),
-      "features/messages/question-reply.js": {
-        claudeQuestionReplies: () => null,
-        renderClaudeQuestionReply: () => new FakeNode("div", "", "", doc),
-      },
-      "features/messages/subagents.js": { isSubagentItem: () => false, subagentTool: () => null },
-      "features/messages/user-content.js": {
-        loadMessageSkillChoices: noop,
-        messageCopyText: item => item.text || "",
-        textContent: item => item.text || "",
-        userMessageHasSkills: () => false,
-      },
-      "features/queue/state.js": { editingQueuedMessage: null },
-      "features/session/action-capabilities.js": { threadSentMessageEditAllowed: () => false },
-      "features/session/capabilities.js": createCapabilitiesMock({
+      mediaState: createMediaStateMock(),
+      messageEdit: createMessageEditMock(),
+      questionReply: { renderClaudeQuestionReply: () => new FakeNode("div", "", "", doc) },
+      userContent: { messageCopyText: item => item.text || "", textContent: item => item.text || "" },
+      capabilities: createCapabilitiesMock({
         claudeThreadId: id => String(id || "").startsWith("claude-"),
         isActiveThread: () => state.thread?.status?.type === "active",
         normalizeRelatedView: () => null,
@@ -1670,68 +788,92 @@ async function createExecutionFeedbackHarness(turn) {
         threadForkAllowed: () => false,
         threadForkHistoryAllowed: () => false,
       }),
-      "features/session/related-state.js": {
-        relatedSessionView: null,
-        relatedThreadViews: new Map(),
-        setRelatedSessionView: noop,
-      },
-      "features/session/related.js": { syncRelatedSessionLayout: noop },
-      "features/session/thread-cache.js": createThreadCacheMock({ currentThreadDisplay: () => state.thread }),
-      "features/conversation/compaction.js": createCompactionMock(),
-      "features/conversation/history.js": { historyPlaceholder: () => new FakeNode("div", "", "", doc) },
+      threadCache: createThreadCacheMock({ currentThreadDisplay: () => state.thread }),
+      compaction: createCompactionMock(),
+      history: { historyPlaceholder: () => new FakeNode("div", "", "", doc) },
     },
-  });
-  registerCleanup(() => loader.dispose());
+    createWindowGlobals(doc),
+  );
 
-  const [stateMod, actionsMod, paneRegMod, historyViewMod, historyStateMod, activityStateMod] = await Promise.all([
-    loader.importModule("core/state.js"),
-    loader.importModule("core/actions.js"),
-    loader.importModule("core/pane-registry.js"),
-    loader.importModule("features/conversation/history-view.js"),
-    loader.importModule("features/conversation/history-state.js"),
-    loader.importModule("features/messages/activity-state.js"),
-  ]);
+  const [stateMod, actionsMod, paneRegMod, historyViewMod, historyStateMod, activityStateMod] = await loadModules(
+    loader,
+    ["coreState", "coreActions", "paneRegistry", "historyView", "historyState", "activityState"],
+  );
 
-  activityPresentationFn = (value, running) => activityStateMod.activityPresentation(value, running, Date.now(), {
-    nativeDialog: state.thread?.nativeDialog,
-  });
+  activityPresentationFn = (value, running) =>
+    activityStateMod.activityPresentation(value, running, Date.now(), { nativeDialog: state.thread?.nativeDialog });
 
   stateMod.setConnected(true);
   stateMod.setBusy(false);
   stateMod.setStopping(false);
   stateMod.setSession({ device: { id: "device" } });
 
-  actionsMod.registerActions({
-    renderItem: (...args) => hooks.renderItem(...args),
-    selectThread: asyncNoop,
-  });
+  actionsMod.registerActions({ renderItem: (...args) => hooks.renderItem(...args), selectThread: asyncNoop });
 
   const pane = {
     id: "main-feedback",
     mode: "main",
     disposed: false,
     root,
-    get threadId() { return state.selectedId; },
-    get thread() { return state.thread; },
-    get turns() { return state.turns; },
-    get followMessages() { return state.followMessages; },
-    get sessionPlan() { return state.sessionPlan; },
-    get creating() { return state.creating === true; },
-    get backend() { return state.thread?.backend || state.backend; },
-    get renderedItems() { return state.renderedItems; },
-    get renderedTurns() { return state.renderedTurns; },
-    get renderedActivities() { return state.renderedActivities; },
+    get threadId() {
+      return state.selectedId;
+    },
+    get thread() {
+      return state.thread;
+    },
+    get turns() {
+      return state.turns;
+    },
+    get followMessages() {
+      return state.followMessages;
+    },
+    get sessionPlan() {
+      return state.sessionPlan;
+    },
+    get creating() {
+      return state.creating === true;
+    },
+    get backend() {
+      return state.thread?.backend || state.backend;
+    },
+    get renderedItems() {
+      return state.renderedItems;
+    },
+    get renderedTurns() {
+      return state.renderedTurns;
+    },
+    get renderedActivities() {
+      return state.renderedActivities;
+    },
     turnPlanNodes: new Map(),
-    get olderCursor() { return state.olderCursor; },
-    get historyError() { return state.historyError; },
-    get historyInitialized() { return state.historyInitialized; },
+    get olderCursor() {
+      return state.olderCursor;
+    },
+    get historyError() {
+      return state.historyError;
+    },
+    get historyInitialized() {
+      return state.historyInitialized;
+    },
     state: {
-      get selectedId() { return state.selectedId; },
-      get thread() { return state.thread; },
-      get turns() { return state.turns; },
-      get followMessages() { return state.followMessages; },
-      get sessionPlan() { return state.sessionPlan; },
-      get creating() { return state.creating; },
+      get selectedId() {
+        return state.selectedId;
+      },
+      get thread() {
+        return state.thread;
+      },
+      get turns() {
+        return state.turns;
+      },
+      get followMessages() {
+        return state.followMessages;
+      },
+      get sessionPlan() {
+        return state.sessionPlan;
+      },
+      get creating() {
+        return state.creating;
+      },
     },
     capabilities: { allowEdit: true, allowFork: true, allowCreating: true },
     reconcileSentDisplays: () => false,
@@ -1744,34 +886,26 @@ async function createExecutionFeedbackHarness(turn) {
     syncHistoryButtons: noop,
     updateScrollControl: noop,
     scheduleHistoryLoad: noop,
-    setHistoryScrollTop: top => { state.historyScrollTop = top; },
+    setHistoryScrollTop: top => {
+      state.historyScrollTop = top;
+    },
   };
   paneRegMod.registerMainConversationPane(pane);
 
   const context = {
-    get selectedId() { return state.selectedId; },
-    set selectedId(v) { state.selectedId = v; },
-    get thread() { return state.thread; },
-    set thread(v) { state.thread = v; },
-    get turns() { return state.turns; },
-    set turns(v) { state.turns = v; },
-    get sessionPlan() { return state.sessionPlan; },
-    set sessionPlan(v) { state.sessionPlan = v; },
-    get followMessages() { return state.followMessages; },
-    set followMessages(v) { state.followMessages = v; },
-    get transcriptEventTypes() { return historyStateMod.transcriptEventTypes; },
-    get renderItem() { return hooks.renderItem; },
-    set renderItem(fn) { hooks.renderItem = fn; },
-    get renderEditedFiles() { return hooks.renderEditedFiles; },
-    set renderEditedFiles(fn) { hooks.renderEditedFiles = fn; },
-    get renderTurnErrorNotice() { return hooks.renderTurnErrorNotice; },
-    set renderTurnErrorNotice(fn) { hooks.renderTurnErrorNotice = fn; },
-    get renderActivity() { return hooks.renderActivity; },
-    set renderActivity(fn) { hooks.renderActivity = fn; },
-    get reasoningPreviewText() { return hooks.reasoningPreviewText; },
-    set reasoningPreviewText(fn) { hooks.reasoningPreviewText = fn; },
+    get transcriptEventTypes() {
+      return historyStateMod.transcriptEventTypes;
+    },
     claudeTurnAwaitingStart: value => activityStateMod.claudeTurnAwaitingStart(value),
   };
+  linkState(context, state, ["selectedId", "thread", "turns", "sessionPlan", "followMessages"]);
+  linkState(context, hooks, [
+    "renderItem",
+    "renderEditedFiles",
+    "renderTurnErrorNotice",
+    "renderActivity",
+    "reasoningPreviewText",
+  ]);
 
   return {
     context,
@@ -1834,11 +968,11 @@ async function createSingleSourcePaneHarness({
   let paneState = null;
   let curRelatedView = relatedSessionView;
   const domMod = createDomModule(doc);
-  const loader = createHarnessModuleLoader({
+  const loader = loadConfigured({
     globals: createWindowGlobals(doc),
     mocks: {
       "channels.js": createChannelsMock(),
-      "diagnostics.js": createDiagnosticsMock(),
+      "diagnostics.js": stub("diagnostics"),
       "local-inputs.js": {
         copyLocalInput: v => v,
         desktopImagePattern: /^$/,
@@ -1894,7 +1028,9 @@ async function createSingleSourcePaneHarness({
         pendingPassiveReadThreadId: null,
         resetNotifiedPassiveState: noop,
         scheduleReload: noop,
-        scheduleSidebarRefresh: () => { sidebarRefreshes.push(true); },
+        scheduleSidebarRefresh: () => {
+          sidebarRefreshes.push(true);
+        },
         setPendingOpenReadVersion: noop,
         setPendingPassiveReadThreadId: noop,
       },
@@ -1933,14 +1069,18 @@ async function createSingleSourcePaneHarness({
       "features/conversation/transcript.js": {
         cancelPendingTranscriptPersist: noop,
         flushPendingTranscriptPersists: noop,
-        rememberTranscript: () => { cachedWrites.push(true); },
+        rememberTranscript: () => {
+          cachedWrites.push(true);
+        },
         resetMessages: noop,
       },
       "features/messages/message-edit.js": createMessageEditMock(),
       "features/messages/subagents.js": { isSubagentItem: () => false },
       "features/messages/user-content.js": {
         loadMessageSkillChoices: noop,
-        markVisibleThreadRead: async (...args) => { markReads.push(args); },
+        markVisibleThreadRead: async (...args) => {
+          markReads.push(args);
+        },
         messageCopyText: item => item?.text || "",
         messageEditText: item => item?.text || "",
         readMarkRequests: new Map(),
@@ -1966,7 +1106,8 @@ async function createSingleSourcePaneHarness({
       "features/session/capabilities.js": createCapabilitiesMock({
         backendAvailable: () => true,
         claudeThreadId: id => String(id || "").startsWith("claude-"),
-        isActiveThread: () => ["active", "inProgress", "running"].includes(paneState?.thread?.status?.type || paneState?.thread?.status),
+        isActiveThread: () =>
+          ["active", "inProgress", "running"].includes(paneState?.thread?.status?.type || paneState?.thread?.status),
         normalizeRelatedView: v => v || null,
         privateInputScope: () => "scope",
       }),
@@ -1985,8 +1126,12 @@ async function createSingleSourcePaneHarness({
       },
       "features/session/instances.js": createInstancesMock(),
       "features/session/related-state.js": createRelatedStateMock({
-        get relatedSessionView() { return curRelatedView; },
-        setRelatedSessionView: v => { curRelatedView = v; },
+        get relatedSessionView() {
+          return curRelatedView;
+        },
+        setRelatedSessionView: v => {
+          curRelatedView = v;
+        },
       }),
       "features/session/related.js": createRelatedMock(),
       "features/session/thread-cache.js": createThreadCacheMock({
@@ -2010,10 +1155,14 @@ async function createSingleSourcePaneHarness({
       },
       "features/sidebar/list-state.js": {
         applySidebarThreadBackgroundTasks: () => false,
-        applySidebarThreadOutcome: (...args) => { outcomes.push(args); return false; },
+        applySidebarThreadOutcome: (...args) => {
+          outcomes.push(args);
+          return false;
+        },
         applySidebarThreadOwnership: () => false,
         applySidebarThreadQueue: () => false,
-        applySidebarThreadReadState: (...args) => (applySidebarReadStateOverride ? applySidebarReadStateOverride(...args) : false),
+        applySidebarThreadReadState: (...args) =>
+          applySidebarReadStateOverride ? applySidebarReadStateOverride(...args) : false,
         applySidebarThreadStarted: () => false,
         applySidebarThreadStatus: () => false,
         applySidebarThreadTitle: () => false,
@@ -2033,7 +1182,6 @@ async function createSingleSourcePaneHarness({
       ...extraMocks,
     },
   });
-  registerCleanup(() => loader.dispose());
 
   const [
     coreStateMod,
@@ -2047,95 +1195,28 @@ async function createSingleSourcePaneHarness({
     sentDisplayMod,
     liveStoreMod,
     windowedTranscriptMod,
-  ] = await Promise.all([
-    loader.importModule("core/state.js"),
-    loader.importModule("core/actions.js"),
-    loader.importModule("core/pane-registry.js"),
-    loader.importModule("features/conversation/session-model.js"),
-    loader.importModule("features/conversation/events.js"),
-    loader.importModule("features/conversation/history.js"),
-    loader.importModule("features/conversation/history-state.js"),
-    loader.importModule("features/conversation/session-reader.js"),
-    loader.importModule("features/queue/sent-display.js"),
-    loader.importModule("features/conversation/live-store.js"),
-    loader.importModule("features/conversation/windowed-transcript.js"),
+  ] = await loadModules(loader, [
+    "coreState",
+    "coreActions",
+    "paneRegistry",
+    "sessionModel",
+    "events",
+    "history",
+    "historyState",
+    "features/conversation/session-reader.js",
+    "sentDisplay",
+    "liveStore",
+    "windowedTranscript",
   ]);
   const windowController = windowedTranscriptMod.createWindowedTranscriptController();
 
-  paneState = {
+  paneState = createHistoryState(sessionModelMod, {
     threadId: selectedId,
-    get selectedId() { return this.threadId; },
-    set selectedId(v) { this.threadId = v; },
-    bindingEpoch: 1,
-    get selectionVersion() { return this.bindingEpoch; },
-    set selectionVersion(v) { this.bindingEpoch = v; },
-    bindingToken: "main-token",
-    get selectionToken() { return this.bindingToken; },
-    set selectionToken(v) { this.bindingToken = v; },
-    creating: false,
     relatedView: curRelatedView,
     thread: thread || { id: selectedId, status: { type: "active" } },
     turns: new Map(turns.map(t => [t.id, t])),
-    renderedItems: new Map(),
-    renderedTurns: new Map(),
-    renderedActivities: new Map(),
-    turnPlanNodes: new Map(),
-    transcriptEvents: new Map(),
-    turnVersions: new Map(),
-    itemVersions: new Map(),
-    turnFieldVersions: new Map(),
-    partialItems: new Set(),
-    sessionPlan: null,
-    claudeOrder: null,
-    get claudeHistoryOrder() { return this.claudeOrder; },
-    set claudeHistoryOrder(v) { this.claudeOrder = v; },
-    claudeOrderVersion: 0,
-    lifecycle: sessionModelMod.createSessionLifecycleState({ ephemeral: thread?.ephemeral ?? null }),
-    get historyInitialized() { return this.lifecycle.historyFetch.initialized; },
-    get historyError() { return this.lifecycle.historyFetch.error; },
-    get transcriptChecking() { return this.lifecycle.freshness === "stale"; },
-    get threadMissing() { return sessionModelMod.isSessionMissing(this.lifecycle); },
-    get threadMissingChecking() { return sessionModelMod.isSessionMissingChecking(this.lifecycle); },
-    get threadMissingReason() { return this.lifecycle.missingReason; },
-    historyLoading: false,
-    historyLoadingOlder: false,
-    historyLoadingTurnId: null,
-    historyLoadingVersion: -1,
-    historyAutoFailed: false,
-    latestHistoryReadFailed: false,
-    knownTurnCount: null,
-    sideHistoryVersion: null,
-    followMessages: true,
-    historyScrollTop: 0,
-    messageVersion: 0,
-    threadReadVersion: 0,
-    threadReadFailed: false,
-    statusVersion: 0,
-    tokenUsageVersion: 0,
-    goalVersion: 0,
-    queueVersion: 0,
-    questionVersion: 0,
-    fastModeVersion: 0,
-    readMarkVersion: 0,
-    eventVersion: 0,
-    passiveReadPending: false,
-    notifiedStatus: null,
-    notifiedPassiveTurnId: undefined,
-    notifiedPassiveStartedAtMs: null,
-    notifiedTokenUsage: undefined,
-    notifiedGoal: undefined,
-    notifiedQueue: null,
-    notifiedQueueEdits: null,
-    notifiedQueueRevision: null,
-    notifiedQueueVersion: 0,
-    notifiedQueueSnapshot: null,
-    queueSnapshotVersion: null,
-    retiredQueueEpochs: new Set(),
-    notifiedQuestions: null,
-    notifiedFastMode: undefined,
-    pendingRenderDirty: false,
-    pendingScrollKeep: true,
-  };
+    ephemeral: thread?.ephemeral ?? null,
+  });
 
   coreStateMod.setConnected(true);
   coreStateMod.setSession({ device: { id: "device" } });
@@ -2143,141 +1224,37 @@ async function createSingleSourcePaneHarness({
   actionsMod.registerActions({
     renderApprovals: noop,
     renderMessages: noop,
-    renderSidebar: () => { sidebarRenders.push(true); },
+    renderSidebar: () => {
+      sidebarRenders.push(true);
+    },
     resolvePending: noop,
-    scheduleMessages: () => { messageRenders.push(true); },
+    scheduleMessages: () => {
+      messageRenders.push(true);
+    },
     selectThread: asyncNoop,
     updateComposer: noop,
     reloadThread: asyncNoop,
     renderQueueArea: noop,
   });
 
-  let dataController = null;
-  const callbacks = historyMod.createMainSessionPanelCallbacks();
-  const pane = {
+  const pane = mountHistoryPane({
+    state: paneState,
+    windowController,
+    history: historyMod,
+    sessionReader: sessionReaderMod,
+    registry: paneRegMod,
+    registerCleanup,
     id: "main-single-source",
-    mode: "main",
-    disposed: false,
-    streamKeyPrefix: "pane:main:",
-    state: paneState,
-    windowController,
-    composer: { state: { selectedModel: "", selectedEffort: "" } },
-    get threadId() { return paneState.threadId || ""; },
-    get bindingEpoch() { return paneState.bindingEpoch; },
-    get bindingToken() { return paneState.bindingToken; },
-    isVisible: () => true,
-    setFollowMessages(v) { paneState.followMessages = v !== false; },
-    setHistoryScrollTop(v) { paneState.historyScrollTop = Number.isFinite(v) ? v : 0; },
-    setSessionPlan(v) { paneState.sessionPlan = v ?? null; },
-    setClaudeOrder(ids) { paneState.claudeOrder = Array.isArray(ids) ? [...ids] : null; },
-    bumpMessageVersion(v = null) {
-      paneState.messageVersion = Number.isFinite(v) ? v : paneState.messageVersion + 1;
-      return paneState.messageVersion;
+    isActiveThread: () =>
+      ["active", "inProgress", "running"].includes(paneState.thread?.status?.type || paneState.thread?.status),
+    scheduleMessages: () => {
+      messageRenders.push(true);
     },
-    setThreadReadState({ version, failed, bumpVersion = false } = {}) {
-      if (bumpVersion) paneState.threadReadVersion += 1;
-      else if (Number.isFinite(version)) paneState.threadReadVersion = version;
-      if (typeof failed === "boolean") paneState.threadReadFailed = failed;
-    },
-    setThread(next) { paneState.thread = next ?? null; return paneState.thread; },
-    setTurns(next) { paneState.turns = next; return paneState.turns; },
-    patchThread(patch, { threadId: targetTid = null, syncLive = true, broadcast = true } = {}) {
-      const targetId = targetTid || paneState.threadId || "";
-      if (!patch || typeof patch !== "object" || !paneState.thread || paneState.thread.id !== targetId) return false;
-      paneState.thread = { ...paneState.thread, ...patch };
-      if (syncLive) dataController?.mirrorThreadMetaToLiveStore?.({ broadcast });
-      return true;
-    },
-    applyQueueSnapshot: (messages, edits, snapshot = null, opts = undefined) =>
-      dataController.applyQueueSnapshot(messages, edits, snapshot, opts),
-    reloadQueue: () => dataController.reloadQueue(),
-    setHistoryState(patch = {}) {
-      if (patch.cursor !== undefined) windowController.setOlderCursor(patch.cursor ?? null);
-      if (typeof patch.loading === "boolean") paneState.historyLoading = patch.loading;
-      if (typeof patch.loadingOlder === "boolean") paneState.historyLoadingOlder = patch.loadingOlder;
-      if (patch.loadingTurnId !== undefined) paneState.historyLoadingTurnId = patch.loadingTurnId ?? null;
-      if (Number.isFinite(patch.loadingVersion)) paneState.historyLoadingVersion = patch.loadingVersion;
-    },
-    abortReads: reason => dataController.abortReads(reason),
-    hasInFlightRead: () => dataController.hasInFlightRead(),
-    getInFlightReadState: () => dataController.getInFlightReadState(),
-    reloadThread: opts => dataController.reloadThread(opts),
-    loadHistory: (older = false, itemsTurnId = null, opts = undefined) => dataController.loadHistory(older, itemsTurnId, opts),
-    scheduleReload: delay => dataController.scheduleReload(delay),
-    syncLiveStore: opts => dataController.syncLiveStore(opts),
-    renderMessages: noop,
-    scheduleMessages: () => { messageRenders.push(true); },
-    updateComposer: noop,
-    handleBusEvent(packet) {
-      if (!packet || typeof packet !== "object") return;
-      if (packet.kind === "event") {
-        dataController.handleEvent(packet.event, packet.params, {
-          nativeError: packet.nativeError ?? null,
-          ingestResult: packet.ingestResult ?? null,
-          editHandoff: packet.editHandoff ?? null,
-        });
-      }
-    },
-    dispose() { dataController?.dispose?.(); },
-  };
-
-  dataController = sessionReaderMod.createSessionDataController({
-    paneId: pane.id,
-    paneMode: "main",
-    fixedThreadId: null,
-    getThreadId: () => paneState.threadId || "",
-    getBindingEpoch: () => paneState.bindingEpoch,
-    ownerScope: "scope",
-    getOwnerScope: () => "scope",
-    allowPoll: false,
-    recordDiagnostics: false,
-    streamKeyPrefix: pane.streamKeyPrefix,
-    state: paneState,
-    windowController,
-    getMessagesEl: () => null,
-    isDisposed: () => pane.disposed,
-    isVisible: () => true,
-    isScopeValid: () => true,
-    isActiveThread: () => ["active", "inProgress", "running"].includes(paneState.thread?.status?.type || paneState.thread?.status),
-    onRenderMessages: noop,
-    onScheduleMessages: () => { messageRenders.push(true); },
-    onStreamItemUpdate: () => { messageRenders.push(true); },
-    onSyncHistoryButtons: noop,
-    onSyncTabState: noop,
-    onSyncPresence: noop,
-    onSyncSubagentMetaBar: noop,
-    onThreadLoaded: noop,
-    onUpdateComposer: noop,
-    onUpdateContextUsage: noop,
-    onRenderGoalStatus: noop,
-    onRenderQueueArea: noop,
-    onRequestsChanged: noop,
-    onAsyncQuestionsChanged: noop,
     onMarkVisibleRead: explicitOpen => {
       const id = paneState.threadId;
       if (!id) return;
       markReads.push([id, { opened: explicitOpen }]);
     },
-    onBeforeApplyHistoryPage: callbacks.onBeforeApplyHistoryPage || null,
-    getProtectedTurnIds: callbacks.getProtectedTurnIds || null,
-    onEphemeral: callbacks.onEphemeral || null,
-    onLatestPageSnapshot: callbacks.onLatestPageSnapshot || null,
-    onAfterHistoryPage: callbacks.onAfterHistoryPage || null,
-    onMissingThread: callbacks.onMissingThread || null,
-    isRecoverySilent: callbacks.isRecoverySilent || null,
-    onHistoryReadFailed: callbacks.onHistoryReadFailed || null,
-    onReconcileThread: callbacks.onReconcileThread || null,
-    onThreadReadCommitted: callbacks.onThreadReadCommitted || null,
-    onThreadReadError: callbacks.onThreadReadError || null,
-    onAfterThreadAndHistory: callbacks.onAfterThreadAndHistory || null,
-    onQueueChanged: callbacks.onQueueChanged || null,
-    onEventApplied: callbacks.onEventApplied ? (ev, params, detail) => callbacks.onEventApplied(ev, params, detail, pane) : null,
-  });
-
-  paneRegMod.registerMainConversationPane(pane);
-  registerCleanup(() => {
-    pane.dispose();
-    paneRegMod.unregisterMainConversationPane(pane);
   });
 
   return {
@@ -2289,11 +1266,14 @@ async function createSingleSourcePaneHarness({
     messageRenders,
     cachedWrites,
     sidebarRefreshes,
-    setApplySidebarReadState: fn => { applySidebarReadStateOverride = fn; },
+    setApplySidebarReadState: fn => {
+      applySidebarReadStateOverride = fn;
+    },
     receive: event => eventsMod.receive(event),
     receiveClaudeHistory: params => eventsMod.receive({ method: "claude/history/updated", params }),
     mergeHistoryTurn: (snapshot, readVersion, opts) => historyMod.mergeHistoryTurn(snapshot, readVersion, opts),
-    orderClaudeHistoryTurns: (ids, readVersion, opts) => historyStateMod.orderClaudeHistoryTurns(ids, readVersion, opts),
+    orderClaudeHistoryTurns: (ids, readVersion, opts) =>
+      historyStateMod.orderClaudeHistoryTurns(ids, readVersion, opts),
     claudeHistoryCursor: ids => historyStateMod.claudeHistoryCursor(ids),
     confirmSendDisplay: (...args) => sentDisplayMod.confirmSendDisplay(...args),
     reconcileConfirmedInputOrder: (...args) => sentDisplayMod.reconcileConfirmedInputOrder(...args),
@@ -2311,7 +1291,6 @@ async function createQuestionApprovalHarness({ threadId, isClaude = true, questi
   const root = new FakeNode("div", "approval-area", "", doc);
   const answers = [];
   const notices = [];
-  const draft = new Map();
   let currentRequest = {
     id: requestOverrides.id || "req-question-1",
     method: "item/tool/requestUserInput",
@@ -2325,52 +1304,32 @@ async function createQuestionApprovalHarness({ threadId, isClaude = true, questi
   };
 
   const domMod = createDomModule(doc);
-  const loader = createHarnessModuleLoader({
-    globals: createWindowGlobals(doc),
-    mocks: {
-      "display-labels.js": { formatReasoningEffortLabel: v => String(v || "") },
-      "ui/dialog.js": { confirmAction: async () => true },
-      "ui/dom.js": domMod,
-      "ui/icons.js": { icon: name => new FakeNode("svg", name || "", "", doc) },
-      "ui/notice.js": { notice: text => notices.push(text) },
-      "core/pane-registry.js": {
+  const loader = loadFixture(
+    ["displayLabels", "dialog", "claudeNotices", "composerMenus", "composerComposer", "sendState", "media"],
+    {
+      dom: domMod,
+      icons: { icon: name => new FakeNode("svg", name || "", "", doc) },
+      notice: { notice: text => notices.push(text) },
+      paneRegistry: {
         getMainPaneRef: key => (key === "approvalArea" ? root : null),
-        notifySidePanesApprovalChanged: noop,
         readMainSessionState: () => ({ selectedId: thread.id, thread }),
       },
-      "features/approval-requests.js": {
-        recoverQuestionReceipts: asyncNoop,
-        submitAsyncQuestion: asyncNoop,
-        submitBlockingRequest: (_tid, _req, action, value) => { answers.push({ action, value }); },
+      approvalRequests: {
+        submitBlockingRequest: (_tid, _req, action, value) => {
+          answers.push({ action, value });
+        },
       },
-      "features/approval-deck.js": {
-        applyCompactApprovalDeck: (r, cards) => r.replaceChildren(...cards),
-        collectExistingApprovalCards: () => new Map(),
-      },
-      "features/claude-notices.js": {
-        claudePlanOptionLabel: v => v,
-        claudeRewindDialogText: () => "",
-      },
-      "features/composer/composer-menus.js": { fitApprovalArea: noop },
-      "features/composer/composer.js": { syncPendingFeedbackTimer: noop },
-      "features/composer/send-state.js": { pendingFeedbackReady: () => false },
-      "features/messages/media.js": { resolvePendingFileReferencesInRoot: noop, setMarkdown: noop },
-      "features/session/capabilities.js": {
-        approvalsAllowed: () => true,
-        backendConnected: () => true,
-        isAntigravity: () => !isClaude,
-        isClaude: () => isClaude,
-        threadReadOnly: () => false,
-      },
+      approvalDeck: { applyCompactApprovalDeck: (r, cards) => r.replaceChildren(...cards) },
+      capabilities: { isAntigravity: () => !isClaude, isClaude: () => isClaude },
     },
-  });
-  registerCleanup(() => loader.dispose());
+    createWindowGlobals(doc),
+  );
 
-  const [coreStateMod, actionsMod, approvalStateMod, approvalsMod] = await Promise.all([
-    loader.importModule("core/state.js"),
-    loader.importModule("core/actions.js"),
-    loader.importModule("features/approval-state.js"),
-    loader.importModule("features/approvals.js"),
+  const [coreStateMod, actionsMod, approvalStateMod, approvalsMod] = await loadModules(loader, [
+    "coreState",
+    "coreActions",
+    "approvalState",
+    "approvals",
   ]);
 
   coreStateMod.setConnected(true);
@@ -2395,7 +1354,9 @@ async function createQuestionApprovalHarness({ threadId, isClaude = true, questi
     render,
     answers,
     notices,
-    get draft() { return approvalStateMod.blockingApprovalDraft(thread.id, currentRequest); },
+    get draft() {
+      return approvalStateMod.blockingApprovalDraft(thread.id, currentRequest);
+    },
     root,
     thread,
   };
@@ -2407,15 +1368,15 @@ async function createElicitationFormHarness(questions) {
   const notices = [];
   const draft = new Map();
   const domMod = createDomModule(doc);
-  const loader = createHarnessModuleLoader({
-    globals: createWindowGlobals(doc),
-    mocks: {
-      "ui/dom.js": domMod,
-      "ui/icons.js": { icon: name => new FakeNode("svg", name || "", "", doc) },
-      "ui/notice.js": { notice: text => notices.push(text) },
+  const loader = loadFixture(
+    [],
+    {
+      dom: domMod,
+      icons: { icon: name => new FakeNode("svg", name || "", "", doc) },
+      notice: { notice: text => notices.push(text) },
     },
-  });
-  registerCleanup(() => loader.dispose());
+    createWindowGlobals(doc),
+  );
 
   const formMod = await loader.importModule("features/elicitation-form.js");
   const request = { method: "item/tool/requestUserInput", params: { nativeForm: true, questions } };
@@ -2456,65 +1417,47 @@ async function createQueueDeliveryHarness(messages) {
     creating: false,
   };
   const domMod = createDomModule(doc, sel => (sel === "#queued-area" ? root : undefined));
-  const loader = createHarnessModuleLoader({
-    globals: createWindowGlobals(doc),
-    mocks: {
-      "attachments.js": { renderQueuedMessageAttachments: () => null },
-      "diagnostics.js": createDiagnosticsMock(),
-      "platform.js": createPlatformMock(),
-      "ui/dom.js": domMod,
-      "ui/icons.js": createIconsMock(doc),
-      "ui/notice.js": { notice: text => notices.push(text) },
-      "ui/popup.js": createPopupMock(),
-      "core/pane-registry.js": createPaneRegistryMock({
+  const loader = loadFixture(
+    [
+      "attachments",
+      "diagnostics",
+      "liveStore",
+      "receiptContext",
+      "drafts",
+      "sendTiming",
+      "compaction",
+      "eventSync",
+      "messageEdit",
+      "queuedEdit",
+    ],
+    {
+      platform: createPlatformMock(),
+      dom: domMod,
+      icons: createIconsMock(doc),
+      notice: { notice: text => notices.push(text) },
+      popup: createPopupMock(),
+      paneRegistry: createPaneRegistryMock({
         getMainPaneRef: key => (key === "queuedArea" ? root : null),
         readMainSessionState: () => mainState,
       }),
-      "features/session/connection-state.js": createConnectionStateMock(),
-      "features/conversation/live-store.js": { getLiveThreadStore: () => null },
-      "features/conversation/receipt-context.js": {
-        beginReceiptActivity: () => noop,
-        captureReceiptOwner: payload => ({ payload }),
-        receiptActivityForThread: () => null,
-        receiptNotice: noop,
-      },
-      "features/conversation/receipt-registry.js": createReceiptRegistryMock(),
-      "features/composer/drafts.js": { recoveryGeneration: 1 },
-      "features/composer/send-timing.js": { beginSendTiming: noop, observeSendTimingQueue: noop },
-      "features/conversation/compaction.js": { compactionLocked: () => false },
-      "features/conversation/event-sync.js": { scheduleReload: noop },
-      "features/conversation/pending-state.js": { pending: null, reportMutationError: noop, validQueuedImageSources: () => true, validSkillSelection: () => true },
-      "features/messages/message-edit.js": { editingMessage: null },
-      "features/queue/queued-edit.js": {
-        beginQueuedMessageEdit: noop,
-        finishQueuedMessageEdit: noop,
-      },
-      "features/queue/sent-display.js": {
-        confirmSendDisplay: noop,
-        confirmedSendDisplayFor: () => null,
-        finishSendDisplay: noop,
-        reconcileSentMessageDisplays: noop,
-        rememberSendDisplay: noop,
-        sentMessageDisplayFor: () => null,
-      },
-      "features/session/capabilities.js": createCapabilitiesMock({
+      connectionState: createConnectionStateMock(),
+      receiptRegistry: createReceiptRegistryMock(),
+      pendingState: { validQueuedImageSources: () => true, validSkillSelection: () => true },
+      sentDisplay: { confirmedSendDisplayFor: () => null, reconcileSentMessageDisplays: noop },
+      capabilities: createCapabilitiesMock({
         backendConnected: () => true,
         isActiveThread: () => mainState.thread.status?.type === "active",
         privateInputScope: () => "scope",
         threadReadOnly: () => false,
       }),
-      "features/session/thread-cache.js": createThreadCacheMock({ currentThreadDisplay: () => mainState.thread }),
-      "features/session/instances.js": { conversationInstanceId: () => "antigravity:local" },
-      "features/sidebar/list-state.js": { applySidebarThreadQueue: noop },
+      threadCache: createThreadCacheMock({ currentThreadDisplay: () => mainState.thread }),
+      instances: { conversationInstanceId: () => "antigravity:local" },
+      listState: { applySidebarThreadQueue: noop },
     },
-  });
-  registerCleanup(() => loader.dispose());
+    createWindowGlobals(doc),
+  );
 
-  const [coreStateMod, actionsMod, queueMod] = await Promise.all([
-    loader.importModule("core/state.js"),
-    loader.importModule("core/actions.js"),
-    loader.importModule("features/queue/queue.js"),
-  ]);
+  const [coreStateMod, actionsMod, queueMod] = await loadModules(loader, ["coreState", "coreActions", "queue"]);
 
   coreStateMod.setConnected(true);
   coreStateMod.setBusy(false);
@@ -2523,7 +1466,10 @@ async function createQueueDeliveryHarness(messages) {
 
   actionsMod.registerActions({
     closeComposerMenus: noop,
-    mutate: async (action, payload) => { mutations.push({ action, payload }); return { ok: true }; },
+    mutate: async (action, payload) => {
+      mutations.push({ action, payload });
+      return { ok: true };
+    },
     reloadThread: asyncNoop,
     renderMessages: noop,
     renderSidebar: noop,
@@ -2560,17 +1506,21 @@ async function createSessionComposerSendHarness({
   };
   let busyFlag = false;
   let promptValue = promptText;
-  const loader = createHarnessModuleLoader({
-    globals: createWindowGlobals(doc),
-    mocks: {
-      "attachments.js": {
+  const loader = loadFixture(
+    [
+      "clipboard",
+      "notice",
+      "mainNavigation",
+      "queuedEdit",
+      "modelChoice",
+      "composerPermissions",
+      "scheduledState",
+      "selectedSkills",
+      "render",
+    ],
+    {
+      attachments: {
         LONG_PASTE_TEXT_THRESHOLD: 16 * 1024,
-        attachmentsFromQueuedMessage: async () => [],
-        attachmentsFromRemoteImages: () => [],
-        bindMediaPreviewDismiss: noop,
-        bindMessageVideos: noop,
-        closeActiveMediaPreviews: noop,
-        composerLocalInputsSupported: () => false,
         createComposerAttachmentsController: () => ({
           hasAttachments: () => false,
           isLoading: () => false,
@@ -2592,20 +1542,13 @@ async function createSessionComposerSendHarness({
           restore: noop,
           dispose: noop,
         }),
-        fitMediaPreview: noop,
-        loadAttachmentThumbnail: noop,
-        mediaPreviewContainsPoint: () => false,
-        openVideoPreview: noop,
         renderMessageFileAttachment: () => new FakeNode("div", "", "", doc),
         renderQueuedMessageAttachments: () => new FakeNode("div", "", "", doc),
-        retryOriginalImage: noop,
         safeInlineImageSource: v => v || "",
-        setVideoPreviewObserver: noop,
-        videoPreviewMarkup: () => "",
       },
-      "channels.js": createChannelsMock(),
-      "platform.js": createPlatformMock(),
-      "session-files.js": {
+      channels: createChannelsMock(),
+      platform: createPlatformMock(),
+      sessionFiles: {
         compactSpreadsheetWidths: () => [],
         createWorkspaceBranch: () => new FakeNode("span", "workspace-branch", "", doc),
         createWorkspaceLocation: () => new FakeNode("span", "workspace-location", "", doc),
@@ -2615,41 +1558,15 @@ async function createSessionComposerSendHarness({
         mountPreviewControlsScroll: () => ({ update: noop, dispose: noop }),
         mountSessionFiles: () => ({ update: noop, dispose: noop }),
         renderRichFilePreview: () => new FakeNode("div", "", "", doc),
-        setWorkspaceBranch: noop,
-        validRichFilePreview: () => false,
-        workspaceBranchLabel: () => "",
       },
-      "core/overlay-coordinator.js": {
-        WORKSPACE_READER_SELECTOR: ".workspace-reader",
-        closeOverlaysForOwner: noop,
-        dismissOverlaysOutside: noop,
-        dismissUnfocusedOverlays: noop,
-        eventPathNodes: () => [],
-        getOpenOverlaySnapshot: () => [],
-        handleOverlayEscape: () => false,
-        pathContainsNode: () => false,
-        pathMatchesSelector: () => false,
-        registerOverlay: () => noop,
-        resolveOverlayOwnerPaneId: () => "",
-        resolvePaneFromEvent: () => null,
-        unregisterOverlay: noop,
-      },
-      "core/pane-registry.js": createPaneRegistryMock({
+      overlayCoordinator: { resolveOverlayOwnerPaneId: () => "" },
+      paneRegistry: createPaneRegistryMock({
         readMainSessionState: () => ({ selectedId: thread.id, thread, creating: false }),
       }),
-      "ui/clipboard.js": {
-        copyImage: asyncNoop,
-        copyRichContent: asyncNoop,
-        copyText: asyncNoop,
-        readClipboardContent: async () => null,
-        readClipboardText: async () => "",
-        serializeRichSkillSelection: () => null,
-      },
-      "ui/dom.js": domMod,
-      "ui/icons.js": createIconsMock(doc),
-      "ui/notice.js": { notice: noop },
-      "ui/popup.js": createPopupMock(),
-      "ui/select.js": {
+      dom: domMod,
+      icons: createIconsMock(doc),
+      popup: createPopupMock(),
+      select: {
         commitSelectValue: noop,
         createSelectComponent: () => ({
           selectControl: () => new FakeNode("button", "select-trigger", "", doc),
@@ -2658,80 +1575,28 @@ async function createSessionComposerSendHarness({
           commitSelectValue: noop,
         }),
         selectControl: () => new FakeNode("button", "select-trigger", "", doc),
-        setSelectOptions: noop,
-        setSelectValue: noop,
       },
-      "ui/tooltip.js": {
-        HOVER_POPUP_DELAY_MS: 300,
-        composerTooltips: { update: noop },
-        dismissPinnedRichTooltip: noop,
+      tooltip: {
         installComposerTooltips: () => ({ update: noop, dispose: noop }),
         installRichHoverTooltip: () => ({ dispose: noop }),
-        setComposerTooltips: noop,
         sideTooltipPoint: () => ({ x: 0, y: 0 }),
       },
-      "features/approval-deck.js": {
-        applyCompactApprovalDeck: noop,
+      approvalDeck: {
         approvalAreaHasDeck: () => false,
         approvalDeckIsExpanded: () => false,
-        cancelAllQuestionAutoAdvance: noop,
-        cancelQuestionAutoAdvance: noop,
-        closeAllApprovalDeckOverlays: noop,
-        closeApprovalDeckOverlays: noop,
         collapseApprovalDeck: noop,
         collectExistingApprovalCards: () => [],
-        expandComposerForApprovalEditing: noop,
         getApprovalPanelMode: () => "hidden",
-        hasActiveApprovalRequests: () => false,
-        resetApprovalPanelState: noop,
-        restoreAllComposerFocusApprovalDecks: noop,
-        setApprovalPanelMode: noop,
         syncApprovalDeckLayout: noop,
       },
-      "features/conversation/compaction.js": createCompactionMock(),
-      "features/conversation/receipt-context.js": {
-        beginReceiptActivity: () => noop,
-        captureReceiptOwner: payload => ({ payload }),
-        clearReceiptActivity: noop,
-        clearStoredReceipts: noop,
-        goalReceiptStorageKey: () => "",
-        receiptActivityForPayload: () => null,
-        receiptActivityForThread: () => null,
-        receiptBelongsHere: () => true,
-        receiptInView: () => false,
-        receiptNotice: noop,
-        receiptOwnerKey: () => "",
-        receiptStorageKey: () => "",
-        receiptSurface: () => "main",
-        receiptSurfaceForLocation: () => "main",
-        syncReceiptActivity: noop,
-        syncReceiptNotices: noop,
-      },
-      "features/goal/state.js": createGoalStateMock(),
-      "features/main-navigation.js": { isElvesClient: () => false },
-      "features/messages/media-state.js": createMediaStateMock(),
-      "features/messages/message-edit.js": createMessageEditMock(),
-      "features/queue/queued-edit.js": {
-        applyWithdrawnQueuedMessageDraft: noop,
-        beginQueuedMessageEdit: noop,
-        buildDraftFromQueuedPayload: () => null,
-        clearQueuedMessageEditState: noop,
-        completeQueuedEditAction: noop,
-        finishQueuedMessageEdit: noop,
-        maybeEditLastQueuedMessageFromKeydown: () => false,
-        mergeOrdinaryDrafts: (a) => a,
-        restoreUnfinishedQueuedMessageEdit: noop,
-        submitQueuedMessageEdit: asyncNoop,
-        undoQueuedMessageEdit: noop,
-      },
-      "features/queue/state.js": createQueueStateMock(),
-      "features/session/action-capabilities.js": {
-        antigravityCommandSupported: () => false,
-        claudeCommandSupported: () => true,
-        claudeCompactMenuVisible: () => false,
-        threadSentMessageEditAllowed: () => false,
-      },
-      "features/session/capabilities.js": createCapabilitiesMock({
+      compaction: createCompactionMock(),
+      receiptContext: { receiptStorageKey: () => "" },
+      goalState: createGoalStateMock(),
+      mediaState: createMediaStateMock(),
+      messageEdit: createMessageEditMock(),
+      queueState: createQueueStateMock(),
+      actionCapabilities: { claudeCommandSupported: () => true },
+      capabilities: createCapabilitiesMock({
         activeBackend: () => backend,
         backendCapability: () => true,
         backendConnected: () => true,
@@ -2745,113 +1610,52 @@ async function createSessionComposerSendHarness({
         threadReadOnly: () => false,
         threadReadOnlyMessage: () => "",
       }),
-      "features/session/connection-state.js": createConnectionStateMock(),
-      "features/api.js": { api: async () => ({ ok: true }), operationErrorState: () => null, promoteReadPriority: noop, receiptResultState: () => null },
-      "features/session/instances.js": createInstancesMock({
+      connectionState: createConnectionStateMock(),
+      api: { api: async () => ({ ok: true }), operationErrorState: () => null, receiptResultState: () => null },
+      instances: createInstancesMock({
         activeInstanceId: () => thread.instanceId,
         conversationInstanceId: () => thread.instanceId,
         enabledInstanceIds: () => [thread.instanceId],
         sessionInstanceEnabled: () => true,
         threadInstanceConfirmed: () => true,
       }),
-      "features/session/related-state.js": createRelatedStateMock(),
-      "features/session/related.js": createRelatedMock(),
-      "features/session/thread-cache.js": createThreadCacheMock({ currentThreadDisplay: () => thread }),
-      "features/shell-state.js": createShellStateMock(),
-      "features/sidebar/deletion-state.js": createDeletionStateMock(),
-      "features/composer/claude-usage.js": {
-        claudeUsageState: null,
-        closeClaudeUsageTip: noop,
-        fitClaudeUsageTip: noop,
-        mountClaudeUsage: () => ({ update: noop, dispose: noop }),
-        resetClaudeUsage: noop,
-        syncClaudeUsage: noop,
-      },
-      "features/composer/composer.js": {
-        buildMainComposerGuardSnapshot: () => ({}),
+      relatedState: createRelatedStateMock(),
+      related: createRelatedMock(),
+      threadCache: createThreadCacheMock({ currentThreadDisplay: () => thread }),
+      shellState: createShellStateMock(),
+      deletionState: createDeletionStateMock(),
+      claudeUsage: { mountClaudeUsage: () => ({ update: noop, dispose: noop }) },
+      composerComposer: {
         canScheduleMainComposerMessage: () => false,
-        canSendMainComposerMessage: () => true,
         canStartMainComposerGoal: () => false,
-        evaluateMainComposerGuards: () => ({}),
         mountComposerScroll: () => ({ update: noop, dispose: noop }),
-        syncComposerMetrics: noop,
-        syncPendingFeedbackTimer: noop,
-        updateComposer: noop,
       },
-      "features/composer/drafts.js": {
+      drafts: {
         NEW_DRAFT_KEY: "$new:",
-        attachmentDrafts: new Map(),
-        deleteDraft: noop,
         draftKey: () => thread.id,
         draftKeyBackend: () => backend,
-        draftWrites: new Map(),
-        drafts: new Map(),
-        failedInputRecoveries: new Map(),
-        fileMentionDrafts: new Map(),
-        goalDrafts: new Map(),
-        inlineQuoteDrafts: new Map(),
-        inputDraftEmpty: () => true,
-        isNewDraftKey: () => false,
-        matchingDraft: () => false,
         newDraftKey: () => "$new:",
         normalizeQueueInsertBeforeIds: v => v || null,
         ordinaryInputRecord: () => null,
-        persistInputDraft: noop,
-        persistQueuedEditDraft: noop,
-        persistQueuedEdits: noop,
-        persistSmallInputRecoveries: noop,
-        queueAnchorDrafts: new Map(),
-        quoteDrafts: new Map(),
-        recoveryGeneration: 1,
         recoveryScope: "device-a",
-        rememberDraft: noop,
-        rememberQueuedMessageEdit: noop,
-        restoreSmallInputRecoveries: noop,
-        sameQueueInsertBeforeIds: () => true,
-        scheduledAtDrafts: new Map(),
-        scheduledMessageDrafts: new Map(),
-        setRecoveryGeneration: noop,
-        setRecoveryScope: noop,
-        skillDrafts: new Map(),
         smallInputStorageRecord: () => null,
         snapshotDraft: () => ({ text: promptValue, skills: [], attachments: [], quotes: [] }),
-        storeDraft: noop,
         storedDraft: () => ({ text: "", skills: [], attachments: [], quotes: [] }),
-        submittedDrafts: new WeakMap(),
-        threadHasUnsentDraft: () => false,
         validFileMentionSelection: () => [],
         validInlineQuoteSelection: () => [],
       },
-      "features/composer/file-mentions.js": {
+      fileMentions: {
         MAX_FILE_MENTIONS: 20,
-        computeFileMentionDisplayMap: () => new Map(),
-        extractInlineFileMentionPaths: () => [],
         fileMentionDisplayKey: v => v || "",
         formatFileMentionToken: v => v || "",
-        isMentionOwnedByInlineFileMentions: () => false,
         normalizeAbsoluteFileMentionPath: v => v || "",
-        normalizeFileMentionEntry: v => v,
         normalizeFileMentionPath: v => v || "",
-        parseFileMentionPath: v => v,
         renderFileMentionChips: noop,
-        sameFileMentionsList: () => true,
-        serializeFileMentionDraftEntry: v => v,
         syncFileMentionState: noop,
       },
-      "features/composer/metrics.js": createMetricsMock(),
-      "features/composer/model-catalog.js": createModelCatalogMock(),
-      "features/composer/model-choice.js": {
-        currentEffort: () => "",
-        currentModel: () => null,
-        currentModelId: () => "",
-        remoteFastKey: () => "",
-      },
-      "features/composer/permissions.js": {
-        changeComposerPermissions: asyncNoop,
-        loadInstancePermissionCatalog: asyncNoop,
-        updateComposerPermissions: noop,
-      },
-      "features/composer/prompt-editor.js": createPromptEditorMock({
+      metrics: createMetricsMock(),
+      modelCatalog: createModelCatalogMock(),
+      promptEditor: createPromptEditorMock({
         clearPromptEditor: noop,
         insertPromptFileMention: noop,
         insertPromptGoal: noop,
@@ -2863,97 +1667,63 @@ async function createSessionComposerSendHarness({
         promptPlainText: () => promptValue,
         registerPromptEditorHandlers: noop,
         sameSkills: () => true,
-        serializeComposerPromptParts: text => ({ prompt: text, skills: [], fileMentions: [], inlineQuotesWithRanges: [] }),
-        syncPromptContent: (_el, val) => { promptValue = String(val ?? ""); },
-      }),
-      "features/composer/prompt-optimization-state.js": createPromptOptimizationStateMock(),
-      "features/composer/scheduled-message.js": createScheduledMessageMock(),
-      "features/composer/scheduled-state.js": { scheduledTimeLabel: () => "", setSelectedScheduledAt: noop },
-      "features/composer/selected-skills.js": { removeAdjacentPromptToken: noop, renderSelectedSkills: noop },
-      "features/composer/session-aux-controller.js": {
-        createSessionAuxController: () => new Proxy({
-          renderGoalStatus: noop,
-          renderPendingArea: noop,
-          renderQueueArea: noop,
-          renderScheduledArea: noop,
-          renderApprovals: noop,
-          syncMetrics: noop,
-          fitApprovalArea: noop,
-          syncPendingFeedbackTimer: noop,
-          dispose: noop,
-        }, { get: (t, p) => (p in t ? t[p] : noop) }),
-      },
-      "features/composer/session-menu-controller.js": {
-        createSessionMenuController: () => new Proxy({
-          closeAll: noop,
-          closeMenus: noop,
-          closeOwnedOverlays: noop,
-          closeModelMenu: noop,
-          closeSkillMenu: noop,
-          closeFileMentionMenu: noop,
-          refitMenus: noop,
-          syncAddMenuOptions: noop,
-          syncPaneSkillCatalog: noop,
-          syncSkillMentionsFromCatalog: noop,
-          renderModelMenu: noop,
-          renderSkillMenu: noop,
-          updateSkillMenu: noop,
-          updateFileMentionMenu: noop,
-          onModelsUpdated: noop,
-          onSkillsUpdated: noop,
-          dispose: noop,
-        }, { get: (t, p) => (p in t ? t[p] : noop) }),
-      },
-      "features/composer/session-send-controller.js": {
-        createSessionSendController: () => new Proxy({
-          draftSnapshot: () => ({ text: promptValue, skills: [], attachments: [], quotes: [] }),
-          rememberDraft: noop,
-          restoreDraft: noop,
-          clearSubmittedInput: noop,
-          currentPendingReceipt: () => null,
-          hasPendingReceipt: () => false,
-          isReceiptSending: () => false,
-          goalComposerReason: () => "",
-          evaluateActionGuards: () => ({}),
-          updateOptimizationButton: noop,
-          updateFastButton: noop,
-          isFastWriting: () => false,
-          syncOwnershipButtons: noop,
-          canRetryFailedTurn: () => false,
-          isRetryingTurn: () => false,
-          onRebind: noop,
-          dispose: noop,
-        }, { get: (t, p) => (p in t ? t[p] : noop) }),
-      },
-      "features/quotes/render.js": {
-        closeQuotePreviewPopover: noop,
-        locateQuoteTarget: noop,
-        openQuotePreviewPopover: noop,
-        renderComposerQuotes: noop,
-        renderComposerQuotesBar: noop,
-        renderMessageQuotesBar: noop,
-      },
-      "features/settings/shared-state.js": {
-        defaultSharedSettings: defaultSharedSettingsData,
-        notifySharedSettings: noop,
-        sharedSettingsState: {
-          ready: true,
-          scope: "device-a",
-          settings: defaultSharedSettingsData(),
+        serializeComposerPromptParts: plainPromptParts,
+        syncPromptContent: (_el, val) => {
+          promptValue = String(val ?? "");
         },
-        sharedSettingsWritable: () => true,
-        subscribeSharedSettings: () => noop,
+      }),
+      promptOptimizationState: createPromptOptimizationStateMock(),
+      scheduledMessage: createScheduledMessageMock(),
+      sessionAuxController: { createSessionAuxController: mockAuxController },
+      sessionMenuController: {
+        createSessionMenuController: () =>
+          mockComposerController({
+            closeAll: noop,
+            closeMenus: noop,
+            closeOwnedOverlays: noop,
+            closeModelMenu: noop,
+            closeSkillMenu: noop,
+            closeFileMentionMenu: noop,
+            refitMenus: noop,
+            syncAddMenuOptions: noop,
+            syncPaneSkillCatalog: noop,
+            syncSkillMentionsFromCatalog: noop,
+            renderModelMenu: noop,
+            renderSkillMenu: noop,
+            updateSkillMenu: noop,
+            updateFileMentionMenu: noop,
+            onModelsUpdated: noop,
+            onSkillsUpdated: noop,
+            dispose: noop,
+          }),
+      },
+      sessionSendController: {
+        createSessionSendController: () =>
+          idleSendController(() => promptValue, {
+            rememberDraft: noop,
+            restoreDraft: noop,
+            clearSubmittedInput: noop,
+            updateOptimizationButton: noop,
+            updateFastButton: noop,
+            syncOwnershipButtons: noop,
+            onRebind: noop,
+            dispose: noop,
+          }),
+      },
+      sharedState: {
+        defaultSharedSettings: defaultSharedSettingsData,
+        sharedSettingsState: { ready: true, scope: "device-a", settings: defaultSharedSettingsData() },
       },
     },
-  });
-  registerCleanup(() => loader.dispose());
+    createWindowGlobals(doc),
+  );
 
-  const [coreStateMod, actionsMod, creationStateMod, optionsStateMod, composerMod] = await Promise.all([
-    loader.importModule("core/state.js"),
-    loader.importModule("core/actions.js"),
-    loader.importModule("features/composer/creation-state.js"),
-    loader.importModule("features/composer/options-state.js"),
-    loader.importModule("features/composer/session-composer.js"),
+  const [coreStateMod, actionsMod, creationStateMod, optionsStateMod, composerMod] = await loadModules(loader, [
+    "coreState",
+    "coreActions",
+    "creationState",
+    "optionsState",
+    "sessionComposer",
   ]);
 
   creationStateMod.assignCreationBackend(backend);
@@ -2973,14 +1743,10 @@ async function createSessionComposerSendHarness({
     disposed: false,
     visible: true,
     root: new FakeNode("div", "conversation-pane", "", doc),
-    get threadId() { return thread.id; },
-    state: {
-      selectedId: thread.id,
-      thread,
-      turns: new Map(),
-      creating: false,
-      selectionVersion: 1,
+    get threadId() {
+      return thread.id;
     },
+    state: { selectedId: thread.id, thread, turns: new Map(), creating: false, selectionVersion: 1 },
     isDisposed: () => pane.disposed,
     isActiveThread: () => thread.status?.type === "active",
     isReadOnly: () => false,
@@ -2989,14 +1755,18 @@ async function createSessionComposerSendHarness({
     stopGeneration: asyncNoop,
     syncTabState: noop,
     updateScrollControl: noop,
-    get busy() { return busyFlag; },
+    get busy() {
+      return busyFlag;
+    },
   };
   const composer = composerMod.createSessionComposer(
     pane,
     { allowCreating: false, writable: true, queuedEdit: true, recordDiagnostics: false },
-    { deferInitialUpdate: true }
+    { deferInitialUpdate: true },
   );
-  registerCleanup(() => { composer.dispose?.(); });
+  registerCleanup(() => {
+    composer.dispose?.();
+  });
 
   return {
     send: composer.refs.sendBtn,
@@ -3005,14 +1775,118 @@ async function createSessionComposerSendHarness({
       composer.state.sending = busyFlag;
       composer.updateComposer();
     },
-    setBusy: v => { busyFlag = Boolean(v); coreStateMod.setBusy(busyFlag); composer.state.sending = busyFlag; },
-    setPrompt: v => { promptValue = String(v ?? ""); },
+    setBusy: v => {
+      busyFlag = Boolean(v);
+      coreStateMod.setBusy(busyFlag);
+      composer.state.sending = busyFlag;
+    },
+    setPrompt: v => {
+      promptValue = String(v ?? "");
+    },
   };
 }
 
 // ---------------------------------------------------------------------------
 // 5. 模型菜单 / 新建偏好 / 权限按钮 / 历史模型目录 Harness（真实 session-menu-controller + model-choice + model-catalog + new-chat-settings + permissions + models）
 // ---------------------------------------------------------------------------
+
+function modelMenuReaders(state, extraFields = []) {
+  return {
+    readMainComposerState: () => readOnlyState(state, ["selectedModel", "selectedEffort"]),
+    readMainSessionState: () => readOnlyState(state, ["creating", "selectedId", "thread", ...extraFields]),
+  };
+}
+
+// 新建偏好同时用于菜单场景和真实模块，写入时两边必须同步。
+function linkCreationState(context, state, creationStateMod) {
+  const bindings = {
+    get creationBackend() {
+      return state.creationBackend;
+    },
+    set creationBackend(v) {
+      state.creationBackend = v;
+      creationStateMod.assignCreationBackend(v);
+    },
+    get creationInstanceId() {
+      return state.creationInstanceId;
+    },
+    set creationInstanceId(v) {
+      state.creationInstanceId = v;
+      creationStateMod.setCreationInstanceId(v);
+    },
+    get creationProject() {
+      return state.creationProject;
+    },
+    set creationProject(v) {
+      state.creationProject = v;
+      creationStateMod.setCreationProject(v);
+    },
+  };
+  Object.defineProperties(context, Object.getOwnPropertyDescriptors(bindings));
+}
+
+function modelMenuControls() {
+  const doc = createMockDocument();
+  const menu = new FakeNode("div", "model-menu", "", doc);
+  const prompt = new FakeNode("input", "", "", doc);
+  const trigger = new FakeNode("button", "", "", doc);
+  return { doc, menu, prompt, trigger };
+}
+
+function mountModelMenu(
+  menuCtrlMod,
+  controls,
+  state,
+  { id, getBackend, getInstanceId, isDisposed, effectiveModelId, effectiveEffort },
+) {
+  const { doc, menu, prompt, trigger } = controls;
+  const lifecycleAbort = new AbortController();
+  const node = tag => new FakeNode(tag, "", "", doc);
+  const controller = menuCtrlMod.createSessionMenuController({
+    pane: { id, mode: "main", visible: true, root: node("div") },
+    capabilities: { allowCreating: true, writable: true, fixedThread: false },
+    lifecycleAbort,
+    getThreadId: () => state.selectedId || "",
+    isCreating: () => state.creating === true,
+    getDraftKey: () => state.selectedId || "$new:",
+    dom: {
+      form: node("form"),
+      prompt,
+      skillMenu: Object.assign(node("div"), { hidden: true }),
+      modelMenu: menu,
+      fileMentionMenu: Object.assign(node("div"), { hidden: true }),
+      addBtn: node("button"),
+      modelBtn: trigger,
+      projectSelect: Object.assign(node("select"), { value: state.creationProject }),
+    },
+    state,
+    attachments: {
+      hasAttachments: () => false,
+      isLoading: () => false,
+      canAddLocalInputs: () => false,
+      chooseLocalInputs: asyncNoop,
+      canAddImages: () => false,
+      chooseImages: noop,
+    },
+    isDisposed,
+    isReadOnly: () => false,
+    isPromptReadOnly: () => false,
+    activeThread: () => state.thread,
+    activePaneBackend: () => getBackend(),
+    activePaneInstanceId: () => getInstanceId(),
+    effectiveModelId,
+    effectiveEffort,
+    rememberDraft: noop,
+    updateComposer: noop,
+    canTakeFocus: () => true,
+  });
+  registerCleanup(() => {
+    controller.dispose();
+    lifecycleAbort.abort();
+  });
+  return controller;
+}
+
 async function createUnifiedModelMenuHarness({
   disk = storage(),
   creating = false,
@@ -3026,7 +1900,9 @@ async function createUnifiedModelMenuHarness({
       model: "opus",
       resolvedModel: "claude-opus-5-5",
       displayName: "Opus 5.5",
-      supportedReasoningEfforts: ["low", "medium", "high", "xhigh", "max"].map(reasoningEffort => ({ reasoningEffort })),
+      supportedReasoningEfforts: ["low", "medium", "high", "xhigh", "max"].map(reasoningEffort => ({
+        reasoningEffort,
+      })),
     },
     {
       model: "sonnet",
@@ -3049,10 +1925,8 @@ async function createUnifiedModelMenuHarness({
   apiImpl = null,
   withPermissions = false,
 } = {}) {
-  const doc = createMockDocument();
-  const menu = new FakeNode("div", "model-menu", "", doc);
-  const prompt = new FakeNode("input", "", "", doc);
-  const trigger = new FakeNode("button", "", "", doc);
+  const controls = modelMenuControls();
+  const { doc, menu, prompt, trigger } = controls;
   const permissionsBtn = new FakeNode("button", "select-trigger", "", doc);
   permissionsBtn.setAttribute("aria-label", "权限");
   doc.activeElement = prompt;
@@ -3075,12 +1949,15 @@ async function createUnifiedModelMenuHarness({
   const notices = [];
   const apiRequests = [];
   let customApi = apiImpl;
-  const domMod = createDomModule(doc, sel => (
-    sel === "#model-settings" ? menu
-      : sel === "#prompt" ? prompt
-        : sel === "#model-button" ? trigger
-          : menu.querySelector(sel)
-  ));
+  const domMod = createDomModule(doc, sel =>
+    sel === "#model-settings"
+      ? menu
+      : sel === "#prompt"
+        ? prompt
+        : sel === "#model-button"
+          ? trigger
+          : menu.querySelector(sel),
+  );
 
   const getBackend = () => {
     if (activeBackendOverride) return activeBackendOverride(state);
@@ -3093,7 +1970,8 @@ async function createUnifiedModelMenuHarness({
 
   const getInstanceId = () => {
     if (activeInstanceIdOverride) return activeInstanceIdOverride(state);
-    if (state.creating) return state.creationInstanceId || (getBackend() === "claude" ? "claude:wsl:fixture" : "codex:local");
+    if (state.creating)
+      return state.creationInstanceId || (getBackend() === "claude" ? "claude:wsl:fixture" : "codex:local");
     if (state.thread?.instanceId) return state.thread.instanceId;
     if (state.creationInstanceId && getBackend() === state.creationBackend) return state.creationInstanceId;
     return getBackend() === "claude" ? "claude:wsl:fixture" : "codex:local";
@@ -3105,48 +1983,41 @@ async function createUnifiedModelMenuHarness({
   const sharedSettingsStateMock = {
     ready: true,
     saving: false,
-    get scope() { return getScope(); },
-    get settings() { return readSharedSettingsForDisk(disk, getScope()); },
+    get scope() {
+      return getScope();
+    },
+    get settings() {
+      return readSharedSettingsForDisk(disk, getScope());
+    },
   };
 
-  let optionsStateRef = null;
-  let creationStateRef = null;
   let draftPermissionChoicesRef = null;
 
-  const loader = createHarnessModuleLoader({
-    globals: {
-      ...createWindowGlobals(doc),
-      localStorage: disk,
-    },
-    mocks: {
-      "attachments.js": { composerLocalInputsSupported: () => false },
-      "session-files.js": { setWorkspaceBranch: noop },
-      "ui/datetime.js": { activeDateTimePicker: () => null, closeDateTimePicker: noop },
-      "ui/dom.js": domMod,
-      "ui/file-icons.js": { applyWorkspaceFileIcon: noop },
-      "ui/icons.js": createIconsMock(doc),
-      "ui/notice.js": { notice: text => notices.push(text) },
-      "ui/popup.js": createPopupMock(),
-      "core/overlay-coordinator.js": {
-        closeOverlaysForOwner: noop,
-        pathContainsNode: () => false,
-        registerOverlay: () => noop,
-      },
-      "core/pane-registry.js": createPaneRegistryMock({
+  const loader = loadFixture(
+    [
+      "attachments",
+      "sessionFiles",
+      "fileIcons",
+      "overlayCoordinator",
+      "claudeUsage",
+      "scheduledState",
+      "skillContext",
+      "pendingState",
+      "receiptContext",
+      "messageEdit",
+      "actionCapabilities",
+    ],
+    {
+      datetime: { activeDateTimePicker: () => null },
+      dom: domMod,
+      icons: createIconsMock(doc),
+      notice: { notice: text => notices.push(text) },
+      popup: createPopupMock(),
+      paneRegistry: createPaneRegistryMock({
         getMainPaneRef: key => (key === "permissionsBtn" ? permissionsBtn : null),
-        readMainComposerState: () => ({
-          get selectedModel() { return state.selectedModel; },
-          get selectedEffort() { return state.selectedEffort; },
-        }),
-        readMainSessionState: () => ({
-          get creating() { return state.creating; },
-          get selectedId() { return state.selectedId; },
-          get thread() { return state.thread; },
-          get selectionVersion() { return state.selectionVersion; },
-          get selectionToken() { return state.selectionToken; },
-        }),
+        ...modelMenuReaders(state, ["selectionVersion", "selectionToken"]),
       }),
-      "features/api.js": {
+      api: {
         api: async (path, payload, ...rest) => {
           apiRequests.push({ path, payload });
           if (customApi) return customApi(path, payload, ...rest);
@@ -3160,11 +2031,8 @@ async function createUnifiedModelMenuHarness({
         operationErrorState: () => null,
         receiptResultState: () => null,
       },
-      "features/composer/claude-usage.js": { claudeUsageState: null, closeClaudeUsageTip: noop },
-      "features/composer/drafts.js": {
-        deleteDraft: noop,
+      drafts: {
         draftKey: () => state.selectedId || "$new:fixture",
-        scheduledMessageDrafts: new Map(),
         snapshotDraft: () => ({ text: "草稿" }),
         storeDraft: (key, value) => {
           if (draftPermissionChoicesRef && value?.permissionMode) {
@@ -3172,40 +2040,18 @@ async function createUnifiedModelMenuHarness({
           }
         },
       },
-      "features/composer/file-mentions.js": {
-        MAX_FILE_MENTIONS: 20,
-        normalizeFileMentionPath: v => v,
-        parseFileMentionPath: v => v,
-      },
-      "features/composer/metrics.js": createMetricsMock(),
-      "features/composer/prompt-editor.js": createPromptEditorMock(),
-      "features/composer/scheduled-state.js": { scheduledTimeLabel: () => "", setSelectedScheduledAt: noop },
-      "features/composer/skill-context.js": {
-        isSkillTargetWritable: () => true,
-        resolveSkillTargetContext: () => null,
-      },
-      "features/composer/skills.js": {
-        ensureAntigravityCommandCatalog: asyncNoop,
-        syncPaneSkills: noop,
-      },
-      "features/conversation/compaction.js": createCompactionMock(),
-      "features/conversation/pending-state.js": { pending: null },
-      "features/conversation/receipt-context.js": {
-        captureReceiptOwner: payload => ({ payload }),
-        receiptActivityForThread: () => null,
-        receiptNotice: noop,
-      },
-      "features/messages/message-edit.js": { editingMessage: null },
-      "features/queue/state.js": createQueueStateMock({
-        get editingQueuedMessage() { return state.editingQueuedMessage; },
+      fileMentions: { MAX_FILE_MENTIONS: 20 },
+      metrics: createMetricsMock(),
+      promptEditor: createPromptEditorMock(),
+      skills: { ensureAntigravityCommandCatalog: asyncNoop },
+      compaction: createCompactionMock(),
+      queueState: createQueueStateMock({
+        get editingQueuedMessage() {
+          return state.editingQueuedMessage;
+        },
         getPaneEditingQueuedMessage: () => state.editingQueuedMessage,
       }),
-      "features/session/action-capabilities.js": {
-        antigravityCommandSupported: () => false,
-        claudeCommandSupported: () => false,
-        claudeCompactMenuVisible: () => false,
-      },
-      "features/session/capabilities.js": createCapabilitiesMock({
+      capabilities: createCapabilitiesMock({
         activeBackend: () => getBackend(),
         backendConnected: () => true,
         claudeNativeQueue: () => false,
@@ -3217,18 +2063,15 @@ async function createUnifiedModelMenuHarness({
         temporarySideThread: () => false,
         threadReadOnly: () => false,
       }),
-      "features/session/instances.js": {
-        activeInstanceId: () => getInstanceId(),
-        sessionInstanceEnabled: () => true,
-      },
-      "features/session/related-state.js": createRelatedStateMock(),
-      "features/session/thread-cache.js": createThreadCacheMock({ currentThreadDisplay: () => state.thread }),
-      "features/settings/shared-state.js": { sharedSettingsState: sharedSettingsStateMock },
-      "features/shell-state.js": createShellStateMock(),
-      "features/sidebar/deletion-state.js": createDeletionStateMock(),
+      instances: { activeInstanceId: () => getInstanceId() },
+      relatedState: createRelatedStateMock(),
+      threadCache: createThreadCacheMock({ currentThreadDisplay: () => state.thread }),
+      sharedState: { sharedSettingsState: sharedSettingsStateMock },
+      shellState: createShellStateMock(),
+      deletionState: createDeletionStateMock(),
     },
-  });
-  registerCleanup(() => loader.dispose());
+    { ...createWindowGlobals(doc), localStorage: disk },
+  );
 
   const [
     coreStateMod,
@@ -3253,8 +2096,6 @@ async function createUnifiedModelMenuHarness({
   ]);
 
   coreStateRef = coreStateMod;
-  optionsStateRef = optionsStateMod;
-  creationStateRef = creationStateMod;
   draftPermissionChoicesRef = optionsStateMod.draftPermissionChoices;
 
   coreStateMod.setConnected(true);
@@ -3280,7 +2121,9 @@ async function createUnifiedModelMenuHarness({
   syncCatalog(models, modelDefaults);
 
   actionsMod.registerActions({
-    closeComposerMenus: () => { menu.hidden = true; },
+    closeComposerMenus: () => {
+      menu.hidden = true;
+    },
     loadModels: asyncNoop,
     loadPaneSkillChoices: asyncNoop,
     loadSkillChoices: asyncNoop,
@@ -3297,87 +2140,46 @@ async function createUnifiedModelMenuHarness({
     updateComposer: noop,
   });
 
-  const lifecycleAbort = new AbortController();
-  const controller = menuCtrlMod.createSessionMenuController({
-    pane: { id: "main-model-menu", mode: "main", visible: true, root: new FakeNode("div", "", "", doc) },
-    capabilities: { allowCreating: true, writable: true, fixedThread: false },
-    lifecycleAbort,
-    getThreadId: () => state.selectedId || "",
-    isCreating: () => state.creating === true,
-    getDraftKey: () => state.selectedId || "$new:",
-    dom: {
-      form: new FakeNode("form", "", "", doc),
-      prompt,
-      skillMenu: Object.assign(new FakeNode("div", "", "", doc), { hidden: true }),
-      modelMenu: menu,
-      fileMentionMenu: Object.assign(new FakeNode("div", "", "", doc), { hidden: true }),
-      addBtn: new FakeNode("button", "", "", doc),
-      modelBtn: trigger,
-      projectSelect: Object.assign(new FakeNode("select", "", "", doc), { value: creationProject }),
-    },
-    state,
-    attachments: {
-      hasAttachments: () => false,
-      isLoading: () => false,
-      canAddLocalInputs: () => false,
-      chooseLocalInputs: asyncNoop,
-      canAddImages: () => false,
-      chooseImages: noop,
-    },
+  const controller = mountModelMenu(menuCtrlMod, controls, state, {
+    id: "main-model-menu",
+    getBackend,
+    getInstanceId,
     isDisposed: () => false,
-    isReadOnly: () => false,
-    isPromptReadOnly: () => false,
-    activeThread: () => state.thread,
-    activePaneBackend: () => getBackend(),
-    activePaneInstanceId: () => getInstanceId(),
     effectiveModelId: () => modelChoiceMod.currentModelId(),
     effectiveEffort: () => modelChoiceMod.currentEffort(),
-    rememberDraft: noop,
-    updateComposer: noop,
-    canTakeFocus: () => true,
-  });
-  registerCleanup(() => {
-    controller.dispose();
-    lifecycleAbort.abort();
   });
 
   const context = {
-    get creating() { return state.creating; },
-    set creating(v) { state.creating = v; },
-    get selectedId() { return state.selectedId; },
-    set selectedId(v) { state.selectedId = v; },
-    get thread() { return state.thread; },
-    set thread(v) { state.thread = v; },
-    get creationBackend() { return state.creationBackend; },
-    set creationBackend(v) { state.creationBackend = v; creationStateMod.assignCreationBackend(v); },
-    get creationInstanceId() { return state.creationInstanceId; },
-    set creationInstanceId(v) { state.creationInstanceId = v; creationStateMod.setCreationInstanceId(v); },
-    get creationProject() { return state.creationProject; },
-    set creationProject(v) { state.creationProject = v; creationStateMod.setCreationProject(v); },
-    get selectionVersion() { return state.selectionVersion; },
-    set selectionVersion(v) { state.selectionVersion = v; },
-    get selectedModel() { return state.selectedModel; },
-    set selectedModel(v) { state.selectedModel = v; },
-    get selectedEffort() { return state.selectedEffort; },
-    set selectedEffort(v) { state.selectedEffort = v; },
-    get modelChoiceVersion() { return state.modelChoiceVersion; },
-    set modelChoiceVersion(v) { state.modelChoiceVersion = v; },
-    get editingQueuedMessage() { return state.editingQueuedMessage; },
-    set editingQueuedMessage(v) { state.editingQueuedMessage = v; },
-    get models() { return optionsStateMod.models; },
-    set models(v) { syncCatalog(v, optionsStateMod.modelDefaults); },
-    get modelDefaults() { return optionsStateMod.modelDefaults; },
-    set modelDefaults(v) { syncCatalog(optionsStateMod.models, v); },
-    get session() { return coreStateMod.session; },
-    set session(v) { coreStateMod.setSession(v); },
-    get connected() { return coreStateMod.getConnected(); },
-    set connected(v) { coreStateMod.setConnected(v); },
-    get codexCreationDefaultsState() { return creationStateMod.codexCreationDefaultsState; },
-    set codexCreationDefaultsState(v) { creationStateMod.setCodexCreationDefaultsState(v); },
-    get instancePermissionCatalogs() { return optionsStateMod.instancePermissionCatalogs; },
-    get draftPermissionChoices() { return optionsStateMod.draftPermissionChoices; },
-    get sharedSettingsState() { return sharedSettingsStateMock; },
-    set api(fn) { customApi = fn; },
+    get models() {
+      return optionsStateMod.models;
+    },
+    set models(v) {
+      syncCatalog(v, optionsStateMod.modelDefaults);
+    },
+    get modelDefaults() {
+      return optionsStateMod.modelDefaults;
+    },
+    set modelDefaults(v) {
+      syncCatalog(optionsStateMod.models, v);
+    },
+    get codexCreationDefaultsState() {
+      return creationStateMod.codexCreationDefaultsState;
+    },
+    set codexCreationDefaultsState(v) {
+      creationStateMod.setCodexCreationDefaultsState(v);
+    },
+    get instancePermissionCatalogs() {
+      return optionsStateMod.instancePermissionCatalogs;
+    },
+    get draftPermissionChoices() {
+      return optionsStateMod.draftPermissionChoices;
+    },
+    get sharedSettingsState() {
+      return sharedSettingsStateMock;
+    },
+    set api(fn) {
+      customApi = fn;
+    },
     activeInstanceId: () => getInstanceId(),
     activeBackend: () => getBackend(),
     privateInputScope: value => privateInputScopeFn(value),
@@ -3400,6 +2202,18 @@ async function createUnifiedModelMenuHarness({
     updateComposerPermissions: () => permissionsMod?.updateComposerPermissions(),
     changeComposerPermissions: () => permissionsMod?.changeComposerPermissions(),
   };
+  linkCreationState(context, state, creationStateMod);
+  linkSessionState(context, coreStateMod, ["session", "connected"]);
+  linkState(context, state, [
+    "creating",
+    "selectedId",
+    "thread",
+    "selectionVersion",
+    "selectedModel",
+    "selectedEffort",
+    "modelChoiceVersion",
+    "editingQueuedMessage",
+  ]);
 
   const choices = group => (menu.querySelector(`.${group}`)?.children || []).filter(node => node.tag === "button");
   return { context, menu, trigger, button: permissionsBtn, choices, disk, notices, requests: apiRequests };
@@ -3416,11 +2230,15 @@ async function createCodexDefaultModelHarness(disk = storage()) {
     session: { device: { id: "codex-default-device", createdAtMs: 1 }, capabilities: {} },
     privateInputScopeFn: value => JSON.stringify([value.device.id, value.device.createdAtMs]),
     modelDefaults: { model: "gpt-fixture", reasoningEffort: "xhigh" },
-    models: [{
-      model: "gpt-fixture",
-      defaultReasoningEffort: "xhigh",
-      supportedReasoningEfforts: ["low", "medium", "high", "xhigh", "max"].map(reasoningEffort => ({ reasoningEffort })),
-    }],
+    models: [
+      {
+        model: "gpt-fixture",
+        defaultReasoningEffort: "xhigh",
+        supportedReasoningEfforts: ["low", "medium", "high", "xhigh", "max"].map(reasoningEffort => ({
+          reasoningEffort,
+        })),
+      },
+    ],
   });
 }
 
@@ -3497,10 +2315,8 @@ async function createClaudeHistoryModelMenuHarness({ cached = false, stale = fal
     defaultModel: "history-haiku",
     defaultReasoningEffort: "",
   };
-  const doc = createMockDocument();
-  const menu = new FakeNode("div", "model-menu", "", doc);
-  const trigger = new FakeNode("button", "", "", doc);
-  const prompt = new FakeNode("input", "", "", doc);
+  const controls = modelMenuControls();
+  const { doc, menu, trigger } = controls;
   menu.hidden = true;
   menu.isConnected = true;
 
@@ -3524,33 +2340,35 @@ async function createClaudeHistoryModelMenuHarness({ cached = false, stale = fal
     enabledInstances: { "claude:wsl:history": true },
   };
 
-  const getBackend = () => (state.creating ? state.creationBackend : (state.thread?.backend || "claude"));
-  const getInstanceId = () => (state.creating ? state.creationInstanceId : (state.thread?.instanceId || "claude:wsl:history"));
-  const domMod = createDomModule(doc, sel => (sel === "#model-settings" ? menu : sel === "#model-button" ? trigger : undefined));
+  const getBackend = () => (state.creating ? state.creationBackend : state.thread?.backend || "claude");
+  const getInstanceId = () =>
+    state.creating ? state.creationInstanceId : state.thread?.instanceId || "claude:wsl:history";
+  const domMod = createDomModule(doc, sel =>
+    sel === "#model-settings" ? menu : sel === "#model-button" ? trigger : undefined,
+  );
 
-  const loader = createHarnessModuleLoader({
-    globals: createWindowGlobals(doc),
-    mocks: {
-      "attachments.js": { composerLocalInputsSupported: () => false },
-      "ui/datetime.js": { activeDateTimePicker: () => null, closeDateTimePicker: noop },
-      "ui/dom.js": domMod,
-      "ui/file-icons.js": { applyWorkspaceFileIcon: noop },
-      "ui/icons.js": createIconsMock(doc),
-      "ui/notice.js": { notice: noop },
-      "ui/popup.js": createPopupMock(),
-      "core/overlay-coordinator.js": { closeOverlaysForOwner: noop, pathContainsNode: () => false, registerOverlay: () => noop },
-      "core/pane-registry.js": createPaneRegistryMock({
-        readMainComposerState: () => ({
-          get selectedModel() { return state.selectedModel; },
-          get selectedEffort() { return state.selectedEffort; },
-        }),
-        readMainSessionState: () => ({
-          get creating() { return state.creating; },
-          get selectedId() { return state.selectedId; },
-          get thread() { return state.thread; },
-        }),
-      }),
-      "features/api.js": {
+  const loader = loadFixture(
+    [
+      "attachments",
+      "fileIcons",
+      "notice",
+      "overlayCoordinator",
+      "claudeUsage",
+      "drafts",
+      "newChatSettings",
+      "scheduledState",
+      "skillContext",
+      "receiptContext",
+      "messageEdit",
+      "actionCapabilities",
+    ],
+    {
+      datetime: { activeDateTimePicker: () => null },
+      dom: domMod,
+      icons: createIconsMock(doc),
+      popup: createPopupMock(),
+      paneRegistry: createPaneRegistryMock({ ...modelMenuReaders(state) }),
+      api: {
         api(path, payload) {
           assert.equal(path, "/api/read/models", "模型菜单只允许模型读取，不能发送或恢复会话");
           const response = deferred();
@@ -3560,23 +2378,13 @@ async function createClaudeHistoryModelMenuHarness({ cached = false, stale = fal
         operationErrorState: () => null,
         receiptResultState: () => null,
       },
-      "features/composer/claude-usage.js": { claudeUsageState: null, closeClaudeUsageTip: noop },
-      "features/composer/drafts.js": { scheduledMessageDrafts: new Map() },
-      "features/composer/file-mentions.js": { MAX_FILE_MENTIONS: 20, normalizeFileMentionPath: v => v, parseFileMentionPath: v => v },
-      "features/composer/metrics.js": createMetricsMock(),
-      "features/composer/new-chat-settings.js": { rememberNewChatSettings: noop },
-      "features/composer/prompt-editor.js": createPromptEditorMock(),
-      "features/composer/scheduled-state.js": { scheduledTimeLabel: () => "", setSelectedScheduledAt: noop },
-      "features/composer/skill-context.js": { isSkillTargetWritable: () => true, resolveSkillTargetContext: () => null },
-      "features/composer/skills.js": { ensureAntigravityCommandCatalog: asyncNoop, scheduleCatalogRefresh: noop, syncPaneSkills: noop },
-      "features/conversation/compaction.js": createCompactionMock(),
-      "features/conversation/receipt-context.js": { receiptActivityForThread: () => null },
-      "features/messages/message-edit.js": { editingMessage: null },
-      "features/queue/state.js": createQueueStateMock(),
-      "features/session/action-capabilities.js": {
-        antigravityCommandSupported: () => false, claudeCommandSupported: () => false, claudeCompactMenuVisible: () => false,
-      },
-      "features/session/capabilities.js": createCapabilitiesMock({
+      fileMentions: { MAX_FILE_MENTIONS: 20 },
+      metrics: createMetricsMock(),
+      promptEditor: createPromptEditorMock(),
+      skills: { ensureAntigravityCommandCatalog: asyncNoop },
+      compaction: createCompactionMock(),
+      queueState: createQueueStateMock(),
+      capabilities: createCapabilitiesMock({
         activeBackend: () => getBackend(),
         backendConnected: () => true,
         claudeNativeQueue: () => false,
@@ -3588,30 +2396,31 @@ async function createClaudeHistoryModelMenuHarness({ cached = false, stale = fal
         syncAntigravitySideCapability: () => false,
         temporarySideThread: () => false,
       }),
-      "features/session/instances.js": {
+      instances: {
         activeInstanceId: () => getInstanceId(),
         sessionInstanceEnabled: id => state.enabledInstances[id] === true,
       },
-      "features/session/thread-cache.js": createThreadCacheMock({
+      threadCache: createThreadCacheMock({
         cacheDisplayData: (...args) => cacheWrites.push(args),
         currentThreadDisplay: () => state.thread,
         rememberCachedModelCatalog: (key, snapshot) => cacheWrites.push(["models", key, snapshot]),
       }),
-      "features/shell-state.js": createShellStateMock(),
-      "features/sidebar/deletion-state.js": createDeletionStateMock(),
+      shellState: createShellStateMock(),
+      deletionState: createDeletionStateMock(),
     },
-  });
-  registerCleanup(() => loader.dispose());
+    createWindowGlobals(doc),
+  );
 
-  const [coreStateMod, actionsMod, optionsStateMod, creationStateMod, modelCatalogMod, modelsMod, menuCtrlMod] = await Promise.all([
-    loader.importModule("core/state.js"),
-    loader.importModule("core/actions.js"),
-    loader.importModule("features/composer/options-state.js"),
-    loader.importModule("features/composer/creation-state.js"),
-    loader.importModule("features/composer/model-catalog.js"),
-    loader.importModule("features/composer/models.js"),
-    loader.importModule("features/composer/session-menu-controller.js"),
-  ]);
+  const [coreStateMod, actionsMod, optionsStateMod, creationStateMod, modelCatalogMod, modelsMod, menuCtrlMod] =
+    await loadModules(loader, [
+      "coreState",
+      "coreActions",
+      "optionsState",
+      "creationState",
+      "modelCatalog",
+      "models",
+      "sessionMenuController",
+    ]);
 
   coreStateMod.setConnected(true);
   coreStateMod.setSession({ device: { id: "history-model-device" }, runtime: { revision: 1 } });
@@ -3630,7 +2439,9 @@ async function createClaudeHistoryModelMenuHarness({ cached = false, stale = fal
   }
 
   actionsMod.registerActions({
-    closeComposerMenus: () => { menu.hidden = true; },
+    closeComposerMenus: () => {
+      menu.hidden = true;
+    },
     loadModels: (...args) => modelsMod.loadModels(...args),
     loadPaneSkillChoices: asyncNoop,
     loadSkillChoices: asyncNoop,
@@ -3638,52 +2449,19 @@ async function createClaudeHistoryModelMenuHarness({ cached = false, stale = fal
     updateComposer: noop,
   });
 
-  const lifecycleAbort = new AbortController();
-  const controller = menuCtrlMod.createSessionMenuController({
-    pane: { id: "history-model-menu", mode: "main", visible: true, root: new FakeNode("div", "", "", doc) },
-    capabilities: { allowCreating: true, writable: true, fixedThread: false },
-    lifecycleAbort,
-    getThreadId: () => state.selectedId || "",
-    isCreating: () => state.creating === true,
-    getDraftKey: () => state.selectedId || "$new:",
-    dom: {
-      form: new FakeNode("form", "", "", doc),
-      prompt,
-      skillMenu: Object.assign(new FakeNode("div", "", "", doc), { hidden: true }),
-      modelMenu: menu,
-      fileMentionMenu: Object.assign(new FakeNode("div", "", "", doc), { hidden: true }),
-      addBtn: new FakeNode("button", "", "", doc),
-      modelBtn: trigger,
-      projectSelect: Object.assign(new FakeNode("select", "", "", doc), { value: "" }),
-    },
-    state,
-    attachments: {
-      hasAttachments: () => false, isLoading: () => false, canAddLocalInputs: () => false,
-      chooseLocalInputs: asyncNoop, canAddImages: () => false, chooseImages: noop,
-    },
+  mountModelMenu(menuCtrlMod, controls, state, {
+    id: "history-model-menu",
+    getBackend,
+    getInstanceId,
     isDisposed: () => state.disposed,
-    isReadOnly: () => false,
-    isPromptReadOnly: () => false,
-    activeThread: () => state.thread,
-    activePaneBackend: () => getBackend(),
-    activePaneInstanceId: () => getInstanceId(),
     effectiveModelId: () => state.selectedModel || state.thread?.model || "",
     effectiveEffort: () => state.selectedEffort || state.thread?.reasoningEffort || "",
-    rememberDraft: noop,
-    updateComposer: noop,
-    canTakeFocus: () => true,
-  });
-  registerCleanup(() => {
-    controller.dispose();
-    lifecycleAbort.abort();
   });
 
   const context = {
-    get creating() { return state.creating; },
-    set creating(v) { state.creating = v; },
-    get selectedId() { return state.selectedId; },
-    set selectedId(v) { state.selectedId = v; },
-    get thread() { return state.thread; },
+    get thread() {
+      return state.thread;
+    },
     set thread(v) {
       state.thread = v;
       if (v?.instanceId) {
@@ -3698,14 +2476,12 @@ async function createClaudeHistoryModelMenuHarness({ cached = false, stale = fal
         }
       }
     },
-    get creationBackend() { return state.creationBackend; },
-    set creationBackend(v) { state.creationBackend = v; creationStateMod.assignCreationBackend(v); },
-    get creationInstanceId() { return state.creationInstanceId; },
-    set creationInstanceId(v) { state.creationInstanceId = v; creationStateMod.setCreationInstanceId(v); },
-    get creationProject() { return state.creationProject; },
-    set creationProject(v) { state.creationProject = v; creationStateMod.setCreationProject(v); },
-    get appearance() { return { sessionInstances: state.enabledInstances }; },
-    get models() { return optionsStateMod.models; },
+    get appearance() {
+      return { sessionInstances: state.enabledInstances };
+    },
+    get models() {
+      return optionsStateMod.models;
+    },
     set models(v) {
       const key = modelCatalogMod.modelContextKey(getInstanceId());
       const entry = optionsStateMod.ensureModelCatalogEntry(key);
@@ -3713,14 +2489,20 @@ async function createClaudeHistoryModelMenuHarness({ cached = false, stale = fal
       optionsStateMod.setModelsScope(key);
       optionsStateMod.setModels(v);
     },
-    get modelsLoadedAt() { return optionsStateMod.modelsLoadedAt; },
-    get modelDefaults() { return optionsStateMod.modelDefaults; },
-    get modelLoadError() { return optionsStateMod.modelLoadError; },
-    get selectedModel() { return state.selectedModel; },
-    set selectedModel(v) { state.selectedModel = v; },
+    get modelsLoadedAt() {
+      return optionsStateMod.modelsLoadedAt;
+    },
+    get modelDefaults() {
+      return optionsStateMod.modelDefaults;
+    },
+    get modelLoadError() {
+      return optionsStateMod.modelLoadError;
+    },
     loadModels: (...args) => modelsMod.loadModels(...args),
     modelContextKey: id => modelCatalogMod.modelContextKey(id),
   };
+  linkCreationState(context, state, creationStateMod);
+  linkState(context, state, ["creating", "selectedId", "selectedModel"]);
 
   return { context, reads, cacheWrites, menu, trigger, catalog, settle };
 }
@@ -3768,23 +2550,24 @@ async function createSessionSendControllerHarness({
   let activeAttachments = [...attachmentsInitial];
 
   const domMod = createDomModule(doc, sel => (sel === "#prompt" ? prompt : undefined));
-  let draftsModRef = null;
-  let optionsStateRef = null;
   let sendControllerRef = null;
 
-  const loader = createHarnessModuleLoader({
-    globals: createWindowGlobals(doc),
-    mocks: {
-      "channels.js": createChannelsMock(),
-      "diagnostics.js": createDiagnosticsMock(),
-      "recovery-store.js": { recoveryStorageMessage: () => "" },
-      "core/lazy-page.js": { loadDeferredModule: async () => ({}) },
-      "core/pane-registry.js": createPaneRegistryMock({
+  const loader = loadFixture(
+    ["diagnostics", "lazyPage", "notice", "newChatSettings", "selectedSkills", "queuedEdit", "render", "toolbar"],
+    {
+      channels: createChannelsMock(),
+      recoveryStore: { recoveryStorageMessage: () => "" },
+      paneRegistry: createPaneRegistryMock({
         getMainPaneAttachments: () => ({
           isLoading: () => false,
           snapshot: () => activeAttachments,
-          clear: () => { clearedAttachments += 1; activeAttachments = []; },
-          restore: list => { activeAttachments = [...(list || [])]; },
+          clear: () => {
+            clearedAttachments += 1;
+            activeAttachments = [];
+          },
+          restore: list => {
+            activeAttachments = [...(list || [])];
+          },
         }),
         getMainPaneComposer: () => ({
           state,
@@ -3803,124 +2586,51 @@ async function createSessionSendControllerHarness({
           turns: new Map(),
         }),
       }),
-      "core/stores.js": {
-        readCache: { get: async () => null, put: asyncNoop, remove: asyncNoop },
+      stores: {
         recoveryStore: { remove: asyncNoop, put: asyncNoop, list: async () => [], get: async () => null },
         transcriptCache: { get: () => null, remove: noop, clear: noop, takeView: () => null, put: noop },
       },
-      "ui/dom.js": domMod,
-      "ui/icons.js": createIconsMock(doc),
-      "ui/notice.js": { notice: noop },
-      "features/api.js": { api: async () => ({ ok: true }), operationErrorState: () => null, promoteReadPriority: noop, receiptResultState: () => null },
-      "features/approval-state.js": createApprovalStateMock(),
-      "features/composer/metrics.js": createMetricsMock(),
-      "features/composer/model-catalog.js": createModelCatalogMock(),
-      "features/composer/model-choice.js": {
-        currentEffort: () => state.selectedEffort,
-        currentModel: () => null,
-        currentModelId: () => state.selectedModel,
-        remoteFastKey: () => "",
-      },
-      "features/composer/new-chat-settings.js": {
-        codexCreationDefaults: () => null,
-        codexCreationDefaultsKey: () => "",
-        loadCodexCreationDefaults: async () => null,
-        newAntigravityPermissionMode: () => "",
-        newChatPreferenceScope: () => "",
-        newClaudePermissionMode: () => "",
-        newCodexPermissionMode: () => "",
-        refreshNewChatBranch: noop,
-        rememberNewChatSettings: noop,
-        rememberedNewChatModel: () => null,
-        rememberedNewChatSettings: () => ({}),
-        selectCreatedThread: asyncNoop,
-        syncCodexCreationDefaults: noop,
-      },
-      "features/composer/prompt-editor.js": createPromptEditorMock({
-        clearPromptEditor: el => { if (el) el.value = ""; },
+      dom: domMod,
+      icons: createIconsMock(doc),
+      api: { api: async () => ({ ok: true }), operationErrorState: () => null, receiptResultState: () => null },
+      approvalState: createApprovalStateMock(),
+      metrics: createMetricsMock(),
+      modelCatalog: createModelCatalogMock(),
+      modelChoice: { currentEffort: () => state.selectedEffort, currentModelId: () => state.selectedModel },
+      promptEditor: createPromptEditorMock({
+        clearPromptEditor: el => {
+          if (el) el.value = "";
+        },
         composerPrompt: text => String(text ?? "").trim(),
         promptPlainText: el => String(el?.value ?? ""),
-        writePromptContent: (el, text) => { if (el) el.value = String(text ?? ""); },
+        writePromptContent: (el, text) => {
+          if (el) el.value = String(text ?? "");
+        },
       }),
-      "features/composer/prompt-optimization-state.js": createPromptOptimizationStateMock(),
-      "features/composer/prompt-optimization.js": {
+      promptOptimizationState: createPromptOptimizationStateMock(),
+      promptOptimization: {
         applyOptimizedPrompt: noop,
         openPromptOptimizationSettings: noop,
         promptOptimizationSettingsDialog: null,
         startPromptOptimization: asyncNoop,
         syncOptimizationButton: noop,
       },
-      "features/composer/scheduled-message.js": createScheduledMessageMock(),
-      "features/composer/selected-skills.js": { removeAdjacentPromptToken: noop, renderSelectedSkills: noop },
-      "features/composer/send-state.js": createSendStateMock(),
-      "features/composer/send-timing.js": createSendTimingMock(),
-      "features/conversation/compaction.js": createCompactionMock(),
-      "features/conversation/pending-state.js": {
-        acceptedSendItem: () => null,
-        confirmPendingSend: asyncNoop,
-        pending: null,
-        pendingSendRequest: null,
-        reportMutationError: noop,
+      scheduledMessage: createScheduledMessageMock(),
+      sendState: createSendStateMock(),
+      sendTiming: createSendTimingMock(),
+      compaction: createCompactionMock(),
+      pendingState: {
         sendNotDelivered: () => false,
-        setPending: noop,
-        setPendingSendRequest: noop,
         validQueuedImageSources: () => true,
         validSkillSelection: () => true,
       },
-      "features/conversation/receipt-context.js": {
-        beginReceiptActivity: () => noop,
-        captureReceiptOwner: payload => ({ payload }),
-        clearReceiptActivity: noop,
-        clearStoredReceipts: noop,
-        goalReceiptStorageKey: () => "",
-        receiptActivityForPayload: () => null,
-        receiptActivityForThread: () => null,
-        receiptBelongsHere: () => true,
-        receiptInView: () => false,
-        receiptNotice: noop,
-        receiptOwnerKey: () => "",
-        receiptStorageKey: () => "",
-        receiptSurface: () => "main",
-        receiptSurfaceForLocation: () => "main",
-        syncReceiptActivity: noop,
-        syncReceiptNotices: noop,
-      },
-      "features/conversation/receipt-registry.js": createReceiptRegistryMock(),
-      "features/goal/state.js": createGoalStateMock(),
-      "features/messages/message-edit.js": createMessageEditMock(),
-      "features/queue/queued-edit.js": {
-        applyWithdrawnQueuedMessageDraft: noop,
-        beginQueuedMessageEdit: noop,
-        buildDraftFromQueuedPayload: () => null,
-        clearQueuedMessageEditState: noop,
-        completeQueuedEditAction: noop,
-        finishQueuedMessageEdit: noop,
-        maybeEditLastQueuedMessageFromKeydown: () => false,
-        mergeOrdinaryDrafts: (a) => a,
-        restoreUnfinishedQueuedMessageEdit: noop,
-        submitQueuedMessageEdit: asyncNoop,
-        undoQueuedMessageEdit: noop,
-      },
-      "features/queue/sent-display.js": createSentDisplayMock(),
-      "features/queue/state.js": createQueueStateMock(),
-      "features/quotes/render.js": {
-        closeQuotePreviewPopover: noop,
-        locateQuoteTarget: noop,
-        openQuotePreviewPopover: noop,
-        renderComposerQuotes: noop,
-        renderComposerQuotesBar: noop,
-        renderMessageQuotesBar: noop,
-      },
-      "features/quotes/toolbar.js": {
-        applyCandidateQuote: noop,
-        dismissQuoteSelectionOverlays: noop,
-        hideMobileScreenDock: noop,
-        installQuoteSelectionController: noop,
-        notifyQuoteAdded: noop,
-        resolveContextMenuQuoteAction: () => null,
-        syncMobileQuoteDock: noop,
-      },
-      "features/session/capabilities.js": createCapabilitiesMock({
+      receiptContext: { receiptStorageKey: () => "" },
+      receiptRegistry: createReceiptRegistryMock(),
+      goalState: createGoalStateMock(),
+      messageEdit: createMessageEditMock(),
+      sentDisplay: createSentDisplayMock(),
+      queueState: createQueueStateMock(),
+      capabilities: createCapabilitiesMock({
         activeBackend: () => backend,
         backendCapability: () => true,
         backendConnected: () => true,
@@ -3929,51 +2639,34 @@ async function createSessionSendControllerHarness({
         privateInputScope: () => "scope",
         threadReadOnly: () => false,
       }),
-      "features/session/instances.js": {
+      instances: {
         activeInstanceId: () => creationInstanceId,
-        availableSessionInstances: () => [],
         conversationInstanceId: () => creationInstanceId,
-        creationLocationText: () => "",
         enabledInstanceIds: () => [creationInstanceId],
-        installedSessionInstances: () => [],
-        migrateSessionInstances: noop,
-        newChatBackendOptions: () => [],
-        reportClaudeRecapDefaults: noop,
-        sessionInstanceEnabled: () => true,
         sessionInstances: {},
         sessionTypes: { codex: true, claude: true, antigravity: true },
-        setSessionInstanceRequest: noop,
-        setSessionInstances: noop,
-        setSessionTypes: noop,
-        threadInstanceConfirmed: () => true,
-        threadLocation: () => "",
       },
-      "features/session/related-state.js": createRelatedStateMock(),
-      "features/session/thread-cache.js": createThreadCacheMock(),
-      "features/settings/shared-state.js": {
+      relatedState: createRelatedStateMock(),
+      threadCache: createThreadCacheMock(),
+      sharedState: {
         defaultSharedSettings: defaultSharedSettingsData,
-        notifySharedSettings: noop,
         sharedSettingsState: { ready: true, scope: "scope", settings: defaultSharedSettingsData() },
-        sharedSettingsWritable: () => true,
-        subscribeSharedSettings: () => noop,
       },
-      "features/sidebar/deletion-state.js": createDeletionStateMock(),
+      deletionState: createDeletionStateMock(),
     },
-  });
-  registerCleanup(() => loader.dispose());
+    createWindowGlobals(doc),
+  );
 
-  const [coreStateMod, actionsMod, creationStateMod, optionsStateMod, draftsMod, draftRestoreMod, sendCtrlMod] = await Promise.all([
-    loader.importModule("core/state.js"),
-    loader.importModule("core/actions.js"),
-    loader.importModule("features/composer/creation-state.js"),
-    loader.importModule("features/composer/options-state.js"),
-    loader.importModule("features/composer/drafts.js"),
-    loader.importModule("features/composer/draft-restore.js"),
-    loader.importModule("features/composer/session-send-controller.js"),
-  ]);
-
-  draftsModRef = draftsMod;
-  optionsStateRef = optionsStateMod;
+  const [coreStateMod, actionsMod, creationStateMod, optionsStateMod, draftsMod, draftRestoreMod, sendCtrlMod] =
+    await loadModules(loader, [
+      "coreState",
+      "coreActions",
+      "creationState",
+      "optionsState",
+      "drafts",
+      "draftRestore",
+      "sessionSendController",
+    ]);
 
   coreStateMod.setConnected(true);
   coreStateMod.setSession({ device: { id: "device-a", createdAtMs: 1 }, capabilities: {} });
@@ -4000,8 +2693,14 @@ async function createSessionSendControllerHarness({
   const attachmentsApi = {
     isLoading: () => false,
     snapshot: () => activeAttachments,
-    clear: () => { clearedAttachments += 1; activeAttachments = []; draftsMod.attachmentDrafts.delete(activeKey); },
-    restore: list => { activeAttachments = [...(list || [])]; },
+    clear: () => {
+      clearedAttachments += 1;
+      activeAttachments = [];
+      draftsMod.attachmentDrafts.delete(activeKey);
+    },
+    restore: list => {
+      activeAttachments = [...(list || [])];
+    },
   };
 
   sendControllerRef = sendCtrlMod.createSessionSendController({
@@ -4029,8 +2728,12 @@ async function createSessionSendControllerHarness({
     activeThread: () => (creating ? null : { id: activeKey, backend }),
     activePaneBackend: () => backend,
     activePaneInstanceId: () => creationInstanceId,
-    onInputReset: () => { resetCalls += 1; },
-    onSubmittedCleared: () => { submittedClearedCalls += 1; },
+    onInputReset: () => {
+      resetCalls += 1;
+    },
+    onSubmittedCleared: () => {
+      submittedClearedCalls += 1;
+    },
     updateComposer: noop,
   });
   registerCleanup(() => sendControllerRef.dispose());
@@ -4045,7 +2748,9 @@ async function createSessionSendControllerHarness({
     draftPermissionChoices: optionsStateMod.draftPermissionChoices,
     scheduledMessageDrafts: draftsMod.scheduledMessageDrafts,
     submittedDrafts: draftsMod.submittedDrafts,
-    setActiveKey: next => { activeKey = next; },
+    setActiveKey: next => {
+      activeKey = next;
+    },
     stats: () => ({ clearedAttachments, resetCalls, submittedClearedCalls }),
   };
 }
@@ -4065,10 +2770,19 @@ test("后台任务只渲染原生续跑，失败与旧缓存均不切断原回�
     assert.equal(taskNoticeText({ ...item, status: "completed" }), null);
     assert.equal(taskNoticeText({ ...item, source: "codex" }), null);
   }
-  for (const [source, name] of [["claude", "Claude"], ["antigravity", "AGY"], ["codex", "Codex"]]) {
+  for (const [source, name] of [
+    ["claude", "Claude"],
+    ["antigravity", "AGY"],
+    ["codex", "Codex"],
+  ]) {
     const confirmed = {
-      id: "notice", taskId: "task", source, type: "backgroundTaskContinuation",
-      status: "completed", kind: "command", summary: " \t原生摘要\r\n",
+      id: "notice",
+      taskId: "task",
+      source,
+      type: "backgroundTaskContinuation",
+      status: "completed",
+      kind: "command",
+      summary: " \t原生摘要\r\n",
     };
     assert.deepEqual(taskNoticeText(confirmed), {
       label: `后台命令已完成 · ${name} 自动继续`,
@@ -4095,31 +2809,34 @@ test("后台任务只渲染原生续跑，失败与旧缓存均不切断原回�
     assert.ok(!h.activities.some(activity => activity.work.includes("notice")));
   }
   const silent = await createExecutionFeedbackHarness({
-    id: "silent", _claudeAutoTurn: true, status: "completed",
+    id: "silent",
+    _claudeAutoTurn: true,
+    status: "completed",
     items: [{ type: "claudeTaskNotification", status: "failed", source: "claude" }],
   });
   silent.render();
   assert.equal(silent.root.children.length, 0, "不留下空轮次或完成分隔线");
 });
 
-
 test("迟到的工具完成回执不能撤回已核实的后台终态或跨任务覆盖", async () => {
   await withHarnessMocks(
-    {
-      "ui/dom.js": { $: () => null, button: noop, element: noop },
-      "ui/icons.js": { icon: noop },
-      "core/pane-registry.js": createPaneRegistryMock(),
-      "features/session/capabilities.js": { isActiveThread: () => false, privateInputScope: () => "" },
-      "features/messages/media-state.js": {
-        messageImageMediaReads: new WeakMap(),
-        rememberMessageImageMedia: noop,
-      },
-    },
+    mockModules([], {
+      dom: { element: noop },
+      icons: { icon: noop },
+      paneRegistry: createPaneRegistryMock(),
+      capabilities: { privateInputScope: () => "" },
+      mediaState: { rememberMessageImageMedia: noop },
+    }),
     async loader => {
       const mod = await loader.importModule("features/conversation/transcript-events.js");
       const known = {
-        type: "commandExecution", id: "tool", backgroundTaskId: "task", status: "failed",
-        backgroundStatus: "failed", backgroundSummary: "  原生错误\r\n", exitCode: 2,
+        type: "commandExecution",
+        id: "tool",
+        backgroundTaskId: "task",
+        status: "failed",
+        backgroundStatus: "failed",
+        backgroundSummary: "  原生错误\r\n",
+        exitCode: 2,
       };
       const late = { type: "commandExecution", id: "tool", status: "completed", aggregatedOutput: "原工具输出" };
       const merged = mod.mergeItemProjection(known, late);
@@ -4130,10 +2847,9 @@ test("迟到的工具完成回执不能撤回已核实的后台终态或跨任�
       assert.equal(merged.exitCode, 2);
       assert.equal(mod.mergeItemProjection(known, { ...late, backgroundTaskId: "other" }).backgroundStatus, undefined);
       assert.equal(mod.mergeItemProjection(known, { ...late, status: "interrupted" }).status, "interrupted");
-    }
+    },
   );
 });
-
 
 test("Codex 引导按有序原生快照纠正位置，无原生锚点时保持现状", async () => {
   const h = await createSingleSourcePaneHarness({
@@ -4146,7 +2862,7 @@ test("Codex 引导按有序原生快照纠正位置，无原生锚点时保持�
     h.confirmSendDisplay(
       { threadId: "main", clientUserMessageId, prompt: `引导-${clientUserMessageId}` },
       { ok: true, threadId: "main", turnId: turn.id },
-      { steering: true }
+      { steering: true },
     );
   }
   const records = [...h.sentMessageDisplays.values()];
@@ -4165,22 +2881,28 @@ test("Codex 引导按有序原生快照纠正位置，无原生锚点时保持�
   assert.equal(h.reconcileConfirmedInputOrder(turn, ordered), true);
   assert.deepEqual(
     Array.from(h.withSentMessageDisplays()[0].items, item => item.id),
-    ["native-1", "process", "native-2", "commentary", "final"]
+    ["native-1", "process", "native-2", "commentary", "final"],
   );
-  for (const items of [[commentary, native[0], native[1]], [commentary, native[1], native[0]]]) {
+  for (const items of [
+    [commentary, native[0], native[1]],
+    [commentary, native[1], native[0]],
+  ]) {
     turn.items = [...items];
     h.reconcileConfirmedInputOrder(turn, [native[0], native[1], commentary]);
     assert.deepEqual(
       turn.items.map(item => item.id),
       ["native-1", "native-2", "commentary"],
-      "连续及逆序引导必须从后向前归位"
+      "连续及逆序引导必须从后向前归位",
     );
   }
   const before = turn.items.map(item => item.id);
   assert.equal(h.reconcileConfirmedInputOrder(turn, []), false);
-  assert.deepEqual(turn.items.map(item => item.id), before, "没有有序原生快照时不得按成功标记猜位置");
+  assert.deepEqual(
+    turn.items.map(item => item.id),
+    before,
+    "没有有序原生快照时不得按成功标记猜位置",
+  );
 });
-
 
 test("Codex 历史合并实际执行确认输入的原生顺序纠正", async () => {
   // 先加载 100% 真实的 sent-display.js，再以 spy 透传给真实 history.js，保证两边模块零 self-mock 且验证真实调用链。
@@ -4194,29 +2916,19 @@ test("Codex 历史合并实际执行确认输入的原生顺序纠正", async ()
     turnFieldVersions: new Map(),
     partialItems: new Set(),
   };
-  const sentLoader = createHarnessModuleLoader({
-    globals: createWindowGlobals(createMockDocument()),
-    mocks: {
-      "local-inputs.js": { stagedImageUrl: () => "" },
-      "core/pane-registry.js": {
-        dispatchToSubscribedPanes: noop,
-        readMainSessionState: () => sharedState,
-      },
-      "features/queue/state.js": {
+  const sentLoader = loadFixture(
+    ["localInputs", "model", "capabilities"],
+    {
+      paneRegistry: { readMainSessionState: () => sharedState },
+      queueState: {
         queueMessageDisplayPrompt: item => item?.prompt || item?.text || "",
-        queueMessageIdentity: item => item?.clientUserMessageId || item?.id || "",
         queueMessageQuotes: item => item?.quotes || [],
         queueMessageText: item => item?.text || item?.prompt || "",
       },
-      "features/quotes/model.js": { normalizeQuoteInput: v => v },
-      "features/session/capabilities.js": { privateInputScope: () => "scope" },
     },
-  });
-  registerCleanup(() => sentLoader.dispose());
-  const [sentCoreState, sentDisplayMod] = await Promise.all([
-    sentLoader.importModule("core/state.js"),
-    sentLoader.importModule("features/queue/sent-display.js"),
-  ]);
+    createWindowGlobals(createMockDocument()),
+  );
+  const [sentCoreState, sentDisplayMod] = await loadModules(sentLoader, ["coreState", "sentDisplay"]);
   sentCoreState.setSession({ device: { id: "device" } });
 
   let calls = 0;
@@ -4240,41 +2952,48 @@ test("Codex 历史合并实际执行确认输入的原生顺序纠正", async ()
   sentDisplayMod.confirmSendDisplay(
     { threadId: "main", clientUserMessageId: "guide", prompt: "引导" },
     { ok: true, threadId: "main", turnId: turn.id },
-    { steering: true }
+    { steering: true },
   );
   const preview = [...sentDisplayMod.sentMessageDisplays.values()][0].item;
   const native = { id: "native", type: "userMessage", clientId: "guide", content: preview.content };
   const reply = { id: "reply", type: "agentMessage", text: "回复", phase: "final_answer" };
   turn.items = [reply, preview, native];
-  const merged = h.mergeHistoryTurn({
-    id: turn.id,
-    status: "completed",
-    items: [native, reply],
-    itemsPageComplete: true,
-    itemsComplete: true,
-  }, 0);
+  const merged = h.mergeHistoryTurn(
+    { id: turn.id, status: "completed", items: [native, reply], itemsPageComplete: true, itemsComplete: true },
+    0,
+  );
   assert.equal(calls, 1, "历史合并必须调用原生顺序纠正，而不是只定义孤立函数");
-  assert.deepEqual(Array.from(merged.items, item => item.id), ["native", "reply"]);
+  assert.deepEqual(
+    Array.from(merged.items, item => item.id),
+    ["native", "reply"],
+  );
 });
-
 
 test("三实例会话内错误统一无边框展示：拆壳、真实上游错误码去重、AGY 禁显本地 503 与末尾独立链接换行", () => {
   withMockDom(() => {
     // 1) AGY 终态限额错误：逐字保留原文、换行、时区和去重扩展详情，不展示本地兜底 503，不出现重试按钮。
-    const original = " \tRESOURCE_EXHAUSTED: Weekly quota exhausted.\r\nResets 2:40pm (America/Los_Angeles)\n<limit>& details  \n";
+    const original =
+      " \tRESOURCE_EXHAUSTED: Weekly quota exhausted.\r\nResets 2:40pm (America/Los_Angeles)\n<limit>& details  \n";
     const detail = "  Resets 2:40pm\r\n(America/Los_Angeles)\t";
-    const agyNode = renderTurnErrorNotice({
-      source: "antigravity",
-      nativeMessage: original,
-      nativeDetails: [detail, detail],
-      message: "不能代替原文的模板",
-      code: -32603,
-      statusCode: 503,
-      statusCodeSource: "localFallback",
-    }, { canRetry: false });
+    const agyNode = renderTurnErrorNotice(
+      {
+        source: "antigravity",
+        nativeMessage: original,
+        nativeDetails: [detail, detail],
+        message: "不能代替原文的模板",
+        code: -32603,
+        statusCode: 503,
+        statusCodeSource: "localFallback",
+      },
+      { canRetry: false },
+    );
     assert.equal(agyNode.className, "turn-error-notice tone-warning");
     assert.equal(agyNode.attributes.role, "alert");
-    assert.equal(findNodes(agyNode, n => n.className === "turn-error-code").length, 0, "AGY 本地兜底 503 不得显示为上游错误码");
+    assert.equal(
+      findNodes(agyNode, n => n.className === "turn-error-code").length,
+      0,
+      "AGY 本地兜底 503 不得显示为上游错误码",
+    );
     assert.equal(findNodes(agyNode, n => n.tagName === "BUTTON").length, 0, "AGY 不得渲染重试按钮");
     const agyPrimary = findNodes(agyNode, n => n.className?.includes("turn-error-text"))[0];
     assert.equal(collectText(agyPrimary), original, "原文按纯文本写入，不丢失空白、换行与时区");
@@ -4284,13 +3003,21 @@ test("三实例会话内错误统一无边框展示：拆壳、真实上游错�
 
     // 2) Codex 429 嵌套 JSON 壳 + 末尾链接独立换行 + 内联重试按钮
     let retried = 0;
-    const codex429 = renderTurnErrorNotice({
-      statusCode: 429,
-      codexErrorInfo: "usageLimitExceeded",
-      message: JSON.stringify({
-        error: { message: "You've hit your usage limit. Upgrade at https://chatgpt.com/codex/settings/usage" }
-      })
-    }, { canRetry: true, onRetry: () => { retried++; } });
+    const codex429 = renderTurnErrorNotice(
+      {
+        statusCode: 429,
+        codexErrorInfo: "usageLimitExceeded",
+        message: JSON.stringify({
+          error: { message: "You've hit your usage limit. Upgrade at https://chatgpt.com/codex/settings/usage" },
+        }),
+      },
+      {
+        canRetry: true,
+        onRetry: () => {
+          retried++;
+        },
+      },
+    );
     assert.equal(codex429.className, "turn-error-notice tone-warning");
     const codeSpan = findNodes(codex429, n => n.className === "turn-error-code")[0];
     assert.equal(codeSpan.textContent, "429");
@@ -4307,17 +3034,23 @@ test("三实例会话内错误统一无边框展示：拆壳、真实上游错�
     assert.equal(deduped.displayCode, "", "正文已以 429 开头时不得重复前缀");
 
     // 4) Claude API Error: 529 JSON 拆壳 -> warning 语义 + 529 前缀，且不支持重试
-    const claude529 = renderTurnErrorNotice({
-      source: "claude",
-      message: 'API Error: 529 {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}'
-    }, { canRetry: false });
+    const claude529 = renderTurnErrorNotice(
+      {
+        source: "claude",
+        message: 'API Error: 529 {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}',
+      },
+      { canRetry: false },
+    );
     assert.equal(claude529.className, "turn-error-notice tone-warning");
     assert.equal(findNodes(claude529, n => n.className === "turn-error-code")[0].textContent, "529");
     assert.ok(collectText(claude529).includes("Overloaded"));
     assert.equal(findNodes(claude529, n => n.tagName === "BUTTON").length, 0, "Claude 不支持重试按钮");
 
     // 5) 双级语义直染（取消 neutral）：地区限制/鉴权/404/400/网络/通用失败 -> danger 且不可重试；限流/额度/过载 -> warning
-    const regionErr = { statusCode: 403, message: "Country, region, or territory not supported (unsupported_country_region_territory)" };
+    const regionErr = {
+      statusCode: 403,
+      message: "Country, region, or territory not supported (unsupported_country_region_territory)",
+    };
     assert.equal(parseTurnError(regionErr).tone, "danger");
     assert.equal(isRetryableTurnError(regionErr), false);
     const networkErr = { message: "stream disconnected before completion: connection reset by peer" };
@@ -4326,23 +3059,48 @@ test("三实例会话内错误统一无边框展示：拆壳、真实上游错�
     const model404 = { statusCode: 404, message: "model: claude-sonnet-4-99" };
     assert.equal(parseTurnError(model404).tone, "danger");
     assert.equal(isRetryableTurnError(model404), false);
-    const context400 = { statusCode: 400, codexErrorInfo: "contextWindowExceeded", message: "Your input exceeds the context window limit." };
+    const context400 = {
+      statusCode: 400,
+      codexErrorInfo: "contextWindowExceeded",
+      message: "Your input exceeds the context window limit.",
+    };
     assert.equal(parseTurnError(context400).tone, "danger");
     assert.equal(isRetryableTurnError(context400), false);
     const claudeLimit = { source: "claude", message: "You've hit your limit · resets 11pm (Asia/Shanghai)" };
     assert.equal(parseTurnError(claudeLimit).tone, "warning");
     assert.equal(isRetryableTurnError(claudeLimit), false, "非 Codex 可重试白名单文案不开放 Codex 原位重试");
-    const nestedBilling429 = { statusCode: 429, message: JSON.stringify({ error: { type: "insufficient_quota", message: "You exceeded your current quota." } }) };
+    const nestedBilling429 = {
+      statusCode: 429,
+      message: JSON.stringify({ error: { type: "insufficient_quota", message: "You exceeded your current quota." } }),
+    };
     assert.equal(parseTurnError(nestedBilling429).tone, "danger");
-    assert.equal(isRetryableTurnError(nestedBilling429), false, "JSON 壳内 insufficient_quota 即使带 429 也不允许原位重试");
+    assert.equal(
+      isRetryableTurnError(nestedBilling429),
+      false,
+      "JSON 壳内 insufficient_quota 即使带 429 也不允许原位重试",
+    );
     // 本地隔离码 424（下游 CLI 未登录）不得作为上游 HTTP 错误码前缀展示，但仍须归 danger 且不可重试
-    const backendAuth424 = { code: 424, statusCode: 424, backendAuthRequired: true, message: "No browser is available here" };
+    const backendAuth424 = {
+      code: 424,
+      statusCode: 424,
+      backendAuthRequired: true,
+      message: "No browser is available here",
+    };
     const parsed424 = parseTurnError(backendAuth424);
     assert.equal(parsed424.httpCode, null, "本地隔离码 424 绝不能当作真实上游 HTTP 前缀展示");
     assert.equal(parsed424.tone, "danger");
     assert.equal(isRetryableTurnError(backendAuth424), false);
-    const backendAuthWithRateWord = { statusCode: 424, backendAuthRequired: true, statusCodeSource: "localFallback", message: "Please sign in (quota limit)" };
-    assert.equal(parseTurnError(backendAuthWithRateWord).tone, "danger", "backendAuthRequired 即使含限流词也必须归 danger");
+    const backendAuthWithRateWord = {
+      statusCode: 424,
+      backendAuthRequired: true,
+      statusCodeSource: "localFallback",
+      message: "Please sign in (quota limit)",
+    };
+    assert.equal(
+      parseTurnError(backendAuthWithRateWord).tone,
+      "danger",
+      "backendAuthRequired 即使含限流词也必须归 danger",
+    );
     assert.equal(isRetryableTurnError(backendAuthWithRateWord), false);
     // XSS 防护：javascript: 协议与 HTML 标签不得被解析为链接或标签
     const xssNode = elementMock();
@@ -4353,64 +3111,83 @@ test("三实例会话内错误统一无边框展示：拆壳、真实上游错�
   });
 });
 
-
 test("Codex 重试链收敛：续跑中/成功隐藏前置错误，连续失败折叠为最新 1 条，Claude/AGY 不参与折叠", () => {
   const err429 = { statusCode: 429, codexErrorInfo: "usageLimitExceeded", message: "usage limit" };
   // 场景 A：第 1 轮 429 失败 -> 第 2 轮空输入续跑运行中 -> 隐藏第 1 轮错误，第 2 轮标记为 continuation
-  const runningChain = computeRetryChainState([
-    { id: "t1", status: "failed", error: err429, items: [{ id: "u1", type: "userMessage" }] },
-    { id: "t2", status: "inProgress", items: [] },
-  ], "codex");
+  const runningChain = computeRetryChainState(
+    [
+      { id: "t1", status: "failed", error: err429, items: [{ id: "u1", type: "userMessage" }] },
+      { id: "t2", status: "inProgress", items: [] },
+    ],
+    "codex",
+  );
   assert.equal(runningChain.suppressedErrorTurnIds.has("t1"), true);
   assert.equal(runningChain.continuationTurnIds.has("t2"), true);
   assert.equal(runningChain.hiddenTurnIds.size, 0, "原始包含用户消息的 t1 轮次不能整体隐藏");
 
   // 场景 B：连续 2 次空输入重试失败 -> 只展示最新 t3 的 1 条错误，t1 隐藏错误，纯空壳 t2 整体折叠
-  const repeatFailChain = computeRetryChainState([
-    { id: "t1", status: "failed", error: err429, items: [{ id: "u1", type: "userMessage" }] },
-    { id: "t2", status: "failed", error: err429, items: [] },
-    { id: "t3", status: "failed", error: err429, items: [] },
-  ], "codex");
+  const repeatFailChain = computeRetryChainState(
+    [
+      { id: "t1", status: "failed", error: err429, items: [{ id: "u1", type: "userMessage" }] },
+      { id: "t2", status: "failed", error: err429, items: [] },
+      { id: "t3", status: "failed", error: err429, items: [] },
+    ],
+    "codex",
+  );
   assert.equal(repeatFailChain.suppressedErrorTurnIds.has("t1"), true);
   assert.equal(repeatFailChain.suppressedErrorTurnIds.has("t2"), true);
   assert.equal(repeatFailChain.hiddenTurnIds.has("t2"), true, "连续失败的中间空输入轮次应整体折叠");
   assert.equal(repeatFailChain.suppressedErrorTurnIds.has("t3"), false, "最新失败轮次必须展示");
 
   // 非 Codex 不触发重试链折叠
-  const claudeChain = computeRetryChainState([
-    { id: "t1", status: "failed", error: err429, items: [{ id: "u1", type: "userMessage" }] },
-    { id: "t2", status: "completed", items: [] },
-  ], "claude");
+  const claudeChain = computeRetryChainState(
+    [
+      { id: "t1", status: "failed", error: err429, items: [{ id: "u1", type: "userMessage" }] },
+      { id: "t2", status: "completed", items: [] },
+    ],
+    "claude",
+  );
   assert.equal(claudeChain.suppressedErrorTurnIds.size, 0);
 
   // 审查回归 1：续跑刚启动就被中断且无正文/新错误，不得隐藏前置 429 错误
-  const interruptedRetry = computeRetryChainState([
-    { id: "t1", status: "failed", error: err429, items: [{ id: "u1", type: "userMessage" }] },
-    { id: "t2", status: "interrupted", items: [] },
-  ], "codex");
+  const interruptedRetry = computeRetryChainState(
+    [
+      { id: "t1", status: "failed", error: err429, items: [{ id: "u1", type: "userMessage" }] },
+      { id: "t2", status: "interrupted", items: [] },
+    ],
+    "codex",
+  );
   assert.equal(interruptedRetry.suppressedErrorTurnIds.size, 0);
 
   // 审查回归 2：独立压缩轮次或未完整加载的摘要轮次（itemsComplete: false）不得误触发重试链收敛
-  const compactionAfterFail = computeRetryChainState([
-    { id: "t1", status: "failed", error: err429, items: [{ id: "u1", type: "userMessage" }] },
-    { id: "t2", status: "completed", items: [{ id: "c1", type: "contextCompaction" }] },
-  ], "codex");
+  const compactionAfterFail = computeRetryChainState(
+    [
+      { id: "t1", status: "failed", error: err429, items: [{ id: "u1", type: "userMessage" }] },
+      { id: "t2", status: "completed", items: [{ id: "c1", type: "contextCompaction" }] },
+    ],
+    "codex",
+  );
   assert.equal(compactionAfterFail.suppressedErrorTurnIds.size, 0);
-  const incompleteNext = computeRetryChainState([
-    { id: "t1", status: "failed", error: err429, items: [{ id: "u1", type: "userMessage" }] },
-    { id: "t2", status: "completed", itemsComplete: false, items: [] },
-  ], "codex");
+  const incompleteNext = computeRetryChainState(
+    [
+      { id: "t1", status: "failed", error: err429, items: [{ id: "u1", type: "userMessage" }] },
+      { id: "t2", status: "completed", itemsComplete: false, items: [] },
+    ],
+    "codex",
+  );
   assert.equal(incompleteNext.suppressedErrorTurnIds.size, 0);
 
   // 审查回归 3：用户刚发送新消息（存在 remoteSentDisplayOnly 占位）时，先到达的空 turn/started 不应误隐藏前置 429
-  const newSendRace = computeRetryChainState([
-    { id: "t1", status: "failed", error: err429, items: [{ id: "u1", type: "userMessage" }] },
-    { id: "t2", status: "inProgress", items: [] },
-    { id: "pending-send", remoteSentDisplayOnly: true, items: [{ id: "u2", type: "userMessage" }] },
-  ], "codex");
+  const newSendRace = computeRetryChainState(
+    [
+      { id: "t1", status: "failed", error: err429, items: [{ id: "u1", type: "userMessage" }] },
+      { id: "t2", status: "inProgress", items: [] },
+      { id: "pending-send", remoteSentDisplayOnly: true, items: [{ id: "u2", type: "userMessage" }] },
+    ],
+    "codex",
+  );
   assert.equal(newSendRace.suppressedErrorTurnIds.size, 0);
 });
-
 
 test("代码审查回归：URL 尾标点与平衡括号、多层嵌套 JSON、色调优先级、AGY 负码与重复消息过滤", async () => {
   withMockDom(() => {
@@ -4428,7 +3205,11 @@ test("代码审查回归：URL 尾标点与平衡括号、多层嵌套 JSON、�
     const parenLinks = findNodes(parenWrapped, n => n.tagName === "A");
     assert.equal(parenLinks.length, 1);
     assert.equal(parenLinks[0].href, "https://example.com/docs");
-    assert.equal(findNodes(parenWrapped, n => n.className?.includes("turn-error-tail-link")).length, 0, "括号包裹链接应保持行内");
+    assert.equal(
+      findNodes(parenWrapped, n => n.className?.includes("turn-error-tail-link")).length,
+      0,
+      "括号包裹链接应保持行内",
+    );
     assert.equal(collectText(parenWrapped), "Details (https://example.com/docs).");
 
     const bareScheme = elementMock();
@@ -4439,14 +3220,17 @@ test("代码审查回归：URL 尾标点与平衡括号、多层嵌套 JSON、�
     const nested = parseTurnError({
       message: `API Error: 429: ${JSON.stringify({
         error: { message: "", type: "rate_limit_error" },
-        message: JSON.stringify({ error: { message: "Nested limit reached" } })
-      })}`
+        message: JSON.stringify({ error: { message: "Nested limit reached" } }),
+      })}`,
     });
     assert.equal(nested.httpCode, 429);
     assert.equal(nested.message, "Nested limit reached");
 
     // 3) 色调优先级与 429+insufficient_quota：403 优先 danger，余额不足 429 归 danger 且不可重试
-    const forbiddenOverloaded = { statusCode: 403, message: "Forbidden: server temporarily overloaded for this region" };
+    const forbiddenOverloaded = {
+      statusCode: 403,
+      message: "Forbidden: server temporarily overloaded for this region",
+    };
     assert.equal(parseTurnError(forbiddenOverloaded).tone, "danger");
     assert.equal(isRetryableTurnError(forbiddenOverloaded), false);
     const billing429 = { statusCode: 429, message: "You exceeded your current quota (insufficient_quota)" };
@@ -4454,10 +3238,20 @@ test("代码审查回归：URL 尾标点与平衡括号、多层嵌套 JSON、�
     assert.equal(isRetryableTurnError(billing429), false);
 
     // 4) AGY 任意负 JSON-RPC 码（如 -32000）与场景 04b localFallback 不得伪造上游错误码前缀
-    const agyAuth = parseTurnError({ source: "antigravity", code: -32000, statusCode: 401, nativeMessage: "Authentication required" });
+    const agyAuth = parseTurnError({
+      source: "antigravity",
+      code: -32000,
+      statusCode: 401,
+      nativeMessage: "Authentication required",
+    });
     assert.equal(agyAuth.displayCode, "", "AGY 负 JSON-RPC 码本地映射的 401 不得伪造上游前缀");
     assert.equal(agyAuth.tone, "danger");
-    const inline04b = parseTurnError({ source: "codex", statusCode: 503, statusCodeSource: "localFallback", message: "进程已退出" });
+    const inline04b = parseTurnError({
+      source: "codex",
+      statusCode: 503,
+      statusCodeSource: "localFallback",
+      message: "进程已退出",
+    });
     assert.equal(inline04b.displayCode, "", "场景 04b 本地兜底 503 不得伪造上游前缀");
     assert.equal(inline04b.tone, "danger");
 
@@ -4466,8 +3260,17 @@ test("代码审查回归：URL 尾标点与平衡括号、多层嵌套 JSON、�
     assert.equal(act1.className, "activity-error-details tone-danger");
     const act2 = renderActivityErrorItem({ message: "Boom", additionalDetails: "Detail A" }, act1);
     assert.equal(act2, act1, "同签名过程错误应复用原 DOM 节点");
-    const dedupAct = renderActivityErrorItem({ source: "antigravity", nativeMessage: "Boom", nativeDetails: ["Detail A"], additionalDetails: "Detail A" });
-    assert.equal(findNodes(dedupAct, n => n.className === "activity-error-detail-line").length, 1, "重复扩展详情应去重");
+    const dedupAct = renderActivityErrorItem({
+      source: "antigravity",
+      nativeMessage: "Boom",
+      nativeDetails: ["Detail A"],
+      additionalDetails: "Detail A",
+    });
+    assert.equal(
+      findNodes(dedupAct, n => n.className === "activity-error-detail-line").length,
+      1,
+      "重复扩展详情应去重",
+    );
   });
 
   // 6) AGY 尾部重复错误 agentMessage 被跳过时，前序真实回复与 edited-files-card 仍须正常保留
@@ -4496,7 +3299,6 @@ test("代码审查回归：URL 尾标点与平衡括号、多层嵌套 JSON、�
   assert.deepEqual(renderedAgents, ["real-reply"], "跳过尾部重复 AGY 错误后仍须保留前序真实回复");
   assert.equal(editedRendered, 1, "前序真实 finalIndex 不应丢失，edited-files-card 正常渲染");
 });
-
 
 test("AGY 原生正文已包含相同提示时不再作为普通助手回复重复渲染，统一以轮次无边框错误展示", async () => {
   const original = "Quota exhausted · resets 2:40pm (America/Los_Angeles)";
@@ -4529,17 +3331,22 @@ test("AGY 原生正文已包含相同提示时不再作为普通助手回复重�
   assert.deepEqual(notices[2], [original, "  Additional native details\r\n"]);
 });
 
-
 test("AGY 历史错误按紧凑无边框过程记录展示，不改变整轮终态且保留先后顺序", async () => {
   const raw = " \tQuota exceeded\r\n(America/Los_Angeles)  ";
   for (const afterReply of [false, true]) {
     const record = {
-      id: "native-error", type: "error", source: "antigravity",
-      message: raw, nativeMessage: raw, recordedAtMs: 2000,
+      id: "native-error",
+      type: "error",
+      source: "antigravity",
+      message: raw,
+      nativeMessage: raw,
+      recordedAtMs: 2000,
     };
     const reply = { id: "reply", type: "agentMessage", text: "随后恢复的回复" };
     const turn = {
-      id: "agy-local-turn", status: "completed", turnCompletedAtMs: 9000,
+      id: "agy-local-turn",
+      status: "completed",
+      turnCompletedAtMs: 9000,
       items: afterReply ? [reply, record] : [record, reply],
     };
     const h = await createExecutionFeedbackHarness(turn);
@@ -4567,7 +3374,6 @@ test("AGY 历史错误按紧凑无边框过程记录展示，不改变整轮终�
     assert.equal(visible.indexOf(raw) > visible.indexOf(reply.text), afterReply, "过程错误必须保留原始先后顺序");
   }
 });
-
 
 test("最终助手回复后的尾部报错独占主会话流一行以红字呈现，不降级前序回复、不并入折叠活动且与 turn.error 去重", async () => {
   const errMsg = "FAILED_PRECONDITION (code 400): User location is not supported for the API use.";
@@ -4600,18 +3406,22 @@ test("最终助手回复后的尾部报错独占主会话流一行以红字呈�
   };
   h.context.renderActivity = (value, work, _running, collapsible, render) => {
     h.activities.push({ id: value.id, collapsible, work: Array.from(work, item => item.id) });
-    return {
-      dataset: { activityKey: value.id },
-      children: work.map(item => render(item, true)),
-      textContent: "",
-    };
+    return { dataset: { activityKey: value.id }, children: work.map(item => render(item, true)), textContent: "" };
   };
   h.render();
   assert.equal(h.activities.length, 1);
   assert.equal(h.activities[0].collapsible, true, "前序思考/工具仍须保持可折叠活动摘要");
   assert.deepEqual(h.activities[0].work, ["t1"], "尾部 error 不得并入前置折叠活动抽屉");
-  assert.deepEqual(renderedTopLevel.map(entry => entry.id), ["u1", "m1", "agy-error-4"], "尾部报错必须紧随最终回复在主会话流独占一行渲染");
-  assert.equal(renderedTopLevel[2].className, "activity-error-row tone-danger", "400 地区限制错误必须归 danger 红色报错行");
+  assert.deepEqual(
+    renderedTopLevel.map(entry => entry.id),
+    ["u1", "m1", "agy-error-4"],
+    "尾部报错必须紧随最终回复在主会话流独占一行渲染",
+  );
+  assert.equal(
+    renderedTopLevel[2].className,
+    "activity-error-row tone-danger",
+    "400 地区限制错误必须归 danger 红色报错行",
+  );
   const visible = collectText(h.root);
   assert.ok(visible.indexOf(errMsg) > visible.indexOf(replyText), "报错必须出现在助手回复之后");
 
@@ -4628,15 +3438,28 @@ test("最终助手回复后的尾部报错独占主会话流一行以红字呈�
   assert.deepEqual(
     dedupKeys,
     ["agy-turn-trailing-error:u1", "agy-turn-trailing-error", "agy-turn-trailing-error:m1", "turn-error-notice"],
-    "与 turn.error 原文一致的 agy-error-* 必须自动去重，保留 u1、折叠活动与 m1 并在尾部仅展示一份 turn-error-notice"
+    "与 turn.error 原文一致的 agy-error-* 必须自动去重，保留 u1、折叠活动与 m1 并在尾部仅展示一份 turn-error-notice",
   );
   assert.deepEqual(notices, [[errMsg]]);
 
   const sheet = loadHarnessCss();
-  assert.equal(sheet.hasDeclaration(".turn > .activity-error-row.tone-danger", "color", /^var\(--danger-text,\s*var\(--danger\)\)$/), true);
-  assert.equal(sheet.hasDeclaration(".turn > .activity-error-row.tone-warning", "color", /^var\(--warning-text,\s*var\(--warning\)\)$/), true);
+  assert.equal(
+    sheet.hasDeclaration(
+      ".turn > .activity-error-row.tone-danger",
+      "color",
+      /^var\(--danger-text,\s*var\(--danger\)\)$/,
+    ),
+    true,
+  );
+  assert.equal(
+    sheet.hasDeclaration(
+      ".turn > .activity-error-row.tone-warning",
+      "color",
+      /^var\(--warning-text,\s*var\(--warning\)\)$/,
+    ),
+    true,
+  );
 });
-
 
 test("会话报错双级语义直染（方案 A）：样式与正文区分，且 --danger-text 与 --warning-text 满足 4.5:1 对比度", async () => {
   const sheet = loadHarnessCss();
@@ -4657,39 +3480,61 @@ test("会话报错双级语义直染（方案 A）：样式与正文区分，且
   // 同名 color 属性回退链：纯色语义变量在前，color-mix 降阶色在后
   const subdetailColors = sheet.getDeclarationValues(".turn-error-notice.tone-warning .turn-error-subdetail", "color");
   assert.ok(
-    subdetailColors.length >= 2
-      && warningVar.test(subdetailColors[0])
-      && /^color-mix\(in srgb,\s*var\(--warning-text,\s*var\(--warning\)\) 76%,\s*var\(--muted\)\)$/.test(subdetailColors.at(-1))
+    subdetailColors.length >= 2 &&
+      warningVar.test(subdetailColors[0]) &&
+      /^color-mix\(in srgb,\s*var\(--warning-text,\s*var\(--warning\)\) 76%,\s*var\(--muted\)\)$/.test(
+        subdetailColors.at(-1),
+      ),
   );
   for (const sel of [".activity-error-row.tone-warning", ".activity-error-details.tone-warning"]) {
     const colors = sheet.getDeclarationValues(sel, "color");
     assert.ok(
-      colors.length >= 2
-        && warningVar.test(colors[0])
-        && /^color-mix\(in srgb,\s*var\(--warning-text,\s*var\(--warning\)\) 86%,\s*var\(--muted\)\)$/.test(colors.at(-1))
+      colors.length >= 2 &&
+        warningVar.test(colors[0]) &&
+        /^color-mix\(in srgb,\s*var\(--warning-text,\s*var\(--warning\)\) 86%,\s*var\(--muted\)\)$/.test(colors.at(-1)),
     );
   }
   for (const sel of [".activity-error-row.tone-danger", ".activity-error-details.tone-danger"]) {
     const colors = sheet.getDeclarationValues(sel, "color");
     assert.ok(
-      colors.length >= 2
-        && dangerVar.test(colors[0])
-        && /^color-mix\(in srgb,\s*var\(--danger-text,\s*var\(--danger\)\) 86%,\s*var\(--muted\)\)$/.test(colors.at(-1))
+      colors.length >= 2 &&
+        dangerVar.test(colors[0]) &&
+        /^color-mix\(in srgb,\s*var\(--danger-text,\s*var\(--danger\)\) 86%,\s*var\(--muted\)\)$/.test(colors.at(-1)),
     );
   }
-  assert.equal(sheet.hasAnyDeclaration(".activity-error-summary:hover", "color", "var(--text)"), false, "过程错误悬停不得退回正常正文颜色");
+  assert.equal(
+    sheet.hasAnyDeclaration(".activity-error-summary:hover", "color", "var(--text)"),
+    false,
+    "过程错误悬停不得退回正常正文颜色",
+  );
 
   // 图标与折叠箭头槽位须按首行行高 1lh（回退 1.65em / 1.55em / 1.5em）垂直居中，不得硬编码 margin-top
-  assert.equal(sheet.hasDeclaration(".turn-error-icon", "flex", "0 0 16px"), true, "终态错误图标容器须按首行行高 1lh（回退 1.65em）垂直居中，不得硬编码 margin-top");
+  assert.equal(
+    sheet.hasDeclaration(".turn-error-icon", "flex", "0 0 16px"),
+    true,
+    "终态错误图标容器须按首行行高 1lh（回退 1.65em）垂直居中，不得硬编码 margin-top",
+  );
   assert.equal(sheet.hasDeclaration(".turn-error-icon", "width", "16px"), true);
-  assert.deepEqual(sheet.getDeclarationValues(".turn-error-icon", "height"), ["1.65em", "1lh"], "终态错误图标容器须按首行行高 1lh（回退 1.65em）垂直居中，不得硬编码 margin-top");
+  assert.deepEqual(
+    sheet.getDeclarationValues(".turn-error-icon", "height"),
+    ["1.65em", "1lh"],
+    "终态错误图标容器须按首行行高 1lh（回退 1.65em）垂直居中，不得硬编码 margin-top",
+  );
   assert.equal(sheet.hasDeclaration(".turn-error-icon", "display", "inline-flex"), true);
   assert.equal(sheet.hasDeclaration(".turn-error-icon", "align-items", "center"), true);
   assert.equal(sheet.hasDeclaration(".turn-error-icon", "justify-content", "center"), true);
 
-  assert.equal(sheet.hasDeclaration(".activity-error-icon", "flex", "0 0 14px"), true, "过程错误图标容器须按首行行高 1lh（回退 1.55em）垂直居中，不得硬编码 margin-top");
+  assert.equal(
+    sheet.hasDeclaration(".activity-error-icon", "flex", "0 0 14px"),
+    true,
+    "过程错误图标容器须按首行行高 1lh（回退 1.55em）垂直居中，不得硬编码 margin-top",
+  );
   assert.equal(sheet.hasDeclaration(".activity-error-icon", "width", "14px"), true);
-  assert.deepEqual(sheet.getDeclarationValues(".activity-error-icon", "height"), ["1.55em", "1lh"], "过程错误图标容器须按首行行高 1lh（回退 1.55em）垂直居中，不得硬编码 margin-top");
+  assert.deepEqual(
+    sheet.getDeclarationValues(".activity-error-icon", "height"),
+    ["1.55em", "1lh"],
+    "过程错误图标容器须按首行行高 1lh（回退 1.55em）垂直居中，不得硬编码 margin-top",
+  );
   assert.equal(sheet.hasDeclaration(".activity-error-icon", "display", "inline-flex"), true);
   assert.equal(sheet.hasDeclaration(".activity-error-icon", "align-items", "center"), true);
   assert.equal(sheet.hasDeclaration(".activity-error-icon", "justify-content", "center"), true);
@@ -4698,31 +3543,77 @@ test("会话报错双级语义直染（方案 A）：样式与正文区分，且
     ".turn > .activity-error-row > .activity-error-icon",
     ".turn > .activity-error-details > .activity-error-summary > .activity-error-icon",
   ]) {
-    assert.equal(sheet.hasDeclaration(sel, "flex", "0 0 16px"), true, "主会话流顶层过程错误图标容器须按首行行高 1lh（回退 1.65em）垂直居中");
+    assert.equal(
+      sheet.hasDeclaration(sel, "flex", "0 0 16px"),
+      true,
+      "主会话流顶层过程错误图标容器须按首行行高 1lh（回退 1.65em）垂直居中",
+    );
     assert.equal(sheet.hasDeclaration(sel, "width", "16px"), true);
-    assert.deepEqual(sheet.getDeclarationValues(sel, "height"), ["1.65em", "1lh"], "主会话流顶层过程错误图标容器须按首行行高 1lh（回退 1.65em）垂直居中");
+    assert.deepEqual(
+      sheet.getDeclarationValues(sel, "height"),
+      ["1.65em", "1lh"],
+      "主会话流顶层过程错误图标容器须按首行行高 1lh（回退 1.65em）垂直居中",
+    );
   }
 
-  assert.equal(sheet.hasDeclaration(".activity-error-chevron", "flex", "0 0 12px"), true, "过程错误折叠箭头槽位容器须按首行行高 1lh（回退 1.55em）垂直居中，不得在图标本体设 margin-top");
+  assert.equal(
+    sheet.hasDeclaration(".activity-error-chevron", "flex", "0 0 12px"),
+    true,
+    "过程错误折叠箭头槽位容器须按首行行高 1lh（回退 1.55em）垂直居中，不得在图标本体设 margin-top",
+  );
   assert.equal(sheet.hasDeclaration(".activity-error-chevron", "width", "12px"), true);
-  assert.deepEqual(sheet.getDeclarationValues(".activity-error-chevron", "height"), ["1.55em", "1lh"], "过程错误折叠箭头槽位容器须按首行行高 1lh（回退 1.55em）垂直居中，不得在图标本体设 margin-top");
+  assert.deepEqual(
+    sheet.getDeclarationValues(".activity-error-chevron", "height"),
+    ["1.55em", "1lh"],
+    "过程错误折叠箭头槽位容器须按首行行高 1lh（回退 1.55em）垂直居中，不得在图标本体设 margin-top",
+  );
   assert.equal(sheet.hasDeclaration(".activity-error-chevron", "display", "inline-flex"), true);
   assert.equal(sheet.hasDeclaration(".activity-error-chevron", "align-items", "center"), true);
   assert.equal(sheet.hasDeclaration(".activity-error-chevron", "justify-content", "center"), true);
 
   assert.deepEqual(
-    sheet.getDeclarationValues(".turn > .activity-error-details > .activity-error-summary > .activity-error-chevron", "height"),
+    sheet.getDeclarationValues(
+      ".turn > .activity-error-details > .activity-error-summary > .activity-error-chevron",
+      "height",
+    ),
     ["1.65em", "1lh"],
-    "主会话流顶层可展开过程错误折叠箭头槽位须按 1.65 行高居中"
+    "主会话流顶层可展开过程错误折叠箭头槽位须按 1.65 行高居中",
   );
-  assert.equal(sheet.hasDeclaration(".activity-error-summary:hover > .activity-error-chevron > .reconnecting-chevron", "opacity", "1"), true, "过程错误折叠箭头悬停须作用于槽位内图标");
-  assert.equal(sheet.hasDeclaration(".activity-error-details[open] > summary > .activity-error-chevron > .reconnecting-chevron", "transform", "rotate(0deg)"), true, "过程错误折叠箭头展开旋转须作用于槽位内图标");
-  assert.equal(sheet.hasDeclaration(".turn-error-retry-inline", "vertical-align", "middle"), true, "终态错误内联重试按钮须使用 vertical-align:middle 避免基线撑高首行导致左侧图标错位");
-  for (const sel of [".turn-error-icon", ".activity-error-icon", ".activity-error-chevron", ".fork-source-icon"]) {
-    assert.equal(sheet.hasAnyDeclaration(sel, "margin-top"), false, "错误与继续自聊天图标槽位容器不得使用固定 margin-top 硬编码偏移");
-  }
+  assert.equal(
+    sheet.hasDeclaration(
+      ".activity-error-summary:hover > .activity-error-chevron > .reconnecting-chevron",
+      "opacity",
+      "1",
+    ),
+    true,
+    "过程错误折叠箭头悬停须作用于槽位内图标",
+  );
+  assert.equal(
+    sheet.hasDeclaration(
+      ".activity-error-details[open] > summary > .activity-error-chevron > .reconnecting-chevron",
+      "transform",
+      "rotate(0deg)",
+    ),
+    true,
+    "过程错误折叠箭头展开旋转须作用于槽位内图标",
+  );
+  assert.equal(
+    sheet.hasDeclaration(".turn-error-retry-inline", "vertical-align", "middle"),
+    true,
+    "终态错误内联重试按钮须使用 vertical-align:middle 避免基线撑高首行导致左侧图标错位",
+  );
+  for (const sel of [".turn-error-icon", ".activity-error-icon", ".activity-error-chevron", ".fork-source-icon"])
+    assert.equal(
+      sheet.hasAnyDeclaration(sel, "margin-top"),
+      false,
+      "错误与继续自聊天图标槽位容器不得使用固定 margin-top 硬编码偏移",
+    );
 
-  assert.equal(sheet.hasDeclaration(".tool-state", "display", "inline-flex"), true, "过程明细状态符须在 14px 槽位内水平垂直居中");
+  assert.equal(
+    sheet.hasDeclaration(".tool-state", "display", "inline-flex"),
+    true,
+    "过程明细状态符须在 14px 槽位内水平垂直居中",
+  );
   assert.equal(sheet.hasDeclaration(".tool-state", "align-items", "center"), true);
   assert.equal(sheet.hasDeclaration(".tool-state", "justify-content", "center"), true);
   assert.equal(sheet.hasDeclaration(".tool-state", "width", "14px"), true);
@@ -4731,17 +3622,34 @@ test("会话报错双级语义直染（方案 A）：样式与正文区分，且
   assert.equal(sheet.hasDeclaration(".tool-state", "line-height", "1"), true);
   assert.equal(sheet.hasDeclaration(".tool-state", "text-align", "center"), true);
 
-  assert.equal(sheet.hasDeclaration(".command-group-panel > .tool-item > summary", "line-height", "1.45"), true, "展开过程明细行须使用无单位行高 1.45 适配全字号");
-  const detailLeadIconSel = ".command-group-panel > .tool-item > summary > .ui-icon:not(.tool-chevron):not(.command-chevron)";
-  assert.equal(sheet.hasDeclaration(detailLeadIconSel, "width", "14px"), true, "展开过程明细前置图标须限定排除折叠箭头并固定 14px 正方形槽位");
+  assert.equal(
+    sheet.hasDeclaration(".command-group-panel > .tool-item > summary", "line-height", "1.45"),
+    true,
+    "展开过程明细行须使用无单位行高 1.45 适配全字号",
+  );
+  const detailLeadIconSel =
+    ".command-group-panel > .tool-item > summary > .ui-icon:not(.tool-chevron):not(.command-chevron)";
+  assert.equal(
+    sheet.hasDeclaration(detailLeadIconSel, "width", "14px"),
+    true,
+    "展开过程明细前置图标须限定排除折叠箭头并固定 14px 正方形槽位",
+  );
   assert.equal(sheet.hasDeclaration(detailLeadIconSel, "height", "14px"), true);
   assert.equal(sheet.hasDeclaration(detailLeadIconSel, "flex", "0 0 14px"), true);
 
-  assert.equal(sheet.hasDeclaration(".tool-state.is-active > svg", "width", "12px"), true, "展开过程明细进行中采用 12px 同源微缩星轨彗星并在 14px 左槽中居中");
+  assert.equal(
+    sheet.hasDeclaration(".tool-state.is-active > svg", "width", "12px"),
+    true,
+    "展开过程明细进行中采用 12px 同源微缩星轨彗星并在 14px 左槽中居中",
+  );
   assert.equal(sheet.hasDeclaration(".tool-state.is-active > svg", "height", "12px"), true);
   assert.equal(sheet.hasDeclaration(".tool-state.is-active > svg", "overflow", "visible"), true);
 
-  assert.equal(sheet.hasDeclaration(".command-item > summary > .command-chevron", "width", "12px"), true, "命令折叠箭头须锁定 12px 正方形尺寸");
+  assert.equal(
+    sheet.hasDeclaration(".command-item > summary > .command-chevron", "width", "12px"),
+    true,
+    "命令折叠箭头须锁定 12px 正方形尺寸",
+  );
   assert.equal(sheet.hasDeclaration(".command-item > summary > .command-chevron", "height", "12px"), true);
   assert.equal(sheet.hasDeclaration(".command-item > summary > .command-chevron", "flex", "0 0 12px"), true);
 
@@ -4751,58 +3659,84 @@ test("会话报错双级语义直染（方案 A）：样式与正文区分，且
   assert.equal(sheet.hasDeclaration(".fork-source", "line-height", "1.5"), true);
   assert.equal(sheet.hasDeclaration(".fork-source", "text-align", "left"), true);
 
-  assert.equal(sheet.hasDeclaration(".fork-source-icon", "display", "inline-flex"), true, "继续自聊天左侧图标槽位须按首行行高 1lh（回退 1.5em）垂直居中");
+  assert.equal(
+    sheet.hasDeclaration(".fork-source-icon", "display", "inline-flex"),
+    true,
+    "继续自聊天左侧图标槽位须按首行行高 1lh（回退 1.5em）垂直居中",
+  );
   assert.equal(sheet.hasDeclaration(".fork-source-icon", "align-items", "center"), true);
   assert.equal(sheet.hasDeclaration(".fork-source-icon", "justify-content", "center"), true);
   assert.equal(sheet.hasDeclaration(".fork-source-icon", "flex", "0 0 16px"), true);
   assert.equal(sheet.hasDeclaration(".fork-source-icon", "width", "16px"), true);
-  assert.deepEqual(sheet.getDeclarationValues(".fork-source-icon", "height"), ["1.5em", "1lh"], "继续自聊天左侧图标槽位须按首行行高 1lh（回退 1.5em）垂直居中");
-
-  assert.equal(sheet.hasDeclaration(".fork-source-icon > .ui-icon", "width", "16px"), true, "继续自聊天左侧 .ui-icon 仅保留 16px 图形尺寸");
-  assert.equal(sheet.hasDeclaration(".fork-source-icon > .ui-icon", "height", "16px"), true);
-  assert.equal(sheet.hasDeclaration(".fork-source-label", "min-width", "0"), true, "继续自聊天标题容器须设 min-width:0 避免长无空格标题溢出");
-  for (const sel of [".fork-source > .ui-icon", ".reconnecting-chevron"]) {
-    assert.equal(sheet.hasAnyDeclaration(sel, "margin-top"), false, "继续自聊天与过程错误折叠图标本体均不得使用 margin-top 承担布局职责");
-  }
-
-  await withHarnessMocks(
-    {
-      "diagnostics.js": { recordDiagnostic: noop },
-      "platform.js": { isAndroidContainer: () => false },
-    },
-    async loader => {
-      const themeFiles = await loader.importModule("features/appearance/theme-files.js");
-      const themeApi = await loader.importModule("features/appearance/theme.js");
-      const themeManifest = JSON.parse(await readHarnessAsset("themes/index.json"));
-      const themeDocs = await Promise.all(
-        (themeManifest.themes || []).map(async entry => {
-          const file = typeof entry === "string" ? entry : entry.file;
-          return JSON.parse(await readHarnessAsset(`themes/${file}`));
-        })
-      );
-      themeFiles.registerAppearanceThemes(themeDocs, {
-        defaultTheme: themeManifest.defaultTheme,
-        replaceBuiltins: true,
-        source: "builtin",
-      });
-      const cases = [
-        ...Object.entries(themeApi.appearanceThemes).flatMap(([name, preset]) =>
-          ["light", "dark"].map(mode => ({ label: `${name}/${mode}`, mode, palette: preset.colors[mode] }))
-        ),
-        { label: "custom-warm-light", mode: "light", palette: { background: "#f5e6d8", foreground: "#2c1f14", accent: "#0078d4", contrast: 45 } },
-        { label: "custom-slate-dark", mode: "dark", palette: { background: "#2a313c", foreground: "#dde4ee", accent: "#60a5fa", contrast: 60 } },
-      ];
-      for (const { label, mode, palette } of cases) {
-        const colors = themeApi.appearanceThemeColors(mode, palette);
-        const dangerRatio = themeApi.appearanceContrastRatio(colors["danger-text"], palette.background);
-        const warningRatio = themeApi.appearanceContrastRatio(colors["warning-text"], palette.background);
-        assert.ok(dangerRatio >= 4.5, `${label} 下 --danger-text (${colors["danger-text"]}) 对比度应 >= 4.5:1，实测 ${dangerRatio.toFixed(2)}`);
-        assert.ok(warningRatio >= 4.5, `${label} 下 --warning-text (${colors["warning-text"]}) 对比度应 >= 4.5:1，实测 ${warningRatio.toFixed(2)}`);
-      }
-    }
+  assert.deepEqual(
+    sheet.getDeclarationValues(".fork-source-icon", "height"),
+    ["1.5em", "1lh"],
+    "继续自聊天左侧图标槽位须按首行行高 1lh（回退 1.5em）垂直居中",
   );
-});
 
+  assert.equal(
+    sheet.hasDeclaration(".fork-source-icon > .ui-icon", "width", "16px"),
+    true,
+    "继续自聊天左侧 .ui-icon 仅保留 16px 图形尺寸",
+  );
+  assert.equal(sheet.hasDeclaration(".fork-source-icon > .ui-icon", "height", "16px"), true);
+  assert.equal(
+    sheet.hasDeclaration(".fork-source-label", "min-width", "0"),
+    true,
+    "继续自聊天标题容器须设 min-width:0 避免长无空格标题溢出",
+  );
+  for (const sel of [".fork-source > .ui-icon", ".reconnecting-chevron"])
+    assert.equal(
+      sheet.hasAnyDeclaration(sel, "margin-top"),
+      false,
+      "继续自聊天与过程错误折叠图标本体均不得使用 margin-top 承担布局职责",
+    );
+
+  await withHarnessMocks(mockModules(["diagnostics", "platform"]), async loader => {
+    const themeFiles = await loader.importModule("features/appearance/theme-files.js");
+    const themeApi = await loader.importModule("features/appearance/theme.js");
+    const themeManifest = JSON.parse(await readHarnessAsset("themes/index.json"));
+    const themeDocs = await Promise.all(
+      (themeManifest.themes || []).map(async entry => {
+        const file = typeof entry === "string" ? entry : entry.file;
+        return JSON.parse(await readHarnessAsset(`themes/${file}`));
+      }),
+    );
+    themeFiles.registerAppearanceThemes(themeDocs, {
+      defaultTheme: themeManifest.defaultTheme,
+      replaceBuiltins: true,
+      source: "builtin",
+    });
+    const cases = [
+      ...Object.entries(themeApi.appearanceThemes).flatMap(([name, preset]) =>
+        ["light", "dark"].map(mode => ({ label: `${name}/${mode}`, mode, palette: preset.colors[mode] })),
+      ),
+      {
+        label: "custom-warm-light",
+        mode: "light",
+        palette: { background: "#f5e6d8", foreground: "#2c1f14", accent: "#0078d4", contrast: 45 },
+      },
+      {
+        label: "custom-slate-dark",
+        mode: "dark",
+        palette: { background: "#2a313c", foreground: "#dde4ee", accent: "#60a5fa", contrast: 60 },
+      },
+    ];
+    for (const { label, mode, palette } of cases) {
+      const colors = themeApi.appearanceThemeColors(mode, palette);
+      const dangerRatio = themeApi.appearanceContrastRatio(colors["danger-text"], palette.background);
+      const warningRatio = themeApi.appearanceContrastRatio(colors["warning-text"], palette.background);
+      assert.ok(
+        dangerRatio >= 4.5,
+        `${label} 下 --danger-text (${colors["danger-text"]}) 对比度应 >= 4.5:1，实测 ${dangerRatio.toFixed(2)}`,
+      );
+      assert.ok(
+        warningRatio >= 4.5,
+        `${label} 下 --warning-text (${colors["warning-text"]}) 对比度应 >= 4.5:1，实测 ${warningRatio.toFixed(2)}`,
+      );
+    }
+  });
+});
 
 test("Codex turn/completed 通过真实事件入口纠正引导位置", async () => {
   const h = await createSingleSourcePaneHarness({
@@ -4814,7 +3748,7 @@ test("Codex turn/completed 通过真实事件入口纠正引导位置", async ()
   h.confirmSendDisplay(
     { threadId: "main", clientUserMessageId: "guide", prompt: "引导" },
     { ok: true, threadId: "main", turnId: turn.id },
-    { steering: true }
+    { steering: true },
   );
   const preview = [...h.sentMessageDisplays.values()][0].item;
   const native = { id: "native", type: "userMessage", clientId: "guide", content: preview.content };
@@ -4824,7 +3758,10 @@ test("Codex turn/completed 通过真实事件入口纠正引导位置", async ()
     method: "turn/completed",
     params: { threadId: "main", turn: { id: turn.id, status: "completed", items: [native, reply] } },
   });
-  assert.deepEqual(Array.from(h.withSentMessageDisplays()[0].items, item => item.id), ["native", "reply"]);
+  assert.deepEqual(
+    Array.from(h.withSentMessageDisplays()[0].items, item => item.id),
+    ["native", "reply"],
+  );
   assert.equal(h.outcomes[0][2].unread, false, "当前会话跟随最新消息时不产生未读");
   assert.equal(h.markReads.length, 1, "当前会话完成后提交已读");
   h.state.followMessages = false;
@@ -4861,7 +3798,6 @@ test("Codex turn/completed 通过真实事件入口纠正引导位置", async ()
   assert.equal(retryTurn.items[0].message, "Reconnecting... 3/5", "重连条目应原位更新到最新次数");
 });
 
-
 test("侧边 turn/completed 与主会话共用可见跟随未读规则", async () => {
   const h = await createSingleSourcePaneHarness({
     selectedId: "side",
@@ -4896,18 +3832,13 @@ test("侧边 turn/completed 与主会话共用可见跟随未读规则", async (
   assert.equal(h.sidebarRenders.length, beforeRead + 1, "其他端已读事件也立即同步侧边标签，不等待目录补读");
 });
 
-
 test("侧边标签未读状态尊重正文已读和审批优先级", () => {
   assert.equal(
     sessionStatusPresentation({ id: "side-a", hasUnreadTurn: false, priority: { attentionState: "unread" } }).state,
     "idle",
-    "明确的正文已读不显示蓝点"
+    "明确的正文已读不显示蓝点",
   );
-  assert.equal(
-    sessionStatusPresentation({ id: "side-a", hasUnreadTurn: true }).state,
-    "unread",
-    "正文未读保留蓝点"
-  );
+  assert.equal(sessionStatusPresentation({ id: "side-a", hasUnreadTurn: true }).state, "unread", "正文未读保留蓝点");
   assert.equal(
     sessionStatusPresentation({
       id: "side-a",
@@ -4915,7 +3846,7 @@ test("侧边标签未读状态尊重正文已读和审批优先级", () => {
       requests: [{ method: "item/commandExecution/requestApproval" }],
     }).state,
     "approval",
-    "等待期间审批优先显示，不覆盖真实正文未读记录"
+    "等待期间审批优先显示，不覆盖真实正文未读记录",
   );
   assert.equal(
     sessionStatusPresentation({
@@ -4924,10 +3855,9 @@ test("侧边标签未读状态尊重正文已读和审批优先级", () => {
       requests: [{ method: "remote/requestUserInputAsync" }],
     }).state,
     "reply",
-    "问答使用三点气泡，不制造正文未读蓝点"
+    "问答使用三点气泡，不制造正文未读蓝点",
   );
 });
-
 
 test("Claude 恢复后单独压缩的状态行始终位于已经完成的回复之后", async () => {
   const turn = {
@@ -4961,11 +3891,10 @@ test("Claude 恢复后单独压缩的状态行始终位于已经完成的回复�
     assert.deepEqual(
       order,
       ["restored:input", "activity", "restored:reply", "restored:compact"],
-      `${status} 状态及重复重绘均须保留原生先后顺序，不能把旧回复挪到压缩提示后`
+      `${status} 状态及重复重绘均须保留原生先后顺序，不能把旧回复挪到压缩提示后`,
     );
   }
 });
-
 
 test("Claude 正文渲染按明确的轮末锚点放置压缩，不根据终态猜位置", async () => {
   const turn = {
@@ -4993,10 +3922,9 @@ test("Claude 正文渲染按明确的轮末锚点放置压缩，不根据终态�
   h.render();
   assert.deepEqual(
     Array.from(h.root.children[0].children, node => node.dataset.key || "activity"),
-    ["render-fallback:input", "render-fallback:reply", "render-fallback:compact"]
+    ["render-fallback:input", "render-fallback:reply", "render-fallback:compact"],
   );
 });
-
 
 test("Claude 轮末压缩的所有状态始终位于文件卡片和任务清单之后", async () => {
   const turn = {
@@ -5025,11 +3953,7 @@ test("Claude 轮末压缩的所有状态始终位于文件卡片和任务清单�
   h.context.renderEditedFiles = () => editedFiles;
   h.context.transcriptEventTypes.add("contextCompaction");
   for (const status of ["inProgress", "unknown", "completed", "failed", "interrupted"]) {
-    turn.items[2] = {
-      ...turn.items[2],
-      status,
-      completed: ["completed", "failed", "interrupted"].includes(status),
-    };
+    turn.items[2] = { ...turn.items[2], status, completed: ["completed", "failed", "interrupted"].includes(status) };
     h.render();
     const children = h.root.children[0].children;
     const compact = children.find(node => node.dataset.key === "render-tail:compact");
@@ -5042,33 +3966,41 @@ test("Claude 轮末压缩的所有状态始终位于文件卡片和任务清单�
   }
 });
 
-
 test("Claude 只显示最新会话级任务清单，不把第一轮快照重复渲染", async () => {
   const first = {
     id: "plan-first",
     _nativeUserId: "native-plan-first",
     status: "completed",
     plan: [{ step: "旧任务", status: "completed" }],
-    items: [{ id: "input", type: "userMessage" }, { id: "reply", type: "agentMessage", text: "第一轮" }],
+    items: [
+      { id: "input", type: "userMessage" },
+      { id: "reply", type: "agentMessage", text: "第一轮" },
+    ],
   };
   const second = {
     id: "plan-second",
     _nativeUserId: "native-plan-second",
     status: "completed",
     plan: [{ step: "新任务", status: "inProgress" }],
-    items: [{ id: "input", type: "userMessage" }, { id: "reply", type: "agentMessage", text: "第二轮" }],
+    items: [
+      { id: "input", type: "userMessage" },
+      { id: "reply", type: "agentMessage", text: "第二轮" },
+    ],
   };
   const h = await createExecutionFeedbackHarness([first, second]);
   h.render();
-  assert.deepEqual(Array.from(h.root.children, node => node.dataset.planScope || "turn"), ["turn", "turn"]);
+  assert.deepEqual(
+    Array.from(h.root.children, node => node.dataset.planScope || "turn"),
+    ["turn", "turn"],
+  );
   assert.deepEqual(
     h.taskPlans.map(item => [item.turnId, item.plan, item.expansionId]),
-    [[second.id, second.plan, "claude-session"]]
+    [[second.id, second.plan, "claude-session"]],
   );
   assert.equal(
     h.root.children[0].children.some(node => node.dataset.planScope === "claude-session"),
     false,
-    "旧全局任务清单不能继续追加到会话末尾"
+    "旧全局任务清单不能继续追加到会话末尾",
   );
 
   second.plan = [
@@ -5078,14 +4010,17 @@ test("Claude 只显示最新会话级任务清单，不把第一轮快照重复�
   h.render();
   assert.deepEqual(
     h.taskPlans.map(item => [item.turnId, item.plan, item.expansionId]),
-    [[second.id, second.plan, "claude-session"]]
+    [[second.id, second.plan, "claude-session"]],
   );
 
   second.plan = [];
   h.render();
-  assert.deepEqual(h.taskPlans.map(item => item.turnId), [], "当前轮次明确清空后不能继续显示旧快照");
+  assert.deepEqual(
+    h.taskPlans.map(item => item.turnId),
+    [],
+    "当前轮次明确清空后不能继续显示旧快照",
+  );
 });
-
 
 test("Claude 会话级快照只兼容到最新轮次，补齐旧页后各轮次快照分别显示", async () => {
   const turns = Array.from({ length: 12 }, (_, index) => ({
@@ -5100,45 +4035,62 @@ test("Claude 会话级快照只兼容到最新轮次，补齐旧页后各轮次�
   h.render();
   assert.deepEqual(
     h.taskPlans.map(item => [item.turnId, item.plan, item.expansionId]),
-    [["turn-11", h.context.sessionPlan, "claude-session"]]
+    [["turn-11", h.context.sessionPlan, "claude-session"]],
   );
   h.context.turns = new Map(turns.map(turn => [turn.id, turn]));
   h.render();
-  assert.deepEqual(h.taskPlans.map(item => item.turnId), ["turn-11"], "加载旧页后仍只显示最新轮次的会话任务清单");
+  assert.deepEqual(
+    h.taskPlans.map(item => item.turnId),
+    ["turn-11"],
+    "加载旧页后仍只显示最新轮次的会话任务清单",
+  );
   assert.deepEqual(h.taskPlans.find(item => item.turnId === "turn-11").plan, h.context.sessionPlan);
   h.context.sessionPlan = [];
   h.render();
-  assert.deepEqual(h.taskPlans.map(item => item.turnId), [], "最新会话快照明确为空时不能伪造任务清单");
+  assert.deepEqual(
+    h.taskPlans.map(item => item.turnId),
+    [],
+    "最新会话快照明确为空时不能伪造任务清单",
+  );
   h.context.sessionPlan = null;
-  h.context.turns = new Map([["codex-turn", {
-    id: "codex-turn",
-    status: "inProgress",
-    plan: [{ step: "Codex 任务", status: "pending" }],
-    items: [{ id: "input", type: "userMessage" }],
-  }]]);
+  h.context.turns = new Map([
+    [
+      "codex-turn",
+      {
+        id: "codex-turn",
+        status: "inProgress",
+        plan: [{ step: "Codex 任务", status: "pending" }],
+        items: [{ id: "input", type: "userMessage" }],
+      },
+    ],
+  ]);
   h.render();
   assert.deepEqual(
     h.taskPlans.map(item => [item.turnId, item.plan]),
-    [["codex-turn", h.context.turns.get("codex-turn").plan]]
+    [["codex-turn", h.context.turns.get("codex-turn").plan]],
   );
 });
-
 
 test("Antigravity 按轮次独立展示与更新任务清单，不顺延到后续轮次也不复用 Claude 会话级 sessionPlan", async () => {
   const agyId = "antigravity-00000000-0000-4000-8000-000000000001";
   const first = {
-    id: "agy-turn-1", status: "completed",
+    id: "agy-turn-1",
+    status: "completed",
     plan: [{ step: "第一轮步骤", status: "completed" }],
-    items: [{ id: "u1", type: "userMessage" }, { id: "a1", type: "agentMessage", text: "完成第一轮" }],
+    items: [
+      { id: "u1", type: "userMessage" },
+      { id: "a1", type: "agentMessage", text: "完成第一轮" },
+    ],
   };
   const second = {
-    id: "agy-turn-2", status: "completed",
-    items: [{ id: "u2", type: "userMessage" }, { id: "a2", type: "agentMessage", text: "简单问答" }],
+    id: "agy-turn-2",
+    status: "completed",
+    items: [
+      { id: "u2", type: "userMessage" },
+      { id: "a2", type: "agentMessage", text: "简单问答" },
+    ],
   };
-  const third = {
-    id: "agy-turn-3", status: "inProgress",
-    items: [{ id: "u3", type: "userMessage" }],
-  };
+  const third = { id: "agy-turn-3", status: "inProgress", items: [{ id: "u3", type: "userMessage" }] };
   const h = await createExecutionFeedbackHarness([first, second, third]);
   h.context.selectedId = agyId;
   h.context.thread = { id: agyId, backend: "antigravity", status: { type: "active" } };
@@ -5146,7 +4098,7 @@ test("Antigravity 按轮次独立展示与更新任务清单，不顺延到后�
   assert.deepEqual(
     h.taskPlans.map(item => [item.turnId, item.plan, item.expansionId]),
     [[first.id, first.plan, first.id]],
-    "仅第一轮展示自己的任务清单，未更新计划的后续轮次不得继承前序清单"
+    "仅第一轮展示自己的任务清单，未更新计划的后续轮次不得继承前序清单",
   );
 
   // 实时 turn/plan/updated 只更新目标轮次 turn.plan，不得写入全局 sessionPlan
@@ -5168,7 +4120,7 @@ test("Antigravity 按轮次独立展示与更新任务清单，不顺延到后�
       [first.id, first.plan, first.id],
       [third.id, thirdPlan, third.id],
     ],
-    "第三轮新计划与第一轮历史计划各自按轮次独立展示，互不覆盖"
+    "第三轮新计划与第一轮历史计划各自按轮次独立展示，互不覆盖",
   );
 
   // 缓存恢复：仅 Claude 恢复 cached.sessionPlan，Antigravity 忽略旧缓存中的 sessionPlan
@@ -5182,145 +4134,79 @@ test("Antigravity 按轮次独立展示与更新任务清单，不顺延到后�
   let hydratedSessionPlan = null;
   const doc = createMockDocument();
   await withHarnessMocks(
-    {
-      "markdown.js": {
-        clearScrollShrinkBuffer: noop,
-        noteScrollShrinkBaseline: () => null,
-        settleScrollAfterContentChange: noop,
-        stripGoalSentinelForDisplay: t => t,
+    mockModules(
+      [
+        "markdown",
+        "messageActions",
+        "clipboard",
+        "notice",
+        "scrollFollow",
+        "stateBlock",
+        "objectCapabilities",
+        "fork",
+        "selectionState",
+        "editedFiles",
+        "questionReply",
+        "actionCapabilities",
+      ],
+      {
+        dom: createDomModule(doc),
+        icons: createIconsMock(doc),
+        stores: { transcriptCache: { get: () => cachedAgy, takeView: () => null, put: noop, remove: noop } },
+        approvalState: createApprovalStateMock(),
+        promptEditor: createPromptEditorMock(),
+        sendTiming: createSendTimingMock(),
+        liveStore: {
+          cloneTurnShallow: t => (t ? { ...t } : t),
+          cloneTurnsMap: list =>
+            new Map((Array.isArray(list) ? list : [...(list?.values?.() || [])]).map(t => [t.id, t])),
+          currentLiveThreadLimit: () => 10,
+        },
+        streamPacer: createStreamPacerMock(),
+        pendingState: { validQueuedImageSources: () => true, validSkillSelection: () => true },
+        activity: { renderActivity: () => new FakeNode("div", "", "", doc) },
+        itemPresentation: {
+          antigravityToolPresentation: () => ({ label: "", summary: "" }),
+          claudeToolPresentation: () => ({ label: "", summary: "" }),
+          genericToolPresentation: () => ({ label: "", summary: "" }),
+          renderTranscriptEventLine: () => null,
+          transcriptModelName: id => id || "",
+        },
+        mediaState: createMediaStateMock(),
+        media: {
+          messageImage: () => new FakeNode("img", "", "", doc),
+          renderImageViewGroup: () => new FakeNode("div", "", "", doc),
+          renderImageViewItem: () => new FakeNode("div", "", "", doc),
+        },
+        messageEdit: createMessageEditMock(),
+        subagents: {
+          createSubagentIcon: () => new FakeNode("span", "", "", doc),
+          renderSubagentItem: () => new FakeNode("div", "", "", doc),
+          subagentName: () => "",
+        },
+        userContent: { textContent: () => "", userDisplayContent: () => [], userMessageSkillOptions: () => [] },
+        queueState: createQueueStateMock(),
+        capabilities: createCapabilitiesMock({
+          claudeThreadId: id => String(id || "").startsWith("claude-"),
+          isActiveThread: () => false,
+          normalizeRelatedView: () => null,
+          privateInputScope: () => "scope",
+          subagentsEnabled: () => false,
+          threadForkAllowed: () => false,
+          threadForkHistoryAllowed: () => false,
+        }),
+        relatedState: createRelatedStateMock(),
+        related: createRelatedMock(),
+        threadCache: createThreadCacheMock(),
+        compaction: createCompactionMock(),
+        history: { historyPlaceholder: () => new FakeNode("div", "", "", doc) },
       },
-      "features/messages/message-actions.js": { renderMessageActions: noop },
-      "ui/clipboard.js": { copyText: asyncNoop },
-      "ui/dom.js": createDomModule(doc),
-      "ui/icons.js": createIconsMock(doc),
-      "ui/notice.js": { notice: noop },
-      "ui/scroll-follow.js": {
-        attachDelegatedScrollFollow: noop,
-        createAutoFollowScroller: () => ({ update: noop, dispose: noop }),
-        getTrackedScrollState: () => null,
-        initTrackedScroll: noop,
-        isElementLayoutHidden: () => false,
-        isElementLayoutVisible: () => true,
-        isVerticalScrollbarPointerDown: () => false,
-        markTrackedScrollHidden: noop,
-        markTrackedScrollersHiddenIn: noop,
-        nestedVerticalScrollCanConsume: () => false,
-        restoreTrackedScrollPosition: noop,
-        restoreTrackedScrollersIn: noop,
-        setTrackedScrollFollow: noop,
-        setTrackedScrollRestoring: noop,
-        syncTrackedUserScroll: noop,
-        withTrackedScrollUpdate: (_el, fn) => fn?.(),
-      },
-      "ui/state-block.js": { syncExclusiveEmptyStage: noop },
-      "core/object-capabilities.js": { describeMessageObject: () => ({}) },
-      "core/stores.js": {
-        readCache: { get: async () => null, put: asyncNoop, remove: asyncNoop },
-        transcriptCache: { get: () => cachedAgy, takeView: () => null, put: noop, remove: noop },
-      },
-      "features/approval-state.js": createApprovalStateMock(),
-      "features/composer/prompt-editor.js": createPromptEditorMock(),
-      "features/composer/send-timing.js": createSendTimingMock(),
-      "features/conversation/fork.js": { forkAvailable: () => false, forkThread: asyncNoop },
-      "features/conversation/live-store.js": {
-        clearLiveThreadStores: noop,
-        cloneTurnShallow: t => (t ? { ...t } : t),
-        cloneTurnsMap: list => new Map((Array.isArray(list) ? list : [...(list?.values?.() || [])]).map(t => [t.id, t])),
-        currentLiveThreadLimit: () => 10,
-        getLiveThreadStore: () => null,
-        isFingerprintItemCompleted: () => false,
-        isLiveStoreActive: () => false,
-        liveThreadMatchesFingerprint: () => false,
-        liveThreadStoreCount: () => 0,
-        markLiveThreadStale: noop,
-        preserveUnchangedHistoryItems: (_p, items) => items,
-        pruneLiveThreadStores: noop,
-        putLiveThreadStore: noop,
-        removeLiveThreadStore: noop,
-        takeLiveThreadView: () => null,
-        touchLiveThreadStore: noop,
-      },
-      "features/conversation/stream-pacer.js": createStreamPacerMock(),
-      "features/conversation/pending-state.js": {
-        acceptedSendItem: () => null,
-        confirmPendingSend: asyncNoop,
-        pending: null,
-        pendingSendRequest: null,
-        reportMutationError: noop,
-        sendNotDelivered: async () => false,
-        setPending: noop,
-        setPendingSendRequest: noop,
-        validQueuedImageSources: () => true,
-        validSkillSelection: () => true,
-      },
-      "features/conversation/selection-state.js": {
-        relatedReturnTranscript: null,
-        setRelatedReturnTranscript: noop,
-        welcomeNode: null,
-      },
-      "features/messages/activity.js": { renderActivity: () => new FakeNode("div", "", "", doc) },
-      "features/messages/edited-files.js": { renderEditedFiles: () => null },
-      "features/messages/item-presentation.js": {
-        antigravityToolPresentation: () => ({ label: "", summary: "" }),
-        claudeToolPresentation: () => ({ label: "", summary: "" }),
-        genericToolPresentation: () => ({ label: "", summary: "" }),
-        reasoningPreviewText: () => "",
-        reconcileChildren: noop,
-        renderTranscriptEvent: () => null,
-        renderTranscriptEventLine: () => null,
-        transcriptModelName: id => id || "",
-      },
-      "features/messages/media-state.js": createMediaStateMock(),
-      "features/messages/media.js": {
-        installMarkdownRefresh: noop,
-        messageImage: () => new FakeNode("img", "", "", doc),
-        renderImageViewGroup: () => new FakeNode("div", "", "", doc),
-        renderImageViewItem: () => new FakeNode("div", "", "", doc),
-        resolvePendingFileReferencesInRoot: noop,
-        setMarkdown: noop,
-      },
-      "features/messages/message-edit.js": createMessageEditMock(),
-      "features/messages/question-reply.js": { claudeQuestionReplies: () => null },
-      "features/messages/subagents.js": {
-        createSubagentIcon: () => new FakeNode("span", "", "", doc),
-        isSubagentItem: () => false,
-        renderSubagentItem: () => new FakeNode("div", "", "", doc),
-        subagentName: () => "",
-        subagentTool: () => null,
-      },
-      "features/messages/user-content.js": {
-        loadMessageSkillChoices: noop,
-        markVisibleThreadRead: asyncNoop,
-        messageCopyText: () => "",
-        messageEditText: () => "",
-        readMarkRequests: new Map(),
-        textContent: () => "",
-        userDisplayContent: () => [],
-        userMessageHasSkills: () => false,
-        userMessageSkillOptions: () => [],
-      },
-      "features/queue/state.js": createQueueStateMock(),
-      "features/session/action-capabilities.js": { threadSentMessageEditAllowed: () => false },
-      "features/session/capabilities.js": createCapabilitiesMock({
-        claudeThreadId: id => String(id || "").startsWith("claude-"),
-        isActiveThread: () => false,
-        normalizeRelatedView: () => null,
-        privateInputScope: () => "scope",
-        subagentsEnabled: () => false,
-        threadForkAllowed: () => false,
-        threadForkHistoryAllowed: () => false,
-      }),
-      "features/session/related-state.js": createRelatedStateMock(),
-      "features/session/related.js": createRelatedMock(),
-      "features/session/thread-cache.js": createThreadCacheMock(),
-      "features/conversation/compaction.js": createCompactionMock(),
-      "features/conversation/history.js": { historyPlaceholder: () => new FakeNode("div", "", "", doc) },
-    },
+    ),
     async loader => {
-      const [coreStateMod, paneRegMod, historyViewMod] = await Promise.all([
-        loader.importModule("core/state.js"),
-        loader.importModule("core/pane-registry.js"),
-        loader.importModule("features/conversation/history-view.js"),
+      const [coreStateMod, paneRegMod, historyViewMod] = await loadModules(loader, [
+        "coreState",
+        "paneRegistry",
+        "historyView",
       ]);
       coreStateMod.setSession({ device: { id: "device" } });
       const fakeMainPane = {
@@ -5346,36 +4232,24 @@ test("Antigravity 按轮次独立展示与更新任务清单，不顺延到后�
       historyViewMod.restoreTranscript(agyId);
       assert.equal(hydratedSessionPlan, null, "Antigravity 恢复缓存时不得复活旧版会话级 sessionPlan");
       historyViewMod.restoreTranscript("claude-00000000-0000-4000-8000-000000000001");
-      assert.deepEqual(Array.from(hydratedSessionPlan), cachedAgy.sessionPlan, "Claude 恢复缓存时继续保留会话级 sessionPlan");
+      assert.deepEqual(
+        Array.from(hydratedSessionPlan),
+        cachedAgy.sessionPlan,
+        "Claude 恢复缓存时继续保留会话级 sessionPlan",
+      );
     },
-    { globals: createWindowGlobals(doc) }
+    { globals: createWindowGlobals(doc) },
   );
 });
-
 
 test("任务列表所有实例默认收起，用户展开/收起状态按轮次或会话保留，PC 端按内容宽度展示滚动条", async () => {
   const doc = createMockDocument();
   await withHarnessMocks(
-    {
-      "ui/dom.js": createDomModule(doc),
-      "ui/icons.js": { icon: () => new FakeNode("svg", "", "", doc) },
-      "ui/scroll-follow.js": {
-        initTrackedScroll: noop,
-        isElementLayoutVisible: () => true,
-        markTrackedScrollHidden: noop,
-        restoreTrackedScrollPosition: noop,
-        setTrackedScrollFollow: noop,
-        setTrackedScrollRestoring: noop,
-      },
-      "core/pane-registry.js": {
-        getMainConversationPane: () => null,
-        readMainSessionState: () => ({ selectedId: "thread" }),
-      },
-      "features/session/capabilities.js": {
-        isActiveThread: () => false,
-        privateInputScope: () => "scope",
-      },
-    },
+    mockModules(["scrollFollow", "capabilities"], {
+      dom: createDomModule(doc),
+      icons: { icon: () => new FakeNode("svg", "", "", doc) },
+      paneRegistry: { readMainSessionState: () => ({ selectedId: "thread" }) },
+    }),
     async loader => {
       const historyStateMod = await loader.importModule("features/conversation/history-state.js");
       const plan = [{ step: "任务", status: "inProgress" }];
@@ -5385,7 +4259,11 @@ test("任务列表所有实例默认收起，用户展开/收起状态按轮次�
       // 用户手动展开后，新轮次更新保留展开状态并定位到底部
       first.open = true;
       first.listeners.toggle();
-      const updated = historyStateMod.renderTurnPlan([...plan, { step: "收尾", status: "pending" }], "turn-b", "claude-session");
+      const updated = historyStateMod.renderTurnPlan(
+        [...plan, { step: "收尾", status: "pending" }],
+        "turn-b",
+        "claude-session",
+      );
       assert.equal(updated.open, true, "Claude 会话级清单在新轮次继续沿用用户展开状态");
       assert.equal(updated, first, "更新任务复用原清单容器");
       assert.equal(updated.children[1].children.length, 2, "更新只替换条目，不重复追加旧任务");
@@ -5393,9 +4271,10 @@ test("任务列表所有实例默认收起，用户展开/收起状态按轮次�
       updated.open = false;
       updated.listeners.toggle();
       assert.equal(
-        historyStateMod.renderTurnPlan([...plan, { step: "收尾", status: "completed" }], "turn-c", "claude-session").open,
+        historyStateMod.renderTurnPlan([...plan, { step: "收尾", status: "completed" }], "turn-c", "claude-session")
+          .open,
         false,
-        "用户重新收起后不再自动展开"
+        "用户重新收起后不再自动展开",
       );
       // Codex/AGY 新轮次默认保持收起，展开只影响对应轮次
       const turnB = historyStateMod.renderTurnPlan(plan, "turn-b", "turn-b");
@@ -5405,16 +4284,36 @@ test("任务列表所有实例默认收起，用户展开/收起状态按轮次�
       assert.equal(historyStateMod.renderTurnPlan(plan, "turn-b", "turn-b").open, true, "已展开轮次保持展开");
       assert.equal(historyStateMod.renderTurnPlan(plan, "turn-c", "turn-c").open, false, "其他轮次仍默认收起");
     },
-    { globals: createWindowGlobals(doc) }
+    { globals: createWindowGlobals(doc) },
   );
 
   // CSS 契约：按自身内容宽度占位（fit-content + max-width:100%），PC 端展开态最小 350px 且右侧增加 50px 空白并显示细滚动条
   const sheet = loadHarnessCss();
-  assert.equal(sheet.hasDeclaration(".turn-plan-block", "width", "fit-content", { media: null }), true, "任务列表块按内容宽度占位");
-  assert.equal(sheet.hasDeclaration(".turn-plan-block", "max-width", "100%", { media: null }), true, "任务列表块按内容宽度占位");
-  assert.equal(sheet.hasDeclaration(".turn-plan-block > summary", "width", "fit-content", { media: null }), true, "任务列表标题行按内容宽度占位");
-  assert.equal(sheet.hasDeclaration(".turn-plan-block > summary", "max-width", "100%", { media: null }), true, "任务列表标题行按内容宽度占位");
-  assert.equal(sheet.hasDeclaration(".turn-plan-block > .turn-plan", "width", "fit-content", { media: null }), true, "任务列表明细按内容宽度占位并保留 120px 内部滚动");
+  assert.equal(
+    sheet.hasDeclaration(".turn-plan-block", "width", "fit-content", { media: null }),
+    true,
+    "任务列表块按内容宽度占位",
+  );
+  assert.equal(
+    sheet.hasDeclaration(".turn-plan-block", "max-width", "100%", { media: null }),
+    true,
+    "任务列表块按内容宽度占位",
+  );
+  assert.equal(
+    sheet.hasDeclaration(".turn-plan-block > summary", "width", "fit-content", { media: null }),
+    true,
+    "任务列表标题行按内容宽度占位",
+  );
+  assert.equal(
+    sheet.hasDeclaration(".turn-plan-block > summary", "max-width", "100%", { media: null }),
+    true,
+    "任务列表标题行按内容宽度占位",
+  );
+  assert.equal(
+    sheet.hasDeclaration(".turn-plan-block > .turn-plan", "width", "fit-content", { media: null }),
+    true,
+    "任务列表明细按内容宽度占位并保留 120px 内部滚动",
+  );
   assert.equal(sheet.hasDeclaration(".turn-plan-block > .turn-plan", "max-width", "100%", { media: null }), true);
   assert.equal(sheet.hasDeclaration(".turn-plan-block > .turn-plan", "max-height", "120px", { media: null }), true);
   assert.equal(sheet.hasDeclaration(".turn-plan-block > .turn-plan", "overflow-y", "auto", { media: null }), true);
@@ -5423,7 +4322,7 @@ test("任务列表所有实例默认收起，用户展开/收起状态按轮次�
   assert.equal(
     sheet.hasDeclaration(".turn-plan-block[open]", "min-width", /^min\(350px,\s*100%\)$/, finePointer),
     true,
-    "PC 端展开态最小宽 350px（不超会话区 100%），明细右侧预留 50px 空白并显示细滚动条与稳定滚动槽"
+    "PC 端展开态最小宽 350px（不超会话区 100%），明细右侧预留 50px 空白并显示细滚动条与稳定滚动槽",
   );
   assert.equal(sheet.hasDeclaration(".turn-plan-block > .turn-plan", "min-width", "100%", finePointer), true);
   assert.equal(sheet.hasDeclaration(".turn-plan-block > .turn-plan", "padding-inline-end", "50px", finePointer), true);
@@ -5432,15 +4331,16 @@ test("任务列表所有实例默认收起，用户展开/收起状态按轮次�
   assert.equal(
     sheet.hasAnyDeclaration(".turn-plan-block > .turn-plan::-webkit-scrollbar", "display", "none", { media: null }),
     false,
-    "不能在全局隐藏 webkit 滚动条导致 PC 端无滚动条"
+    "不能在全局隐藏 webkit 滚动条导致 PC 端无滚动条",
   );
   assert.equal(
-    sheet.hasDeclaration(".turn-plan-block > .turn-plan::-webkit-scrollbar", "display", "none", { media: "(hover: none), (pointer: coarse)" }),
+    sheet.hasDeclaration(".turn-plan-block > .turn-plan::-webkit-scrollbar", "display", "none", {
+      media: "(hover: none), (pointer: coarse)",
+    }),
     true,
-    "移动端/触屏保持隐藏滚动条"
+    "移动端/触屏保持隐藏滚动条",
   );
 });
-
 
 test("Codex 任务计划实时更新与重进历史共用快照，较旧版本和迟到读取不撤回新状态", async () => {
   const h = await createSingleSourcePaneHarness({
@@ -5448,16 +4348,21 @@ test("Codex 任务计划实时更新与重进历史共用快照，较旧版本�
     thread: { id: "main", status: { type: "active" } },
   });
   const initial = {
-    id: "turn", status: "inProgress", items: [], remotePlanEpoch: "engine",
-    remotePlanRevision: 2, plan: [{ step: "任务", status: "pending" }],
+    id: "turn",
+    status: "inProgress",
+    items: [],
+    remotePlanEpoch: "engine",
+    remotePlanRevision: 2,
+    plan: [{ step: "任务", status: "pending" }],
   };
   let turn = h.mergeHistoryTurn(initial, 0);
   assert.equal(turn.plan[0].status, "pending", "新页面仅凭历史快照即可恢复任务");
   h.state.turns.set(turn.id, turn);
-  const receivePlan = (revision, plan) => h.receive({
-    method: "turn/plan/updated",
-    params: { threadId: "main", turnId: "turn", remotePlanEpoch: "engine", remotePlanRevision: revision, plan },
-  });
+  const receivePlan = (revision, plan) =>
+    h.receive({
+      method: "turn/plan/updated",
+      params: { threadId: "main", turnId: "turn", remotePlanEpoch: "engine", remotePlanRevision: revision, plan },
+    });
   receivePlan(4, [{ step: "任务", status: "inProgress" }]);
   turn = h.mergeHistoryTurn(initial, h.state.messageVersion);
   assert.equal(turn.plan[0].status, "inProgress", "服务版本较旧，即使请求较晚也不能倒退");
@@ -5480,50 +4385,53 @@ test("Codex 任务计划实时更新与重进历史共用快照，较旧版本�
   assert.equal(turn.plan, undefined, "升级前没有代次标识的缓存也不能冒充新引擎的计划");
 });
 
-
-test("Claude 提问回答保留未回答题目并按受鉴权地址显示截图，拒答回退工具卡片", async () => {
+async function withQuestionReplies(item, check) {
   const doc = createMockDocument();
   await withHarnessMocks(
-    {
-      "ui/dom.js": createDomModule(doc),
-      "features/messages/media.js": { messageImage: () => elementMock(), renderMessageImage: () => elementMock() },
-      "features/messages/user-content.js": { messageImageAsset: () => null },
-    },
+    mockModules(["userContent"], {
+      dom: createDomModule(doc),
+      media: { messageImage: () => elementMock(), renderMessageImage: () => elementMock() },
+    }),
     async loader => {
       const mod = await loader.importModule("features/messages/question-reply.js");
-      const item = {
-        type: "dynamicToolCall", source: "claude", tool: "AskUserQuestion", status: "completed",
-        arguments: {
-          questions: [
-            { question: "选择方案？", header: "方案" },
-            { question: "提交吗？", header: "提交" },
-          ],
-        },
-        questionAnswers: [
-          { question: "选择方案？", answer: "方案一", images: [{ url: "inline:answer-image" }] },
-          { question: "提交吗？", answer: null, images: [] },
-        ],
-        remoteImages: [{ source: "inline:answer-image", url: "/api/images/answer-image-12345678901234567890" }],
-      };
       const replies = mod.claudeQuestionReplies(item);
       assert.equal(replies.length, 2);
-      assert.equal(replies[0].answer, "方案一");
-      assert.equal(replies[0].images[0].source, "inline:answer-image");
-      assert.equal(replies[0].images[0].asset.url, "/api/images/answer-image-12345678901234567890");
-      assert.equal(replies[1].answer, null);
-      assert.equal(
-        mod.claudeQuestionReplies({
-          ...item,
-          questionAnswers: [{ question: "选择方案？", answer: null, images: [] }],
-        }),
-        null,
-        "拒答或没有结构化答案时保留原生工具卡片"
-      );
+      check(replies, mod);
     },
-    { globals: createWindowGlobals(doc) }
+    { globals: createWindowGlobals(doc) },
   );
-});
+}
 
+test("Claude 提问回答保留未回答题目并按受鉴权地址显示截图，拒答回退工具卡片", async () => {
+  const item = {
+    type: "dynamicToolCall",
+    source: "claude",
+    tool: "AskUserQuestion",
+    status: "completed",
+    arguments: {
+      questions: [
+        { question: "选择方案？", header: "方案" },
+        { question: "提交吗？", header: "提交" },
+      ],
+    },
+    questionAnswers: [
+      { question: "选择方案？", answer: "方案一", images: [{ url: "inline:answer-image" }] },
+      { question: "提交吗？", answer: null, images: [] },
+    ],
+    remoteImages: [{ source: "inline:answer-image", url: "/api/images/answer-image-12345678901234567890" }],
+  };
+  await withQuestionReplies(item, (replies, mod) => {
+    assert.equal(replies[0].answer, "方案一");
+    assert.equal(replies[0].images[0].source, "inline:answer-image");
+    assert.equal(replies[0].images[0].asset.url, "/api/images/answer-image-12345678901234567890");
+    assert.equal(replies[1].answer, null);
+    assert.equal(
+      mod.claudeQuestionReplies({ ...item, questionAnswers: [{ question: "选择方案？", answer: null, images: [] }] }),
+      null,
+      "拒答或没有结构化答案时保留原生工具卡片",
+    );
+  });
+});
 
 test("Claude 回复前的手动和自动压缩在所有状态下均保留原位置", async () => {
   const turn = {
@@ -5560,7 +4468,7 @@ test("Claude 回复前的手动和自动压缩在所有状态下均保留原位�
       h.render();
       assert.deepEqual(
         Array.from(h.root.children[0].children, node => node.dataset.key || "activity"),
-        ["during:input", "activity", "during:compact", "during:reply"]
+        ["during:input", "activity", "during:compact", "during:reply"],
       );
     }
   }
@@ -5569,10 +4477,9 @@ test("Claude 回复前的手动和自动压缩在所有状态下均保留原位�
   assert.deepEqual(
     Array.from(h.root.children[0].children, node => node.dataset.key || "activity"),
     ["during:input", "activity", "during:compact", "during:reply"],
-    "同一轮继续输出不能把先前压缩拖到新回复后"
+    "同一轮继续输出不能把先前压缩拖到新回复后",
   );
 });
-
 
 test("Claude 回复后的压缩保持末尾位置，尾随工具完成记录仍按原逻辑归入活动", async () => {
   const turn = {
@@ -5585,12 +4492,20 @@ test("Claude 回复后的压缩保持末尾位置，尾随工具完成记录仍�
       { id: "reply", type: "agentMessage", text: "已完成的最终回复", phase: "final_answer" },
       { id: "tool-after", type: "dynamicToolCall", status: "completed" },
       {
-        id: "compact-first", type: "contextCompaction", source: "manual",
-        status: "completed", completed: true, remoteCompactionLifecycle: true,
+        id: "compact-first",
+        type: "contextCompaction",
+        source: "manual",
+        status: "completed",
+        completed: true,
+        remoteCompactionLifecycle: true,
       },
       {
-        id: "compact-second", type: "contextCompaction", source: "manual",
-        status: "completed", completed: true, remoteCompactionLifecycle: true,
+        id: "compact-second",
+        type: "contextCompaction",
+        source: "manual",
+        status: "completed",
+        completed: true,
+        remoteCompactionLifecycle: true,
       },
     ],
   };
@@ -5600,10 +4515,9 @@ test("Claude 回复后的压缩保持末尾位置，尾随工具完成记录仍�
   assert.deepEqual(h.activities[0].work, ["tool-before", "tool-after"]);
   assert.deepEqual(
     Array.from(h.root.children[0].children, node => node.dataset.key || "activity"),
-    ["trailing:input", "activity", "trailing:reply", "trailing:compact-first", "trailing:compact-second"]
+    ["trailing:input", "activity", "trailing:reply", "trailing:compact-first", "trailing:compact-second"],
   );
 });
-
 
 test("Claude 实时问答等待不继续显示工具运行计时", async () => {
   const turn = {
@@ -5620,10 +4534,9 @@ test("Claude 实时问答等待不继续显示工具运行计时", async () => {
   h.context.thread.status = { type: "waiting", activeFlags: ["waitingOnUserInput"] };
   assert.ok(
     h.render().every(activity => !activity.running && !activity.ticking),
-    "原生等待回答时不能把已经完成的工具继续计时"
+    "原生等待回答时不能把已经完成的工具继续计时",
   );
 });
-
 
 test("Claude 实时多问复用问答输入，完整发送选项及自由回答，缺答时保留草稿", async () => {
   const h = await createQuestionApprovalHarness({
@@ -5639,11 +4552,7 @@ test("Claude 实时多问复用问答输入，完整发送选项及自由回答�
           { label: "pre-production", description: "预发环境" },
         ],
       },
-      {
-        id: "master",
-        question: "主分支怎么处理？",
-        options: [{ label: "master" }, { label: "跳过" }],
-      },
+      { id: "master", question: "主分支怎么处理？", options: [{ label: "master" }, { label: "跳过" }] },
     ],
   });
   const { fields, actions } = h.render();
@@ -5665,34 +4574,23 @@ test("Claude 实时多问复用问答输入，完整发送选项及自由回答�
   assert.equal(h.answers[0].action, "answer");
   assert.deepEqual(JSON.parse(JSON.stringify(h.answers[0].value)), {
     response: {
-      answers: {
-        branch: { answers: ["pre-production"] },
-        master: { answers: ["保留 master，自定义回答"] },
-      },
+      answers: { branch: { answers: ["pre-production"] }, master: { answers: ["保留 master，自定义回答"] } },
     },
   });
   assert.equal(h.draft.get("branch"), "pre-production");
   assert.equal(h.draft.get("master"), "保留 master，自定义回答");
 });
 
-
 test("Claude 补齐多选显示不清除问答草稿，新问题和已提交状态仍有独立身份", async () => {
   const doc = createMockDocument();
   await withHarnessMocks(
-    {
-      "ui/button.js": { createButton: () => new FakeNode("button", "", "", doc) },
-      "ui/dom.js": createDomModule(doc),
-      "ui/icons.js": { icon: () => new FakeNode("svg", "", "", doc) },
-      "ui/notice.js": { notice: noop },
-      "core/pane-registry.js": { getMainPaneRef: () => null },
-      "features/composer/send-state.js": { pendingFeedbackReady: () => false },
-      "features/session/capabilities.js": { backendConnected: () => true },
-    },
+    mockModules(["notice", "paneRegistry", "sendState", "capabilities"], {
+      button: { createButton: () => new FakeNode("button", "", "", doc) },
+      dom: createDomModule(doc),
+      icons: { icon: () => new FakeNode("svg", "", "", doc) },
+    }),
     async loader => {
-      const [coreStateMod, approvalStateMod] = await Promise.all([
-        loader.importModule("core/state.js"),
-        loader.importModule("features/approval-state.js"),
-      ]);
+      const [coreStateMod, approvalStateMod] = await loadModules(loader, ["coreState", "approvalState"]);
       coreStateMod.setSession({ device: { id: "device" } });
       approvalStateMod.blockingRequestStates.set("thread", { sourceVersion: 1 });
       const request = {
@@ -5714,38 +4612,47 @@ test("Claude 补齐多选显示不清除问答草稿，新问题和已提交状�
       assert.equal(
         approvalStateMod.blockingApprovalDraft("thread", request).get("q"),
         "A",
-        "Claude 问答进入 submitted 锁定态时必须原位保留用户已选草稿，不得清空成空白表单"
+        "Claude 问答进入 submitted 锁定态时必须原位保留用户已选草稿，不得清空成空白表单",
       );
       request.params.nativeQuestion.state = "waiting";
       request.id = request.params.nativeQuestion.id = "native-question-two";
       assert.notEqual(approvalStateMod.blockingApprovalIdentity("thread", request), identity);
-      assert.equal(approvalStateMod.blockingApprovalDraft("thread", request).get("q"), undefined, "新问答不得串用旧草稿");
+      assert.equal(
+        approvalStateMod.blockingApprovalDraft("thread", request).get("q"),
+        undefined,
+        "新问答不得串用旧草稿",
+      );
     },
-    { globals: createWindowGlobals(doc) }
+    { globals: createWindowGlobals(doc) },
   );
 });
-
 
 test("Antigravity 原生选项提问只显示选项并明示边界，提供取消按钮并提交 optionId", async () => {
   const h = await createQuestionApprovalHarness({
     threadId: "antigravity-question",
     isClaude: false,
-    questions: [{
-      id: "interaction_1",
-      question: "选择分支？",
-      optionsOnly: true,
-      options: [
-        { value: "branch_main", label: "主分支" },
-        { value: "branch_dev", label: "开发分支" },
-      ],
-    }],
+    questions: [
+      {
+        id: "interaction_1",
+        question: "选择分支？",
+        optionsOnly: true,
+        options: [
+          { value: "branch_main", label: "主分支" },
+          { value: "branch_dev", label: "开发分支" },
+        ],
+      },
+    ],
   });
   const { fields, actions } = h.render();
   const field = fields[0];
   const choices = field.children[1];
   const hint = field.children[2];
   const [cancel, submit] = actions.children;
-  assert.equal(field.children.some(child => child.tag === "input" || child.tag === "textarea"), false, "ACP 不接受自由文本，不显示输入框");
+  assert.equal(
+    field.children.some(child => child.tag === "input" || child.tag === "textarea"),
+    false,
+    "ACP 不接受自由文本，不显示输入框",
+  );
   assert.match(hint.textContent, /仅支持选择 Antigravity 提供的选项/);
   assert.equal(cancel.textContent, "取消");
   assert.equal(submit.textContent, "提交回答");
@@ -5762,17 +4669,29 @@ test("Antigravity 原生选项提问只显示选项并明示边界，提供取�
     value: { response: { answers: { interaction_1: { answers: ["branch_dev"] } } } },
   });
   cancel.action();
-  assert.deepEqual(JSON.parse(JSON.stringify(h.answers[1])), {
-    action: "answer",
-    value: { response: { skip: true } },
-  });
+  assert.deepEqual(JSON.parse(JSON.stringify(h.answers[1])), { action: "answer", value: { response: { skip: true } } });
 });
-
 
 test("AGY 表单按原始字段分题发送单选、多选和自由回答，统一右对齐按钮顺序并保留草稿", async () => {
   const h = await createElicitationFormHarness([
-    { id: "field-a", question: "分支", kind: "singleSelect", options: [{ value: "a", label: "主分支" }, { value: "b", label: "开发分支" }] },
-    { id: "field-b", question: "验证", kind: "multiSelect", options: [{ value: "1", label: "编译,检查" }, { value: "2", label: "测试" }] },
+    {
+      id: "field-a",
+      question: "分支",
+      kind: "singleSelect",
+      options: [
+        { value: "a", label: "主分支" },
+        { value: "b", label: "开发分支" },
+      ],
+    },
+    {
+      id: "field-b",
+      question: "验证",
+      kind: "multiSelect",
+      options: [
+        { value: "1", label: "编译,检查" },
+        { value: "2", label: "测试" },
+      ],
+    },
     { id: "custom", question: "其他说明", kind: "string" },
     { id: "optional", question: "可留空", kind: "string" },
   ]);
@@ -5780,7 +4699,7 @@ test("AGY 表单按原始字段分题发送单选、多选和自由回答，统�
   assert.deepEqual(
     actions.children.map(node => node.textContent),
     ["取消问答", "拒绝回答", "提交回答"],
-    "底部操作区应按次操作在左、唯一主按钮在最右统一排序"
+    "底部操作区应按次操作在左、唯一主按钮在最右统一排序",
   );
   assert.equal(h.draft.size, 0, "没有原生默认值时不得自动选择第一项");
   card.children[0].children[1].children[1].action();
@@ -5807,7 +4726,6 @@ test("AGY 表单按原始字段分题发送单选、多选和自由回答，统�
     { action: "answer", value: { response: { action: "cancel" } } },
   ]);
 });
-
 
 test("AGY 表单将紧邻的 qN_other 融合进对应题下方，单选互斥、多选共存且按原生键分别提交", async () => {
   const h = await createElicitationFormHarness([
@@ -5854,7 +4772,6 @@ test("AGY 表单将紧邻的 qN_other 融合进对应题下方，单选互斥、
   });
 });
 
-
 test("AGY 必填单选与 qN_other 保持共存不致校验死锁，且选项展示先去重再拆分说明并保留完整 aria-label", async () => {
   const h = await createElicitationFormHarness([
     {
@@ -5863,7 +4780,11 @@ test("AGY 必填单选与 qN_other 保持共存不致校验死锁，且选项展
       kind: "singleSelect",
       required: true,
       options: [
-        { value: "1", label: "(Recommended) 独立客户端 — 快速编译", description: "(Recommended) 独立客户端 — 快速编译" },
+        {
+          value: "1",
+          label: "(Recommended) 独立客户端 — 快速编译",
+          description: "(Recommended) 独立客户端 — 快速编译",
+        },
         { value: "2", label: "安装包 (Recommended)" },
       ],
     },
@@ -5884,17 +4805,18 @@ test("AGY 必填单选与 qN_other 保持共存不致校验死锁，且选项展
   assert.deepEqual(JSON.parse(JSON.stringify(h.answers[0].value.response.content)), { q1: "1", q1_other: "附加签名" });
 });
 
-
 test("Claude 多选含逗号选项重绘不串态、不污染自由输入框，空白问答与头信息正确归一化", async () => {
   const h = await createQuestionApprovalHarness({
     threadId: "claude-comma",
     isClaude: true,
-    questions: [{
-      id: "stack",
-      question: "技术栈？",
-      multiSelect: true,
-      options: [{ label: "React, Vue", description: "双框架" }, { label: "Rust" }],
-    }],
+    questions: [
+      {
+        id: "stack",
+        question: "技术栈？",
+        multiSelect: true,
+        options: [{ label: "React, Vue", description: "双框架" }, { label: "Rust" }],
+      },
+    ],
   });
   let view = h.render();
   const choices = view.fields[0].children[1];
@@ -5923,45 +4845,59 @@ test("Claude 多选含逗号选项重绘不串态、不污染自由输入框，�
     assert.ok(matching.length > 0, `缺少降级规则：${selectorFragment}`);
     assert.ok(
       matching.every(rule => !rule.selectors.some(sel => sel.includes(":has("))),
-      `旧 WebView 降级规则不得与 :has() 混在同一顶层选择器：${matching.map(rule => rule.selectorText).join(" | ")}`
+      `旧 WebView 降级规则不得与 :has() 混在同一顶层选择器：${matching.map(rule => rule.selectorText).join(" | ")}`,
     );
   }
 
   // 校验 question-reply.js 对空白回答归一化为 null 及 header 两端去空白匹配。
   const qDoc = createMockDocument();
   await withHarnessMocks(
-    {
-      "ui/dom.js": createDomModule(qDoc),
-      "features/messages/media.js": { messageImage: () => elementMock(), renderMessageImage: () => elementMock() },
-      "features/messages/user-content.js": { messageImageAsset: () => null },
-    },
+    mockModules(["userContent"], {
+      dom: createDomModule(qDoc),
+      media: { messageImage: () => elementMock(), renderMessageImage: () => elementMock() },
+    }),
     async loader => {
       const qMod = await loader.importModule("features/messages/question-reply.js");
       const blankOnly = qMod.claudeQuestionReplies({
-        type: "dynamicToolCall", source: "antigravity", tool: "ask_question", status: "completed",
+        type: "dynamicToolCall",
+        source: "antigravity",
+        tool: "ask_question",
+        status: "completed",
         arguments: { questions: [{ header: " 构建 ", question: "  范围？ " }] },
         questionAnswers: [{ question: "范围？", answer: "   " }],
       });
       assert.equal(blankOnly, null, "仅含空白回答时应归为未作答并回退工具卡片");
       const trimmedHeader = qMod.claudeQuestionReplies({
-        type: "dynamicToolCall", source: "antigravity", tool: "ask_question", status: "completed",
+        type: "dynamicToolCall",
+        source: "antigravity",
+        tool: "ask_question",
+        status: "completed",
         arguments: { questions: [{ header: " 构建 ", question: "  范围？ " }] },
-        questionAnswers: [{ question: " 范围？ ", answer: "0" }, { question: "补充？", answer: "  " }],
+        questionAnswers: [
+          { question: " 范围？ ", answer: "0" },
+          { question: "补充？", answer: "  " },
+        ],
       });
       assert.equal(trimmedHeader[0].header, "构建");
       assert.equal(trimmedHeader[0].answer, "0");
       assert.equal(trimmedHeader[1].answer, null);
     },
-    { globals: createWindowGlobals(qDoc) }
+    { globals: createWindowGlobals(qDoc) },
   );
 });
-
 
 test("AGY 表单保留 false 和零默认值，校验必填和数字范围，省略空的可选答案", async () => {
   const h = await createElicitationFormHarness([
     {
-      id: "enabled", question: "启用", kind: "boolean", required: true, default: false,
-      options: [{ value: "true", label: "是" }, { value: "false", label: "否" }],
+      id: "enabled",
+      question: "启用",
+      kind: "boolean",
+      required: true,
+      default: false,
+      options: [
+        { value: "true", label: "是" },
+        { value: "false", label: "否" },
+      ],
     },
     { id: "count", question: "数量", kind: "integer", minimum: 0, maximum: 3, required: true, default: 0 },
     { id: "text", question: "描述", kind: "string", required: true, minLength: 2, maxLength: 4 },
@@ -5986,18 +4922,29 @@ test("AGY 表单保留 false 和零默认值，校验必填和数字范围，省
   count.value = "0";
   count.oninput();
   submit.action();
-  assert.deepEqual(JSON.parse(JSON.stringify(h.answers[0].value.response.content)), { enabled: false, count: 0, text: "中文" });
+  assert.deepEqual(JSON.parse(JSON.stringify(h.answers[0].value.response.content)), {
+    enabled: false,
+    count: 0,
+    text: "中文",
+  });
   card.children[0].children[1].children[1].action();
   h.render().submit.action();
   assert.equal(h.answers.length, 1, "取消显式默认值后不能通过重绘自动恢复选择");
 });
 
-
 test("AGY 表单拒绝重复和未知多选值，保留原生特殊字段名", async () => {
   const h = await createElicitationFormHarness([
     {
-      id: "many", question: "多选", kind: "multiSelect", required: true, minItems: 1, maxItems: 2,
-      options: [{ value: "1", label: "一" }, { value: "2", label: "二" }],
+      id: "many",
+      question: "多选",
+      kind: "multiSelect",
+      required: true,
+      minItems: 1,
+      maxItems: 2,
+      options: [
+        { value: "1", label: "一" },
+        { value: "2", label: "二" },
+      ],
     },
     { id: "__proto__", question: "原生字段", kind: "string" },
   ]);
@@ -6016,10 +4963,15 @@ test("AGY 表单拒绝重复和未知多选值，保留原生特殊字段名", a
   assert.equal(content.__proto__, "原样回答");
 });
 
-
 test("AGY 表单按 schema 接受空字符串选项和无最小长度的显式必填文本", async () => {
   const h = await createElicitationFormHarness([
-    { id: "choice", question: "空值选项", kind: "singleSelect", required: true, options: [{ value: "", label: "不设置" }] },
+    {
+      id: "choice",
+      question: "空值选项",
+      kind: "singleSelect",
+      required: true,
+      options: [{ value: "", label: "不设置" }],
+    },
     { id: "text", question: "允许空文本", kind: "string", required: true, default: "" },
   ]);
   const { card, submit } = h.render();
@@ -6030,44 +4982,32 @@ test("AGY 表单按 schema 接受空字符串选项和无最小长度的显式�
   assert.deepEqual(JSON.parse(JSON.stringify(h.answers[0].value.response.content)), { choice: "", text: "" });
 });
 
-
 test("Antigravity 问答回答复用独立用户气泡展示，全部跳过或未完成时回退工具卡片", async () => {
-  const doc = createMockDocument();
-  await withHarnessMocks(
-    {
-      "ui/dom.js": createDomModule(doc),
-      "features/messages/media.js": { messageImage: () => elementMock(), renderMessageImage: () => elementMock() },
-      "features/messages/user-content.js": { messageImageAsset: () => null },
+  const item = {
+    type: "dynamicToolCall",
+    source: "antigravity",
+    tool: "ask_question",
+    status: "completed",
+    arguments: {
+      questions: JSON.stringify([{ question: "选择构建范围？", header: "构建" }, { question: "补充备注？" }]),
     },
-    async loader => {
-      const mod = await loader.importModule("features/messages/question-reply.js");
-      const item = {
-        type: "dynamicToolCall", source: "antigravity", tool: "ask_question", status: "completed",
-        arguments: { questions: JSON.stringify([{ question: "选择构建范围？", header: "构建" }, { question: "补充备注？" }]) },
-        questionAnswers: [
-          { question: "选择构建范围？", answer: "仅编译独立客户端 EXE" },
-          { question: "补充备注？", answer: null },
-        ],
-      };
-      const replies = mod.claudeQuestionReplies(item);
-      assert.equal(replies.length, 2);
-      assert.equal(replies[0].header, "构建");
-      assert.equal(replies[0].answer, "仅编译独立客户端 EXE");
-      assert.equal(replies[1].answer, null);
-      assert.equal(
-        mod.claudeQuestionReplies({
-          ...item,
-          questionAnswers: [{ question: "选择构建范围？", answer: null }],
-        }),
-        null,
-        "全部跳过或未作答时不生成已回答用户气泡"
-      );
-      assert.equal(mod.claudeQuestionReplies({ ...item, status: "inProgress" }), null);
-    },
-    { globals: createWindowGlobals(doc) }
-  );
+    questionAnswers: [
+      { question: "选择构建范围？", answer: "仅编译独立客户端 EXE" },
+      { question: "补充备注？", answer: null },
+    ],
+  };
+  await withQuestionReplies(item, (replies, mod) => {
+    assert.equal(replies[0].header, "构建");
+    assert.equal(replies[0].answer, "仅编译独立客户端 EXE");
+    assert.equal(replies[1].answer, null);
+    assert.equal(
+      mod.claudeQuestionReplies({ ...item, questionAnswers: [{ question: "选择构建范围？", answer: null }] }),
+      null,
+      "全部跳过或未作答时不生成已回答用户气泡",
+    );
+    assert.equal(mod.claudeQuestionReplies({ ...item, status: "inProgress" }), null);
+  });
 });
-
 
 test("Antigravity 问答实时事件按题干双向精准去重：不误删不同单题、原位替换保序且防反序双气泡", async () => {
   const turn = {
@@ -6075,13 +5015,21 @@ test("Antigravity 问答实时事件按题干双向精准去重：不误删不�
     status: "inProgress",
     items: [
       {
-        id: "agy-question-reply-1", type: "dynamicToolCall", source: "antigravity", tool: "ask_question",
-        status: "completed", questionAnswers: [{ question: "选择方案？", answer: "方案 A" }],
+        id: "agy-question-reply-1",
+        type: "dynamicToolCall",
+        source: "antigravity",
+        tool: "ask_question",
+        status: "completed",
+        questionAnswers: [{ question: "选择方案？", answer: "方案 A" }],
       },
       { id: "agy-msg-1", type: "agentMessage", text: "收到方案 A" },
       {
-        id: "agy-question-reply-2", type: "dynamicToolCall", source: "antigravity", tool: "ask_question",
-        status: "completed", questionAnswers: [{ question: "确认发布？", answer: "立即发布" }],
+        id: "agy-question-reply-2",
+        type: "dynamicToolCall",
+        source: "antigravity",
+        tool: "ask_question",
+        status: "completed",
+        questionAnswers: [{ question: "确认发布？", answer: "立即发布" }],
       },
     ],
   };
@@ -6098,12 +5046,19 @@ test("Antigravity 问答实时事件按题干双向精准去重：不误删不�
       threadId: "main",
       turnId: "t1",
       item: {
-        id: "agy-tool-tc-2", type: "dynamicToolCall", source: "antigravity", tool: "ask_question",
-        status: "completed", questionAnswers: [{ question: "确认发布？", answer: "立即发布" }],
+        id: "agy-tool-tc-2",
+        type: "dynamicToolCall",
+        source: "antigravity",
+        tool: "ask_question",
+        status: "completed",
+        questionAnswers: [{ question: "确认发布？", answer: "立即发布" }],
       },
     },
   });
-  assert.deepEqual(Array.from(h.state.turns.get("t1").items, i => i.id), ["agy-question-reply-1", "agy-msg-1", "agy-tool-tc-2"]);
+  assert.deepEqual(
+    Array.from(h.state.turns.get("t1").items, i => i.id),
+    ["agy-question-reply-1", "agy-msg-1", "agy-tool-tc-2"],
+  );
 
   // 2) 第一题原生完成乱序后到：跨过 msg-1 与 tc-2 原位替换 reply-1，维持气泡在模型回复之前不跳动。
   h.receive({
@@ -6112,12 +5067,19 @@ test("Antigravity 问答实时事件按题干双向精准去重：不误删不�
       threadId: "main",
       turnId: "t1",
       item: {
-        id: "agy-tool-tc-1", type: "dynamicToolCall", source: "antigravity", tool: "ask_question",
-        status: "completed", questionAnswers: [{ question: "选择方案？", answer: "方案 A" }],
+        id: "agy-tool-tc-1",
+        type: "dynamicToolCall",
+        source: "antigravity",
+        tool: "ask_question",
+        status: "completed",
+        questionAnswers: [{ question: "选择方案？", answer: "方案 A" }],
       },
     },
   });
-  assert.deepEqual(Array.from(h.state.turns.get("t1").items, i => i.id), ["agy-tool-tc-1", "agy-msg-1", "agy-tool-tc-2"]);
+  assert.deepEqual(
+    Array.from(h.state.turns.get("t1").items, i => i.id),
+    ["agy-tool-tc-1", "agy-msg-1", "agy-tool-tc-2"],
+  );
 
   // 3) 反序竞态：原生 tc-2 已在列表中，迟到的 agy-question-reply-late 被直接忽略不产生双气泡。
   h.receive({
@@ -6126,19 +5088,39 @@ test("Antigravity 问答实时事件按题干双向精准去重：不误删不�
       threadId: "main",
       turnId: "t1",
       item: {
-        id: "agy-question-reply-late", type: "dynamicToolCall", source: "antigravity", tool: "ask_question",
-        status: "completed", questionAnswers: [{ question: "确认发布？", answer: "立即发布" }],
+        id: "agy-question-reply-late",
+        type: "dynamicToolCall",
+        source: "antigravity",
+        tool: "ask_question",
+        status: "completed",
+        questionAnswers: [{ question: "确认发布？", answer: "立即发布" }],
       },
     },
   });
-  assert.deepEqual(Array.from(h.state.turns.get("t1").items, i => i.id), ["agy-tool-tc-1", "agy-msg-1", "agy-tool-tc-2"]);
+  assert.deepEqual(
+    Array.from(h.state.turns.get("t1").items, i => i.id),
+    ["agy-tool-tc-1", "agy-msg-1", "agy-tool-tc-2"],
+  );
 });
-
 
 test("AGY 表单等待期间禁用引导并再次校验入口，保留队列编辑删除和排序", async () => {
   const messages = [
-    { id: "waiting", clientUserMessageId: "waiting", createdAt: 1, text: "下一步", remoteQueueSource: "remote", submission: { status: "queued" } },
-    { id: "later", clientUserMessageId: "later", createdAt: 2, text: "后续步骤", remoteQueueSource: "remote", submission: { status: "queued" } },
+    {
+      id: "waiting",
+      clientUserMessageId: "waiting",
+      createdAt: 1,
+      text: "下一步",
+      remoteQueueSource: "remote",
+      submission: { status: "queued" },
+    },
+    {
+      id: "later",
+      clientUserMessageId: "later",
+      createdAt: 2,
+      text: "后续步骤",
+      remoteQueueSource: "remote",
+      submission: { status: "queued" },
+    },
   ];
   const h = await createQueueDeliveryHarness(messages);
   h.thread.backend = "antigravity";
@@ -6151,7 +5133,10 @@ test("AGY 表单等待期间禁用引导并再次校验入口，保留队列编�
   assert.match(steer.title, /先回答或取消/);
   const menu = row.children.find(node => node.className === "queued-menu-button");
   assert.equal(menu.menuOptions.find(option => option.icon === "edit").disabled, false);
-  assert.equal(menu.menuOptions.some(option => option.value === "remove"), true);
+  assert.equal(
+    menu.menuOptions.some(option => option.value === "remove"),
+    true,
+  );
   const dragHandle = row.children.find(node => String(node.className || "").includes("queued-drag-handle"));
   assert.equal(dragHandle.disabled, false, "等待表单期间仍保留队列拖拽排序能力");
   // 直接触发真实的 steer 回调验证 steerQueuedMessage 入口二次校验
@@ -6160,12 +5145,8 @@ test("AGY 表单等待期间禁用引导并再次校验入口，保留队列编�
   assert.match(h.notices[0], /先回答或取消/);
   assert.equal(h.mutations.length, 0);
   h.thread.requests = [];
-  assert.equal(
-    h.render().children[0].children.find(node => node.className === "queued-steer-button").disabled,
-    false
-  );
+  assert.equal(h.render().children[0].children.find(node => node.className === "queued-steer-button").disabled, false);
 });
-
 
 test("Claude 已接收但未启动时显示等待提示，执行与完成后自然接替，不改变真实执行状态", async () => {
   const turn = {
@@ -6176,7 +5157,9 @@ test("Claude 已接收但未启动时显示等待提示，执行与完成后自�
     items: [{ id: "input", type: "userMessage" }],
   };
   const h = await createExecutionFeedbackHarness(turn);
-  assert.deepEqual(h.render(), [{ text: "已接收，等待 Claude 开始", ticking: false, live: false, running: false, work: [] }]);
+  assert.deepEqual(h.render(), [
+    { text: "已接收，等待 Claude 开始", ticking: false, live: false, running: false, work: [] },
+  ]);
   assert.equal(h.context.thread.status.type, "idle", "等待提示不能把未知/空闲改为执行或入队依据");
   assert.equal(turn.status, "pending");
   h.context.thread.nativeDialog = { kind: "model", state: "waiting" };
@@ -6196,7 +5179,6 @@ test("Claude 已接收但未启动时显示等待提示，执行与完成后自�
   assert.equal(h.render().length, 0, "已完成后不能继续保留待启动占位");
 });
 
-
 test("Claude 等待提示只属于最新已接收轮次，不将旧历史、未知状态或未确认占位显示为等待执行", async () => {
   const accepted = {
     id: "accepted",
@@ -6213,7 +5195,10 @@ test("Claude 等待提示只属于最新已接收轮次，不将旧历史、未�
   ]) {
     const h = await createExecutionFeedbackHarness(value);
     assert.equal(h.context.claudeTurnAwaitingStart(value), false);
-    assert.equal(h.render().some(entry => entry.text.includes("等待 Claude")), false);
+    assert.equal(
+      h.render().some(entry => entry.text.includes("等待 Claude")),
+      false,
+    );
   }
   const h = await createExecutionFeedbackHarness(accepted);
   h.context.turns.set("latest", {
@@ -6223,7 +5208,6 @@ test("Claude 等待提示只属于最新已接收轮次，不将旧历史、未�
   });
   assert.equal(h.render().length, 0, "旧轮次不能恢复为当前等待提示");
 });
-
 
 test("Claude 原生已结束且无回复时保留消息并结束等待，不伪造用户停止", async () => {
   const turn = {
@@ -6235,7 +5219,10 @@ test("Claude 原生已结束且无回复时保留消息并结束等待，不伪�
     items: [{ id: "input", type: "userMessage", text: "已接收的消息" }],
   };
   const h = await createExecutionFeedbackHarness(turn);
-  assert.equal(h.render().some(value => value.text.includes("等待 Claude")), false);
+  assert.equal(
+    h.render().some(value => value.text.includes("等待 Claude")),
+    false,
+  );
   const texts = h.root.children.flatMap(node => node.children).map(node => node.textContent);
   assert.ok(texts.includes("已接收的消息"));
   assert.ok(texts.includes("本轮已结束，未生成回复"));
@@ -6243,7 +5230,6 @@ test("Claude 原生已结束且无回复时保留消息并结束等待，不伪�
   h.render();
   assert.equal(h.context.turns.get("ended").items.length, 1, "重复渲染不删除或重复已接收正文");
 });
-
 
 test("Claude 原生队列允许执行中继续发送，仅提交期间防重复", async () => {
   const h = await createSessionComposerSendHarness({
@@ -6264,7 +5250,6 @@ test("Claude 原生队列允许执行中继续发送，仅提交期间防重复"
   assert.equal(h.send.disabled, false);
 });
 
-
 test("Claude 实时历史投影接收 CLI 消息，重复快照不产生重复消息", async () => {
   const h = await createSingleSourcePaneHarness({
     selectedId: "claude-live",
@@ -6280,14 +5265,16 @@ test("Claude 实时历史投影接收 CLI 消息，重复快照不产生重复�
       queuedMessages: [{ id: "web-next", text: "网页补充" }],
       queuedEdits: [{ editId: "edit-active", messageId: "web-edit", state: "editing" }],
     },
-    turns: [{
-      id: "native-cli-user",
-      status: "inProgress",
-      items: [
-        { id: "native-cli-user", type: "userMessage", content: [{ type: "text", text: "CLI 发出的消息" }] },
-        { id: "native-reply", type: "agentMessage", text: "正在回复" },
-      ],
-    }],
+    turns: [
+      {
+        id: "native-cli-user",
+        status: "inProgress",
+        items: [
+          { id: "native-cli-user", type: "userMessage", content: [{ type: "text", text: "CLI 发出的消息" }] },
+          { id: "native-reply", type: "agentMessage", text: "正在回复" },
+        ],
+      },
+    ],
   };
   h.receiveClaudeHistory(snapshot);
   h.receiveClaudeHistory(structuredClone(snapshot));
@@ -6299,7 +5286,6 @@ test("Claude 实时历史投影接收 CLI 消息，重复快照不产生重复�
   h.receiveClaudeHistory({ ...snapshot, threadId: "another" });
   assert.equal(h.state.turns.size, 1);
 });
-
 
 test("Claude 终端预览只更新当前临时气泡，迟到或缩短的片段不能覆盖正式正文", async () => {
   const h = await createSingleSourcePaneHarness({
@@ -6324,18 +5310,21 @@ test("Claude 终端预览只更新当前临时气泡，迟到或缩短的片段�
     turnIds: ["turn"],
   };
   h.receiveClaudeHistory(event);
-  const previews = (basis, text) => h.receiveClaudeHistory({
-    ...event,
-    preview: true,
-    turns: [{
-      ...canonical,
-      _nativePreviewBasis: basis,
-      items: [
-        { id: "user", type: "userMessage", text: "迟到副本不能覆盖的旧内容" },
-        { id: "native-live-native-user", type: "agentMessage", text, status: "inProgress", _nativePreview: true },
+  const previews = (basis, text) =>
+    h.receiveClaudeHistory({
+      ...event,
+      preview: true,
+      turns: [
+        {
+          ...canonical,
+          _nativePreviewBasis: basis,
+          items: [
+            { id: "user", type: "userMessage", text: "迟到副本不能覆盖的旧内容" },
+            { id: "native-live-native-user", type: "agentMessage", text, status: "inProgress", _nativePreview: true },
+          ],
+        },
       ],
-    }],
-  });
+    });
   previews("a".repeat(64), "旧的终端片段");
   assert.equal(h.state.turns.get("turn").items.length, 2);
   assert.equal(h.state.turns.get("turn").items[1].id, "official", "迟到预览不能把正式回复替换掉");
@@ -6350,19 +5339,23 @@ test("Claude 终端预览只更新当前临时气泡，迟到或缩短的片段�
   assert.equal(h.cachedWrites.length, 1, "终端预览不写正式正文缓存");
   h.receiveClaudeHistory({
     ...event,
-    turns: [{
-      ...canonical,
-      _nativePreviewBasis: "c".repeat(64),
-      items: [...canonical.items, { id: "official-next", type: "agentMessage", text: "下一段**回复**" }],
-    }],
+    turns: [
+      {
+        ...canonical,
+        _nativePreviewBasis: "c".repeat(64),
+        items: [...canonical.items, { id: "official-next", type: "agentMessage", text: "下一段**回复**" }],
+      },
+    ],
   });
   previews("b".repeat(64), "下一段回复的迟到片段");
-  assert.deepEqual(Array.from(h.state.turns.get("turn").items, item => item.id), ["user", "official", "official-next"]);
+  assert.deepEqual(
+    Array.from(h.state.turns.get("turn").items, item => item.id),
+    ["user", "official", "official-next"],
+  );
   const before = h.sidebarRefreshes.length;
   h.receiveClaudeHistory({ ...event, threadId: "another", preview: true });
   assert.equal(h.sidebarRefreshes.length, before, "其他会话的预览不触发重复侧栏读取");
 });
-
 
 test("Claude HTTP 完整历史接替预览且迟到读取不能复活旧预览", async () => {
   const h = await createSingleSourcePaneHarness({
@@ -6393,21 +5386,21 @@ test("Claude HTTP 完整历史接替预览且迟到读取不能复活旧预览",
   const official = {
     ...base,
     _nativePreviewBasis: "b".repeat(64),
-    items: [
-      ...base.items,
-      { id: "official", type: "agentMessage", text: "partial **reply**", status: "completed" },
-    ],
+    items: [...base.items, { id: "official", type: "agentMessage", text: "partial **reply**", status: "completed" }],
   };
   const replaced = h.mergeHistoryTurn(official, 1);
   assert.deepEqual(
     Array.from(replaced.items, item => item.id),
     ["user", "official"],
-    "即使预览晚于 HTTP 发起，正式正文基线变化也必须使其退役"
+    "即使预览晚于 HTTP 发起，正式正文基线变化也必须使其退役",
   );
   h.state.turns.set("turn", replaced);
   h.state.turnVersions.set("turn", 3);
   const stale = h.mergeHistoryTurn({ ...base, items: [...base.items, preview] }, 1);
-  assert.deepEqual(Array.from(stale.items, item => item.id), ["user", "official"]);
+  assert.deepEqual(
+    Array.from(stale.items, item => item.id),
+    ["user", "official"],
+  );
   assert.equal(stale._nativePreviewBasis, official._nativePreviewBasis);
   h.state.turns.set("turn", { ...base, items: [...base.items, preview] });
   h.state.turnVersions.set("turn", 0);
@@ -6426,15 +5419,14 @@ test("Claude HTTP 完整历史接替预览且迟到读取不能复活旧预览",
   assert.deepEqual(
     Array.from(late.items, item => item.id),
     ["user", "compact", "official"],
-    "先发起的 HTTP 读取既不能抹掉新开始，也不能被整轮旧正文挡掉"
+    "先发起的 HTTP 读取既不能抹掉新开始，也不能被整轮旧正文挡掉",
   );
   assert.deepEqual(
     Array.from(h.mergeHistoryTurn(official, 5).items, item => item.id),
     ["user", "official"],
-    "不复活已被更新的权威历史移除的条目"
+    "不复活已被更新的权威历史移除的条目",
   );
 });
-
 
 test("Claude 长历史按原生顺序补齐实时快照，零散缓存不能跳过中间分页", async () => {
   const id = "claude-01234567-89ab-4cde-8fab-0123456789ab";
@@ -6468,7 +5460,7 @@ test("Claude 长历史按原生顺序补齐实时快照，零散缓存不能跳�
   assert.deepEqual(
     [...h.state.turns.keys()],
     [ids[0], ...ids.slice(-20), "live-new"],
-    "迟到 HTTP 顺序不能覆盖较新的原生顺序或移走新轮次"
+    "迟到 HTTP 顺序不能覆盖较新的原生顺序或移走新轮次",
   );
   assert.equal(h.claudeHistoryCursor(ids), "10");
   for (const key of ids.slice(1, 10)) h.state.turns.set(key, turn(key));
@@ -6476,7 +5468,6 @@ test("Claude 长历史按原生顺序补齐实时快照，零散缓存不能跳�
   assert.deepEqual([...h.state.turns.keys()], newest);
   assert.equal(h.claudeHistoryCursor(newest), null);
 });
-
 
 test("新建类型切换后，迟到 Codex 模型不覆盖 Claude，项目 ID 保持共用", async () => {
   const reads = [];
@@ -6488,13 +5479,13 @@ test("新建类型切换后，迟到 Codex 模型不覆盖 Claude，项目 ID �
     creationProject: "shared-project",
   };
   await withHarnessMocks(
-    {
-      "ui/dom.js": createDomModule(doc),
-      "core/pane-registry.js": createPaneRegistryMock({
+    mockModules(["skills"], {
+      dom: createDomModule(doc),
+      paneRegistry: createPaneRegistryMock({
         readMainComposerState: () => ({ selectedModel: "", selectedEffort: "" }),
         readMainSessionState: () => ({ creating: state.creating, selectedId: null, thread: null }),
       }),
-      "features/api.js": {
+      api: {
         api: (_path, payload) => {
           const response = deferred();
           reads.push({ payload, response });
@@ -6503,28 +5494,28 @@ test("新建类型切换后，迟到 Codex 模型不覆盖 Claude，项目 ID �
         operationErrorState: () => null,
         receiptResultState: () => null,
       },
-      "features/composer/skills.js": { scheduleCatalogRefresh: noop },
-      "features/session/capabilities.js": createCapabilitiesMock({
+      capabilities: createCapabilitiesMock({
         activeBackend: () => state.creationBackend,
         isAntigravity: () => state.creationBackend === "antigravity",
         isClaude: () => state.creationBackend === "claude",
         privateInputScope: () => "backend-device",
       }),
-      "features/session/instances.js": {
+      instances: {
         activeInstanceId: () => state.creationInstanceId,
         sessionInstanceEnabled: id => id === "codex:local" || id === "claude:wsl:test",
       },
-      "features/session/thread-cache.js": createThreadCacheMock(),
-    },
+      threadCache: createThreadCacheMock(),
+    }),
     async loader => {
-      const [coreStateMod, actionsMod, creationStateMod, optionsStateMod, modelCatalogMod, modelsMod] = await Promise.all([
-        loader.importModule("core/state.js"),
-        loader.importModule("core/actions.js"),
-        loader.importModule("features/composer/creation-state.js"),
-        loader.importModule("features/composer/options-state.js"),
-        loader.importModule("features/composer/model-catalog.js"),
-        loader.importModule("features/composer/models.js"),
-      ]);
+      const [coreStateMod, actionsMod, creationStateMod, optionsStateMod, modelCatalogMod, modelsMod] =
+        await loadModules(loader, [
+          "coreState",
+          "coreActions",
+          "creationState",
+          "optionsState",
+          "modelCatalog",
+          "models",
+        ]);
       coreStateMod.setConnected(true);
       coreStateMod.setSession({ device: { id: "backend-device" }, runtime: { revision: 1 } });
       creationStateMod.assignCreationBackend("codex");
@@ -6549,10 +5540,9 @@ test("新建类型切换后，迟到 Codex 模型不覆盖 Claude，项目 ID �
       assert.equal(optionsStateMod.models[0].model, "haiku");
       assert.equal(optionsStateMod.modelDefaults.model, "haiku");
     },
-    { globals: createWindowGlobals(doc) }
+    { globals: createWindowGlobals(doc) },
   );
 });
-
 
 test("模型搜索共用三档策略，隐藏模型与思考深度不计数且关闭后重新判断", async () => {
   const h = await createUnifiedModelMenuHarness();
@@ -6598,12 +5588,13 @@ test("模型搜索共用三档策略，隐藏模型与思考深度不计数且�
   assert.equal(h.menu.querySelector(".model-search").value, "");
 });
 
-
 test("Claude 新建记住模型和思考深度，重复新建及刷新后继续使用 Max", async () => {
   const h = await createClaudeNewChatPreferenceHarness();
   const c = h.context;
   c.renderModelMenu();
-  h.choices("effort-options").find(node => node.dataset.choiceKey === "effort:max").onclick();
+  h.choices("effort-options")
+    .find(node => node.dataset.choiceKey === "effort:max")
+    .onclick();
   c.selectedModel = c.selectedEffort = "";
   assert.equal(c.currentModelId(), "gpt-6.1-sol");
   assert.equal(c.currentEffort(), "max");
@@ -6611,7 +5602,6 @@ test("Claude 新建记住模型和思考深度，重复新建及刷新后继续�
   assert.equal(reopened.context.currentModelId(), "gpt-6.1-sol");
   assert.equal(reopened.context.currentEffort(), "max");
 });
-
 
 test("Claude 模型、权限和等级按实例共享，Codex 偏好不串用", async () => {
   const a = await createClaudeNewChatPreferenceHarness();
@@ -6633,7 +5623,6 @@ test("Claude 模型、权限和等级按实例共享，Codex 偏好不串用", a
   assert.equal(reopened.context.newClaudePermissionMode(), "");
 });
 
-
 test("Claude 已有会话修改模型和等级不覆盖新建偏好，原生模型目录更新后校验旧选择", async () => {
   const h = await createClaudeNewChatPreferenceHarness();
   const c = h.context;
@@ -6642,7 +5631,9 @@ test("Claude 已有会话修改模型和等级不覆盖新建偏好，原生模�
   c.selectedId = "claude-existing";
   c.thread = { model: "gpt-6.1-sol", reasoningEffort: "high" };
   c.renderModelMenu();
-  h.choices("effort-options").find(node => node.dataset.choiceKey === "effort:low").onclick();
+  h.choices("effort-options")
+    .find(node => node.dataset.choiceKey === "effort:low")
+    .onclick();
   assert.equal(c.currentEffort(), "low");
   assert.equal((await createClaudeNewChatPreferenceHarness(h.disk)).context.currentEffort(), "max");
   c.creating = true;
@@ -6656,7 +5647,6 @@ test("Claude 已有会话修改模型和等级不覆盖新建偏好，原生模�
   assert.equal(c.currentModelId(), "haiku");
   assert.equal(c.currentEffort(), "low");
 });
-
 
 test("Claude 兼容旧模型记录和完整模型 ID，权限恢复按 CLI 模式及 manual 别名校验", async () => {
   const h = await createClaudeNewChatPreferenceHarness();
@@ -6677,7 +5667,6 @@ test("Claude 兼容旧模型记录和完整模型 ID，权限恢复按 CLI 模�
   next.rememberNewChatSettings({ permissionMode: "dontAsk" });
   assert.equal(next.newClaudePermissionMode(), "", "旧兼容模式不作为新的自动权限覆盖");
 });
-
 
 test("Claude 权限按钮恢复新建记忆，已有会话切换权限不覆盖该偏好", async () => {
   const disk = storage();
@@ -6714,11 +5703,12 @@ test("Claude 权限按钮恢复新建记忆，已有会话切换权限不覆盖�
   assert.equal(later.button.value, "plan", "已有会话的权限选择不能覆盖新建默认值");
 });
 
-
 test("Codex 新建按模型记住思考深度，刷新和再次新建不恢复全局 xhigh", async () => {
   const h = await createCodexDefaultModelHarness();
   h.context.renderModelMenu();
-  h.choices("effort-options").find(node => node.dataset.choiceKey === "effort:high").onclick();
+  h.choices("effort-options")
+    .find(node => node.dataset.choiceKey === "effort:high")
+    .onclick();
   h.context.selectedModel = h.context.selectedEffort = "";
   assert.equal(h.context.currentModelId(), "gpt-fixture");
   assert.equal(h.context.currentEffort(), "high");
@@ -6728,7 +5718,7 @@ test("Codex 新建按模型记住思考深度，刷新和再次新建不恢复�
   assert.equal(
     (await createCodexDefaultModelHarness(h.disk)).context.currentEffort(),
     "low",
-    "未选择权限的空字段不能使第二次刷新时的模型深度记忆失效"
+    "未选择权限的空字段不能使第二次刷新时的模型深度记忆失效",
   );
   reopened.context.models[0].supportedReasoningEfforts = [{ reasoningEffort: "medium" }];
   reopened.context.models[0].defaultReasoningEffort = "medium";
@@ -6742,7 +5732,6 @@ test("Codex 新建按模型记住思考深度，刷新和再次新建不恢复�
   };
   assert.equal(reopened.context.currentEffort(), "medium");
 });
-
 
 test("Codex 新建偏好在同一服务共享，旧模型记录可迁移，已有会话保持自己的模型和深度", async () => {
   const h = await createCodexDefaultModelHarness();
@@ -6762,7 +5751,6 @@ test("Codex 新建偏好在同一服务共享，旧模型记录可迁移，已�
   assert.equal(h.context.rememberedNewChatSettings().permissionMode, "full-access");
 });
 
-
 test("Codex 切换模型保留仍受支持的深度，目标模型不支持时才使用其默认值", async () => {
   const h = await createCodexDefaultModelHarness();
   const c = h.context;
@@ -6773,24 +5761,23 @@ test("Codex 切换模型保留仍受支持的深度，目标模型不支持时�
       defaultReasoningEffort: "xhigh",
       supportedReasoningEfforts: [{ reasoningEffort: "high" }, { reasoningEffort: "xhigh" }],
     },
-    {
-      model: "gpt-small",
-      defaultReasoningEffort: "low",
-      supportedReasoningEfforts: [{ reasoningEffort: "low" }],
-    }
+    { model: "gpt-small", defaultReasoningEffort: "low", supportedReasoningEfforts: [{ reasoningEffort: "low" }] },
   );
   c.renderModelMenu();
-  h.choices("model-options").find(node => node.dataset.choiceKey === "model:gpt-second").onclick();
+  h.choices("model-options")
+    .find(node => node.dataset.choiceKey === "model:gpt-second")
+    .onclick();
   assert.equal(c.currentEffort(), "high");
   h.menu.hidden = false;
   c.renderModelMenu();
-  h.choices("model-options").find(node => node.dataset.choiceKey === "model:gpt-small").onclick();
+  h.choices("model-options")
+    .find(node => node.dataset.choiceKey === "model:gpt-small")
+    .onclick();
   assert.equal(c.currentEffort(), "low");
   c.selectedModel = c.selectedEffort = "";
   assert.equal(c.currentModelId(), "gpt-small");
   assert.equal(c.currentEffort(), "low");
 });
-
 
 test("Codex 新建权限优先显式草稿和有效记忆，再采用独立服务默认，管理员禁用后不会沿用旧权限", async () => {
   const h = await createComposerPermissionHarness({ creating: true, backend: "codex" });
@@ -6820,7 +5807,6 @@ test("Codex 新建权限优先显式草稿和有效记忆，再采用独立服�
   assert.equal(h.button.value, "auto");
   assert.equal(h.requests.length, 0);
 });
-
 
 test("Codex 默认设置的迟到响应不能覆盖后来选择的项目或授权", async () => {
   const h = await createCodexDefaultModelHarness();
@@ -6855,21 +5841,23 @@ test("Codex 默认设置的迟到响应不能覆盖后来选择的项目或授�
   assert.equal(c.currentModelId(), "project-b-model");
 });
 
-
 test("队列编辑中选择模型和深度仅更新后续选择，不改写队列消息", async () => {
   const h = await createUnifiedModelMenuHarness();
   h.context.editingQueuedMessage = { state: "editing" };
   h.context.renderModelMenu();
-  h.choices("model-options").find(node => node.dataset.choiceKey === "model:sonnet").onclick();
+  h.choices("model-options")
+    .find(node => node.dataset.choiceKey === "model:sonnet")
+    .onclick();
   assert.equal(h.context.selectedModel, "sonnet");
   assert.equal(h.context.selectedEffort, "medium");
   h.menu.hidden = false;
   h.context.renderModelMenu();
-  h.choices("effort-options").find(node => node.dataset.choiceKey === "effort:high").onclick();
+  h.choices("effort-options")
+    .find(node => node.dataset.choiceKey === "effort:high")
+    .onclick();
   assert.equal(h.context.selectedEffort, "high");
   assert.deepEqual(Object.keys(h.context.editingQueuedMessage), ["state"]);
 });
-
 
 test("Claude 完整模型 ID 匹配原生别名，重选和切换模型保留受支持的思考深度", async () => {
   const h = await createUnifiedModelMenuHarness();
@@ -6877,12 +5865,15 @@ test("Claude 完整模型 ID 匹配原生别名，重选和切换模型保留受
   assert.equal(h.context.currentModel(), h.context.models[0]);
   assert.equal(h.context.currentEffort(), "max");
   assert.deepEqual(
-    h.choices("model-options").filter(node => node.attributes["aria-checked"] === "true").map(node => node.dataset.choiceKey),
-    ["model:opus"]
+    h
+      .choices("model-options")
+      .filter(node => node.attributes["aria-checked"] === "true")
+      .map(node => node.dataset.choiceKey),
+    ["model:opus"],
   );
   assert.deepEqual(
     h.choices("effort-options").map(node => node.dataset.choiceKey),
-    ["effort:low", "effort:medium", "effort:high", "effort:xhigh", "effort:max"]
+    ["effort:low", "effort:medium", "effort:high", "effort:xhigh", "effort:max"],
   );
   assert.equal(h.menu.textContent.includes("原生模型列表暂未提供"), false);
   h.choices("model-options")[0].onclick();
@@ -6890,35 +5881,42 @@ test("Claude 完整模型 ID 匹配原生别名，重选和切换模型保留受
   assert.equal(h.context.currentEffort(), "max");
   h.menu.hidden = false;
   h.context.renderModelMenu();
-  h.choices("effort-options").find(node => node.dataset.choiceKey === "effort:high").onclick();
+  h.choices("effort-options")
+    .find(node => node.dataset.choiceKey === "effort:high")
+    .onclick();
   assert.equal(h.context.selectedEffort, "high");
   h.menu.hidden = false;
   h.context.renderModelMenu();
-  h.choices("model-options").find(node => node.dataset.choiceKey === "model:sonnet").onclick();
+  h.choices("model-options")
+    .find(node => node.dataset.choiceKey === "model:sonnet")
+    .onclick();
   assert.equal(h.context.selectedModel, "sonnet");
   assert.equal(h.context.selectedEffort, "high", "目标模型支持当前深度时，切换不能重置为中");
   h.menu.hidden = false;
   h.context.renderModelMenu();
-  h.choices("model-options").find(node => node.dataset.choiceKey === "model:opus").onclick();
+  h.choices("model-options")
+    .find(node => node.dataset.choiceKey === "model:opus")
+    .onclick();
   assert.equal(h.context.currentEffort(), "high", "切回原模型也应沿用当前深度");
   h.menu.hidden = false;
   h.context.renderModelMenu();
-  h.choices("effort-options").find(node => node.dataset.choiceKey === "effort:max").onclick();
+  h.choices("effort-options")
+    .find(node => node.dataset.choiceKey === "effort:max")
+    .onclick();
   h.context.models[1].supportedReasoningEfforts.push({ reasoningEffort: "max" });
   h.menu.hidden = false;
   h.context.renderModelMenu();
-  h.choices("model-options").find(node => node.dataset.choiceKey === "model:sonnet").onclick();
+  h.choices("model-options")
+    .find(node => node.dataset.choiceKey === "model:sonnet")
+    .onclick();
   assert.equal(h.context.currentEffort(), "max", "目标模型报告支持 Max 时，切换必须保留 Max");
 });
-
 
 test("Claude 模型确认期间展示待切换选择，拒绝后恢复原模型并保留后来选择", async () => {
   const h = await createUnifiedModelMenuHarness();
   h.context.thread.model = "sonnet";
   h.context.thread.nativeSettings = {
-    changes: {
-      model: { id: "switch", requested: "opus", previous: "sonnet", state: "confirmation" },
-    },
+    changes: { model: { id: "switch", requested: "opus", previous: "sonnet", state: "confirmation" } },
   };
   assert.equal(h.context.currentModelId(), "opus");
   assert.equal(h.context.claudePendingSetting("model").state, "confirmation");
@@ -6929,7 +5927,6 @@ test("Claude 模型确认期间展示待切换选择，拒绝后恢复原模型�
   h.context.thread.model = "opus";
   assert.equal(h.context.currentModelId(), "legacy-haiku", "迟到的原生结果不能覆盖新草稿选择");
 });
-
 
 test("Claude 发送回执释放已提交的模型草稿，迟到回执不清除后来选择", async () => {
   const threadId = "claude-00000000-0000-4000-8000-000000000001";
@@ -6955,7 +5952,6 @@ test("Claude 发送回执释放已提交的模型草稿，迟到回执不清除�
   assert.equal(h.state.selectedModel, "opus");
   assert.equal(h.state.selectedEffort, "high", "即使重新选择相同模型，旧回执也不能清掉新等级");
 });
-
 
 test("新建会话发送成功后，显式权限草稿和图片不会阻止编辑框清空", async () => {
   const key = "$new";
@@ -7001,7 +5997,6 @@ test("新建会话发送成功后，显式权限草稿和图片不会阻止编�
   assert.equal(h.stats().clearedAttachments, 1);
   assert.equal(h.draftPermissionChoices.has(key), false);
 });
-
 
 test("SessionSendController 快/慢回执清理显式权限与撤回定时草稿时先固定编辑框快照并可靠清空", async () => {
   // 1) 快回执（persistDelete: true）：新建 Antigravity 会话带显式无限制权限与尾换行，发送成功后必须清空编辑框
@@ -7117,13 +6112,15 @@ test("SessionSendController 快/慢回执清理显式权限与撤回定时草稿
   assert.equal(edited.prompt.value, "已发送后又改了的新内容", "发送后用户修改了正文时必须保留新编辑");
 });
 
-
 test("Claude 模型匹配优先精确值，未知或未报告等级不猜测，Codex 不扩展别名规则", async () => {
   const h = await createUnifiedModelMenuHarness();
   h.context.models.push({ model: "claude-opus-5-5", supportedReasoningEfforts: [{ reasoningEffort: "low" }] });
   assert.equal(h.context.currentModel(), h.context.models[3]);
   h.context.renderModelMenu();
-  assert.deepEqual(h.choices("effort-options").map(node => node.dataset.choiceKey), ["effort:low"]);
+  assert.deepEqual(
+    h.choices("effort-options").map(node => node.dataset.choiceKey),
+    ["effort:low"],
+  );
   h.context.models.pop();
   h.context.thread.model = "claude-opus-unreported";
   h.context.renderModelMenu();
@@ -7139,7 +6136,6 @@ test("Claude 模型匹配优先精确值，未知或未报告等级不猜测，C
   assert.equal(h.context.modelForId(undefined), null);
 });
 
-
 test("Claude 新建默认等级与记住的完整模型 ID 复用同一别名目录", async () => {
   const h = await createUnifiedModelMenuHarness();
   h.context.creating = true;
@@ -7151,7 +6147,6 @@ test("Claude 新建默认等级与记住的完整模型 ID 复用同一别名目
   assert.equal(h.context.rememberedNewChatModel(), h.context.models[0]);
   assert.equal(h.context.currentEffort(), "high");
 });
-
 
 test("历史当前模型不进入共用目录，点击选择器时读取完整模型和思考深度", async () => {
   const h = await createClaudeHistoryModelMenuHarness();
@@ -7169,28 +6164,33 @@ test("历史当前模型不进入共用目录，点击选择器时读取完整�
   assert.equal(h.cacheWrites.length, 0, "单个历史模型不能污染实例的共用目录缓存");
   const opened = h.trigger.onclick();
   assert.equal(h.reads.length, 2, "当前模型展示不能阻止显式读取可用选项");
-  assert.deepEqual({ ...h.reads[1].payload }, {
-    backend: "claude",
-    instanceId: "claude:wsl:history",
-    threadId: h.context.selectedId,
-    forceReload: false,
-    includeAvailable: true,
-  });
+  assert.deepEqual(
+    { ...h.reads[1].payload },
+    {
+      backend: "claude",
+      instanceId: "claude:wsl:history",
+      threadId: h.context.selectedId,
+      forceReload: false,
+      includeAvailable: true,
+    },
+  );
   assert.ok(h.menu.children.some(node => /正在读取/.test(node.textContent)));
   h.reads[1].response.resolve(h.catalog);
   await opened;
-  assert.deepEqual(Array.from(h.context.models, model => model.model), ["history-haiku", "fixture-opus", "fixture-sonnet"]);
+  assert.deepEqual(
+    Array.from(h.context.models, model => model.model),
+    ["history-haiku", "fixture-opus", "fixture-sonnet"],
+  );
   assert.equal(h.context.models[1].supportedReasoningEfforts[0].reasoningEffort, "max");
   const modelOptionBtns = h.menu.querySelectorAll(".model-options button.model-option");
   assert.deepEqual(
     modelOptionBtns.map(node => node.querySelector(".model-option-label")?.textContent || node.textContent),
-    ["history-haiku", "fixture-opus", "fixture-sonnet"]
+    ["history-haiku", "fixture-opus", "fixture-sonnet"],
   );
   assert.equal(h.context.thread.model, "history-haiku");
   assert.equal(h.context.selectedModel, "", "读取完整目录不能自行切换历史会话模型");
   assert.equal(h.cacheWrites[0][1], "claude:wsl:history");
 });
-
 
 test("同一实例的新建与多个历史会话共用完整模型缓存，不逐会话请求目录", async () => {
   const h = await createClaudeHistoryModelMenuHarness({ cached: true });
@@ -7213,7 +6213,6 @@ test("同一实例的新建与多个历史会话共用完整模型缓存，不�
   assert.equal(h.context.modelDefaults.reasoningEffort, "", "历史会话的等级不能污染新建默认值");
 });
 
-
 test("点击模型菜单会在进行中的历史读取后补读完整目录，并合并重复选择请求", async () => {
   const h = await createClaudeHistoryModelMenuHarness({ cached: false });
   const history = h.context.loadModels();
@@ -7232,7 +6231,6 @@ test("点击模型菜单会在进行中的历史读取后补读完整目录，�
   assert.equal(h.context.models.length, 3);
 });
 
-
 test("历史模型读取期间切换会话后，旧菜单不能替新实例发起能力探测", async () => {
   const h = await createClaudeHistoryModelMenuHarness({ cached: false });
   const history = h.context.loadModels();
@@ -7246,7 +6244,6 @@ test("历史模型读取期间切换会话后，旧菜单不能替新实例发�
   assert.equal(h.reads.length, 1);
   assert.equal(h.context.models[0].model, "other-instance-model");
 });
-
 
 test("历史模型目录读取失败时显示错误并保留旧目录，重新打开可重试", async () => {
   const h = await createClaudeHistoryModelMenuHarness({ cached: true, stale: true });
@@ -7266,7 +6263,6 @@ test("历史模型目录读取失败时显示错误并保留旧目录，重新�
   assert.ok(h.menu.children.every(node => !node.className.includes("error-text")));
 });
 
-
 test("服务部分侧栏保留旧会话展示，完整目录及其他后端不合并旧记录", async () => {
   const previous = {
     nativeBridge: "harness",
@@ -7280,7 +6276,10 @@ test("服务部分侧栏保留旧会话展示，完整目录及其他后端不�
   const current = {
     nativeBridge: "harness",
     complete: false,
-    recent: [{ id: "known", title: "新名" }, { id: "unpin", pinned: false }],
+    recent: [
+      { id: "known", title: "新名" },
+      { id: "unpin", pinned: false },
+    ],
     pinnedThreads: [],
     projects: [{ id: "p", threads: [{ id: "known", title: "新名" }] }],
   };
@@ -7294,26 +6293,43 @@ test("服务部分侧栏保留旧会话展示，完整目录及其他后端不�
     async loader => {
       const listStateMod = await loader.importModule("features/sidebar/list-state.js");
       const merged = listStateMod.mergeIncompleteSidebar(previous, current);
-      assert.deepEqual(Array.from(merged.recent, row => row.id), ["known", "unpin", "old", "loose"]);
+      assert.deepEqual(
+        Array.from(merged.recent, row => row.id),
+        ["known", "unpin", "old", "loose"],
+      );
       assert.equal(merged.recent[0].title, "新名");
       assert.equal(merged.recent[3].projectId, null);
-      assert.deepEqual(Array.from(merged.pinnedThreads, row => row.id), ["old-pin"]);
-      assert.deepEqual(Array.from(merged.projects, project => project.id), ["p"]);
-      assert.deepEqual(Array.from(merged.projects[0].threads, row => row.id), ["known", "old"]);
-      for (const input of [{ ...current, complete: true }, { ...current, nativeBridge: "cdp" }]) {
+      assert.deepEqual(
+        Array.from(merged.pinnedThreads, row => row.id),
+        ["old-pin"],
+      );
+      assert.deepEqual(
+        Array.from(merged.projects, project => project.id),
+        ["p"],
+      );
+      assert.deepEqual(
+        Array.from(merged.projects[0].threads, row => row.id),
+        ["known", "old"],
+      );
+      for (const input of [
+        { ...current, complete: true },
+        { ...current, nativeBridge: "cdp" },
+      ]) {
         assert.equal(listStateMod.mergeIncompleteSidebar(previous, input), input);
       }
     },
-    { globals: createWindowGlobals(createMockDocument()) }
+    { globals: createWindowGlobals(createMockDocument()) },
   );
 });
-
 
 test("原生置顶完整时不被部分最近目录恢复，取消的旧会话仍保留在普通列表", async () => {
   const previous = {
     nativeBridge: "harness",
     recent: [{ id: "unpin", projectId: "p", pinned: true }],
-    pinnedThreads: [{ id: "unpin", projectId: "p", pinned: true }, { id: "pin-only", pinned: true }],
+    pinnedThreads: [
+      { id: "unpin", projectId: "p", pinned: true },
+      { id: "pin-only", pinned: true },
+    ],
     projects: [{ id: "p", threads: [{ id: "unpin", projectId: "p", pinned: true }] }],
   };
   const current = {
@@ -7334,7 +6350,10 @@ test("原生置顶完整时不被部分最近目录恢复，取消的旧会话�
     async loader => {
       const listStateMod = await loader.importModule("features/sidebar/list-state.js");
       const merged = listStateMod.mergeIncompleteSidebar(previous, current);
-      assert.deepEqual(Array.from(merged.pinnedThreads, row => row.id), ["new-pin"]);
+      assert.deepEqual(
+        Array.from(merged.pinnedThreads, row => row.id),
+        ["new-pin"],
+      );
       assert.equal(merged.recent.find(row => row.id === "unpin").pinned, false);
       assert.equal(merged.recent.find(row => row.id === "pin-only").pinned, false);
       assert.equal(merged.projects[0].threads[0].pinned, false);
@@ -7342,26 +6361,21 @@ test("原生置顶完整时不被部分最近目录恢复，取消的旧会话�
       const empty = listStateMod.mergeIncompleteSidebar(previous, { ...current, recent: [], pinnedThreads: [] });
       assert.equal(empty.pinnedThreads.length, 0, "原生取消全部置顶后不能复活旧置顶");
     },
-    { globals: createWindowGlobals(createMockDocument()) }
+    { globals: createWindowGlobals(createMockDocument()) },
   );
 });
 
-
 test("旧服务缓存去除合成项目后仍保留无项目会话及已有项目名称和顺序", async () => {
   await withHarnessMocks(
-    {
-      "core/pane-registry.js": createPaneRegistryMock(),
-      "core/stores.js": { readCache: { get: async () => null, put: asyncNoop, remove: asyncNoop } },
-      "features/approval-state.js": { blockingRequestState: () => null },
-      "features/queue/state.js": createQueueStateMock(),
-      "features/session/capabilities.js": createCapabilitiesMock(),
-      "features/session/instances.js": {
-        availableSessionInstances: () => [],
-        normalizeInstanceId: id => id,
-      },
-      "features/session/related-state.js": createRelatedStateMock(),
-      "features/sidebar/list-state.js": { sidebar: null },
-    },
+    mockModules(["stores"], {
+      paneRegistry: createPaneRegistryMock(),
+      approvalState: { blockingRequestState: () => null },
+      queueState: createQueueStateMock(),
+      capabilities: createCapabilitiesMock(),
+      instances: { normalizeInstanceId: id => id },
+      relatedState: createRelatedStateMock(),
+      listState: { sidebar: null },
+    }),
     async loader => {
       const cacheMod = await loader.importModule("features/session/thread-cache.js");
       const snapshot = cacheMod.sidebarSnapshot({
@@ -7382,7 +6396,10 @@ test("旧服务缓存去除合成项目后仍保留无项目会话及已有项�
           { id: "saved-a", name: "空项目", threads: [] },
         ],
       });
-      assert.deepEqual(Array.from(snapshot.projects, project => project.id), ["saved-z", "saved-a"]);
+      assert.deepEqual(
+        Array.from(snapshot.projects, project => project.id),
+        ["saved-z", "saved-a"],
+      );
       assert.equal(snapshot.recent[0].projectId, null);
       assert.equal(snapshot.recent[0].externalWriter, undefined);
       assert.equal(snapshot.recent[0].displayStatus, undefined);
@@ -7390,6 +6407,6 @@ test("旧服务缓存去除合成项目后仍保留无项目会话及已有项�
       assert.equal(snapshot.pinnedThreads[0].projectId, null);
       assert.equal(snapshot.projects[0].name, "已保存项目");
     },
-    { globals: createWindowGlobals(createMockDocument()) }
+    { globals: createWindowGlobals(createMockDocument()) },
   );
 });

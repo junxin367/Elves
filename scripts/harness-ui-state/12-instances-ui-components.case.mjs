@@ -1,5 +1,17 @@
-import test, { afterEach } from "node:test";
+import test from "node:test";
 import assert from "node:assert/strict";
+import { lightweightComposerMocks } from "./composer-fixture.mjs";
+import { orderedListeners, testNode } from "./element.mjs";
+import { moduleLoader, mockModules } from "./modules.mjs";
+import {
+  withTestDocument,
+  createBrowserStorage,
+  localWindow,
+  delay,
+  fixtureLoader,
+  cleanupStack,
+} from "./fixtures.mjs";
+import { createMetricsFixture } from "./metrics-fixture.mjs";
 import { readFile } from "node:fs/promises";
 import { collectIconExtensionClasses, validateIconSpacingRules } from "../check-harness-assets.mjs";
 import { loadHarnessCss } from "../harness-css-helper.mjs";
@@ -21,29 +33,16 @@ import {
   formatTokenCount,
 } from "../../assets/harness/format.js";
 
+const openModules = moduleLoader(createHarnessModuleLoader);
+
 // ---- 公共基础设施（零 VM，纯 Node 22 原生 ESM Loader 夹具底座） ----
 
-const RealDate = Date;
 const noop = () => {};
 const asyncNoop = async () => {};
 
-const activeCleanups = [];
-function registerCleanup(fn) {
-  activeCleanups.push(fn);
-  return fn;
-}
-afterEach(() => {
-  while (activeCleanups.length) {
-    const fn = activeCleanups.pop();
-    try { fn(); } catch {}
-  }
-});
-
-function deferred() {
-  let resolve, reject;
-  const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
-  return { promise, resolve, reject };
-}
+const registerCleanup = cleanupStack();
+const loadConfigured = fixtureLoader(createHarnessModuleLoader, registerCleanup);
+const loadFixture = moduleLoader(createHarnessModuleLoader, registerCleanup);
 
 async function flushMicrotasks(rounds = 4) {
   for (let i = 0; i < rounds; i++) {
@@ -51,20 +50,7 @@ async function flushMicrotasks(rounds = 4) {
   }
 }
 
-function createMemoryStorage(initial = {}) {
-  const store = new Map(Object.entries(initial));
-  return {
-    get length() { return store.size; },
-    key: index => [...store.keys()][index] ?? null,
-    getItem: key => (store.has(String(key)) ? store.get(String(key)) : null),
-    setItem: (key, value) => { store.set(String(key), String(value)); },
-    removeItem: key => { store.delete(String(key)); },
-    clear: () => { store.clear(); },
-  };
-}
-
 function withMockDom(run) {
-  const previousDocument = globalThis.document;
   const makeEl = tag => {
     const node = {
       tagName: String(tag).toUpperCase(),
@@ -75,8 +61,12 @@ function withMockDom(run) {
       attributes: {},
       dataset: {},
       classList: {
-        add(...names) { node.className = [node.className, ...names].filter(Boolean).join(" "); },
-        contains(name) { return node.className.split(/\s+/u).includes(name); },
+        add(...names) {
+          node.className = [node.className, ...names].filter(Boolean).join(" ");
+        },
+        contains(name) {
+          return node.className.split(/\s+/u).includes(name);
+        },
       },
       append(...items) {
         for (const item of items) {
@@ -88,367 +78,34 @@ function withMockDom(run) {
         node.children = [];
         node.append(...items);
       },
-      setAttribute(name, value) { node.attributes[name] = String(value); },
-      getAttribute(name) { return node.attributes[name] ?? null; },
+      setAttribute(name, value) {
+        node.attributes[name] = String(value);
+      },
+      getAttribute(name) {
+        return node.attributes[name] ?? null;
+      },
     };
     return node;
   };
-  globalThis.document = {
-    createElement: tag => makeEl(tag),
-    createElementNS: (_ns, tag) => makeEl(tag),
-  };
-  try {
-    return run();
-  } finally {
-    if (previousDocument === undefined) delete globalThis.document;
-    else globalThis.document = previousDocument;
-  }
+  return withTestDocument({ createElement: tag => makeEl(tag), createElementNS: (_ns, tag) => makeEl(tag) }, run);
 }
 
 // 原生 ESM 夹具：真实加载 features/composer/metrics.js 与 features/composer/composer.js，仅 Mock 边界状态与网络。
-async function composerMetricsHarness({ animate = false, reducedMotion = false } = {}) {
-  const requests = [], timers = new Map(), properties = new Map(), remembered = [], animations = [];
-  let now = 100000, timerSeq = 0;
-
-  const element = (tag, className = "", text = "") => {
-    let ownText = String(text ?? "");
-    const classes = new Set(String(className || "").split(/\s+/).filter(Boolean));
-    const item = {
-      tag,
-      tagName: String(tag).toUpperCase(),
-      className,
-      dataset: {},
-      children: [],
-      attributes: {},
-      parentNode: null,
-      hidden: false,
-      style: { setProperty: (name, value) => properties.set(name, value) },
-      classList: {
-        add: (...names) => names.forEach(name => classes.add(name)),
-        remove: (...names) => names.forEach(name => classes.delete(name)),
-        contains: name => classes.has(name),
-      },
-      setAttribute(name, value) { this.attributes[name] = String(value); },
-      getAttribute(name) { return this.attributes[name] ?? null; },
-      removeAttribute(name) { delete this.attributes[name]; },
-      append(...children) {
-        for (const child of children) {
-          if (child == null) continue;
-          const next = typeof child === "string" ? { tag: "#text", textContent: child, children: [] } : child;
-          next.parentNode = this;
-          this.children.push(next);
-        }
-      },
-      replaceChildren(...children) {
-        this.children = [];
-        ownText = "";
-        this.append(...children);
-      },
-      remove() {
-        if (!this.parentNode) return;
-        this.parentNode.children = this.parentNode.children.filter(child => child !== this);
-        this.parentNode = null;
-      },
-      get textContent() {
-        return ownText + this.children.map(child => child.textContent).join("");
-      },
-      set textContent(value) { ownText = String(value ?? ""); this.children = []; },
-    };
-    if (animate) {
-      item.animate = (frames, options) => {
-        let done, fail;
-        const finished = new Promise((resolve, reject) => { done = resolve; fail = reject; });
-        const animation = {
-          target: item,
-          frames,
-          options,
-          finished,
-          cancelled: false,
-          finish() { done(); },
-          cancel() { this.cancelled = true; fail(new Error("动画取消")); },
-        };
-        animations.push(animation);
-        return animation;
-      };
-    }
-    return item;
-  };
-
-  const node = Object.assign(element("span", "composer-metrics"), {
-    id: "session-metrics",
-    hidden: true,
-    isConnected: true,
-    clientWidth: 260,
-    scrollWidth: 160,
-    closest: () => null,
-  });
-  const quota = { hidden: false, getBoundingClientRect: () => ({ width: 118 }) };
-  let lastTooltip = "";
-  let cachedDisplay = null;
-
-  const state = {
-    selectedId: "thread-a",
-    creating: false,
-    selectionVersion: 1,
-    messageVersion: 1,
-    tokenUsageVersion: 0,
-    thread: { id: "thread-a", viewKind: "main" },
-    turns: new Map([["turn-current", { id: "turn-current", status: "completed" }]]),
-    backend: "codex",
-    instance: "codex:local",
-    active: true,
-    connected: true,
-    pageLeaving: false,
-    session: { device: { id: "device-a", createdAtMs: 1 }, capabilities: { sessionMetrics: true } },
-    document: { hidden: false },
-    composerTooltips: {
-      update: (_target, title) => { lastTooltip = title || ""; },
-      clearContent: () => { lastTooltip = ""; },
-      reposition: noop,
-      setHooks: noop,
-      isOpen: () => false,
-    },
-  };
-  const composerTooltipsProxy = {
-    update: (...args) => state.composerTooltips?.update?.(...args),
-    clearContent: (...args) => state.composerTooltips?.clearContent?.(...args),
-    reposition: (...args) => state.composerTooltips?.reposition?.(...args),
-    setHooks: (...args) => state.composerTooltips?.setHooks?.(...args),
-    isOpen: (...args) => state.composerTooltips?.isOpen?.(...args) ?? false,
-  };
-
-  const FakeDate = class extends RealDate {
-    static now() { return now; }
-  };
-
-  const loader = createHarnessModuleLoader({
-    mocks: {
-      "ui/dom.js": {
-        $: selector => (selector === "#session-metrics" ? node : selector === "#claude-usage-button" ? quota : null),
-        element,
-      },
-      "ui/tooltip.js": {
-        HOVER_POPUP_DELAY_MS: 300,
-        composerTooltips: composerTooltipsProxy,
-        sideTooltipPoint: () => ({ left: 0, top: 0 }),
-      },
-      "ui/popup.js": {
-        activePopup: null,
-        cancelPendingPopup: noop,
-        closeAppMenus: noop,
-        closePopup: noop,
-        contextMenuPointerPosition: () => ({ x: 0, y: 0 }),
-        fitPopup: noop,
-        hasPendingPopup: () => false,
-        isKeyboardContextMenuEvent: () => false,
-        openDeferredPopup: noop,
-        openPopup: noop,
-        pendingPopup: null,
-        registerAppMenuCloser: noop,
-        registerSelectCommitter: noop,
-        renderPopup: noop,
-        resolveContextMenuPopupOptions: () => ({}),
-        setActivePopup: noop,
-        togglePopup: noop,
-      },
-      "ui/scroll-follow.js": { nestedVerticalScrollCanConsume: () => false },
-      "core/actions.js": { closeComposerMenus: noop },
-      "core/action-guards.js": {
-        canScheduleMessage: () => false,
-        canSendMessage: () => false,
-        canStartGoal: () => false,
-        evaluateComposerGuards: () => ({}),
-      },
-      "core/pane-registry.js": {
-        getMainConversationPane: () => null,
-        getMainPaneComposer: () => null,
-        getMainPaneRef: ref => (ref === "metricsNode" ? node : ref === "claudeUsageBtn" ? quota : null),
-        readMainComposerState: () => ({}),
-        readMainSessionState: () => ({
-          selectedId: state.selectedId,
-          creating: state.creating,
-          selectionVersion: state.selectionVersion,
-          messageVersion: state.messageVersion,
-          tokenUsageVersion: state.tokenUsageVersion,
-          thread: state.thread,
-          turns: state.turns,
-        }),
-      },
-      "features/api.js": {
-        api: (path, payload, _rid, signal, options) => {
-          const d = deferred();
-          const req = { ...d, path, payload, signal, options };
-          requests.push(req);
-          return d.promise;
-        },
-      },
-      "features/conversation/compaction.js": { compactionLocked: () => false },
-      "features/conversation/pending-state.js": { pending: null },
-      "features/conversation/receipt-context.js": { receiptActivityForThread: () => null, receiptInView: () => false },
-      "features/conversation/task-plan-scroll.js": { taskPlanScrollHandled: () => false },
-      "features/messages/message-edit.js": { editingMessage: null },
-      "features/queue/state.js": { editingQueuedMessage: null },
-      "features/session/capabilities.js": {
-        activeBackend: () => state.backend,
-        antigravityThreadId: () => false,
-        claudeThreadId: () => false,
-        conversationBackend: () => state.backend,
-        isActiveThread: () => state.active,
-        privateInputScope: s => JSON.stringify(s?.device || null),
-        threadReadOnly: () => false,
-      },
-      "features/session/instances.js": {
-        activeInstanceId: () => state.instance,
-        conversationInstanceId: () => state.instance,
-        sessionInstanceEnabled: () => true,
-      },
-      "features/session/thread-cache.js": {
-        currentThreadDisplay: () => cachedDisplay || state.thread,
-      },
-      "features/session/thread-display.js": {
-        rememberThreadDisplay: (value, options) => {
-          remembered.push({ value, options });
-          if (value?.id === state.selectedId) {
-            cachedDisplay = { ...(cachedDisplay || state.thread), ...value };
-          }
-        },
-      },
-      "features/sidebar/deletion-state.js": { threadDeleted: () => false, threadDeletionLocked: () => false },
-      "features/composer/composer-rules.js": { isThreadOwnedElsewhere: () => false },
-      "features/composer/prompt-editor.js": { focusPromptEditor: noop, resizeComposerInput: noop },
-      "features/composer/send-state.js": {
-        claudeGiveUpDelayMs: 60000,
-        clearPendingFeedbackTimer: noop,
-        pendingFeedbackReady: () => false,
-        setPendingFeedbackTimer: noop,
-      },
-    },
-    globals: {
-      Date: FakeDate,
-      document: state.document,
-      window: { matchMedia: () => ({ matches: reducedMotion }) },
-      matchMedia: () => ({ matches: reducedMotion }),
-      setTimeout: (callback, delay) => {
-        const id = ++timerSeq;
-        timers.set(id, { callback, delay });
-        return id;
-      },
-      clearTimeout: id => timers.delete(id),
-    },
-  });
-
-  const coreStateMod = await loader.importModule("core/state.js");
-  coreStateMod.setConnected(state.connected);
-  coreStateMod.setPageLeaving(state.pageLeaving);
-  coreStateMod.setSession(state.session);
-  const metricsMod = await loader.importModule("features/composer/metrics.js");
-  const composerMod = await loader.importModule("features/composer/composer.js");
-
-  registerCleanup(() => {
-    try { metricsMod.resetComposerMetrics(); } catch {}
-    loader.dispose();
-  });
-
-  const value = (overrides = {}) => {
-    const metrics = {
-      source: "codex-rollout",
-      turnId: "turn-current",
-      inputTokens: 999_952,
-      outputTokens: 48,
-      cachedInputTokens: 968_000,
-      turnTokens: 1_000_000,
-      totalTokens: 5_000_000,
-      steps: 20,
-      durationMs: 18_620,
-      tokensPerSecond: 48,
-      firstTokenMs: 1_240,
-      cacheHitRate: 0.968,
-      ...overrides,
-    };
-    if (metrics.tokensPerSecond != null && metrics.steps > 0 && metrics.outputTokens > 0) {
-      metrics.timedRequests ??= metrics.steps;
-      metrics.timedOutputTokens ??= metrics.outputTokens;
-      metrics.requestDurationMs ??= 1000;
-      if (!Object.hasOwn(metrics, "requestTimingSource")) metrics.requestTimingSource = "client";
-      if (!Object.hasOwn(metrics, "requestTimingVersion")) metrics.requestTimingVersion = 3;
-    }
-    return metrics;
-  };
-
-  const context = {
-    Date: FakeDate,
-    element,
-    get document() { return state.document; },
-    get selectedId() { return state.selectedId; },
-    set selectedId(v) { state.selectedId = v; },
-    get creating() { return state.creating; },
-    set creating(v) { state.creating = v; },
-    get selectionVersion() { return state.selectionVersion; },
-    set selectionVersion(v) { state.selectionVersion = v; },
-    get messageVersion() { return state.messageVersion; },
-    set messageVersion(v) { state.messageVersion = v; },
-    get tokenUsageVersion() { return state.tokenUsageVersion; },
-    set tokenUsageVersion(v) { state.tokenUsageVersion = v; },
-    get thread() { return state.thread; },
-    set thread(v) { state.thread = v; cachedDisplay = null; },
-    get turns() { return state.turns; },
-    set turns(v) { state.turns = v; },
-    get backend() { return state.backend; },
-    set backend(v) { state.backend = v; },
-    get instance() { return state.instance; },
-    set instance(v) { state.instance = v; },
-    get active() { return state.active; },
-    set active(v) { state.active = v; },
-    get connected() { return state.connected; },
-    set connected(v) { state.connected = v; coreStateMod.setConnected(v); },
-    get pageLeaving() { return state.pageLeaving; },
-    set pageLeaving(v) { state.pageLeaving = v; coreStateMod.setPageLeaving(v); },
-    get session() { return state.session; },
-    set session(v) { state.session = v; coreStateMod.setSession(v); },
-    get composerTooltips() { return state.composerTooltips; },
-    set composerTooltips(v) { state.composerTooltips = v; },
-    get composerMetricsState() { return metricsMod.composerMetricsState; },
-    set composerMetricsState(v) { metricsMod.setComposerMetricsState(v); },
-    composerMetricsCompact: metricsMod.composerMetricsCompact,
-    normalizeComposerMetrics: metricsMod.normalizeComposerMetrics,
-    composerMetricsTimingSummary: metricsMod.composerMetricsTimingSummary,
-    composerMetricsDetail: metricsMod.composerMetricsDetail,
-    composerRequestDuration: metricsMod.composerRequestDuration,
-    composerRequestDurationDetail: metricsMod.composerRequestDurationDetail,
-    composerMetricsCacheCountdown: metricsMod.composerMetricsCacheCountdown,
-    composerMetricNumber: metricsMod.composerMetricNumber,
-    fitComposerMetrics: metricsMod.fitComposerMetrics,
-    resetComposerMetrics: metricsMod.resetComposerMetrics,
-    renderComposerMetrics: metricsMod.renderComposerMetrics,
-    syncComposerMetrics: composerMod.syncComposerMetrics,
-  };
-
-  return {
-    context,
-    node,
-    quota,
-    requests,
-    timers,
-    properties,
-    remembered,
-    animations,
-    value,
-    text: () => node.children.map(c => c.textContent).join("  "),
-    tooltip: () => lastTooltip,
-    advance: ms => { now += ms; },
-    complete(index = 0, overrides = {}) {
-      const req = requests[index];
-      const metrics = value(overrides);
-      req.resolve({ ok: true, threadId: req.payload.threadId, backend: req.payload.backend, metrics });
-    },
-    flush: () => flushMicrotasks(4),
-  };
-}
+const composerMetricsHarness = options => createMetricsFixture(registerCleanup, flushMicrotasks, options);
 
 // 公共实例设置页原生 ESM 夹具（真实加载 instance-settings.js 及全套 ui/* 与 instance-settings-cache.js）。
 async function mountInstanceSettingsScenario({
   desktopCapability = true,
-  connection = { mode: "account", authenticated: true, apiName: "", apiUrl: "", email: null, plan: null, canConfigureApi: false, canLogin: false },
+  connection = {
+    mode: "account",
+    authenticated: true,
+    apiName: "",
+    apiUrl: "",
+    email: null,
+    plan: null,
+    canConfigureApi: false,
+    canLogin: false,
+  },
   websocket = { state: "official", enabled: true, canToggle: false, message: "" },
   memories = true,
   backend = "codex",
@@ -457,10 +114,24 @@ async function mountInstanceSettingsScenario({
   capabilityError = "",
   models = [{ model: "gpt-5.4", displayName: "GPT-5.4", supportedReasoningEfforts: [], hiddenByInstance: false }],
   extraSettings = [
-    { id: "remoteCompactionV2", kind: "boolean", label: "Remote Compaction V2", group: "缓存与压缩",
-      description: "", readOnly: false, options: [] },
-    { id: "threadStoreCompression", kind: "boolean", label: "压缩本地聊天历史", group: "高级选项",
-      description: "", readOnly: false, options: [] },
+    {
+      id: "remoteCompactionV2",
+      kind: "boolean",
+      label: "Remote Compaction V2",
+      group: "缓存与压缩",
+      description: "",
+      readOnly: false,
+      options: [],
+    },
+    {
+      id: "threadStoreCompression",
+      kind: "boolean",
+      label: "压缩本地聊天历史",
+      group: "高级选项",
+      description: "",
+      readOnly: false,
+      options: [],
+    },
   ],
   settingsOverrides = {},
   onConfirm = null,
@@ -469,7 +140,11 @@ async function mountInstanceSettingsScenario({
   onReadApi = null,
 } = {}) {
   const makeNode = (tag, className = "", text = "") => {
-    const classes = new Set(String(className || "").split(/\s+/).filter(Boolean));
+    const classes = new Set(
+      String(className || "")
+        .split(/\s+/)
+        .filter(Boolean),
+    );
     const listeners = new Map();
     const styleVars = {};
     const node = {
@@ -482,8 +157,12 @@ async function mountInstanceSettingsScenario({
       attributes: {},
       dataset: {},
       style: {
-        setProperty(k, v) { styleVars[k] = v; },
-        removeProperty(k) { delete styleVars[k]; },
+        setProperty(k, v) {
+          styleVars[k] = v;
+        },
+        removeProperty(k) {
+          delete styleVars[k];
+        },
       },
       hidden: false,
       disabled: false,
@@ -495,11 +174,18 @@ async function mountInstanceSettingsScenario({
       title: "",
       isConnected: true,
       classList: {
-        add(...items) { for (const i of items) classes.add(i); node.className = [...classes].join(" "); },
-        remove(...items) { for (const i of items) classes.delete(i); node.className = [...classes].join(" "); },
+        add(...items) {
+          for (const i of items) classes.add(i);
+          node.className = [...classes].join(" ");
+        },
+        remove(...items) {
+          for (const i of items) classes.delete(i);
+          node.className = [...classes].join(" ");
+        },
         toggle(item, force) {
           const next = force === undefined ? !classes.has(item) : !!force;
-          if (next) classes.add(item); else classes.delete(item);
+          if (next) classes.add(item);
+          else classes.delete(item);
           node.className = [...classes].join(" ");
           return next;
         },
@@ -513,16 +199,27 @@ async function mountInstanceSettingsScenario({
           this.children.push(child);
         }
       },
-      replaceChildren(...children) { this.children = []; this.append(...children); },
+      replaceChildren(...children) {
+        this.children = [];
+        this.append(...children);
+      },
       remove() {
         if (!this.parentNode) return;
         this.parentNode.children = this.parentNode.children.filter(c => c !== this);
         this.parentNode = null;
       },
-      setAttribute(k, v) { this.attributes[k] = String(v); },
-      getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attributes, k) ? this.attributes[k] : null; },
-      removeAttribute(k) { delete this.attributes[k]; },
-      hasAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attributes, k); },
+      setAttribute(k, v) {
+        this.attributes[k] = String(v);
+      },
+      getAttribute(k) {
+        return Object.prototype.hasOwnProperty.call(this.attributes, k) ? this.attributes[k] : null;
+      },
+      removeAttribute(k) {
+        delete this.attributes[k];
+      },
+      hasAttribute(k) {
+        return Object.prototype.hasOwnProperty.call(this.attributes, k);
+      },
       closest(sel) {
         const cls = sel.startsWith(".") ? sel.slice(1) : "";
         for (let cur = this; cur; cur = cur.parentNode) if (cls && cur.classList.contains(cls)) return cur;
@@ -537,21 +234,21 @@ async function mountInstanceSettingsScenario({
           }
           return n.tag === sel.toUpperCase();
         };
-        const walk = n => { for (const c of n.children || []) { if (match(c)) out.push(c); walk(c); } };
+        const walk = n => {
+          for (const c of n.children || []) {
+            if (match(c)) out.push(c);
+            walk(c);
+          }
+        };
         walk(this);
         return out;
       },
-      querySelector(sel) { return this.querySelectorAll(sel)[0] || null; },
+      querySelector(sel) {
+        return this.querySelectorAll(sel)[0] || null;
+      },
       focus() {},
       blur() {},
-      addEventListener(type, fn) {
-        if (!listeners.has(type)) listeners.set(type, []);
-        listeners.get(type).push(fn);
-      },
-      removeEventListener(type, fn) {
-        if (!listeners.has(type)) return;
-        listeners.set(type, listeners.get(type).filter(item => item !== fn));
-      },
+      ...orderedListeners(listeners),
       click() {
         if (this.disabled) return;
         const ev = { target: this, preventDefault() {}, stopPropagation() {} };
@@ -580,8 +277,20 @@ async function mountInstanceSettingsScenario({
     b.onclick = onClick;
     return b;
   };
-  const instances = [{ id: instanceId, backend, label: backend === "antigravity" ? "Antigravity" : backend === "claude" ? "Claude" : "Codex", error: "" }];
-  const apiCalls = [], confirms = [], mountedApiViews = [], notices = [], readCacheRemoved = [], modelCatalogInvalidations = [];
+  const instances = [
+    {
+      id: instanceId,
+      backend,
+      label: backend === "antigravity" ? "Antigravity" : backend === "claude" ? "Claude" : "Codex",
+      error: "",
+    },
+  ];
+  const apiCalls = [];
+  const confirms = [];
+  const mountedApiViews = [];
+  const notices = [];
+  const readCacheRemoved = [];
+  const modelCatalogInvalidations = [];
   let currentWs = { ...websocket };
   let currentConnection = { ...connection };
   const makeRecord = () => ({
@@ -618,38 +327,34 @@ async function mountInstanceSettingsScenario({
     },
   });
 
-  const loader = createHarnessModuleLoader({
-    mocks: {
-      "ui/dom.js": { $: () => null, element, button },
-      "ui/icons.js": { icon: name => makeNode("span", "ui-icon", name) },
-      "ui/clipboard.js": { copyText: asyncNoop },
-      "ui/dialog.js": {
+  const loader = openModules(
+    ["clipboard", "paneRegistry", "coreActions", "optionsState"],
+    {
+      dom: { element, button },
+      icons: { icon: name => makeNode("span", "ui-icon", name) },
+      dialog: {
         confirmAction: async (title, msg, action, danger, className) => {
           const entry = { title, msg, action, danger, className };
           confirms.push(entry);
           return typeof onConfirm === "function" ? Boolean(await onConfirm(entry)) : true;
         },
         createModalDialog: () => ({ open: noop, close: noop, dispose: noop }),
-        openSettingsPrompt: () => null,
       },
-      "ui/notice.js": { notice: (text, isError = false) => { notices.push({ text, isError: Boolean(isError) }); } },
-      "core/pane-registry.js": {
-        getAllRegisteredConversationPanes: () => [],
-        readMainComposerState: () => ({}),
+      notice: {
+        notice: (text, isError = false) => {
+          notices.push({ text, isError: Boolean(isError) });
+        },
       },
-      "core/stores.js": {
+      stores: {
         readCache: {
           get: async () => null,
           put: async () => {},
-          remove: async (...args) => { readCacheRemoved.push(args); },
+          remove: async (...args) => {
+            readCacheRemoved.push(args);
+          },
         },
       },
-      "core/actions.js": {
-        loadModels: async () => [],
-        refreshSkillCatalog: asyncNoop,
-        updateComposer: noop,
-      },
-      "features/api.js": {
+      api: {
         api: async (path, payload) => {
           apiCalls.push({ path, payload: JSON.parse(JSON.stringify(payload)) });
           if (payload.operation === "login" && typeof onLoginApi === "function") {
@@ -667,50 +372,39 @@ async function mountInstanceSettingsScenario({
           return makeRecord();
         },
       },
-      "features/session/capabilities.js": {
-        privateInputScope: s => s?.scope || "",
-      },
-      "features/session/instances.js": {
+      capabilities: { privateInputScope: s => s?.scope || "" },
+      instances: {
         activeInstanceId: () => instanceId,
         availableSessionInstances: () => instances,
-        sessionInstanceEnabled: () => true,
         sessionInstances: instances,
       },
-      "features/session/instance-catalog.js": {
-        setInstanceDisplay: asyncNoop,
-        loadSessionInstances: async () => instances,
-      },
-      "features/session/thread-cache.js": {
+      instanceCatalog: { loadSessionInstances: async () => instances },
+      threadCache: {
         invalidateModelCatalog: async (scopeArg, opts) => {
-          modelCatalogInvalidations.push({
-            scope: scopeArg,
-            opts: opts ? JSON.parse(JSON.stringify(opts)) : opts,
-          });
+          modelCatalogInvalidations.push({ scope: scopeArg, opts: opts ? JSON.parse(JSON.stringify(opts)) : opts });
         },
       },
-      "features/composer/options-state.js": {
-        selectedEffort: "",
-        setSelectedEffort: noop,
-      },
-      "features/settings/shared-state.js": {
-        sharedSettingsState: { epoch: 1, instanceRevision: 1 },
-        sharedSettingsWritable: () => true,
-        subscribeSharedSettings: () => noop,
-      },
-      "features/settings/instance-api-settings.js": {
+      sharedState: { sharedSettingsState: { epoch: 1, instanceRevision: 1 } },
+      instanceApiSettings: {
         mountInstanceApiSettings: opts => {
           mountedApiViews.push(opts);
           return { dispose() {} };
         },
       },
     },
-    globals: {
-      window: { innerWidth: 1200, innerHeight: 800, visualViewport: null, addEventListener() {}, removeEventListener() {} },
+    {
+      window: {
+        innerWidth: 1200,
+        innerHeight: 800,
+        visualViewport: null,
+        addEventListener() {},
+        removeEventListener() {},
+      },
       navigator: { platform: "Win32", userAgent: "" },
       document,
-      localStorage: createMemoryStorage(),
+      localStorage: createBrowserStorage(),
     },
-  });
+  );
 
   let disposed = false;
   const cleanupLoader = () => {
@@ -739,12 +433,17 @@ async function mountInstanceSettingsScenario({
     page,
     section: "general",
     apiTitleElement,
-    onApiSettingsChange: target => apiHeaderEvents.push(target ? { backend: target.backend, label: target.label } : null),
+    onApiSettingsChange: target =>
+      apiHeaderEvents.push(target ? { backend: target.backend, label: target.label } : null),
   });
   const mounted = {
     ...rawMounted,
     dispose() {
-      try { rawMounted.dispose(); } finally { cleanupLoader(); }
+      try {
+        rawMounted.dispose();
+      } finally {
+        cleanupLoader();
+      }
     },
   };
   await mounted.show();
@@ -769,16 +468,25 @@ async function mountInstanceSettingsScenario({
     readCacheRemoved,
     modelCatalogInvalidations,
     findById,
-    setConnection(next) { currentConnection = { ...currentConnection, ...next }; },
+    setConnection(next) {
+      currentConnection = { ...currentConnection, ...next };
+    },
   };
 }
 
 test("Token 弹窗在新轮发起但数据未更新前仍可打开并展示上一轮数据，数据更新后自动刷新，切换会话立即清理", async () => {
-  const h = await composerMetricsHarness(), c = h.context, updates = [], cleared = [];
-  let open = false, currentContent = null, hooks = null;
+  const h = await composerMetricsHarness();
+  const c = h.context;
+  const updates = [];
+  const cleared = [];
+  let open = false;
+  let currentContent = null;
+  let hooks = null;
   c.composerTooltips = {
     isOpen: target => open && target === h.node,
-    setHooks(target, entry) { if (target === h.node) hooks = entry; },
+    setHooks(target, entry) {
+      if (target === h.node) hooks = entry;
+    },
     update(target, _title, content) {
       if (target !== h.node) return;
       currentContent = content;
@@ -789,7 +497,7 @@ test("Token 弹窗在新轮发起但数据未更新前仍可打开并展示上�
       open = false;
       currentContent = null;
       cleared.push(target);
-    }
+    },
   };
   const renderedText = content => {
     if (!content) return "";
@@ -806,11 +514,19 @@ test("Token 弹窗在新轮发起但数据未更新前仍可打开并展示上�
     status: "completed",
     turnStartedAtMs: prevStart,
     turnCompletedAtMs: prevStart + 18_000,
-    items: []
+    items: [],
   });
   c.active = false;
   c.syncComposerMetrics();
-  h.complete(0, { steps: 20, turnTokens: 1_000_000, totalTokens: 5_000_000, requestDurationMs: 1000, outputTokens: 48, timedOutputTokens: 48, durationMs: 18_000 });
+  h.complete(0, {
+    steps: 20,
+    turnTokens: 1_000_000,
+    totalTokens: 5_000_000,
+    requestDurationMs: 1000,
+    outputTokens: 48,
+    timedOutputTokens: 48,
+    durationMs: 18_000,
+  });
   await h.flush();
   const prevContent = updates.at(-1);
   assert.ok(prevContent, "上一轮应生成 Token 详情");
@@ -828,7 +544,11 @@ test("Token 弹窗在新轮发起但数据未更新前仍可打开并展示上�
   open = true;
   hooks.onOpen();
   assert.ok(currentContent, "新一轮数据未更新前点击弹窗必须能正常打开（content 非空）");
-  assert.match(renderedText(currentContent), /本轮1M.*累计5M.*输出速度48tk\/s.*本轮耗时18s.*模型耗时1s/, "更新前弹窗继续展示上一轮完整数据");
+  assert.match(
+    renderedText(currentContent),
+    /本轮1M.*累计5M.*输出速度48tk\/s.*本轮耗时18s.*模型耗时1s/,
+    "更新前弹窗继续展示上一轮完整数据",
+  );
   assert.equal(c.composerMetricsState.durationTimer, null, "展示上一轮冻结数据时不得误启动读秒计时器");
 
   // 3) 新一轮 Token 数据到达后，已打开的弹窗自动刷新为新一轮数据并按新轮启动墙钟读秒。
@@ -843,12 +563,16 @@ test("Token 弹窗在新轮发起但数据未更新前仍可打开并展示上�
     turnTokens: 1300,
     totalTokens: 5_001_300,
     requestDurationMs: 1000,
-    durationMs: 3000
+    durationMs: 3000,
   });
   await h.flush();
   assert.ok(currentContent, "新一轮数据到达后弹窗保持打开");
   assert.notEqual(currentContent.key, prevContent.key, "新一轮数据到达后详情 key 必须变化以触发原地刷新");
-  assert.match(renderedText(currentContent), /本轮1\.3k.*累计5M.*输出速度100tk\/s.*本轮耗时3s.*模型耗时1s/, "新一轮数据到达后弹窗立即显示更新后的新轮数据");
+  assert.match(
+    renderedText(currentContent),
+    /本轮1\.3k.*累计5M.*输出速度100tk\/s.*本轮耗时3s.*模型耗时1s/,
+    "新一轮数据到达后弹窗立即显示更新后的新轮数据",
+  );
   assert.ok(c.composerMetricsState.durationTimer != null, "切到运行中的新一轮数据后应启动每秒墙钟读秒");
 
   // 4) 切换会话 / resetComposerMetrics 仍立即清空并关闭旧浮层。
@@ -858,25 +582,40 @@ test("Token 弹窗在新轮发起但数据未更新前仍可打开并展示上�
 
   // 5) 运行时校验主/侧共享的 composerMetricsTimingSummary 产出平均速度与轮数无障碍说明（并排除 0 速度）。
   const sideSummary = c.composerMetricsTimingSummary(
-    c.normalizeComposerMetrics(h.value({ source: "codex-side", tokensPerSecond: null, requestDurationMs: null, timedRequests: null, timedOutputTokens: null, avgTokensPerSecond: 91.6, avgSpeedTurns: 3 })),
-    { showSnapshot: true, turnDuration: { durationMs: 4000 } }
+    c.normalizeComposerMetrics(
+      h.value({
+        source: "codex-side",
+        tokensPerSecond: null,
+        requestDurationMs: null,
+        timedRequests: null,
+        timedOutputTokens: null,
+        avgTokensPerSecond: 91.6,
+        avgSpeedTurns: 3,
+      }),
+    ),
+    { showSnapshot: true, turnDuration: { durationMs: 4000 } },
   );
   assert.ok(sideSummary.timingData.some(([k, v]) => k === "平均速度" && v === "92tk/s"));
   assert.ok(sideSummary.details.some(line => line.includes("平均速度 92tk/s（3轮均值）")));
   const zeroSummary = c.composerMetricsTimingSummary(
     c.normalizeComposerMetrics(h.value({ source: "codex-side", avgTokensPerSecond: 0, avgSpeedTurns: 1 })),
-    { showSnapshot: true }
+    { showSnapshot: true },
   );
   assert.ok(!zeroSummary.timingData.some(([k]) => k === "平均速度"), "0 速度不进入侧边或主面板弹窗");
 });
 
-
 test("Token 弹窗本轮耗时按墙钟刷新，工具等待期间保留后端仍能确认的请求前缀", async () => {
-  const h = await composerMetricsHarness(), c = h.context;
-  let open = false, currentContent = null, hooks = null, patchTarget = null;
+  const h = await composerMetricsHarness();
+  const c = h.context;
+  let open = false;
+  let currentContent = null;
+  let hooks = null;
+  let patchTarget = null;
   c.composerTooltips = {
     isOpen: target => open && target === h.node,
-    setHooks(target, entry) { if (target === h.node) hooks = entry; },
+    setHooks(target, entry) {
+      if (target === h.node) hooks = entry;
+    },
     update(target, text, content) {
       if (target !== h.node) return;
       if (open && currentContent && content?.patch?.(patchTarget, currentContent)) {
@@ -886,21 +625,33 @@ test("Token 弹窗本轮耗时按墙钟刷新，工具等待期间保留后端�
       }
       h.latestText = text;
     },
-    clearContent(target) { if (target === h.node) { open = false; currentContent = null; hooks = null; } },
+    clearContent(target) {
+      if (target === h.node) {
+        open = false;
+        currentContent = null;
+        hooks = null;
+      }
+    },
   };
   // 模拟会话已运行 41分3秒（2463s），而后端旧观测耗时仅 11m13s（673s）。
   h.advance(3_000_000);
   const startMs = c.Date.now() - 2_463_000;
   c.turns.set("turn-current", { id: "turn-current", status: "inProgress", turnStartedAtMs: startMs, items: [] });
   c.syncComposerMetrics();
-  h.complete(0, { durationMs: 673_000, outputTokens: 99, timedOutputTokens: 99, requestDurationMs: 1000, generationDurationMs: 207_000 });
+  h.complete(0, {
+    durationMs: 673_000,
+    outputTokens: 99,
+    timedOutputTokens: 99,
+    requestDurationMs: 1000,
+    generationDurationMs: 207_000,
+  });
   await h.flush();
   assert.match(h.latestText, /本轮耗时 41m3s/, "执行中本轮耗时应与正文已处理墙钟一致，而非停留在 11m13s");
   assert.equal(c.composerMetricsState.durationTimer, null, "弹窗未展开时不启动每秒计时器");
 
   // 模拟点击展开弹窗：触发 beforeOpen + onOpen，并验证每秒仅原地更新 <b> 不重建弹窗。
   const durationBold = { textContent: "41m3s" };
-  patchTarget = { querySelector: sel => sel === '[data-metric-timing="本轮耗时"] b' ? durationBold : null };
+  patchTarget = { querySelector: sel => (sel === '[data-metric-timing="本轮耗时"] b' ? durationBold : null) };
   hooks.beforeOpen();
   open = true;
   hooks.onOpen();
@@ -919,9 +670,17 @@ test("Token 弹窗本轮耗时按墙钟刷新，工具等待期间保留后端�
   assert.equal(c.composerMetricsState.durationTimer, null);
 
   // 新步骤尚无时长，后端只结算已经配对的旧前缀；不能把新增的 7 步输出算进该前缀。
-  h.advance(2001); c.syncComposerMetrics();
-  h.complete(1, { steps: 27, turnTokens: 3_900_000, outputTokens: 170, timedRequests: 20, timedOutputTokens: 99,
-    requestDurationMs: 1000, durationMs: 673_000 });
+  h.advance(2001);
+  c.syncComposerMetrics();
+  h.complete(1, {
+    steps: 27,
+    turnTokens: 3_900_000,
+    outputTokens: 170,
+    timedRequests: 20,
+    timedOutputTokens: 99,
+    requestDurationMs: 1000,
+    durationMs: 673_000,
+  });
   await h.flush();
   assert.equal(c.composerMetricsState.value.tokensPerSecond, 99, "仅按配对的 99 个输出 token 和 1 秒计算");
   assert.match(h.text(), /^99tk\/s/);
@@ -929,7 +688,13 @@ test("Token 弹窗本轮耗时按墙钟刷新，工具等待期间保留后端�
   // 轮次完成后冻结为终态耗时（不会倒退回旧 metrics.durationMs）；
   // 普通会话转活跃（如发送下一轮或压缩）但未命中 AGY 被动唤醒时，已完成末轮仍保持终态耗时不消失不倒退。
   c.active = false;
-  c.turns.set("turn-current", { id: "turn-current", status: "completed", turnStartedAtMs: startMs, turnCompletedAtMs: startMs + 2_500_000, items: [] });
+  c.turns.set("turn-current", {
+    id: "turn-current",
+    status: "completed",
+    turnStartedAtMs: startMs,
+    turnCompletedAtMs: startMs + 2_500_000,
+    items: [],
+  });
   ++c.messageVersion;
   c.renderComposerMetrics();
   assert.match(h.latestText, /本轮耗时 41m40s/, "轮次完成后应优先使用精确终态起止，不倒退回旧观测耗时");
@@ -950,131 +715,244 @@ test("Token 弹窗本轮耗时按墙钟刷新，工具等待期间保留后端�
     id: "turn-current",
     status: "inProgress",
     turnStartedAtMs: startMs,
-    items: [{ id: "final-1", type: "agentMessage", phase: "final_answer", text: "最终答复", startedAtMs: startMs + 2_463_000 }],
+    items: [
+      {
+        id: "final-1",
+        type: "agentMessage",
+        phase: "final_answer",
+        text: "最终答复",
+        startedAtMs: startMs + 2_463_000,
+      },
+    ],
   });
   ++c.messageVersion;
   c.renderComposerMetrics();
   assert.match(h.latestText, /本轮耗时 41m3s/, "final_answer 流式输出期间应按其起点冻结，不回跳到 11m13s");
 });
 
-
 async function taskPlanScrollHarness() {
   class Node {
     constructor(parent = null) {
-      this.parentElement = parent; this.isConnected = true; this.open = true;
-      this.clientHeight = 120; this.scrollHeight = 600; this.top = 0; this.listeners = new Map();
+      this.parentElement = parent;
+      this.isConnected = true;
+      this.open = true;
+      this.clientHeight = 120;
+      this.scrollHeight = 600;
+      this.top = 0;
+      this.listeners = new Map();
       const classes = new Set();
-      this.classList = { add: value => classes.add(value), remove: value => classes.delete(value), contains: value => classes.has(value) };
+      this.classList = {
+        add: value => classes.add(value),
+        remove: value => classes.delete(value),
+        contains: value => classes.has(value),
+      };
     }
-    get scrollTop() { return this.top; }
-    set scrollTop(value) { this.top = Math.round(Math.max(0, Math.min(this.scrollHeight - this.clientHeight, value))); }
-    addEventListener(name, callback) { this.listeners.set(name, callback); }
-    removeEventListener(name, callback) { if (this.listeners.get(name) === callback) this.listeners.delete(name); }
-    contains(node) { for (; node; node = node.parentElement) if (node === this) return true; return false; }
-    closest() { for (let node = this; node; node = node.parentElement) if (node.plan) return node; return null; }
-    getBoundingClientRect() { return this.plan ? { top: 150, bottom: 270 } : { top: 0, bottom: 300 }; }
+    get scrollTop() {
+      return this.top;
+    }
+    set scrollTop(value) {
+      this.top = Math.round(Math.max(0, Math.min(this.scrollHeight - this.clientHeight, value)));
+    }
+    addEventListener(name, callback) {
+      this.listeners.set(name, callback);
+    }
+    removeEventListener(name, callback) {
+      if (this.listeners.get(name) === callback) this.listeners.delete(name);
+    }
+    contains(node) {
+      for (; node; node = node.parentElement) if (node === this) return true;
+      return false;
+    }
+    closest() {
+      for (let node = this; node; node = node.parentElement) if (node.plan) return node;
+      return null;
+    }
+    getBoundingClientRect() {
+      return this.plan ? { top: 150, bottom: 270 } : { top: 0, bottom: 300 };
+    }
   }
-  let now = 0, scope = 1, frameId = 0;
-  const root = new Node(), list = new Node(new Node(root)), frames = new Map(), deltas = [];
-  root.clientHeight = 300; root.scrollHeight = 1800; root.scrollTop = 500;
-  list.plan = true; list.scrollTop = 160;
-  const windowObj = new Node(), documentObj = new Node(); documentObj.hidden = false;
+  let now = 0;
+  let scope = 1;
+  let frameId = 0;
+  const root = new Node();
+  const list = new Node(new Node(root));
+  const frames = new Map();
+  const deltas = [];
+  root.clientHeight = 300;
+  root.scrollHeight = 1800;
+  root.scrollTop = 500;
+  list.plan = true;
+  list.scrollTop = 160;
+  const windowObj = new Node();
+  const documentObj = new Node();
+  documentObj.hidden = false;
   windowObj.getSelection = () => ({ isCollapsed: true });
 
-  const loader = createHarnessModuleLoader({
+  const loader = loadConfigured({
     globals: {
       Element: Node,
       window: windowObj,
       document: documentObj,
       performance: { now: () => now },
       getComputedStyle: node => ({ overflowY: node.overflow || "visible", lineHeight: "20px", fontSize: "14px" }),
-      requestAnimationFrame: callback => { frames.set(++frameId, callback); return frameId; },
+      requestAnimationFrame: callback => {
+        frames.set(++frameId, callback);
+        return frameId;
+      },
       cancelAnimationFrame: id => frames.delete(id),
     },
   });
-  registerCleanup(() => loader.dispose());
 
-  const { mountTaskPlanScroll, taskPlanScrollHandled } = await loader.importModule("features/conversation/task-plan-scroll.js");
-  const controller = mountTaskPlanScroll(root, { getScope: () => scope, onConversationScroll: delta => deltas.push(delta) });
-  registerCleanup(() => { try { controller.dispose(); } catch {} });
+  const { mountTaskPlanScroll, taskPlanScrollHandled } = await loader.importModule(
+    "features/conversation/task-plan-scroll.js",
+  );
+  const controller = mountTaskPlanScroll(root, {
+    getScope: () => scope,
+    onConversationScroll: delta => deltas.push(delta),
+  });
+  registerCleanup(() => {
+    try {
+      controller.dispose();
+    } catch {}
+  });
 
   const wheel = (deltaY, options = {}) => {
-    const event = { target: list, deltaY, deltaX: 0, deltaMode: 0, cancelable: true, defaultPrevented: false,
-      preventDefault() { this.defaultPrevented = true; }, ...options };
-    root.listeners.get("wheel")?.(event); return event;
+    const event = {
+      target: list,
+      deltaY,
+      deltaX: 0,
+      deltaMode: 0,
+      cancelable: true,
+      defaultPrevented: false,
+      preventDefault() {
+        this.defaultPrevented = true;
+      },
+      ...options,
+    };
+    root.listeners.get("wheel")?.(event);
+    return event;
   };
   const touch = (type, y, options = {}) => {
-    const event = { target: list, touches: type === "touchend" ? [] : [{ identifier: 1, clientX: 80, clientY: y }],
-      defaultPrevented: false, ...options };
-    root.listeners.get(type)?.(event); return event;
+    const event = {
+      target: list,
+      touches: type === "touchend" ? [] : [{ identifier: 1, clientX: 80, clientY: y }],
+      defaultPrevented: false,
+      ...options,
+    };
+    root.listeners.get(type)?.(event);
+    return event;
   };
-  return { root, list, window: windowObj, document: documentObj, frames, deltas, controller, wheel, touch,
-    advance: ms => { now += ms; }, nextScope: () => { ++scope; },
-    frame() { now += 16; const pending = [...frames.values()]; frames.clear(); pending.forEach(callback => callback(now)); },
-    handled: event => taskPlanScrollHandled(event), node: parent => new Node(parent) };
+  return {
+    root,
+    list,
+    window: windowObj,
+    document: documentObj,
+    frames,
+    deltas,
+    controller,
+    wheel,
+    touch,
+    advance: ms => {
+      now += ms;
+    },
+    nextScope: () => {
+      ++scope;
+    },
+    frame() {
+      now += 16;
+      const pending = [...frames.values()];
+      frames.clear();
+      pending.forEach(callback => callback(now));
+    },
+    handled: event => taskPlanScrollHandled(event),
+    node: parent => new Node(parent),
+  };
 }
-
 
 test("任务清单滚轮交接保持位移总量，交接后固定会话，停顿和换会话重新判断", async () => {
   const h = await taskPlanScrollHarness();
   h.list.scrollTop = 460;
   assert.equal(h.wheel(80).defaultPrevented, true);
-  assert.equal(h.list.scrollTop, 480); assert.equal(h.root.scrollTop, 560);
+  assert.equal(h.list.scrollTop, 480);
+  assert.equal(h.root.scrollTop, 560);
   assert.deepEqual(h.deltas, [60]);
   h.wheel(-40);
-  assert.equal(h.list.scrollTop, 480); assert.equal(h.root.scrollTop, 520);
-  h.advance(251); h.wheel(-40);
-  assert.equal(h.list.scrollTop, 440); assert.equal(h.root.scrollTop, 520);
-  h.list.scrollTop = 460; h.wheel(80);
-  h.nextScope(); h.wheel(-40);
+  assert.equal(h.list.scrollTop, 480);
+  assert.equal(h.root.scrollTop, 520);
+  h.advance(251);
+  h.wheel(-40);
+  assert.equal(h.list.scrollTop, 440);
+  assert.equal(h.root.scrollTop, 520);
+  h.list.scrollTop = 460;
+  h.wheel(80);
+  h.nextScope();
+  h.wheel(-40);
   assert.equal(h.list.scrollTop, 440, "新会话不能继承前次交给外层的状态");
   h.controller.dispose();
 });
-
 
 test("任务清单累计触控板小数像素，按行和页换算，保留缩放与其他滚动控件", async () => {
   const h = await taskPlanScrollHarness();
   for (let index = 0; index < 4; index++) h.wheel(0.25);
   assert.equal(h.list.scrollTop, 161, "不能把四次小数位移都舍入丢弃");
-  h.wheel(2, { deltaMode: 1 }); assert.equal(h.list.scrollTop, 201);
-  h.wheel(1, { deltaMode: 2 }); assert.equal(h.list.scrollTop, 321);
-  for (const options of [{ ctrlKey: true }, { metaKey: true }, { shiftKey: true },
-    { deltaX: 100 }, { cancelable: false }, { defaultPrevented: true }]) {
+  h.wheel(2, { deltaMode: 1 });
+  assert.equal(h.list.scrollTop, 201);
+  h.wheel(1, { deltaMode: 2 });
+  assert.equal(h.list.scrollTop, 321);
+  for (const options of [
+    { ctrlKey: true },
+    { metaKey: true },
+    { shiftKey: true },
+    { deltaX: 100 },
+    { cancelable: false },
+    { defaultPrevented: true },
+  ]) {
     const before = h.list.scrollTop;
     const event = h.wheel(40, options);
-    assert.equal(h.list.scrollTop, before); assert.equal(h.handled(event), false);
+    assert.equal(h.list.scrollTop, before);
+    assert.equal(h.handled(event), false);
   }
-  const code = h.node(h.root); code.overflow = "auto";
+  const code = h.node(h.root);
+  code.overflow = "auto";
   assert.equal(h.wheel(50, { target: code }).defaultPrevented, false);
   assert.equal(h.root.scrollTop, 500);
   h.controller.dispose();
 });
 
-
 test("任务清单触摸越过起始边界只交接后段位移，惯性不能跨会话继续", async () => {
   const h = await taskPlanScrollHarness();
-  h.touch("touchstart", 240); h.advance(16);
+  h.touch("touchstart", 240);
+  h.advance(16);
   const first = h.touch("touchmove", 200);
-  assert.equal(h.list.scrollTop, 200); assert.equal(h.root.scrollTop, 500);
+  assert.equal(h.list.scrollTop, 200);
+  assert.equal(h.root.scrollTop, 500);
   assert.equal(h.handled(first), true);
-  h.advance(16); h.touch("touchmove", 100);
-  assert.equal(h.list.scrollTop, 250); assert.equal(h.root.scrollTop, 550);
+  h.advance(16);
+  h.touch("touchmove", 100);
+  assert.equal(h.list.scrollTop, 250);
+  assert.equal(h.root.scrollTop, 550);
   assert.deepEqual(h.deltas, [50]);
-  h.advance(16); h.touch("touchmove", 120);
-  assert.equal(h.list.scrollTop, 250); assert.equal(h.root.scrollTop, 530);
-  h.touch("touchend"); assert.equal(h.frames.size, 1);
-  h.nextScope(); h.frame();
-  assert.equal(h.frames.size, 0); assert.equal(h.root.scrollTop, 530);
+  h.advance(16);
+  h.touch("touchmove", 120);
+  assert.equal(h.list.scrollTop, 250);
+  assert.equal(h.root.scrollTop, 530);
+  h.touch("touchend");
+  assert.equal(h.frames.size, 1);
+  h.nextScope();
+  h.frame();
+  assert.equal(h.frames.size, 0);
+  assert.equal(h.root.scrollTop, 530);
   h.controller.dispose();
 });
-
 
 test("任务清单正文起始滚动不被清单接管，释放后撤销所有手势监听", async () => {
   const h = await taskPlanScrollHarness();
   const event = h.wheel(40, { target: h.root });
   assert.equal(event.defaultPrevented, false);
-  h.root.scrollTop += 40; h.wheel(80);
-  assert.equal(h.list.scrollTop, 160); assert.equal(h.root.scrollTop, 620);
+  h.root.scrollTop += 40;
+  h.wheel(80);
+  assert.equal(h.list.scrollTop, 160);
+  assert.equal(h.root.scrollTop, 620);
   h.controller.dispose();
   assert.equal(h.root.classList.contains("task-plan-scroll-enabled"), false);
   assert.equal(h.root.listeners.size, 0);
@@ -1082,6 +960,44 @@ test("任务清单正文起始滚动不被清单接管，释放后撤销所有�
   assert.equal(h.document.listeners.size, 0);
 });
 
+function mountAgyLogin({ instanceId = "antigravity:wsl:wsl-elves-us", ...hooks } = {}) {
+  return mountInstanceSettingsScenario({
+    backend: "antigravity",
+    instanceId,
+    desktopCapability: true,
+    connection: {
+      mode: "account",
+      authenticated: false,
+      apiName: "",
+      apiUrl: "",
+      email: null,
+      plan: null,
+      canConfigureApi: false,
+      canLogin: true,
+    },
+    ...hooks,
+  });
+}
+
+function mountAgyLogout({ desktopCapability = true, email = "user@example.com", ...hooks }) {
+  return mountInstanceSettingsScenario({
+    backend: "antigravity",
+    instanceId: "antigravity:local",
+    desktopCapability,
+    connection: {
+      mode: "account",
+      authenticated: true,
+      apiName: "",
+      apiUrl: "",
+      email,
+      plan: "Ultra",
+      canConfigureApi: false,
+      canLogin: false,
+      canLogout: true,
+    },
+    ...hooks,
+  });
+}
 
 test("会话实例接入方式、WebSocket 开关、删除 Codex 记忆与本机专属 API 设置入口边界", async () => {
   const mountScenario = mountInstanceSettingsScenario;
@@ -1090,7 +1006,12 @@ test("会话实例接入方式、WebSocket 开关、删除 Codex 记忆与本机
   const remoteNamed = await mountScenario({
     desktopCapability: false,
     connection: { mode: "api", apiName: "我的中转", apiUrl: "http://127.0.0.1:45221/v1", canConfigureApi: false },
-    websocket: { state: "official", enabled: true, canToggle: false, message: "官方 OpenAI 接入由 Codex 原生自动管理 WebSocket。" },
+    websocket: {
+      state: "official",
+      enabled: true,
+      canToggle: false,
+      message: "官方 OpenAI 接入由 Codex 原生自动管理 WebSocket。",
+    },
   });
   assert.equal(remoteNamed.page.querySelector(".instance-identity-api-name")?.textContent, "我的中转");
   assert.equal(remoteNamed.page.querySelector(".instance-identity-url"), null);
@@ -1107,21 +1028,33 @@ test("会话实例接入方式、WebSocket 开关、删除 Codex 记忆与本机
     memories: true,
   });
   assert.equal(desktopUnnamed.page.querySelector(".instance-identity-url")?.textContent, "https://api.example.com/v1");
-  assert.equal(desktopUnnamed.findById("settings-general-memoriesAllowTools")?.disabled, false, "开启记忆总开关后工具记忆开关可用");
-  assert.equal(desktopUnnamed.findById("settings-general-threadStoreCompression")?.type, "checkbox", "压缩本地聊天历史渲染为开关");
+  assert.equal(
+    desktopUnnamed.findById("settings-general-memoriesAllowTools")?.disabled,
+    false,
+    "开启记忆总开关后工具记忆开关可用",
+  );
+  assert.equal(
+    desktopUnnamed.findById("settings-general-threadStoreCompression")?.type,
+    "checkbox",
+    "压缩本地聊天历史渲染为开关",
+  );
 
   // 直接切换 WebSocket 开关保存 supports_websockets，无需探测。
   const wsSwitch = desktopUnnamed.findById("settings-general-responsesWebsocketEnabled");
   assert.equal(wsSwitch?.disabled, false);
   wsSwitch.checked = true;
   wsSwitch.onchange();
-  await new Promise(resolve => setTimeout(resolve, 10));
-  assert.ok(desktopUnnamed.apiCalls.some(call => call.payload.operation === "save" && call.payload.settings?.responsesWebsocketEnabled === true));
+  await delay(10);
+  assert.ok(
+    desktopUnnamed.apiCalls.some(
+      call => call.payload.operation === "save" && call.payload.settings?.responsesWebsocketEnabled === true,
+    ),
+  );
   assert.equal(desktopUnnamed.findById("settings-general-responsesWebsocketEnabled")?.checked, true);
 
   // 点击「删除」按钮经二次危险确认后调用 resetMemories。
   desktopUnnamed.findById("settings-general-resetMemories").click();
-  await new Promise(resolve => setTimeout(resolve, 10));
+  await delay(10);
   assert.equal(desktopUnnamed.confirms.length, 1);
   assert.equal(desktopUnnamed.confirms[0].danger, true);
   assert.ok(desktopUnnamed.apiCalls.some(call => call.payload.operation === "resetMemories"));
@@ -1144,7 +1077,7 @@ test("会话实例接入方式、WebSocket 开关、删除 Codex 记忆与本机
   entryBtn.click();
   assert.deepEqual(desktopUnnamed.apiHeaderEvents.at(-1), { backend: "codex", label: "Codex" });
   desktopUnnamed.mountedApiViews[1].onSaved();
-  await new Promise(resolve => setTimeout(resolve, 10));
+  await delay(10);
   assert.equal(desktopUnnamed.apiHeaderEvents.at(-1), null);
   desktopUnnamed.findById("settings-general-api-entry").click();
   assert.deepEqual(desktopUnnamed.apiHeaderEvents.at(-1), { backend: "codex", label: "Codex" });
@@ -1156,7 +1089,14 @@ test("会话实例接入方式、WebSocket 开关、删除 Codex 记忆与本机
     desktopCapability: true,
     backend: "antigravity",
     instanceId: "antigravity:local",
-    connection: { mode: "api", apiName: "非法中转", apiUrl: "https://api.example.com/v1", email: "user@example.com", plan: "Pro", canConfigureApi: true },
+    connection: {
+      mode: "api",
+      apiName: "非法中转",
+      apiUrl: "https://api.example.com/v1",
+      email: "user@example.com",
+      plan: "Pro",
+      canConfigureApi: true,
+    },
     websocket: { state: "official", enabled: true, canToggle: false, message: "" },
   });
   assert.equal(agyDesktop.page.querySelector(".instance-identity-api-name"), null, "Antigravity 不得渲染 API 名称");
@@ -1170,29 +1110,46 @@ test("会话实例接入方式、WebSocket 开关、删除 Codex 记忆与本机
     desktopCapability: true,
     backend: "codex",
     instanceId: "codex:local",
-    connection: { mode: "account", authenticated: false, apiName: "", apiUrl: "", email: null, plan: null, canConfigureApi: true, canLogin: true },
+    connection: {
+      mode: "account",
+      authenticated: false,
+      apiName: "",
+      apiUrl: "",
+      email: null,
+      plan: null,
+      canConfigureApi: true,
+      canLogin: true,
+    },
     websocket: { state: "official", enabled: true, canToggle: false, message: "" },
   });
-  assert.equal(codexUnconfigured.page.querySelector(".instance-identity-hint")?.textContent, "尚未登录账号或配置 API，任选一种方式接入。");
+  assert.equal(
+    codexUnconfigured.page.querySelector(".instance-identity-hint")?.textContent,
+    "尚未登录账号或配置 API，任选一种方式接入。",
+  );
   assert.ok(codexUnconfigured.findById("settings-general-api-entry"), "未接入 Codex 应显示 API 接入按钮");
   assert.ok(codexUnconfigured.findById("settings-general-login-entry"), "未接入 Codex 应显示账号登录按钮");
   codexUnconfigured.findById("settings-general-api-entry").click();
   assert.equal(codexUnconfigured.mountedApiViews.length, 1, "未接入 Codex 点击 API 接入应进入独立 API 设置页");
   codexUnconfigured.mountedApiViews[0].onBack();
   codexUnconfigured.findById("settings-general-login-entry").click();
-  await new Promise(resolve => setTimeout(resolve, 10));
-  assert.ok(codexUnconfigured.apiCalls.some(call => call.payload.operation === "login" && call.payload.instanceId === "codex:local"));
+  await delay(10);
+  assert.ok(
+    codexUnconfigured.apiCalls.some(
+      call => call.payload.operation === "login" && call.payload.instanceId === "codex:local",
+    ),
+  );
   codexUnconfigured.mounted.dispose();
 
-  const agyUnconfigured = await mountScenario({
-    desktopCapability: true,
-    backend: "antigravity",
-    instanceId: "antigravity:wsl:wsl-elves-us",
-    connection: { mode: "account", authenticated: false, apiName: "", apiUrl: "", email: null, plan: null, canConfigureApi: false, canLogin: true },
-    websocket: { state: "official", enabled: true, canToggle: false, message: "" },
-  });
-  assert.equal(agyUnconfigured.page.querySelector(".instance-identity-hint")?.textContent, "尚未登录账号，登录后即可使用此实例。");
-  assert.equal(agyUnconfigured.findById("settings-general-api-entry"), null, "未登录 Antigravity 不得显示 API 接入按钮");
+  const agyUnconfigured = await mountAgyLogin();
+  assert.equal(
+    agyUnconfigured.page.querySelector(".instance-identity-hint")?.textContent,
+    "尚未登录账号，登录后即可使用此实例。",
+  );
+  assert.equal(
+    agyUnconfigured.findById("settings-general-api-entry"),
+    null,
+    "未登录 Antigravity 不得显示 API 接入按钮",
+  );
   assert.ok(agyUnconfigured.findById("settings-general-login-entry"), "未登录 Antigravity 应显示登录按钮");
   agyUnconfigured.mounted.dispose();
 
@@ -1200,23 +1157,30 @@ test("会话实例接入方式、WebSocket 开关、删除 Codex 记忆与本机
     desktopCapability: false,
     backend: "claude",
     instanceId: "claude:wsl:wsl-elves-us",
-    connection: { mode: "account", authenticated: false, apiName: "", apiUrl: "", email: null, plan: null, canConfigureApi: false, canLogin: false },
+    connection: {
+      mode: "account",
+      authenticated: false,
+      apiName: "",
+      apiUrl: "",
+      email: null,
+      plan: null,
+      canConfigureApi: false,
+      canLogin: false,
+    },
     websocket: { state: "official", enabled: true, canToggle: false, message: "" },
   });
   assert.equal(remoteUnconfigured.findById("settings-general-api-entry"), null, "远程端不得显示 API 接入按钮");
   assert.equal(remoteUnconfigured.findById("settings-general-login-entry"), null, "远程端不得显示登录按钮");
   assert.equal(remoteUnconfigured.page.querySelector(".instance-identity-value")?.children?.[0]?.textContent, "未接入");
-  assert.equal(remoteUnconfigured.page.querySelector(".instance-identity-hint")?.textContent, "请在本机桌面端完成账号登录或 API 接入。");
+  assert.equal(
+    remoteUnconfigured.page.querySelector(".instance-identity-hint")?.textContent,
+    "请在本机桌面端完成账号登录或 API 接入。",
+  );
   remoteUnconfigured.mounted.dispose();
 
   // 5. Antigravity 触发登录前检测需要首次引导：弹窗取消时不得拉起终端；弹窗确认后以 confirmOnboarding=true 启动纯 agy 并进入登录与引导等待态。
   let confirmDuringDisabled = null;
-  const agyNeedOnboardingCancel = await mountScenario({
-    desktopCapability: true,
-    backend: "antigravity",
-    instanceId: "antigravity:wsl:wsl-elves-us",
-    connection: { mode: "account", authenticated: false, apiName: "", apiUrl: "", email: null, plan: null, canConfigureApi: false, canLogin: true },
-    websocket: { state: "official", enabled: true, canToggle: false, message: "" },
+  const agyNeedOnboardingCancel = await mountAgyLogin({
     onLoginApi: async payload => {
       assert.equal(payload.confirmOnboarding, undefined, "取消引导后不得二次发送 confirmOnboarding");
       return {
@@ -1234,7 +1198,7 @@ test("会话实例接入方式、WebSocket 开关、删除 Codex 记忆与本机
     },
   });
   agyNeedOnboardingCancel.findById("settings-general-login-entry").click();
-  await new Promise(resolve => setTimeout(resolve, 15));
+  await delay(15);
   assert.equal(confirmDuringDisabled, true, "引导确认弹窗打开期间登录按钮应保持禁用");
   assert.equal(agyNeedOnboardingCancel.confirms.length, 1, "未完成引导时应弹出引导确认弹窗");
   assert.equal(agyNeedOnboardingCancel.confirms[0].title, "需要先完成 Antigravity 首次引导");
@@ -1245,23 +1209,22 @@ test("会话实例接入方式、WebSocket 开关、删除 Codex 记忆与本机
   assert.equal(
     agyNeedOnboardingCancel.apiCalls.filter(call => call.payload.operation === "login").length,
     1,
-    "取消弹窗后不得发起第二次登录启动请求"
+    "取消弹窗后不得发起第二次登录启动请求",
   );
-  assert.equal(agyNeedOnboardingCancel.findById("settings-general-login-entry")?.disabled, false, "取消后应恢复登录按钮可用");
+  assert.equal(
+    agyNeedOnboardingCancel.findById("settings-general-login-entry")?.disabled,
+    false,
+    "取消后应恢复登录按钮可用",
+  );
   assert.equal(
     agyNeedOnboardingCancel.page.querySelector(".instance-identity-hint")?.textContent,
-    "尚未登录账号，登录后即可使用此实例。"
+    "尚未登录账号，登录后即可使用此实例。",
   );
   agyNeedOnboardingCancel.mounted.dispose();
 
-  const agyNeedOnboardingConfirm = await mountScenario({
-    desktopCapability: true,
-    backend: "antigravity",
-    instanceId: "antigravity:wsl:wsl-elves-us",
-    connection: { mode: "account", authenticated: false, apiName: "", apiUrl: "", email: null, plan: null, canConfigureApi: false, canLogin: true },
-    websocket: { state: "official", enabled: true, canToggle: false, message: "" },
+  const agyNeedOnboardingConfirm = await mountAgyLogin({
     onLoginApi: async payload => {
-      if (!payload.confirmOnboarding) {
+      if (!payload.confirmOnboarding)
         return {
           ok: true,
           launched: false,
@@ -1269,7 +1232,6 @@ test("会话实例接入方式、WebSocket 开关、删除 Codex 记忆与本机
           instanceLabel: "WSL wsl-elves-us",
           command: "wsl.exe -d wsl-elves-us -u elves-test -- agy",
         };
-      }
       return {
         ok: true,
         launched: true,
@@ -1281,7 +1243,7 @@ test("会话实例接入方式、WebSocket 开关、删除 Codex 记忆与本机
     onConfirm: async () => true,
   });
   agyNeedOnboardingConfirm.findById("settings-general-login-entry").click();
-  await new Promise(resolve => setTimeout(resolve, 15));
+  await delay(15);
   const confirmLoginCalls = agyNeedOnboardingConfirm.apiCalls.filter(call => call.payload.operation === "login");
   assert.equal(confirmLoginCalls.length, 2, "确认引导弹窗后应自动发起带 confirmOnboarding=true 的第二次登录请求");
   assert.equal(confirmLoginCalls[0].payload.confirmOnboarding, undefined);
@@ -1289,25 +1251,29 @@ test("会话实例接入方式、WebSocket 开关、删除 Codex 记忆与本机
   assert.equal(agyNeedOnboardingConfirm.confirms.length, 1);
   assert.equal(
     agyNeedOnboardingConfirm.page.querySelector(".instance-identity-hint")?.textContent,
-    "已在终端启动 agy，完成登录与引导后将自动刷新，也可点击重新读取。"
+    "已在终端启动 agy，完成登录与引导后将自动刷新，也可点击重新读取。",
   );
   assert.ok(
     agyNeedOnboardingConfirm.notices.some(n => !n.isError && n.text.includes("请依次完成登录与首次引导")),
-    "拉起纯 agy 后应展示登录与引导提示"
+    "拉起纯 agy 后应展示登录与引导提示",
   );
   // 模拟外部登录与引导完成后刷新设置页，接入方式应自动收敛为已登录状态。
-  agyNeedOnboardingConfirm.setConnection({ authenticated: true, canLogin: false, email: "tester@example.com", plan: "Pro" });
+  agyNeedOnboardingConfirm.setConnection({
+    authenticated: true,
+    canLogin: false,
+    email: "tester@example.com",
+    plan: "Pro",
+  });
   await agyNeedOnboardingConfirm.mounted.show(true);
-  assert.equal(agyNeedOnboardingConfirm.page.querySelector(".instance-identity-email")?.textContent, "tes***@example.com");
+  assert.equal(
+    agyNeedOnboardingConfirm.page.querySelector(".instance-identity-email")?.textContent,
+    "tes***@example.com",
+  );
   agyNeedOnboardingConfirm.mounted.dispose();
 
   // 6. 已完成首次引导的 Antigravity 点击登录直接启动 agy acp --login，不弹出确认弹窗。
-  const agyOnboarded = await mountScenario({
-    desktopCapability: true,
-    backend: "antigravity",
+  const agyOnboarded = await mountAgyLogin({
     instanceId: "antigravity:local",
-    connection: { mode: "account", authenticated: false, apiName: "", apiUrl: "", email: null, plan: null, canConfigureApi: false, canLogin: true },
-    websocket: { state: "official", enabled: true, canToggle: false, message: "" },
     onLoginApi: async () => ({
       ok: true,
       launched: true,
@@ -1317,22 +1283,17 @@ test("会话实例接入方式、WebSocket 开关、删除 Codex 记忆与本机
     }),
   });
   agyOnboarded.findById("settings-general-login-entry").click();
-  await new Promise(resolve => setTimeout(resolve, 15));
+  await delay(15);
   assert.equal(agyOnboarded.confirms.length, 0, "已完成引导的 Antigravity 不得弹出引导确认弹窗");
   assert.equal(
     agyOnboarded.page.querySelector(".instance-identity-hint")?.textContent,
-    "已在终端启动 agy acp --login，完成登录后将自动刷新，也可点击重新读取。"
+    "已在终端启动 agy acp --login，完成登录后将自动刷新，也可点击重新读取。",
   );
   agyOnboarded.mounted.dispose();
 
   // 7. 弹窗等待期间外部刷新已变为已登录时，即便确认弹窗返回 true 也不得再拉起终端。
   let resolveDeferredConfirm = null;
-  const agyExternalLoginWhileConfirming = await mountScenario({
-    desktopCapability: true,
-    backend: "antigravity",
-    instanceId: "antigravity:wsl:wsl-elves-us",
-    connection: { mode: "account", authenticated: false, apiName: "", apiUrl: "", email: null, plan: null, canConfigureApi: false, canLogin: true },
-    websocket: { state: "official", enabled: true, canToggle: false, message: "" },
+  const agyExternalLoginWhileConfirming = await mountAgyLogin({
     onLoginApi: async () => ({
       ok: true,
       launched: false,
@@ -1340,96 +1301,100 @@ test("会话实例接入方式、WebSocket 开关、删除 Codex 记忆与本机
       instanceLabel: "WSL wsl-elves-us",
       command: "wsl.exe -d wsl-elves-us -u elves-test -- agy",
     }),
-    onConfirm: () => new Promise(resolve => { resolveDeferredConfirm = resolve; }),
+    onConfirm: () =>
+      new Promise(resolve => {
+        resolveDeferredConfirm = resolve;
+      }),
   });
   agyExternalLoginWhileConfirming.findById("settings-general-login-entry").click();
-  await new Promise(resolve => setTimeout(resolve, 15));
+  await delay(15);
   assert.equal(typeof resolveDeferredConfirm, "function", "应进入确认弹窗等待态");
-  agyExternalLoginWhileConfirming.setConnection({ authenticated: true, canLogin: false, email: "done@example.com", plan: "Pro" });
+  agyExternalLoginWhileConfirming.setConnection({
+    authenticated: true,
+    canLogin: false,
+    email: "done@example.com",
+    plan: "Pro",
+  });
   await agyExternalLoginWhileConfirming.mounted.show(true);
   resolveDeferredConfirm(true);
-  await new Promise(resolve => setTimeout(resolve, 15));
+  await delay(15);
   assert.equal(
     agyExternalLoginWhileConfirming.apiCalls.filter(call => call.payload.operation === "login").length,
     1,
-    "弹窗期间已登录时不得再二次请求拉起终端"
+    "弹窗期间已登录时不得再二次请求拉起终端",
   );
-  assert.equal(agyExternalLoginWhileConfirming.page.querySelector(".instance-identity-email")?.textContent, "don***@example.com");
+  assert.equal(
+    agyExternalLoginWhileConfirming.page.querySelector(".instance-identity-email")?.textContent,
+    "don***@example.com",
+  );
   agyExternalLoginWhileConfirming.mounted.dispose();
 
   // 8. Antigravity 1.5.28+ 本机桌面端退出登录（canLogout=true）：取消弹窗不调 logout；确认后调用 operation="logout" 并切回未登录；远程端/旧版严格隐藏按钮。
-  const agyLogoutCancel = await mountScenario({
-    desktopCapability: true,
-    backend: "antigravity",
-    instanceId: "antigravity:local",
-    connection: { mode: "account", authenticated: true, apiName: "", apiUrl: "", email: "user@example.com", plan: "Ultra", canConfigureApi: false, canLogin: false, canLogout: true },
-    websocket: { state: "official", enabled: true, canToggle: false, message: "" },
-    onConfirm: async () => false,
-  });
+  const agyLogoutCancel = await mountAgyLogout({ onConfirm: async () => false });
   const logoutBtnCancel = agyLogoutCancel.findById("settings-general-logout-entry");
   assert.ok(logoutBtnCancel, "本机桌面端已登录且 canLogout=true 的 Antigravity 应显示退出登录按钮");
   logoutBtnCancel.click();
-  await new Promise(resolve => setTimeout(resolve, 15));
+  await delay(15);
   assert.equal(agyLogoutCancel.confirms.length, 1);
   assert.equal(agyLogoutCancel.confirms[0].danger, true);
   assert.equal(agyLogoutCancel.confirms[0].action, "退出登录");
-  assert.equal(agyLogoutCancel.apiCalls.filter(call => call.payload.operation === "logout").length, 0, "取消确认后不得调用 logout");
+  assert.equal(
+    agyLogoutCancel.apiCalls.filter(call => call.payload.operation === "logout").length,
+    0,
+    "取消确认后不得调用 logout",
+  );
   agyLogoutCancel.mounted.dispose();
 
-  const agyLogoutConfirm = await mountScenario({
-    desktopCapability: true,
-    backend: "antigravity",
-    instanceId: "antigravity:local",
-    connection: { mode: "account", authenticated: true, apiName: "", apiUrl: "", email: "user@example.com", plan: "Ultra", canConfigureApi: false, canLogin: false, canLogout: true },
-    websocket: { state: "official", enabled: true, canToggle: false, message: "" },
+  const agyLogoutConfirm = await mountAgyLogout({
     onConfirm: async () => true,
     onLogoutApi: async () => {
-      agyLogoutConfirm.setConnection({ authenticated: false, email: null, plan: null, canLogin: true, canLogout: false });
+      agyLogoutConfirm.setConnection({
+        authenticated: false,
+        email: null,
+        plan: null,
+        canLogin: true,
+        canLogout: false,
+      });
       return { ok: true, loggedOut: true, message: "已退出 Antigravity 账号登录。" };
     },
   });
   agyLogoutConfirm.findById("settings-general-logout-entry").click();
-  await new Promise(resolve => setTimeout(resolve, 25));
+  await delay(25);
   assert.equal(agyLogoutConfirm.apiCalls.filter(call => call.payload.operation === "logout").length, 1);
   assert.ok(agyLogoutConfirm.notices.some(n => !n.isError && n.text.includes("已退出 Antigravity 账号登录")));
   assert.equal(agyLogoutConfirm.findById("settings-general-logout-entry"), null, "退出成功后不应再展示退出登录按钮");
   assert.ok(agyLogoutConfirm.findById("settings-general-login-entry"), "退出成功后应原地切回登录按钮");
   agyLogoutConfirm.mounted.dispose();
 
-  const agyRemoteNoLogout = await mountScenario({
-    desktopCapability: false,
-    backend: "antigravity",
-    instanceId: "antigravity:local",
-    connection: { mode: "account", authenticated: true, apiName: "", apiUrl: "", email: "user@example.com", plan: "Ultra", canConfigureApi: false, canLogin: false, canLogout: true },
-    websocket: { state: "official", enabled: true, canToggle: false, message: "" },
-  });
-  assert.equal(agyRemoteNoLogout.findById("settings-general-logout-entry"), null, "远程端即使收到 canLogout=true 也不得展示退出登录按钮");
+  const agyRemoteNoLogout = await mountAgyLogout({ desktopCapability: false });
+  assert.equal(
+    agyRemoteNoLogout.findById("settings-general-logout-entry"),
+    null,
+    "远程端即使收到 canLogout=true 也不得展示退出登录按钮",
+  );
   agyRemoteNoLogout.mounted.dispose();
 
   // 9. Antigravity 退出登录进行中锁定实例切换与重新读取；退出成功但后续 refresh(true) 失败时，
   //    必须已清除缓存并原地收敛为未登录按钮，绝不残留旧邮箱或误报退出失败。
   let resolveDeferredLogout = null;
   let failReadsAfterLogout = false;
-  const agyLogoutBusyAndRefreshFail = await mountScenario({
-    desktopCapability: true,
-    backend: "antigravity",
-    instanceId: "antigravity:local",
-    connection: { mode: "account", authenticated: true, apiName: "", apiUrl: "", email: "stale@example.com", plan: "Ultra", canConfigureApi: false, canLogin: false, canLogout: true },
-    websocket: { state: "official", enabled: true, canToggle: false, message: "" },
+  const agyLogoutBusyAndRefreshFail = await mountAgyLogout({
+    email: "stale@example.com",
     onConfirm: async () => true,
-    onLogoutApi: () => new Promise(resolve => {
-      resolveDeferredLogout = () => {
-        failReadsAfterLogout = true;
-        resolve({ ok: true, loggedOut: true, message: "已退出 Antigravity 账号登录。" });
-      };
-    }),
+    onLogoutApi: () =>
+      new Promise(resolve => {
+        resolveDeferredLogout = () => {
+          failReadsAfterLogout = true;
+          resolve({ ok: true, loggedOut: true, message: "已退出 Antigravity 账号登录。" });
+        };
+      }),
     onReadApi: async (_payload, makeRecord) => {
       if (failReadsAfterLogout) throw new Error("模拟网络抖动");
       return makeRecord();
     },
   });
   agyLogoutBusyAndRefreshFail.findById("settings-general-logout-entry").click();
-  await new Promise(resolve => setTimeout(resolve, 15));
+  await delay(15);
   assert.equal(typeof resolveDeferredLogout, "function", "应进入 logging_out 异步请求窗口");
   const instanceSelect = agyLogoutBusyAndRefreshFail.findById("settings-general-instance");
   const reloadBtn = agyLogoutBusyAndRefreshFail.page
@@ -1438,39 +1403,42 @@ test("会话实例接入方式、WebSocket 开关、删除 Codex 记忆与本机
   assert.equal(instanceSelect?.disabled, true, "logging_out 期间必须锁定实例切换下拉");
   assert.equal(reloadBtn?.disabled, true, "logging_out 期间必须锁定重新读取按钮");
   resolveDeferredLogout();
-  await new Promise(resolve => setTimeout(resolve, 25));
+  await delay(25);
   assert.ok(agyLogoutBusyAndRefreshFail.readCacheRemoved.length >= 1, "退出成功后必须清除持久化缓存");
   assert.deepEqual(
     agyLogoutBusyAndRefreshFail.modelCatalogInvalidations.at(-1),
     { scope: "local", opts: { mode: "hard", instanceId: "antigravity:local", notifySidePanes: true } },
-    "退出成功后必须按授权 scope 与目标 instanceId 硬失效模型目录缓存"
+    "退出成功后必须按授权 scope 与目标 instanceId 硬失效模型目录缓存",
   );
-  assert.equal(agyLogoutBusyAndRefreshFail.findById("settings-general-logout-entry"), null, "refresh 失败也不得残留退出按钮");
-  assert.equal(agyLogoutBusyAndRefreshFail.page.querySelector(".instance-identity-email"), null, "refresh 失败也不得残留旧账号邮箱");
+  assert.equal(
+    agyLogoutBusyAndRefreshFail.findById("settings-general-logout-entry"),
+    null,
+    "refresh 失败也不得残留退出按钮",
+  );
+  assert.equal(
+    agyLogoutBusyAndRefreshFail.page.querySelector(".instance-identity-email"),
+    null,
+    "refresh 失败也不得残留旧账号邮箱",
+  );
   const loginAfterRefreshFail = agyLogoutBusyAndRefreshFail.findById("settings-general-login-entry");
   assert.ok(loginAfterRefreshFail, "退出成功后即使 refresh 失败也应收敛展示登录按钮");
   assert.equal(loginAfterRefreshFail.disabled, false, "logout 成功后即使 refresh(true) 失败，登录按钮也必须保持可点击");
   assert.equal(
     agyLogoutBusyAndRefreshFail.notices.some(n => n.isError && n.text.includes("退出登录失败")),
     false,
-    "logout 已成功后 refresh 失败不得误弹退出登录失败提示"
+    "logout 已成功后 refresh 失败不得误弹退出登录失败提示",
   );
   assert.equal(instanceSelect?.disabled, false, "退出收尾后应恢复实例切换下拉");
   assert.equal(reloadBtn?.disabled, false, "退出收尾后应恢复重新读取按钮");
   agyLogoutBusyAndRefreshFail.mounted.dispose();
 });
 
-
 test("Claude 本机独立 API 设置页采用单表合并模型映射（4 档固定角色 + 自定义追加行 + 鉴权切换）", async () => {
-
   const makeNode = (tag, cls = "", text = "") => {
     const attrs = new Map();
     const listeners = new Map();
     const styleVars = {};
-    const node = {
-      tagName: String(tag).toUpperCase(),
-      className: cls,
-      textContent: text,
+    const node = testNode(tag, cls, text, {
       value: "",
       type: "",
       checked: false,
@@ -1486,54 +1454,28 @@ test("Claude 本机独立 API 设置页采用单表合并模型映射（4 档固
       name: "",
       tabIndex: 0,
       title: "",
-      dataset: {},
       style: {
-        setProperty(k, v) { styleVars[k] = v; },
-        removeProperty(k) { delete styleVars[k]; },
+        setProperty(k, v) {
+          styleVars[k] = v;
+        },
+        removeProperty(k) {
+          delete styleVars[k];
+        },
       },
-      children: [],
-      parentNode: null,
-      isConnected: true,
-      classList: {
-        add(...names) { node.className = [...new Set([...node.className.split(/\s+/).filter(Boolean), ...names])].join(" "); },
-        remove(...names) { node.className = node.className.split(/\s+/).filter(c => c && !names.includes(c)).join(" "); },
-        contains(name) { return node.className.split(/\s+/).includes(name); },
+      setAttribute(k, v) {
+        attrs.set(k, String(v));
       },
-      append(...items) {
-        for (const item of items) {
-          if (item == null) continue;
-          const child = typeof item === "string" ? makeNode("#text", "", item) : item;
-          child.parentNode = node;
-          node.children.push(child);
-        }
+      getAttribute(k) {
+        return attrs.get(k) ?? null;
       },
-      replaceChildren(...items) { node.children = []; node.append(...items); },
-      remove() {
-        if (node.parentNode) {
-          const idx = node.parentNode.children.indexOf(node);
-          if (idx >= 0) node.parentNode.children.splice(idx, 1);
-          node.parentNode = null;
-        }
-        node.isConnected = false;
+      removeAttribute(k) {
+        attrs.delete(k);
       },
-      contains(target) {
-        let cur = target;
-        while (cur) { if (cur === node) return true; cur = cur.parentNode; }
-        return false;
-      },
-      setAttribute(k, v) { attrs.set(k, String(v)); },
-      getAttribute(k) { return attrs.get(k) ?? null; },
-      removeAttribute(k) { attrs.delete(k); },
-      addEventListener(type, fn) {
-        if (!listeners.has(type)) listeners.set(type, []);
-        listeners.get(type).push(fn);
-      },
-      removeEventListener(type, fn) {
-        if (!listeners.has(type)) return;
-        listeners.set(type, listeners.get(type).filter(item => item !== fn));
-      },
+      ...orderedListeners(listeners),
       focus() {},
-      getBoundingClientRect() { return { left: 100, top: 200, right: 320, bottom: 236, width: 220, height: 36 }; },
+      getBoundingClientRect() {
+        return { left: 100, top: 200, right: 320, bottom: 236, width: 220, height: 36 };
+      },
       click() {
         if (node.disabled) return;
         const ev = { target: node, preventDefault() {} };
@@ -1568,7 +1510,7 @@ test("Claude 本机独立 API 设置页采用单表合并模型映射（4 档固
         }
         return node.querySelectorAll(sel)[0] || null;
       },
-    };
+    });
     return node;
   };
 
@@ -1588,10 +1530,10 @@ test("Claude 本机独立 API 设置页采用单表合并模型映射（4 档固
     const apiCalls = [];
     const savedResults = [];
     const notices = [];
-    const loader = createHarnessModuleLoader({
-      mocks: {
-        "ui/dom.js": {
-          $: () => null,
+    const loader = loadFixture(
+      ["dialog"],
+      {
+        dom: {
           element: (tag, cls = "", text = "") => makeNode(tag, cls, text),
           button: (label, aria, onClick, cls = "") => {
             const b = makeNode("button", cls, label);
@@ -1601,10 +1543,9 @@ test("Claude 本机独立 API 设置页采用单表合并模型映射（4 档固
             return b;
           },
         },
-        "ui/icons.js": { icon: name => makeNode("span", "ui-icon", name) },
-        "ui/dialog.js": { confirmAction: async () => true },
-        "ui/notice.js": { notice: (msg, isErr) => notices.push({ msg, isErr: !!isErr }) },
-        "features/api.js": {
+        icons: { icon: name => makeNode("span", "ui-icon", name) },
+        notice: { notice: (msg, isErr) => notices.push({ msg, isErr: !!isErr }) },
+        api: {
           api: async (endpoint, payload) => {
             apiCalls.push({ endpoint, payload: JSON.parse(JSON.stringify(payload)) });
             if (payload.operation === "read") {
@@ -1634,18 +1575,19 @@ test("Claude 本机独立 API 设置页采用单表合并模型映射（4 档固
           },
         },
       },
-      globals: {
+      {
         document: documentObj,
         window: { innerWidth: 1200, innerHeight: 800, addEventListener() {}, removeEventListener() {}, setTimeout },
       },
-    });
-    registerCleanup(() => loader.dispose());
+    );
 
     const apiMod = await loader.importModule("features/settings/instance-api-settings.js");
     let focusedOuterTitle = false;
     const outerTitle = makeNode("h3", "appearance-panel-title", "API 设置");
     outerTitle.id = "appearance-types-title";
-    outerTitle.focus = () => { focusedOuterTitle = true; };
+    outerTitle.focus = () => {
+      focusedOuterTitle = true;
+    };
     const view = apiMod.mountInstanceApiSettings({
       container,
       instanceId: "claude:wsl:test",
@@ -1654,13 +1596,16 @@ test("Claude 本机独立 API 设置页采用单表合并模型映射（4 档固
       titleElement: outerTitle,
       onSaved: res => savedResults.push(res),
     });
-    await new Promise(resolve => setTimeout(resolve, 10));
+    await delay(10);
 
     // 1. 渲染验证：方案 B 子页不再渲染重复内部标题与副标题，直接由面包屑进入表单；4 行固定角色（无删除按钮），标题为「模型映射」。
     assert.equal(container.querySelector(".instance-api-heading"), null, "子页不再渲染重复的内部 API 设置标题区");
     assert.equal(container.querySelector("h3"), null, "子页内部不得出现第二个 API 设置标题");
     assert.ok(container.querySelector(".instance-api-breadcrumb"), "子页保留顶部返回面包屑");
-    assert.equal(container.querySelector(".instance-api-settings-page")?.getAttribute("aria-labelledby"), "appearance-types-title");
+    assert.equal(
+      container.querySelector(".instance-api-settings-page")?.getAttribute("aria-labelledby"),
+      "appearance-types-title",
+    );
     assert.equal(focusedOuterTitle, true, "读取完成后焦点应移至外层顶部主标题");
     const tbody = container.querySelector("tbody");
     const initialRows = tbody.querySelectorAll("tr");
@@ -1673,17 +1618,24 @@ test("Claude 本机独立 API 设置页采用单表合并模型映射（4 档固
     assert.equal(container.querySelector(".instance-api-map-table") !== null, true);
     assert.equal(container.querySelector(".instance-api-map-desc"), null, "模型映射不显示描述信息");
     assert.deepEqual(
-      container.querySelector(".instance-api-map-table").querySelectorAll("th").map(th => th.textContent),
+      container
+        .querySelector(".instance-api-map-table")
+        .querySelectorAll("th")
+        .map(th => th.textContent),
       ["模型角色", "菜单显示名", "实际请求模型", "支持 1M", ""],
     );
 
     // 2. 切换鉴权方式为 api_key，点「手动添加」追加 1 行自定义模型并从组合框选择 deepseek-reasoner。
-    const apiKeyAuthBtn = container.querySelectorAll(".instance-api-auth-btn").find(b => b.dataset.authMode === "api_key");
+    const apiKeyAuthBtn = container
+      .querySelectorAll(".instance-api-auth-btn")
+      .find(b => b.dataset.authMode === "api_key");
     assert.ok(apiKeyAuthBtn);
     apiKeyAuthBtn.click();
     assert.equal(apiKeyAuthBtn.getAttribute("aria-pressed"), "true");
 
-    const addBtn = container.querySelectorAll(".instance-api-btn").find(b => b.getAttribute("aria-label") === "手动添加模型");
+    const addBtn = container
+      .querySelectorAll(".instance-api-btn")
+      .find(b => b.getAttribute("aria-label") === "手动添加模型");
     assert.ok(addBtn);
     addBtn.click();
     const rowsAfterAdd = tbody.querySelectorAll("tr");
@@ -1707,7 +1659,9 @@ test("Claude 本机独立 API 设置页采用单表合并模型映射（4 档固
     assert.equal(customReq.getAttribute("aria-expanded"), "false");
     assert.equal(customReq.getAttribute("aria-activedescendant"), null);
     customReq.onfocus();
-    const dsOption2 = body.querySelectorAll(".instance-api-model-option").find(opt => opt.textContent === "deepseek-reasoner");
+    const dsOption2 = body
+      .querySelectorAll(".instance-api-model-option")
+      .find(opt => opt.textContent === "deepseek-reasoner");
     dsOption2.onmousedown({ preventDefault() {} });
     assert.equal(customReq.value, "deepseek-reasoner");
     assert.equal(customAlias.value, "deepseek-reasoner", "空显示名应跟随组合框选择同步填入");
@@ -1740,10 +1694,10 @@ test("Claude 本机独立 API 设置页采用单表合并模型映射（4 档固
     let readAttempt = 0;
     const errContainer = makeNode("div");
     const errBody = makeNode("body");
-    const errLoader = createHarnessModuleLoader({
-      mocks: {
-        "ui/dom.js": {
-          $: () => null,
+    const errLoader = loadFixture(
+      ["dialog", "notice"],
+      {
+        dom: {
           element(tag, className, text) {
             return makeNode(tag, className || "", text === undefined ? "" : String(text));
           },
@@ -1755,16 +1709,14 @@ test("Claude 本机独立 API 设置页采用单表合并模型映射（4 档固
             return node;
           },
         },
-        "ui/icons.js": {
+        icons: {
           icon: name => {
             const node = makeNode("span", "ui-icon");
             node.dataset.icon = name;
             return node;
           },
         },
-        "ui/dialog.js": { confirmAction: async () => true },
-        "ui/notice.js": { notice: noop },
-        "features/api.js": {
+        api: {
           api: async (_endpoint, payload) => {
             if (payload.operation === "read") {
               readAttempt += 1;
@@ -1787,7 +1739,7 @@ test("Claude 本机独立 API 设置页采用单表合并模型映射（4 档固
           },
         },
       },
-      globals: {
+      {
         document: {
           body: errBody,
           createElement: tag => makeNode(tag),
@@ -1804,8 +1756,7 @@ test("Claude 本机独立 API 设置页采用单表合并模型映射（4 档固
           removeEventListener() {},
         },
       },
-    });
-    registerCleanup(() => errLoader.dispose());
+    );
 
     const errApiMod = await errLoader.importModule("features/settings/instance-api-settings.js");
     const errView = errApiMod.mountInstanceApiSettings({
@@ -1814,7 +1765,7 @@ test("Claude 本机独立 API 设置页采用单表合并模型映射（4 档固
       instanceLabel: "Claude · WSL",
       backend: "claude",
     });
-    await new Promise(resolve => setTimeout(resolve, 10));
+    await delay(10);
     const errForm = errContainer.querySelector("form");
     const errBlock = errContainer.querySelector(".instance-api-load-error");
     assert.equal(errForm.hidden, true, "读取失败时不得继续展示无效空表单");
@@ -1823,13 +1774,19 @@ test("Claude 本机独立 API 设置页采用单表合并模型映射（4 档固
     const retryBtn = errBlock.querySelectorAll(".instance-api-btn").find(b => b.classList.contains("primary"));
     assert.ok(retryBtn);
     retryBtn.click();
-    await new Promise(resolve => setTimeout(resolve, 10));
+    await delay(10);
     assert.equal(readAttempt, 2);
     assert.equal(errBlock.hidden, true, "重试成功后应隐藏错误缺省状态");
     assert.equal(errForm.hidden, false, "重试成功后应恢复表单");
     // 手输 [1m] 后缀与 supports1m 复选框语义等价，且不影响脏状态判断。
-    const sonnetReq = errForm.querySelector("tbody").querySelectorAll("tr")[0].querySelector("input[data-field='request']");
-    const sonnet1m = errForm.querySelector("tbody").querySelectorAll("tr")[0].querySelector("input[data-field='supports1m']");
+    const sonnetReq = errForm
+      .querySelector("tbody")
+      .querySelectorAll("tr")[0]
+      .querySelector("input[data-field='request']");
+    const sonnet1m = errForm
+      .querySelector("tbody")
+      .querySelectorAll("tr")[0]
+      .querySelector("input[data-field='supports1m']");
     sonnet1m.checked = false;
     sonnet1m.onchange();
     assert.equal(errView.isDirty(), true);
@@ -1858,16 +1815,24 @@ test("Claude 本机独立 API 设置页采用单表合并模型映射（4 档固
   assert.ok(styleCss.hasDeclaration(".instance-api-model-table", "width", "100%", { media: null }));
   assert.ok(styleCss.hasDeclaration(".instance-api-model-table", "min-width", "0", { media: null }));
   assert.equal(styleCss.hasAnyDeclaration(/^\.instance-api-map-table col\.(?:alias|request)$/, "width"), false);
-  assert.ok(styleCss.hasDeclaration(".appearance-screen .instance-api-settings-page .instance-api-input", "width", "100%"));
-  assert.ok(styleCss.hasDeclaration(".appearance-screen .instance-api-settings-page .instance-api-input", "min-width", "0"));
   assert.ok(
-    styleCss.hasDeclaration(".instance-api-context-input", "text-align", "left")
-      && styleCss.hasDeclaration(".instance-api-context-input", "font-variant-numeric", "tabular-nums"),
+    styleCss.hasDeclaration(".appearance-screen .instance-api-settings-page .instance-api-input", "width", "100%"),
+  );
+  assert.ok(
+    styleCss.hasDeclaration(".appearance-screen .instance-api-settings-page .instance-api-input", "min-width", "0"),
+  );
+  assert.ok(
+    styleCss.hasDeclaration(".instance-api-context-input", "text-align", "left") &&
+      styleCss.hasDeclaration(".instance-api-context-input", "font-variant-numeric", "tabular-nums"),
     "API 设置模型列表上下文窗口数字框应统一左对齐并保留等宽数字",
   );
   assert.equal(styleCss.hasAnyDeclaration(".instance-api-context-input", "text-align", "right"), false);
   assert.ok(styleCss.hasDeclaration(".ui-input-action-wrap", "--ui-input-height", "36px", { media: null }));
-  assert.ok(styleCss.hasDeclaration(".ui-input-action-wrap", "--ui-input-pad-x", /^var\(--ui-control-pad-x,\s*10px\)$/, { media: null }));
+  assert.ok(
+    styleCss.hasDeclaration(".ui-input-action-wrap", "--ui-input-pad-x", /^var\(--ui-control-pad-x,\s*10px\)$/, {
+      media: null,
+    }),
+  );
   assert.ok(styleCss.hasDeclaration(".ui-input-action-wrap", "display", "flex", { media: null }));
   assert.ok(styleCss.hasDeclaration(".ui-input-action-wrap", "align-items", "center", { media: null }));
   assert.ok(styleCss.hasDeclaration(".ui-input-action-btn", "display", "inline-flex", { media: null }));
@@ -1878,37 +1843,86 @@ test("Claude 本机独立 API 设置页采用单表合并模型映射（4 档固
   assert.ok(styleCss.hasDeclaration(".ui-input-action-btn", "min-width", "32px", { media: null }));
   assert.ok(styleCss.hasDeclaration(".ui-input-action-btn", "height", "100%", { media: null }));
   assert.ok(
-    styleCss.findRules(sel =>
-      /^:is\(\.appearance-screen,\s*\.settings-prompt-dialog\)\s+button:not\(([^)]+)\)$/.test(sel)
-      && sel.includes(".ui-input-action-btn")
-      && sel.includes(".instance-api-auth-btn")
-      && sel.includes(".instance-api-back-btn")
-      && sel.includes(".instance-api-drag-handle"),
+    styleCss.findRules(
+      sel =>
+        /^:is\(\.appearance-screen,\s*\.settings-prompt-dialog\)\s+button:not\(([^)]+)\)$/.test(sel) &&
+        sel.includes(".ui-input-action-btn") &&
+        sel.includes(".instance-api-auth-btn") &&
+        sel.includes(".instance-api-back-btn") &&
+        sel.includes(".instance-api-drag-handle"),
     ).length > 0,
   );
-  assert.ok(styleCss.hasDeclaration(".instance-api-btn.primary", "background", /^var\(--surface-button-bg,\s*var\(--button-bg\)\)$/));
+  assert.ok(
+    styleCss.hasDeclaration(
+      ".instance-api-btn.primary",
+      "background",
+      /^var\(--surface-button-bg,\s*var\(--button-bg\)\)$/,
+    ),
+  );
   assert.equal(
-    styleCss.allRules.some(rule => rule.declarations.some(d => d.prop === "--accent-fg" || d.value.includes("--accent-fg"))),
+    styleCss.allRules.some(rule =>
+      rule.declarations.some(d => d.prop === "--accent-fg" || d.value.includes("--accent-fg")),
+    ),
     false,
   );
   assert.doesNotMatch(styleCss.strippedCss, /--accent-fg/);
   assert.ok(styleCss.hasDeclaration(".instance-api-model-menu", "position", "fixed", { media: null }));
   assert.ok(styleCss.hasDeclaration(".instance-api-model-menu", "z-index", "var(--layer-menu)", { media: null }));
-  assert.ok(styleCss.hasDeclaration(/(?:^|\s)\.ui-checkbox:focus-visible$/, "outline", "1px solid var(--focus-ring)", { media: null }));
+  assert.ok(
+    styleCss.hasDeclaration(/(?:^|\s)\.ui-checkbox:focus-visible$/, "outline", "1px solid var(--focus-ring)", {
+      media: null,
+    }),
+  );
   assert.ok(styleCss.hasDeclaration(/(?:^|\s)\.ui-checkbox:focus-visible$/, "outline-offset", "-1px", { media: null }));
-  assert.ok(styleCss.hasDeclaration(/(?:^|\s)\.ui-checkbox:focus-visible$/, "border-color", "transparent", { media: null }));
-  assert.ok(styleCss.hasDeclaration(".instance-api-connection-grid", "grid-template-columns", "1fr", { media: "(max-width: 520px)" }));
+  assert.ok(
+    styleCss.hasDeclaration(/(?:^|\s)\.ui-checkbox:focus-visible$/, "border-color", "transparent", { media: null }),
+  );
+  assert.ok(
+    styleCss.hasDeclaration(".instance-api-connection-grid", "grid-template-columns", "1fr", {
+      media: "(max-width: 520px)",
+    }),
+  );
   assert.ok(styleCss.hasDeclaration(".appearance-panel-title", "margin", "0 0 36px", { media: null }));
   assert.ok(styleCss.hasDeclaration(".appearance-panel-title", "font-size", "1.65rem", { media: null }));
   assert.ok(styleCss.hasDeclaration(".appearance-panel-title", "line-height", "1.35", { media: null }));
-  assert.ok(styleCss.hasDeclaration(/^\.appearance-panel-title:has\(\s*\+\s*\.appearance-hint:not\(\[hidden\]\)\)$/, "margin-bottom", "0", { media: null }));
-  assert.ok(styleCss.hasDeclaration(/^\.appearance-panel-heading:has\(\s*\+\s*\.appearance-hint:not\(\[hidden\]\)\)$/, "margin-bottom", "0", { media: null }));
-  assert.ok(styleCss.hasDeclaration(":is(.appearance-panel-title, .appearance-panel-heading) + .appearance-hint", "margin", "4px 0 14px", { media: null }));
-  assert.ok(styleCss.hasDeclaration(":is(.appearance-panel-title, .appearance-panel-heading) + .appearance-hint", "line-height", "1.5", { media: null }));
+  assert.ok(
+    styleCss.hasDeclaration(
+      /^\.appearance-panel-title:has\(\s*\+\s*\.appearance-hint:not\(\[hidden\]\)\)$/,
+      "margin-bottom",
+      "0",
+      { media: null },
+    ),
+  );
+  assert.ok(
+    styleCss.hasDeclaration(
+      /^\.appearance-panel-heading:has\(\s*\+\s*\.appearance-hint:not\(\[hidden\]\)\)$/,
+      "margin-bottom",
+      "0",
+      { media: null },
+    ),
+  );
+  assert.ok(
+    styleCss.hasDeclaration(
+      ":is(.appearance-panel-title, .appearance-panel-heading) + .appearance-hint",
+      "margin",
+      "4px 0 14px",
+      { media: null },
+    ),
+  );
+  assert.ok(
+    styleCss.hasDeclaration(
+      ":is(.appearance-panel-title, .appearance-panel-heading) + .appearance-hint",
+      "line-height",
+      "1.5",
+      { media: null },
+    ),
+  );
   assert.ok(styleCss.hasDeclaration(".appearance-section > h4", "margin", "0 0 10px", { media: null }));
   assert.ok(styleCss.hasDeclaration(".instance-settings-target", "margin-bottom", "26px", { media: null }));
   assert.ok(styleCss.hasDeclaration(".instance-settings-panel-heading", "margin", "0 0 36px", { media: null }));
-  assert.ok(styleCss.hasDeclaration(".instance-settings-panel-heading.is-api-subpage", "margin", "0 0 12px", { media: null }));
+  assert.ok(
+    styleCss.hasDeclaration(".instance-settings-panel-heading.is-api-subpage", "margin", "0 0 12px", { media: null }),
+  );
   assert.ok(styleCss.hasDeclaration(".appearance-hint[hidden]", "display", "none"));
   assert.ok(styleCss.hasDeclaration(".instance-api-instance-tag[hidden]", "display", "none"));
   assert.ok(styleCss.hasDeclaration(".instance-api-breadcrumb", "padding-bottom", "12px"));
@@ -1916,14 +1930,28 @@ test("Claude 本机独立 API 设置页采用单表合并模型映射（4 档固
   assert.equal(styleCss.findRules(".instance-api-heading").length, 0);
 });
 
-
 test("统一 Token 与时间格式化工具覆盖 k/M/B、d/h/m/s/ms 与 24 小时制补零日期，工作区与代理管理器口径一致", async () => {
   // 1. Token 简写（含 B 单位与边界进位，不出现 1000k / 1000M）
   for (const [input, expected] of [
-    [0, "0"], [120, "120"], [999, "999"], [999.4, "999"], [999.5, "1k"],
-    [1000, "1k"], [9878, "9.9k"], [12400, "12.4k"], [283393, "283.4k"],
-    [999949, "999.9k"], [999950, "1M"], [1000000, "1M"], [7900000, "7.9M"], [12800000, "12.8M"],
-    [999949999, "999.9M"], [999950000, "1B"], [1000000000, "1B"], [1240000000, "1.2B"], [12800000000, "12.8B"],
+    [0, "0"],
+    [120, "120"],
+    [999, "999"],
+    [999.4, "999"],
+    [999.5, "1k"],
+    [1000, "1k"],
+    [9878, "9.9k"],
+    [12400, "12.4k"],
+    [283393, "283.4k"],
+    [999949, "999.9k"],
+    [999950, "1M"],
+    [1000000, "1M"],
+    [7900000, "7.9M"],
+    [12800000, "12.8M"],
+    [999949999, "999.9M"],
+    [999950000, "1B"],
+    [1000000000, "1B"],
+    [1240000000, "1.2B"],
+    [12800000000, "12.8B"],
   ]) {
     assert.equal(formatTokenCount(input), expected, `formatTokenCount(${input})`);
   }
@@ -1934,7 +1962,9 @@ test("统一 Token 与时间格式化工具覆盖 k/M/B、d/h/m/s/ms 与 24 小�
   assert.equal(formatExactTokenCount(283393), "283,393");
 
   // 2. B 单位支持底栏滚轮动画同单位逐位滚动与 M -> B 跨单位整体过渡
-  const h = await composerMetricsHarness({ animate: true }), c = h.context, rollState = {};
+  const h = await composerMetricsHarness({ animate: true });
+  const c = h.context;
+  const rollState = {};
   const node = c.composerMetricNumber(rollState, "total", 999_900_000, c.composerMetricsCompact);
   assert.equal(node.textContent, "999.9M");
   const beforeCross = h.animations.length;
@@ -1944,14 +1974,30 @@ test("统一 Token 与时间格式化工具覆盖 k/M/B、d/h/m/s/ms 与 24 小�
   const beforeRoll = h.animations.length;
   c.composerMetricNumber(rollState, "total", 1_200_000_000, c.composerMetricsCompact);
   assert.equal(node.textContent, "1.2B");
-  assert.ok(h.animations.slice(beforeRoll).some(a => a.target.className === "composer-metric-track"), "B 单位内变化应逐位滚动");
+  assert.ok(
+    h.animations.slice(beforeRoll).some(a => a.target.className === "composer-metric-track"),
+    "B 单位内变化应逐位滚动",
+  );
 
   // 3. 精确耗时与整秒耗时（默认紧凑英文，同时支持显式指定 locale: "en" | "zh"）
   for (const [ms, expectedEn, expectedZh] of [
-    [0, "0ms", "0毫秒"], [1, "1ms", "1毫秒"], [250, "250ms", "250毫秒"], [999, "999ms", "999毫秒"], [999.6, "1s", "1秒"],
-    [1000, "1s", "1秒"], [1234, "1.23s", "1.23秒"], [1240, "1.24s", "1.24秒"], [1500, "1.5s", "1.5秒"],
-    [59994, "59.99s", "59.99秒"], [59995, "1m", "1分"], [60000, "1m", "1分"], [61000, "1m1s", "1分1秒"],
-    [198244, "3m18s", "3分18秒"], [215000, "3m35s", "3分35秒"], [5876390, "1h37m56s", "1小时37分56秒"], [90061000, "1d1h1m1s", "1天1小时1分1秒"],
+    [0, "0ms", "0毫秒"],
+    [1, "1ms", "1毫秒"],
+    [250, "250ms", "250毫秒"],
+    [999, "999ms", "999毫秒"],
+    [999.6, "1s", "1秒"],
+    [1000, "1s", "1秒"],
+    [1234, "1.23s", "1.23秒"],
+    [1240, "1.24s", "1.24秒"],
+    [1500, "1.5s", "1.5秒"],
+    [59994, "59.99s", "59.99秒"],
+    [59995, "1m", "1分"],
+    [60000, "1m", "1分"],
+    [61000, "1m1s", "1分1秒"],
+    [198244, "3m18s", "3分18秒"],
+    [215000, "3m35s", "3分35秒"],
+    [5876390, "1h37m56s", "1小时37分56秒"],
+    [90061000, "1d1h1m1s", "1天1小时1分1秒"],
   ]) {
     assert.equal(formatDurationMs(ms), expectedEn, `formatDurationMs(${ms}) 默认英文`);
     assert.equal(formatDurationMs(ms, { locale: "en" }), expectedEn, `formatDurationMs(${ms}, en)`);
@@ -1986,7 +2032,10 @@ test("统一 Token 与时间格式化工具覆盖 k/M/B、d/h/m/s/ms 与 24 小�
     iso: new Date(localMidnight).toISOString(),
   });
   const utcMidnight = Date.UTC(2026, 2, 5, 0, 5, 9);
-  assert.equal(formatDateTime(utcMidnight, { includeSeconds: false, timeZone: "UTC", includeTimeZoneName: true }), "2026-03-05 00:05 UTC");
+  assert.equal(
+    formatDateTime(utcMidnight, { includeSeconds: false, timeZone: "UTC", includeTimeZoneName: true }),
+    "2026-03-05 00:05 UTC",
+  );
   assert.equal(formatDateTime(0, { fallback: "-" }), "-");
   assert.equal(formatScheduledTime(localMidnight, new Date(2026, 2, 5, 12, 0, 0).getTime()), "今天 00:05");
   assert.equal(formatScheduledTime(localMidnight, new Date(2026, 2, 6, 12, 0, 0).getTime()), "3月5日 00:05");
@@ -2030,80 +2079,100 @@ test("统一 Token 与时间格式化工具覆盖 k/M/B、d/h/m/s/ms 与 24 小�
 
   // 5. 活动摘要与目标卡片均使用统一格式（活动显式采用中文并保持 1秒 下限、目标显示简写并在 title 保留精确值）
   await withHarnessMocks(
-    {
-      "core/state.js": { getConnected: () => true, getPageLeaving: () => false, session: null },
-      "features/session/thread-cache.js": { currentThreadDisplay: () => null },
-      "features/messages/item-presentation.js": { genericToolPresentation: () => null, reasoningPreviewText: () => "" },
-      "features/messages/tool-info.js": { skillReadInfo: () => null },
-      "features/messages/user-content.js": { textContent: () => "" },
-      "markdown.js": { stripGoalSentinelForDisplay: v => String(v || "") },
-      "ui/dom.js": { $: () => null, element: () => ({}) },
-      "ui/notice.js": { notice: noop },
-      "core/pane-registry.js": {
-        getMainPaneComposer: () => null,
-        isWorkspaceVisible: () => true,
-        readMainSessionState: () => ({ selectedId: "", creating: false, thread: null }),
-      },
-      "features/composer/composer-rules.js": { SLASH_COMMAND_ALIASES: new Map(), scoreSlashCandidate: () => 0 },
-      "features/session/capabilities.js": { backendConnected: () => true, isAntigravity: () => false },
-    },
+    mockModules(["coreState", "threadCache", "toolInfo", "dom", "notice", "capabilities"], {
+      itemPresentation: { genericToolPresentation: () => null },
+      userContent: { textContent: () => "" },
+      markdown: { stripGoalSentinelForDisplay: v => String(v || "") },
+      paneRegistry: { readMainSessionState: () => ({ selectedId: "", creating: false, thread: null }) },
+      composerRules: { SLASH_COMMAND_ALIASES: new Map() },
+    }),
     async loader => {
       const { activityPresentation } = await loader.importModule("features/messages/activity-state.js");
-      assert.equal(activityPresentation({ id: "t1", status: "completed", durationMs: 0, items: [] }, false).text, "用时 1秒");
-      assert.equal(activityPresentation({ id: "t2", status: "completed", durationMs: 92345, items: [] }, false).text, "用时 1分32秒");
-      assert.equal(activityPresentation({ id: "t3", status: "inProgress", turnStartedAtMs: 1000, items: [] }, true, 1200).text, "已处理 1秒");
-      assert.equal(activityPresentation({ id: "t4", status: "inProgress", turnStartedAtMs: 1000, items: [] }, true, 216000).text, "已处理 3分35秒");
+      assert.equal(
+        activityPresentation({ id: "t1", status: "completed", durationMs: 0, items: [] }, false).text,
+        "用时 1秒",
+      );
+      assert.equal(
+        activityPresentation({ id: "t2", status: "completed", durationMs: 92345, items: [] }, false).text,
+        "用时 1分32秒",
+      );
+      assert.equal(
+        activityPresentation({ id: "t3", status: "inProgress", turnStartedAtMs: 1000, items: [] }, true, 1200).text,
+        "已处理 1秒",
+      );
+      assert.equal(
+        activityPresentation({ id: "t4", status: "inProgress", turnStartedAtMs: 1000, items: [] }, true, 216000).text,
+        "已处理 3分35秒",
+      );
 
       const { updateGoalLiveView } = await loader.importModule("features/goal/state.js");
-      const goalRows = new Map(["tokens-used", "token-budget", "tokens-remaining", "iterations", "duration"]
-        .map(key => [key, { hidden: false, output: {}, querySelector() { return this.output; } }]));
-      const goalRoot = { querySelector: selector => selector === ".goal-metrics" ? {} : goalRows.get(selector.replace(".goal-metric-", "")) };
-      updateGoalLiveView(goalRoot, { source: "codex", status: "active", tokensUsed: 1_240_000_000, tokenBudget: 2_000_000_000 }, { syncTimer: false });
+      const goalRows = new Map(
+        ["tokens-used", "token-budget", "tokens-remaining", "iterations", "duration"].map(key => [
+          key,
+          {
+            hidden: false,
+            output: {},
+            querySelector() {
+              return this.output;
+            },
+          },
+        ]),
+      );
+      const goalRoot = {
+        querySelector: selector =>
+          selector === ".goal-metrics" ? {} : goalRows.get(selector.replace(".goal-metric-", "")),
+      };
+      updateGoalLiveView(
+        goalRoot,
+        { source: "codex", status: "active", tokensUsed: 1_240_000_000, tokenBudget: 2_000_000_000 },
+        { syncTimer: false },
+      );
       assert.equal(goalRows.get("tokens-used").output.textContent, "1.2B");
       assert.equal(goalRows.get("tokens-used").output.title, "1,240,000,000 Token");
       assert.equal(goalRows.get("token-budget").output.textContent, "2B");
       assert.equal(goalRows.get("tokens-remaining").output.textContent, "760M");
     },
-    {
-      globals: {
-        window: { innerWidth: 1200, innerHeight: 800, visualViewport: null },
-      },
-    }
+    { globals: { window: { innerWidth: 1200, innerHeight: 800, visualViewport: null } } },
   );
 
   // 6. 校验独立代理管理器 lib/format.ts 与工作区 format.js 的输出完全一致（零 VM：通过 TS 转译为 ESM + data URL 原生 import）
-  const managerFormatTs = await readFile(new URL("../../apps/elves-management/src/lib/format.ts", import.meta.url), "utf8");
+  const managerFormatTs = await readFile(
+    new URL("../../apps/elves-management/src/lib/format.ts", import.meta.url),
+    "utf8",
+  );
   const { loadTypeScript } = await import("../harness-undeclared-names.mjs");
   const ts = loadTypeScript(new URL("../../apps/elves-management/package.json", import.meta.url));
   assert.ok(ts, "管理端 TypeScript 编译器可用");
-  const js = ts.transpileModule(managerFormatTs, { compilerOptions: { module: ts.ModuleKind.ES2022, target: ts.ScriptTarget.ES2022 } }).outputText;
+  const js = ts.transpileModule(managerFormatTs, {
+    compilerOptions: { module: ts.ModuleKind.ES2022, target: ts.ScriptTarget.ES2022 },
+  }).outputText;
   const m = await import(`data:text/javascript;base64,${Buffer.from(js, "utf8").toString("base64")}`);
   for (const v of [0, 999, 999.5, 12400, 999949, 999950, 7900000, 999949999, 999950000, 1240000000])
     assert.equal(m.formatTokenCount(v), formatTokenCount(v));
   for (const ms of [0, 250, 999.6, 1234, 59995, 61000, 198244, 215000, 5876390, 90061000]) {
     assert.equal(m.formatDurationMs(ms), formatDurationMs(ms));
     assert.equal(m.formatDurationMs(ms, { locale: "zh" }), formatDurationMs(ms, { locale: "zh" }));
-    assert.equal(m.formatDurationMs(ms, { precision: "seconds", minSeconds: 1, locale: "zh" }),
-      formatDurationMs(ms, { precision: "seconds", minSeconds: 1, locale: "zh" }));
+    assert.equal(
+      m.formatDurationMs(ms, { precision: "seconds", minSeconds: 1, locale: "zh" }),
+      formatDurationMs(ms, { precision: "seconds", minSeconds: 1, locale: "zh" }),
+    );
   }
   assert.equal(m.formatDuration(90061, { locale: "zh" }), formatDuration(90061, { locale: "zh" }));
   assert.equal(m.formatDateTime(localMidnight), formatDateTime(localMidnight));
-  assert.equal(m.formatDateTime(localMidnight, { includeYear: false }), formatDateTime(localMidnight, { includeYear: false }));
+  assert.equal(
+    m.formatDateTime(localMidnight, { includeYear: false }),
+    formatDateTime(localMidnight, { includeYear: false }),
+  );
   assert.equal(m.formatDate(localMidnight), formatDate(localMidnight));
   assert.equal(m.formatTimeOnly(localMidnight), formatTimeOnly(localMidnight));
 });
 
-
 test("会话存在后台任务时点亮对应编辑框强调色发光描边，并为编辑区全部提示文字添加统一前缀", async () => {
   // 1. 编辑区所有占位提示文字在存在后台任务时统一加上“后台任务执行中，”前缀，状态清除后全部还原
   const makeComposerNode = (tag = "div", className = "", text = "") => {
-    const classes = new Set(String(className || "").split(/\s+/).filter(Boolean));
     const attrs = new Map();
     const listeners = new Map();
-    const node = {
-      tagName: String(tag).toUpperCase(),
-      className,
-      textContent: String(text ?? ""),
+    const node = testNode(tag, className, text, {
       value: "",
       placeholder: "",
       type: "",
@@ -2112,59 +2181,20 @@ test("会话存在后台任务时点亮对应编辑框强调色发光描边，�
       hidden: false,
       disabled: false,
       readOnly: false,
-      isConnected: true,
-      dataset: {},
       style: { setProperty() {}, removeProperty() {} },
-      children: [],
-      parentNode: null,
-      classList: {
-        add(...names) { names.forEach(n => classes.add(n)); node.className = [...classes].join(" "); },
-        remove(...names) { names.forEach(n => classes.delete(n)); node.className = [...classes].join(" "); },
-        contains: name => classes.has(name),
-        toggle(name, force) {
-          const next = force == null ? !classes.has(name) : Boolean(force);
-          if (next) classes.add(name); else classes.delete(name);
-          node.className = [...classes].join(" ");
-          return next;
-        },
-      },
       setAttribute: (k, v) => attrs.set(k, String(v)),
       getAttribute: k => (attrs.has(k) ? attrs.get(k) : null),
       removeAttribute: k => attrs.delete(k),
-      append(...items) {
-        for (const item of items) {
-          if (item == null) continue;
-          const child = typeof item === "string" ? makeComposerNode("#text", "", item) : item;
-          child.parentNode = node;
-          node.children.push(child);
-        }
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, new Set());
+        listeners.get(type).add(fn);
       },
-      replaceChildren(...items) { node.children = []; node.append(...items); },
-      before(...items) {
-        if (!node.parentNode) return;
-        const idx = node.parentNode.children.indexOf(node);
-        const nodes = items.filter(x => x != null).map(x => (typeof x === "string" ? makeComposerNode("#text", "", x) : x));
-        for (const n of nodes) n.parentNode = node.parentNode;
-        if (idx >= 0) node.parentNode.children.splice(idx, 0, ...nodes);
-        else node.parentNode.children.push(...nodes);
+      removeEventListener(type, fn) {
+        listeners.get(type)?.delete(fn);
       },
-      after(...items) {
-        if (!node.parentNode) return;
-        const idx = node.parentNode.children.indexOf(node);
-        const nodes = items.filter(x => x != null).map(x => (typeof x === "string" ? makeComposerNode("#text", "", x) : x));
-        for (const n of nodes) n.parentNode = node.parentNode;
-        if (idx >= 0) node.parentNode.children.splice(idx + 1, 0, ...nodes);
-        else node.parentNode.children.push(...nodes);
-      },
-      remove() { node.isConnected = false; },
-      contains(target) { return target === node || node.children.some(c => c?.contains?.(target)); },
-      querySelector: () => null,
-      querySelectorAll: () => [],
-      addEventListener(type, fn) { if (!listeners.has(type)) listeners.set(type, new Set()); listeners.get(type).add(fn); },
-      removeEventListener(type, fn) { listeners.get(type)?.delete(fn); },
       focus: noop,
       blur: noop,
-    };
+    });
     return node;
   };
 
@@ -2193,13 +2223,29 @@ test("会话存在后台任务时点亮对应编辑框强调色发光描边，�
     visible: true,
     bindingEpoch: 1,
     root: host,
-    get threadId() { return env.selectedId; },
-    get creating() { return env.creating; },
-    capabilities: { allowCreating: true, writable: true, queuedEdit: false, claudeUsage: false, backgroundTasksIndicator: true },
+    get threadId() {
+      return env.selectedId;
+    },
+    get creating() {
+      return env.creating;
+    },
+    capabilities: {
+      allowCreating: true,
+      writable: true,
+      queuedEdit: false,
+      claudeUsage: false,
+      backgroundTasksIndicator: true,
+    },
     state: {
-      get selectedId() { return env.selectedId; },
-      get creating() { return env.creating; },
-      get thread() { return env.thread ? { ...env.thread, serviceSide: env.sideThread } : null; },
+      get selectedId() {
+        return env.selectedId;
+      },
+      get creating() {
+        return env.creating;
+      },
+      get thread() {
+        return env.thread ? { ...env.thread, serviceSide: env.sideThread } : null;
+      },
       turns: new Map(),
       selectionVersion: 1,
       lifecycle: "ready",
@@ -2211,265 +2257,76 @@ test("会话存在后台任务时点亮对应编辑框强调色发光描边，�
     stopGeneration: asyncNoop,
   };
 
-  const composerLoader = createHarnessModuleLoader({
-    mocks: {
-      "attachments.js": {
-        LONG_PASTE_TEXT_THRESHOLD: 10000,
-        createComposerAttachmentsController: () => new Proxy({
-          snapshot: () => [],
-          payload: () => [],
-          imagesPayload: () => [],
-          localInputsPayload: () => [],
-          hasAttachments: () => false,
-          isLoading: () => false,
-          isConvertingStagedImages: () => false,
-          stagedImageConversionNote: () => "",
-          canInlineStagedImages: () => false,
-          count: () => 0,
-          render: noop,
-          clear: noop,
-          restore: noop,
-          addFiles: asyncNoop,
-          addPasteItems: asyncNoop,
-          dispose: noop,
-        }, { get: (t, p) => (p in t ? t[p] : noop) }),
-      },
-      "background-tasks.js": { normalizeBackgroundTasks: () => [] },
-      "channels.js": {
-        WORKSPACE_READ_ENDPOINT_BY_PATH: {},
-        activateRemoteChannels: noop,
-        prepareRemoteTunnelAccess: asyncNoop,
-        raceRemoteRead: asyncNoop,
-        requestReadOverWs: asyncNoop,
-        requestRemote: asyncNoop,
-        validateRemoteReceipt: v => v,
-      },
-      "display-labels.js": { formatReasoningEffortLabel: v => String(v || "") },
-      "permissions.js": { permissionOptions: () => [] },
-      "platform.js": { getAndroidAppInfo: () => null, isAndroidContainer: () => false },
-      "session-files.js": { createWorkspaceBranch: () => makeComposerNode("span") },
-      "core/actions.js": { loadModels: asyncNoop, requireAuthentication: noop },
-      "core/overlay-coordinator.js": { registerOverlay: () => noop },
-      "core/pane-registry.js": {
-        canPaneTakeFocus: () => true,
-        setFocusedConversationPane: noop,
-        getMainConversationPane: () => pane,
-        getMainPaneComposer: () => null,
-        readMainSessionState: () => pane.state,
-      },
-      "core/util.js": { randomId: () => "rid-1" },
-      "ui/button.js": {
-        createButton: ({ label = "", className = "", onClick } = {}) => {
-          const b = makeComposerNode("button", className, label);
-          b.onclick = onClick || null;
-          return b;
-        },
-      },
-      "ui/clipboard.js": { copyRichContent: asyncNoop, copyText: asyncNoop },
-      "ui/dom.js": {
-        $: () => null,
-        element: (tag, cls, text) => makeComposerNode(tag, cls, text),
-        button: (text, label, onClick, cls) => {
-          const b = makeComposerNode("button", cls, text);
-          if (label) b.setAttribute("aria-label", label);
-          b.onclick = onClick || null;
-          return b;
-        },
-      },
-      "ui/icons.js": {
+  const composerLoader = loadFixture(
+    [
+      "backgroundTasks",
+      "displayLabels",
+      "permissions",
+      "platform",
+      "overlayCoordinator",
+      "clipboard",
+      "notice",
+      "popup",
+      "approvalDeck",
+      "receiptContext",
+      "mainNavigation",
+      "mediaState",
+      "queueState",
+      "connectionState",
+      "relatedState",
+      "related",
+      "deletionState",
+      "modelCatalog",
+      "modelChoice",
+      "optionsState",
+      "composerPermissions",
+      "promptEditHistory",
+      "scheduledState",
+      "skillCatalog",
+      "warm",
+      "render",
+      "toolbar",
+    ],
+    {
+      ...lightweightComposerMocks(makeComposerNode, pane, { aux: { isScheduledLoaded: () => true } }),
+      paneRegistry: { getMainConversationPane: () => pane, readMainSessionState: () => pane.state },
+      icons: {
         icon: name => makeComposerNode("span", `ui-icon ${name}`),
         promptOptimizationIcon: () => makeComposerNode("span", "ui-icon opt"),
       },
-      "ui/notice.js": { notice: noop },
-      "ui/popup.js": { activePopup: null, closePopup: noop },
-      "ui/select.js": { selectControl: () => makeComposerNode("div"), setSelectOptions: noop, setSelectValue: noop },
-      "ui/tooltip.js": {
-        composerTooltips: { update: noop, clearContent: noop, reposition: noop },
-        installComposerTooltips: () => ({ update: noop, clearContent: noop, reposition: noop }),
-        setComposerTooltips: noop,
-      },
-      "features/approval-deck.js": {
-        cancelQuestionAutoAdvance: noop,
-        closeApprovalDeckOverlays: noop,
-        expandComposerForApprovalEditing: noop,
-        getApprovalPanelMode: () => "card",
-        hasActiveApprovalRequests: () => false,
-        resetApprovalPanelState: noop,
-        setApprovalPanelMode: noop,
-      },
-      "features/conversation/compaction.js": {
-        compactionInProgress: () => false,
+      compaction: {
         compactionLocked: () => env.compacting,
         compactionQueueSendReason: () => (env.compacting && !env.queueOnly ? "压缩期间暂不能发送" : ""),
         currentCompaction: () => ({ state: env.compacting ? "running" : "idle" }),
       },
-      "features/conversation/receipt-context.js": {
-        receiptActivityForPayload: () => null,
-        receiptActivityForThread: () => null,
-      },
-      "features/conversation/session-model.js": {
-        isSessionMissing: () => false,
-        resolveSessionComposerMode: () => "form",
-      },
-      "features/goal/state.js": {
+      sessionModel: { resolveSessionComposerMode: () => "form" },
+      goalState: {
         antigravityUnsupportedGoalControl: () => "",
         goalComposerPlaceholder: "描述你的目标，定义可衡量的成果，以获得最佳效果",
       },
-      "features/main-navigation.js": { isElvesClient: () => false },
-      "features/messages/media-state.js": { openImagePreview: noop },
-      "features/messages/message-edit.js": { editingMessage: null, queuedEditSubmittingAction: () => null },
-      "features/queue/queued-edit.js": {
-        maybeEditLastQueuedMessageFromKeydown: () => false,
-        undoQueuedMessageEdit: asyncNoop,
-      },
-      "features/queue/state.js": {
-        editingQueuedMessage: null,
-        getPaneEditingQueuedMessage: () => null,
-        setPaneEditingQueuedMessage: noop,
-      },
-      "features/session/action-capabilities.js": {
-        antigravityCommandSupported: () => true,
-        claudeCommandSupported: () => true,
-      },
-      "features/session/capabilities.js": {
+      actionCapabilities: { antigravityCommandSupported: () => true, claudeCommandSupported: () => true },
+      capabilities: {
         activeBackend: () => env.backend,
-        backendCapability: () => true,
         backendConnected: () => env.connected,
         claudeNativeQueue: () => env.nativeQueue,
         conversationBackend: () => env.backend,
         privateInputScope: () => "dev-1",
-        queueCapability: () => true,
         threadReadOnly: () => env.readOnly,
         threadReadOnlyMessage: () => env.readOnlyMessage,
       },
-      "features/session/connection-state.js": { recordRuntimeDiagnostic: noop, stream: null },
-      "features/session/instances.js": {
+      instances: {
         activeInstanceId: () => `${env.backend}:local`,
         conversationInstanceId: () => `${env.backend}:local`,
-        newChatBackendOptions: () => [],
-        sessionInstanceEnabled: () => true,
-        threadInstanceConfirmed: () => true,
       },
-      "features/session/related-state.js": { relatedSessionView: null },
-      "features/session/related.js": { sideThreadExpired: () => false },
-      "features/session/thread-cache.js": { currentThreadDisplay: () => pane.state.thread },
-      "features/shell-state.js": {
-        sessionMenu: { hasBackgroundTasks: () => hasTasks },
-        sessionTools: null,
-      },
-      "features/sidebar/deletion-state.js": { threadDeletionLocked: () => false },
-      "features/composer/claude-usage.js": { mountClaudeUsage: () => ({ sync: noop, dispose: noop }) },
-      "features/composer/composer.js": {
-        mountComposerScroll: () => ({ expand: noop, collapse: noop, dispose: noop }),
-        syncComposerMetrics: noop,
-      },
-      "features/settings/shared-state.js": {
-        sharedSettingsState: { sendShortcut: "enter", sessionSendMode: "queue" },
-        subscribeSharedSettings: () => noop,
-      },
-      "features/composer/creation-state.js": { creationInstanceId: "", creationProject: "" },
-      "features/composer/drafts.js": { newDraftKey: () => "new" },
-      "features/composer/file-mentions.js": {
-        MAX_FILE_MENTIONS: 16,
-        normalizeFileMentionPath: v => v,
-        parseFileMentionPath: v => ({ path: v }),
-      },
-      "features/composer/metrics.js": {
-        mountContextUsageFor: () => noop,
-        resetComposerMetrics: noop,
-        updateContextUsageFor: noop,
-      },
-      "features/composer/model-catalog.js": {
-        claudePendingSetting: () => null,
-        modelForId: () => null,
-        readModelCatalogForInstance: () => null,
-      },
-      "features/composer/model-choice.js": { currentEffort: () => "", currentModelId: () => "" },
-      "features/composer/new-chat.js": { changeCreationBackend: asyncNoop, changeCreationProject: asyncNoop },
-      "features/composer/options-state.js": {
-        defaultModelEffort: () => "",
-        modelDefaults: {},
-        modelLoadError: "",
-        models: [],
-        modelsLoadedAt: 0,
-        modelsPromise: null,
-      },
-      "features/composer/permissions.js": {
-        changeComposerPermissions: asyncNoop,
-        loadInstancePermissionCatalog: asyncNoop,
-      },
-      "features/composer/prompt-edit-history.js": { configurePromptEditor: noop },
-      "features/composer/prompt-editor.js": {
-        blurPromptForApproval: noop,
-        composerPrompt: () => "",
+      shellState: { sessionMenu: { hasBackgroundTasks: () => hasTasks } },
+      promptEditor: {
         focusPromptEditor: () => true,
         focusPromptEnd: () => true,
-        getPromptPmView: () => null,
-        insertPmFileMentionAtCaret: noop,
-        insertPmInlineQuoteAtCaret: noop,
-        pastePmCodexSkills: noop,
-        pastePmInlineMentions: noop,
-        promptPlainText: () => "",
-        promptSelection: () => ({ start: 0, end: 0 }),
-        removePmInlineQuoteById: noop,
-        resizeEditorInput: noop,
-        resolvePromptSelectionRange: () => ({ start: 0, end: 0 }),
         serializePromptSelectionForClipboard: () => "",
-        skillIdentity: s => `${s?.name || ""}\0${s?.path || ""}`,
-        syncSelectedSkillsFromPrompt: noop,
-        writePromptContent: noop,
       },
-      "features/composer/scheduled-state.js": { scheduledTimeLabel: () => "" },
-      "features/composer/send-state.js": {
-        composerDiagnosticState: {},
-        queuedEditHasOriginalImages: () => false,
-        sendSyncSatisfied: () => false,
-        setComposerDiagnosticState: noop,
-      },
-      "features/composer/skill-catalog.js": {
-        catalogNeedsRefresh: () => false,
-        globalSkillChoices: [],
-        skillCatalogs: new Map(),
-        skillChoices: [],
-      },
-      "features/composer/warm.js": { warmSessionOnInput: noop },
-      "features/quotes/render.js": {
-        openQuotePreviewPopover: noop,
-        renderComposerQuotesBar: noop,
-      },
-      "features/quotes/toolbar.js": { syncMobileQuoteDock: noop },
-      "features/composer/session-aux-controller.js": {
-        createSessionAuxController: () => new Proxy({
-          getScheduleDialog: () => null,
-          loadScheduledMessages: asyncNoop,
-          isScheduledLoaded: () => true,
-        }, { get: (t, p) => (p in t ? t[p] : noop) }),
-      },
-      "features/composer/session-menu-controller.js": {
-        createSessionMenuController: () => new Proxy({
-          finishComposedSlashSelection: () => false,
-          finishComposedAtSelection: () => false,
-          handleSlashKeydown: () => false,
-          handleAtKeydown: () => false,
-        }, { get: (t, p) => (p in t ? t[p] : noop) }),
-      },
-      "features/composer/session-send-controller.js": {
-        createSessionSendController: () => new Proxy({
-          rememberDraft: noop,
-          restoreDraft: noop,
-          draftSnapshot: () => ({ text: "", skills: [], attachments: [], goalMode: null }),
-          currentPendingReceipt: () => null,
-          hasPendingReceipt: () => false,
-          goalComposerReason: () => "",
-          triggerCompaction: asyncNoop,
-          activateOptimization: asyncNoop,
-          sendMessage: asyncNoop,
-          stopGeneration: asyncNoop,
-          dispose: noop,
-        }, { get: (target, prop) => (prop in target ? target[prop] : noop) }),
-      },
+      sendState: { composerDiagnosticState: {} },
     },
-    globals: {
+    {
       document: {
         activeElement: null,
         body: makeComposerNode("body"),
@@ -2492,8 +2349,7 @@ test("会话存在后台任务时点亮对应编辑框强调色发光描边，�
       },
       navigator: { platform: "Win32", userAgent: "Mozilla/5.0" },
     },
-  });
-  registerCleanup(() => composerLoader.dispose());
+  );
 
   const coreStateMod = await composerLoader.importModule("core/state.js");
   coreStateMod.setConnected(true);
@@ -2501,7 +2357,11 @@ test("会话存在后台任务时点亮对应编辑框强调色发光描边，�
   coreStateMod.setSession({ device: { id: "dev-1" }, capabilities: {} });
   const { createSessionComposer } = await composerLoader.importModule("features/composer/session-composer.js");
   const composer = createSessionComposer(pane, pane.capabilities, { deferInitialUpdate: true });
-  registerCleanup(() => { try { composer.dispose(); } catch {} });
+  registerCleanup(() => {
+    try {
+      composer.dispose();
+    } catch {}
+  });
 
   const composerEl = composer.refs.form;
   const promptEl = composer.refs.prompt;
@@ -2512,24 +2372,73 @@ test("会话存在后台任务时点亮对应编辑框强调色发光描边，�
   };
 
   const cases = [
-    ["Codex 空闲", { backend: "codex", active: false, readOnly: false, compacting: false, goalMode: false }, "给 Codex 发送消息，输入 / 选择命令或 Skill…"],
+    [
+      "Codex 空闲",
+      { backend: "codex", active: false, readOnly: false, compacting: false, goalMode: false },
+      "给 Codex 发送消息，输入 / 选择命令或 Skill…",
+    ],
     ["Codex 执行中（主会话）", { backend: "codex", active: true, sideThread: false }, "补充要求，会使用原生消息队列…"],
-    ["Codex 执行中（侧边会话）", { backend: "codex", active: true, sideThread: true }, "继续输入，消息会排队等待当前任务完成…"],
+    [
+      "Codex 执行中（侧边会话）",
+      { backend: "codex", active: true, sideThread: true },
+      "继续输入，消息会排队等待当前任务完成…",
+    ],
     ["Claude 空闲", { backend: "claude", active: false }, "给 Claude 发送消息…"],
-    ["Claude 执行中（无队列）", { backend: "claude", active: true, nativeQueue: false }, "Claude 正在执行，可停止后发送新消息…"],
-    ["Claude 执行中（原生队列）", { backend: "claude", active: true, nativeQueue: true, thread: { id: "t-1", capabilities: {} } }, "继续输入，消息会进入 Claude 原生队列…"],
-    ["Claude 执行中（远程队列）", { backend: "claude", active: true, nativeQueue: true, thread: { id: "t-1", capabilities: { remoteQueue: true } } }, "继续输入，消息会排队等待发送…"],
+    [
+      "Claude 执行中（无队列）",
+      { backend: "claude", active: true, nativeQueue: false },
+      "Claude 正在执行，可停止后发送新消息…",
+    ],
+    [
+      "Claude 执行中（原生队列）",
+      { backend: "claude", active: true, nativeQueue: true, thread: { id: "t-1", capabilities: {} } },
+      "继续输入，消息会进入 Claude 原生队列…",
+    ],
+    [
+      "Claude 执行中（远程队列）",
+      {
+        backend: "claude",
+        active: true,
+        nativeQueue: true,
+        thread: { id: "t-1", capabilities: { remoteQueue: true } },
+      },
+      "继续输入，消息会排队等待发送…",
+    ],
     ["Antigravity 空闲", { backend: "antigravity", active: false }, "给 Antigravity 发送消息，输入 / 选择命令…"],
     ["Antigravity 执行中", { backend: "antigravity", active: true }, "继续输入，消息会排队等待发送…"],
     ["目标模式", { backend: "codex", goalMode: true }, "描述你的目标，定义可衡量的成果，以获得最佳效果"],
-    ["压缩中可排队", { backend: "codex", goalMode: false, compacting: true, queueOnly: true }, "继续输入，发送后会排队等待压缩完成…"],
-    ["压缩中仅编辑草稿", { backend: "codex", goalMode: false, compacting: true, queueOnly: false }, "可继续编辑草稿，压缩期间暂不能发送…"],
-    ["只读模式", { backend: "codex", compacting: false, readOnly: true, readOnlyMessage: "当前设备为只读模式" }, "当前设备为只读模式"],
+    [
+      "压缩中可排队",
+      { backend: "codex", goalMode: false, compacting: true, queueOnly: true },
+      "继续输入，发送后会排队等待压缩完成…",
+    ],
+    [
+      "压缩中仅编辑草稿",
+      { backend: "codex", goalMode: false, compacting: true, queueOnly: false },
+      "可继续编辑草稿，压缩期间暂不能发送…",
+    ],
+    [
+      "只读模式",
+      { backend: "codex", compacting: false, readOnly: true, readOnlyMessage: "当前设备为只读模式" },
+      "当前设备为只读模式",
+    ],
   ];
 
   for (const [label, patch, base] of cases) {
-    Object.assign(env, { readOnly: false, compacting: false, goalMode: false, queueOnly: false, active: false,
-      nativeQueue: false, sideThread: false, thread: { id: "t-1", capabilities: {} } }, patch);
+    Object.assign(
+      env,
+      {
+        readOnly: false,
+        compacting: false,
+        goalMode: false,
+        queueOnly: false,
+        active: false,
+        nativeQueue: false,
+        sideThread: false,
+        thread: { id: "t-1", capabilities: {} },
+      },
+      patch,
+    );
     hasTasks = false;
     syncBackgroundUi();
     assert.equal(composerEl.classList.contains("has-background-tasks"), false, `${label} 无后台任务时不应亮描边`);
@@ -2543,18 +2452,36 @@ test("会话存在后台任务时点亮对应编辑框强调色发光描边，�
 
   // 防重复前缀与非当前会话/断线/新建会话隔离
   hasTasks = true;
-  Object.assign(env, { readOnly: true, readOnlyMessage: "后台任务执行中，已是前缀", compacting: false, goalMode: false, active: false, backend: "codex" });
+  Object.assign(env, {
+    readOnly: true,
+    readOnlyMessage: "后台任务执行中，已是前缀",
+    compacting: false,
+    goalMode: false,
+    active: false,
+    backend: "codex",
+  });
   syncBackgroundUi();
   assert.equal(promptEl.placeholder, "后台任务执行中，已是前缀");
   env.readOnlyMessage = "";
   syncBackgroundUi();
   assert.equal(promptEl.placeholder, "");
 
-  Object.assign(env, { readOnly: false, readOnlyMessage: "当前设备为只读模式", compacting: false, goalMode: false, active: false, backend: "codex" });
+  Object.assign(env, {
+    readOnly: false,
+    readOnlyMessage: "当前设备为只读模式",
+    compacting: false,
+    goalMode: false,
+    active: false,
+    backend: "codex",
+  });
   for (const [reason, patch, expectedPlaceholder] of [
     ["断线", { connected: false }, "连接已中断，可继续编辑草稿，恢复连接后发送…"],
     ["新建会话", { connected: true, creating: true }, "给 Codex 发送消息，输入 / 选择命令或 Skill…"],
-    ["会话切换未加载完", { connected: true, creating: false, selectedId: "t-2" }, "给 Codex 发送消息，输入 / 选择命令或 Skill…"],
+    [
+      "会话切换未加载完",
+      { connected: true, creating: false, selectedId: "t-2" },
+      "给 Codex 发送消息，输入 / 选择命令或 Skill…",
+    ],
   ]) {
     Object.assign(env, patch);
     syncBackgroundUi();
@@ -2570,43 +2497,70 @@ test("会话存在后台任务时点亮对应编辑框强调色发光描边，�
     const attrs = new Map();
     const listeners = new Map();
     const node = {
-      tagName: tag.toUpperCase(), className, children: [], dataset: {}, style: { setProperty() {}, removeProperty() {} },
-      hidden: false, disabled: false, isConnected: true, tabIndex: 0, scrollTop: 0,
+      tagName: tag.toUpperCase(),
+      className,
+      children: [],
+      dataset: {},
+      style: { setProperty() {}, removeProperty() {} },
+      hidden: false,
+      disabled: false,
+      isConnected: true,
+      tabIndex: 0,
+      scrollTop: 0,
       classList: {
         add: (...names) => names.forEach(n => classes.add(n)),
         remove: (...names) => names.forEach(n => classes.delete(n)),
         contains: name => classes.has(name),
-        toggle: (name, force) => { const next = force == null ? !classes.has(name) : !!force; next ? classes.add(name) : classes.delete(name); return next; },
+        toggle: (name, force) => {
+          const next = force == null ? !classes.has(name) : !!force;
+          next ? classes.add(name) : classes.delete(name);
+          return next;
+        },
       },
       setAttribute: (k, v) => attrs.set(k, String(v)),
-      getAttribute: k => attrs.has(k) ? attrs.get(k) : null,
+      getAttribute: k => (attrs.has(k) ? attrs.get(k) : null),
       removeAttribute: k => attrs.delete(k),
-      append(...items) { this.children.push(...items.filter(Boolean)); },
-      replaceChildren(...items) { this.children = items.filter(Boolean); },
-      remove() { this.isConnected = false; },
-      contains(target) { return target === this || this.children.some(c => c?.contains?.(target)); },
-      querySelector: () => null, querySelectorAll: () => [],
+      append(...items) {
+        this.children.push(...items.filter(Boolean));
+      },
+      replaceChildren(...items) {
+        this.children = items.filter(Boolean);
+      },
+      remove() {
+        this.isConnected = false;
+      },
+      contains(target) {
+        return target === this || this.children.some(c => c?.contains?.(target));
+      },
+      querySelector: () => null,
+      querySelectorAll: () => [],
       getBoundingClientRect: () => ({ left: 0, top: 0, right: 32, bottom: 32, width: 32, height: 32 }),
-      addEventListener(type, fn) { if (!listeners.has(type)) listeners.set(type, new Set()); listeners.get(type).add(fn); },
-      removeEventListener(type, fn) { listeners.get(type)?.delete(fn); },
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, new Set());
+        listeners.get(type).add(fn);
+      },
+      removeEventListener(type, fn) {
+        listeners.get(type)?.delete(fn);
+      },
     };
     return node;
   };
   const trigger = makeNode("button", "session-tools-trigger");
   const body = makeNode("body");
-  let bgState = { scope: "dev:parent", connected: true, items: [{ id: "p-1", kind: "bash", name: "父任务", elapsedMs: 1000 }] };
+  let bgState = {
+    scope: "dev:parent",
+    connected: true,
+    items: [{ id: "p-1", kind: "bash", name: "父任务", elapsedMs: 1000 }],
+  };
 
-  const menuLoader = createHarnessModuleLoader({
-    mocks: {
-      "platform.js": { isAndroidContainer: () => false },
-      "ui/position.js": { menuHorizontalLeft: () => 0, viewportRect: () => ({ left: 0, top: 0, width: 1200, height: 800 }) },
-      "ui/icons.js": { icon: name => makeNode("svg", `ui-icon ${name}`) },
-      "session-status.js": {
-        normalizeSessionStatus: () => null,
-        sessionStatusPresentation: () => ({ state: "idle", label: "", title: "" }),
-      },
+  const menuLoader = loadFixture(
+    ["platform"],
+    {
+      position: { viewportRect: () => ({ left: 0, top: 0, width: 1200, height: 800 }) },
+      icons: { icon: name => makeNode("svg", `ui-icon ${name}`) },
+      sessionStatus: { sessionStatusPresentation: () => ({ state: "idle", label: "", title: "" }) },
     },
-    globals: {
+    {
       window: {
         addEventListener() {},
         removeEventListener() {},
@@ -2628,17 +2582,26 @@ test("会话存在后台任务时点亮对应编辑框强调色发光描边，�
         createElement: tag => makeNode(tag),
       },
     },
-  });
-  registerCleanup(() => menuLoader.dispose());
+  );
 
   const { mountSessionMenu } = await menuLoader.importModule("session-menu.js");
   const menuApi = mountSessionMenu({
     trigger,
-    getContext: () => ({ deviceId: "dev", cacheScope: "dev", threadId: "parent", connected: bgState.connected, readOnly: false }),
+    getContext: () => ({
+      deviceId: "dev",
+      cacheScope: "dev",
+      threadId: "parent",
+      connected: bgState.connected,
+      readOnly: false,
+    }),
     getBackgroundTasks: () => bgState,
     read: async () => ({ subagents: [], completedSubagents: [], sideThreads: [] }),
   });
-  registerCleanup(() => { try { menuApi.dispose(); } catch {} });
+  registerCleanup(() => {
+    try {
+      menuApi.dispose();
+    } catch {}
+  });
 
   assert.equal(trigger.classList.contains("has-background-tasks"), true);
   assert.equal(menuApi.hasBackgroundTasks(), true);
@@ -2678,151 +2641,221 @@ test("会话存在后台任务时点亮对应编辑框强调色发光描边，�
   const styleSheet = loadHarnessCss();
   const glowDecls = styleSheet.getDeclarations(".composer.has-background-tasks", { media: null });
   assert.ok(glowDecls.size > 0, "style.css 应定义 .composer.has-background-tasks 发光描边规则");
-  assert.match(glowDecls.get("border-color") || "", /var\(--accent-indicator\)/, "发光描边应使用当前主题强调色 --accent-indicator");
-  assert.match(glowDecls.get("box-shadow") || "", /var\(--accent-indicator\)/, "发光效果应通过外/内发光 box-shadow 呈现");
-  assert.equal(styleSheet.hasAnyDeclaration(".composer.has-background-tasks", "border-width"), false, "发光描边不得改变边框宽度以免引起布局抖动");
+  assert.match(
+    glowDecls.get("border-color") || "",
+    /var\(--accent-indicator\)/,
+    "发光描边应使用当前主题强调色 --accent-indicator",
+  );
+  assert.match(
+    glowDecls.get("box-shadow") || "",
+    /var\(--accent-indicator\)/,
+    "发光效果应通过外/内发光 box-shadow 呈现",
+  );
+  assert.equal(
+    styleSheet.hasAnyDeclaration(".composer.has-background-tasks", "border-width"),
+    false,
+    "发光描边不得改变边框宽度以免引起布局抖动",
+  );
   assert.ok(
     styleSheet.hasDeclaration(".composer", "transition", "none", { media: "(prefers-reduced-motion: reduce)" }),
     "减少动画模式下应关闭编辑框过渡动画",
   );
 });
 
-
 test("AGY 投影工具卡支持 edit/write 失败展示，网页搜索与动态工具按 contentItems 展示结果正文", async () => {
   await withHarnessMocks(
-    {
-      "ui/dom.js": { element: () => ({}), button: () => ({}) },
-      "ui/icons.js": { icon: () => ({}) },
-      "ui/scroll-follow.js": {
-        isElementLayoutVisible: () => true,
-        markTrackedScrollersHiddenIn: noop,
-        restoreTrackedScrollersIn: noop,
-      },
-      "ui/tooltip.js": { composerTooltips: { update: noop, clearContent: noop } },
-      "features/composer/options-state.js": { models: [] },
-      "features/conversation/compaction.js": { compactionQueueSendReason: () => "" },
-      "features/composer/prompt-editor.js": { skillVisibleName: s => s?.name || "" },
-      "features/composer/skill-catalog.js": {
-        readSkillsForScope: () => [],
-        skillChoices: [],
-        skillScope: "",
-      },
-    },
+    mockModules(["icons", "scrollFollow", "optionsState", "compaction", "promptEditor", "skillCatalog"], {
+      dom: { button: () => ({}) },
+      tooltip: { composerTooltips: { update: noop, clearContent: noop } },
+    }),
     async loader => {
       const { genericToolPresentation } = await loader.importModule("features/messages/item-presentation.js");
       const { toolResultParts } = await loader.importModule("features/messages/tool-info.js");
 
       assert.deepEqual(
-        { ...genericToolPresentation({ type: "dynamicToolCall", source: "antigravity", tool: "read_file", arguments: { Path: "E:\\code\\repo\\src\\lib.rs" } }) },
+        {
+          ...genericToolPresentation({
+            type: "dynamicToolCall",
+            source: "antigravity",
+            tool: "read_file",
+            arguments: { Path: "E:\\code\\repo\\src\\lib.rs" },
+          }),
+        },
         { icon: "eye", description: "读取文件 · lib.rs", explore: true },
       );
       assert.deepEqual(
-        { ...genericToolPresentation({ type: "dynamicToolCall", source: "antigravity", tool: "edit_file", arguments: { Path: "E:\\code\\repo\\src\\lib.rs" } }) },
+        {
+          ...genericToolPresentation({
+            type: "dynamicToolCall",
+            source: "antigravity",
+            tool: "edit_file",
+            arguments: { Path: "E:\\code\\repo\\src\\lib.rs" },
+          }),
+        },
         { icon: "edit", description: "修改文件 · lib.rs" },
       );
       assert.deepEqual(
-        { ...genericToolPresentation({ type: "dynamicToolCall", source: "antigravity", tool: "write_file", arguments: { Path: "E:\\code\\repo\\src\\new.rs" } }) },
+        {
+          ...genericToolPresentation({
+            type: "dynamicToolCall",
+            source: "antigravity",
+            tool: "write_file",
+            arguments: { Path: "E:\\code\\repo\\src\\new.rs" },
+          }),
+        },
         { icon: "edit", description: "写入文件 · new.rs" },
       );
       assert.deepEqual(
-        { ...genericToolPresentation({ type: "dynamicToolCall", source: "antigravity", tool: "update_steps", arguments: {} }) },
+        {
+          ...genericToolPresentation({
+            type: "dynamicToolCall",
+            source: "antigravity",
+            tool: "update_steps",
+            arguments: {},
+          }),
+        },
         { icon: "queue", description: "更新任务状态" },
       );
       assert.deepEqual(
-        { ...genericToolPresentation({ type: "dynamicToolCall", source: "antigravity", tool: "manage_task", arguments: { Action: "status" } }) },
+        {
+          ...genericToolPresentation({
+            type: "dynamicToolCall",
+            source: "antigravity",
+            tool: "manage_task",
+            arguments: { Action: "status" },
+          }),
+        },
         { icon: "terminal", description: "管理后台任务 · status" },
       );
 
       // dynamicToolCall、webSearch 均通过 contentItems 输出结果；mcpToolCall 通过 result.content 输出结果。
       const dynParts = toolResultParts({
-        type: "dynamicToolCall", source: "antigravity", tool: "edit_file", status: "failed",
+        type: "dynamicToolCall",
+        source: "antigravity",
+        tool: "edit_file",
+        status: "failed",
         contentItems: [{ type: "text", text: "target content not found" }],
       });
       assert.equal(dynParts.length, 1);
       assert.equal(dynParts[0].text, "target content not found");
 
       const webParts = toolResultParts({
-        type: "webSearch", source: "antigravity", action: { type: "search", query: "rust myers" },
+        type: "webSearch",
+        source: "antigravity",
+        action: { type: "search", query: "rust myers" },
         contentItems: [{ type: "text", text: "Search summary" }],
       });
       assert.equal(webParts.length, 1);
       assert.equal(webParts[0].text, "Search summary");
 
       const mcpParts = toolResultParts({
-        type: "mcpToolCall", source: "antigravity", server: "figma", tool: "get_design",
+        type: "mcpToolCall",
+        source: "antigravity",
+        server: "figma",
+        tool: "get_design",
         result: { content: [{ type: "text", text: "design-ok" }], isError: false },
       });
       assert.equal(mcpParts.length, 1);
       assert.equal(mcpParts[0].text, "design-ok");
-    }
+    },
   );
 });
-
 
 test("hover 触发气泡弹窗统一规范：上下文进度环与代理管理器均至少延迟 300ms 后再显示", async () => {
   const timers = new Map();
   let timerId = 0;
   const nodes = [];
-  const ring = { textContent: "", style: { setProperty(name, data) { this[name] = data; } } };
+  const ring = {
+    textContent: "",
+    style: {
+      setProperty(name, data) {
+        this[name] = data;
+      },
+    },
+  };
   const makeNode = (tag, className = "", textContent = "") => {
     const attributes = {};
     const item = {
-      tag, className, textContent, children: [], attributes, dataset: {}, style: {}, isConnected: true, hidden: false,
-      get firstElementChild() { return this.children[0]; },
-      append(...children) { this.children.push(...children); },
-      setAttribute(name, value) { attributes[name] = String(value); },
-      getAttribute(name) { return attributes[name] ?? null; },
-      removeAttribute(name) { delete attributes[name]; },
-      hasAttribute(name) { return Object.hasOwn(attributes, name); },
-      closest(selector) { return selector.includes(".conversation-pane--side") ? {} : null; },
-      getBoundingClientRect() { return { left: 100, top: 200, bottom: 228, right: 140, width: 120, height: 28 }; },
-      matches() { return false; },
+      tag,
+      className,
+      textContent,
+      children: [],
+      attributes,
+      dataset: {},
+      style: {},
+      isConnected: true,
+      hidden: false,
+      get firstElementChild() {
+        return this.children[0];
+      },
+      append(...children) {
+        this.children.push(...children);
+      },
+      setAttribute(name, value) {
+        attributes[name] = String(value);
+      },
+      getAttribute(name) {
+        return attributes[name] ?? null;
+      },
+      removeAttribute(name) {
+        delete attributes[name];
+      },
+      hasAttribute(name) {
+        return Object.hasOwn(attributes, name);
+      },
+      closest(selector) {
+        return selector.includes(".conversation-pane--side") ? {} : null;
+      },
+      getBoundingClientRect() {
+        return { left: 100, top: 200, bottom: 228, right: 140, width: 120, height: 28 };
+      },
+      matches() {
+        return false;
+      },
       showPopover() {},
       hidePopover() {},
-      remove() { const idx = nodes.indexOf(this); if (idx >= 0) nodes.splice(idx, 1); },
+      remove() {
+        const idx = nodes.indexOf(this);
+        if (idx >= 0) nodes.splice(idx, 1);
+      },
     };
     return item;
   };
   const trigger = makeNode("button");
   const documentObj = {
     activeElement: null,
-    documentElement: { dataset: { inputModality: "pointer", workspaceSidePanel: "true", workspaceSidePanelVisible: "true" } },
+    documentElement: {
+      dataset: { inputModality: "pointer", workspaceSidePanel: "true", workspaceSidePanelVisible: "true" },
+    },
     body: { append: node => nodes.push(node) },
   };
 
-  const loader = createHarnessModuleLoader({
-    mocks: {
-      "ui/dom.js": {
+  const loader = loadFixture(
+    ["popup", "coreActions", "coreState", "compaction", "instances"],
+    {
+      dom: {
         element: makeNode,
         $: selector => (selector === "#context-info" ? trigger : selector === ".context-usage-ring" ? ring : null),
       },
-      "ui/popup.js": { closePopup: noop },
-      "core/actions.js": { closeComposerMenus: noop },
-      "core/pane-registry.js": {
-        getMainConversationPane: () => null,
+      paneRegistry: {
         getMainPaneRef: ref => (ref === "contextInfoBtn" ? trigger : null),
         readMainSessionState: () => ({ selectedId: "", creating: false, thread: null, turns: new Map() }),
       },
-      "core/state.js": { getConnected: () => true, getNativeConnectionVersion: () => 1, getPageLeaving: () => false, session: null },
-      "features/conversation/compaction.js": { compactionLocked: () => false },
-      "features/session/capabilities.js": {
-        activeBackend: () => "codex",
-        isActiveThread: () => false,
-        privateInputScope: () => "",
-      },
-      "features/session/instances.js": { activeInstanceId: () => "codex:local" },
-      "features/session/thread-cache.js": {
+      capabilities: { privateInputScope: () => "" },
+      threadCache: {
         currentThreadDisplay: () => ({ tokenUsage: { modelContextWindow: 1000000, last: { totalTokens: 200000 } } }),
       },
     },
-    globals: {
+    {
       document: documentObj,
       window: { innerWidth: 800, innerHeight: 600, visualViewport: null },
-      setTimeout: (fn, delay) => { timers.set(++timerId, { fn, delay }); return timerId; },
+      setTimeout: (fn, delay) => {
+        timers.set(++timerId, { fn, delay });
+        return timerId;
+      },
       clearTimeout: id => timers.delete(id),
     },
-  });
-  registerCleanup(() => loader.dispose());
+  );
 
   const tooltipMod = await loader.importModule("ui/tooltip.js");
   const metricsMod = await loader.importModule("features/composer/metrics.js");
@@ -2846,7 +2879,11 @@ test("hover 触发气泡弹窗统一规范：上下文进度环与代理管理�
   // 3. 300ms 等待期间移动鼠标采用最后坐标，满 300ms 后弹出
   trigger.onpointerenter({ pointerType: "mouse", clientX: 120, clientY: 210 });
   trigger.onpointermove({ pointerType: "mouse", clientX: 200, clientY: 220 });
-  const flush = () => { const entries = [...timers.values()]; timers.clear(); for (const entry of entries) entry.fn(); };
+  const flush = () => {
+    const entries = [...timers.values()];
+    timers.clear();
+    for (const entry of entries) entry.fn();
+  };
   flush();
   assert.equal(nodes.length, 1);
   assert.equal(metricsMod.contextUsageTip.point.x, 200);
@@ -2879,12 +2916,14 @@ test("hover 触发气泡弹窗统一规范：上下文进度环与代理管理�
   metricsMod.closeContextUsageTip();
 
   // 7. 核对独立代理管理器全局 TooltipLayer 的悬停延迟同样满足 >= 300ms 下限
-  const managerTooltip = await readFile(new URL("../../apps/elves-management/src/components/ui/tooltip-layer.tsx", import.meta.url), "utf8");
+  const managerTooltip = await readFile(
+    new URL("../../apps/elves-management/src/components/ui/tooltip-layer.tsx", import.meta.url),
+    "utf8",
+  );
   const delayMatch = managerTooltip.match(/const\s+HOVER_SHOW_DELAY_MS\s*=\s*(\d+)/);
   assert.ok(delayMatch, "代理管理器应显式定义 HOVER_SHOW_DELAY_MS");
   assert.ok(Number(delayMatch[1]) >= 300, "代理管理器 hover 气泡延迟必须至少 300ms");
 });
-
 
 test("统一公共按钮组件 ui/button.js：变体、高度档位、紧凑内边距、图标排列、禁用/Loading 锁宽与防重入点击拦截", async () => {
   const makeFakeNode = tag => {
@@ -2899,12 +2938,24 @@ test("统一公共按钮组件 ui/button.js：变体、高度档位、紧凑内�
       title: "",
       disabled: false,
       children: [],
-      append(...items) { this.children.push(...items.filter(Boolean)); },
-      replaceChildren(...items) { this.children = items.filter(Boolean); },
-      setAttribute(name, value) { attrs.set(name, String(value)); },
-      getAttribute(name) { return attrs.get(name) ?? null; },
-      addEventListener(name, fn) { listeners.set(name, fn); },
-      click() { listeners.get("click")?.({ target: node }); },
+      append(...items) {
+        this.children.push(...items.filter(Boolean));
+      },
+      replaceChildren(...items) {
+        this.children = items.filter(Boolean);
+      },
+      setAttribute(name, value) {
+        attrs.set(name, String(value));
+      },
+      getAttribute(name) {
+        return attrs.get(name) ?? null;
+      },
+      addEventListener(name, fn) {
+        listeners.set(name, fn);
+      },
+      click() {
+        listeners.get("click")?.({ target: node });
+      },
     };
     return node;
   };
@@ -2912,7 +2963,11 @@ test("统一公共按钮组件 ui/button.js：变体、高度档位、紧凑内�
   await withHarnessMocks(
     {
       "ui/icons.js": {
-        icon: name => { const n = makeFakeNode("svg"); n.className = `ui-icon icon-${name}`; return n; },
+        icon: name => {
+          const n = makeFakeNode("svg");
+          n.className = `ui-icon icon-${name}`;
+          return n;
+        },
       },
     },
     async loader => {
@@ -2921,7 +2976,10 @@ test("统一公共按钮组件 ui/button.js：变体、高度档位、紧凑内�
       assert.deepEqual({ ...buttonMod.BUTTON_HEIGHTS }, { sm: 32, md: 36, lg: 40 });
       assert.deepEqual({ ...buttonMod.BUTTON_MIN_WIDTHS }, { sm: 48, md: 54, lg: 60 });
       assert.deepEqual([...buttonMod.BUTTON_SIZES], ["sm", "md", "lg"]);
-      assert.deepEqual([...buttonMod.BUTTON_VARIANTS], ["secondary", "primary", "text", "danger", "danger-soft", "accent"]);
+      assert.deepEqual(
+        [...buttonMod.BUTTON_VARIANTS],
+        ["secondary", "primary", "text", "danger", "danger-soft", "accent"],
+      );
 
       // 1. 默认 secondary + md 及变体兼容类
       let clicks = 0;
@@ -2930,7 +2988,9 @@ test("统一公共按钮组件 ui/button.js：变体、高度档位、紧凑内�
         ariaLabel: "保存配置",
         variant: "primary",
         size: "md",
-        onClick: () => { clicks++; },
+        onClick: () => {
+          clicks++;
+        },
       });
       assert.equal(primary.type, "button");
       assert.equal(primary.textContent, "保存");
@@ -2981,13 +3041,18 @@ test("统一公共按钮组件 ui/button.js：变体、高度档位、紧凑内�
         variant: "primary",
         supportLoading: true,
         labelClassName: "instance-api-btn-label",
-        onClick: () => { submitCount++; },
+        onClick: () => {
+          submitCount++;
+        },
       });
       assert.equal(saveBtn.getAttribute("aria-busy"), "false");
       assert.equal(saveBtn.children.length, 2);
       assert.equal(saveBtn.children[0].className, "ui-button-content");
       assert.equal(saveBtn.children[1].className, "ui-button-spinner");
-      assert.ok(saveBtn.children[1].children[0].className.includes("icon-sessionActive"), "默认按钮加载态应挂载星轨彗星 sessionActive 图标");
+      assert.ok(
+        saveBtn.children[1].children[0].className.includes("icon-sessionActive"),
+        "默认按钮加载态应挂载星轨彗星 sessionActive 图标",
+      );
       assert.equal(saveBtn.children[0].children[0].textContent, "保存");
       buttonMod.setButtonLabel(saveBtn, "确认保存");
       assert.equal(saveBtn.children[0].children[0].textContent, "确认保存");
@@ -3019,7 +3084,10 @@ test("统一公共按钮组件 ui/button.js：变体、高度档位、紧凑内�
       assert.equal(editSendBtn.children.length, 2);
       assert.equal(editSendBtn.children[0].className, "ui-button-content");
       assert.equal(editSendBtn.children[1].className, "ui-button-spinner");
-      assert.ok(editSendBtn.children[1].children[0].className.includes("icon-sessionActive"), "星轨彗星加载态应挂载 sessionActive 图标");
+      assert.ok(
+        editSendBtn.children[1].children[0].className.includes("icon-sessionActive"),
+        "星轨彗星加载态应挂载 sessionActive 图标",
+      );
       buttonMod.setButtonLoading(editSendBtn, false);
       assert.equal(editSendBtn.getAttribute("aria-busy"), "false");
 
@@ -3038,10 +3106,9 @@ test("统一公共按钮组件 ui/button.js：变体、高度档位、紧凑内�
       assert.ok(staticNode.className.includes("ui-button--text"));
       assert.ok(staticNode.className.includes("ui-button--lg"));
     },
-    { globals: { document: { createElement: makeFakeNode } } }
+    { globals: { document: { createElement: makeFakeNode } } },
   );
 });
-
 
 test("Harness 普通按钮 CSS 与页面迁移：.ui-button 遵循 DESIGN.md 规范且核心页面已统一接入", async () => {
   const css = loadHarnessCss();
@@ -3053,7 +3120,9 @@ test("Harness 普通按钮 CSS 与页面迁移：.ui-button 遵循 DESIGN.md 规
 
   // 2. style.css .ui-button 严格满足 DESIGN.md 普通 Button 尺寸、最小宽（1.5×高）、图标与文字等大（1em）、连续线性窄屏内边距、图标间距、1px 内描边与锁宽 Loading
   assert.ok(css.hasDeclaration(".ui-button", "--ui-button-height", "36px", { media: null }));
-  assert.ok(css.hasDeclaration(".ui-button", "--ui-button-pad-x", /^var\(--ui-control-pad-x,\s*10px\)$/, { media: null }));
+  assert.ok(
+    css.hasDeclaration(".ui-button", "--ui-button-pad-x", /^var\(--ui-control-pad-x,\s*10px\)$/, { media: null }),
+  );
   assert.ok(css.hasDeclaration(".ui-button", "gap", "5px", { media: null }));
   assert.ok(css.hasDeclaration(".ui-button", "width", "max-content", { media: null }));
   assert.ok(css.hasDeclaration(".ui-button", "min-width", "calc(var(--ui-button-height) * 1.5)", { media: null }));
@@ -3070,54 +3139,126 @@ test("Harness 普通按钮 CSS 与页面迁移：.ui-button 遵循 DESIGN.md 规
   assert.ok(css.hasDeclaration(".ui-button--lg", "--ui-button-height", "40px"));
   assert.ok(css.hasDeclaration(".ui-button--lg", "font-size", "var(--control-font-size-lg)"));
   assert.ok(css.hasDeclaration(".ui-button--compact", "--ui-button-pad-x", "5px"));
-  assert.ok(css.hasDeclaration(":root", "--ui-control-pad-x", /^calc\(5px \+ \(clamp\(360px,\s*100vw,\s*760px\) - 360px\) \/ 80\)$/, { media: null }));
-  assert.ok(css.hasDeclaration(/(?:^|\s)\.ui-button:focus-visible$/, "outline", "1px solid var(--focus-ring)", { media: null }));
+  assert.ok(
+    css.hasDeclaration(
+      ":root",
+      "--ui-control-pad-x",
+      /^calc\(5px \+ \(clamp\(360px,\s*100vw,\s*760px\) - 360px\) \/ 80\)$/,
+      { media: null },
+    ),
+  );
+  assert.ok(
+    css.hasDeclaration(/(?:^|\s)\.ui-button:focus-visible$/, "outline", "1px solid var(--focus-ring)", { media: null }),
+  );
   assert.ok(css.hasDeclaration(/(?:^|\s)\.ui-button:focus-visible$/, "outline-offset", "-1px", { media: null }));
   assert.ok(css.hasDeclaration(/(?:^|\s)\.ui-button:focus-visible$/, "border-color", "transparent", { media: null }));
   assert.ok(css.hasDeclaration(".ui-button[aria-busy=true] > .ui-button-content", "visibility", "hidden"));
   assert.ok(css.hasDeclaration(".ui-button[aria-busy=true] > .ui-button-spinner", "display", "inline-flex"));
   assert.ok(css.hasDeclaration(".ui-button[aria-busy=true]", "opacity", "1"));
   assert.ok(css.hasDeclaration(".ui-button[aria-busy=true]", "cursor", "wait"));
-  const spinnerTrackSel = sel => /(?::is\([^)]*\.ui-button-spinner[^)]*\)|\.ui-button-spinner)\s+\.session-active-track$/.test(sel);
+  const spinnerTrackSel = sel =>
+    /(?::is\([^)]*\.ui-button-spinner[^)]*\)|\.ui-button-spinner)\s+\.session-active-track$/.test(sel);
   assert.ok(css.hasDeclaration(spinnerTrackSel, "stroke", "currentColor"));
   assert.ok(css.hasDeclaration(spinnerTrackSel, "stroke-opacity", /^(?:0)?\.24$/));
-  assert.equal(css.hasAnyDeclaration(".ui-button-spinner", "border-radius", "50%"), false, "全站按钮加载态已切为星轨彗星，不得保留旧 CSS 边框圆环");
-  assert.equal(css.hasAnyDeclaration(".ui-spinner", "border-radius", "50%"), false, "全站状态块加载态已切为星轨彗星，不得保留旧 CSS 边框圆环");
-  assert.equal(css.hasAnyDeclaration(".ui-mini-spinner", "border-radius", "50%"), false, "轻量加载态已切为星轨彗星，不得保留旧 CSS 边框圆环");
-  assert.equal(css.hasAnyDeclaration(".mcp-cell-spinner", "border-radius", "50%"), false, "MCP/Skills 加载态已切为星轨彗星，不得保留旧 CSS 边框圆环");
+  assert.equal(
+    css.hasAnyDeclaration(".ui-button-spinner", "border-radius", "50%"),
+    false,
+    "全站按钮加载态已切为星轨彗星，不得保留旧 CSS 边框圆环",
+  );
+  assert.equal(
+    css.hasAnyDeclaration(".ui-spinner", "border-radius", "50%"),
+    false,
+    "全站状态块加载态已切为星轨彗星，不得保留旧 CSS 边框圆环",
+  );
+  assert.equal(
+    css.hasAnyDeclaration(".ui-mini-spinner", "border-radius", "50%"),
+    false,
+    "轻量加载态已切为星轨彗星，不得保留旧 CSS 边框圆环",
+  );
+  assert.equal(
+    css.hasAnyDeclaration(".mcp-cell-spinner", "border-radius", "50%"),
+    false,
+    "MCP/Skills 加载态已切为星轨彗星，不得保留旧 CSS 边框圆环",
+  );
   assert.ok(css.hasDeclaration(".message-editor-send[aria-busy=true]", "opacity", "1"));
   assert.ok(css.hasDeclaration(".message-editor-send[aria-busy=true]", "cursor", "wait"));
-  assert.ok(css.hasDeclaration(".ui-button--primary", "background", /^var\(--surface-button-bg,\s*var\(--button-bg\)\)$/));
+  assert.ok(
+    css.hasDeclaration(".ui-button--primary", "background", /^var\(--surface-button-bg,\s*var\(--button-bg\)\)$/),
+  );
   assert.equal(css.hasAnyDeclaration(".task-stop", "border-radius", "6px"), false);
   assert.equal(css.findRules(/\.task-stop:focus-visible/).length, 0);
 
   // 3. 行为验证：createComposerDom 的接管操作按钮接入 .ui-button，专用圆形发送按钮保持 .send-button 豁免
   const makeBtnNode = (tag = "div") => {
     const node = {
-      tagName: String(tag).toUpperCase(), nodeType: 1, id: "", className: "", type: "", name: "",
-      value: "", hidden: false, disabled: false, tabIndex: 0, textContent: "", innerHTML: "", title: "",
-      dataset: {}, style: { setProperty() {}, removeProperty() {} }, attributes: new Map(), children: [],
+      tagName: String(tag).toUpperCase(),
+      nodeType: 1,
+      id: "",
+      className: "",
+      type: "",
+      name: "",
+      value: "",
+      hidden: false,
+      disabled: false,
+      tabIndex: 0,
+      textContent: "",
+      innerHTML: "",
+      title: "",
+      dataset: {},
+      style: { setProperty() {}, removeProperty() {} },
+      attributes: new Map(),
+      children: [],
       classList: {
-        add(...ns) { const s = new Set(node.className.split(/\s+/).filter(Boolean)); for (const n of ns) if (n) s.add(n); node.className = [...s].join(" "); },
-        remove(...ns) { const s = new Set(node.className.split(/\s+/).filter(Boolean)); for (const n of ns) s.delete(n); node.className = [...s].join(" "); },
-        toggle(n, f) { const s = new Set(node.className.split(/\s+/).filter(Boolean)); const nx = f === undefined ? !s.has(n) : Boolean(f); if (nx) s.add(n); else s.delete(n); node.className = [...s].join(" "); return nx; },
-        contains(n) { return node.className.split(/\s+/).includes(n); },
+        add(...ns) {
+          const s = new Set(node.className.split(/\s+/).filter(Boolean));
+          for (const n of ns) if (n) s.add(n);
+          node.className = [...s].join(" ");
+        },
+        remove(...ns) {
+          const s = new Set(node.className.split(/\s+/).filter(Boolean));
+          for (const n of ns) s.delete(n);
+          node.className = [...s].join(" ");
+        },
+        toggle(n, f) {
+          const s = new Set(node.className.split(/\s+/).filter(Boolean));
+          const nx = f === undefined ? !s.has(n) : Boolean(f);
+          if (nx) s.add(n);
+          else s.delete(n);
+          node.className = [...s].join(" ");
+          return nx;
+        },
+        contains(n) {
+          return node.className.split(/\s+/).includes(n);
+        },
       },
-      setAttribute(k, v) { this.attributes.set(k, String(v)); if (k === "id") this.id = String(v); },
-      getAttribute(k) { return this.attributes.get(k) ?? null; },
-      removeAttribute(k) { this.attributes.delete(k); },
-      addEventListener() {}, removeEventListener() {},
-      append(...xs) { this.children.push(...xs.filter(Boolean)); },
-      appendChild(x) { this.children.push(x); return x; },
-      replaceChildren(...xs) { this.children = xs.filter(Boolean); },
+      setAttribute(k, v) {
+        this.attributes.set(k, String(v));
+        if (k === "id") this.id = String(v);
+      },
+      getAttribute(k) {
+        return this.attributes.get(k) ?? null;
+      },
+      removeAttribute(k) {
+        this.attributes.delete(k);
+      },
+      addEventListener() {},
+      removeEventListener() {},
+      append(...xs) {
+        this.children.push(...xs.filter(Boolean));
+      },
+      appendChild(x) {
+        this.children.push(x);
+        return x;
+      },
+      replaceChildren(...xs) {
+        this.children = xs.filter(Boolean);
+      },
       remove() {},
     };
     return node;
   };
   await withHarnessMocks(
-    {
-      "ui/workspace-branch.js": { createWorkspaceBranch: () => makeBtnNode("span") },
-    },
+    { "ui/workspace-branch.js": { createWorkspaceBranch: () => makeBtnNode("span") } },
     async loader => {
       const { createComposerDom } = await loader.importModule("features/composer/composer-dom.js");
       const { refs } = createComposerDom({
@@ -3145,19 +3286,22 @@ test("Harness 普通按钮 CSS 与页面迁移：.ui-button 遵循 DESIGN.md 规
           createTextNode: text => ({ nodeType: 3, textContent: String(text || ""), children: [] }),
           createDocumentFragment: () => makeBtnNode("fragment"),
         },
-        window: { location: { href: "http://127.0.0.1:45223/", origin: "http://127.0.0.1:45223", pathname: "/", search: "", hash: "" }, matchMedia: () => ({ matches: false, addEventListener: noop, removeEventListener: noop }), addEventListener: noop, removeEventListener: noop, dispatchEvent: noop },
+        window: localWindow(),
       },
-    }
+    },
   );
 });
-
 
 test("侧栏搜索框与公共日期时间触发器遵循 DESIGN.md 36px 高度、连续线性 10px/5px 边距、1px 内描边与等高防跳动", async () => {
   const css = loadHarnessCss();
   const inputMod = await import("../../assets/harness/ui/input.js");
   assert.equal(typeof inputMod.applySearchInput, "function", "ui/input.js 须导出 applySearchInput 供侧栏搜索框接入");
   assert.ok(css.hasDeclaration(".ui-input-action-wrap", "--ui-input-height", "36px", { media: null }));
-  assert.ok(css.hasDeclaration(".ui-input-action-wrap", "--ui-input-pad-x", /^var\(--ui-control-pad-x,\s*10px\)$/, { media: null }));
+  assert.ok(
+    css.hasDeclaration(".ui-input-action-wrap", "--ui-input-pad-x", /^var\(--ui-control-pad-x,\s*10px\)$/, {
+      media: null,
+    }),
+  );
   assert.ok(css.hasDeclaration(".ui-input-action-wrap", "display", "flex", { media: null }));
   assert.ok(css.hasDeclaration(".ui-input-action-wrap", "align-items", "center", { media: null }));
   assert.ok(css.hasDeclaration(".ui-input-action-wrap", "min-width", "60px", { media: null }));
@@ -3165,7 +3309,9 @@ test("侧栏搜索框与公共日期时间触发器遵循 DESIGN.md 36px 高度�
   assert.ok(css.hasDeclaration(".ui-input-action-wrap", "min-height", "var(--ui-input-height)", { media: null }));
   assert.ok(css.hasDeclaration(".ui-input-action-wrap", "border", "1px solid var(--line)", { media: null }));
   assert.ok(css.hasDeclaration(".ui-input-action-wrap", "border-radius", "var(--radius-control)", { media: null }));
-  assert.ok(css.hasDeclaration(".ui-input-action-wrap", "background", /^var\(--composer-bg,\s*var\(--bg\)\)$/, { media: null }));
+  assert.ok(
+    css.hasDeclaration(".ui-input-action-wrap", "background", /^var\(--composer-bg,\s*var\(--bg\)\)$/, { media: null }),
+  );
   for (const focusSel of [
     ":is(:root, :root[data-input-modality=pointer]) .ui-input-action-wrap[data-input-focused=true]:focus-within",
     ":root:not([data-input-modality=pointer]) .ui-input-action-wrap:focus-within",
@@ -3175,7 +3321,13 @@ test("侧栏搜索框与公共日期时间触发器遵循 DESIGN.md 36px 高度�
     assert.ok(css.hasDeclaration(focusSel, "border-color", "transparent", { media: null }));
   }
   assert.ok(css.hasDeclaration(".ui-input-search > .ui-input-search-field", "padding-right", "var(--ui-input-pad-x)"));
-  assert.ok(css.hasDeclaration(/^\.ui-input-search:has\(\s*>\s*\.ui-input-search-clear:not\(\[hidden\]\)\)\s*>\s*\.ui-input-search-field$/, "padding-right", "0"));
+  assert.ok(
+    css.hasDeclaration(
+      /^\.ui-input-search:has\(\s*>\s*\.ui-input-search-clear:not\(\[hidden\]\)\)\s*>\s*\.ui-input-search-field$/,
+      "padding-right",
+      "0",
+    ),
+  );
   assert.ok(css.hasDeclaration(".ui-input-action-btn", "display", "inline-flex", { media: null }));
   assert.ok(css.hasDeclaration(".ui-input-action-btn", "align-items", "center", { media: null }));
   assert.ok(css.hasDeclaration(".ui-input-action-btn", "justify-content", "center", { media: null }));
@@ -3184,19 +3336,32 @@ test("侧栏搜索框与公共日期时间触发器遵循 DESIGN.md 36px 高度�
   assert.ok(css.hasDeclaration(".ui-input-action-btn", "min-width", "32px", { media: null }));
   assert.ok(css.hasDeclaration(".ui-input-action-btn", "height", "100%", { media: null }));
   assert.ok(css.hasDeclaration(".sidebar-search-control", "font-size", "var(--control-font-size-sm)"));
-  assert.ok(css.hasDeclaration(":root", "--ui-control-pad-x", /^calc\(5px \+ \(clamp\(360px,\s*100vw,\s*760px\) - 360px\) \/ 80\)$/, { media: null }));
+  assert.ok(
+    css.hasDeclaration(
+      ":root",
+      "--ui-control-pad-x",
+      /^calc\(5px \+ \(clamp\(360px,\s*100vw,\s*760px\) - 360px\) \/ 80\)$/,
+      { media: null },
+    ),
+  );
   assert.ok(css.hasDeclaration(".new-chat", "height", "36px", { media: null }));
   assert.ok(css.hasDeclaration(".new-chat", "min-height", "36px", { media: null }));
   assert.ok(css.hasDeclaration(".new-chat", "font-size", "var(--control-font-size-md)", { media: null }));
   assert.ok(css.hasDeclaration(".ui-datetime-trigger", "--ui-datetime-height", "36px", { media: null }));
-  assert.ok(css.hasDeclaration(".ui-datetime-trigger", "--ui-datetime-pad-x", /^var\(--ui-control-pad-x,\s*10px\)$/, { media: null }));
+  assert.ok(
+    css.hasDeclaration(".ui-datetime-trigger", "--ui-datetime-pad-x", /^var\(--ui-control-pad-x,\s*10px\)$/, {
+      media: null,
+    }),
+  );
   assert.ok(css.hasDeclaration(".ui-datetime-trigger", "min-width", "60px", { media: null }));
   assert.ok(css.hasDeclaration(".ui-datetime-trigger", "height", "var(--ui-datetime-height)", { media: null }));
   assert.ok(css.hasDeclaration(".ui-datetime-trigger", "min-height", "var(--ui-datetime-height)", { media: null }));
   assert.ok(css.hasDeclaration(".ui-datetime-trigger", "padding", "0 var(--ui-datetime-pad-x)", { media: null }));
   assert.ok(css.hasDeclaration(".ui-datetime-trigger", "border", "1px solid var(--line)", { media: null }));
   assert.ok(css.hasDeclaration(".ui-datetime-trigger", "border-radius", "var(--radius-control)", { media: null }));
-  assert.ok(css.hasDeclaration(".ui-datetime-trigger", "background", /^var\(--composer-bg,\s*var\(--bg\)\)$/, { media: null }));
+  assert.ok(
+    css.hasDeclaration(".ui-datetime-trigger", "background", /^var\(--composer-bg,\s*var\(--bg\)\)$/, { media: null }),
+  );
   assert.ok(css.hasDeclaration(".ui-datetime-trigger", "color", "var(--text)", { media: null }));
   assert.ok(css.hasDeclaration(".ui-datetime-trigger", "font-size", "var(--control-font-size-md)", { media: null }));
   for (const dtFocusSel of [
@@ -3213,147 +3378,76 @@ test("侧栏搜索框与公共日期时间触发器遵循 DESIGN.md 36px 高度�
   assert.ok(css.hasDeclaration(".ui-datetime-trigger--compact", "--ui-datetime-pad-x", "5px"));
 });
 
-
 function createSelectionMocks(state) {
-  return {
-    "markdown.js": { warmMarkdownRenderer: noop },
-    "ui/dom.js": { $: () => null, element: () => ({}) },
-    "ui/notice.js": { notice: noop },
-    "ui/popup.js": { closePopup: noop },
-    "ui/select.js": { setSelectValue: noop },
-    "core/actions.js": {
-      closeComposerMenus: noop,
-      loadSidebar: asyncNoop,
-      reloadThread: asyncNoop,
-      renderApprovals: noop,
-      renderMessages: noop,
-      renderSidebar: noop,
-      updateComposer: noop,
+  return mockModules(
+    [
+      "markdown",
+      "dom",
+      "notice",
+      "popup",
+      "select",
+      "coreActions",
+      "draftRestore",
+      "modelCatalog",
+      "newChat",
+      "optionsState",
+      "promptEditor",
+      "selectedSkills",
+      "skillCatalog",
+      "skillContext",
+      "scheduledState",
+      "scheduledMessage",
+      "render",
+      "toolbar",
+      "compaction",
+      "eventSync",
+      "historyState",
+      "liveStore",
+      "receiptRegistry",
+      "selectionState",
+      "transcript",
+      "goalState",
+      "messageEdit",
+      "queue",
+      "sentDisplay",
+      "queueState",
+      "connection",
+      "sidePanel",
+      "threadDisplay",
+      "shellState",
+      "deletionState",
+      "threadDeletion",
+      "approvalRequests",
+    ],
+    {
+      paneRegistry: {
+        readMainSessionState: () => ({
+          creating: state.creating,
+          selectedId: state.selectedId,
+          thread: state.thread,
+          selectionVersion: state.selectionVersion ?? 1,
+          turns: new Map(),
+        }),
+      },
+      stores: { readCache: {}, transcriptCache: {} },
+      creationState: { creationInstanceId: "" },
+      drafts: { draftKey: () => "" },
+      historyView: { restoreTranscript: noop },
+      history: { historyPlaceholder: noop },
+      userContent: { markVisibleThreadRead: noop },
+      connectionState: { streamRetry: 0 },
+      instances: { activeInstanceId: () => state.thread?.instanceId || "antigravity:local" },
+      related: { relatedViewForThread: id => state.relatedViewForThread?.(id) ?? null },
+      threadCache: {
+        currentThreadDisplay: () => state.thread,
+        optionalCachedRead: async () => null,
+        readScope: () => "",
+        threadEphemeralState: () => null,
+      },
+      approvalState: { blockingRequestState: () => ({}) },
+      tooltip: { composerTooltips: { update: noop, clearContent: noop } },
     },
-    "core/pane-registry.js": {
-      canMainPaneTakeFocus: () => false,
-      getMainConversationPane: () => null,
-      getMainPaneAttachments: () => null,
-      getMainPaneComposer: () => null,
-      getMainPaneRef: () => null,
-      getConversationPanesForThread: () => [],
-      getSubscribedConversationPanes: () => [],
-      readMainSessionState: () => ({
-        creating: state.creating,
-        selectedId: state.selectedId,
-        thread: state.thread,
-        selectionVersion: state.selectionVersion ?? 1,
-        turns: new Map(),
-      }),
-    },
-    "core/stores.js": { readCache: {}, transcriptCache: {} },
-    "features/composer/creation-state.js": {
-      creationBackend: "codex",
-      assignCreationBackend: noop,
-      creationInstanceId: "",
-      setCreationInstanceId: noop,
-      setCreationProject: noop,
-    },
-    "features/composer/draft-restore.js": { restoreDraft: noop, restoreQueuedMessageEdit: noop },
-    "features/composer/drafts.js": { draftKey: () => "", rememberDraft: noop },
-    "features/composer/model-catalog.js": {
-      modelContextKey: () => "",
-      reconcileRemoteFastPreference: noop,
-    },
-    "features/composer/new-chat.js": { resetComposerOptions: noop },
-    "features/composer/options-state.js": {
-      modelCatalogByKey: new Map(),
-      modelDefaults: {},
-      modelsLoadedAt: 0,
-      modelsPromise: null,
-      modelsScope: "",
-      setModelLoadError: noop,
-      setModelsPromise: noop,
-      setModelsRetryAt: noop,
-    },
-    "features/composer/prompt-editor.js": {
-      focusPromptEnd: noop,
-      requestPromptEndFocus: noop,
-      syncRequestedPromptEndFocus: noop,
-    },
-    "features/composer/selected-skills.js": { renderSelectedSkills: noop },
-    "features/composer/skill-catalog.js": { setSelectedSkills: noop },
-    "features/composer/skill-context.js": { readSkillCatalogRecordForContext: () => null },
-    "features/composer/scheduled-state.js": { setSelectedScheduledAt: noop },
-    "features/composer/scheduled-message.js": { reloadScheduledMessages: asyncNoop },
-    "features/quotes/render.js": { closeQuotePreviewPopover: noop },
-    "features/quotes/toolbar.js": { dismissQuoteSelectionOverlays: noop },
-    "features/conversation/compaction.js": { compactionLocked: () => false, reconcileCompaction: noop },
-    "features/conversation/event-sync.js": { setPendingOpenReadVersion: noop },
-    "features/conversation/history-state.js": { clearThreadInlineError: noop, setRecentHistoryPage: noop },
-    "features/conversation/history-view.js": { restoreTranscript: noop, syncMessagesEmptyState: noop },
-    "features/conversation/history.js": { historyPlaceholder: noop },
-    "features/conversation/live-store.js": { removeLiveThreadStore: noop },
-    "features/conversation/receipt-registry.js": { syncReceiptSelection: noop },
-    "features/conversation/selection-state.js": {
-      relatedReturnTranscript: null,
-      relatedSelectionVersion: 0,
-      selectedThreadProjectId: () => "",
-      selectionController: null,
-      setRelatedReturnTranscript: noop,
-      setRelatedSelectionVersion: noop,
-      setSuppressAutomaticNewChat: noop,
-      syncNewChatHash: noop,
-      syncThreadHash: noop,
-      welcomeNode: null,
-    },
-    "features/conversation/transcript.js": { rememberTranscript: noop, resetMessages: noop },
-    "features/goal/state.js": { setSelectedGoal: noop, stopGoalLiveTimer: noop, stopGoalLiveTimerFor: noop },
-    "features/messages/message-edit.js": { cancelMessageEdit: noop },
-    "features/messages/user-content.js": { markVisibleThreadRead: noop },
-    "features/queue/queue.js": { applyQueueRead: noop },
-    "features/queue/sent-display.js": { settleSentMessageDisplays: noop },
-    "features/queue/state.js": { setEditingQueuedMessage: noop, setPendingSteer: noop },
-    "features/session/connection-state.js": { stream: null, streamBackoff: 0, streamRetry: 0 },
-    "features/session/connection.js": { setConnection: noop, syncConnectionForActiveBackend: noop },
-    "features/session/instances.js": {
-      activeInstanceId: () => state.thread?.instanceId || "antigravity:local",
-      creationLocationText: () => "",
-      newChatBackendOptions: () => [],
-      threadLocation: () => "",
-    },
-    "features/session/related.js": {
-      animateRelatedSessionExit: noop,
-      dismissSideCreation: noop,
-      finishRelatedSessionExit: noop,
-      prepareRelatedSessionExit: noop,
-      relatedViewForThread: id => state.relatedViewForThread?.(id) ?? null,
-      sideThreadExpired: () => false,
-      syncRelatedSessionLayout: noop,
-    },
-    "features/session/side-panel.js": { requestSideComposerFocus: noop, syncRequestedSideInput: noop },
-    "features/session/thread-cache.js": {
-      cachedReadingPosition: () => null,
-      currentThreadDisplay: () => state.thread,
-      discardPersistentThreadDisplay: noop,
-      optionalCachedRead: async () => null,
-      persistentThreadDisplayAllowed: () => false,
-      readScope: () => "",
-      rememberReadingPosition: noop,
-      threadEphemeralState: () => null,
-    },
-    "features/session/thread-display.js": { rememberThreadDisplay: noop },
-    "features/shell-state.js": {
-      closeMobileSidebar: noop,
-      messagesWidthAnchor: null,
-      sessionMenu: null,
-      sessionTools: null,
-    },
-    "features/sidebar/deletion-state.js": { threadDeleted: () => false },
-    "features/sidebar/thread-deletion.js": { applyThreadDeletion: noop },
-    "features/approval-requests.js": { mergeBlockingRequestsRead: noop },
-    "features/approval-state.js": { blockingRequestState: () => ({}) },
-    "ui/tooltip.js": {
-      HOVER_POPUP_DELAY_MS: 300,
-      composerTooltips: { update: noop, clearContent: noop },
-      sideTooltipPoint: () => ({ left: 0, top: 0 }),
-    },
-  };
+  );
 }
 
 test("Antigravity 实例开放本地转录只读子智能体：仅在后台声明 subagents 能力时启用菜单与正文卡片，侧边保持禁用", async () => {
@@ -3365,13 +3459,12 @@ test("Antigravity 实例开放本地转录只读子智能体：仅在后台声�
     thread: { id: parentId, backend: "antigravity", capabilities: { subagents: false, sideThreads: false } },
   };
 
-  const loader = createHarnessModuleLoader({
-    mocks: createSelectionMocks(state),
-  });
-  registerCleanup(() => loader.dispose());
+  const loader = loadConfigured({ mocks: createSelectionMocks(state) });
 
   const coreStateMod = await loader.importModule("core/state.js");
-  coreStateMod.setSession({ capabilities: { serviceSubagents: true, serviceSideThreads: true, antigravitySessions: true } });
+  coreStateMod.setSession({
+    capabilities: { serviceSubagents: true, serviceSideThreads: true, antigravitySessions: true },
+  });
   const capMod = await loader.importModule("features/session/capabilities.js");
   const selMod = await loader.importModule("features/conversation/selection.js");
 
@@ -3392,8 +3485,13 @@ test("Antigravity 实例开放本地转录只读子智能体：仅在后台声�
 
   // 4. 打开 AGY 子智能体详情时保持只读且仍识别为 antigravity 后端
   state.selectedId = childId;
-  state.thread = { id: childId, backend: "antigravity", viewKind: "subagent", readOnly: true,
-    capabilities: { subagents: true, sideThreads: false } };
+  state.thread = {
+    id: childId,
+    backend: "antigravity",
+    viewKind: "subagent",
+    readOnly: true,
+    capabilities: { subagents: true, sideThreads: false },
+  };
   assert.equal(capMod.isAntigravity(), true);
   assert.equal(capMod.threadReadOnly(childId), true);
   assert.equal(capMod.subagentsEnabled(), true);
@@ -3404,20 +3502,31 @@ test("Antigravity 实例开放本地转录只读子智能体：仅在后台声�
   const claudeParent = "claude-00000000-0000-4000-8000-000000000001";
   const claudeChild = "claude-agent-00000000-0000-4000-8000-000000000001-agent_fixture";
   const claudeView = { kind: "subagent", threadId: claudeChild, parentThreadId: claudeParent };
-  coreStateMod.setSession({ capabilities: { serviceSubagents: false, serviceSideThreads: false,
-    antigravitySessions: true, claudeSessions: true } });
+  coreStateMod.setSession({
+    capabilities: {
+      serviceSubagents: false,
+      serviceSideThreads: false,
+      antigravitySessions: true,
+      claudeSessions: true,
+    },
+  });
   state.thread = null;
   state.selectedId = null;
   assert.equal(selMod.canSelectRelatedView(agyView, childId), true, "冷刷新 AGY 子代理不应借 Codex 能力误拒");
   assert.equal(selMod.canSelectRelatedView(claudeView, claudeChild), true, "冷刷新 Claude 子代理不应借 Codex 能力误拒");
-  assert.equal(selMod.canSelectRelatedView({ kind: "side", threadId: childId, parentThreadId: parentId }, childId), false);
+  assert.equal(
+    selMod.canSelectRelatedView({ kind: "side", threadId: childId, parentThreadId: parentId }, childId),
+    false,
+  );
   // 已加载旧后台主会话且明确声明 subagents: false 时仍立即拦截
   state.thread = { id: parentId, backend: "antigravity", capabilities: { subagents: false } };
   assert.equal(selMod.canSelectRelatedView(agyView, childId), false);
   // 切换至 Codex 子代理仍严格遵循 serviceSubagents
-  assert.equal(selMod.canSelectRelatedView({ kind: "subagent", threadId: "codex-sub", parentThreadId: "codex-main" }, "codex-sub"), false);
+  assert.equal(
+    selMod.canSelectRelatedView({ kind: "subagent", threadId: "codex-sub", parentThreadId: "codex-main" }, "codex-sub"),
+    false,
+  );
 });
-
 
 test("Antigravity 侧边会话前端全链路：能力门禁、手机整页禁编辑、metrics 源隔离、实例高级选项开关与主会话删除提示", async () => {
   const parentId = "antigravity-027a2c7f-9939-46e3-a555-607bfd5db7c7";
@@ -3427,27 +3536,19 @@ test("Antigravity 侧边会话前端全链路：能力门禁、手机整页禁�
     selectedId: parentId,
     selectionVersion: 1,
     thread: { id: parentId, backend: "antigravity", capabilities: { subagents: true, sideThreads: true } },
-    relatedViewForThread: id => (relatedStateMod.relatedSessionView?.threadId === id ? relatedStateMod.relatedSessionView : null),
+    relatedViewForThread: id =>
+      relatedStateMod.relatedSessionView?.threadId === id ? relatedStateMod.relatedSessionView : null,
   };
 
-  const loader = createHarnessModuleLoader({
+  const loader = loadConfigured({
     mocks: createSelectionMocks(state),
-    globals: {
-      location: { origin: "http://127.0.0.1:45223" },
-      document: { hidden: false },
-    },
+    globals: { location: { origin: "http://127.0.0.1:45223" }, document: { hidden: false } },
   });
-  registerCleanup(() => loader.dispose());
 
   const coreStateMod = await loader.importModule("core/state.js");
   const sessionObj = {
     device: { id: "dev-1" },
-    capabilities: {
-      serviceSubagents: true,
-      serviceSideThreads: true,
-      antigravitySessions: true,
-      sessionMetrics: true,
-    },
+    capabilities: { serviceSubagents: true, serviceSideThreads: true, antigravitySessions: true, sessionMetrics: true },
   };
   coreStateMod.setSession(sessionObj);
   coreStateMod.setPageLeaving(false);
@@ -3463,7 +3564,11 @@ test("Antigravity 侧边会话前端全链路：能力门禁、手机整页禁�
   relatedStateMod.threadSideCapabilities.set(JSON.stringify([capMod.privateInputScope(sessionObj), parentId]), true);
   state.thread = null;
   assert.equal(capMod.sideThreadsEnabled(parentId), true, "rebind 暂态应命中 threadSideCapabilities 缓存");
-  assert.equal(capMod.sideThreadsEnabled("claude-00000000-0000-4000-8000-000000000001"), false, "Claude 侧边仍保持禁用");
+  assert.equal(
+    capMod.sideThreadsEnabled("claude-00000000-0000-4000-8000-000000000001"),
+    false,
+    "Claude 侧边仍保持禁用",
+  );
 
   // 2) AGY 侧边会话本身 sideThreadsEnabled() 保持 true（保障轮询/租约），但严格禁止手机整页历史消息编辑，且 metrics.source 为 antigravity-acp。
   state.selectedId = sideId;
@@ -3488,7 +3593,10 @@ test("Antigravity 侧边会话前端全链路：能力门禁、手机整页禁�
   state.thread = null;
   assert.equal(selMod.canSelectRelatedView({ kind: "side", threadId: sideId, parentThreadId: parentId }, sideId), true);
   state.thread = { id: parentId, backend: "antigravity", capabilities: { sideThreads: false } };
-  assert.equal(selMod.canSelectRelatedView({ kind: "side", threadId: sideId, parentThreadId: parentId }, sideId), false);
+  assert.equal(
+    selMod.canSelectRelatedView({ kind: "side", threadId: sideId, parentThreadId: parentId }, sideId),
+    false,
+  );
 
   // 4) Antigravity 实例设置页高级选项：渲染“持久侧边会话”开关，并在旧 CLI 不支持侧边时禁用提示升级。
   const collectNodeText = n => (!n ? "" : (n.textContent || "") + (n.children || []).map(collectNodeText).join(""));
@@ -3527,7 +3635,11 @@ test("Antigravity 侧边会话前端全链路：能力门禁、手机整页禁�
     sideThreadExpired: false,
   };
   assert.equal(capMod.threadReadOnly(sideId), true);
-  assert.equal(capMod.threadActionReadOnly("markRead", sideId), false, "闲置退订的临时侧边必须放行 markRead 以清除未读蓝点");
+  assert.equal(
+    capMod.threadActionReadOnly("markRead", sideId),
+    false,
+    "闲置退订的临时侧边必须放行 markRead 以清除未读蓝点",
+  );
 
   const dedupScenario = await mountInstanceSettingsScenario({
     desktopCapability: true,
@@ -3540,11 +3652,15 @@ test("Antigravity 侧边会话前端全链路：能力门禁、手机整页禁�
     settingsOverrides: { hiddenModelIds: [], persistentSideThreads: false },
   });
   const hintTexts = dedupScenario.page.querySelectorAll(".appearance-hint").map(collectNodeText);
-  assert.equal(hintTexts.filter(text => text.includes("探活超时")).length, 1, "探活超时错误应仅由 renderModelVisibility 渲染一次");
+  assert.equal(
+    hintTexts.filter(text => text.includes("探活超时")).length,
+    1,
+    "探活超时错误应仅由 renderModelVisibility 渲染一次",
+  );
   assert.equal(
     hintTexts.filter(text => text.includes("部分 Antigravity 实例能力核对失败")).length,
     0,
-    "当 renderModelVisibility 已渲染过空目录 capabilityError 时，常规与高级选项不得重复渲染"
+    "当 renderModelVisibility 已渲染过空目录 capabilityError 时，常规与高级选项不得重复渲染",
   );
   dedupScenario.mounted.dispose();
 
@@ -3555,24 +3671,46 @@ test("Antigravity 侧边会话前端全链路：能力门禁、手机整页禁�
   for (const mainSetup of [
     { creating: false, selectedId: claudeMainId, thread: { id: claudeMainId, backend: "claude", capabilities: {} } },
     { creating: true, selectedId: "", thread: null },
-    { creating: false, selectedId: parentId, thread: { id: parentId, backend: "antigravity", capabilities: { sideThreads: false } } },
+    {
+      creating: false,
+      selectedId: parentId,
+      thread: { id: parentId, backend: "antigravity", capabilities: { sideThreads: false } },
+    },
   ]) {
     state.creating = mainSetup.creating;
     state.selectedId = mainSetup.selectedId;
     state.thread = mainSetup.thread;
-    assert.equal(capMod.panePollingEnabled("side", sideId, null, sessionObj), true, "AGY 侧边面板冷启动轮询不得受主面板状态干扰");
     assert.equal(
-      capMod.panePollingEnabled("side", sideId, { id: sideId, backend: "antigravity", viewKind: "side", serviceSide: true }, sessionObj),
+      capMod.panePollingEnabled("side", sideId, null, sessionObj),
       true,
-      "AGY 侧边面板就绪轮询不得受主面板切换影响"
+      "AGY 侧边面板冷启动轮询不得受主面板状态干扰",
     );
-    assert.equal(capMod.panePollingEnabled("subagent", agySubagentId, null, sessionObj), true, "AGY 子智能体面板轮询不得受主面板影响");
+    assert.equal(
+      capMod.panePollingEnabled(
+        "side",
+        sideId,
+        { id: sideId, backend: "antigravity", viewKind: "side", serviceSide: true },
+        sessionObj,
+      ),
+      true,
+      "AGY 侧边面板就绪轮询不得受主面板切换影响",
+    );
+    assert.equal(
+      capMod.panePollingEnabled("subagent", agySubagentId, null, sessionObj),
+      true,
+      "AGY 子智能体面板轮询不得受主面板影响",
+    );
   }
   assert.equal(capMod.panePollingEnabled("side", claudeMainId, null, sessionObj), false, "Claude 不开放侧边轮询");
   assert.equal(
-    capMod.panePollingEnabled("subagent", agySubagentId, { id: agySubagentId, backend: "antigravity", capabilities: { subagents: false } }, sessionObj),
+    capMod.panePollingEnabled(
+      "subagent",
+      agySubagentId,
+      { id: agySubagentId, backend: "antigravity", capabilities: { subagents: false } },
+      sessionObj,
+    ),
     false,
-    "显式声明 subagents: false 的子智能体面板应停止轮询"
+    "显式声明 subagents: false 的子智能体面板应停止轮询",
   );
 
   // 7b) dismissSideCreation 手机全屏退出（无动画与带动画两条路径）均必须调用 updateComposer 解除输入锁。
@@ -3584,35 +3722,39 @@ test("Antigravity 侧边会话前端全链路：能力门禁、手机整页禁�
     let lastCovered = null;
     const panel = {
       inert: false,
-      classList: { removed: [], remove(name) { this.removed.push(name); } },
-      remove() { panelRemoved = true; },
+      classList: {
+        removed: [],
+        remove(name) {
+          this.removed.push(name);
+        },
+      },
+      remove() {
+        panelRemoved = true;
+      },
       addEventListener() {},
       removeEventListener() {},
     };
-    const workspace = {
-      hidden: false,
-      inert: true,
-      classList: { toggle() {}, remove() {} },
-    };
+    const workspace = { hidden: false, inert: true, classList: { toggle() {}, remove() {} } };
     let relatedModRef = null;
-    const dismissLoader = createHarnessModuleLoader({
-      mocks: {
-        "platform.js": { isAndroidContainer: () => false },
-        "ui/button.js": { createButton: () => ({}) },
-        "ui/dialog.js": { confirmAction: async () => true },
-        "ui/dom.js": { $: sel => (sel === ".workspace" ? workspace : null), element: () => ({}) },
-        "ui/icons.js": { icon: () => ({}) },
-        "ui/notice.js": { notice: noop },
-        "ui/popup.js": { closePopup: noop },
-        "core/actions.js": {
-          closeComposerMenus: noop,
-          mutate: asyncNoop,
-          reloadThread: asyncNoop,
-          renderMessages: noop,
-          renderSidebar: noop,
-          retryConnectionRecovery: noop,
-          selectThread: asyncNoop,
-          showWelcome: noop,
+    const dismissLoader = loadFixture(
+      [
+        "platform",
+        "button",
+        "dialog",
+        "icons",
+        "notice",
+        "popup",
+        "modelChoice",
+        "optionsState",
+        "sendState",
+        "liveStore",
+        "selectionState",
+        "threadDisplay",
+        "sidebarActions",
+      ],
+      {
+        dom: { $: sel => (sel === ".workspace" ? workspace : null) },
+        coreActions: {
           updateComposer() {
             composerUpdated += 1;
             // 在 updateComposer 同步触发真实 syncRelatedSessionLayout()，校验 sideCreationExitHandle 已就位维持 sessionMenu.setCovered(true)
@@ -3620,90 +3762,75 @@ test("Antigravity 侧边会话前端全链路：能力门禁、手机整页禁�
             coveredDuringComposerUpdate = lastCovered === true;
           },
         },
-        "core/pane-registry.js": {
-          conversationPaneFromNode: () => null,
-          getMainConversationPane: () => null,
-          getMainPaneRef: () => null,
-          readMainSessionState: () => ({ selectedId: "", creating: false, thread: null }),
-        },
-        "core/stores.js": { readCache: {}, transcriptCache: {} },
-        "core/util.js": { randomId: () => "nav-owner" },
-        "features/api.js": { api: asyncNoop, operationErrorState: () => "unknown", receiptResultState: () => "unknown" },
-        "features/composer/model-choice.js": { currentEffort: () => "", currentModelId: () => "" },
-        "features/composer/options-state.js": { permissionWrites: new Map() },
-        "features/composer/send-state.js": { pendingFeedbackReady: () => false },
-        "features/conversation/live-store.js": { removeLiveThreadStore: noop },
-        "features/conversation/selection-state.js": {
-          relatedSelectionVersion: 0,
-          setRelatedReturnTranscript: noop,
-          setRelatedSelectionVersion: noop,
-          setSuppressAutomaticNewChat: noop,
-          syncThreadHash: noop,
-        },
-        "features/messages/user-content.js": { markVisibleThreadRead: noop },
-        "features/session/capabilities.js": {
-          antigravityThreadId: () => false,
+        paneRegistry: { readMainSessionState: () => ({ selectedId: "", creating: false, thread: null }) },
+        stores: { readCache: {}, transcriptCache: {} },
+        util: { randomId: () => "nav-owner" },
+        api: { api: asyncNoop, operationErrorState: () => "unknown", receiptResultState: () => "unknown" },
+        userContent: { markVisibleThreadRead: noop },
+        capabilities: {
           normalizeRelatedView: () => null,
           privateInputScope: () => "scope-1",
-          sideThreadsEnabled: () => true,
           subagentsEnabled: () => true,
-          threadOwnedElsewhere: () => false,
-          threadReadOnly: () => false,
-          validRelatedThreadId: () => true,
         },
-        "features/session/side-panel.js": {
-          syncSideThreadPresence() { layoutSynced += 1; },
+        sidePanel: {
+          syncSideThreadPresence() {
+            layoutSynced += 1;
+          },
         },
-        "features/session/thread-cache.js": {
-          discardPersistentThreadDisplay: noop,
-          readScope: () => "",
-          threadDisplayKey: () => "",
-          threadDisplays: new Map(),
-        },
-        "features/session/thread-display.js": { syncRelatedModelDisplay: noop },
-        "features/shell-state.js": {
-          sessionMenu: { setCovered(v) { lastCovered = v; }, updateContext: noop, reposition: noop },
-          sessionTools: null,
-          setSessionMenu: noop,
+        threadCache: { readScope: () => "", threadDisplayKey: () => "" },
+        shellState: {
+          sessionMenu: {
+            setCovered(v) {
+              lastCovered = v;
+            },
+            updateContext: noop,
+            reposition: noop,
+          },
           syncRelatedSidebarLayout: noop,
         },
-        "features/sidebar/actions.js": { filterSideThreadSidebar: noop },
-        "features/sidebar/list-state.js": {
-          applySidebarThreadOwnership: noop,
-          markSidebarThreadReadLocally: noop,
-          sidebarReadRefreshSuppressions: new Map(),
-        },
+        listState: { sidebarReadRefreshSuppressions: new Map() },
       },
-      globals: {
+      {
         matchMedia: () => ({ matches: false }),
         window: { matchMedia: () => ({ matches: false }) },
         setTimeout: fn => ({ fn }),
         clearTimeout() {},
       },
-    });
-    registerCleanup(() => dismissLoader.dispose());
+    );
 
     const relStateMod = await dismissLoader.importModule("features/session/related-state.js");
     relatedModRef = await dismissLoader.importModule("features/session/related.js");
     relStateMod.setRelatedExitTransition(null);
-    relStateMod.setSideCreationView({ record: { id: "req-1", autoOpen: true, scope: "other" }, workspace, panel, status: {} });
+    relStateMod.setSideCreationView({
+      record: { id: "req-1", autoOpen: true, scope: "other" },
+      workspace,
+      panel,
+      status: {},
+    });
 
     relatedModRef.dismissSideCreation({ canceled: true, animate });
     assert.equal(relStateMod.sideCreationView, null);
     assert.equal(workspace.inert, false);
-    assert.equal(composerUpdated, 1, `手机全屏 dismissSideCreation(animate=${animate}) 退出时必须调用 updateComposer()`);
+    assert.equal(
+      composerUpdated,
+      1,
+      `手机全屏 dismissSideCreation(animate=${animate}) 退出时必须调用 updateComposer()`,
+    );
     if (!animate) {
       assert.equal(panelRemoved, true);
       assert.equal(layoutSynced >= 1, true);
     } else {
       assert.equal(panel.inert, true);
       assert.deepEqual(panel.classList.removed, ["session-tools-visible"]);
-      assert.equal(coveredDuringComposerUpdate, true, "带动画退场调用 updateComposer() 时 sideCreationExitHandle 必须已就位，防止提前解除 sessionMenu 冻结");
+      assert.equal(
+        coveredDuringComposerUpdate,
+        true,
+        "带动画退场调用 updateComposer() 时 sideCreationExitHandle 必须已就位，防止提前解除 sessionMenu 冻结",
+      );
     }
     dismissLoader.dispose();
   }
 });
-
 
 test("统一公共日期时间组件 ui/datetime.js：触发器三档尺寸、左侧无标题快捷栏、复用公共 Select、日历列内同行底栏与 Esc 撤销回焦", async () => {
   const docListeners = new Map();
@@ -3713,60 +3840,25 @@ test("统一公共日期时间组件 ui/datetime.js：触发器三档尺寸、�
   function makeNode(tag, className = "", text = undefined) {
     const attrs = new Map();
     const listeners = new Map();
-    const node = {
-      tagName: tag.toUpperCase(),
-      className,
-      textContent: text ?? "",
-      dataset: {},
+    const node = testNode(tag, className, text, {
       style: {},
-      children: [],
-      parentNode: null,
       disabled: false,
       hidden: false,
-      isConnected: true,
       focusCount: 0,
-      setAttribute(name, value) { attrs.set(name, String(value)); },
-      getAttribute(name) { return attrs.has(name) ? attrs.get(name) : null; },
-      hasAttribute(name) { return attrs.has(name); },
-      removeAttribute(name) { attrs.delete(name); },
-      append(...items) {
-        for (const item of items) {
-          if (!item) continue;
-          item.parentNode = node;
-          node.children.push(item);
-        }
+      setAttribute(name, value) {
+        attrs.set(name, String(value));
       },
-      insertBefore(item, ref) {
-        if (!item) return;
-        item.parentNode = node;
-        const idx = node.children.indexOf(ref);
-        if (idx >= 0) node.children.splice(idx, 0, item);
-        else node.children.unshift(item);
+      getAttribute(name) {
+        return attrs.has(name) ? attrs.get(name) : null;
       },
-      replaceChildren(...items) {
-        node.children = [];
-        node.append(...items);
+      hasAttribute(name) {
+        return attrs.has(name);
       },
-      remove() {
-        if (!node.parentNode) return;
-        const list = node.parentNode.children;
-        const idx = list.indexOf(node);
-        if (idx >= 0) list.splice(idx, 1);
-        node.parentNode = null;
+      removeAttribute(name) {
+        attrs.delete(name);
       },
-      contains(target) {
-        if (target === node) return true;
-        return node.children.some(child => child.contains?.(target));
-      },
-      closest(selector) { return selector.includes(".conversation-pane--side") ? {} : null; },
-      getBoundingClientRect() { return { left: 100, top: 100, right: 320, bottom: 136, width: 220, height: 36 }; },
-      querySelector(selector) {
-        const all = collectAll(node);
-        if (selector.includes("is-selected")) {
-          return all.find(n => n.className.split(" ").includes("is-selected") && !n.disabled)
-            || all.find(n => n.tagName === "BUTTON" && !n.disabled) || null;
-        }
-        return null;
+      getBoundingClientRect() {
+        return { left: 100, top: 100, right: 320, bottom: 136, width: 220, height: 36 };
       },
       addEventListener(type, fn) {
         if (!listeners.has(type)) listeners.set(type, []);
@@ -3777,12 +3869,15 @@ test("统一公共日期时间组件 ui/datetime.js：触发器三档尺寸、�
         if (ev.type === "change" && typeof node.onchange === "function") node.onchange(ev);
         return true;
       },
-      focus() { node.focusCount += 1; activeElement = node; },
+      focus() {
+        node.focusCount += 1;
+        activeElement = node;
+      },
       click() {
         if (typeof node.onclick === "function") node.onclick({ target: node });
         for (const fn of listeners.get("click") || []) fn({ target: node });
       },
-    };
+    });
     return node;
   }
 
@@ -3810,10 +3905,10 @@ test("统一公共日期时间组件 ui/datetime.js：触发器三档尺寸、�
   };
 
   let openedSelectPopup = null;
-  const loader = createHarnessModuleLoader({
-    mocks: {
-      "ui/dom.js": {
-        $: () => null,
+  const loader = loadFixture(
+    [],
+    {
+      dom: {
         element: (tag, className = "", text = undefined) => makeNode(tag, className, text),
         button: (label, ariaLabel, onClick, className = "") => {
           const node = makeNode("button", className, label);
@@ -3823,27 +3918,35 @@ test("统一公共日期时间组件 ui/datetime.js：触发器三档尺寸、�
           return node;
         },
       },
-      "ui/icons.js": { icon: name => makeNode("span", `ui-icon ${name}`) },
-      "ui/popup.js": {
-        activePopup: null,
-        closePopup() { openedSelectPopup = null; },
-        togglePopup(trigger) { openedSelectPopup = trigger; },
-        openPopup(trigger) { openedSelectPopup = trigger; },
+      icons: { icon: name => makeNode("span", `ui-icon ${name}`) },
+      popup: {
+        closePopup() {
+          openedSelectPopup = null;
+        },
+        togglePopup(trigger) {
+          openedSelectPopup = trigger;
+        },
+        openPopup(trigger) {
+          openedSelectPopup = trigger;
+        },
         registerSelectCommitter() {},
         renderPopup() {},
       },
-      "ui/position.js": { menuHorizontalLeft: box => box.left },
+      position: { menuHorizontalLeft: box => box.left },
     },
-    globals: {
+    {
       document: fakeDocument,
       window: { innerWidth: 1280, innerHeight: 800, addEventListener() {}, removeEventListener() {} },
     },
-  });
-  registerCleanup(() => loader.dispose());
+  );
 
   const selectMod = await loader.importModule("ui/select.js");
   const datetimeMod = await loader.importModule("ui/datetime.js");
-  registerCleanup(() => { try { datetimeMod.closeDateTimePicker({ immediate: true }); } catch {} });
+  registerCleanup(() => {
+    try {
+      datetimeMod.closeDateTimePicker({ immediate: true });
+    } catch {}
+  });
 
   assert.deepEqual({ ...datetimeMod.DATETIME_HEIGHTS }, { sm: 32, md: 36, lg: 40 });
   assert.deepEqual([...datetimeMod.DATETIME_SIZES], ["sm", "md", "lg"]);
@@ -3928,8 +4031,16 @@ test("统一公共日期时间组件 ui/datetime.js：触发器三档尺寸、�
   assert.equal(picker.getAttribute("aria-expanded"), "true");
   assert.equal(picker.iconButton.getAttribute("aria-expanded"), "true");
   const allNodes = collectAll(popover);
-  assert.equal(allNodes.some(n => n.tagName === "SELECT"), false, "时间选择不得使用原生 <select>");
-  assert.equal(allNodes.some(n => /快捷选择|可选范围|UTC\+/.test(n.textContent)), false, "不显示快捷选择标题及冗长格式/时区/范围描述");
+  assert.equal(
+    allNodes.some(n => n.tagName === "SELECT"),
+    false,
+    "时间选择不得使用原生 <select>",
+  );
+  assert.equal(
+    allNodes.some(n => /快捷选择|可选范围|UTC\+/.test(n.textContent)),
+    false,
+    "不显示快捷选择标题及冗长格式/时区/范围描述",
+  );
 
   const body = popover.children[0];
   assert.equal(body.className, "ui-datetime-body");
@@ -3968,7 +4079,15 @@ test("统一公共日期时间组件 ui/datetime.js：触发器三档尺寸、�
 
   // Esc 撤销本次未确认修改并恢复图标按钮焦点
   const iconFocusBefore = picker.iconButton.focusCount;
-  const escEvent = { key: "Escape", defaultPrevented: false, isComposing: false, preventDefault() { this.defaultPrevented = true; }, stopPropagation() {} };
+  const escEvent = {
+    key: "Escape",
+    defaultPrevented: false,
+    isComposing: false,
+    preventDefault() {
+      this.defaultPrevented = true;
+    },
+    stopPropagation() {},
+  };
   for (const fn of [...(docListeners.get("keydown") || [])]) fn(escEvent);
   assert.equal(datetimeMod.activeDateTimePicker, null);
   assert.equal(picker.value, "2026-12-01T09:45", "Esc 应撤销回打开前的值");
@@ -3983,7 +4102,14 @@ test("统一公共日期时间组件 ui/datetime.js：触发器三档尺寸、�
   assert.equal(picker.value, "2026-12-01T11:45");
 
   // 显式 triggerMode: "trigger"（点击整块触发器打开浮层）与仅日期模式
-  const datePicker = datetimeMod.createDateTimePicker({ label: "日期", mode: "date", triggerMode: "trigger", size: "sm", compact: true, value: "2026-12-01" });
+  const datePicker = datetimeMod.createDateTimePicker({
+    label: "日期",
+    mode: "date",
+    triggerMode: "trigger",
+    size: "sm",
+    compact: true,
+    value: "2026-12-01",
+  });
   assert.equal(datePicker.tagName, "BUTTON");
   assert.equal(datePicker.triggerMode, "trigger");
   assert.equal(datePicker.inputElement, null);
@@ -3997,14 +4123,15 @@ test("统一公共日期时间组件 ui/datetime.js：触发器三档尺寸、�
   const dateBody = datePop.children[0];
   assert.equal(dateBody.children.length, 1, "无预设时自动隐藏左侧快捷栏");
   assert.equal(dateBody.children[0].children.length, 1, "date 模式不渲染底部时间确认栏");
-  const day15 = collectAll(datePop).find(n => n.className.includes("ui-datetime-day") && n.textContent === "15" && !n.className.includes("is-outside"));
+  const day15 = collectAll(datePop).find(
+    n => n.className.includes("ui-datetime-day") && n.textContent === "15" && !n.className.includes("is-outside"),
+  );
   day15.click();
   assert.equal(datePicker.value, "2026-12-15");
   assert.equal(datetimeMod.activeDateTimePicker, null);
   void openedSelectPopup;
   void activeElement;
 });
-
 
 test("Harness 日期时间入口迁移与 CSS 几何契约：定时发送与定时任务统一接入 ui/datetime.js、无原生 datetime-local、满足第 55 条比例与分层关闭", async () => {
   const css = loadHarnessCss();
@@ -4018,21 +4145,40 @@ test("Harness 日期时间入口迁移与 CSS 几何契约：定时发送与定�
   assert.equal(typeof dtMod.closeDateTimePicker, "function");
   assert.equal(typeof dtMod.isDateTimeOwnedPopup, "function");
   const closeOrder = [];
-  let popOpen = true, dtOpen = true;
+  let popOpen = true;
+  let dtOpen = true;
   const u1 = ocMod.registerOverlay({
-    id: "dt-test-popup", kind: "popup", escPriority: 20,
-    isOpen: () => popOpen, containsPath: () => false,
-    close: () => { popOpen = false; closeOrder.push("popup"); return true; },
+    id: "dt-test-popup",
+    kind: "popup",
+    escPriority: 20,
+    isOpen: () => popOpen,
+    containsPath: () => false,
+    close: () => {
+      popOpen = false;
+      closeOrder.push("popup");
+      return true;
+    },
   });
   const u2 = ocMod.registerOverlay({
-    id: "dt-test-picker", kind: "datetime", escPriority: 30,
-    isOpen: () => dtOpen, containsPath: () => false,
-    close: () => { dtOpen = false; closeOrder.push("datetime"); return true; },
+    id: "dt-test-picker",
+    kind: "datetime",
+    escPriority: 30,
+    isOpen: () => dtOpen,
+    containsPath: () => false,
+    close: () => {
+      dtOpen = false;
+      closeOrder.push("datetime");
+      return true;
+    },
   });
   try {
     assert.equal(ocMod.handleOverlayEscape({}), true);
     assert.equal(ocMod.handleOverlayEscape({}), true);
-    assert.deepEqual(closeOrder, ["popup", "datetime"], "Escape 必须先关优先级 20 的子下拉 popup，再关优先级 30 的日期时间浮层");
+    assert.deepEqual(
+      closeOrder,
+      ["popup", "datetime"],
+      "Escape 必须先关优先级 20 的子下拉 popup，再关优先级 30 的日期时间浮层",
+    );
   } finally {
     u1();
     u2();
@@ -4046,14 +4192,26 @@ test("Harness 日期时间入口迁移与 CSS 几何契约：定时发送与定�
   assert.ok(css.hasDeclaration(".ui-datetime-trigger > .ui-datetime-input", "min-width", "0"));
   assert.ok(css.hasDeclaration(".ui-datetime-trigger > .ui-datetime-input", "width", "100%"));
   assert.ok(css.hasDeclaration(".ui-datetime-trigger > .ui-datetime-input", "height", "100%"));
-  assert.ok(css.hasDeclaration(".ui-datetime-trigger > .ui-datetime-input", "padding", "0 0 0 var(--ui-datetime-pad-x)"));
+  assert.ok(
+    css.hasDeclaration(".ui-datetime-trigger > .ui-datetime-input", "padding", "0 0 0 var(--ui-datetime-pad-x)"),
+  );
   assert.ok(css.hasDeclaration(".ui-datetime-trigger > .ui-datetime-input", "border", "0"));
-  assert.ok(css.hasDeclaration(".ui-datetime-trigger > .ui-datetime-icon-btn", "display", "inline-flex", { media: null }));
-  assert.ok(css.hasDeclaration(".ui-datetime-trigger > .ui-datetime-icon-btn", "align-items", "center", { media: null }));
-  assert.ok(css.hasDeclaration(".ui-datetime-trigger > .ui-datetime-icon-btn", "justify-content", "center", { media: null }));
+  assert.ok(
+    css.hasDeclaration(".ui-datetime-trigger > .ui-datetime-icon-btn", "display", "inline-flex", { media: null }),
+  );
+  assert.ok(
+    css.hasDeclaration(".ui-datetime-trigger > .ui-datetime-icon-btn", "align-items", "center", { media: null }),
+  );
+  assert.ok(
+    css.hasDeclaration(".ui-datetime-trigger > .ui-datetime-icon-btn", "justify-content", "center", { media: null }),
+  );
   assert.ok(css.hasDeclaration(".ui-datetime-trigger > .ui-datetime-icon-btn", "flex", "0 0 auto", { media: null }));
   assert.ok(css.hasDeclaration(".ui-datetime-trigger > .ui-datetime-icon-btn", "height", "100%", { media: null }));
-  assert.ok(css.hasDeclaration(".ui-datetime-trigger > .ui-datetime-icon-btn", "padding", "0 var(--ui-datetime-pad-x) 0 8px", { media: null }));
+  assert.ok(
+    css.hasDeclaration(".ui-datetime-trigger > .ui-datetime-icon-btn", "padding", "0 var(--ui-datetime-pad-x) 0 8px", {
+      media: null,
+    }),
+  );
   assert.ok(css.hasDeclaration(".ui-datetime-popover", "--dt-cell-w", "38px", { media: null }));
   assert.ok(css.hasDeclaration(".ui-datetime-popover", "--dt-cell-h", "28px", { media: null }));
   assert.ok(css.hasDeclaration(".ui-datetime-popover", "--dt-col-gap", "6px", { media: null }));
@@ -4064,7 +4222,11 @@ test("Harness 日期时间入口迁移与 CSS 几何契约：定时发送与定�
   assert.ok(css.hasDeclaration(".ui-datetime-popover[popover]:not(:popover-open)", "display", "none"));
   assert.ok(css.hasDeclaration(".ui-datetime-presets", "width", "118px", { media: null }));
   assert.ok(css.hasDeclaration(".ui-datetime-content", "width", "326px", { media: null }));
-  assert.ok(css.hasDeclaration(".ui-datetime-time-select", "width", /^calc\(80 \* var\(--ui-narrow-unit,\s*1px\)\)$/, { media: null }));
+  assert.ok(
+    css.hasDeclaration(".ui-datetime-time-select", "width", /^calc\(80 \* var\(--ui-narrow-unit,\s*1px\)\)$/, {
+      media: null,
+    }),
+  );
   assert.ok(css.hasDeclaration(".ui-datetime-time-select", "min-width", "60px", { media: null }));
   assert.ok(css.hasDeclaration(".ui-datetime-time-select", "height", "32px", { media: null }));
   assert.ok(css.hasDeclaration(".ui-datetime-time-select", "min-height", "32px", { media: null }));
@@ -4074,25 +4236,39 @@ test("Harness 日期时间入口迁移与 CSS 几何契约：定时发送与定�
   assert.ok(css.hasDeclaration(".ui-datetime-body", "flex-direction", "column", { media: "(max-width: 760px)" }));
 });
 
-
 test("Harness 图标遵循 DESIGN.md 第 12.1 / 56.1 条：.ui-icon 仅按图形规格设置，不承担布局、边距、底框或热区职责", async () => {
   const css = loadHarnessCss();
 
   // 1. 全仓扫描 assets/harness/**/*.js 收集 icon() 扩展类并校验非零 padding/margin 已统一迁入
   //    scripts/check-harness-assets.mjs 的 collectIconExtensionClasses / validateIconSpacingRules；
   //    此处对门禁规则自检（合成源码提取、多行规则、逻辑边距、外层容器不误报）并校验实际 CSS 中的 .ui-icon 与典型扩展图标类。
-  const sampledClasses = collectIconExtensionClasses(new Map([
-    ["features/sample.js", 'const chevron = icon("chevronRight");\nchevron.classList.add("reconnecting-chevron");'],
-  ]));
+  const sampledClasses = collectIconExtensionClasses(
+    new Map([
+      ["features/sample.js", 'const chevron = icon("chevronRight");\nchevron.classList.add("reconnecting-chevron");'],
+    ]),
+  );
   assert.ok(sampledClasses.has("ui-icon"), "门禁应默认包含 .ui-icon");
   assert.ok(sampledClasses.has("reconnecting-chevron"), "门禁应自动覆盖附加在 icon() 上的扩展图标类");
 
   assert.equal(validateIconSpacingRules(sampledClasses, ".fork-source>.ui-icon{margin-top:2px}").length, 1);
-  assert.equal(validateIconSpacingRules(sampledClasses, ".activity-error-summary>.reconnecting-chevron{\n  margin-block-start:2px\n}").length, 1);
-  assert.equal(validateIconSpacingRules(sampledClasses, ".fork-source-icon{margin-top:2px}\n.ui-icon{padding:0;margin:0}").length, 0);
+  assert.equal(
+    validateIconSpacingRules(
+      sampledClasses,
+      ".activity-error-summary>.reconnecting-chevron{\n  margin-block-start:2px\n}",
+    ).length,
+    1,
+  );
+  assert.equal(
+    validateIconSpacingRules(sampledClasses, ".fork-source-icon{margin-top:2px}\n.ui-icon{padding:0;margin:0}").length,
+    0,
+  );
 
   const violations = validateIconSpacingRules(sampledClasses, css);
-  assert.deepEqual(violations, [], `禁止在 .ui-icon 及 icon() 扩展图标类上使用 padding/margin 承担布局职责: ${violations.join("; ")}`);
+  assert.deepEqual(
+    violations,
+    [],
+    `禁止在 .ui-icon 及 icon() 扩展图标类上使用 padding/margin 承担布局职责: ${violations.join("; ")}`,
+  );
 
   // 2. 图标底框与首行居中槽位 CSS 规格由独立容器承载
   assert.ok(css.hasDeclaration(".edited-files-icon", "display", "inline-flex"));
@@ -4150,7 +4326,10 @@ test("Harness 图标遵循 DESIGN.md 第 12.1 / 56.1 条：.ui-icon 仅按图形
     const chevronSlot = summaryNode.children.find(n => n?.className === "activity-error-chevron");
     assert.ok(chevronSlot, "过程错误折叠箭头应包裹在独立 .activity-error-chevron 槽位中");
     assert.equal(chevronSlot.attrs?.["aria-hidden"] ?? chevronSlot.getAttribute?.("aria-hidden"), "true");
-    assert.ok(chevronSlot.children.some(n => n?.classList?.contains?.("reconnecting-chevron")), "槽位内应保留 .reconnecting-chevron 图标");
+    assert.ok(
+      chevronSlot.children.some(n => n?.classList?.contains?.("reconnecting-chevron")),
+      "槽位内应保留 .reconnecting-chevron 图标",
+    );
   });
 
   // 2.2 运行时 DOM 校验：继续自聊天按钮以独立 .fork-source-icon 槽位包裹 .ui-icon，标题位于 .fork-source-label 且点击跳转原会话
@@ -4165,12 +4344,22 @@ test("Harness 图标遵循 DESIGN.md 第 12.1 / 56.1 条：.ui-icon 仅按图形
       attrs,
       dataset: {},
       style: {},
-      setAttribute(k, v) { attrs[k] = String(v); },
-      getAttribute(k) { return attrs[k] ?? null; },
-      append(...items) { this.children.push(...items); },
-      replaceChildren(...items) { this.children = [...items]; },
+      setAttribute(k, v) {
+        attrs[k] = String(v);
+      },
+      getAttribute(k) {
+        return attrs[k] ?? null;
+      },
+      append(...items) {
+        this.children.push(...items);
+      },
+      replaceChildren(...items) {
+        this.children = [...items];
+      },
       classList: {
-        contains(c) { return String(node.className).split(/\s+/).includes(c); },
+        contains(c) {
+          return String(node.className).split(/\s+/).includes(c);
+        },
         toggle() {},
         add() {},
         remove() {},
@@ -4201,127 +4390,73 @@ test("Harness 图标遵循 DESIGN.md 第 12.1 / 56.1 条：.ui-icon 仅按图形
   };
 
   await withHarnessMocks(
-    {
-      "markdown.js": {
-        clearScrollShrinkBuffer: noop,
-        noteScrollShrinkBaseline: () => null,
-        settleScrollAfterContentChange: () => false,
-        stripGoalSentinelForDisplay: v => String(v || ""),
+    mockModules(
+      [
+        "messageActions",
+        "backgroundTasks",
+        "clipboard",
+        "notice",
+        "scrollFollow",
+        "objectCapabilities",
+        "optionsState",
+        "promptEditor",
+        "skillCatalog",
+        "sendTiming",
+        "fork",
+        "liveStore",
+        "streamPacer",
+        "pendingState",
+        "selectionState",
+        "turnError",
+        "editedFiles",
+        "media",
+        "messageEdit",
+        "subagents",
+        "queueState",
+        "actionCapabilities",
+        "relatedState",
+        "related",
+        "shellState",
+      ],
+      {
+        markdown: { settleScrollAfterContentChange: () => false, stripGoalSentinelForDisplay: v => String(v || "") },
+        dom: { element: makeForkNode },
+        icons: { icon: name => Object.assign(makeForkNode("span", "ui-icon"), { iconName: name }) },
+        stateBlock: { syncExclusiveEmptyStage: () => false },
+        coreActions: {
+          renderItem: () => null,
+          selectThread: id => {
+            forkSelected.push(id);
+          },
+        },
+        paneRegistry: {
+          readMainSessionState: () => ({ selectedId: "child-1", creating: false, thread: forkPane.thread }),
+        },
+        coreState: { session: { id: "s1" } },
+        stores: { readCache: {}, transcriptCache: {} },
+        approvalState: { blockingRequestState: () => ({}) },
+        historyState: { historyLoadButton: () => null, legacySentDisplayTurn: () => null },
+        transcriptEvents: { compactionAfterTurn: () => [] },
+        activityState: { activityPresentation: () => ({ text: "" }) },
+        activity: { renderActivity: () => null },
+        itemPresentation: {
+          reconcileChildren: (parent, next) => {
+            parent.children = [...next];
+          },
+        },
+        mediaState: { itemMediaReadVersion: 0 },
+        questionReply: { claudeQuestionReplies: new Map() },
+        userContent: { textContent: () => "" },
+        capabilities: { normalizeRelatedView: () => null, privateInputScope: () => "scope-1" },
+        threadCache: {
+          currentThreadDisplay: () => ({
+            id: "child-1",
+            forkedFrom: { threadId: "origin-1", title: "很长的源会话标题用于验证折行首行对齐" },
+          }),
+          readScope: () => "scope-1",
+        },
       },
-      "features/messages/message-actions.js": { renderMessageActions: noop },
-      "background-tasks.js": { visibleTaskTurn: t => t },
-      "ui/clipboard.js": { copyText: asyncNoop },
-      "ui/dom.js": { $: () => null, element: makeForkNode },
-      "ui/icons.js": { icon: name => Object.assign(makeForkNode("span", "ui-icon"), { iconName: name }) },
-      "ui/notice.js": { notice: noop },
-      "ui/scroll-follow.js": { restoreTrackedScrollersIn: noop },
-      "ui/state-block.js": { syncExclusiveEmptyStage: () => false },
-      "core/actions.js": { renderItem: () => null, selectThread: id => { forkSelected.push(id); } },
-      "core/object-capabilities.js": { describeMessageObject: () => ({}) },
-      "core/pane-registry.js": {
-        getMainConversationPane: () => null,
-        readMainSessionState: () => ({ selectedId: "child-1", creating: false, thread: forkPane.thread }),
-      },
-      "core/state.js": { getBusy: () => false, getConnected: () => true, session: { id: "s1" }, getStopping: () => false },
-      "core/stores.js": { readCache: {}, transcriptCache: {} },
-      "features/approval-state.js": { blockingRequestState: () => ({}), replaceBlockingRequests: noop },
-      "features/composer/options-state.js": { setSelectedEffort: noop, setSelectedModel: noop },
-      "features/composer/prompt-editor.js": { resizeEditorInput: noop },
-      "features/composer/skill-catalog.js": { skillRenderVersion: 0 },
-      "features/composer/send-timing.js": { observeSendTimingMessages: noop },
-      "features/conversation/fork.js": { forkAvailable: () => false, forkThread: asyncNoop },
-      "features/conversation/history-state.js": {
-        historyLoadButton: () => null,
-        legacySentDisplayTurn: () => null,
-        renderTurnPlan: () => null,
-        setRecentHistoryPage: noop,
-        threadInlineError: () => null,
-        visibleMessageAnchor: () => null,
-      },
-      "features/conversation/live-store.js": {
-        cloneTurnsMap: m => new Map(m),
-        getLiveThreadStore: () => null,
-        removeLiveThreadStore: noop,
-        takeLiveThreadView: () => null,
-      },
-      "features/conversation/stream-pacer.js": {
-        feedStreamText: noop,
-        pruneStreamPacer: noop,
-        seedStreamPacerFromTurns: noop,
-        streamPacerRenderState: () => null,
-      },
-      "features/conversation/pending-state.js": { pending: null },
-      "features/conversation/selection-state.js": {
-        relatedReturnTranscript: null,
-        setRelatedReturnTranscript: noop,
-        welcomeNode: null,
-      },
-      "features/conversation/transcript-events.js": {
-        compactionAfterTurn: () => [],
-        replaceTranscriptEvents: noop,
-        transcriptEventTypes: new Set(),
-      },
-      "features/conversation/turn-error.js": {
-        computeRetryChainState: () => ({ suppressedErrorTurnIds: new Set(), hiddenTurnIds: new Set(), continuationTurnIds: new Set() }),
-        nativeTurnErrorTexts: () => [],
-        renderTurnErrorNotice: () => null,
-        turnErrorSignature: () => "",
-      },
-      "features/messages/activity-state.js": {
-        activityPresentation: () => ({ text: "" }),
-        claudeTurnAwaitingStart: () => false,
-        finalMessageIndex: () => -1,
-        syncActivityTimer: noop,
-      },
-      "features/messages/activity.js": { renderActivity: () => null },
-      "features/messages/edited-files.js": { renderEditedFiles: () => null },
-      "features/messages/item-presentation.js": {
-        reasoningPreviewText: () => "",
-        reconcileChildren: (parent, next) => { parent.children = [...next]; },
-      },
-      "features/messages/media-state.js": {
-        itemMediaReadVersion: 0,
-        markdownRenderVersion: 0,
-        scheduleMermaidBlocks: noop,
-      },
-      "features/messages/media.js": { resolvePendingFileReferencesInRoot: noop },
-      "features/messages/message-edit.js": {
-        abortIdleMessageEdit: noop,
-        beginMessageEdit: noop,
-        editingMessage: null,
-        isLocalMessageEditInFlight: () => false,
-        updateMessageEditor: noop,
-      },
-      "features/messages/question-reply.js": { claudeQuestionReplies: new Map() },
-      "features/messages/subagents.js": { isSubagentItem: () => false, subagentTool: () => null },
-      "features/messages/user-content.js": {
-        loadMessageSkillChoices: noop,
-        messageCopyText: () => "",
-        textContent: () => "",
-        userMessageHasSkills: () => false,
-      },
-      "features/queue/state.js": { editingQueuedMessage: null },
-      "features/session/action-capabilities.js": { threadSentMessageEditAllowed: () => false },
-      "features/session/capabilities.js": {
-        claudeThreadId: () => false,
-        normalizeRelatedView: () => null,
-        privateInputScope: () => "scope-1",
-        subagentsEnabled: () => false,
-        threadForkAllowed: () => false,
-        threadForkHistoryAllowed: () => false,
-      },
-      "features/session/related-state.js": {
-        relatedSessionView: null,
-        relatedThreadViews: new Map(),
-        setRelatedSessionView: noop,
-      },
-      "features/session/related.js": { syncRelatedSessionLayout: noop },
-      "features/session/thread-cache.js": {
-        currentThreadDisplay: () => ({ id: "child-1", forkedFrom: { threadId: "origin-1", title: "很长的源会话标题用于验证折行首行对齐" } }),
-        readScope: () => "scope-1",
-      },
-      "features/shell-state.js": { messagesWidthAnchor: null },
-    },
+    ),
     async loader => {
       const { renderMessages } = await loader.importModule("features/conversation/history-view.js");
       renderMessages(true, forkPane);
@@ -4340,7 +4475,7 @@ test("Harness 图标遵循 DESIGN.md 第 12.1 / 56.1 条：.ui-icon 仅按图形
       forkBtn.onclick();
       assert.deepEqual(forkSelected, ["origin-1"], "点击继续自聊天按钮应跳转到原会话");
     },
-    { globals: { document: { createElement: tag => makeForkNode(tag) } } }
+    { globals: { document: { createElement: tag => makeForkNode(tag) } } },
   );
 
   // 3. 四类带后置图标普通单行输入框统一收口到 ui/input.js（.ui-input-action-wrap + 全高 ≥32px .ui-input-action-btn + 16px 图标规格）
@@ -4362,21 +4497,24 @@ test("Harness 图标遵循 DESIGN.md 第 12.1 / 56.1 条：.ui-icon 仅按图形
   assert.equal(css.hasAnyDeclaration(".instruction-selector-field .select-trigger", "padding", /^8px\b/), false);
 
   // 4. 公共菜单项统一高度与防压缩契约（DESIGN.md 第 54.1 条）：无描述项在含描述分组内留空但不缩高，且菜单项禁止被弹性容器压扁
-  assert.ok(css.hasDeclaration(
-    ":root",
-    "--menu-item-described-height",
-    "calc(var(--menu-font-size) * 1.4 + var(--menu-label-gap) + var(--menu-description-font-size) * 1.5 + var(--menu-item-padding-block) * 2)",
-    { media: null },
-  ));
+  assert.ok(
+    css.hasDeclaration(
+      ":root",
+      "--menu-item-described-height",
+      "calc(var(--menu-font-size) * 1.4 + var(--menu-label-gap) + var(--menu-description-font-size) * 1.5 + var(--menu-item-padding-block) * 2)",
+      { media: null },
+    ),
+  );
   assert.ok(css.hasDeclaration(".menu-item", "flex-shrink", "0", { media: null }));
   assert.ok(css.hasDeclaration(".menu-item", "min-height", "var(--menu-item-height)", { media: null }));
-  assert.ok(css.hasDeclaration(
-    /^:is\(\.popup-list,\s*\.popup-options,\s*\.menu-group\):has\(\s*>\s*\.menu-item:not\(\.popup-option-footer\)\s*>\s*\.menu-item-label:not\(\.menu-item-label-inline\)\s*>\s*\.menu-description\)\s*>\s*\.menu-item:not\(\.popup-option-footer\)$/,
-    "min-height",
-    "var(--menu-item-described-height)",
-  ));
+  assert.ok(
+    css.hasDeclaration(
+      /^:is\(\.popup-list,\s*\.popup-options,\s*\.menu-group\):has\(\s*>\s*\.menu-item:not\(\.popup-option-footer\)\s*>\s*\.menu-item-label:not\(\.menu-item-label-inline\)\s*>\s*\.menu-description\)\s*>\s*\.menu-item:not\(\.popup-option-footer\)$/,
+      "min-height",
+      "var(--menu-item-described-height)",
+    ),
+  );
 });
-
 
 test("统一带单位后缀数字框组件 ui/input.js 与设置页全面落地（常规、外观、会话命名、会话实例）", async () => {
   const inputModule = await import(new URL("../../assets/harness/ui/input.js", import.meta.url));
@@ -4387,7 +4525,7 @@ test("统一带单位后缀数字框组件 ui/input.js 与设置页全面落地�
 
   // 1. 组件创建、后缀渲染与点击后缀转发聚焦
   let focused = 0;
-  const makeFakeEl = (tag) => {
+  const makeFakeEl = tag => {
     const el = {
       tagName: tag.toUpperCase(),
       className: "",
@@ -4396,18 +4534,29 @@ test("统一带单位后缀数字框组件 ui/input.js 与设置页全面落地�
       dataset: {},
       style: {
         vars: {},
-        setProperty(k, v) { this.vars[k] = v; },
+        setProperty(k, v) {
+          this.vars[k] = v;
+        },
       },
       children: [],
       isConnected: true,
       disabled: false,
-      setAttribute(k, v) { this.attributes[k] = String(v); },
-      getAttribute(k) { return this.attributes[k] ?? null; },
-      append(...nodes) { this.children.push(...nodes); },
-      focus() { focused += 1; },
+      setAttribute(k, v) {
+        this.attributes[k] = String(v);
+      },
+      getAttribute(k) {
+        return this.attributes[k] ?? null;
+      },
+      append(...nodes) {
+        this.children.push(...nodes);
+      },
+      focus() {
+        focused += 1;
+      },
       querySelector(sel) {
         if (sel === "input") return this.children.find(c => c.tagName === "INPUT") || null;
-        if (sel === ".ui-input-unit-suffix") return this.children.find(c => c.className.includes("ui-input-unit-suffix")) || null;
+        if (sel === ".ui-input-unit-suffix")
+          return this.children.find(c => c.className.includes("ui-input-unit-suffix")) || null;
         if (sel === "span") return this.children.find(c => c.tagName === "SPAN") || null;
         return null;
       },
@@ -4418,7 +4567,13 @@ test("统一带单位后缀数字框组件 ui/input.js 与设置页全面落地�
   globalThis.document = { createElement: makeFakeEl };
   try {
     const created = inputModule.createUnitInput({
-      id: "demo-pct", ariaLabel: "压缩阈值", min: 50, max: 98, value: 85, unit: "%", width: 100,
+      id: "demo-pct",
+      ariaLabel: "压缩阈值",
+      min: 50,
+      max: 98,
+      value: 85,
+      unit: "%",
+      width: 100,
     });
     assert.match(created.wrap.className, /\bui-input-unit\b/);
     assert.match(created.wrap.className, /\bui-input-unit--md\b/);
@@ -4430,7 +4585,12 @@ test("统一带单位后缀数字框组件 ui/input.js 与设置页全面落地�
     assert.equal(created.suffix.attributes["aria-hidden"], "true");
 
     let prevented = false;
-    created.wrap.onpointerdown({ target: created.suffix, preventDefault() { prevented = true; } });
+    created.wrap.onpointerdown({
+      target: created.suffix,
+      preventDefault() {
+        prevented = true;
+      },
+    });
     assert.equal(prevented, true);
     assert.equal(focused, 1, "点击单位后缀应自动聚焦输入框");
     created.input.disabled = true;
@@ -4457,21 +4617,39 @@ test("统一带单位后缀数字框组件 ui/input.js 与设置页全面落地�
   // 4. CSS 契约：单圈 1px 内描边、隐藏原生数字微调箭头、公共默认 100px 与设置页统一 120px 连续线性收缩联动
   assert.ok(css.hasDeclaration(".ui-input-unit", "--ui-input-height", "36px", { media: null }));
   assert.ok(css.hasDeclaration(".ui-input-unit", "--ui-input-width", "100px", { media: null }));
-  assert.ok(css.hasDeclaration(".ui-input-unit", "--ui-input-responsive-width", /^calc\(100 \* var\(--ui-narrow-unit,\s*1px\)\)$/, { media: null }));
-  assert.ok(css.hasDeclaration(".ui-input-unit", "--ui-input-pad-x", /^var\(--ui-control-pad-x,\s*10px\)$/, { media: null }));
+  assert.ok(
+    css.hasDeclaration(
+      ".ui-input-unit",
+      "--ui-input-responsive-width",
+      /^calc\(100 \* var\(--ui-narrow-unit,\s*1px\)\)$/,
+      { media: null },
+    ),
+  );
+  assert.ok(
+    css.hasDeclaration(".ui-input-unit", "--ui-input-pad-x", /^var\(--ui-control-pad-x,\s*10px\)$/, { media: null }),
+  );
   const unitFocusSel = sel => !sel.includes(".appearance-screen") && /(?:^|\s)\.ui-input-unit:focus-within$/.test(sel);
   assert.ok(css.hasDeclaration(unitFocusSel, "outline", "1px solid var(--focus-ring)", { media: null }));
   assert.ok(css.hasDeclaration(unitFocusSel, "outline-offset", "-1px", { media: null }));
   assert.ok(css.hasDeclaration(unitFocusSel, "border-color", "transparent", { media: null }));
-  const unitInvalidFocusSel = sel => !sel.includes(".appearance-screen")
-    && /(?:^|\s)\.ui-input-unit:has\(\s*>\s*\.ui-input-unit-field\[aria-invalid=true\]\):focus-within$/.test(sel);
+  const unitInvalidFocusSel = sel =>
+    !sel.includes(".appearance-screen") &&
+    /(?:^|\s)\.ui-input-unit:has\(\s*>\s*\.ui-input-unit-field\[aria-invalid=true\]\):focus-within$/.test(sel);
   assert.ok(css.hasDeclaration(unitInvalidFocusSel, "outline-color", "var(--danger)", { media: null }));
   assert.ok(css.hasDeclaration(unitInvalidFocusSel, "border-color", "transparent", { media: null }));
-  assert.ok(css.hasDeclaration(".ui-input-unit > .ui-input-unit-field::-webkit-inner-spin-button", "appearance", "none"));
+  assert.ok(
+    css.hasDeclaration(".ui-input-unit > .ui-input-unit-field::-webkit-inner-spin-button", "appearance", "none"),
+  );
   assert.ok(css.hasDeclaration(".appearance-screen .ui-input-unit", "--ui-input-width", "120px", { media: null }));
-  assert.ok(css.hasDeclaration(".appearance-screen .ui-input-unit", "--ui-input-responsive-width", "var(--settings-input-width)", { media: null }));
+  assert.ok(
+    css.hasDeclaration(
+      ".appearance-screen .ui-input-unit",
+      "--ui-input-responsive-width",
+      "var(--settings-input-width)",
+      { media: null },
+    ),
+  );
 });
-
 
 test("Harness 公共组件扩展（date-range / 普通单行与动作输入框）行为与共享样式标记契约", async () => {
   const styleCss = loadHarnessCss();
@@ -4492,10 +4670,21 @@ test("Harness 公共组件扩展（date-range / 普通单行与动作输入框�
       disabled: false,
       readOnly: false,
       children: [],
-      style: { vars: {}, setProperty(k, v) { this.vars[k] = v; } },
-      setAttribute(k, v) { attrs[k] = String(v); },
-      getAttribute(k) { return attrs[k] ?? null; },
-      append(...items) { this.children.push(...items.filter(Boolean)); },
+      style: {
+        vars: {},
+        setProperty(k, v) {
+          this.vars[k] = v;
+        },
+      },
+      setAttribute(k, v) {
+        attrs[k] = String(v);
+      },
+      getAttribute(k) {
+        return attrs[k] ?? null;
+      },
+      append(...items) {
+        this.children.push(...items.filter(Boolean));
+      },
     };
     return node;
   };
@@ -4503,7 +4692,12 @@ test("Harness 公共组件扩展（date-range / 普通单行与动作输入框�
   globalThis.document = { createElement: makeFakeInputEl };
   try {
     const textInput = inputModule.createTextInput({
-      id: "gw-name", ariaLabel: "渠道名称", placeholder: "输入名称", size: "sm", width: 200, compact: true,
+      id: "gw-name",
+      ariaLabel: "渠道名称",
+      placeholder: "输入名称",
+      size: "sm",
+      width: 200,
+      compact: true,
     });
     assert.match(textInput.className, /\bui-input\b/);
     assert.match(textInput.className, /\bui-input--sm\b/);
@@ -4527,65 +4721,34 @@ test("Harness 公共组件扩展（date-range / 普通单行与动作输入框�
   const docListeners = new Map();
   const makeNode = (tag, cls = "", text = undefined) => {
     const attrs = new Map();
-    const node = {
-      tag: String(tag).toLowerCase(),
-      tagName: String(tag).toUpperCase(),
-      className: cls,
-      textContent: text ?? "",
+    const node = testNode(tag, cls, text, {
       type: "",
       id: "",
       title: "",
       disabled: false,
-      isConnected: true,
-      dataset: {},
       style: {},
-      children: [],
-      append(...items) {
-        for (const item of items.filter(Boolean)) { item.parentNode = node; this.children.push(item); }
+      setAttribute(k, v) {
+        attrs.set(k, String(v));
       },
-      insertBefore(item, ref) {
-        if (!item) return;
-        item.parentNode = node;
-        const idx = this.children.indexOf(ref);
-        if (idx >= 0) this.children.splice(idx, 0, item);
-        else this.children.unshift(item);
+      getAttribute(k) {
+        return attrs.get(k) ?? null;
       },
-      replaceChildren(...items) { this.children = []; this.append(...items); },
-      remove() {
-        const idx = bodyChildren.indexOf(node);
-        if (idx >= 0) bodyChildren.splice(idx, 1);
+      removeAttribute(k) {
+        attrs.delete(k);
       },
-      contains(target) {
-        if (target === node) return true;
-        return this.children.some(child => child?.contains?.(target));
+      hasAttribute(k) {
+        return attrs.has(k);
       },
-      setAttribute(k, v) { attrs.set(k, String(v)); },
-      getAttribute(k) { return attrs.get(k) ?? null; },
-      removeAttribute(k) { attrs.delete(k); },
-      hasAttribute(k) { return attrs.has(k); },
       getBoundingClientRect: () => ({ left: 100, top: 80, right: 340, bottom: 116, width: 240, height: 36 }),
       focus() {},
-      querySelectorAll(sel) {
-        const out = [];
-        const walk = cur => {
-          for (const child of cur.children || []) {
-            if (sel === ".ui-datetime-preset" && /\bui-datetime-preset\b/.test(child.className)) out.push(child);
-            if (sel === ".ui-datetime-day" && /\bui-datetime-day\b/.test(child.className)) out.push(child);
-            walk(child);
-          }
-        };
-        walk(node);
-        return out;
-      },
-      querySelector(sel) { return this.querySelectorAll(sel)[0] || null; },
-    };
+    });
     return node;
   };
 
-  const dtLoader = createHarnessModuleLoader({
-    mocks: {
-      "ui/dom.js": {
-        $: () => null,
+  const dtLoader = loadFixture(
+    [],
+    {
+      dom: {
         element: (tag, cls = "", text = undefined) => makeNode(tag, cls, text),
         button: (text, label, onClick, cls = "") => {
           const btn = makeNode("button", cls, text);
@@ -4595,34 +4758,36 @@ test("Harness 公共组件扩展（date-range / 普通单行与动作输入框�
           return btn;
         },
       },
-      "ui/icons.js": { icon: name => makeNode("span", `ui-icon icon-${name}`) },
-      "ui/popup.js": {
-        activePopup: null,
-        openPopup() {},
-        togglePopup() {},
-        closePopup() {},
-        registerSelectCommitter() {},
-        renderPopup() {},
-      },
-      "ui/position.js": { menuHorizontalLeft: box => box.left },
+      icons: { icon: name => makeNode("span", `ui-icon icon-${name}`) },
+      popup: { openPopup() {}, togglePopup() {}, closePopup() {}, registerSelectCommitter() {}, renderPopup() {} },
+      position: { menuHorizontalLeft: box => box.left },
     },
-    globals: {
+    {
       document: {
         body: {
           children: bodyChildren,
-          append(...items) { bodyChildren.push(...items.filter(Boolean)); },
+          append(...items) {
+            bodyChildren.push(...items.filter(Boolean));
+          },
         },
         createElement: tag => makeNode(tag),
-        addEventListener(name, fn) { docListeners.set(name, fn); },
-        removeEventListener(name) { docListeners.delete(name); },
+        addEventListener(name, fn) {
+          docListeners.set(name, fn);
+        },
+        removeEventListener(name) {
+          docListeners.delete(name);
+        },
       },
       window: { innerWidth: 1280, innerHeight: 800, addEventListener() {}, removeEventListener() {} },
     },
-  });
-  registerCleanup(() => dtLoader.dispose());
+  );
 
   const dtApi = await dtLoader.importModule("ui/datetime.js");
-  registerCleanup(() => { try { dtApi.closeDateTimePicker({ immediate: true }); } catch {} });
+  registerCleanup(() => {
+    try {
+      dtApi.closeDateTimePicker({ immediate: true });
+    } catch {}
+  });
 
   const rangeEvents = [];
   const d1 = new Date(2026, 11, 5, 0, 0, 0, 0).getTime();
@@ -4643,7 +4808,10 @@ test("Harness 公共组件扩展（date-range / 普通单行与动作输入框�
   presetBtn.onclick();
   assert.deepEqual(rangeEvents.at(-1), [d1, d2]);
   const dayCells = pop.querySelectorAll(".ui-datetime-day");
-  assert.ok(dayCells.some(cell => /\bis-in-range\b/.test(cell.className)), "区间中间日期应具备 is-in-range 高亮类");
+  assert.ok(
+    dayCells.some(cell => /\bis-in-range\b/.test(cell.className)),
+    "区间中间日期应具备 is-in-range 高亮类",
+  );
   // 点选新日期再反序点击更早日期应自动互换为有序区间
   const dec10 = dayCells.find(cell => cell.dataset.date === "2026-12-10");
   const dec08 = dayCells.find(cell => cell.dataset.date === "2026-12-08");
@@ -4653,7 +4821,13 @@ test("Harness 公共组件扩展（date-range / 普通单行与动作输入框�
   dec08.onclick();
   assert.deepEqual(rangeEvents.at(-1), [new Date(2026, 11, 8).getTime(), new Date(2026, 11, 10).getTime()]);
   // 按 Esc 应撤销本次未确认修改并恢复打开前的空范围
-  docListeners.get("keydown")?.({ key: "Escape", defaultPrevented: false, isComposing: false, preventDefault() {}, stopPropagation() {} });
+  docListeners.get("keydown")?.({
+    key: "Escape",
+    defaultPrevented: false,
+    isComposing: false,
+    preventDefault() {},
+    stopPropagation() {},
+  });
   assert.equal(dtApi.activeDateTimePicker, null);
   assert.equal(rangePicker.startMs, null);
   assert.equal(rangePicker.endMs, null);
@@ -4666,17 +4840,13 @@ test("Harness 公共组件扩展（date-range / 普通单行与动作输入框�
   assert.match(viteConfig, /"@harness-ui"/, "vite.config.ts 应声明 @harness-ui 别名指向 assets/harness/ui");
 });
 
-
 test("ui/input.js 扩展（createActionInput / createSearchInput / applySearchInput）与 Harness 全仓单行输入迁入回归", async () => {
   const inputModule = await import(new URL("../../assets/harness/ui/input.js", import.meta.url));
   const makeNode = (tag, cls = "", text = "") => {
     const attrs = new Map();
     const listeners = new Map();
     const vars = {};
-    const node = {
-      tagName: String(tag).toUpperCase(),
-      className: cls,
-      textContent: text,
+    const node = testNode(tag, cls, text, {
       type: "",
       value: "",
       placeholder: "",
@@ -4684,24 +4854,22 @@ test("ui/input.js 扩展（createActionInput / createSearchInput / applySearchIn
       title: "",
       hidden: false,
       disabled: false,
-      isConnected: true,
       focused: false,
-      children: [],
-      childNodes: [],
-      dataset: {},
       style: {
         vars,
-        setProperty(k, v) { vars[k] = v; },
-        removeProperty(k) { delete vars[k]; },
+        setProperty(k, v) {
+          vars[k] = v;
+        },
+        removeProperty(k) {
+          delete vars[k];
+        },
       },
-      append(...items) {
-        for (const item of items) {
-          this.children.push(item);
-          this.childNodes.push(item);
-        }
+      setAttribute(k, v) {
+        attrs.set(k, String(v));
       },
-      setAttribute(k, v) { attrs.set(k, String(v)); },
-      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+      getAttribute(k) {
+        return attrs.has(k) ? attrs.get(k) : null;
+      },
       addEventListener(type, fn) {
         const list = listeners.get(type) || [];
         list.push(fn);
@@ -4717,22 +4885,14 @@ test("ui/input.js 扩展（createActionInput / createSearchInput / applySearchIn
         for (const fn of [...(listeners.get(event.type) || [])]) fn(event);
         return true;
       },
-      focus() { this.focused = true; },
-      querySelector(sel) {
-        for (const child of this.children) {
-          if (sel === "input" && child.tagName === "INPUT") return child;
-          if (sel === "button" && child.tagName === "BUTTON") return child;
-          if (sel.startsWith(".") && String(child.className || "").split(/\s+/).includes(sel.slice(1))) return child;
-        }
-        return null;
+      focus() {
+        this.focused = true;
       },
-    };
+    });
     return node;
   };
   const prevDocument = globalThis.document;
-  globalThis.document = {
-    createElement: tag => makeNode(tag),
-  };
+  globalThis.document = { createElement: tag => makeNode(tag) };
   try {
     // 1. createActionInput：外层 .ui-input-action-wrap、内部 .ui-input-action-field、动作按钮自动补齐 .ui-input-action-btn
     const toggleBtn = makeNode("button", "custom-toggle");
@@ -4749,7 +4909,10 @@ test("ui/input.js 扩展（createActionInput / createSearchInput / applySearchIn
     assert.match(actionCreated.wrap.className, /\bui-input-action-wrap\b/);
     assert.match(actionCreated.wrap.className, /\bui-input-action-wrap--lg\b/);
     assert.match(actionCreated.wrap.className, /\bsecret-wrap\b/);
-    assert.equal(actionCreated.wrap.style.vars["--ui-input-responsive-width"], "calc(240 * var(--ui-narrow-unit, 1px))");
+    assert.equal(
+      actionCreated.wrap.style.vars["--ui-input-responsive-width"],
+      "calc(240 * var(--ui-narrow-unit, 1px))",
+    );
     assert.match(actionCreated.input.className, /\bui-input-action-field\b/);
     assert.match(actionCreated.input.className, /\bsecret-field\b/);
     assert.match(actionCreated.actionsWrap.className, /\bui-input-action-buttons\b/);
@@ -4779,12 +4942,26 @@ test("ui/input.js 扩展（createActionInput / createSearchInput / applySearchIn
     assert.deepEqual(events.at(-1), ["input", "mcp"]);
 
     // IME 组合态按 Esc 不得误清空
-    searchCreated.input.dispatchEvent({ type: "keydown", key: "Escape", isComposing: true, preventDefault() {}, stopPropagation() {} });
+    searchCreated.input.dispatchEvent({
+      type: "keydown",
+      key: "Escape",
+      isComposing: true,
+      preventDefault() {},
+      stopPropagation() {},
+    });
     assert.equal(searchCreated.input.value, "mcp");
 
     // 非组合态按 Esc 清空并回焦
     let prevented = false;
-    searchCreated.input.dispatchEvent({ type: "keydown", key: "Escape", isComposing: false, preventDefault() { prevented = true; }, stopPropagation() {} });
+    searchCreated.input.dispatchEvent({
+      type: "keydown",
+      key: "Escape",
+      isComposing: false,
+      preventDefault() {
+        prevented = true;
+      },
+      stopPropagation() {},
+    });
     assert.equal(prevented, true);
     assert.equal(searchCreated.input.value, "");
     assert.equal(searchCreated.clearButton.hidden, true);
@@ -4811,13 +4988,23 @@ test("ui/input.js 扩展（createActionInput / createSearchInput / applySearchIn
     const rawClear = makeNode("button", "sidebar-search-clear");
     host.append(rawInput, rawClear);
     let dispatchedInput = 0;
-    rawInput.addEventListener("input", () => { dispatchedInput += 1; });
+    rawInput.addEventListener("input", () => {
+      dispatchedInput += 1;
+    });
     const enhanced = inputModule.applySearchInput(host, { clearOnEscape: false });
     rawInput.value = "abc";
     enhanced.sync();
     assert.equal(rawClear.hidden, false);
     let escPrevented = false;
-    rawInput.dispatchEvent({ type: "keydown", key: "Escape", isComposing: false, preventDefault() { escPrevented = true; }, stopPropagation() {} });
+    rawInput.dispatchEvent({
+      type: "keydown",
+      key: "Escape",
+      isComposing: false,
+      preventDefault() {
+        escPrevented = true;
+      },
+      stopPropagation() {},
+    });
     assert.equal(escPrevented, false, "clearOnEscape: false 时不得拦截外层 Esc 关闭交互");
     assert.equal(rawInput.value, "abc");
     rawClear.dispatchEvent({ type: "click" });
@@ -4831,42 +5018,78 @@ test("ui/input.js 扩展（createActionInput / createSearchInput / applySearchIn
 
   // 4. 冗余私有输入框外框与清除按钮 CSS 清除回归防线
   const styleCss = loadHarnessCss();
-  assert.equal(styleCss.findRules(".instance-api-secret-wrap").length, 0, "API Key 密文框私有外框样式应已收口至 .ui-input-action-wrap");
+  assert.equal(
+    styleCss.findRules(".instance-api-secret-wrap").length,
+    0,
+    "API Key 密文框私有外框样式应已收口至 .ui-input-action-wrap",
+  );
   assert.equal(styleCss.findRules(".instance-api-input").length, 0, "API 设置页普通输入框私有样式应已收口至 .ui-input");
   assert.equal(styleCss.findRules(".remote-input").length, 0, "远程页输入框私有样式应已收口至 .ui-input");
-  assert.equal(styleCss.findRules(".sidebar-search-clear").length, 0, "侧栏搜索清除按钮私有样式应已收口至 .ui-input-action-btn");
-  assert.equal(styleCss.findRules(".instance-settings-search-clear").length, 0, "设置搜索清除按钮私有样式应已收口至 .ui-input-action-btn");
+  assert.equal(
+    styleCss.findRules(".sidebar-search-clear").length,
+    0,
+    "侧栏搜索清除按钮私有样式应已收口至 .ui-input-action-btn",
+  );
+  assert.equal(
+    styleCss.findRules(".instance-settings-search-clear").length,
+    0,
+    "设置搜索清除按钮私有样式应已收口至 .ui-input-action-btn",
+  );
 });
-
 
 test("切换会话期间 Open in 复用侧栏摘要保持显示，不出现先隐藏再显示或图标闪回默认窗口", async () => {
   const itemA = { id: "thread-a", cwd: "E:\\repo", instanceId: "codex:local" };
   const itemB = { id: "thread-b", cwd: "E:\\repo", instanceId: "codex:local" };
   const itemSubagent = { id: "thread-sub", cwd: "E:\\repo", instanceId: "codex:local", viewKind: "subagent" };
-  const itemReadOnly = { id: "thread-ro", cwd: "E:\\repo", instanceId: "codex:local", readOnly: true, externalWriter: false };
-  const requests = [], localDisk = new Map([
-    ['elves-open-in-v1:["scope","E:\\\\repo"]', "powershell"],
-  ]);
-  const makeNode = (tag, className = "") => ({
-    tag, className, hidden: false, disabled: false, isConnected: true, title: "",
-    children: [], attributes: {}, innerHTML: "", textContent: "", replaceCount: 0,
-    setAttribute(k, v) { this.attributes[k] = v; },
-    append(...items) { this.children.push(...items); },
-    replaceChildren(...items) { this.replaceCount += 1; this.children = items; },
-    before() {}, remove() {}, addEventListener() {},
-  });
-  let createdGroup = null, createdPrimary = null;
-  const mainState = {
-    creating: false,
-    selectedId: itemA.id,
-    thread: { ...itemA },
+  const itemReadOnly = {
+    id: "thread-ro",
+    cwd: "E:\\repo",
+    instanceId: "codex:local",
+    readOnly: true,
+    externalWriter: false,
   };
-  const sessionObj = { transport: "desktop", readOnly: false, device: { id: "device-a" }, capabilities: { workspaceOpenIn: true } };
+  const requests = [];
+  const localDisk = new Map([['elves-open-in-v1:["scope","E:\\\\repo"]', "powershell"]]);
+  const makeNode = (tag, className = "") => ({
+    tag,
+    className,
+    hidden: false,
+    disabled: false,
+    isConnected: true,
+    title: "",
+    children: [],
+    attributes: {},
+    innerHTML: "",
+    textContent: "",
+    replaceCount: 0,
+    setAttribute(k, v) {
+      this.attributes[k] = v;
+    },
+    append(...items) {
+      this.children.push(...items);
+    },
+    replaceChildren(...items) {
+      this.replaceCount += 1;
+      this.children = items;
+    },
+    before() {},
+    remove() {},
+    addEventListener() {},
+  });
+  let createdGroup = null;
+  let createdPrimary = null;
+  const mainState = { creating: false, selectedId: itemA.id, thread: { ...itemA } };
+  const sessionObj = {
+    transport: "desktop",
+    readOnly: false,
+    device: { id: "device-a" },
+    capabilities: { workspaceOpenIn: true },
+  };
 
-  const loader = createHarnessModuleLoader({
-    mocks: {
-      "ui/dom.js": {
-        $: () => null,
+  const loader = loadFixture(
+    ["notice", "dialog", "popup", "coreActions", "channels", "relatedState", "threadCache"],
+    {
+      dom: {
         element: (tag, className = "") => {
           const node = makeNode(tag, className);
           if (className === "workspace-open-in") createdGroup = node;
@@ -4878,35 +5101,31 @@ test("切换会话期间 Open in 复用侧栏摘要保持显示，不出现先�
           return node;
         },
       },
-      "ui/icons.js": { icon: name => makeNode("span", `ui-icon ${name}`) },
-      "ui/notice.js": { notice: noop },
-      "ui/dialog.js": { confirmAction: async () => true },
-      "ui/popup.js": { activePopup: null, closePopup: noop, openPopup: noop, renderPopup: noop },
-      "core/pane-registry.js": { readMainSessionState: () => mainState },
-      "core/util.js": { randomId: () => "open-in-rid" },
-      "core/actions.js": { reloadThread: asyncNoop },
-      "channels.js": { validateRemoteReceipt: v => v },
-      "features/api.js": {
-        api: (path, payload) => new Promise((resolve, reject) => {
-          requests.push({ path, payload, resolve, reject });
-        }),
+      icons: { icon: name => makeNode("span", `ui-icon ${name}`) },
+      paneRegistry: { readMainSessionState: () => mainState },
+      util: { randomId: () => "open-in-rid" },
+      api: {
+        api: (path, payload) =>
+          new Promise((resolve, reject) => {
+            requests.push({ path, payload, resolve, reject });
+          }),
       },
-      "features/session/capabilities.js": {
-        privateInputScope: () => "scope",
-        threadReadOnlyApartFromOwnership: () => !!(sessionObj?.readOnly
-          || mainState.thread?.id === mainState.selectedId && (mainState.thread.viewKind === "subagent"
-            || mainState.thread.readOnly === true && mainState.thread.externalWriter !== true)),
+      capabilities: {
+        threadReadOnlyApartFromOwnership: () =>
+          !!(
+            sessionObj?.readOnly ||
+            (mainState.thread?.id === mainState.selectedId &&
+              (mainState.thread.viewKind === "subagent" ||
+                (mainState.thread.readOnly === true && mainState.thread.externalWriter !== true)))
+          ),
       },
-      "features/session/related-state.js": { relatedSessionView: null },
-      "features/session/thread-cache.js": { currentThreadDisplay: () => null },
     },
-    globals: {
+    {
       window: { __TAURI__: { core: { invoke() {} } }, addEventListener() {}, removeEventListener() {} },
       document: { hidden: false, addEventListener() {}, removeEventListener() {} },
       localStorage: { getItem: k => localDisk.get(k) ?? null, setItem: (k, v) => localDisk.set(k, v) },
     },
-  });
-  registerCleanup(() => loader.dispose());
+  );
 
   const coreStateMod = await loader.importModule("core/state.js");
   coreStateMod.setNativeConnectionVersion(1);
@@ -4916,21 +5135,30 @@ test("切换会话期间 Open in 复用侧栏摘要保持显示，不出现先�
   const { mountWorkspaceOpenIn } = await loader.importModule("features/session/open-in.js");
 
   const mounted = mountWorkspaceOpenIn({ anchor: { before() {}, parentElement: {} } });
-  registerCleanup(() => { try { mounted.dispose(); } catch {} });
+  registerCleanup(() => {
+    try {
+      mounted.dispose();
+    } catch {}
+  });
 
   assert.equal(createdGroup.hidden, false, "初始已选会话时应立即显示 Open in");
   assert.equal(requests.length, 1);
   assert.equal(requests[0].payload.threadId, "thread-a");
-  assert.match(createdPrimary.children[0].className, /workspace-open-in-powershell/,
-    "命中已保存首选应用时首次展示即显示 PowerShell 图标");
+  assert.match(
+    createdPrimary.children[0].className,
+    /workspace-open-in-powershell/,
+    "命中已保存首选应用时首次展示即显示 PowerShell 图标",
+  );
   requests[0].resolve({
-    ok: true, root: "E:\\repo",
+    ok: true,
+    root: "E:\\repo",
     targets: [
       { target: "vscode", label: "VS Code", available: true },
       { target: "powershell", label: "PowerShell", available: true },
     ],
   });
-  await Promise.resolve(); await Promise.resolve();
+  await Promise.resolve();
+  await Promise.resolve();
   const replacesAfterA = createdPrimary.replaceCount;
   assert.match(createdPrimary.children[0].className, /workspace-open-in-powershell/);
 
@@ -4950,56 +5178,66 @@ test("切换会话期间 Open in 复用侧栏摘要保持显示，不出现先�
   assert.equal(createdGroup.hidden, false);
   assert.equal(requests.length, 2, "元数据一致时 /api/read/thread 返回后不应重复请求应用列表");
   requests[1].resolve({
-    ok: true, root: "E:\\repo",
+    ok: true,
+    root: "E:\\repo",
     targets: [
       { target: "vscode", label: "VS Code", available: true },
       { target: "powershell", label: "PowerShell", available: true },
     ],
   });
-  await Promise.resolve(); await Promise.resolve();
+  await Promise.resolve();
+  await Promise.resolve();
   assert.equal(createdPrimary.replaceCount, replacesAfterA, "返回相同首选图标时保持 DOM 稳定无闪烁");
 
   // 切换到子代理、非占用只读会话、新建会话时仍必须立即隐藏
-  mainState.selectedId = itemSubagent.id; mainState.thread = null;
+  mainState.selectedId = itemSubagent.id;
+  mainState.thread = null;
   mounted.updateContext();
   assert.equal(createdGroup.hidden, true, "子代理会话仍立即隐藏");
 
-  mainState.selectedId = itemReadOnly.id; mainState.thread = null;
+  mainState.selectedId = itemReadOnly.id;
+  mainState.thread = null;
   mounted.updateContext();
   assert.equal(createdGroup.hidden, true, "非占用只读会话仍立即隐藏");
 
-  mainState.selectedId = itemB.id; mainState.thread = { ...itemB };
+  mainState.selectedId = itemB.id;
+  mainState.thread = { ...itemB };
   mounted.updateContext();
   assert.equal(createdGroup.hidden, false);
-  mainState.creating = true; mainState.selectedId = null; mainState.thread = null;
+  mainState.creating = true;
+  mainState.selectedId = null;
+  mainState.thread = null;
   mounted.updateContext();
   assert.equal(createdGroup.hidden, true, "新建会话页仍立即隐藏");
 
   mounted.dispose();
 });
 
-
 test("PC 主会话宽度变化锚定（createWidthScrollAnchor）：展开/收起标签、拖拽调宽与窗口缩放保持历史阅读位置且不误触发 onscroll", async () => {
   await withHarnessMocks(
-    {
-      "ui/icons.js": { icon: () => ({}) },
-      "ui/popup.js": { activePopup: null, closePopup: noop, openPopup: noop },
-    },
+    mockModules(["icons", "popup"]),
     async loader => {
       const { createWidthScrollAnchor } = await loader.importModule("markdown.js");
       // 模拟一个主会话消息容器：宽度越窄，目标段落的相对高度增长越多（模拟换行撑高）。
-      let following = false, captureCalls = 0, adjustCalls = 0;
+      let following = false;
+      let captureCalls = 0;
+      let adjustCalls = 0;
       const paragraphTopAtWidth = width => Math.round(1200 * (960 / width));
       const root = {
-        isConnected: true, clientWidth: 960, clientHeight: 600,
-        scrollTop: 1180, scrollHeight: 4000,
+        isConnected: true,
+        clientWidth: 960,
+        clientHeight: 600,
+        scrollTop: 1180,
+        scrollHeight: 4000,
         getBoundingClientRect: () => ({ top: 52, bottom: 652, left: 0, width: root.clientWidth, height: 600 }),
       };
       const visibleParagraphTop = () => paragraphTopAtWidth(root.clientWidth) - root.scrollTop;
       const anchorCtrl = createWidthScrollAnchor({
         getRoot: () => root,
         isFollowing: () => following,
-        onAdjust: () => { adjustCalls += 1; },
+        onAdjust: () => {
+          adjustCalls += 1;
+        },
         capture: () => {
           captureCalls += 1;
           return { id: `anchor-${captureCalls}`, screenOffset: visibleParagraphTop() };
@@ -5010,7 +5248,11 @@ test("PC 主会话宽度变化锚定（createWidthScrollAnchor）：展开/收�
           return true;
         },
       });
-      registerCleanup(() => { try { anchorCtrl.dispose(); } catch {} });
+      registerCleanup(() => {
+        try {
+          anchorCtrl.dispose();
+        } catch {}
+      });
 
       // 1. 打开右侧标签页（主会话 960px → 480px，含嵌套 preserve 重入）：同帧补偿 scrollTop，目标段落仍停在原视口偏移 20px
       const initialScreenOffset = visibleParagraphTop();
@@ -5034,14 +5276,19 @@ test("PC 主会话宽度变化锚定（createWidthScrollAnchor）：展开/收�
       anchorCtrl.beginDrag();
       const capturesAfterBegin = captureCalls;
       for (const nextWidth of [640, 800, 600]) {
-        anchorCtrl.preserve(() => { root.clientWidth = nextWidth; });
+        anchorCtrl.preserve(() => {
+          root.clientWidth = nextWidth;
+        });
         assert.equal(visibleParagraphTop(), initialScreenOffset, `拖拽到 ${nextWidth}px 时仍对齐同一基准段落`);
       }
       assert.equal(captureCalls, capturesAfterBegin, "连续拖拽期间不得重复采样，避免累积漂移");
       anchorCtrl.endDrag();
 
       // 3. 关闭右侧标签页（600 → 960）：段落回退到原高度，scrollTop 同步回退至 1180
-      anchorCtrl.preserve(() => { root.clientWidth = 960; root.scrollHeight = 4000; });
+      anchorCtrl.preserve(() => {
+        root.clientWidth = 960;
+        root.scrollHeight = 4000;
+      });
       assert.equal(root.scrollTop, 1180);
       assert.equal(visibleParagraphTop(), initialScreenOffset);
       assert.equal(anchorCtrl.consumeProgrammaticScroll(root), true);
@@ -5060,14 +5307,18 @@ test("PC 主会话宽度变化锚定（createWidthScrollAnchor）：展开/收�
       assert.equal(anchorCtrl.consumeProgrammaticScroll(root), false, "用户大幅滚动不应被误判为程序补偿");
       anchorCtrl.onUserScroll();
       const afterUserScrollOffset = visibleParagraphTop();
-      anchorCtrl.preserve(() => { root.clientWidth = 600; });
+      anchorCtrl.preserve(() => {
+        root.clientWidth = 600;
+      });
       assert.equal(visibleParagraphTop(), afterUserScrollOffset, "用户手动滚动后应改按新阅读位置锚定");
 
       // 6. 贴底跟随态：宽度变化直接保持贴底
       following = true;
       anchorCtrl.onUserScroll();
       root.scrollHeight = 8500;
-      anchorCtrl.preserve(() => { root.clientWidth = 480; });
+      anchorCtrl.preserve(() => {
+        root.clientWidth = 480;
+      });
       assert.equal(root.scrollTop, 8500, "贴底跟随态宽度变化应继续贴底");
 
       anchorCtrl.dispose();
@@ -5077,6 +5328,6 @@ test("PC 主会话宽度变化锚定（createWidthScrollAnchor）：展开/收�
         document: { addEventListener: noop, removeEventListener: noop, querySelectorAll: () => [] },
         window: { addEventListener: noop, removeEventListener: noop, dispatchEvent: noop },
       },
-    }
+    },
   );
 });

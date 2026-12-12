@@ -1,247 +1,89 @@
-import test, { afterEach } from "node:test";
+import test from "node:test";
 import assert from "node:assert/strict";
+import { mockAuxController, mockComposerController, plainPromptParts } from "./composer-fixture.mjs";
+import { forwardPaneEvent } from "./history-fixture.mjs";
+import { moduleLoader, stub, mockModules, loadModules } from "./modules.mjs";
+import {
+  operationErrorState,
+  jsonResponse,
+  linkState,
+  fixtureLoader,
+  cleanupStack,
+  deferred,
+  nextTick as settle,
+  createMemoryStorage,
+} from "./fixtures.mjs";
+import { TestElement } from "./element.mjs";
 import { loadHarnessCss } from "../harness-css-helper.mjs";
 import { createHarnessModuleLoader, withHarnessMocks } from "../harness-esm-loader.mjs";
 import { sessionStatusPresentation } from "../../assets/harness/session-status.js";
 
 let cachedModelCatalogCacheVersion = null;
+
 async function readCurrentModelCatalogCacheVersion() {
   if (cachedModelCatalogCacheVersion !== null) return cachedModelCatalogCacheVersion;
-  const doc = { querySelector: () => null, querySelectorAll: () => [], addEventListener: () => {}, removeEventListener: () => {} };
+  const doc = {
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    addEventListener: () => {},
+    removeEventListener: () => {},
+  };
   await withHarnessMocks(
     { "ui/dom.js": { $: () => null, $$: () => [], el: () => ({}), element: () => ({}), button: () => ({}) } },
     async loader => {
       const mod = await loader.importModule("features/composer/options-state.js");
       cachedModelCatalogCacheVersion = mod.modelCatalogCacheVersion;
     },
-    { globals: { document: doc, window: { addEventListener: () => {}, removeEventListener: () => {} } } }
+    { globals: { document: doc, window: { addEventListener: () => {}, removeEventListener: () => {} } } },
   );
   return cachedModelCatalogCacheVersion;
 }
 
 const noop = () => {};
 const asyncNoop = async () => {};
-const activeCleanups = [];
+const registerCleanup = cleanupStack({ async: true });
+const loadConfigured = fixtureLoader(createHarnessModuleLoader, registerCleanup);
+const loadFixture = moduleLoader(createHarnessModuleLoader, registerCleanup);
 
-function registerCleanup(fn) {
-  activeCleanups.push(fn);
-  return fn;
-}
-
-afterEach(async () => {
-  while (activeCleanups.length) {
-    const fn = activeCleanups.pop();
-    try { await fn(); } catch {}
-  }
-});
-
-function deferred() {
-  let resolve, reject;
-  const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
-  return { promise, resolve, reject };
-}
-
-function settle() {
-  return new Promise(resolve => setImmediate(resolve));
-}
-
-function jsonResponse(body, status = 200, extraHeaders = {}) {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { "content-type": "application/json", ...(extraHeaders || {}) },
-  });
-}
-
-function createMemoryStorage(initial = {}) {
-  const records = new Map(Object.entries(initial));
-  return {
-    records,
-    get length() { return records.size; },
-    key(index) { return [...records.keys()][index] ?? null; },
-    getItem(key) { return records.has(String(key)) ? records.get(String(key)) : null; },
-    setItem(key, value) { records.set(String(key), String(value)); },
-    removeItem(key) { records.delete(String(key)); },
-    clear() { records.clear(); },
-  };
-}
-
-class FakeNode {
+class FakeNode extends TestElement {
   constructor(tag = "div", className = "", text = "") {
-    this.tagName = String(tag || "div").toUpperCase();
-    this.tag = String(tag || "div").toLowerCase();
-    this.className = className;
-    this.children = [];
-    this.parentNode = null;
-    this.parentElement = null;
-    this.parent = null;
-    this.attributes = new Map();
-    this.dataset = {};
-    this.style = {
-      setProperty(k, v) { this[k] = String(v); },
-      removeProperty(k) { delete this[k]; },
-      getPropertyValue(k) { return this[k] || ""; },
-    };
-    this.hidden = false;
-    this.disabled = false;
-    this.inert = false;
-    this.value = "";
-    this.title = "";
-    this.id = "";
-    this.type = "";
-    this.isConnected = true;
-    this.scrollTop = 0;
-    this.scrollHeight = 0;
-    this.clientHeight = 0;
-    this.listeners = new Map();
-    this._text = text ? String(text) : "";
+    super(tag, className, text);
+    Object.assign(this, {
+      dataset: {},
+      hidden: false,
+      disabled: false,
+      inert: false,
+      value: "",
+      title: "",
+      id: "",
+      type: "",
+      scrollTop: 0,
+      scrollHeight: 0,
+      clientHeight: 0,
+    });
   }
-  get text() { return this._text; }
-  set text(v) { this.textContent = v; }
-  get textContent() {
-    return this._text + (this.children.length ? this.children.map(c => c.textContent || "").join("") : "");
+  setAttribute(k, v) {
+    this.attributes.set(k, String(v));
+    if (k === "id") this.id = String(v);
   }
-  set textContent(v) {
-    this.children = [];
-    this._text = v == null ? "" : String(v);
+  getAttribute(k) {
+    return this.attributes.has(k) ? this.attributes.get(k) : null;
   }
-  get firstElementChild() { return this.children[0] || null; }
-  get childElementCount() { return this.children.length; }
-  get classList() {
-    const n = this;
-    return {
-      add(...ls) { const s = new Set(n.className.split(/\s+/).filter(Boolean)); ls.forEach(x => x && s.add(x)); n.className = [...s].join(" "); },
-      remove(...ls) { const s = new Set(n.className.split(/\s+/).filter(Boolean)); ls.forEach(x => s.delete(x)); n.className = [...s].join(" "); },
-      toggle(x, f) { const s = new Set(n.className.split(/\s+/).filter(Boolean)); const on = f === undefined ? !s.has(x) : Boolean(f); if (on) s.add(x); else s.delete(x); n.className = [...s].join(" "); return on; },
-      contains(x) { return n.className.split(/\s+/).includes(x); },
-    };
+  hasAttribute(k) {
+    return this.attributes.has(k);
   }
-  append(...items) {
-    for (const item of items) {
-      if (item == null || item === false) continue;
-      const node = typeof item === "string" || typeof item === "number" ? { nodeType: 3, textContent: String(item) } : item;
-      if (node.parentNode && Array.isArray(node.parentNode.children)) {
-        const idx = node.parentNode.children.indexOf(node);
-        if (idx >= 0) node.parentNode.children.splice(idx, 1);
-      }
-      node.parentNode = this;
-      node.parentElement = this;
-      node.parent = this;
-      this.children.push(node);
-    }
+  removeAttribute(k) {
+    this.attributes.delete(k);
   }
-  prepend(...items) {
-    for (const item of [...items].reverse()) {
-      if (item == null || item === false) continue;
-      const node = typeof item === "string" || typeof item === "number" ? { nodeType: 3, textContent: String(item) } : item;
-      node.parentNode = this;
-      node.parentElement = this;
-      node.parent = this;
-      this.children.unshift(node);
-    }
-  }
-  after(...items) {
-    const p = this.parentNode || this.parent;
-    if (!p || !Array.isArray(p.children)) return;
-    let idx = p.children.indexOf(this);
-    if (idx < 0) return;
-    for (const item of items) {
-      if (item == null || item === false) continue;
-      const node = typeof item === "string" || typeof item === "number" ? { nodeType: 3, textContent: String(item) } : item;
-      node.parentNode = p;
-      node.parentElement = p;
-      node.parent = p;
-      p.children.splice(++idx, 0, node);
-    }
-  }
-  before(...items) {
-    const p = this.parentNode || this.parent;
-    if (!p || !Array.isArray(p.children)) return;
-    let idx = p.children.indexOf(this);
-    if (idx < 0) return;
-    for (const item of items) {
-      if (item == null || item === false) continue;
-      const node = typeof item === "string" || typeof item === "number" ? { nodeType: 3, textContent: String(item) } : item;
-      node.parentNode = p;
-      node.parentElement = p;
-      node.parent = p;
-      p.children.splice(idx++, 0, node);
-    }
-  }
-  remove() {
-    const p = this.parentNode || this.parent;
-    if (!p || !Array.isArray(p.children)) return;
-    const idx = p.children.indexOf(this);
-    if (idx >= 0) p.children.splice(idx, 1);
-    this.parentNode = null;
-    this.parentElement = null;
-    this.parent = null;
-  }
-  replaceChildren(...items) {
-    for (const old of [...this.children]) {
-      old.parentNode = null;
-      old.parentElement = null;
-      old.parent = null;
-    }
-    this.children = [];
-    this._text = "";
-    this.append(...items);
-  }
-  setAttribute(k, v) { this.attributes.set(k, String(v)); if (k === "id") this.id = String(v); }
-  getAttribute(k) { return this.attributes.has(k) ? this.attributes.get(k) : null; }
-  hasAttribute(k) { return this.attributes.has(k); }
-  removeAttribute(k) { this.attributes.delete(k); }
-  addEventListener(type, fn) {
-    if (!this.listeners.has(type)) this.listeners.set(type, new Set());
-    this.listeners.get(type).add(fn);
-  }
-  removeEventListener(type, fn) { this.listeners.get(type)?.delete(fn); }
   dispatchEvent(ev) {
     for (const fn of this.listeners.get(ev?.type) || []) fn(ev);
     return true;
   }
   focus() {}
   blur() {}
-  contains(target) {
-    if (target === this) return true;
-    return this.children.some(c => c && typeof c.contains === "function" && c.contains(target));
+  getBoundingClientRect() {
+    return { left: 0, top: 0, right: 120, bottom: 32, width: 120, height: 32 };
   }
-  closest(sel) {
-    const parts = String(sel || "").split(",").map(s => s.trim()).filter(Boolean);
-    const matches = (node, s) => {
-      if (!node || node.nodeType === 3) return false;
-      if (s === "[hidden]") return Boolean(node.hidden) || node.hasAttribute?.("hidden");
-      if (s === "[inert]") return Boolean(node.inert) || node.hasAttribute?.("inert");
-      if (s.startsWith("#")) return node.id === s.slice(1);
-      if (s.startsWith(".")) return node.classList.contains(s.slice(1));
-      return node.tagName === s.toUpperCase();
-    };
-    let cur = this;
-    while (cur) {
-      if (parts.some(p => matches(cur, p))) return cur;
-      cur = cur.parentNode;
-    }
-    return null;
-  }
-  getBoundingClientRect() { return { left: 0, top: 0, right: 120, bottom: 32, width: 120, height: 32 }; }
-  querySelectorAll(sel) {
-    const parts = String(sel || "").split(",").map(s => s.trim()).filter(Boolean);
-    const match = (node, s) => {
-      if (!node || node.nodeType === 3) return false;
-      if (s.startsWith("#")) return node.id === s.slice(1);
-      if (s.startsWith(".")) return node.classList.contains(s.slice(1));
-      return node.tagName === s.toUpperCase();
-    };
-    const out = [];
-    const walk = node => {
-      for (const c of node.children || []) {
-        if (parts.some(p => match(c, p))) out.push(c);
-        walk(c);
-      }
-    };
-    walk(this);
-    return out;
-  }
-  querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
 }
 
 const makeEl = (tag = "div", cls = "", text = "") => new FakeNode(tag, cls, text);
@@ -311,7 +153,10 @@ function createPaneRegistryStub(mainState, { mainPane = null, refs = {}, compose
         mainState.notifiedQuestions = incoming.filter(r => r?.method === "remote/requestUserInputAsync");
       } else {
         const asyncReqs = (mainState.thread.requests || []).filter(r => r?.method === "remote/requestUserInputAsync");
-        mainState.thread.requests = [...incoming.filter(r => r?.method !== "remote/requestUserInputAsync"), ...asyncReqs];
+        mainState.thread.requests = [
+          ...incoming.filter(r => r?.method !== "remote/requestUserInputAsync"),
+          ...asyncReqs,
+        ];
       }
       return true;
     },
@@ -387,1027 +232,708 @@ function createPaneRegistryStub(mainState, { mainPane = null, refs = {}, compose
   };
 }
 
-function createCommonBaseMocks({
-  doc = null,
-  paneRegMock = null,
-  api = asyncNoop,
-  notice = noop,
-  extra = {},
-} = {}) {
-  const domEl = doc ? (sel => doc.querySelector?.(sel) ?? null) : () => null;
-  const base = {
-    "attachments.js": {
-      LONG_PASTE_TEXT_THRESHOLD: 10000,
+function createCommonBaseMocks({ doc = null, paneRegMock = null, api = asyncNoop, notice = noop, extra = {} } = {}) {
+  const domEl = doc ? sel => doc.querySelector?.(sel) ?? null : () => null;
+  const base = mockModules(["clipboard", "mainNavigation", "shared"], {
+    attachments: {
       attachmentsFromQueuedMessage: () => [],
-      attachmentsFromRemoteImages: () => [],
-      bindMediaPreviewDismiss: noop,
-      bindMessageVideos: noop,
-      closeActiveMediaPreviews: noop,
-      composerLocalInputsSupported: () => false,
       createComposerAttachmentsController: () => ({
         root: null,
-        snapshot: () => [], payload: () => [], imagesPayload: () => [], localInputsPayload: () => [],
-        hasAttachments: () => false, isLoading: () => false, isConvertingStagedImages: () => false,
-        stagedImageConversionNote: () => "", canInlineStagedImages: () => false, count: () => 0,
-        setDisabled: noop, inlineStagedImages: asyncNoop, pasteFromContextMenu: asyncNoop,
-        handleLocalPasteShortcut: noop, handleLocalPaste: () => false, handleImagePaste: () => false,
-        shouldFoldPastedText: () => false, foldPastedTextToAttachment: asyncNoop,
-        render: noop, clear: noop, restore: noop, addFiles: asyncNoop, addPasteItems: asyncNoop, dispose: noop,
+        snapshot: () => [],
+        payload: () => [],
+        imagesPayload: () => [],
+        localInputsPayload: () => [],
+        hasAttachments: () => false,
+        isLoading: () => false,
+        isConvertingStagedImages: () => false,
+        stagedImageConversionNote: () => "",
+        canInlineStagedImages: () => false,
+        count: () => 0,
+        setDisabled: noop,
+        inlineStagedImages: asyncNoop,
+        pasteFromContextMenu: asyncNoop,
+        handleLocalPasteShortcut: noop,
+        handleLocalPaste: () => false,
+        handleImagePaste: () => false,
+        shouldFoldPastedText: () => false,
+        foldPastedTextToAttachment: asyncNoop,
+        render: noop,
+        clear: noop,
+        restore: noop,
+        addFiles: asyncNoop,
+        addPasteItems: asyncNoop,
+        dispose: noop,
       }),
-      fitMediaPreview: noop,
       loadAttachmentThumbnail: async () => "",
-      mediaPreviewContainsPoint: () => false,
-      openVideoPreview: noop,
       renderMessageFileAttachment: () => makeEl("div"),
       renderQueuedMessageAttachments: noop,
       retryOriginalImage: asyncNoop,
       safeInlineImageSource: s => String(s || ""),
-      setVideoPreviewObserver: noop,
-      videoPreviewMarkup: () => "",
     },
-    "background-tasks.js": {
-      backgroundTaskCount: () => null,
-      normalizeBackgroundTasks: () => [],
-      preserveBackgroundTaskSnapshot: v => v,
-      taskNoticeText: () => "",
-      updateSessionMenuAria: noop,
-      visibleTaskTurn: () => null,
-      watchTaskList: () => noop,
-    },
-    "channels.js": {
-      WORKSPACE_READ_ENDPOINTS: [],
-      WORKSPACE_READ_ENDPOINT_BY_PATH: new Map(),
-      activateRemoteChannels: noop,
-      applyChannelConfiguration: noop,
+    backgroundTasks: { visibleTaskTurn: () => null, watchTaskList: () => noop },
+    channels: {
       ChannelEventMerger: class {},
-      clearRemoteChannels: noop,
-      createChannelEventStream: () => null,
-      decodeWsBinaryJsonFrame: async () => null,
-      handleRemoteChannelEvent: () => false,
-      measurementsExcludingOrigin: () => [],
-      observeChannelConfiguration: () => noop,
       prepareRemoteTunnelAccess: asyncNoop,
-      raceRemoteRead: asyncNoop,
-      remoteChannelRoutes: () => [],
       remoteMediaCandidates: p => [p],
-      remoteMediaUrl: p => p,
-      requestReadOverWs: async () => null,
-      requestRemote: asyncNoop,
       sendRemoteMessage: asyncNoop,
-      setReadOverWsBridge: noop,
-      setRemoteChannelMeasurements: noop,
-      validateRemoteReceipt: v => v,
     },
-    "diagnostics.js": {
-      configureAndroidDiagnostics: noop,
-      diagnosticLocation: () => ({}),
-      exportAndroidDiagnostics: asyncNoop,
-      newDiagnosticRequestId: () => "diag-1",
-      receiveDiagnosticRequest: noop,
-      recordDiagnostic: noop,
-      sendAndroidDiagnostics: asyncNoop,
-      setDiagnosticSink: noop,
-      traceDiagnosticRequest: () => ({ response: noop, finish: noop }),
-    },
-    "markdown.js": {
-      bindLocalFileReferences: noop,
-      captureReadingAnchor: () => null,
-      clearScrollShrinkBuffer: noop,
+    diagnostics: { diagnosticLocation: () => ({}), traceDiagnosticRequest: () => ({ response: noop, finish: noop }) },
+    markdown: {
       createWidthScrollAnchor: () => ({ capture: noop, restore: noop, dispose: noop }),
-      decayScrollShrinkBufferOnUserScroll: noop,
-      getScrollShrinkBufferPx: () => 0,
-      isMarkdownRendererReady: () => true,
       markdown: t => String(t || ""),
       markdownBlocks: t => String(t || ""),
-      noteScrollShrinkBaseline: () => null,
-      prepareMessageImage: noop,
-      releaseMermaidBlocks: noop,
-      renderMermaidBlocks: noop,
-      restoreReadingAnchor: noop,
-      settleMessageImage: noop,
-      settlePendingFileReference: noop,
-      settleScrollAfterContentChange: noop,
       stabilizeStreamingMarkdown: t => String(t || ""),
       stripGoalSentinelForDisplay: t => String(t || ""),
-      waitForMarkdownRenderer: asyncNoop,
-      warmMarkdownRenderer: noop,
       withStableMessageLayout: (_root, change) => change?.(),
     },
-    "platform.js": {
-      desktopWindowBridge: () => null,
-      getAndroidAppInfo: async () => ({}),
-      getAndroidNotificationSettings: async () => null,
-      installAndroidClickHapticFeedback: noop,
-      isAndroidContainer: () => false,
-      openAndroidBrowser: asyncNoop,
-      openAndroidNotificationSystemSettings: asyncNoop,
-      performAndroidHapticFeedback: noop,
-      postPlatformMessage: noop,
-      requestAndroidNotificationPermission: asyncNoop,
-      setAndroidNotificationSettings: asyncNoop,
-      subscribeAndroidAmbientLight: () => noop,
-      subscribeAndroidNotificationSettings: () => noop,
-      syncAndroidSystemBars: noop,
-    },
-    "pwa.js": {
-      beginPwaForegroundWork: () => noop,
-      getPwaCacheState: () => ({}),
-      isPwaStandalone: () => false,
-      prepareZrokInterstitialCookie: asyncNoop,
-      retryPwaCache: asyncNoop,
-    },
-    "ui/button.js": {
+    platform: { getAndroidAppInfo: async () => ({}), openAndroidNotificationSystemSettings: asyncNoop },
+    pwa: { getPwaCacheState: () => ({}), prepareZrokInterstitialCookie: asyncNoop },
+    button: {
       BUTTON_HEIGHTS: {},
       BUTTON_MIN_WIDTHS: {},
       BUTTON_SIZES: {},
       BUTTON_VARIANTS: {},
-      applyButton: (node, opts = {}) => { if (node && opts.label != null) node.textContent = opts.label; return node; },
+      applyButton: (node, opts = {}) => {
+        if (node && opts.label != null) node.textContent = opts.label;
+        return node;
+      },
       createButton: ({ label = "", accessibleLabel = "", onClick = noop, className = "" } = {}) =>
         makeBtn(label, accessibleLabel, onClick, className),
-      setButtonLabel: (node, label) => { if (node) node.textContent = label; },
-      setButtonLoading: noop,
     },
-    "ui/clipboard.js": {
-      copyImage: asyncNoop,
-      copyRichContent: asyncNoop,
-      copyText: asyncNoop,
-      readClipboardContent: async () => null,
-      readClipboardText: async () => "",
-      serializeRichSkillSelection: () => null,
-    },
-    "ui/datetime.js": {
+    datetime: {
       DATETIME_HEIGHTS: {},
       DATETIME_MODES: {},
       DATETIME_SIZES: {},
       DATETIME_TRIGGER_MODES: {},
-      activeDateTimePicker: null,
-      closeDateTimePicker: noop,
       createDateTimePicker: () => makeEl("input"),
-      fitDateTimePicker: noop,
-      isDateTimeOwnedPopup: () => false,
-      openDateTimePicker: noop,
-      setDateTimeBounds: noop,
-      setDateTimeInvalid: noop,
-      setDateTimePresets: noop,
-      setDateTimeRange: noop,
-      setDateTimeValue: noop,
     },
-    "ui/dialog.js": {
-      bindDialogBackdropClose: noop,
-      confirmAction: async () => true,
-      createModalDialog: () => ({ dialog: makeEl("dialog"), body: makeEl("div"), foot: makeEl("div"), closeButton: makeBtn(), open: noop, requestClose: noop }),
+    dialog: {
+      createModalDialog: () => ({
+        dialog: makeEl("dialog"),
+        body: makeEl("div"),
+        foot: makeEl("div"),
+        closeButton: makeBtn(),
+        open: noop,
+        requestClose: noop,
+      }),
       openSettingsPrompt: async () => null,
     },
-    "ui/dom.js": { $: domEl, button: makeBtn, element: makeEl },
-    "ui/icons.js": {
-      icon: makeIcon,
-      installSessionActiveAnimationSync: noop,
-      productLogo: makeIcon,
-      productLogoSrc: () => "",
-      promptOptimizationIcon: makeIcon,
-      syncProductLogos: noop,
-      syncSessionActiveAnimations: noop,
-    },
-    "ui/input.js": {
+    dom: { $: domEl, button: makeBtn, element: makeEl },
+    icons: { icon: makeIcon, productLogo: makeIcon, promptOptimizationIcon: makeIcon },
+    input: {
       INPUT_HEIGHTS: {},
       INPUT_SIZES: {},
       INPUT_WIDTHS: {},
-      applyActionInput: noop,
-      applySearchInput: noop,
-      applyTextInput: noop,
-      applyTextarea: noop,
-      applyUnitInput: noop,
       createActionInput: () => makeEl("div"),
       createSearchInput: () => makeEl("input"),
       createTextInput: () => makeEl("input"),
       createTextarea: () => makeEl("textarea"),
       createUnitInput: () => makeEl("input"),
     },
-    "ui/notice.js": { notice, syncNoticeOwner: noop },
-    "ui/popup.js": {
-      activePopup: null,
-      cancelPendingPopup: () => false,
-      closeAppMenus: noop,
-      closePopup: noop,
-      contextMenuPointerPosition: () => ({ x: 0, y: 0 }),
-      fitPopup: noop,
-      hasPendingPopup: () => false,
-      isKeyboardContextMenuEvent: () => false,
-      openDeferredPopup: () => noop,
-      openPopup: noop,
-      pendingPopup: null,
-      registerAppMenuCloser: noop,
-      registerSelectCommitter: noop,
-      renderPopup: noop,
-      resolveContextMenuPopupOptions: () => ({}),
-      setActivePopup: noop,
-      togglePopup: noop,
-    },
-    "ui/select.js": {
+    notice: { notice },
+    popup: { cancelPendingPopup: () => false, openDeferredPopup: () => noop },
+    select: {
       selectControl: () => makeEl("button"),
-      setSelectOptions: noop,
-      setSelectValue: (c, v) => { if (c) c.value = v; },
+      setSelectValue: (c, v) => {
+        if (c) c.value = v;
+      },
     },
-    "ui/tooltip.js": {
-      HOVER_POPUP_DELAY_MS: 300,
+    tooltip: {
       composerTooltips: { update: noop, hide: noop },
-      dismissPinnedRichTooltip: noop,
-      installComposerTooltips: noop,
       installRichHoverTooltip: noop,
-      setComposerTooltips: noop,
       sideTooltipPoint: () => ({ x: 0, y: 0 }),
     },
-    "core/pane-registry.js": paneRegMock || createPaneRegistryStub({}).mock,
-    "features/api.js": {
+    paneRegistry: paneRegMock || createPaneRegistryStub({}).mock,
+    api: {
       api,
-      operationErrorState: error => {
-        const state = error?.operationState || error?.approvalState;
-        if (error?.outcomeUnknown === true) return state === "pending" ? "pending" : "unknown";
-        if (error?.notSubmitted === true || error?.notSent === true || state === "failed") return "failed";
-        if (state === "pending" || state === "unknown") return state;
-        return Number.isInteger(error?.code) && error.code >= 400 && error.code < 500 && error.code !== 408 ? "failed" : "unknown";
-      },
-      promoteReadPriority: noop,
-      receiptResultState: receipt => (
+      operationErrorState,
+      receiptResultState: receipt =>
         receipt?.result?.outcomeUnknown === true || (receipt?.state === "failed" && receipt.result?.ok === true)
           ? "unknown"
-          : (["pending", "unknown", "failed", "completed"].includes(receipt?.state) ? receipt.state : "unknown")
-      ),
+          : ["pending", "unknown", "failed", "completed"].includes(receipt?.state)
+            ? receipt.state
+            : "unknown",
     },
-    "features/main-navigation.js": {
-      isElvesClient: () => false,
-      showConversationPage: noop,
-    },
-    "features/settings/shared.js": {
-      receiveSharedSettings: noop,
-      refreshSharedSettings: asyncNoop,
-      saveSharedSettings: asyncNoop,
-      syncSharedSettings: noop,
-    },
-  };
+  });
   const partialMockDefaults = {
-    "features/queue/state.js": () => ({
-      editingQueuedMessage: null, setEditingQueuedMessage: noop,
-      getPaneEditingQueuedMessage: () => null, setPaneEditingQueuedMessage: noop,
-      clearPaneEditingQueuedMessages: noop, editingQueuedPanesForEdit: () => [],
-      queuedEdits: new Map(),
-      queuedEditActions: new Set(["beginQueuedEdit", "editQueued", "cancelQueuedEdit", "dismissQueuedEdit"]),
-      queuedEditChecks: new Map(), queuedEditCheckVersion: 0, setQueuedEditCheckVersion: noop,
-      validQueuedMessageEdit: () => false, restoreQueuedEdits: noop, queuedEditFingerprint: async () => "",
-      syncEditableMessageMetadata: noop, queueDrag: null, queueReorder: null, queueReorders: new Map(),
-      setQueueDrag: noop, getQueueReorderFor: () => null, setQueueReorderFor: noop,
-      clearQueueReorders: noop, setQueueReorder: noop, pendingSteer: null, setPendingSteer: noop,
-      queuedActionBusy: new Set(), hasQueuedActionBusyForThread: () => false,
-      sameQueueOrder: (l, r) => l.length === r.length && l.every((id, i) => id === r[i]),
-      moveQueueItem: ids => ids, moveQueueDrag: noop, scrollQueueDrag: noop,
-      queueSnapshotIsVersioned: () => false, queueMessageIdentity: m => m?.id || "",
-      queueSnapshotRemovedMessage: () => false, queueMessageText: m => m?.text || "",
-      queueMessageQuotes: () => [], queueMessageDisplayPrompt: m => m?.text || "",
-      queuedEditChain: () => [], queuedEditById: () => null, queuedEditContainsMessage: () => false,
-      sanitizeQueuedEdit: v => v, queuedEditAttachmentKeys: () => [],
-    }),
-    "features/composer/skill-catalog.js": () => ({
-      catalogCacheMs: 600000, catalogRefreshAheadMs: 60000, catalogRetryMs: 10000,
-      catalogFallbackMs: 7 * 24 * 60 * 60 * 1000,
-      skillCatalogs: new Map(), skillScopeAliases: new Map(), skillCatalogRequests: new Map(),
-      skillCatalogHydrating: new Map(), skillCatalogPendingPromotions: new Set(),
-      skillCatalogRetryAt: new Map(), skillCatalogFailures: new Map(),
-      globalSkillChoices: [], globalSkillsLoadedAt: 0, setGlobalSkillChoices: noop, setGlobalSkillsLoadedAt: noop,
-      skillCatalogRevision: 0, globalSkillEpoch: "", globalSkillsInvalidated: false,
-      setSkillCatalogRevision: noop, setGlobalSkillEpoch: noop, setGlobalSkillsInvalidated: noop,
-      appliedSkillCatalog: null, appliedGlobalSkills: null, setAppliedSkillCatalog: noop, setAppliedGlobalSkills: noop,
-      catalogRefreshTimer: null, setCatalogRefreshTimer: noop, setSelectedSkills: noop,
-      skillChoices: [], skillIndex: 0, skillLoadVersion: 0, skillScope: "",
-      setSkillIndex: noop, setSkillChoices: noop, setSkillLoadVersion: noop, setSkillScope: noop,
-      skillLoading: null, setSkillLoading: noop, skillRenderVersion: 0, messageSkillLoadScope: "",
-      setSkillRenderVersion: noop, setMessageSkillLoadScope: noop,
-      compactCommandMatches: () => false, promptOptimizationCommandMatches: () => false,
-      compactCommandIcon: makeIcon, promptOptimizationCommandIcon: makeIcon, goalComposerIcon: makeIcon,
-      moveSlashIndex: () => 0, catalogFresh: () => false, catalogUsable: () => false,
-      catalogNeedsRefresh: () => false, stopCatalogRefresh: noop, validCachedSkill: () => true,
-      parseSkillScope: () => ({}), skillCwdKey: v => String(v || ""), skillScopeKey: v => String(v || ""),
-      skillCatalogFresh: () => false, skillCatalogUsable: () => false, skillCatalogNeedsRefresh: () => false,
-      projectSkillCatalogRecord: r => r, readSkillsForScope: () => [], skillCatalogPending: () => false,
-    }),
-    "features/session/capabilities.js": () => ({
-      claudeThreadId: id => String(id || "").startsWith("claude-"),
-      antigravityThreadId: id => String(id || "").startsWith("agy-") || String(id || "").startsWith("antigravity-"),
-      activeBackend: () => "codex", isClaude: () => false, isAntigravity: () => false,
-      claudeNativeQueue: () => false, queueCapability: () => true,
-      backendAvailableFor: () => true, backendAvailable: () => true,
-      isTransportConnected: () => true, backendConnected: () => true, anyBackendConnected: () => true,
-      approvalsAllowed: () => true, backendCapability: () => true,
-      conversationBackend: () => "codex",
-      privateInputScope: v => JSON.stringify([v?.device?.id || "device", v?.device?.createdAtMs || 0]),
-      validRelatedThreadId: v => typeof v === "string" && v.length > 0,
-      normalizeRelatedView: v => v || null,
-      subagentsEnabled: () => true, sideThreadsEnabled: () => true,
-      panePollingEnabled: () => false, serviceSideThread: () => false, temporarySideThread: () => false,
-      threadForkAllowed: () => true, threadForkHistoryAllowed: () => true,
-      syncAntigravityForkCapability: noop, syncAntigravitySideCapability: noop, syncAntigravityGoalCapability: noop,
-      threadOwnedElsewhere: () => false, threadReadOnly: () => false,
-      threadReadOnlyApartFromOwnership: () => false, threadActionReadOnly: () => false,
-      threadReadOnlyMessage: () => "", isActiveThread: () => false, isComputerUseActive: () => false,
-    }),
-    "features/composer/options-state.js": () => ({
-      draftPermissionChoices: new Map(), draftPermissionBackends: new Map(),
-      permissionSelections: new Map(), permissionWrites: new Map(),
-      instancePermissionCatalogs: new Map(), instancePermissionReads: new Map(),
-      rememberPermissionSelection: noop, rememberInstancePermissionCatalog: noop,
-      modelsRetryAt: 0, setModelsRetryAt: noop, setSelectedModel: noop, setSelectedEffort: noop,
-      setModelChoiceVersion: noop, selectedDraftFast: false, remoteFastState: null, remoteFastWriting: null,
-      setSelectedDraftFast: noop, setRemoteFastState: noop, setRemoteFastWriting: noop,
-      remoteFastWrites: new Map(), modelCatalogByKey: new Map(),
-      ensureModelCatalogEntry: () => ({ models: [], defaults: {}, loadedAt: 0, retryAt: 0, promise: null, needsRevalidate: false, loadError: "" }),
-      syncMainModelCatalogMirror: noop, clearModelCatalogEntries: noop, removeModelCatalogEntry: noop,
-      resetMainModelCatalogMirror: noop, markModelCatalogEntriesStale: noop,
-      models: [], modelsPromise: null, modelsLoadedAt: 0, modelsNeedsRevalidate: false,
-      setModels: noop, setModelsPromise: noop, setModelsLoadedAt: noop, setModelsNeedsRevalidate: noop,
-      modelCatalogCacheVersion: 8, minDisplayableModelCatalogVersion: 7,
-      modelSettingsVersion: 0, modelSettingsVersionByKey: new Map(),
-      getModelSettingsVersion: () => 0, bumpModelSettingsVersion: () => 1,
-      invalidateModelSettings: noop,
-      modelDefaults: {}, setModelDefaults: noop, modelsScope: "codex", modelLoadError: "",
-      setModelsScope: noop, setModelLoadError: noop, defaultModelEffort: () => "",
-    }),
-    "core/state.js": () => ({
-      app: null, session: null, getSidebar: () => null, setSession: noop, setSidebar: noop,
-      getConnected: () => true, getBusy: () => false, setConnected: noop,
-      getTransportConnected: () => true, setTransportConnected: noop, setBusy: noop,
-      getNativeConnectionVersion: () => 1, setNativeConnectionVersion: noop,
-      getPageLeaving: () => false, setPageLeaving: noop, getStopping: () => false, setStopping: noop,
-      coreStateStore: { getState: () => ({}), subscribe: () => noop },
-      syncCoreStateStore: noop, updateConnectionState: noop, getCoreState: () => ({}),
-      getCoreStateRevision: () => 0, subscribeCoreState: () => noop,
-      subscribeCoreStateSelector: () => noop, batchCoreState: fn => fn(), resetCoreStateStore: noop,
-    }),
-    "features/goal/state.js": () => ({
-      antigravityUnsupportedGoalControl: () => false,
-      goalStatusView: () => ({ label: "", className: "" }),
-      formatGoalDuration: () => "", goalDurationSeconds: () => 0,
-      goalSupportsLiveTimer: () => false, stopGoalLiveTimer: noop, stopGoalLiveTimerFor: noop,
-      registerGoalLiveTimer: noop, unregisterGoalLiveTimer: noop, syncGoalLiveTimer: noop,
-      editableGoalStatuses: ["active", "paused", "blocked", "budgetLimited", "usageLimited"],
-      validGoalEditPayload: () => false, goalEditPendings: new Map(),
-      goalEditDrafts: new Map(), goalEditReceiptRequests: new Map(), goalEditPollTimers: new Map(),
-      goalEditPending: null, goalEditReceiptRequest: null, goalEditPollTimer: null, goalEditDraft: null,
-      goalEditPendingFor: () => null, goalEditDraftFor: () => null, goalEditReceiptRequestFor: () => null,
-      clearAllGoalEditState: noop, assignGoalEditPending: noop, setGoalEditDraftFor: noop,
-      setGoalEditDraft: noop, setGoalEditReceiptRequestFor: noop, setGoalEditReceiptRequest: noop,
-      setGoalEditPollTimerFor: noop, setGoalEditPollTimer: noop, setGoalEditPendingFor: noop,
-      setGoalEditPending: noop, goalEditBaseline: () => null, sameGoalEditBaseline: () => true,
-      fitGoalEditor: noop, updateGoalDurationView: noop, updateGoalLiveView: noop,
-      setSelectedGoal: noop, goalComposerAction: () => false, goalSubmissionState: () => null,
-      hydrateGoalComposerRecord: v => v, goalComposerRecoveries: new Map(),
-      goalComposerPlaceholder: "", unfinishedGoal: () => false, goalCommandMatches: () => false,
-      goalRecordThreadId: r => r?.payload?.threadId || null, goalReceiptOutcome: () => null,
-      goalComposerReceiptMessage: () => "",
-    }),
-    "features/conversation/history-state.js": () => ({
-      historyLoadFrame: null, setHistoryLoadFrame: noop,
-      recentHistoryPage: null, setRecentHistoryPage: noop,
-      messageFrame: null, setMessageFrame: noop,
-      transcriptEventTypes: new Set(["modelChanged", "modelRerouted", "contextCompaction", "goalCompleted"]),
-      storedTranscriptEventTypes: new Set(),
-      threadInlineError: () => null, setThreadInlineError: noop,
-      clearThreadInlineError: noop, clearAllThreadInlineErrors: noop,
-      updateScrollControl: noop, syncHistoryButtons: noop, historyLoadButton: () => makeEl("button"),
-      visibleMessageAnchor: () => null, renderTurnPlanTitle: () => "", renderTurnPlan: () => makeEl("div"),
-      legacySentDisplayTurn: () => false, orderClaudeHistoryTurns: ids => ids,
-      isKnownUnloadedHistoryTurn: () => false, currentClaudeHistoryOrder: () => [],
-      claudeHistoryCursor: () => null, mergeLiveText: (_s, l) => l,
-      normalizeDisplayedUserMessage: v => v, normalizeDisplayedTurnItems: v => v,
-      completedItem: () => false,
-    }),
-    "features/session/instances.js": () => ({
-      sessionInstances: [], sessionInstanceRequest: null,
-      setSessionInstances: noop, setSessionInstanceRequest: noop,
-      sessionTypes: [], setSessionTypes: noop,
-      availableSessionInstances: () => [], installedSessionInstances: () => [],
-      conversationInstanceId: () => "codex:local", activeInstanceId: () => "codex:local",
-      threadInstanceConfirmed: () => true, sessionInstanceEnabled: () => true,
-      enabledInstanceIds: () => ["codex:local"], migrateSessionInstances: p => p,
-      reportClaudeRecapDefaults: noop, newChatBackendOptions: () => [],
-      threadLocation: () => "", creationLocationText: () => "",
-    }),
-    "features/composer/metrics.js": () => ({
-      contextUsageTip: null, composerMetricsState: null, setComposerMetricsState: noop,
-      composerMetricsNumber: () => null, composerMetricsHasTurn: () => false,
-      composerRequestDuration: () => null, composerRequestDurationDetail: () => null,
-      normalizeComposerMetrics: () => null, composerMetricsCompact: () => "",
-      composerMetricsDuration: () => "", composerMetricsCacheCountdown: () => "",
-      composerMetricNumber: () => null, composerMetricsContext: () => null,
-      resetComposerMetrics: noop, fitComposerMetrics: noop,
-      composerMetricsLatestTurn: () => null, composerMetricsTurnTimings: () => null,
-      composerMetricsTurnDuration: () => null, composerMetricsDetail: () => null,
-      composerMetricsTimingSummary: () => "", renderComposerMetrics: noop,
-      tokenCount: v => String(v ?? ""), contextUsage: () => null,
-      closeContextUsageTip: noop, fitContextUsageTip: noop,
-      updateContextUsageFor: noop, updateContextUsage: noop,
-      mountContextUsageFor: noop, mountContextUsage: noop, compactUsageDescription: () => "",
-    }),
-    "features/composer/file-mentions.js": () => ({
-      MAX_FILE_MENTIONS: 32, normalizeFileMentionPath: v => String(v || ""),
-      parseFileMentionPath: v => ({ path: String(v || ""), isDir: false }),
-      normalizeAbsoluteFileMentionPath: v => String(v || ""),
-      fileMentionDisplayKey: p => String(p || ""), formatFileMentionToken: p => `@${p}`,
-      extractInlineFileMentionPaths: () => [], computeFileMentionDisplayMap: () => new Map(),
-      normalizeFileMentionEntry: e => e, serializeFileMentionDraftEntry: e => e,
-      sameFileMentionsList: () => true, isMentionOwnedByInlineFileMentions: () => false,
-    }),
-    "features/appearance/theme.js": () => ({
-      appearance: {}, setAppearance: noop, defaultAppearance: () => ({}), readAppearance: () => ({}),
-      localAppearance: v => v || {}, legacySharedAppearance: () => ({}),
-      systemAppearanceTheme: () => "dark", currentFileReadingFontSize: () => 13,
-      currentAutomaticThemeLightLux: () => 10, ambientLightStatus: { supported: false, lux: null },
-      setAmbientLightStatus: noop, syncAppearanceThemeControls: null, setSyncAppearanceThemeControls: noop,
-      remoteBackground: { dataUrl: "", name: "" }, setRemoteBackground: noop,
-      hasKnownCustomRemoteBackground: () => false, rememberCustomRemoteBackgroundPresence: noop,
-      clearThemeDiagnosticTimers: noop, observeThemeLight: noop,
-    }),
-    "features/conversation/pending-state.js": () => ({
-      validSkillSelection: () => true, validQueuedImageSources: () => true,
-      pending: null, setPending: noop, pendingSendRequest: null, setPendingSendRequest: noop,
-      reportMutationError: noop, acceptedSendItem: () => null,
-      confirmPendingSend: asyncNoop, sendNotDelivered: asyncNoop,
-    }),
-    "features/session/thread-display.js": () => ({
-      syncRelatedModelDisplay: noop, rememberThreadDisplay: noop,
-      rememberBackgroundThreadDisplay: noop, prefetchReadViews: asyncNoop, restoreReadViews: asyncNoop,
-    }),
-    "features/shell-state.js": () => ({
-      announceAppReady: noop, messagesResizeObserver: null, setMessagesResizeObserver: noop,
-      messagesWidthAnchor: null, setMessagesWidthAnchor: noop,
-      composerScroll: null, setComposerScroll: noop, taskPlanScroll: null, setTaskPlanScroll: noop,
-      desktopSidebarOpen: true, sidebarLayoutCleanup: null, closeMobileSidebar: noop,
-      setDesktopSidebarOpen: noop, setSidebarLayoutCleanup: noop, setCloseMobileSidebar: noop,
-      sessionTools: null, setSessionTools: noop, sessionMenu: null, syncRelatedSidebarLayout: null,
-      setSyncRelatedSidebarLayout: noop, setSessionMenu: noop, workspaceOpenIn: null, setWorkspaceOpenIn: noop,
-    }),
-    "features/composer/send-state.js": () => ({
-      threadOwnershipRetry: null, setThreadOwnershipRetry: noop,
-      sending: null, setSending: noop, sendSyncSatisfied: () => false,
-      composerDiagnosticState: "", setComposerDiagnosticState: noop,
-      claudeGiveUpDelayMs: 180000, pendingFeedbackTimer: null, setPendingFeedbackTimer: noop,
-      pendingFeedbackReady: r => Boolean(r && r.state === "unknown" || r?.receiptState === "unknown"),
-      clearPendingFeedbackTimer: noop, queuedEditHasOriginalImages: () => false,
-      prepareClaudeProjectCreation: asyncNoop,
-    }),
-    "core/overlay-coordinator.js": () => ({
-      WORKSPACE_READER_SELECTOR: ".workspace-reader",
-      eventPathNodes: () => [], pathContainsNode: () => false, pathMatchesSelector: () => false,
-      resolveOverlayOwnerPaneId: () => null, resolvePaneFromEvent: () => null,
-      registerOverlay: noop, unregisterOverlay: noop,
-      dismissOverlaysOutside: noop, dismissUnfocusedOverlays: noop,
-      closeOverlaysForOwner: noop, handleOverlayEscape: () => false,
-      getOpenOverlaySnapshot: () => [],
-    }),
-    "features/approval-deck.js": () => ({
-      closeApprovalDeckOverlays: noop, closeAllApprovalDeckOverlays: noop,
-      restoreAllComposerFocusApprovalDecks: noop,
-      cancelQuestionAutoAdvance: noop, cancelAllQuestionAutoAdvance: noop,
-      getApprovalPanelMode: () => "expanded", hasActiveApprovalRequests: () => false,
-      expandComposerForApprovalEditing: noop, setApprovalPanelMode: noop,
-      collectExistingApprovalCards: () => new Map(), resetApprovalPanelState: noop,
-      applyCompactApprovalDeck: (root, cards) => { root?.replaceChildren?.(...cards); },
-    }),
-    "features/approval-state.js": () => ({
-      setApprovalSignature: noop, disconnectApprovalResizeObserver: noop,
-      blockingRequestStates: new Map(), approvalReplies: new Map(), approvalDrafts: new Map(),
-      questionDrafts: new Map(), questionReplyReceipts: new Map(), questionReceiptChecks: new Map(),
-      restoreQuestionReceipts: noop, blockingRequestState: () => ({ epoch: 0, sourceVersion: 0, generation: 0 }),
-      requestsSnapshotIsVersioned: () => false, replaceBlockingRequests: noop,
-      approvalReplyKey: (id, r) => `${id}:${r?.id || ""}`, blockingApprovalIdentity: () => "",
-      blockingApprovalDraftKey: () => "", blockingApprovalDraft: () => null,
-      replaceAsyncQuestions: noop, setQuestionReceipt: noop,
-      renderCommandApproval: noop, observeApprovalCommands: noop,
-      mcpToolApprovalPresentation: () => ({}), renderMcpToolApproval: noop,
-      updateBlockingApprovalControls: noop,
-    }),
-    "features/conversation/compaction.js": () => ({
-      compactionVersion: 0, compactions: new Map(),
-      restoreCompactions: noop, normalizeCompaction: v => v,
-      currentCompaction: () => ({ state: "idle" }), compactionLocked: () => false,
-      compactionInProgress: () => false, compactionQueueSendReason: () => "",
-      persistCompactions: noop, reconcileCompaction: noop, renderCompactionBanner: noop,
-      checkPendingCompactionReceipt: noop, resolveCompactionReceipt: asyncNoop,
-      compactionModelChoice: () => null, compactContextForThread: asyncNoop,
-      receiveCompactionLifecycle: noop, manuallyUnlockCompaction: asyncNoop,
-    }),
-    "features/sidebar/deletion-state.js": () => ({
-      threadDeletions: new Map(), threadDeletionChecks: new Set(), threadDeletionPollTimers: new Map(),
-      threadDeletionStorageKey: "elves-thread-deletions", restoreThreadDeletions: noop,
-      threadDeletionKey: id => id, threadDeleted: () => false, threadDeletionLocked: () => false,
-      setThreadDeletion: noop, filterDeletedSidebar: v => v,
-      clearThreadDeletionPoll: noop, clearAllThreadDeletionPolls: noop,
-    }),
-    "features/sidebar/list-state.js": () => ({
-      collapsed: new Set(), search: "", setSearch: noop, sidebarVersion: 0, setSidebarVersion: noop,
-      projectVisibleThreadCounts: new Map(), collapsedSidebarSections: new Set(),
-      recentLimit: 40, setRecentLimit: noop,
-      sidebarReadRefreshSuppressions: new Set(), sidebarDeferredReadRefreshIds: new Set(),
-      sidebarClearableRetryState: { timer: null, attempts: 0 }, cancelSidebarClearableRetry: noop,
-      sidebarPriorityRefreshSuppressions: new Map(), sidebarFilterDeviceId: null, setSidebarFilterDeviceId: noop,
-      sidebarRequest: null, setSidebarRequest: noop, mergeIncompleteSidebar: (_p, c) => c,
-      applySidebarThreadOwnership: noop, BILLING_EXCLUSION_PHRASES: [], RATE_LIMIT_SIGNAL_PHRASES: [],
-      normalizeRateLimitText: v => String(v || ""), normalizeTurnOutcome: v => v,
-      applySidebarThreadOutcome: noop, applySidebarThreadStarted: noop, applySidebarThreadStatus: noop,
-      applySidebarThreadReadState: noop, applySidebarThreadTitle: () => false,
-      applySidebarThreadBackgroundTasks: noop, sidebarSideActiveQueues: new Map(),
-      sidebarActiveQueueFromSnapshot: () => null, applySidebarThreadQueue: noop,
-      clientUnreadBadgeTimer: null, clientUnreadBadgeRequest: null,
-      setClientUnreadBadgeTimer: noop, setClientUnreadBadgeRequest: noop,
-      sidebarThreadActive: () => false, clientUnreadThreadCount: () => 0,
-      sidebarTimestamp: () => 0, sidebarUpdatedAt: () => 0, sidebarRecentDateGroups: () => [],
-      markSidebarThreadReadLocally: noop, sidebarAttentionState: () => "idle",
-      sidebarScheduledLabel: () => "", sidebarWaitingLabel: () => "",
-    }),
-    "features/conversation/receipt-context.js": () => ({
-      receiptSurfaceForLocation: () => "web", receiptSurface: "web",
-      receiptStorageKey: "elves-pending", goalReceiptStorageKey: "elves-goal-composer-recoveries",
-      clearStoredReceipts: noop, receiptBelongsHere: () => true,
-      receiptOwnerKey: () => "main", receiptInView: () => true,
-      captureReceiptOwner: () => ({}), receiptNotice: noop,
-      receiptActivityForPayload: () => null, receiptActivityForThread: () => null,
-      syncReceiptActivity: noop, syncReceiptNotices: noop,
-      beginReceiptActivity: noop, clearReceiptActivity: noop,
-    }),
-    "features/conversation/live-store.js": () => ({
-      currentLiveThreadLimit: () => 4, isFingerprintItemCompleted: () => false,
-      cloneTurnShallow: t => t, cloneTurnsMap: m => new Map(m),
-      isLiveStoreActive: () => false, touchLiveThreadStore: noop, pruneLiveThreadStores: noop,
-      getLiveThreadStore: () => null, putLiveThreadStore: noop, takeLiveThreadView: () => null,
-      markLiveThreadStale: noop, removeLiveThreadStore: noop, clearLiveThreadStores: noop,
-      liveThreadStoreCount: () => 0, liveThreadMatchesFingerprint: () => false,
-      preserveUnchangedHistoryItems: (_p, items) => items,
-    }),
-    "features/conversation/session-model.js": () => ({
-      getSessionSubscriberErrors: () => [], clearSessionSubscriberErrors: noop,
-      createSessionLifecycleState: () => ({ availability: "active" }),
-      isEphemeralSideSession: () => false, resolveAvailabilityFromThread: () => "active",
-      isSessionMissing: () => false, isSessionMissingChecking: () => false,
-      isSessionExpired: () => false, isSessionClosed: () => false,
-      isSessionHardEnded: () => false, isSessionEnded: () => false,
-      canSessionAcceptEvents: () => true, canSessionReadHistory: () => true,
-      isSessionReadOnlyByLifecycle: () => false, resolveSessionBodyPlaceholder: () => "",
-      resolveSessionComposerMode: () => "normal", applySideIdleReleasedToThread: t => t,
-      reduceSessionLifecycle: c => c, acquireSessionLease: noop, releaseSessionLease: noop,
-      getSessionLeaseCount: () => 0, getSessionLeaseOwners: () => [],
-      isMissingThreadErrorForSession: () => false, mergeThreadMetaEvent: t => t,
-      isVersionedQueueSnapshot: () => false, evaluateQueueSnapshot: () => ({ accept: true }),
-      hasRicherQueueAttachments: () => false, hasRicherQueueEditAttachments: () => false,
-      isQueueMessageUnconfirmed: () => false, sameVisibleQueueMessages: () => true,
-      sameVisibleQueueEdits: () => true, reconcileThreadReadSnapshot: l => l,
-      stripLiveThreadFields: t => t, subscribeSessionStore: () => noop,
-      publishSessionStoreUpdate: noop,
-    }),
-    "ui/mobile-screen.js": () => ({
-      PANEL_EXIT_RATIO: 0.35, PANEL_EXIT_MIN_DURATION_MS: 120,
-      MOBILE_SCREEN_ENTER_DURATION_MS: 200, MOBILE_SCREEN_EXIT_DURATION_MS: 180,
-      MOBILE_SCREEN_DURATION_MS: 200, MOBILE_SCREEN_FALLBACK_MS: 320, MOBILE_SCREEN_ENTER_FALLBACK_MS: 320,
-      MOBILE_SCREEN_VISIBLE_CLASS: "mobile-screen-visible", MOBILE_SCREEN_ROUTE_KEYS: [],
-      clearMobileScreenRoutes: s => ({ ...(s && typeof s === "object" ? s : {}) }),
-      stripRelatedReturnToParent: s => s,
-      acquireWorkspaceInertLock: () => noop, releaseWorkspaceInertLock: noop,
-      cancelMobileScreenExit: noop, enterMobileScreen: noop,
-      exitMobileScreen: (panel, opts = {}) => { if (opts.remove) panel?.remove?.(); opts.onFinish?.(); return { active: false }; },
-      hasTopModalOrPopup: () => false, restoreMobileScreenFocus: noop, trapMobileScreenTabFocus: () => noop,
-    }),
-    "session-files.js": () => ({
-      displayWorkspacePath: v => String(v || ""), displayWorkspaceName: v => String(v || ""),
-      workspaceBranchLabel: () => "", setWorkspaceBranch: asyncNoop,
-      createWorkspaceBranch: asyncNoop, createWorkspaceRepository: asyncNoop,
-      createWorkspaceLocation: asyncNoop, validRichFilePreview: () => false,
-      compactSpreadsheetWidths: v => v, renderRichFilePreview: () => makeEl("div"),
-      mountPreviewControlsScroll: noop, mountSessionFiles: () => ({ dispose: noop }),
-    }),
-    "features/settings/shared-state.js": () => ({
-      defaultSharedSettings: () => ({}),
-      sharedSettingsState: {},
-      subscribeSharedSettings: () => noop,
-      notifySharedSettings: noop,
-      sharedSettingsWritable: () => true,
-    }),
-    "features/composer/drafts.js": () => ({
-      drafts: new Map(), skillDrafts: new Map(), fileMentionDrafts: new Map(),
-      inlineQuoteDrafts: new Map(), attachmentDrafts: new Map(), quoteDrafts: new Map(),
-      goalDrafts: new Map(), scheduledAtDrafts: new Map(), scheduledMessageDrafts: new Map(),
-      queueAnchorDrafts: new Map(), normalizeQueueInsertBeforeIds: v => v || [],
-      sameQueueInsertBeforeIds: () => true, draftWrites: new Map(), failedInputRecoveries: new Map(),
-      recoveryGeneration: 0, recoveryScope: null, draftStorageError: "", setRecoveryGeneration: noop, setRecoveryScope: noop,
-      submittedDrafts: new Map(), NEW_DRAFT_KEY: "$new",
-      isNewDraftKey: k => k === "$new", newDraftKey: () => "$new",
-      validFileMentionSelection: () => true, validInlineQuoteSelection: () => true,
-      snapshotDraft: () => ({ text: "" }), draftKey: () => "main", storedDraft: () => null,
-      draftKeyBackend: () => "codex", storeDraft: noop, deleteDraft: noop,
-      inputDraftEmpty: () => true, threadHasUnsentDraft: () => false,
-      persistInputDraft: noop, restoreSmallInputRecoveries: noop, smallInputStorageRecord: v => v,
-      persistSmallInputRecoveries: noop, ordinaryInputRecord: v => v, rememberDraft: noop,
-      persistQueuedEditDraft: noop, persistQueuedEdits: noop, rememberQueuedMessageEdit: noop,
-      matchingDraft: () => false,
-    }),
-    "features/composer/model-identity.js": () => ({
-      modelForId: () => null, modelIdentityMatches: () => false,
-    }),
-    "features/messages/message-edit.js": () => ({
-      editingMessage: null, setEditingMessage: noop,
-      registerTranscriptPersistCanceler: noop, registerMessageEditRecovery: noop,
-      abortIdleMessageEdit: noop, noteLocalMessageEditStarted: noop,
-      noteLocalEditReverted: noop, noteLocalMessageEditFailed: noop,
-      clearCompletedLocalEditReverts: noop, settleLocalEditRevertAfterApply: noop,
-      consumeLocalEditRevertEcho: () => false, markMessageEditApplied: noop,
-      isMessageEditApplied: () => false, isLocalMessageEditInFlight: () => false,
-      prepareHistoryPageEditHandoff: noop, applyAcceptedMessageEdit: noop,
-      beginMessageEdit: noop, cancelMessageEdit: noop, applyMessageEditProgress: noop,
-      updateMessageEditor: noop, messageEditor: () => null,
-      applyAgyOnboardingFailure: noop, queuedEditSubmittingAction: () => null,
-    }),
-    "features/session/related.js": () => ({
-      relatedViewForThread: () => null, syncRelatedSessionLayout: noop,
-      finishRelatedSessionExit: noop, prepareRelatedSessionExit: () => null,
-      animateRelatedSessionExit: noop, applyRelatedThreadMetadata: noop,
-      rememberTransientHistory: noop, handleTransientHistoryPop: () => false,
-      scheduleRelatedSessionCheck: noop, isMissingThreadError: () => false,
-      sideThreadExpired: () => false, clearMissingThreadSelection: noop,
-      resetRelatedSessions: noop, loadRelatedThreads: asyncNoop, adoptRelatedMenu: noop,
-      retireNativeSideThreads: noop, openRelatedThread: asyncNoop, returnToParentSession: asyncNoop,
-      createDesktopSideThread: asyncNoop, handleSideThreadShortcut: () => false,
-      showSideCreation: noop, updateSideCreationStatus: noop, dismissSideCreation: noop,
-      requestSideCreationBack: noop, ownsRelatedOperation: () => true,
-      restoreRelatedOperations: noop, scheduleRelatedOperationCheck: noop,
-      runRelatedOperation: asyncNoop, renderRelatedOperationStatus: noop,
-    }),
-    "diagnostics.js": () => ({
-      configureAndroidDiagnostics: noop, diagnosticLocation: () => ({}),
-      exportAndroidDiagnostics: asyncNoop, newDiagnosticRequestId: () => "diag-1",
-      receiveDiagnosticRequest: noop, recordDiagnostic: noop,
-      sendAndroidDiagnostics: asyncNoop, setDiagnosticSink: noop,
-      traceDiagnosticRequest: () => ({ response: noop, finish: noop }),
-    }),
-    "channels.js": () => ({ ...base["channels.js"] }),
-    "features/approval-requests.js": () => ({
-      applyBlockingRequestsSnapshot: noop, mergeBlockingRequestsRead: noop,
-      syncAsyncQuestionsInBlockingState: noop, invalidateBlockingRequests: noop,
-      submitBlockingRequest: asyncNoop, recoverQuestionReceipts: asyncNoop,
-      submitAsyncQuestion: asyncNoop,
-    }),
-    "features/composer/composer.js": () => ({
-      syncPendingFeedbackTimer: noop, updateComposer: noop,
-      buildMainComposerGuardSnapshot: () => ({}), evaluateMainComposerGuards: () => ({}),
-      canScheduleMainComposerMessage: () => true, canSendMainComposerMessage: () => true,
-      canStartMainComposerGoal: () => true, mountComposerScroll: noop, syncComposerMetrics: noop,
-    }),
-    "features/composer/creation-state.js": () => ({
-      newChatModels: new Map(), codexCreationDefaultsState: null, setCodexCreationDefaultsState: noop,
-      creationProject: "", setCreationProject: noop, creationBackend: "codex", assignCreationBackend: noop,
-      creationInstanceId: "codex:local", setCreationInstanceId: noop,
-      creationBranchRead: null, creationBranchSnapshot: null,
-      setCreationBranchRead: noop, setCreationBranchSnapshot: noop,
-      newChatProjectOptions: () => [], syncNewChatProjectPicker: noop, resetNewChatBranch: noop,
-    }),
-    "features/composer/draft-restore.js": () => ({
-      clearPrivateInputs: noop, restorePrivateInputs: asyncNoop, recoverFailedInput: noop,
-      restoreDraft: noop, restoreQueuedMessageEdit: noop, clearSubmittedDraft: noop,
-    }),
-    "format.js": () => ({
-      formatTokenCount: v => String(v ?? "—"),
-      formatExactTokenCount: v => String(v ?? "—"),
-      formatDuration: v => String(v ?? ""),
-      formatDurationMs: v => String(v ?? ""),
-      formatQuotaResetCompact: () => "",
-      formatQuotaResetDetailed: () => "",
-      formatDateTime: () => "",
-      formatDate: () => "",
-      formatTimeOnly: () => "",
-      formatDateTimeLocalInput: () => "",
-      formatResponsiveDateTimeParts: () => ({ date: "", time: "" }),
-      formatScheduledTime: () => "",
-      formatMessageTimestamp: () => "",
-    }),
-    "features/composer/model-catalog.js": () => ({
-      modelContext: () => ({ backend: "codex", instanceId: "codex:local", projectId: "" }),
-      modelContextKey: () => "codex:local", syncBackendModels: noop,
-      readModelCatalogForInstance: () => null, claudePendingSetting: () => null,
-      rememberRemoteFastPreference: noop, reconcileRemoteFastPreference: value => value,
-      modelForId: () => null, modelIdentityMatches: () => false,
-    }),
-    "features/composer/model-choice.js": () => ({
-      currentModelId: () => "", currentModel: () => null, currentEffort: () => "", remoteFastKey: () => "",
-    }),
-    "features/composer/new-chat.js": () => ({
-      changeCreationProject: noop, changeCreationBackend: noop,
-      setCreationBackend: noop, resetComposerOptions: noop,
-    }),
-    "features/composer/scheduled-message.js": () => ({
-      scheduledMessagesSupported: () => false, evaluateMainScheduleGuard: () => ({ ok: false }),
-      getScheduledMessageDialog: () => null, openScheduledMessagePicker: noop,
-      openScheduledMessageEditor: noop, applyScheduledMessageWithdrawal: noop,
-      submitScheduledMessage: asyncNoop, cancelScheduledMessage: asyncNoop,
-      retireScheduledMessageRead: noop, reloadScheduledMessages: asyncNoop, renderScheduledMessages: noop,
-    }),
-    "features/composer/skills.js": () => ({
-      subscribeSkillCatalog: () => noop, scheduleCatalogRefresh: noop, refreshCachedCatalogs: noop,
-      loadSkillChoices: asyncNoop, loadPaneSkillChoices: asyncNoop, refreshSkillCatalog: noop,
-      syncBackendSkills: noop, syncPaneSkills: noop, ensureAntigravityCommandCatalog: asyncNoop,
-    }),
-    "features/conversation/event-sync.js": () => ({
-      pendingPassiveReadThreadId: null, pendingOpenReadVersion: null,
-      setPendingPassiveReadThreadId: noop,
-      setPendingOpenReadVersion: noop, resetNotifiedPassiveState: noop,
-      scheduleReload: noop, scheduleSidebarRefresh: noop,
-    }),
-    "features/conversation/history.js": () => ({
-      loadHistory: asyncNoop, applyHistoryPageToState: noop, retireNativeHistoryTurns: noop,
-      pruneCachedHistory: noop, mergeHistoryTurn: noop, reloadThread: asyncNoop,
-      retireMissingEphemeralTranscript: noop, historyPlaceholder: () => "",
-      scheduleHistoryLoad: noop, createMainSessionPanelCallbacks: () => ({}),
-    }),
-    "features/conversation/history-view.js": () => ({
-      scheduleMessages: noop, scheduleStreamItemUpdate: noop, scheduleStreamItemUpdateFor: noop,
-      flushStreamingTick: noop, flushStreamingTickFor: noop, flushPendingStreamItemsFor: noop,
-      syncMessagesEmptyState: noop, renderMessages: noop, restoreTranscript: noop,
-    }),
-    "features/conversation/receipt-registry.js": () => ({
-      allReceipts: () => [], receiptById: () => null, receiptForPayload: () => null,
-      reserveReceipt: () => null, syncReceiptView: noop, syncReceiptSelection: noop,
-      installReceipt: noop, removeReceipt: noop, retryReceipt: asyncNoop,
-      stopReceiptChecks: noop, clearReceiptRegistry: noop,
-    }),
-    "features/conversation/selection-state.js": () => ({
-      selectionController: null, setSelectionController: noop,
-      suppressAutomaticNewChat: false, setSuppressAutomaticNewChat: noop,
-      relatedReturnTranscript: null, setRelatedReturnTranscript: noop,
-      relatedSelectionVersion: 0, setRelatedSelectionVersion: noop,
-      selectedThreadProjectId: () => "", syncThreadHash: noop, syncNewChatHash: noop,
-      welcomeNode: () => makeEl("div"),
-    }),
-    "features/conversation/stream-pacer.js": () => ({
-      prefersReducedMotion: () => true, installStreamPacer: noop, setStreamPacerTickHandler: noop,
-      registerStreamPacerListener: noop, unregisterStreamPacerListener: noop,
-      seedStreamPacerFromTurns: noop, syncStreamText: noop, feedStreamText: noop,
-      flushStreamPacer: noop, flushMainStreamPacer: noop, clearStreamPacer: noop,
-      dropStreamPacerKey: noop, pruneStreamPacer: noop, streamPacerRenderState: () => null,
-      stepStreamPacerForTest: noop,
-    }),
-    "features/conversation/transcript.js": () => ({
-      resetMessages: noop, flushPendingTranscriptPersists: asyncNoop,
-      cancelPendingTranscriptPersist: noop, rememberTranscript: noop,
-    }),
-    "features/conversation/transcript-events.js": () => ({
-      replaceTranscriptEvents: noop, mergeTranscriptEventEntry: noop, mergeTranscriptEvents: noop,
-      compactionAfterTurn: () => null, enrichTurnTranscriptEvents: v => v,
-      refreshTranscriptEvents: noop, mergeRemoteImageProjection: (p, i) => ({ ...p, ...i }),
-      mergeItemProjection: (p, i) => ({ ...p, ...i }),
-      storedTranscriptEventTypes: new Set(), transcriptEventTypes: new Set(),
-    }),
-    "features/messages/activity-state.js": () => ({
-      renderedActivities: new Map(), registerActivityMap: noop, unregisterActivityMap: noop,
-      finalMessageIndex: () => -1, claudeTurnAwaitingStart: () => false,
-      activityPresentation: () => ({}), updateActivitySummary: noop,
-      WORK_SUMMARY_MIN_DWELL_MS: 0, WORK_SUMMARY_IDLE_GAP_MS: 0,
-      flushCommandGroupTransitions: noop, stopActivityTimer: noop, syncActivityTimer: noop,
-      workGroupSummary: () => "", revealActivityItem: noop,
-    }),
-    "features/messages/item-presentation.js": () => ({
-      transcriptModelName: m => m, renderTranscriptEventLine: () => makeEl("div"),
-      renderTranscriptEvent: () => makeEl("div"), claudeToolPresentation: () => ({}),
-      antigravityToolPresentation: () => ({}), genericToolPresentation: () => ({}),
-      reasoningPreviewText: () => "", reconcileChildren: noop,
-    }),
-    "features/messages/media.js": () => ({
-      messageImage: () => makeEl("img"), resolvePendingFileReferencesInRoot: noop,
-      setMarkdown: noop, installMarkdownRefresh: noop,
-      renderImageViewGroup: () => makeEl("div"), renderImageViewItem: () => makeEl("div"),
-    }),
-    "features/messages/media-state.js": () => ({
-      messageImageMediaReads: new WeakMap(), messageImageRefreshes: new Map(),
-      abortMessageImageRefreshes: noop,
-      messageImageReadSequence: 0, setMessageImageReadSequence: noop,
-      markdownRenderVersion: 0, setMarkdownRenderVersion: noop, openImagePreview: noop,
-      messageImageOwner: () => "", currentMessageImageOwner: () => "",
-      itemMediaReadVersion: () => 0, remoteImagesMediaVersion: () => 0,
-      assetMediaReadVersion: () => 0, scheduleMermaidBlocks: noop,
-    }),
-    "features/messages/user-content.js": () => ({
-      readMarkRequests: new Map(), textContent: () => "", userDisplayContent: () => "",
-      messageEditText: () => "", messageCopyText: () => "", userMessageHasSkills: () => false,
-      userMessageSkillOptions: () => [], loadMessageSkillChoices: async () => [],
-      markVisibleThreadRead: asyncNoop,
-    }),
-    "features/queue/queue.js": () => ({
-      queueDisplayMessages: () => [], applyQueueReorderResult: noop, finishQueueDrag: noop,
-      reconcileQueuedEditRecovery: noop, applyQueueSnapshot: noop, applyQueueRead: noop,
-      reloadQueue: asyncNoop, applyQueuedSendResult: noop, isQueuedSendResult: () => false,
-      confirmQueuedSteerDisplay: noop, renderQueueArea: noop,
-    }),
-    "features/queue/queued-edit.js": () => ({
-      buildDraftFromQueuedPayload: () => ({ text: "" }), mergeOrdinaryDrafts: (a, b) => b || a,
-      applyWithdrawnQueuedMessageDraft: noop, restoreUnfinishedQueuedMessageEdit: noop,
-      beginQueuedMessageEdit: asyncNoop, finishQueuedMessageEdit: asyncNoop,
-      completeQueuedEditAction: noop, submitQueuedMessageEdit: asyncNoop,
-      undoQueuedMessageEdit: asyncNoop, maybeEditLastQueuedMessageFromKeydown: () => false,
-    }),
-    "features/queue/sent-display.js": () => ({
-      sentMessageDisplays: new Map(), retiredSendPayloads: new Set(),
-      rememberSendDisplay: noop, clearSentMessageDisplays: noop, settleSentMessageDisplays: noop,
-      sentMessageDisplayFor: () => null, confirmSendDisplay: noop,
-      confirmedSendDisplayFor: () => null, reconcileSentMessageDisplays: () => false,
-      reconcileConfirmedInputOrder: v => v, withSentMessageDisplays: v => v, finishSendDisplay: noop,
-    }),
-    "features/quotes/render.js": () => ({
-      closeQuotePreviewPopover: noop, locateQuoteTarget: noop, openQuotePreviewPopover: noop,
-      renderComposerQuotesBar: noop, renderMessageQuotesBar: noop,
-    }),
-    "features/quotes/toolbar.js": () => ({
-      hideMobileScreenDock: noop, syncMobileQuoteDock: noop, notifyQuoteAdded: noop,
-      applyCandidateQuote: noop, resolveContextMenuQuoteAction: () => null,
-      dismissQuoteSelectionOverlays: noop, installQuoteSelectionController: noop,
-    }),
-    "features/session/connection.js": () => ({
-      readConnectionSession: async () => null, syncConnectionState: async () => true,
-      refreshConnectedSession: asyncNoop, setConnection: noop,
-      CONNECTION_FLUCTUATION_GRACE_MS: 6000, CONNECTION_OFFLINE_GRACE_MS: 30000,
-      clearConnectionGrace: noop, syncConnectionForActiveBackend: noop,
-      beginConnectionGrace: () => false, installChannelConfigurationObserver: noop,
-    }),
-    "features/session/login.js": () => ({
-      showLogin: noop, requireAuthentication: noop,
-      showConnectionRecovery: noop, handleInitialConnectionError: noop,
-    }),
-    "features/session/side-panel.js": () => ({
-      applyWorkspaceWindowMode: noop, installSessionWindowTitleSync: noop,
-      requestSideComposerFocus: noop, syncRequestedSideInput: noop,
-      installSidePanelMessageListener: noop, syncSideThreadPresence: noop,
-      syncPaneSidePresence: noop, releasePaneSidePresence: noop,
-    }),
-    "features/sidebar/list.js": () => ({
-      threadMenuOptions: () => [], projectMenuOptions: () => [], syncClientUnreadBadge: noop,
-      stopClientUnreadBadgePolling: noop, startClientUnreadBadgePolling: noop,
-      loadSidebar: asyncNoop, installSidebarPrioritySortSync: noop,
-      isRecentPriorityPendingState: () => false, reconcileRecentPriorityStatusState: noop,
-      recentPriorityMenuOptions: () => [], renderSidebar: noop, flushDeferredSidebarRender: noop,
-    }),
-    "core/stores.js": () => ({
-      recoveryStore: { observe: async () => null, put: asyncNoop, remove: asyncNoop },
-      transcriptCache: { get: () => null, put: noop, remove: noop },
-      readCache: { activate: asyncNoop, get: async () => null, put: asyncNoop, remove: asyncNoop },
-    }),
-    "features/notifications.js": () => ({
-      pendingNotificationOpen: null, setPendingNotificationOpen: noop,
-      drainPendingNotificationOpen: noop, installNotificationOpenListener: noop,
-    }),
-    "features/composer/scheduled-state.js": () => ({
-      setSelectedScheduledAt: noop, scheduledTimeLabel: () => "",
-    }),
-    "features/session/connection-state.js": () => ({
-      initialAuthenticationRequired: false, restoreAuthenticationRequirement: noop,
-      setAuthenticationRequired: noop, remoteLoginClientId: "client-1",
-      loginPageCleanup: null, setLoginPageCleanup: noop, connectionErrorMessage: "",
-      sessionRequest: null, setSessionRequest: noop, connectionPollVersion: 0, setConnectionPollVersion: noop,
-      sessionRecoveryReads: new WeakMap(), connectionCycleVersion: 0, setConnectionCycleVersion: noop,
-      connectionRtt: null, setConnectionRtt: noop, connectionLatencyVersion: 0, setConnectionLatencyVersion: noop,
-      connectionLatencyFloor: 0, setConnectionLatencyFloor: noop,
-      connectionRouteSignature: "", setConnectionRouteSignature: noop,
-      connectionLatencyRefresh: null, setConnectionLatencyRefresh: noop,
-      channelRtts: new Map(), connectionRttDescription: () => "", cancelConnectionProbe: noop,
-      currentChannelMeasurements: () => [], markMessageChannelUnavailable: noop,
-      renderConnectionIndicator: noop, stream: null, setStream: noop,
-      connectionReconnecting: false, setConnectionReconnecting: noop,
-      connectionOfflineGraceTimer: null, setConnectionOfflineGraceTimer: noop,
-      connectionGraceDeadline: 0, setConnectionGraceDeadline: noop,
-      connectionGraceExpireHandler: null, setConnectionGraceExpireHandler: noop,
-      connectionFastProbeTimer: null, setConnectionFastProbeTimer: noop,
-      connectionFastProbeStep: 0, setConnectionFastProbeStep: noop,
-      connectionOfflinePending: false, setConnectionOfflinePending: noop,
-      foregroundReadsRetired: false, setForegroundReadsRetired: noop,
-      connectionWasReconnectingBeforeHide: false, setConnectionWasReconnectingBeforeHide: noop,
-      networkAuthority: null, setPendingNetworkProbeCancel: noop, cancelPendingNetworkProbeTimer: noop,
-      isNativeAuthorityProtected: () => false, syncNativeHoldOverride: noop,
-      isNetworkOnline: () => true, setNetworkAuthority: noop, clearNetworkAuthority: noop,
-      noteHttpNetworkReachable: noop, sidebarTimer: null, setSidebarTimer: noop,
-      refreshTimer: null, setRefreshTimer: noop, streamRetry: null, setStreamRetry: noop,
-      streamBackoff: 1000, setStreamBackoff: noop,
-      connectionPollPending: false, setConnectionPollPending: noop,
-      connectionRecoveryRequest: null, setConnectionRecoveryRequest: noop,
-      recoveryErrorSilenceDepth: 0, connecting: false, setConnecting: noop,
-      setRefreshRequest: noop, foregroundReadGeneration: 0, setForegroundReadGeneration: noop,
-      withRecoveryErrorSilence: fn => fn(), refreshAll: asyncNoop, recordRuntimeDiagnostic: noop,
-    }),
-    "features/session/related-state.js": () => ({
-      relatedSessionView: null, setRelatedSessionView: noop,
-      relatedBackPending: false, setRelatedBackPending: noop,
-      relatedExitTransition: null, setRelatedExitTransition: noop,
-      sideCreationView: null, setSideCreationView: noop,
-      relatedMenuTimer: null, relatedOperationTimer: null, relatedSessionCheckTimer: null,
-      setRelatedOperationTimer: noop, setRelatedSessionCheckTimer: noop, setRelatedMenuTimer: noop,
-      transientHistoryView: null, restoringTransientHistory: null,
-      setTransientHistoryView: noop, setRestoringTransientHistory: noop,
-      relatedThreadViews: new Map(), relatedThreadOperations: new Map(),
-      threadSubagentCapabilities: new Map(), threadSideCapabilities: new Map(),
-      syncRelatedMenuCapabilities: noop,
-      relatedHistoryKey: "elvesRelatedSession", relatedOperationStorageKey: "elves-related-operations",
-      sideCreationHistoryKey: "elvesSideCreation", conversationHistoryKey: "elvesConversationPosition",
-      relatedNavigationOwner: "test-owner",
-      syncSideThreadUnread: noop, sessionMenuIsOpen: () => false,
-      conversationHistoryPosition: s => s?.elvesConversationPosition ?? 0,
-      stopRelatedSessionTimers: noop, persistRelatedOperations: noop,
-      relatedOperationKey: r => r?.id || "",
-      rememberRelatedView: (id, kind, parent, title, extra) => ({ threadId: id, kind, parentThreadId: parent, title, ...extra }),
-      clearRelatedThreadViews: noop,
-    }),
-    "features/session/thread-cache.js": () => ({
-      threadDisplays: new Map(), readScope: null, readGeneration: 0, readingPositionTimer: null,
-      setReadScope: noop, setReadGeneration: noop,
-      threadEphemeralState: () => false, discardPersistentThreadDisplay: noop,
-      persistentThreadDisplayAllowed: () => true, cacheDisplayData: noop,
-      threadDisplayKey: id => id, currentThreadDisplay: () => null,
-      workspaceViewCache: { get: () => null, set: noop, delete: noop, clear: noop },
-      relatedMenuCache: { get: () => null, set: noop, delete: noop, clear: noop },
-      validModelCatalogSnapshot: () => false, normalizeCachedModelCatalog: v => v,
-      modelCatalogCacheKey: k => k, hasPersistentModelCatalogReader: () => false,
-      captureModelCatalogRestoreState: () => ({}), restoreCachedModelCatalogEntry: noop,
-      applyCachedModelCatalog: noop, peekCachedModelCatalog: () => null,
-      rememberCachedModelCatalog: noop, removeCachedModelCatalog: noop,
-      clearCachedModelCatalogs: noop, markCachedModelCatalogStale: noop,
-      invalidateModelCatalog: noop, readCachedModelCatalog: async () => null,
-      warmCachedModelCatalogs: noop, readCachedInstanceModels: () => null,
-      optionalCachedRead: v => v, readingPosition: () => null,
-      rememberReadingPosition: noop, scheduleReadingPosition: noop,
-      cachedReadingPosition: () => null, sidebarSnapshot: v => v, clearReadViews: noop,
-    }),
-    "features/composer/prompt-editor.js": () => ({
-      effortLabels: {}, skillIdentity: s => s?.name || "", sameSkills: (l, r) => JSON.stringify(l) === JSON.stringify(r),
-      skillNodeKey: s => s?.name || "", skillVisibleName: s => s?.name || "",
-      promptDomText: p => p?.value || "", promptPlainText: p => p?.value || "",
-      syncPromptTrailingBreak: noop, promptBoundaryOffset: () => 0,
-      resolvePromptSelectionRange: () => null, promptSelection: () => ({ start: 0, end: 0 }),
-      promptTokensBeforeBoundary: () => [], setPromptSelection: noop,
-      focusPromptEnd: noop, requestPromptEndFocus: noop, syncRequestedPromptEndFocus: noop,
-      skillToken: s => makeEl("span", "skill-token", s?.name || ""),
-      promptTokenPlacements: () => [], promptSkillPlacements: () => [], promptFileMentionPlacements: () => [],
-      promptSlashSegmentStart: () => -1, promptSlashSnapshot: () => null,
-      writePromptContent: (el, value) => { if (el) el._text = String(value ?? ""); }, ensureScheduledPromptSpacing: noop,
-      syncSelectedSkillsFromPrompt: noop, replacePromptRange: noop,
-      composerPrompt: text => String(text ?? ""),
-      serializeComposerPromptParts: text => ({ prompt: text, skills: [], fileMentions: [], inlineQuotes: [], inlineQuotesWithRanges: [] }),
-      invalidateEditorHeightCache: noop, resizeEditorInput: noop, resizeComposerInput: noop,
-      serializePromptSelectionForClipboard: () => "", focusPromptEditor: noop, blurPromptForApproval: noop,
-      clampInlinePos: v => v, createFileMentionChipElement: () => makeEl("span"),
-      createInlineQuoteChipElement: () => makeEl("span"), destroyProseMirrorPrompt: noop,
-      getPromptPmView: () => null, insertPmFileMentionAtCaret: noop, insertPmFileMentionAtRange: noop,
-      insertPmGoalAtSlash: noop, insertPmInlineQuoteAtCaret: noop, insertPmInlineQuoteAtRange: noop,
-      insertPmSkillAtSlash: noop, mountProseMirrorPrompt: () => ({ destroy: noop }),
-      pastePmCodexSkills: noop, pastePmInlineMentions: noop,
-      pmFileMentionNodeKey: () => "", pmInlineQuoteNodeKey: () => "",
-      removePmInlineQuoteById: noop, resolvePmDocRange: () => null, syncPmSkillMentions: noop,
-    }),
-    "features/quotes/model.js": () => ({
-      MAX_QUOTES: 5, MAX_INLINE_QUOTES: 10, MAX_INLINE_QUOTE_CHARS: 60,
-      MAX_SINGLE_QUOTE_CHARS: 4000, MAX_TOTAL_QUOTE_CHARS: 12000, MAX_QUOTE_PREVIEW_CHARS: 120,
-      isGoalSlashPrompt: () => false, isLeadingSlashSkillPrompt: () => false,
-      normalizeQuoteNewlines: v => String(v || ""), cleanQuoteBody: v => String(v || ""),
-      sanitizeSingleLine: v => String(v || ""), normalizeWorkspaceRelativePath: v => String(v || ""),
-      normalizeMentionPathForCompare: v => String(v || ""), isMentionOwnedByWorkspaceQuotes: () => false,
-      quoteBaseName: v => String(v || ""), quoteIconName: () => "quote",
-      quoteRoleLabel: () => "", quoteShortLabel: () => "", quotePreviewText: () => "",
-      normalizeQuoteInput: v => v, isInlineQuoteCandidate: () => false,
-      formatInlineQuoteToken: () => "", normalizeInlineQuoteEntry: v => v,
-      serializeInlineQuoteDraftEntry: v => v, sameInlineQuotesList: () => true,
-      splitQuotesByPlacement: () => ({ inline: [], cards: [] }),
-      reconcileInlineQuotesForPlainEdit: () => [], sameQuoteSignature: () => true,
-      totalQuoteChars: () => 0, addQuoteToList: l => l, sameQuotesList: () => true,
-      serializeQuotesPayload: () => [], formatQuoteBlockMarkdown: () => "",
-      formatQuotesForCopy: () => "", extractEditableQuotesFromItem: () => [],
-    }),
+    "features/queue/state.js": () =>
+      stub("queueState", {
+        queuedEditActions: new Set(["beginQueuedEdit", "editQueued", "cancelQueuedEdit", "dismissQueuedEdit"]),
+        sameQueueOrder: (l, r) => l.length === r.length && l.every((id, i) => id === r[i]),
+        queueMessageIdentity: m => m?.id || "",
+      }),
+    "features/composer/skill-catalog.js": () =>
+      stub("skillCatalog", {
+        catalogCacheMs: 600000,
+        catalogRefreshAheadMs: 60000,
+        catalogRetryMs: 10000,
+        catalogFallbackMs: 7 * 24 * 60 * 60 * 1000,
+        skillScopeAliases: new Map(),
+        skillCatalogRequests: new Map(),
+        skillCatalogHydrating: new Map(),
+        skillCatalogPendingPromotions: new Set(),
+        skillCatalogRetryAt: new Map(),
+        skillCatalogFailures: new Map(),
+        globalSkillsLoadedAt: 0,
+        skillCatalogRevision: 0,
+        globalSkillEpoch: "",
+        globalSkillsInvalidated: false,
+        setSkillCatalogRevision: noop,
+        appliedSkillCatalog: null,
+        appliedGlobalSkills: null,
+        catalogRefreshTimer: null,
+        setCatalogRefreshTimer: noop,
+        skillIndex: 0,
+        setSkillIndex: noop,
+        skillLoading: null,
+        compactCommandMatches: () => false,
+        promptOptimizationCommandMatches: () => false,
+        compactCommandIcon: makeIcon,
+        promptOptimizationCommandIcon: makeIcon,
+        goalComposerIcon: makeIcon,
+        moveSlashIndex: () => 0,
+        catalogFresh: () => false,
+        validCachedSkill: () => true,
+        parseSkillScope: () => ({}),
+        skillCwdKey: v => String(v || ""),
+        skillScopeKey: v => String(v || ""),
+        skillCatalogFresh: () => false,
+        skillCatalogUsable: () => false,
+        skillCatalogNeedsRefresh: () => false,
+        projectSkillCatalogRecord: r => r,
+        skillCatalogPending: () => false,
+      }),
+    "features/session/capabilities.js": () =>
+      stub("capabilities", {
+        claudeThreadId: id => String(id || "").startsWith("claude-"),
+        antigravityThreadId: id => String(id || "").startsWith("agy-") || String(id || "").startsWith("antigravity-"),
+        privateInputScope: v => JSON.stringify([v?.device?.id || "device", v?.device?.createdAtMs || 0]),
+        validRelatedThreadId: v => typeof v === "string" && v.length > 0,
+        normalizeRelatedView: v => v || null,
+        subagentsEnabled: () => true,
+        threadForkAllowed: () => true,
+        threadForkHistoryAllowed: () => true,
+      }),
+    "features/composer/options-state.js": () =>
+      stub("optionsState", {
+        instancePermissionReads: new Map(),
+        setModelChoiceVersion: noop,
+        ensureModelCatalogEntry: () => ({
+          models: [],
+          defaults: {},
+          loadedAt: 0,
+          retryAt: 0,
+          promise: null,
+          needsRevalidate: false,
+          loadError: "",
+        }),
+        syncMainModelCatalogMirror: noop,
+        clearModelCatalogEntries: noop,
+        removeModelCatalogEntry: noop,
+        resetMainModelCatalogMirror: noop,
+        markModelCatalogEntriesStale: noop,
+        modelCatalogCacheVersion: 8,
+        minDisplayableModelCatalogVersion: 7,
+        modelSettingsVersionByKey: new Map(),
+        bumpModelSettingsVersion: () => 1,
+        modelsScope: "codex",
+      }),
+    "core/state.js": () =>
+      stub("coreState", {
+        app: null,
+        getTransportConnected: () => true,
+        setBusy: noop,
+        setStopping: noop,
+        coreStateStore: { getState: () => ({}), subscribe: () => noop },
+        syncCoreStateStore: noop,
+        updateConnectionState: noop,
+        getCoreState: () => ({}),
+        getCoreStateRevision: () => 0,
+        subscribeCoreState: () => noop,
+        subscribeCoreStateSelector: () => noop,
+        batchCoreState: fn => fn(),
+        resetCoreStateStore: noop,
+      }),
+    "features/goal/state.js": () =>
+      stub("goalState", {
+        goalStatusView: () => ({ label: "", className: "" }),
+        editableGoalStatuses: ["active", "paused", "blocked", "budgetLimited", "usageLimited"],
+        goalComposerPlaceholder: "",
+        unfinishedGoal: () => false,
+        goalRecordThreadId: r => r?.payload?.threadId || null,
+      }),
+    "features/conversation/history-state.js": () =>
+      stub("historyState", {
+        transcriptEventTypes: new Set(["modelChanged", "modelRerouted", "contextCompaction", "goalCompleted"]),
+        historyLoadButton: () => makeEl("button"),
+        renderTurnPlanTitle: () => "",
+        renderTurnPlan: () => makeEl("div"),
+        isKnownUnloadedHistoryTurn: () => false,
+        currentClaudeHistoryOrder: () => [],
+        completedItem: () => false,
+      }),
+    "features/session/instances.js": () =>
+      stub("instances", { enabledInstanceIds: () => ["codex:local"], migrateSessionInstances: p => p }),
+    "features/composer/metrics.js": () =>
+      stub("metrics", {
+        composerMetricsNumber: () => null,
+        composerMetricNumber: () => null,
+        tokenCount: v => String(v ?? ""),
+      }),
+    "features/composer/file-mentions.js": () =>
+      stub("fileMentions", {
+        MAX_FILE_MENTIONS: 32,
+        normalizeFileMentionPath: v => String(v || ""),
+        parseFileMentionPath: v => ({ path: String(v || ""), isDir: false }),
+        normalizeAbsoluteFileMentionPath: v => String(v || ""),
+        fileMentionDisplayKey: p => String(p || ""),
+        formatFileMentionToken: p => `@${p}`,
+      }),
+    "features/appearance/theme.js": () =>
+      stub("theme", {
+        appearance: {},
+        defaultAppearance: () => ({}),
+        readAppearance: () => ({}),
+        localAppearance: v => v || {},
+        systemAppearanceTheme: () => "dark",
+        currentFileReadingFontSize: () => 13,
+        currentAutomaticThemeLightLux: () => 10,
+        ambientLightStatus: { supported: false, lux: null },
+        syncAppearanceThemeControls: null,
+        setSyncAppearanceThemeControls: noop,
+        hasKnownCustomRemoteBackground: () => false,
+        clearThemeDiagnosticTimers: noop,
+      }),
+    "features/conversation/pending-state.js": () =>
+      stub("pendingState", {
+        validSkillSelection: () => true,
+        validQueuedImageSources: () => true,
+        sendNotDelivered: asyncNoop,
+      }),
+    "features/session/thread-display.js": () => stub("threadDisplay"),
+    "features/shell-state.js": () => stub("shellState"),
+    "features/composer/send-state.js": () =>
+      stub("sendState", {
+        pendingFeedbackTimer: null,
+        pendingFeedbackReady: r => Boolean((r && r.state === "unknown") || r?.receiptState === "unknown"),
+        prepareClaudeProjectCreation: asyncNoop,
+      }),
+    "core/overlay-coordinator.js": () =>
+      stub("overlayCoordinator", { resolveOverlayOwnerPaneId: () => null, registerOverlay: noop }),
+    "features/approval-deck.js": () =>
+      stub("approvalDeck", {
+        getApprovalPanelMode: () => "expanded",
+        applyCompactApprovalDeck: (root, cards) => {
+          root?.replaceChildren?.(...cards);
+        },
+      }),
+    "features/approval-state.js": () =>
+      stub("approvalState", {
+        blockingRequestState: () => ({ epoch: 0, sourceVersion: 0, generation: 0 }),
+        approvalReplyKey: (id, r) => `${id}:${r?.id || ""}`,
+        blockingApprovalDraft: () => null,
+        mcpToolApprovalPresentation: () => ({}),
+      }),
+    "features/conversation/compaction.js": () => stub("compaction", { currentCompaction: () => ({ state: "idle" }) }),
+    "features/sidebar/deletion-state.js": () => stub("deletionState", { filterDeletedSidebar: v => v }),
+    "features/sidebar/list-state.js": () =>
+      stub("listState", {
+        setSearch: noop,
+        sidebarVersion: 0,
+        recentLimit: 40,
+        sidebarClearableRetryState: { timer: null, attempts: 0 },
+        BILLING_EXCLUSION_PHRASES: [],
+        RATE_LIMIT_SIGNAL_PHRASES: [],
+        normalizeRateLimitText: v => String(v || ""),
+        normalizeTurnOutcome: v => v,
+        applySidebarThreadOutcome: noop,
+        applySidebarThreadStarted: noop,
+        applySidebarThreadStatus: noop,
+        applySidebarThreadReadState: noop,
+        applySidebarThreadBackgroundTasks: noop,
+        sidebarActiveQueueFromSnapshot: () => null,
+        applySidebarThreadQueue: noop,
+        sidebarThreadActive: () => false,
+        sidebarRecentDateGroups: () => [],
+        sidebarScheduledLabel: () => "",
+        sidebarWaitingLabel: () => "",
+      }),
+    "features/conversation/receipt-context.js": () =>
+      stub("receiptContext", {
+        receiptSurfaceForLocation: () => "web",
+        receiptSurface: "web",
+        goalReceiptStorageKey: "elves-goal-composer-recoveries",
+        receiptOwnerKey: () => "main",
+        receiptInView: () => true,
+        captureReceiptOwner: () => ({}),
+        beginReceiptActivity: noop,
+      }),
+    "features/conversation/live-store.js": () => stub("liveStore"),
+    "features/conversation/session-model.js": () =>
+      stub("sessionModel", {
+        getSessionSubscriberErrors: () => [],
+        clearSessionSubscriberErrors: noop,
+        createSessionLifecycleState: () => ({ availability: "active" }),
+        isEphemeralSideSession: () => false,
+        resolveAvailabilityFromThread: () => "active",
+        isSessionMissingChecking: () => false,
+        isSessionExpired: () => false,
+        isSessionClosed: () => false,
+        isSessionHardEnded: () => false,
+        isSessionEnded: () => false,
+        canSessionAcceptEvents: () => true,
+        canSessionReadHistory: () => true,
+        isSessionReadOnlyByLifecycle: () => false,
+        resolveSessionBodyPlaceholder: () => "",
+        resolveSessionComposerMode: () => "normal",
+        applySideIdleReleasedToThread: t => t,
+        reduceSessionLifecycle: c => c,
+        acquireSessionLease: noop,
+        releaseSessionLease: noop,
+        getSessionLeaseCount: () => 0,
+        getSessionLeaseOwners: () => [],
+        isMissingThreadErrorForSession: () => false,
+        mergeThreadMetaEvent: t => t,
+        evaluateQueueSnapshot: () => ({ accept: true }),
+        hasRicherQueueAttachments: () => false,
+        hasRicherQueueEditAttachments: () => false,
+        isQueueMessageUnconfirmed: () => false,
+        sameVisibleQueueMessages: () => true,
+        sameVisibleQueueEdits: () => true,
+        reconcileThreadReadSnapshot: l => l,
+        stripLiveThreadFields: t => t,
+        subscribeSessionStore: () => noop,
+        publishSessionStoreUpdate: noop,
+      }),
+    "ui/mobile-screen.js": () =>
+      stub("mobileScreen", {
+        PANEL_EXIT_RATIO: 0.35,
+        MOBILE_SCREEN_ENTER_DURATION_MS: 200,
+        MOBILE_SCREEN_EXIT_DURATION_MS: 180,
+        MOBILE_SCREEN_DURATION_MS: 200,
+        MOBILE_SCREEN_FALLBACK_MS: 320,
+        MOBILE_SCREEN_ENTER_FALLBACK_MS: 320,
+        MOBILE_SCREEN_VISIBLE_CLASS: "mobile-screen-visible",
+        MOBILE_SCREEN_ROUTE_KEYS: [],
+        clearMobileScreenRoutes: s => ({ ...(s && typeof s === "object" ? s : {}) }),
+        acquireWorkspaceInertLock: () => noop,
+        exitMobileScreen: (panel, opts = {}) => {
+          if (opts.remove) panel?.remove?.();
+          opts.onFinish?.();
+          return { active: false };
+        },
+        trapMobileScreenTabFocus: () => noop,
+      }),
+    "session-files.js": () =>
+      stub("sessionFiles", {
+        setWorkspaceBranch: asyncNoop,
+        createWorkspaceRepository: asyncNoop,
+        createWorkspaceLocation: asyncNoop,
+        compactSpreadsheetWidths: v => v,
+        renderRichFilePreview: () => makeEl("div"),
+        mountPreviewControlsScroll: noop,
+        mountSessionFiles: () => ({ dispose: noop }),
+      }),
+    "features/settings/shared-state.js": () =>
+      stub("sharedState", { defaultSharedSettings: () => ({}), sharedSettingsState: {} }),
+    "features/composer/drafts.js": () =>
+      stub("drafts", {
+        normalizeQueueInsertBeforeIds: v => v || [],
+        recoveryGeneration: 0,
+        submittedDrafts: new Map(),
+        isNewDraftKey: k => k === "$new",
+        snapshotDraft: () => ({ text: "" }),
+        draftKey: () => "main",
+      }),
+    "features/composer/model-identity.js": () =>
+      stub("modelIdentity", { modelForId: () => null, modelIdentityMatches: () => false }),
+    "features/messages/message-edit.js": () =>
+      stub("messageEdit", { prepareHistoryPageEditHandoff: noop, queuedEditSubmittingAction: () => null }),
+    "features/session/related.js": () =>
+      stub("related", {
+        prepareRelatedSessionExit: () => null,
+        handleTransientHistoryPop: () => false,
+        clearMissingThreadSelection: noop,
+        ownsRelatedOperation: () => true,
+      }),
+    "diagnostics.js": () =>
+      stub("diagnostics", {
+        diagnosticLocation: () => ({}),
+        traceDiagnosticRequest: () => ({ response: noop, finish: noop }),
+      }),
+    "channels.js": () => stub("channels", { ...base["channels.js"] }),
+    "features/approval-requests.js": () => stub("approvalRequests"),
+    "features/composer/composer.js": () =>
+      stub("composerComposer", {
+        canScheduleMainComposerMessage: () => true,
+        canStartMainComposerGoal: () => true,
+        mountComposerScroll: noop,
+      }),
+    "features/composer/creation-state.js": () =>
+      stub("creationState", {
+        newChatModels: new Map(),
+        codexCreationDefaultsState: null,
+        setCodexCreationDefaultsState: noop,
+        creationBranchRead: null,
+        creationBranchSnapshot: null,
+        setCreationBranchRead: noop,
+        setCreationBranchSnapshot: noop,
+        resetNewChatBranch: noop,
+      }),
+    "features/composer/draft-restore.js": () => stub("draftRestore", { recoverFailedInput: noop }),
+    "format.js": () =>
+      stub("format", {
+        formatTokenCount: v => String(v ?? "—"),
+        formatExactTokenCount: v => String(v ?? "—"),
+        formatDuration: v => String(v ?? ""),
+        formatDurationMs: v => String(v ?? ""),
+        formatQuotaResetCompact: () => "",
+        formatQuotaResetDetailed: () => "",
+        formatDateTime: () => "",
+        formatDate: () => "",
+        formatTimeOnly: () => "",
+        formatDateTimeLocalInput: () => "",
+        formatResponsiveDateTimeParts: () => ({ date: "", time: "" }),
+        formatScheduledTime: () => "",
+        formatMessageTimestamp: () => "",
+      }),
+    "features/composer/model-catalog.js": () =>
+      stub("modelCatalog", { modelContextKey: () => "codex:local", reconcileRemoteFastPreference: value => value }),
+    "features/composer/model-choice.js": () => stub("modelChoice"),
+    "features/composer/new-chat.js": () => stub("newChat"),
+    "features/composer/scheduled-message.js": () =>
+      stub("scheduledMessage", {
+        evaluateMainScheduleGuard: () => ({ ok: false }),
+        applyScheduledMessageWithdrawal: noop,
+      }),
+    "features/composer/skills.js": () =>
+      stub("skills", { refreshSkillCatalog: noop, ensureAntigravityCommandCatalog: asyncNoop }),
+    "features/conversation/event-sync.js": () => stub("eventSync"),
+    "features/conversation/history.js": () =>
+      stub("history", {
+        loadHistory: asyncNoop,
+        retireNativeHistoryTurns: noop,
+        pruneCachedHistory: noop,
+        mergeHistoryTurn: noop,
+        reloadThread: asyncNoop,
+        retireMissingEphemeralTranscript: noop,
+        historyPlaceholder: () => "",
+      }),
+    "features/conversation/history-view.js": () =>
+      stub("historyView", {
+        scheduleMessages: noop,
+        scheduleStreamItemUpdate: noop,
+        scheduleStreamItemUpdateFor: noop,
+        flushStreamingTick: noop,
+        flushStreamingTickFor: noop,
+        flushPendingStreamItemsFor: noop,
+        renderMessages: noop,
+        restoreTranscript: noop,
+      }),
+    "features/conversation/receipt-registry.js": () => stub("receiptRegistry", { retryReceipt: asyncNoop }),
+    "features/conversation/selection-state.js": () => stub("selectionState", { welcomeNode: () => makeEl("div") }),
+    "features/conversation/stream-pacer.js": () => stub("streamPacer"),
+    "features/conversation/transcript.js": () => stub("transcript", { flushPendingTranscriptPersists: asyncNoop }),
+    "features/conversation/transcript-events.js": () =>
+      stub("transcriptEvents", {
+        mergeRemoteImageProjection: (p, i) => ({ ...p, ...i }),
+        mergeItemProjection: (p, i) => ({ ...p, ...i }),
+      }),
+    "features/messages/activity-state.js": () =>
+      stub("activityState", {
+        renderedActivities: new Map(),
+        activityPresentation: () => ({}),
+        updateActivitySummary: noop,
+        WORK_SUMMARY_MIN_DWELL_MS: 0,
+        WORK_SUMMARY_IDLE_GAP_MS: 0,
+        flushCommandGroupTransitions: noop,
+        workGroupSummary: () => "",
+        revealActivityItem: noop,
+      }),
+    "features/messages/item-presentation.js": () =>
+      stub("itemPresentation", {
+        renderTranscriptEventLine: () => makeEl("div"),
+        renderTranscriptEvent: () => makeEl("div"),
+        claudeToolPresentation: () => ({}),
+        antigravityToolPresentation: () => ({}),
+      }),
+    "features/messages/media.js": () =>
+      stub("media", {
+        messageImage: () => makeEl("img"),
+        renderImageViewGroup: () => makeEl("div"),
+        renderImageViewItem: () => makeEl("div"),
+      }),
+    "features/messages/media-state.js": () =>
+      stub("mediaState", { messageImageOwner: () => "", currentMessageImageOwner: () => "" }),
+    "features/messages/user-content.js": () =>
+      stub("userContent", {
+        textContent: () => "",
+        userMessageSkillOptions: () => [],
+        loadMessageSkillChoices: async () => [],
+      }),
+    "features/queue/queue.js": () => stub("queue", { queueDisplayMessages: () => [] }),
+    "features/queue/queued-edit.js": () =>
+      stub("queuedEdit", {
+        buildDraftFromQueuedPayload: () => ({ text: "" }),
+        mergeOrdinaryDrafts: (a, b) => b || a,
+        beginQueuedMessageEdit: asyncNoop,
+        finishQueuedMessageEdit: asyncNoop,
+        undoQueuedMessageEdit: asyncNoop,
+      }),
+    "features/queue/sent-display.js": () =>
+      stub("sentDisplay", {
+        retiredSendPayloads: new Set(),
+        confirmedSendDisplayFor: () => null,
+        reconcileConfirmedInputOrder: v => v,
+      }),
+    "features/quotes/render.js": () => stub("render"),
+    "features/quotes/toolbar.js": () => stub("toolbar"),
+    "features/session/connection.js": () =>
+      stub("connection", {
+        readConnectionSession: async () => null,
+        syncConnectionState: async () => true,
+        CONNECTION_OFFLINE_GRACE_MS: 30000,
+        beginConnectionGrace: () => false,
+      }),
+    "features/session/login.js": () => stub("login", { showLogin: noop, requireAuthentication: noop }),
+    "features/session/side-panel.js": () => stub("sidePanel", { installSidePanelMessageListener: noop }),
+    "features/sidebar/list.js": () => stub("list"),
+    "core/stores.js": () =>
+      stub("stores", {
+        recoveryStore: { observe: async () => null, put: asyncNoop, remove: asyncNoop },
+        readCache: { activate: asyncNoop, get: async () => null, put: asyncNoop, remove: asyncNoop },
+      }),
+    "features/notifications.js": () =>
+      stub("notifications", { pendingNotificationOpen: null, installNotificationOpenListener: noop }),
+    "features/composer/scheduled-state.js": () => stub("scheduledState"),
+    "features/session/connection-state.js": () =>
+      stub("connectionState", {
+        remoteLoginClientId: "client-1",
+        connectionRtt: null,
+        connectionLatencyRefresh: null,
+        streamBackoff: 1000,
+        connecting: false,
+      }),
+    "features/session/related-state.js": () =>
+      stub("relatedState", {
+        relatedHistoryKey: "elvesRelatedSession",
+        sideCreationHistoryKey: "elvesSideCreation",
+        relatedNavigationOwner: "test-owner",
+        conversationHistoryPosition: s => s?.elvesConversationPosition ?? 0,
+        relatedOperationKey: r => r?.id || "",
+        rememberRelatedView: (id, kind, parent, title, extra) => ({
+          threadId: id,
+          kind,
+          parentThreadId: parent,
+          title,
+          ...extra,
+        }),
+        clearRelatedThreadViews: noop,
+      }),
+    "features/session/thread-cache.js": () => stub("threadCache", { persistentThreadDisplayAllowed: () => true }),
+    "features/composer/prompt-editor.js": () =>
+      stub("promptEditor", {
+        skillIdentity: s => s?.name || "",
+        sameSkills: (l, r) => JSON.stringify(l) === JSON.stringify(r),
+        skillNodeKey: s => s?.name || "",
+        promptDomText: p => p?.value || "",
+        promptPlainText: p => p?.value || "",
+        resolvePromptSelectionRange: () => null,
+        skillToken: s => makeEl("span", "skill-token", s?.name || ""),
+        promptSlashSegmentStart: () => -1,
+        writePromptContent: (el, value) => {
+          if (el) el._text = String(value ?? "");
+        },
+        composerPrompt: text => String(text ?? ""),
+        serializeComposerPromptParts: text => ({
+          prompt: text,
+          skills: [],
+          fileMentions: [],
+          inlineQuotes: [],
+          inlineQuotesWithRanges: [],
+        }),
+        serializePromptSelectionForClipboard: () => "",
+        createFileMentionChipElement: () => makeEl("span"),
+        createInlineQuoteChipElement: () => makeEl("span"),
+        mountProseMirrorPrompt: () => ({ destroy: noop }),
+      }),
+    "features/quotes/model.js": () =>
+      stub("model", {
+        MAX_INLINE_QUOTE_CHARS: 60,
+        MAX_SINGLE_QUOTE_CHARS: 4000,
+        MAX_TOTAL_QUOTE_CHARS: 12000,
+        MAX_QUOTE_PREVIEW_CHARS: 120,
+        isLeadingSlashSkillPrompt: () => false,
+        normalizeQuoteNewlines: v => String(v || ""),
+        cleanQuoteBody: v => String(v || ""),
+        sanitizeSingleLine: v => String(v || ""),
+        normalizeWorkspaceRelativePath: v => String(v || ""),
+        normalizeMentionPathForCompare: v => String(v || ""),
+        quoteBaseName: v => String(v || ""),
+        quoteRoleLabel: () => "",
+        quoteShortLabel: () => "",
+        formatInlineQuoteToken: () => "",
+        serializeInlineQuoteDraftEntry: v => v,
+        splitQuotesByPlacement: () => ({ inline: [], cards: [] }),
+        sameQuoteSignature: () => true,
+        formatQuoteBlockMarkdown: () => "",
+      }),
   };
   const result = { ...base };
-  for (const [key, value] of Object.entries(extra || {})) {
+  for (const [key, value] of Object.entries(extra || {}))
     result[key] = partialMockDefaults[key] ? { ...partialMockDefaults[key](), ...value } : value;
-  }
   return result;
 }
 
 // ======================== 夹具 1：connectionRecoveryHarness（原生 ESM） ========================
 
 async function connectionRecoveryHarness({ useRealTransport = false } = {}) {
-  const probes = [], sidebarReads = [], frames = [], receiptChecks = [], writes = [];
-  const threadReads = [], historyReads = [], notices = [], scheduledReloads = [];
-  const intervals = new Map(), timers = new Map(), sockets = [], calls = [], pendingFetches = [], catalogReads = [], refreshes = [];
-  const listeners = new Map(), docListeners = new Map();
+  const probes = [];
+  const sidebarReads = [];
+  const frames = [];
+  const receiptChecks = [];
+  const writes = [];
+  const threadReads = [];
+  const historyReads = [];
+  const notices = [];
+  const scheduledReloads = [];
+  const intervals = new Map();
+  const timers = new Map();
+  const sockets = [];
+  const calls = [];
+  const pendingFetches = [];
+  const catalogReads = [];
+  const refreshes = [];
+  const listeners = new Map();
+  const docListeners = new Map();
   const pendingWrite = new AbortController();
   const connectionIndicator = makeEl("button");
-  const modelSettingsNode = makeEl("div"); modelSettingsNode.hidden = true;
+  const modelSettingsNode = makeEl("div");
+  modelSettingsNode.hidden = true;
   const threadTitleNode = makeEl("h1");
   const threadPathNode = makeEl("span");
   const question = {
-    id: "existing-question", method: "item/tool/requestUserInput",
+    id: "existing-question",
+    method: "item/tool/requestUserInput",
     params: { questions: [{ id: "existing-field", question: "断线期间已生成的问题" }] },
   };
   const snapshot = (overrides = {}) => ({
-    device: { id: "device-a", createdAtMs: 1 }, serviceConnected: true, ...overrides,
+    device: { id: "device-a", createdAtMs: 1 },
+    serviceConnected: true,
+    ...overrides,
   });
-  const makeStream = () => ({ readyState: 1, transport: "shared", close() { this.readyState = 2; } });
-  let routeReady = false, intervalId = 0, timerSeq = 0, now = 1000, networkReady = false, sessionReply = null;
+  const makeStream = () => ({
+    readyState: 1,
+    transport: "shared",
+    close() {
+      this.readyState = 2;
+    },
+  });
+  let routeReady = false;
+  let timerSeq = 0;
+  let now = 1000;
+  let networkReady = false;
+  let sessionReply = null;
   let customFetch = null;
   let customWebSocket = null;
   const navigatorMock = { onLine: true };
@@ -1457,7 +983,9 @@ async function connectionRecoveryHarness({ useRealTransport = false } = {}) {
       docListeners.get(name).add(fn);
       listeners.set(name, fn);
     },
-    removeEventListener(name, fn) { docListeners.get(name)?.delete(fn); },
+    removeEventListener(name, fn) {
+      docListeners.get(name)?.delete(fn);
+    },
   };
   const winListeners = new Map();
   const win = {
@@ -1468,7 +996,9 @@ async function connectionRecoveryHarness({ useRealTransport = false } = {}) {
       winListeners.get(name).add(fn);
       listeners.set(name, fn);
     },
-    removeEventListener(name, fn) { winListeners.get(name)?.delete(fn); },
+    removeEventListener(name, fn) {
+      winListeners.get(name)?.delete(fn);
+    },
   };
 
   const addTimer = (callback, delay, interval = false) => {
@@ -1477,7 +1007,10 @@ async function connectionRecoveryHarness({ useRealTransport = false } = {}) {
     if (interval) intervals.set(id, callback);
     return id;
   };
-  const delTimer = id => { timers.delete(id); intervals.delete(id); };
+  const delTimer = id => {
+    timers.delete(id);
+    intervals.delete(id);
+  };
 
   const paneReg = createPaneRegistryStub(mainState);
   let customReloadThread = null;
@@ -1485,10 +1018,14 @@ async function connectionRecoveryHarness({ useRealTransport = false } = {}) {
   let customRefreshAll = null;
 
   class FakeDate extends Date {
-    static now() { return now; }
+    static now() {
+      return now;
+    }
   }
   class DefaultWebSocket {
-    constructor() { sockets.push({ socket: this, time: now }); }
+    constructor() {
+      sockets.push({ socket: this, time: now });
+    }
     addEventListener() {}
     close() {}
   }
@@ -1499,12 +1036,19 @@ async function connectionRecoveryHarness({ useRealTransport = false } = {}) {
     calls.push({ path, time: now, method: options.method });
     assert.equal(options.method, "GET", "恢复探测不能发送写请求");
     if (networkReady) {
-      if (path === "/api/session") return sessionReply ? sessionReply.promise : Promise.resolve(jsonResponse(snapshot()));
-      return Promise.resolve(jsonResponse({
-        ok: true, schemaVersion: 1, deviceId: "device-a",
-        serverId: "12345678-1234-1234-1234-123456789abc", token: "a".repeat(64),
-        expiresAtMs: now + 3600000, origins: [locationMock.origin],
-      }));
+      if (path === "/api/session")
+        return sessionReply ? sessionReply.promise : Promise.resolve(jsonResponse(snapshot()));
+      return Promise.resolve(
+        jsonResponse({
+          ok: true,
+          schemaVersion: 1,
+          deviceId: "device-a",
+          serverId: "12345678-1234-1234-1234-123456789abc",
+          token: "a".repeat(64),
+          expiresAtMs: now + 3600000,
+          origins: [locationMock.origin],
+        }),
+      );
     }
     const result = deferred();
     pendingFetches.push({ path, ...result });
@@ -1516,9 +1060,13 @@ async function connectionRecoveryHarness({ useRealTransport = false } = {}) {
     if (!useRealTransport && path === "/api/session") {
       const probe = { ...deferred(), options, signal };
       probes.push(probe);
-      signal?.addEventListener?.("abort", () => {
-        probe.reject(Object.assign(new DOMException("Aborted", "AbortError"), { connectionProbeAborted: true }));
-      }, { once: true });
+      signal?.addEventListener?.(
+        "abort",
+        () => {
+          probe.reject(Object.assign(new DOMException("Aborted", "AbortError"), { connectionProbeAborted: true }));
+        },
+        { once: true },
+      );
       const latest = await probe.promise;
       routeReady = true;
       return latest;
@@ -1551,20 +1099,18 @@ async function connectionRecoveryHarness({ useRealTransport = false } = {}) {
     "features/appearance/theme.js": { syncAppearanceThemeControls: noop },
     "features/composer/claude-usage.js": { resetClaudeUsage: noop, syncClaudeUsage: noop },
     "features/composer/composer.js": { clearPendingFeedbackTimer: noop, syncComposerMetrics: noop },
-    "features/composer/draft-restore.js": {
-      restorePrivateInputs: asyncNoop,
-      restoreSmallInputRecoveries: noop,
-    },
+    "features/composer/draft-restore.js": { restorePrivateInputs: asyncNoop, restoreSmallInputRecoveries: noop },
     "features/composer/metrics.js": { closeContextUsageTip: noop, resetComposerMetrics: noop },
     "features/composer/models.js": {
-      loadModels: async () => { catalogReads.push("models"); },
+      loadModels: async () => {
+        catalogReads.push("models");
+      },
     },
-    "features/composer/prompt-editor.js": {
-      focusPromptEditor: () => false,
-      promptSelection: () => null,
-    },
+    "features/composer/prompt-editor.js": { focusPromptEditor: () => false, promptSelection: () => null },
     "features/composer/scheduled-message.js": {
-      reloadScheduledMessages: async id => { scheduledReloads.push(id); },
+      reloadScheduledMessages: async id => {
+        scheduledReloads.push(id);
+      },
       retireScheduledMessageRead: noop,
     },
     "features/composer/skill-catalog.js": {
@@ -1576,7 +1122,9 @@ async function connectionRecoveryHarness({ useRealTransport = false } = {}) {
     },
     "features/composer/skills.js": {
       refreshCachedCatalogs: noop,
-      refreshSkillCatalog: async () => { catalogReads.push("skills"); },
+      refreshSkillCatalog: async () => {
+        catalogReads.push("skills");
+      },
     },
     "features/conversation/compaction.js": {
       checkPendingCompactionReceipt: noop,
@@ -1611,8 +1159,13 @@ async function connectionRecoveryHarness({ useRealTransport = false } = {}) {
       removeLiveThreadStore: noop,
     },
     "features/conversation/pending.js": {
-      mutate: async (...args) => { writes.push(args); assert.fail("恢复连接不得自动重新派发写操作"); },
-      resolvePending: async () => { receiptChecks.push("original-receipt"); },
+      mutate: async (...args) => {
+        writes.push(args);
+        assert.fail("恢复连接不得自动重新派发写操作");
+      },
+      resolvePending: async () => {
+        receiptChecks.push("original-receipt");
+      },
     },
     "features/conversation/stream-pacer.js": {
       clearStreamPacer: noop,
@@ -1625,40 +1178,19 @@ async function connectionRecoveryHarness({ useRealTransport = false } = {}) {
       refreshTranscriptEvents: noop,
       replaceTranscriptEvents: noop,
     },
-    "features/conversation/transcript.js": {
-      flushPendingTranscriptPersists: noop,
-      rememberTranscript: noop,
-    },
-    "features/goal/state.js": {
-      restoreGoalComposerDrafts: noop,
-      stopGoalLiveTimer: noop,
-      syncGoalLiveTimer: noop,
-    },
+    "features/conversation/transcript.js": { flushPendingTranscriptPersists: noop, rememberTranscript: noop },
+    "features/goal/state.js": { restoreGoalComposerDrafts: noop, stopGoalLiveTimer: noop, syncGoalLiveTimer: noop },
     "features/goal/status.js": { resumePendingGoalEditReceipts: noop },
-    "features/messages/activity-state.js": {
-      stopActivityTimer: noop,
-      syncActivityTimer: noop,
-    },
-    "features/messages/media-state.js": {
-      messageImageReadSequence: 0,
-      setMessageImageReadSequence: noop,
-    },
-    "features/messages/message-edit.js": {
-      syncEditableMessageMetadata: noop,
-    },
-    "features/notifications.js": {
-      drainPendingNotificationOpen: noop,
-    },
-    "features/queue/queue.js": {
-      finishQueueDrag: noop,
-    },
+    "features/messages/activity-state.js": { stopActivityTimer: noop, syncActivityTimer: noop },
+    "features/messages/media-state.js": { messageImageReadSequence: 0, setMessageImageReadSequence: noop },
+    "features/messages/message-edit.js": { syncEditableMessageMetadata: noop },
+    "features/notifications.js": { drainPendingNotificationOpen: noop },
+    "features/queue/queue.js": { finishQueueDrag: noop },
     "features/queue/sent-display.js": {
       confirmedSendDisplayFor: () => null,
       reconcileSentMessageDisplays: () => false,
     },
-    "features/queue/state.js": {
-      queueSnapshotRemovedMessage: () => false,
-    },
+    "features/queue/state.js": { queueSnapshotRemovedMessage: () => false },
     "features/session/capabilities.js": {
       antigravityThreadId: () => false,
       backendAvailable: s => Boolean(s?.serviceConnected !== false),
@@ -1673,7 +1205,9 @@ async function connectionRecoveryHarness({ useRealTransport = false } = {}) {
     },
     "features/session/login.js": {
       handleInitialConnectionError: noop,
-      requireAuthentication: () => { assert.fail("网络恢复不能清除授权"); },
+      requireAuthentication: () => {
+        assert.fail("网络恢复不能清除授权");
+      },
       showConnectionRecovery: noop,
     },
     "features/session/related-state.js": {
@@ -1689,28 +1223,15 @@ async function connectionRecoveryHarness({ useRealTransport = false } = {}) {
       scheduleRelatedSessionCheck: noop,
       sideThreadExpired: () => false,
     },
-    "features/session/thread-cache.js": {
-      currentThreadDisplay: () => mainState.thread,
-      rememberReadingPosition: noop,
-    },
+    "features/session/thread-cache.js": { currentThreadDisplay: () => mainState.thread, rememberReadingPosition: noop },
     "features/session/thread-display.js": {
       rememberBackgroundThreadDisplay: noop,
       rememberThreadDisplay: noop,
       restoreReadViews: asyncNoop,
     },
-    "features/shell-state.js": {
-      sessionMenu: null,
-      sessionTools: null,
-    },
-    "features/shell.js": {
-      applyWorkspaceWindowMode: noop,
-      installSessionWindowTitleSync: noop,
-      shell: noop,
-    },
-    "features/sidebar/deletion-state.js": {
-      threadDeleted: () => false,
-      threadDeletionLocked: () => false,
-    },
+    "features/shell-state.js": { sessionMenu: null, sessionTools: null },
+    "features/shell.js": { applyWorkspaceWindowMode: noop, installSessionWindowTitleSync: noop, shell: noop },
+    "features/sidebar/deletion-state.js": { threadDeleted: () => false, threadDeletionLocked: () => false },
     "features/sidebar/list.js": {
       flushDeferredSidebarRender: noop,
       loadSidebar: async (_payload, options) => {
@@ -1790,8 +1311,7 @@ async function connectionRecoveryHarness({ useRealTransport = false } = {}) {
     });
   }
 
-  const loader = createHarnessModuleLoader({ mocks, globals });
-  registerCleanup(() => loader.dispose());
+  const loader = loadConfigured({ mocks, globals });
 
   // 注入非传输模式的受控 readConnectionSession：对 connectionRecoveryHarness 精确控制 probes 队列
   // 注意：为保持真实 syncConnectionState 逻辑完整，在非传输模式下直接加载真实 connection.js 并通过 api.js 拦截 /api/session！
@@ -1808,19 +1328,19 @@ async function connectionRecoveryHarness({ useRealTransport = false } = {}) {
     approvalStateMod,
     selectionStateMod,
     apiMod,
-  ] = await Promise.all([
-    loader.importModule("core/state.js"),
-    loader.importModule("core/actions.js"),
-    loader.importModule("features/session/connection-state.js"),
-    loader.importModule("features/session/connection.js"),
-    loader.importModule("features/session/lifecycle.js"),
-    loader.importModule("features/session/page-lifecycle.js"),
-    loader.importModule("features/conversation/events.js"),
-    loader.importModule("features/conversation/pending-state.js"),
-    loader.importModule("features/composer/drafts.js"),
-    loader.importModule("features/approval-state.js"),
-    loader.importModule("features/conversation/selection-state.js"),
-    loader.importModule("features/api.js"),
+  ] = await loadModules(loader, [
+    "coreState",
+    "coreActions",
+    "connectionState",
+    "connection",
+    "lifecycle",
+    "features/session/page-lifecycle.js",
+    "events",
+    "pendingState",
+    "drafts",
+    "approvalState",
+    "selectionState",
+    "api",
   ]);
   if (useRealTransport) {
     channelsMod = await loader.importModule("channels.js");
@@ -1863,17 +1383,26 @@ async function connectionRecoveryHarness({ useRealTransport = false } = {}) {
     loadSidebar: (...args) => sharedMockOverrides["features/sidebar/list.js"].loadSidebar(...args),
     reloadThread: () => (useRealTransport ? (refreshes.push("read"), Promise.resolve()) : reloadThreadReal()),
     renderApprovals: () => frames.push((mainState.thread?.requests || []).map(r => r.id)),
-    reconnectChangedAuthorization: async () => { receiptChecks.push("authorization-changed"); },
-    resolvePending: async () => { receiptChecks.push("original-receipt"); },
+    reconnectChangedAuthorization: async () => {
+      receiptChecks.push("authorization-changed");
+    },
+    resolvePending: async () => {
+      receiptChecks.push("original-receipt");
+    },
     selectThread: asyncNoop,
     showWelcome: noop,
     scheduleMessages: noop,
     updateComposer: noop,
     syncSharedSettings: noop,
-    loadModels: async () => { catalogReads.push("models"); },
+    loadModels: async () => {
+      catalogReads.push("models");
+    },
     renderMessages: noop,
     renderSidebar: noop,
-    mutate: async (...args) => { writes.push(args); assert.fail("恢复连接不得自动重新派发写操作"); },
+    mutate: async (...args) => {
+      writes.push(args);
+      assert.fail("恢复连接不得自动重新派发写操作");
+    },
     receive: event => eventsMod.receive(event),
   });
 
@@ -1882,38 +1411,84 @@ async function connectionRecoveryHarness({ useRealTransport = false } = {}) {
   connectionIndicator.onclick = () => lifecycleMod.refreshConnectionFromIndicator();
 
   const context = {
-    get session() { return stateMod.session; },
-    set session(v) { stateMod.setSession(v); },
-    get connected() { return stateMod.getConnected(); },
-    set connected(v) { stateMod.setConnected(v); },
-    get pageLeaving() { return stateMod.getPageLeaving(); },
-    set pageLeaving(v) { stateMod.setPageLeaving(v); },
-    get nativeConnectionVersion() { return stateMod.getNativeConnectionVersion(); },
-    set nativeConnectionVersion(v) { stateMod.setNativeConnectionVersion(v); },
-    get connectionCycleVersion() { return connStateMod.connectionCycleVersion; },
-    set connectionCycleVersion(v) { connStateMod.setConnectionCycleVersion(v); },
-    get connectionPollVersion() { return connStateMod.connectionPollVersion; },
-    set connectionPollVersion(v) { connStateMod.setConnectionPollVersion(v); },
-    get stream() { return connStateMod.stream; },
-    set stream(v) { connStateMod.setStream(v); },
-    get refreshRequest() { return connStateMod.refreshRequest ?? null; },
-    get thread() { return mainState.thread; },
-    set thread(v) { mainState.thread = v; },
-    get selectedId() { return mainState.selectedId; },
-    set selectedId(v) { mainState.selectedId = v; },
-    get transcriptChecking() { return mainState.transcriptChecking; },
-    set transcriptChecking(v) { mainState.transcriptChecking = v; },
-    get pending() { return pendingStateMod.pending; },
-    set pending(v) { pendingStateMod.setPending(v); },
-    get drafts() { return draftsMod.drafts; },
-    get questionDrafts() { return approvalStateMod.questionDrafts; },
-    get document() { return doc; },
-    get navigator() { return navigatorMock; },
-    get connect() { return lifecycleMod.connect; },
-    get fetch() { return defaultFetch; },
-    set fetch(fn) { customFetch = fn; },
-    get WebSocket() { return customWebSocket || DefaultWebSocket; },
-    set WebSocket(ctor) { customWebSocket = ctor; },
+    get session() {
+      return stateMod.session;
+    },
+    set session(v) {
+      stateMod.setSession(v);
+    },
+    get connected() {
+      return stateMod.getConnected();
+    },
+    set connected(v) {
+      stateMod.setConnected(v);
+    },
+    get pageLeaving() {
+      return stateMod.getPageLeaving();
+    },
+    set pageLeaving(v) {
+      stateMod.setPageLeaving(v);
+    },
+    get nativeConnectionVersion() {
+      return stateMod.getNativeConnectionVersion();
+    },
+    set nativeConnectionVersion(v) {
+      stateMod.setNativeConnectionVersion(v);
+    },
+    get connectionCycleVersion() {
+      return connStateMod.connectionCycleVersion;
+    },
+    set connectionCycleVersion(v) {
+      connStateMod.setConnectionCycleVersion(v);
+    },
+    get connectionPollVersion() {
+      return connStateMod.connectionPollVersion;
+    },
+    set connectionPollVersion(v) {
+      connStateMod.setConnectionPollVersion(v);
+    },
+    get stream() {
+      return connStateMod.stream;
+    },
+    set stream(v) {
+      connStateMod.setStream(v);
+    },
+    get refreshRequest() {
+      return connStateMod.refreshRequest ?? null;
+    },
+    get pending() {
+      return pendingStateMod.pending;
+    },
+    set pending(v) {
+      pendingStateMod.setPending(v);
+    },
+    get drafts() {
+      return draftsMod.drafts;
+    },
+    get questionDrafts() {
+      return approvalStateMod.questionDrafts;
+    },
+    get document() {
+      return doc;
+    },
+    get navigator() {
+      return navigatorMock;
+    },
+    get connect() {
+      return lifecycleMod.connect;
+    },
+    get fetch() {
+      return defaultFetch;
+    },
+    set fetch(fn) {
+      customFetch = fn;
+    },
+    get WebSocket() {
+      return customWebSocket || DefaultWebSocket;
+    },
+    set WebSocket(ctor) {
+      customWebSocket = ctor;
+    },
     openStream: opts => {
       connStateMod.setStream(null);
       connStateMod.setStreamRetry(null);
@@ -1938,6 +1513,7 @@ async function connectionRecoveryHarness({ useRealTransport = false } = {}) {
     raceRemoteRead: (...args) => channelsMod.raceRemoteRead(...args),
     clearRemoteChannels: () => channelsMod?.clearRemoteChannels?.(),
   };
+  linkState(context, mainState, ["thread", "selectedId", "transcriptChecking"]);
 
   const recover = source => {
     if (source === "open") {
@@ -1960,11 +1536,14 @@ async function connectionRecoveryHarness({ useRealTransport = false } = {}) {
     return connectionIndicator.onclick();
   };
 
-  const completeRead = index => threadReads[index].resolve({
-    thread: { id: "main", title: "原会话", cwd: "", requests: [question], queuedMessages: [] },
-  });
+  const completeRead = index =>
+    threadReads[index].resolve({
+      thread: { id: "main", title: "原会话", cwd: "", requests: [question], queuedMessages: [] },
+    });
 
-  const flush = async () => { for (let turn = 0; turn < 30; turn++) await Promise.resolve(); };
+  const flush = async () => {
+    for (let turn = 0; turn < 30; turn++) await Promise.resolve();
+  };
   const advance = async target => {
     for (;;) {
       const next = [...timers].filter(([, item]) => item.at <= target).sort((a, b) => a[1].at - b[1].at)[0];
@@ -2004,9 +1583,15 @@ async function connectionRecoveryHarness({ useRealTransport = false } = {}) {
   };
 
   const dispose = () => {
-    try { context.stream?.close?.(); } catch {}
-    try { context.stopConnectionPoll(); } catch {}
-    try { context.clearRemoteChannels(); } catch {}
+    try {
+      context.stream?.close?.();
+    } catch {}
+    try {
+      context.stopConnectionPoll();
+    } catch {}
+    try {
+      context.clearRemoteChannels();
+    } catch {}
     timers.clear();
     intervals.clear();
     loader.dispose();
@@ -2014,10 +1599,33 @@ async function connectionRecoveryHarness({ useRealTransport = false } = {}) {
   registerCleanup(dispose);
 
   return {
-    context, probes, sidebarReads, frames, receiptChecks, writes, threadReads, historyReads, notices,
-    pendingWrite, question, snapshot, recover, completeRead, listeners, indicator: connectionIndicator,
-    calls, sockets, catalogReads, refreshes, flush, advance, establishCooldown, fire,
-    setNetworkReady: () => { networkReady = true; },
+    context,
+    probes,
+    sidebarReads,
+    frames,
+    receiptChecks,
+    writes,
+    threadReads,
+    historyReads,
+    notices,
+    pendingWrite,
+    question,
+    snapshot,
+    recover,
+    completeRead,
+    listeners,
+    indicator: connectionIndicator,
+    calls,
+    sockets,
+    catalogReads,
+    refreshes,
+    flush,
+    advance,
+    establishCooldown,
+    fire,
+    setNetworkReady: () => {
+      networkReady = true;
+    },
     holdSession: () => (sessionReply = deferred()),
     json: value => jsonResponse(value),
     dispose,
@@ -2037,7 +1645,10 @@ function transportRecoveryHarness() {
 
 async function sideCreationNavigationHarness() {
   const creationReply = deferred();
-  const writes = [], menuChanges = [], preparedStates = [], notices = [];
+  const writes = [];
+  const menuChanges = [];
+  const preparedStates = [];
+  const notices = [];
   const disk = createMemoryStorage();
   const popListeners = [];
   const locationMock = new URL("https://remote.test/#thread=main");
@@ -2051,7 +1662,8 @@ async function sideCreationNavigationHarness() {
   const projectSelectSlot = makeEl("div");
   const threadTitle = makeEl("h1");
   const threadPath = makeEl("span");
-  const modelSettings = makeEl("div"); modelSettings.hidden = true;
+  const modelSettings = makeEl("div");
+  modelSettings.hidden = true;
   const domMap = new Map([
     [".workspace", workspace],
     ["#prompt", prompt],
@@ -2063,10 +1675,18 @@ async function sideCreationNavigationHarness() {
     ["#model-settings", modelSettings],
   ]);
 
-  const historyEntries = [{ state: { keep: { source: "unrelated" }, elvesConversationPosition: 4 }, url: locationMock.href }];
-  let position = 0, backCalls = 0, sequence = 0, attachments = [{ name: "main.png" }], sidebarOpen = false;
+  const historyEntries = [
+    { state: { keep: { source: "unrelated" }, elvesConversationPosition: 4 }, url: locationMock.href },
+  ];
+  let position = 0;
+  let backCalls = 0;
+  let sequence = 0;
+  let attachments = [{ name: "main.png" }];
+  let sidebarOpen = false;
   const historyMock = {
-    get state() { return historyEntries[position].state; },
+    get state() {
+      return historyEntries[position].state;
+    },
     pushState(state, _title, url) {
       locationMock.href = new URL(url, locationMock.href).href;
       historyEntries.splice(++position, Infinity, { state: structuredClone(state), url: locationMock.href });
@@ -2098,7 +1718,9 @@ async function sideCreationNavigationHarness() {
   const win = {
     location: locationMock,
     history: historyMock,
-    addEventListener(name, fn) { if (name === "popstate") popListeners.push(fn); },
+    addEventListener(name, fn) {
+      if (name === "popstate") popListeners.push(fn);
+    },
     removeEventListener(name, fn) {
       if (name === "popstate") {
         const idx = popListeners.indexOf(fn);
@@ -2138,10 +1760,18 @@ async function sideCreationNavigationHarness() {
 
   const paneAttachments = {
     snapshot: () => structuredClone(attachments),
-    restore: value => { attachments = structuredClone(value || []); },
-    set: value => { attachments = structuredClone(value || []); },
-    setAttachments: value => { attachments = structuredClone(value || []); },
-    clear: () => { attachments = []; },
+    restore: value => {
+      attachments = structuredClone(value || []);
+    },
+    set: value => {
+      attachments = structuredClone(value || []);
+    },
+    setAttachments: value => {
+      attachments = structuredClone(value || []);
+    },
+    clear: () => {
+      attachments = [];
+    },
     hasAttachments: () => attachments.length > 0,
     isLoading: () => false,
   };
@@ -2160,9 +1790,11 @@ async function sideCreationNavigationHarness() {
     handler({
       ...paneReg.pane,
       handleBusEvent(payload) {
-        if (payload?.event?.method === "thread/name/updated"
-            && typeof payload.params?.name === "string"
-            && mainState.thread?.id === threadId) {
+        if (
+          payload?.event?.method === "thread/name/updated" &&
+          typeof payload.params?.name === "string" &&
+          mainState.thread?.id === threadId
+        ) {
           mainState.thread.title = payload.params.name;
         }
       },
@@ -2182,14 +1814,9 @@ async function sideCreationNavigationHarness() {
   let customRememberTranscript = noop;
   let customPrepareRelatedSessionExit = null;
   let customApplySidebarThreadTitle = () => false;
-  let customDiscardPersistentThreadDisplay = noop;
   let customReturnToParentSession = null;
   let customRetireNativeSideThreads = null;
-  const readCacheOverride = {
-    get: async () => null,
-    put: asyncNoop,
-  };
-  let sessionToolsRef = null;
+  const readCacheOverride = { get: async () => null, put: asyncNoop };
   const sessionMenuRef = {
     isOpen: () => false,
     isSuspended: () => false,
@@ -2219,24 +1846,35 @@ async function sideCreationNavigationHarness() {
       },
       "core/util.js": { randomId: () => `operation-${++sequence}` },
       "ui/mobile-screen.js": {
-        acquireWorkspaceInertLock: () => { workspace.inert = true; return () => { workspace.inert = false; }; },
+        acquireWorkspaceInertLock: () => {
+          workspace.inert = true;
+          return () => {
+            workspace.inert = false;
+          };
+        },
         clearMobileScreenRoutes: s => ({ ...(s && typeof s === "object" ? s : {}) }),
         enterMobileScreen: noop,
-        exitMobileScreen: (panel, opts = {}) => { if (opts.remove) panel?.remove?.(); opts.onFinish?.(); return { active: false }; },
+        exitMobileScreen: (panel, opts = {}) => {
+          if (opts.remove) panel?.remove?.();
+          opts.onFinish?.();
+          return { active: false };
+        },
         hasTopModalOrPopup: () => false,
-        releaseWorkspaceInertLock: () => { workspace.inert = false; },
+        releaseWorkspaceInertLock: () => {
+          workspace.inert = false;
+        },
         trapMobileScreenTabFocus: () => noop,
       },
       "features/composer/model-choice.js": {
-        currentModelId: () => (customCurrentModelId ? customCurrentModelId() : (mainState.thread?.model || "")),
-        currentEffort: () => (customCurrentEffort ? customCurrentEffort() : (mainState.thread?.reasoningEffort || "")),
+        currentModelId: () => (customCurrentModelId ? customCurrentModelId() : mainState.thread?.model || ""),
+        currentEffort: () => (customCurrentEffort ? customCurrentEffort() : mainState.thread?.reasoningEffort || ""),
       },
       "features/composer/new-chat.js": { resetComposerOptions: noop },
       "features/composer/prompt-editor.js": {
         focusPromptEnd: noop,
         requestPromptEndFocus: noop,
         sameSkills: (l, r) => JSON.stringify(l) === JSON.stringify(r),
-        serializeComposerPromptParts: text => ({ prompt: text, skills: [], fileMentions: [], inlineQuotesWithRanges: [] }),
+        serializeComposerPromptParts: plainPromptParts,
         syncRequestedPromptEndFocus: noop,
         syncSelectedSkillsFromPrompt: noop,
       },
@@ -2250,7 +1888,9 @@ async function sideCreationNavigationHarness() {
         setGlobalSkillEpoch: noop,
         setGlobalSkillsInvalidated: noop,
         setGlobalSkillsLoadedAt: noop,
-        setSelectedSkills: v => { mainState.selectedSkills = Array.isArray(v) ? v : []; },
+        setSelectedSkills: v => {
+          mainState.selectedSkills = Array.isArray(v) ? v : [];
+        },
         validCachedSkill: () => false,
       },
       "features/conversation/compaction.js": {
@@ -2269,19 +1909,10 @@ async function sideCreationNavigationHarness() {
         recentHistoryPage: null,
         setRecentHistoryPage: noop,
       },
-      "features/conversation/history-view.js": {
-        restoreTranscript: () => null,
-        syncMessagesEmptyState: noop,
-      },
-      "features/conversation/history.js": {
-        historyPlaceholder: () => makeEl("p"),
-      },
-      "features/conversation/live-store.js": {
-        removeLiveThreadStore: noop,
-      },
-      "features/conversation/pending-state.js": {
-        validSkillSelection: s => s,
-      },
+      "features/conversation/history-view.js": { restoreTranscript: () => null, syncMessagesEmptyState: noop },
+      "features/conversation/history.js": { historyPlaceholder: () => makeEl("p") },
+      "features/conversation/live-store.js": { removeLiveThreadStore: noop },
+      "features/conversation/pending-state.js": { validSkillSelection: s => s },
       "features/conversation/transcript-events.js": {
         enrichTurnTranscriptEvents: v => v,
         mergeTranscriptEvents: noop,
@@ -2294,24 +1925,16 @@ async function sideCreationNavigationHarness() {
       },
       "features/goal/state.js": {
         goalComposerAction: () => false,
-        setSelectedGoal: v => { mainState.selectedGoal = v; },
+        setSelectedGoal: v => {
+          mainState.selectedGoal = v;
+        },
         stopGoalLiveTimer: noop,
         stopGoalLiveTimerFor: noop,
       },
-      "features/messages/message-edit.js": {
-        cancelMessageEdit: noop,
-        syncEditableMessageMetadata: noop,
-      },
-      "features/messages/user-content.js": {
-        markVisibleThreadRead: (...args) => customMarkVisibleThreadRead(...args),
-      },
-      "features/queue/queue.js": {
-        applyQueueRead: noop,
-      },
-      "features/queue/sent-display.js": {
-        reconcileSentMessageDisplays: () => false,
-        settleSentMessageDisplays: noop,
-      },
+      "features/messages/message-edit.js": { cancelMessageEdit: noop, syncEditableMessageMetadata: noop },
+      "features/messages/user-content.js": { markVisibleThreadRead: (...args) => customMarkVisibleThreadRead(...args) },
+      "features/queue/queue.js": { applyQueueRead: noop },
+      "features/queue/sent-display.js": { reconcileSentMessageDisplays: () => false, settleSentMessageDisplays: noop },
       "features/queue/state.js": {
         editingQueuedMessage: null,
         getPaneEditingQueuedMessage: () => null,
@@ -2328,7 +1951,9 @@ async function sideCreationNavigationHarness() {
       },
       "features/sidebar/deletion-state.js": { threadDeleted: () => false },
       "features/sidebar/mobile-drawer.js": {
-        closeMobileSidebar: () => { sidebarOpen = false; },
+        closeMobileSidebar: () => {
+          sidebarOpen = false;
+        },
       },
       "features/sidebar/list-state.js": {
         applySidebarThreadTitle: (...args) => customApplySidebarThreadTitle(...args),
@@ -2339,15 +1964,9 @@ async function sideCreationNavigationHarness() {
         loadSidebar: (...args) => (customLoadSidebar ? customLoadSidebar(...args) : Promise.resolve()),
         renderSidebar: noop,
       },
-      "features/sidebar/read-state.js": {
-        syncSideThreadUnread: noop,
-      },
-      "features/approval-requests.js": {
-        mergeBlockingRequestsRead: noop,
-      },
-      "features/approval-state.js": {
-        blockingRequestState: () => ({ generation: 0 }),
-      },
+      "features/sidebar/read-state.js": { syncSideThreadUnread: noop },
+      "features/approval-requests.js": { mergeBlockingRequestsRead: noop },
+      "features/approval-state.js": { blockingRequestState: () => ({ generation: 0 }) },
     },
   });
 
@@ -2362,11 +1981,20 @@ async function sideCreationNavigationHarness() {
       sessionStorage: disk,
       localStorage: createMemoryStorage(),
       matchMedia: query => ({ matches: String(query || "").includes("min-width") }),
-      setTimeout: fn => { const id = ++sideTimerSeq; sideTimers.set(id, fn); return id; },
-      clearTimeout: id => { sideTimers.delete(id); },
+      setTimeout: fn => {
+        const id = ++sideTimerSeq;
+        sideTimers.set(id, fn);
+        return id;
+      },
+      clearTimeout: id => {
+        sideTimers.delete(id);
+      },
     },
   });
-  registerCleanup(() => { sideTimers.clear(); loader.dispose(); });
+  registerCleanup(() => {
+    sideTimers.clear();
+    loader.dispose();
+  });
 
   const [
     stateMod,
@@ -2384,26 +2012,28 @@ async function sideCreationNavigationHarness() {
     notifMod,
     eventsMod,
     shellStateMod,
-  ] = await Promise.all([
-    loader.importModule("core/state.js"),
-    loader.importModule("core/actions.js"),
-    loader.importModule("features/session/related-state.js"),
-    loader.importModule("features/session/related.js"),
-    loader.importModule("features/conversation/selection-state.js"),
-    loader.importModule("features/conversation/selection.js"),
-    loader.importModule("features/composer/drafts.js"),
-    loader.importModule("features/composer/draft-restore.js"),
-    loader.importModule("features/composer/options-state.js"),
-    loader.importModule("features/session/capabilities.js"),
-    loader.importModule("features/session/thread-cache.js"),
-    loader.importModule("features/session/thread-display.js"),
-    loader.importModule("features/notifications.js"),
-    loader.importModule("features/conversation/events.js"),
-    loader.importModule("features/shell-state.js"),
+  ] = await loadModules(loader, [
+    "coreState",
+    "coreActions",
+    "relatedState",
+    "related",
+    "selectionState",
+    "conversationSelection",
+    "drafts",
+    "draftRestore",
+    "optionsState",
+    "capabilities",
+    "threadCache",
+    "threadDisplay",
+    "notifications",
+    "events",
+    "shellState",
   ]);
   shellStateMod.setSessionMenu(sessionMenuRef);
   shellStateMod.setSessionTools(null);
-  shellStateMod.setCloseMobileSidebar(() => { sidebarOpen = false; });
+  shellStateMod.setCloseMobileSidebar(() => {
+    sidebarOpen = false;
+  });
 
   stateMod.setSession({
     device: { id: "creation-device", createdAtMs: 1 },
@@ -2470,64 +2100,117 @@ async function sideCreationNavigationHarness() {
   actionsMod.registerActions({ selectThread: wrappedSelectThread });
 
   const context = {
-    get session() { return stateMod.session; },
-    set session(v) { stateMod.setSession(v); },
-    get sidebar() { return stateMod.getSidebar(); },
-    set sidebar(v) { stateMod.setSidebar(v); },
-    get connected() { return stateMod.getConnected(); },
-    set connected(v) { stateMod.setConnected(v); },
-    get pageLeaving() { return stateMod.getPageLeaving(); },
-    set pageLeaving(v) { stateMod.setPageLeaving(v); },
-    get selectedId() { return mainState.selectedId; },
-    set selectedId(v) { mainState.selectedId = v; },
-    get thread() { return mainState.thread; },
-    set thread(v) { mainState.thread = v; },
-    get creating() { return mainState.creating; },
-    set creating(v) { mainState.creating = v; },
-    get transcriptChecking() { return mainState.transcriptChecking; },
-    set transcriptChecking(v) { mainState.transcriptChecking = v; },
-    get relatedSessionView() { return relatedStateMod.relatedSessionView; },
-    set relatedSessionView(v) { relatedStateMod.setRelatedSessionView(v); },
-    get relatedThreadViews() { return relatedStateMod.relatedThreadViews; },
-    get relatedThreadOperations() { return relatedStateMod.relatedThreadOperations; },
-    get sideCreationView() { return relatedStateMod.sideCreationView; },
-    get permissionWrites() { return optStateMod.permissionWrites; },
-    get drafts() { return draftsMod.drafts; },
-    get skillDrafts() { return draftsMod.skillDrafts; },
-    get attachmentDrafts() { return draftsMod.attachmentDrafts; },
-    get selectedSkills() { return mainState.selectedSkills; },
-    set selectedSkills(v) { mainState.selectedSkills = v; },
-    get location() { return locationMock; },
-    get history() { return historyMock; },
-    get document() { return doc; },
-    get sessionMenu() { return shellStateMod.sessionMenu; },
-    get sessionTools() { return shellStateMod.sessionTools; },
+    get session() {
+      return stateMod.session;
+    },
+    set session(v) {
+      stateMod.setSession(v);
+    },
+    get sidebar() {
+      return stateMod.getSidebar();
+    },
+    set sidebar(v) {
+      stateMod.setSidebar(v);
+    },
+    get connected() {
+      return stateMod.getConnected();
+    },
+    set connected(v) {
+      stateMod.setConnected(v);
+    },
+    get pageLeaving() {
+      return stateMod.getPageLeaving();
+    },
+    set pageLeaving(v) {
+      stateMod.setPageLeaving(v);
+    },
+
+    get relatedSessionView() {
+      return relatedStateMod.relatedSessionView;
+    },
+    set relatedSessionView(v) {
+      relatedStateMod.setRelatedSessionView(v);
+    },
+    get relatedThreadViews() {
+      return relatedStateMod.relatedThreadViews;
+    },
+    get relatedThreadOperations() {
+      return relatedStateMod.relatedThreadOperations;
+    },
+    get sideCreationView() {
+      return relatedStateMod.sideCreationView;
+    },
+    get permissionWrites() {
+      return optStateMod.permissionWrites;
+    },
+    get drafts() {
+      return draftsMod.drafts;
+    },
+    get skillDrafts() {
+      return draftsMod.skillDrafts;
+    },
+    get attachmentDrafts() {
+      return draftsMod.attachmentDrafts;
+    },
+    get selectedSkills() {
+      return mainState.selectedSkills;
+    },
+    set selectedSkills(v) {
+      mainState.selectedSkills = v;
+    },
+    get location() {
+      return locationMock;
+    },
+    get history() {
+      return historyMock;
+    },
+    get document() {
+      return doc;
+    },
+    get sessionMenu() {
+      return shellStateMod.sessionMenu;
+    },
+    get sessionTools() {
+      return shellStateMod.sessionTools;
+    },
     set sessionTools(v) {
       const normalized = v ? { updateContext: noop, hideMobileOverlays: noop, ...v } : null;
-      sessionToolsRef = normalized;
       shellStateMod.setSessionTools(normalized);
     },
-    get readScope() { return threadCacheMod.readScope; },
-    set readScope(v) { threadCacheMod.setReadScope(v); },
-    get readCache() { return readCacheOverride; },
-    get threadDisplays() { return threadCacheMod.threadDisplays; },
+    get readScope() {
+      return threadCacheMod.readScope;
+    },
+    set readScope(v) {
+      threadCacheMod.setReadScope(v);
+    },
+    get readCache() {
+      return readCacheOverride;
+    },
+    get threadDisplays() {
+      return threadCacheMod.threadDisplays;
+    },
     $: sel => domMap.get(sel) || null,
     privateInputScope: v => capMod.privateInputScope(v),
     relatedOperationKey: r => relatedStateMod.relatedOperationKey(r),
     rememberRelatedView: (id, kind, parentThreadId, name = "", extra = {}) => {
-      const normalized = capMod.normalizeRelatedView({
-        scope: capMod.privateInputScope(stateMod.session),
-        threadId: id,
-        kind,
-        parentThreadId,
-        openedFromThreadId: extra.openedFromThreadId ?? parentThreadId,
-        name,
-        ephemeral: extra.ephemeral === true,
-      }, id);
+      const normalized = capMod.normalizeRelatedView(
+        {
+          scope: capMod.privateInputScope(stateMod.session),
+          threadId: id,
+          kind,
+          parentThreadId,
+          openedFromThreadId: extra.openedFromThreadId ?? parentThreadId,
+          name,
+          ephemeral: extra.ephemeral === true,
+        },
+        id,
+      );
       if (normalized) relatedStateMod.relatedThreadViews.set(id, normalized);
       return normalized;
     },
-    get threadUpdates() { return threadUpdates; },
+    get threadUpdates() {
+      return threadUpdates;
+    },
     composerAttachmentSnapshot: () => paneAttachments.snapshot(),
     setComposerAttachments: v => paneAttachments.set(v),
     rememberDraft: () => draftsMod.rememberDraft(),
@@ -2538,33 +2221,62 @@ async function sideCreationNavigationHarness() {
     startNewChat: (...args) => selMod.startNewChat(...args),
     openRelatedThread: (...args) => relatedMod.openRelatedThread(...args),
     adoptRelatedMenu: (...args) => relatedMod.adoptRelatedMenu(...args),
-    retireNativeSideThreads: (...args) => (customRetireNativeSideThreads ? customRetireNativeSideThreads(...args) : relatedMod.retireNativeSideThreads(...args)),
+    retireNativeSideThreads: (...args) =>
+      customRetireNativeSideThreads
+        ? customRetireNativeSideThreads(...args)
+        : relatedMod.retireNativeSideThreads(...args),
     runRelatedOperation: (...args) => relatedMod.runRelatedOperation(...args),
     requestSideCreationBack: () => relatedMod.requestSideCreationBack(),
-    returnToParentSession: () => (customReturnToParentSession ? customReturnToParentSession() : relatedMod.returnToParentSession()),
+    returnToParentSession: () =>
+      customReturnToParentSession ? customReturnToParentSession() : relatedMod.returnToParentSession(),
     receive: ev => eventsMod.receive(ev),
     openNotificationThread: id => {
       notifMod.setPendingNotificationOpen(id);
       notifMod.drainPendingNotificationOpen();
     },
-    set markVisibleThreadRead(fn) { customMarkVisibleThreadRead = fn; },
-    set currentModelId(fn) { customCurrentModelId = fn; },
-    set currentEffort(fn) { customCurrentEffort = fn; },
-    set subagentsEnabled(fn) { customSubagentsEnabled = fn; },
-    set loadSidebar(fn) { customLoadSidebar = fn; },
-    set reloadThread(fn) { customReloadThread = fn; },
-    set api(fn) { customApi = fn; },
-    set updateComposer(fn) { customUpdateComposer = fn; },
-    set rememberTranscript(fn) { customRememberTranscript = fn; },
-    set prepareRelatedSessionExit(fn) { customPrepareRelatedSessionExit = fn; },
-    set applySidebarThreadTitle(fn) { customApplySidebarThreadTitle = fn; },
-    set discardPersistentThreadDisplay(fn) { customDiscardPersistentThreadDisplay = fn; },
-    set returnToParentSessionFn(fn) { customReturnToParentSession = fn; },
-    set retireNativeSideThreadsFn(fn) { customRetireNativeSideThreads = fn; },
+    set markVisibleThreadRead(fn) {
+      customMarkVisibleThreadRead = fn;
+    },
+    set currentModelId(fn) {
+      customCurrentModelId = fn;
+    },
+    set currentEffort(fn) {
+      customCurrentEffort = fn;
+    },
+    set subagentsEnabled(fn) {
+      customSubagentsEnabled = fn;
+    },
+    set loadSidebar(fn) {
+      customLoadSidebar = fn;
+    },
+    set reloadThread(fn) {
+      customReloadThread = fn;
+    },
+    set api(fn) {
+      customApi = fn;
+    },
+    set updateComposer(fn) {
+      customUpdateComposer = fn;
+    },
+    set rememberTranscript(fn) {
+      customRememberTranscript = fn;
+    },
+    set prepareRelatedSessionExit(fn) {
+      customPrepareRelatedSessionExit = fn;
+    },
+    set applySidebarThreadTitle(fn) {
+      customApplySidebarThreadTitle = fn;
+    },
+    set returnToParentSessionFn(fn) {
+      customReturnToParentSession = fn;
+    },
+    set retireNativeSideThreadsFn(fn) {
+      customRetireNativeSideThreads = fn;
+    },
     // 通过真实 scheduleRelatedOperationCheck / receipt 流程执行真实 finishRelatedOperation
     async finishRelatedOperationViaReceipt(record, result) {
       const prevApi = customApi;
-      customApi = async (path) => {
+      customApi = async path => {
         if (path === `/api/receipts/${record.id}`) {
           return { state: "completed", result };
         }
@@ -2583,12 +2295,16 @@ async function sideCreationNavigationHarness() {
       }
     },
   };
+  linkState(context, mainState, ["selectedId", "thread", "creating", "transcriptChecking"]);
 
   // 允许单测关闭 subagentsEnabled
   const origOpenRelatedThread = relatedMod.openRelatedThread;
   context.openRelatedThread = async (item, kind, parentThreadId, opts) => {
     if (kind === "subagent" && customSubagentsEnabled && !customSubagentsEnabled()) {
-      stateMod.setSession({ ...stateMod.session, capabilities: { ...stateMod.session.capabilities, serviceSubagents: false } });
+      stateMod.setSession({
+        ...stateMod.session,
+        capabilities: { ...stateMod.session.capabilities, serviceSubagents: false },
+      });
     }
     return origOpenRelatedThread(item, kind, parentThreadId, opts);
   };
@@ -2607,10 +2323,31 @@ async function sideCreationNavigationHarness() {
   };
 
   return {
-    context, workspace, prompt, body, historyEntries, writes, menuChanges, preparedStates, notices,
-    disk, start, settle, loader, relatedStateMod, relatedMod, threadCacheMod, threadDisplayMod, stateMod, selMod,
-    get backCalls() { return backCalls; },
-    openSidebar: () => { sidebarOpen = true; },
+    context,
+    workspace,
+    prompt,
+    body,
+    historyEntries,
+    writes,
+    menuChanges,
+    preparedStates,
+    notices,
+    disk,
+    start,
+    settle,
+    loader,
+    relatedStateMod,
+    relatedMod,
+    threadCacheMod,
+    threadDisplayMod,
+    stateMod,
+    selMod,
+    get backCalls() {
+      return backCalls;
+    },
+    openSidebar: () => {
+      sidebarOpen = true;
+    },
     isSidebarOpen: () => sidebarOpen,
     async complete(operation) {
       creationReply.resolve(result);
@@ -2634,17 +2371,10 @@ async function approvalAreaHarness({
   if (inDockStage) stageClasses.add("composer-dock-stage");
   if (qaOverlap) stageClasses.add("is-qa-overlap");
   const queueEl = queueContext
-    ? {
-        hidden: queueContext.hidden === true,
-        getBoundingClientRect: () => ({ height: queueContext.height ?? 0 }),
-      }
+    ? { hidden: queueContext.hidden === true, getBoundingClientRect: () => ({ height: queueContext.height ?? 0 }) }
     : null;
-  const anchorEl = {
-    getBoundingClientRect: () => ({ height: anchorHeight }),
-  };
-  const composerArea = {
-    querySelector: selector => (selector === ".composer-anchor" ? anchorEl : null),
-  };
+  const anchorEl = { getBoundingClientRect: () => ({ height: anchorHeight }) };
+  const composerArea = { querySelector: selector => (selector === ".composer-anchor" ? anchorEl : null) };
   const stage = {
     classList: {
       contains: cls => stageClasses.has(cls),
@@ -2664,39 +2394,16 @@ async function approvalAreaHarness({
     isConnected: true,
     parentElement: stage,
     childElementCount: 1,
-    style: {
-      setProperty: (key, value) => styles.set(key, value),
-      removeProperty: key => styles.delete(key),
-    },
+    style: { setProperty: (key, value) => styles.set(key, value), removeProperty: key => styles.delete(key) },
   };
   const win = { visualViewport: viewport, innerHeight: 900, addEventListener: noop };
-  const loader = createHarnessModuleLoader({
-    mocks: {
-      "ui/popup.js": { activePopup: null, fitPopup: noop },
-      "core/pane-registry.js": {
-        closeAllPaneMenus: noop,
-        getAllRegisteredConversationPanes: () => [],
-        getMainPaneComposer: () => null,
-        getMainPaneRef: ref => (ref === "approvalArea" ? root : null),
-        refitAllPaneMenus: noop,
-      },
-      "features/composer/claude-usage.js": { fitClaudeUsageTip: noop },
-      "features/composer/metrics.js": { closeContextUsageTip: noop, fitComposerMetrics: noop, fitContextUsageTip: noop },
-      "features/goal/state.js": { fitGoalEditor: noop },
-    },
-    globals: { window: win },
-  });
-  registerCleanup(() => loader.dispose());
+  const loader = loadFixture(
+    ["popup", "claudeUsage", "metrics", "goalState"],
+    { paneRegistry: { getMainPaneRef: ref => (ref === "approvalArea" ? root : null) } },
+    { window: win },
+  );
   const { fitApprovalArea } = await loader.importModule("features/composer/composer-menus.js");
-  return {
-    context: { window: win },
-    root,
-    stage,
-    queueEl,
-    anchorEl,
-    styles,
-    fit: () => fitApprovalArea(),
-  };
+  return { context: { window: win }, root, stage, queueEl, anchorEl, styles, fit: () => fitApprovalArea() };
 }
 
 // ======================== 夹具 4：sharedOrdinaryDraftHarness（原生 ESM） ========================
@@ -2723,8 +2430,12 @@ function sharedOrdinaryDraftHarness(initial = null) {
       refs: { prompt },
       attachments: {
         snapshot: () => currentAttachments.map(image => ({ ...image })),
-        restore: v => { currentAttachments = (v || []).map(image => ({ ...image })); },
-        clear: () => { currentAttachments = []; },
+        restore: v => {
+          currentAttachments = (v || []).map(image => ({ ...image }));
+        },
+        clear: () => {
+          currentAttachments = [];
+        },
         hasAttachments: () => currentAttachments.length > 0,
         isLoading: () => false,
       },
@@ -2761,7 +2472,9 @@ function sharedOrdinaryDraftHarness(initial = null) {
     const mocks = createCommonBaseMocks({
       doc,
       paneRegMock: paneReg.mock,
-      notice: () => { assert.fail("内存恢复存储不应报错"); },
+      notice: () => {
+        assert.fail("内存恢复存储不应报错");
+      },
       extra: {
         "core/stores.js": {
           readCache: { get: async () => null, put: asyncNoop },
@@ -2770,11 +2483,15 @@ function sharedOrdinaryDraftHarness(initial = null) {
         },
         "core/util.js": { randomId: () => `${name}-changed-goal` },
         "events-client.js": { createRemoteEventStream: () => null, sharedEventsAvailable: () => false },
-        "features/composer/creation-state.js": { creationBackend: () => "codex", creationInstanceId: () => "", creationProject: () => "" },
+        "features/composer/creation-state.js": {
+          creationBackend: () => "codex",
+          creationInstanceId: () => "",
+          creationProject: () => "",
+        },
         "features/composer/options-state.js": { draftPermissionBackends: new Map(), draftPermissionChoices: new Map() },
         "features/composer/prompt-editor.js": {
           sameSkills: (l, r) => JSON.stringify(l) === JSON.stringify(r),
-          serializeComposerPromptParts: text => ({ prompt: text, skills: [], fileMentions: [], inlineQuotesWithRanges: [] }),
+          serializeComposerPromptParts: plainPromptParts,
           syncSelectedSkillsFromPrompt: noop,
         },
         "features/composer/skill-catalog.js": { stopCatalogRefresh: noop },
@@ -2784,7 +2501,9 @@ function sharedOrdinaryDraftHarness(initial = null) {
         "features/goal/state.js": {
           goalComposerAction: () => false,
           restoreGoalComposerDrafts: noop,
-          setSelectedGoal: v => { mainState.selectedGoal = v; },
+          setSelectedGoal: v => {
+            mainState.selectedGoal = v;
+          },
           stopGoalLiveTimer: noop,
         },
         "features/messages/activity-state.js": { stopActivityTimer: noop },
@@ -2869,17 +2588,16 @@ function sharedOrdinaryDraftHarness(initial = null) {
       },
     });
 
-    const loader = createHarnessModuleLoader({
+    const loader = loadConfigured({
       mocks,
-      globals: { document: doc, window: { addEventListener: noop, removeEventListener: noop }, location: new URL("https://remote.test/") },
+      globals: {
+        document: doc,
+        window: { addEventListener: noop, removeEventListener: noop },
+        location: new URL("https://remote.test/"),
+      },
     });
-    registerCleanup(() => loader.dispose());
 
-    const [stateMod, draftsMod, lifecycleMod] = await Promise.all([
-      loader.importModule("core/state.js"),
-      loader.importModule("features/composer/drafts.js"),
-      loader.importModule("features/session/lifecycle.js"),
-    ]);
+    const [stateMod, draftsMod, lifecycleMod] = await loadModules(loader, ["coreState", "drafts", "lifecycle"]);
 
     stateMod.setSession({ device: { id: "shared-device", createdAtMs: 1 } });
     draftsMod.setRecoveryScope(scope);
@@ -2891,16 +2609,19 @@ function sharedOrdinaryDraftHarness(initial = null) {
     }
 
     const context = {
-      get drafts() { return draftsMod.drafts; },
-      get selectedSkills() { return mainState.selectedSkills; },
-      set selectedSkills(v) { mainState.selectedSkills = v; },
-      get selectedGoal() { return mainState.selectedGoal; },
-      set selectedGoal(v) { mainState.selectedGoal = v; },
-      get currentAttachments() { return currentAttachments; },
-      set currentAttachments(v) { currentAttachments = v; },
+      get drafts() {
+        return draftsMod.drafts;
+      },
+      get currentAttachments() {
+        return currentAttachments;
+      },
+      set currentAttachments(v) {
+        currentAttachments = v;
+      },
       rememberDraft: () => draftsMod.rememberDraft(),
       suspendPage: () => lifecycleMod.suspendPage(),
     };
+    linkState(context, mainState, ["selectedSkills", "selectedGoal"]);
     const settled = () => Promise.all([...draftsMod.draftWrites.values()].map(write => write.promise));
     const input = async value => {
       prompt.value = value;
@@ -2917,11 +2638,7 @@ function sharedOrdinaryDraftHarness(initial = null) {
 
 async function threadDisplayCacheHarness() {
   const persisted = [];
-  const mainState = {
-    selectedId: "main",
-    creating: false,
-    thread: null,
-  };
+  const mainState = { selectedId: "main", creating: false, thread: null };
   const paneReg = createPaneRegistryStub(mainState);
   const mocks = createCommonBaseMocks({
     paneRegMock: paneReg.mock,
@@ -2980,27 +2697,23 @@ async function threadDisplayCacheHarness() {
     },
   });
 
-  const loader = createHarnessModuleLoader({ mocks });
-  registerCleanup(() => loader.dispose());
-  const [stateMod, cacheMod, displayMod] = await Promise.all([
-    loader.importModule("core/state.js"),
-    loader.importModule("features/session/thread-cache.js"),
-    loader.importModule("features/session/thread-display.js"),
-  ]);
+  const loader = loadConfigured({ mocks });
+  const [stateMod, cacheMod, displayMod] = await loadModules(loader, ["coreState", "threadCache", "threadDisplay"]);
   stateMod.setSession({ device: { id: "display-device", createdAtMs: 1 } });
   cacheMod.setReadScope(JSON.stringify(["display-device", 1]));
 
   const context = {
-    get session() { return stateMod.session; },
-    set session(v) { stateMod.setSession(v); },
-    get selectedId() { return mainState.selectedId; },
-    set selectedId(v) { mainState.selectedId = v; },
-    get thread() { return mainState.thread; },
-    set thread(v) { mainState.thread = v; },
+    get session() {
+      return stateMod.session;
+    },
+    set session(v) {
+      stateMod.setSession(v);
+    },
     rememberThreadDisplay: (...args) => displayMod.rememberThreadDisplay(...args),
     rememberBackgroundThreadDisplay: (...args) => displayMod.rememberBackgroundThreadDisplay(...args),
     currentThreadDisplay: (...args) => cacheMod.currentThreadDisplay(...args),
   };
+  linkState(context, mainState, ["selectedId", "thread"]);
   return { context, persisted, loader, stateMod, cacheMod, displayMod };
 }
 
@@ -3008,12 +2721,7 @@ async function cachedControlsHarness() {
   const persisted = [];
   const goal = makeEl("section");
   const queue = makeEl("section");
-  const mainState = {
-    selectedId: "main",
-    creating: false,
-    thread: null,
-    turns: new Map(),
-  };
+  const mainState = { selectedId: "main", creating: false, thread: null, turns: new Map() };
   const paneReg = createPaneRegistryStub(mainState, { refs: { goalArea: goal, queuedArea: queue } });
   const doc = {
     hidden: false,
@@ -3031,7 +2739,9 @@ async function cachedControlsHarness() {
       "core/stores.js": {
         readCache: {
           get: async () => null,
-          put: async (scope, kind, id, value) => { persisted.push({ scope, kind, id, value: structuredClone(value) }); },
+          put: async (scope, kind, id, value) => {
+            persisted.push({ scope, kind, id, value: structuredClone(value) });
+          },
         },
         recoveryStore: { observe: async () => null },
         transcriptCache: { get: () => null, put: noop, remove: noop },
@@ -3102,18 +2812,17 @@ async function cachedControlsHarness() {
     },
   });
 
-  const loader = createHarnessModuleLoader({
+  const loader = loadConfigured({
     mocks,
     globals: { document: doc, window: { addEventListener: noop, removeEventListener: noop } },
   });
-  registerCleanup(() => loader.dispose());
 
-  const [stateMod, cacheMod, displayMod, goalStatusMod, queueMod] = await Promise.all([
-    loader.importModule("core/state.js"),
-    loader.importModule("features/session/thread-cache.js"),
-    loader.importModule("features/session/thread-display.js"),
-    loader.importModule("features/goal/status.js"),
-    loader.importModule("features/queue/queue.js"),
+  const [stateMod, cacheMod, displayMod, goalStatusMod, queueMod] = await loadModules(loader, [
+    "coreState",
+    "threadCache",
+    "threadDisplay",
+    "status",
+    "queue",
   ]);
 
   stateMod.setSession({ device: { id: "display-device", createdAtMs: 1 } });
@@ -3142,34 +2851,31 @@ async function cachedControlsHarness() {
     queueMod.renderQueueArea(queue);
   };
   const context = {
-    get session() { return stateMod.session; },
-    set session(v) { stateMod.setSession(v); },
-    get selectedId() { return mainState.selectedId; },
-    set selectedId(v) { mainState.selectedId = v; },
-    get thread() { return mainState.thread; },
-    set thread(v) { mainState.thread = v; },
+    get session() {
+      return stateMod.session;
+    },
+    set session(v) {
+      stateMod.setSession(v);
+    },
     rememberThreadDisplay: (...args) => displayMod.rememberThreadDisplay(...args),
     rememberBackgroundThreadDisplay: (...args) => displayMod.rememberBackgroundThreadDisplay(...args),
     currentThreadDisplay: (...args) => cacheMod.currentThreadDisplay(...args),
   };
+  linkState(context, mainState, ["selectedId", "thread"]);
   return { context, persisted, goal, queue, display, render };
 }
 
 // ======================== 夹具 6：delayFeedbackHarness（原生 ESM） ========================
 
 async function delayFeedbackHarness() {
-  let now = 100000, nextTimer = 0;
-  const timers = new Map(), notices = [];
+  let now = 100000;
+  let nextTimer = 0;
+  const timers = new Map();
+  const notices = [];
   const disk = createMemoryStorage();
   const area = makeEl("div");
   const approvalArea = makeEl("div");
-  const mainState = {
-    selectedId: "main",
-    selectionVersion: 1,
-    creating: false,
-    thread: null,
-    sending: null,
-  };
+  const mainState = { selectedId: "main", selectionVersion: 1, creating: false, thread: null, sending: null };
   const paneReg = createPaneRegistryStub(mainState, { refs: { pendingArea: area, approvalArea } });
   const doc = {
     hidden: false,
@@ -3182,7 +2888,11 @@ async function delayFeedbackHarness() {
     addEventListener: noop,
     removeEventListener: noop,
   };
-  class FakeDate extends Date { static now() { return now; } }
+  class FakeDate extends Date {
+    static now() {
+      return now;
+    }
+  }
 
   let customReloadThread = asyncNoop;
   let customReceiptResponse = null;
@@ -3208,7 +2918,9 @@ async function delayFeedbackHarness() {
       },
       "core/util.js": { randomId: () => "delay-id-1" },
       "features/approval-deck.js": {
-        applyCompactApprovalDeck: (root, cards) => { root.replaceChildren(...cards); },
+        applyCompactApprovalDeck: (root, cards) => {
+          root.replaceChildren(...cards);
+        },
         collectExistingApprovalCards: () => new Map(),
       },
       "features/approval-requests.js": {
@@ -3227,9 +2939,7 @@ async function delayFeedbackHarness() {
         pendingFeedbackReady: record => record?.state === "unknown" || record?.receiptState === "unknown",
       },
       "features/conversation/live-store.js": { removeLiveThreadStore: noop },
-      "features/conversation/pending.js": {
-        resolvePending: () => assert.fail("显示提示不能查询回执"),
-      },
+      "features/conversation/pending.js": { resolvePending: () => assert.fail("显示提示不能查询回执") },
       "features/conversation/receipt-context.js": {
         captureReceiptOwner: () => ({}),
         receiptActivityForPayload: () => null,
@@ -3245,18 +2955,15 @@ async function delayFeedbackHarness() {
         goalComposerRecoveries: new Map(),
         goalRecordThreadId: record => record.payload.threadId,
       },
-      "features/goal/status.js": {
-        createGoalStatusController: () => ({ render: noop }),
-      },
+      "features/goal/status.js": { createGoalStatusController: () => ({ render: noop }) },
       "features/messages/media.js": {
         resolvePendingFileReferencesInRoot: noop,
-        setMarkdown: (el, text) => { el.textContent = text; },
+        setMarkdown: (el, text) => {
+          el.textContent = text;
+        },
       },
       "features/messages/message-edit.js": { editingMessage: null, setEditingMessage: noop },
-      "features/queue/queue.js": {
-        finishQueueDrag: noop,
-        reconcileQueuedEditRecovery: noop,
-      },
+      "features/queue/queue.js": { finishQueueDrag: noop, reconcileQueuedEditRecovery: noop },
       "features/queue/state.js": {
         editingQueuedMessage: null,
         getPaneEditingQueuedMessage: () => null,
@@ -3285,10 +2992,7 @@ async function delayFeedbackHarness() {
         sessionInstanceEnabled: () => true,
       },
       "features/session/thread-cache.js": { currentThreadDisplay: () => mainState.thread },
-      "features/sidebar/deletion-state.js": {
-        threadDeleted: () => false,
-        threadDeletionLocked: () => false,
-      },
+      "features/sidebar/deletion-state.js": { threadDeleted: () => false, threadDeletionLocked: () => false },
       "ui/mobile-screen.js": {
         acquireWorkspaceInertLock: () => noop,
         clearMobileScreenRoutes: noop,
@@ -3301,7 +3005,7 @@ async function delayFeedbackHarness() {
     },
   });
 
-  const loader = createHarnessModuleLoader({
+  const loader = loadConfigured({
     mocks,
     globals: {
       Date: FakeDate,
@@ -3309,11 +3013,14 @@ async function delayFeedbackHarness() {
       window: { addEventListener: noop, removeEventListener: noop, innerWidth: 1280, innerHeight: 800 },
       sessionStorage: disk,
       localStorage: createMemoryStorage(),
-      setTimeout: (callback, delay) => { const id = ++nextTimer; timers.set(id, { callback, at: now + delay }); return id; },
+      setTimeout: (callback, delay) => {
+        const id = ++nextTimer;
+        timers.set(id, { callback, at: now + delay });
+        return id;
+      },
       clearTimeout: id => timers.delete(id),
     },
   });
-  registerCleanup(() => loader.dispose());
 
   const [
     stateMod,
@@ -3327,18 +3034,18 @@ async function delayFeedbackHarness() {
     approvalsMod,
     composerMod,
     auxCtrlMod,
-  ] = await Promise.all([
-    loader.importModule("core/state.js"),
-    loader.importModule("core/actions.js"),
-    loader.importModule("features/conversation/pending-state.js"),
-    loader.importModule("features/conversation/pending-store.js"),
-    loader.importModule("features/conversation/compaction.js"),
-    loader.importModule("features/session/related-state.js"),
-    loader.importModule("features/session/related.js"),
-    loader.importModule("features/approval-state.js"),
-    loader.importModule("features/approvals.js"),
-    loader.importModule("features/composer/composer.js"),
-    loader.importModule("features/composer/session-aux-controller.js"),
+  ] = await loadModules(loader, [
+    "coreState",
+    "coreActions",
+    "pendingState",
+    "pendingStore",
+    "compaction",
+    "relatedState",
+    "related",
+    "approvalState",
+    "approvals",
+    "composerComposer",
+    "sessionAuxController",
   ]);
 
   stateMod.setSession({
@@ -3401,23 +3108,46 @@ async function delayFeedbackHarness() {
   });
 
   const context = {
-    get session() { return stateMod.session; },
-    set session(v) { stateMod.setSession(v); },
-    get selectedId() { return mainState.selectedId; },
-    set selectedId(v) { mainState.selectedId = v; },
-    get selectionVersion() { return mainState.selectionVersion; },
-    set selectionVersion(v) { mainState.selectionVersion = v; },
-    get pageLeaving() { return stateMod.getPageLeaving(); },
-    set pageLeaving(v) { stateMod.setPageLeaving(v); },
-    get document() { return doc; },
-    get pending() { return pendingStateMod.pending; },
-    set pending(v) { pendingStateMod.setPending(v); },
-    get thread() { return mainState.thread; },
-    set thread(v) { mainState.thread = v; },
-    get compactions() { return compactionMod.compactions; },
-    get relatedThreadOperations() { return relatedStateMod.relatedThreadOperations; },
-    get questionReplyReceipts() { return approvalStateMod.questionReplyReceipts; },
-    get approvalReplies() { return approvalStateMod.approvalReplies; },
+    get session() {
+      return stateMod.session;
+    },
+    set session(v) {
+      stateMod.setSession(v);
+    },
+
+    get pageLeaving() {
+      return stateMod.getPageLeaving();
+    },
+    set pageLeaving(v) {
+      stateMod.setPageLeaving(v);
+    },
+    get document() {
+      return doc;
+    },
+    get pending() {
+      return pendingStateMod.pending;
+    },
+    set pending(v) {
+      pendingStateMod.setPending(v);
+    },
+    get thread() {
+      return mainState.thread;
+    },
+    set thread(v) {
+      mainState.thread = v;
+    },
+    get compactions() {
+      return compactionMod.compactions;
+    },
+    get relatedThreadOperations() {
+      return relatedStateMod.relatedThreadOperations;
+    },
+    get questionReplyReceipts() {
+      return approvalStateMod.questionReplyReceipts;
+    },
+    get approvalReplies() {
+      return approvalStateMod.approvalReplies;
+    },
     element: makeEl,
     button: makeBtn,
     privateInputScope: value => JSON.stringify([value?.device?.id, value?.device?.createdAtMs]),
@@ -3427,8 +3157,12 @@ async function delayFeedbackHarness() {
     receiveCompactionLifecycle: (ev, params) => compactionMod.receiveCompactionLifecycle(ev, params),
     updateBlockingApprovalControls: (card, key) => approvalStateMod.updateBlockingApprovalControls(card, key),
     renderApprovals: () => (customRenderApprovals ? customRenderApprovals() : approvalsMod.renderApprovals()),
-    set renderApprovalsFn(fn) { customRenderApprovals = fn; },
-    set reloadThread(fn) { customReloadThread = fn; },
+    set renderApprovalsFn(fn) {
+      customRenderApprovals = fn;
+    },
+    set reloadThread(fn) {
+      customReloadThread = fn;
+    },
     // 通过真实 resolveCompactionReceipt -> api("/api/receipts/...") 走真实 applyCompactionReceipt
     async applyCompactionReceipt(id, receiptId, receipt) {
       const cur = compactionMod.compactions.get(id);
@@ -3441,6 +3175,7 @@ async function delayFeedbackHarness() {
       composerMod.syncPendingFeedbackTimer();
     },
   };
+  linkState(context, mainState, ["selectedId", "selectionVersion"]);
 
   const advance = async milliseconds => {
     const target = now + milliseconds;
@@ -3460,7 +3195,12 @@ async function delayFeedbackHarness() {
       action,
       deviceId: "device-a",
       time: now,
-      payload: { threadId: "main", messageId: "q", editId: "edit", ...(action === "setGoal" ? { goalMode: true } : {}) },
+      payload: {
+        threadId: "main",
+        messageId: "q",
+        editId: "edit",
+        ...(action === "setGoal" ? { goalMode: true } : {}),
+      },
       draft: { text: "保留草稿" },
     };
     pendingStoreMod.savePending(record);
@@ -3483,9 +3223,17 @@ async function initialPageHarness({ readOnly = false, suppress = false } = {}) {
   const locationMock = new URL("https://remote.test/");
   const historyEntries = [{ state: {}, url: locationMock.href }];
   const historyMock = {
-    get state() { return historyEntries[0].state; },
-    pushState(state, _t, url) { locationMock.href = new URL(url, locationMock.href).href; historyEntries[0] = { state, url: locationMock.href }; },
-    replaceState(state, _t, url) { locationMock.href = new URL(url, locationMock.href).href; historyEntries[0] = { state, url: locationMock.href }; },
+    get state() {
+      return historyEntries[0].state;
+    },
+    pushState(state, _t, url) {
+      locationMock.href = new URL(url, locationMock.href).href;
+      historyEntries[0] = { state, url: locationMock.href };
+    },
+    replaceState(state, _t, url) {
+      locationMock.href = new URL(url, locationMock.href).href;
+      historyEntries[0] = { state, url: locationMock.href };
+    },
   };
   const prompt = makeEl("div", "prompt-editor");
   const threadTitle = makeEl("h1");
@@ -3523,7 +3271,12 @@ async function initialPageHarness({ readOnly = false, suppress = false } = {}) {
     selectedGoal: null,
   };
   const paneReg = createPaneRegistryStub(mainState, {
-    refs: { prompt, messages: messagesNode, projectSelect: domMap.get("#project-select"), projectSelectSlot: projectSlot },
+    refs: {
+      prompt,
+      messages: messagesNode,
+      projectSelect: domMap.get("#project-select"),
+      projectSelectSlot: projectSlot,
+    },
   });
 
   let stateModRef = null;
@@ -3536,7 +3289,10 @@ async function initialPageHarness({ readOnly = false, suppress = false } = {}) {
         recoveryStore: { observe: async () => null },
         transcriptCache: { get: () => null, put: noop, remove: noop },
       },
-      "events-client.js": { createRemoteEventStream: () => ({ readyState: 1, close: noop }), sharedEventsAvailable: () => true },
+      "events-client.js": {
+        createRemoteEventStream: () => ({ readyState: 1, close: noop }),
+        sharedEventsAvailable: () => true,
+      },
       "features/approval-requests.js": { mergeBlockingRequestsRead: noop, recoverQuestionReceipts: asyncNoop },
       "features/composer/composer.js": { clearPendingFeedbackTimer: noop },
       "features/composer/new-chat.js": { resetComposerOptions: noop },
@@ -3544,15 +3300,20 @@ async function initialPageHarness({ readOnly = false, suppress = false } = {}) {
         focusPromptEnd: noop,
         requestPromptEndFocus: noop,
         sameSkills: (l, r) => JSON.stringify(l) === JSON.stringify(r),
-        serializeComposerPromptParts: text => ({ prompt: text, skills: [], fileMentions: [], inlineQuotesWithRanges: [] }),
+        serializeComposerPromptParts: plainPromptParts,
         syncRequestedPromptEndFocus: noop,
         syncSelectedSkillsFromPrompt: noop,
       },
-      "features/composer/scheduled-message.js": { reloadScheduledMessages: asyncNoop, retireScheduledMessageRead: noop },
+      "features/composer/scheduled-message.js": {
+        reloadScheduledMessages: asyncNoop,
+        retireScheduledMessageRead: noop,
+      },
       "features/composer/scheduled-state.js": { setSelectedScheduledAt: noop },
       "features/composer/selected-skills.js": { renderSelectedSkills: noop },
       "features/composer/skill-catalog.js": {
-        setSelectedSkills: v => { mainState.selectedSkills = Array.isArray(v) ? v : []; },
+        setSelectedSkills: v => {
+          mainState.selectedSkills = Array.isArray(v) ? v : [];
+        },
         stopCatalogRefresh: noop,
       },
       "features/composer/metrics.js": { closeContextUsageTip: noop },
@@ -3573,7 +3334,9 @@ async function initialPageHarness({ readOnly = false, suppress = false } = {}) {
       "features/goal/state.js": {
         goalComposerAction: () => false,
         restoreGoalComposerDrafts: noop,
-        setSelectedGoal: v => { mainState.selectedGoal = v; },
+        setSelectedGoal: v => {
+          mainState.selectedGoal = v;
+        },
         stopGoalLiveTimer: noop,
         stopGoalLiveTimerFor: noop,
       },
@@ -3622,7 +3385,9 @@ async function initialPageHarness({ readOnly = false, suppress = false } = {}) {
       "features/session/thread-display.js": { rememberThreadDisplay: noop, restoreReadViews: asyncNoop },
       "features/shell-state.js": { sessionMenu: null, sessionTools: null },
       "features/shell.js": {
-        applyWorkspaceWindowMode: () => { assert.equal(stateModRef.session, latest); },
+        applyWorkspaceWindowMode: () => {
+          assert.equal(stateModRef.session, latest);
+        },
         installSessionWindowTitleSync: noop,
         shell: () => {
           threadTitle.textContent = "远程会话";
@@ -3632,7 +3397,11 @@ async function initialPageHarness({ readOnly = false, suppress = false } = {}) {
       },
       "features/sidebar/deletion-state.js": { threadDeleted: () => false },
       "features/sidebar/list-state.js": { setSidebarRequest: noop, sidebarRequest: null },
-      "features/sidebar/list.js": { loadSidebar: () => sidebarRead.promise, renderSidebar: noop, stopClientUnreadBadgePolling: noop },
+      "features/sidebar/list.js": {
+        loadSidebar: () => sidebarRead.promise,
+        renderSidebar: noop,
+        stopClientUnreadBadgePolling: noop,
+      },
       "features/sidebar/mobile-drawer.js": { closeMobileSidebar: noop },
     },
   });
@@ -3660,17 +3429,19 @@ async function initialPageHarness({ readOnly = false, suppress = false } = {}) {
   });
   let lifecycleModRef = null;
   registerCleanup(() => {
-    try { lifecycleModRef?.stopConnectionPoll?.(); } catch {}
+    try {
+      lifecycleModRef?.stopConnectionPoll?.();
+    } catch {}
     loader.dispose();
   });
 
-  const [stateMod, actionsMod, selStateMod, selMod, draftsMod, lifecycleMod] = await Promise.all([
-    loader.importModule("core/state.js"),
-    loader.importModule("core/actions.js"),
-    loader.importModule("features/conversation/selection-state.js"),
-    loader.importModule("features/conversation/selection.js"),
-    loader.importModule("features/composer/drafts.js"),
-    loader.importModule("features/session/lifecycle.js"),
+  const [stateMod, actionsMod, selStateMod, selMod, draftsMod, lifecycleMod] = await loadModules(loader, [
+    "coreState",
+    "coreActions",
+    "selectionState",
+    "conversationSelection",
+    "drafts",
+    "lifecycle",
   ]);
   stateModRef = stateMod;
   lifecycleModRef = lifecycleMod;
@@ -3683,7 +3454,9 @@ async function initialPageHarness({ readOnly = false, suppress = false } = {}) {
     loadPaneSkillChoices: asyncNoop,
     loadSidebar: () => sidebarRead.promise,
     loadSkillChoices: asyncNoop,
-    mutate: async (...args) => { writes.push(args); },
+    mutate: async (...args) => {
+      writes.push(args);
+    },
     receive: noop,
     receiveSharedSettings: noop,
     reconnectChangedAuthorization: asyncNoop,
@@ -3712,14 +3485,13 @@ async function initialPageHarness({ readOnly = false, suppress = false } = {}) {
   });
 
   const context = {
-    get creating() { return mainState.creating; },
-    set creating(v) { mainState.creating = v; },
-    get selectedId() { return mainState.selectedId; },
-    set selectedId(v) { mainState.selectedId = v; },
-    get drafts() { return draftsMod.drafts; },
+    get drafts() {
+      return draftsMod.drafts;
+    },
     $: sel => domMap.get(sel) || null,
     connectPage: () => lifecycleMod.connect(),
   };
+  linkState(context, mainState, ["creating", "selectedId"]);
 
   return { context, prompt, sidebarRead, writes, settle };
 }
@@ -3728,10 +3500,12 @@ async function initialPageHarness({ readOnly = false, suppress = false } = {}) {
 
 for (const source of ["online", "manual"])
   test(`${source}通过真实HTTP和事件线路绕过30秒网络退避，成功前仍禁止普通请求`, async () => {
-    const h = await transportRecoveryHarness(), pending = h.context.pending;
+    const h = await transportRecoveryHarness();
+    const pending = h.context.pending;
     try {
       await h.establishCooldown();
-      const before = h.calls.length, reply = h.holdSession();
+      const before = h.calls.length;
+      const reply = h.holdSession();
       if (source === "online") h.fire("online");
       else void h.indicator.onclick();
       await h.flush();
@@ -3742,12 +3516,17 @@ for (const source of ["online", "manual"])
       assert.equal(h.indicator.disabled, true);
       assert.equal(h.indicator.attributes.get("aria-busy"), "true");
       assert.equal(h.catalogReads.length, 0);
-      await assert.rejects(h.context.requestRemote("/api/read/thread", { method: "POST" }, r => r.json()),
-        error => error.notSubmitted === true);
+      await assert.rejects(
+        h.context.requestRemote("/api/read/thread", { method: "POST" }, r => r.json()),
+        error => error.notSubmitted === true,
+      );
       const duplicate = h.indicator.onclick();
-      h.fire("online"); await h.flush();
+      h.fire("online");
+      await h.flush();
       assert.equal(h.calls.length, before + 1, "点击与在线事件合并为一次探测");
-      reply.resolve(h.json(h.snapshot())); await duplicate; await h.flush();
+      reply.resolve(h.json(h.snapshot()));
+      await duplicate;
+      await h.flush();
       assert.equal(h.sockets.length, 2, "探测成功后事件通道立即重新握手");
       assert.equal(h.sockets[1].time, 17000);
       assert.equal(h.indicator.disabled, false);
@@ -3755,11 +3534,16 @@ for (const source of ["online", "manual"])
       assert.equal(h.pendingWrite.signal.aborted, false);
       assert.equal(h.context.drafts.get("main"), "保留普通草稿");
       assert.equal(h.writes.length, 0);
-    } finally { h.dispose(); }
+    } finally {
+      h.dispose();
+    }
   });
 
-
-for (const [status, headers] of [[429, {}], [429, { "Retry-After": "60" }], [503, { "Retry-After": "60" }]])
+for (const [status, headers] of [
+  [429, {}],
+  [429, { "Retry-After": "60" }],
+  [503, { "Retry-After": "60" }],
+])
   test(`手动探测保留HTTP ${status}及${headers["Retry-After"] || "默认"}限流等待`, async () => {
     const h = await transportRecoveryHarness();
     try {
@@ -3767,24 +3551,34 @@ for (const [status, headers] of [[429, {}], [429, { "Retry-After": "60" }], [503
         h.calls.push("limited");
         return jsonResponse({ message: "limited" }, status, headers);
       };
-      await assert.rejects(h.context.raceRemoteRead("/api/session", { method: "GET" }, response => {
-        if (!response.ok) throw new Error("limited");
-        return response.json();
-      }, () => {}));
+      await assert.rejects(
+        h.context.raceRemoteRead(
+          "/api/session",
+          { method: "GET" },
+          response => {
+            if (!response.ok) throw new Error("limited");
+            return response.json();
+          },
+          () => {},
+        ),
+      );
       await h.indicator.onclick();
       assert.equal(h.calls.length, 1, "手动点击不能越过服务端限流");
       assert.match(h.notices.at(-1), /服务暂时限制请求/);
       assert.equal(h.indicator.disabled, false);
-    } finally { h.dispose(); }
+    } finally {
+      h.dispose();
+    }
   });
-
 
 test("显式点击在浏览器offline标记尚未更新时仍执行只读探测", async () => {
   const h = await transportRecoveryHarness();
   try {
     await h.establishCooldown();
     h.context.navigator.onLine = false;
-    const before = h.calls.length, reply = h.holdSession(), probe = h.indicator.onclick();
+    const before = h.calls.length;
+    const reply = h.holdSession();
+    const probe = h.indicator.onclick();
     await h.flush();
     assert.equal(h.calls.length, before + 1);
     assert.equal(h.calls.at(-1).path, "/api/session");
@@ -3793,36 +3587,44 @@ test("显式点击在浏览器offline标记尚未更新时仍执行只读探测"
     await probe;
     assert.equal(h.indicator.disabled, false);
     assert.equal(h.writes.length, 0);
-  } finally { h.dispose(); }
+  } finally {
+    h.dispose();
+  }
 });
-
 
 test("手动探测失败会释放按钮，下次点击仍能越过网络退避，迟到页面结果不弹提示", async () => {
   const h = await transportRecoveryHarness();
   try {
     await h.establishCooldown();
-    const first = h.holdSession(), failed = h.indicator.onclick();
+    const first = h.holdSession();
+    const failed = h.indicator.onclick();
     await h.flush();
-    first.reject(new TypeError("network unavailable")); await failed;
+    first.reject(new TypeError("network unavailable"));
+    await failed;
     assert.equal(h.indicator.disabled, false);
     assert.equal(h.notices.length, 1);
-    const count = h.calls.length, second = h.holdSession(), recovered = h.indicator.onclick();
+    const count = h.calls.length;
+    const second = h.holdSession();
+    const recovered = h.indicator.onclick();
     await h.flush();
     assert.equal(h.calls.length, count + 1);
     h.context.pageLeaving = true;
-    second.reject(new TypeError("late failure")); await recovered;
+    second.reject(new TypeError("late failure"));
+    await recovered;
     assert.equal(h.notices.length, 1, "已离开页面不得弹出旧请求错误");
     assert.equal(h.context.pending.id, "original-write");
     assert.equal(h.pendingWrite.signal.aborted, false);
-  } finally { h.dispose(); }
+  } finally {
+    h.dispose();
+  }
 });
-
 
 for (const phase of ["connecting", "retrying", "open"])
   test(`成功探测处理${phase}事件通道，只重新建立过时握手或解除旧退避`, async () => {
     const h = await transportRecoveryHarness();
     try {
-      h.context.openStream(); await h.flush();
+      h.context.openStream();
+      await h.flush();
       const original = h.sockets[0].socket;
       if (phase === "retrying") original.onerror();
       if (phase === "open") {
@@ -3831,55 +3633,74 @@ for (const phase of ["connecting", "retrying", "open"])
         original.onopen();
       }
       h.setNetworkReady();
-      await h.indicator.onclick(); await h.flush();
+      await h.indicator.onclick();
+      await h.flush();
       assert.equal(h.sockets.length, phase === "open" ? 1 : 2);
-      assert.ok(h.sockets.every(entry => entry.time === 1000), "成功探测后不得等待旧重试或握手超时");
+      assert.ok(
+        h.sockets.every(entry => entry.time === 1000),
+        "成功探测后不得等待旧重试或握手超时",
+      );
       if (phase === "retrying") {
-        h.sockets.at(-1).socket.onopen(); await h.flush();
+        h.sockets.at(-1).socket.onopen();
+        await h.flush();
         await h.advance(2000);
         assert.equal(h.sockets.length, 2, "已恢复的连接不能被外层旧重试计时器再次关闭");
       }
       assert.equal(h.writes.length, 0);
-    } finally { h.dispose(); }
+    } finally {
+      h.dispose();
+    }
   });
-
 
 test("手动恢复退役旧onopen探测，旧取消错误不覆盖新连接或弹出提示", async () => {
   const h = await transportRecoveryHarness();
   try {
-    h.context.openStream(); await h.flush();
-    h.sockets[0].socket.onopen(); await h.flush();
+    h.context.openStream();
+    await h.flush();
+    h.sockets[0].socket.onopen();
+    await h.flush();
     assert.equal(h.calls.filter(call => call.path === "/api/session").length, 1);
     // 生产代码对同网络代次 <1000ms 的在途 /api/session 直接复用；推进时钟至 2000ms（初始 1000ms）使旧 onopen 探测达到滞留退役阈值。
     await h.advance(2000);
     h.setNetworkReady();
-    await h.indicator.onclick(); await h.flush();
+    await h.indicator.onclick();
+    await h.flush();
     assert.equal(h.calls.filter(call => call.path === "/api/session").length, 2);
     assert.equal(h.context.connected, true);
     assert.deepEqual(h.notices, []);
     assert.equal(h.indicator.disabled, false);
-  } finally { h.dispose(); }
+  } finally {
+    h.dispose();
+  }
 });
-
 
 test("HTTP探测成功但WebSocket构造失败时保留新退避，不递归重连", async () => {
   const h = await transportRecoveryHarness();
   let attempts = 0;
   try {
-    h.context.WebSocket = class { constructor() { attempts++; throw new Error("socket unavailable"); } };
-    h.context.openStream(); await h.flush();
+    h.context.WebSocket = class {
+      constructor() {
+        attempts++;
+        throw new Error("socket unavailable");
+      }
+    };
+    h.context.openStream();
+    await h.flush();
     assert.equal(attempts, 1);
     h.setNetworkReady();
-    await h.indicator.onclick(); await h.flush();
+    await h.indicator.onclick();
+    await h.flush();
     assert.equal(attempts, 2);
     assert.equal(h.indicator.disabled, false);
     assert.equal(h.context.connected, false);
-  } finally { h.dispose(); }
+  } finally {
+    h.dispose();
+  }
 });
 
-
 test("准备导航但仍停留原页面时，beforeunload 不关闭实时连接或连接轮询", async () => {
-  const h = await connectionRecoveryHarness(), original = h.context.stream;
+  const h = await connectionRecoveryHarness();
+  const original = h.context.stream;
   h.context.connected = true;
   h.context.startConnectionPoll("device-a");
   const poll = h.context.connect.poll;
@@ -3891,9 +3712,9 @@ test("准备导航但仍停留原页面时，beforeunload 不关闭实时连接�
   assert.equal(h.pendingWrite.signal.aborted, false);
 });
 
-
 test("发送状态诊断区分未读完整、回执和压缩锁定，只在状态变化时记录计数", async () => {
-  const events = [], receipt = { id: "original-write" };
+  const events = [];
+  const receipt = { id: "original-write" };
   const host = makeEl("div", "composer-host");
   const messagesEl = makeEl("div", "messages");
   let activeFlag = false;
@@ -3908,15 +3729,17 @@ test("发送状态诊断区分未读完整、回执和压缩锁定，只在状�
     visible: true,
     bindingEpoch: 1,
     root: host,
-    capabilities: { allowCreating: false, writable: true, queuedEdit: false, claudeUsage: false, recordDiagnostics: true },
-    state: {
-      selectedId: "main",
-      creating: false,
-      thread: null,
-      turns: new Map(),
-      selectionVersion: 1,
+    capabilities: {
+      allowCreating: false,
+      writable: true,
+      queuedEdit: false,
+      claudeUsage: false,
+      recordDiagnostics: true,
     },
-    get threadId() { return this.state.selectedId; },
+    state: { selectedId: "main", creating: false, thread: null, turns: new Map(), selectionVersion: 1 },
+    get threadId() {
+      return this.state.selectedId;
+    },
     refs: { composerHost: host, messages: messagesEl },
     isActiveThread: () => activeFlag,
     syncTabState: noop,
@@ -3984,13 +3807,13 @@ test("发送状态诊断区分未读完整、回执和压缩锁定，只在状�
           isSessionMissing: () => false,
           resolveSessionComposerMode: () => ({ action: "send", queueMode: false }),
         },
-        "features/goal/state.js": {
-          antigravityUnsupportedGoalControl: () => false,
-          goalComposerPlaceholder: () => "",
-        },
+        "features/goal/state.js": { antigravityUnsupportedGoalControl: () => false, goalComposerPlaceholder: () => "" },
         "features/messages/media-state.js": { openImagePreview: noop },
         "features/messages/message-edit.js": { editingMessage: null, queuedEditSubmittingAction: () => null },
-        "features/queue/queued-edit.js": { maybeEditLastQueuedMessageFromKeydown: () => false, undoQueuedMessageEdit: asyncNoop },
+        "features/queue/queued-edit.js": {
+          maybeEditLastQueuedMessageFromKeydown: () => false,
+          undoQueuedMessageEdit: asyncNoop,
+        },
         "features/queue/state.js": {
           editingQueuedMessage: null,
           getPaneEditingQueuedMessage: () => null,
@@ -4069,7 +3892,9 @@ test("发送状态诊断区分未读完整、回执和压缩锁定，只在状�
           supportsModelFastMode: () => false,
         },
         "features/composer/options-state.js": {
-          get modelsLoadedAt() { return modelsLoadedAtValue; },
+          get modelsLoadedAt() {
+            return modelsLoadedAtValue;
+          },
           permissionSelections: new Map(),
           permissionWrites: new Map(),
           remoteFastState: null,
@@ -4096,71 +3921,58 @@ test("发送状态诊断区分未读完整、回执和压缩锁定，只在状�
           resizeEditorInput: noop,
           resolvePromptSelectionRange: () => null,
           sameSkills: () => true,
-          serializeComposerPromptParts: text => ({ prompt: text, skills: [], fileMentions: [], inlineQuotesWithRanges: [] }),
+          serializeComposerPromptParts: plainPromptParts,
           serializePromptSelectionForClipboard: () => null,
           setPromptSelection: noop,
-          syncPromptContent: (el, value) => { if (el) el._text = String(value ?? ""); },
+          syncPromptContent: (el, value) => {
+            if (el) el._text = String(value ?? "");
+          },
           syncSelectedSkillsFromPrompt: noop,
         },
         "features/composer/scheduled-state.js": { scheduledTimeLabel: () => "" },
         "features/composer/selected-skills.js": { renderSelectedSkills: noop },
-        "features/composer/session-aux-controller.js": {
-          createSessionAuxController: () => new Proxy({
-            renderGoalStatus: noop,
-            renderPendingArea: noop,
-            renderQueueArea: noop,
-            renderScheduledArea: noop,
-            renderApprovals: noop,
-            syncMetrics: noop,
-            fitApprovalArea: noop,
-            syncPendingFeedbackTimer: noop,
-            dispose: noop,
-          }, { get: (t, p) => (p in t ? t[p] : noop) }),
-        },
+        "features/composer/session-aux-controller.js": { createSessionAuxController: mockAuxController },
         "features/composer/session-menu-controller.js": {
-          createSessionMenuController: () => new Proxy({
-            closeAll: noop,
-            closeSkillMenu: noop,
-            updateSkillMenu: noop,
-            closeFileMentionMenu: noop,
-            updateFileMentionMenu: noop,
-            refitMenus: noop,
-            dispose: noop,
-          }, { get: (t, p) => (p in t ? t[p] : noop) }),
+          createSessionMenuController: () =>
+            mockComposerController({
+              closeAll: noop,
+              closeSkillMenu: noop,
+              updateSkillMenu: noop,
+              closeFileMentionMenu: noop,
+              updateFileMentionMenu: noop,
+              refitMenus: noop,
+              dispose: noop,
+            }),
         },
         "features/composer/session-send-controller.js": {
-          createSessionSendController: () => new Proxy({
-            isFastWriting: () => false,
-            isSending: () => false,
-            isStopping: () => false,
-            hasPendingReceipt: () => Boolean(pendingReceipt),
-            currentPendingReceipt: () => pendingReceipt,
-            isReceiptSending: () => false,
-            getPendingReceipt: () => pendingReceipt,
-            send: asyncNoop,
-            stop: asyncNoop,
-            rememberDraft: noop,
-            clearSubmittedInput: noop,
-            dispose: noop,
-          }, { get: (t, p) => (p in t ? t[p] : noop) }),
+          createSessionSendController: () =>
+            mockComposerController({
+              isFastWriting: () => false,
+              isSending: () => false,
+              isStopping: () => false,
+              hasPendingReceipt: () => Boolean(pendingReceipt),
+              currentPendingReceipt: () => pendingReceipt,
+              isReceiptSending: () => false,
+              getPendingReceipt: () => pendingReceipt,
+              send: asyncNoop,
+              stop: asyncNoop,
+              rememberDraft: noop,
+              clearSubmittedInput: noop,
+              dispose: noop,
+            }),
         },
-        "features/composer/skill-catalog.js": {
-          availableSkillsForContext: () => [],
-          setSelectedSkills: noop,
-        },
+        "features/composer/skill-catalog.js": { availableSkillsForContext: () => [], setSelectedSkills: noop },
         "features/conversation/pending-state.js": {
-          get pending() { return pendingReceipt; },
+          get pending() {
+            return pendingReceipt;
+          },
         },
         "features/quotes/model.js": {
           quoteConflictReason: () => "",
           splitQuotesByPlacement: () => ({ blockQuotes: [], inlineQuotes: [] }),
         },
-        "features/quotes/render.js": {
-          renderQuoteChipStrip: noop,
-        },
-        "features/settings/shared-state.js": {
-          sharedSettingsState: { settings: {} },
-        },
+        "features/quotes/render.js": { renderQuoteChipStrip: noop },
+        "features/settings/shared-state.js": { sharedSettingsState: { settings: {} } },
       },
     }),
     async loader => {
@@ -4209,14 +4021,14 @@ test("发送状态诊断区分未读完整、回执和压缩锁定，只在状�
       assert.ok(events.every(({ fields }) => Number.isInteger(fields.draftChars) && fields.attachmentCount === 0));
       composer.dispose?.();
     },
-    { globals: { document: fakeDoc, window: fakeWin, matchMedia: fakeWin.matchMedia } }
+    { globals: { document: fakeDoc, window: fakeWin, matchMedia: fakeWin.matchMedia } },
   );
 });
 
-
 for (const source of ["visibility", "cancelled-navigation", "pagehide-visible", "pagehide-pageshow"])
   test(`${source}通过实际生命周期事件恢复读取，保留草稿与未知回执`, async () => {
-    const h = await connectionRecoveryHarness(), pending = h.context.pending;
+    const h = await connectionRecoveryHarness();
+    const pending = h.context.pending;
     h.context.connected = true;
     h.context.startConnectionPoll("device-a");
     if (source === "cancelled-navigation") h.fire("beforeunload");
@@ -4243,10 +4055,10 @@ for (const source of ["visibility", "cancelled-navigation", "pagehide-visible", 
     assert.equal(h.writes.length, 0);
   });
 
-
 for (const source of ["open", "resync", "reconnected", "resume", "online", "manual"])
   test(`${source}恢复先完成连接探测，再自动读出原问题，未决写和草稿保持`, async () => {
-    const h = await connectionRecoveryHarness(), pending = h.context.pending;
+    const h = await connectionRecoveryHarness();
+    const pending = h.context.pending;
     const recovery = h.recover(source);
     await settle();
     assert.equal(h.probes.length, 1);
@@ -4264,7 +4076,10 @@ for (const source of ["open", "resync", "reconnected", "resume", "online", "manu
     await recovery;
     await settle();
     assert.equal(h.context.thread.requests[0].id, h.question.id);
-    assert.equal(h.frames.some(ids => ids.includes(h.question.id)), true);
+    assert.equal(
+      h.frames.some(ids => ids.includes(h.question.id)),
+      true,
+    );
     assert.equal(h.context.pending, pending);
     assert.equal(h.context.pending.state, "unknown");
     assert.equal(h.pendingWrite.signal.aborted, false);
@@ -4274,18 +4089,48 @@ for (const source of ["open", "resync", "reconnected", "resume", "online", "manu
     assert.equal(h.notices.length, 0);
   });
 
-
 for (const [label, invalidate, latest] of [
-  ["旧事件流", context => { context.stream = { readyState: 1 }; }],
-  ["旧原生连接代次", context => { ++context.nativeConnectionVersion; }],
-  ["旧连接周期", context => { ++context.connectionCycleVersion; }],
-  ["旧轮询代次", context => { ++context.connectionPollVersion; }],
-  ["已离开页面", context => { context.pageLeaving = true; }],
-  ["设备授权已更换", context => { context.session = { device: { id: "device-b", createdAtMs: 1 } }; }],
+  [
+    "旧事件流",
+    context => {
+      context.stream = { readyState: 1 };
+    },
+  ],
+  [
+    "旧原生连接代次",
+    context => {
+      ++context.nativeConnectionVersion;
+    },
+  ],
+  [
+    "旧连接周期",
+    context => {
+      ++context.connectionCycleVersion;
+    },
+  ],
+  [
+    "旧轮询代次",
+    context => {
+      ++context.connectionPollVersion;
+    },
+  ],
+  [
+    "已离开页面",
+    context => {
+      context.pageLeaving = true;
+    },
+  ],
+  [
+    "设备授权已更换",
+    context => {
+      context.session = { device: { id: "device-b", createdAtMs: 1 } };
+    },
+  ],
   ["同设备授权范围已更换", () => {}, { device: { id: "device-a", createdAtMs: 2 } }],
 ])
   test(`${label}的探测结果不得派生当前会话或历史读取`, async () => {
-    const h = await connectionRecoveryHarness(), pending = h.context.pending;
+    const h = await connectionRecoveryHarness();
+    const pending = h.context.pending;
     h.context.connected = true;
     h.recover("online");
     await settle();
@@ -4301,13 +4146,20 @@ for (const [label, invalidate, latest] of [
     assert.equal(h.writes.length, 0);
   });
 
-
 for (const [label, source, prepare, latest] of [
-  ["WS仍在连接时手动刷新", "manual", context => { context.stream.readyState = 0; }, {}],
+  [
+    "WS仍在连接时手动刷新",
+    "manual",
+    context => {
+      context.stream.readyState = 0;
+    },
+    {},
+  ],
   ["原生尚未就绪时open核对原回执", "open", () => {}, { serviceConnected: false }],
 ])
   test(`${label}只要session探测已应用就允许补读原问题`, async () => {
-    const h = await connectionRecoveryHarness(), pending = h.context.pending;
+    const h = await connectionRecoveryHarness();
+    const pending = h.context.pending;
     prepare(h.context);
     const recovery = h.recover(source);
     await settle();
@@ -4331,9 +4183,9 @@ for (const [label, source, prepare, latest] of [
     assert.equal(h.writes.length, 0);
   });
 
-
 test("open探测被冷却拒绝后，既有轮询恢复连接会补出原问题，连续在线轮询不重复读全文", async () => {
-  const h = await connectionRecoveryHarness(), pending = h.context.pending;
+  const h = await connectionRecoveryHarness();
+  const pending = h.context.pending;
   const opened = h.recover("open");
   await settle();
   const unavailable = Object.assign(new Error("所有线路仍在冷却"), { notSubmitted: true });
@@ -4356,7 +4208,10 @@ test("open探测被冷却拒绝后，既有轮询恢复连接会补出原问题�
   await restored;
   await settle();
   assert.equal(h.context.thread.requests[0].id, h.question.id);
-  assert.equal(h.frames.some(ids => ids.includes(h.question.id)), true);
+  assert.equal(
+    h.frames.some(ids => ids.includes(h.question.id)),
+    true,
+  );
   for (let index = 2; index < 4; index++) {
     const online = h.poll();
     await settle();
@@ -4373,7 +4228,6 @@ test("open探测被冷却拒绝后，既有轮询恢复连接会补出原问题�
   assert.equal(h.context.questionDrafts.get(h.question.id), "保留未提交回答");
   assert.equal(h.writes.length, 0);
 });
-
 
 test("连接一直在线但只恢复旧消息、会话设置缺失时，既有轮询自动补读并保留草稿", async () => {
   const h = await connectionRecoveryHarness();
@@ -4395,9 +4249,9 @@ test("连接一直在线但只恢复旧消息、会话设置缺失时，既有�
   assert.equal(h.writes.length, 0);
 });
 
-
 test("恢复补读失败后下次在线探测重试读取，成功后停止补读而不重发消息", async () => {
-  const h = await connectionRecoveryHarness(), pending = h.context.pending;
+  const h = await connectionRecoveryHarness();
+  const pending = h.context.pending;
   h.context.connected = true;
   h.context.startConnectionPoll("device-a");
   h.recover("online");
@@ -4425,9 +4279,9 @@ test("恢复补读失败后下次在线探测重试读取，成功后停止补�
   assert.equal(h.writes.length, 0);
 });
 
-
 test("再次点击当前会话也提交已读，不能被同会话快速返回路径跳过", async () => {
-  const h = await sideCreationNavigationHarness(), reads = [];
+  const h = await sideCreationNavigationHarness();
+  const reads = [];
   h.context.markVisibleThreadRead = async (...args) => reads.push(args);
   h.context.thread = { id: "main", title: "M", status: { type: "idle" }, hasUnreadTurn: true };
   await h.context.selectThread("main");
@@ -4436,14 +4290,23 @@ test("再次点击当前会话也提交已读，不能被同会话快速返回�
   assert.equal(reads[0][1].opened, true);
 });
 
-
 test("PC 打开侧边会话交给右侧标签，不切换主会话、不改主草稿和历史", async () => {
-  const h = await sideCreationNavigationHarness(), opened = [];
-  const beforeHistory = JSON.stringify(h.historyEntries), beforeDraft = h.prompt.value;
-  h.context.sessionTools = { openSideThread: item => { opened.push(item); return true; } };
+  const h = await sideCreationNavigationHarness();
+  const opened = [];
+  const beforeHistory = JSON.stringify(h.historyEntries);
+  const beforeDraft = h.prompt.value;
+  h.context.sessionTools = {
+    openSideThread: item => {
+      opened.push(item);
+      return true;
+    },
+  };
   let ready = false;
-  await h.context.openRelatedThread({ id: "side-one", title: "侧边一" }, "side", "main",
-    { onViewReady: () => { ready = true; } });
+  await h.context.openRelatedThread({ id: "side-one", title: "侧边一" }, "side", "main", {
+    onViewReady: () => {
+      ready = true;
+    },
+  });
   assert.equal(opened.length, 1);
   assert.equal(opened[0].id, "side-one");
   assert.equal(h.context.selectedId, "main");
@@ -4453,15 +4316,26 @@ test("PC 打开侧边会话交给右侧标签，不切换主会话、不改主�
   assert.equal(ready, true);
 });
 
-
 test("侧边关联读取不完整时保留持久标签，完整列表才确认已移除", async () => {
-  const h = await sideCreationNavigationHarness(), c = h.context, closed = [];
+  const h = await sideCreationNavigationHarness();
+  const c = h.context;
+  const closed = [];
   const scope = c.privateInputScope(c.session);
   c.sessionTools = { closeThread: id => closed.push(id) };
-  c.relatedThreadViews.set("saved", { scope, threadId: "saved", kind: "side",
-    parentThreadId: "main", ephemeral: false });
-  c.relatedThreadViews.set("temporary", { scope, threadId: "temporary", kind: "side",
-    parentThreadId: "main", ephemeral: true });
+  c.relatedThreadViews.set("saved", {
+    scope,
+    threadId: "saved",
+    kind: "side",
+    parentThreadId: "main",
+    ephemeral: false,
+  });
+  c.relatedThreadViews.set("temporary", {
+    scope,
+    threadId: "temporary",
+    kind: "side",
+    parentThreadId: "main",
+    ephemeral: true,
+  });
   c.adoptRelatedMenu({ threadId: "main", subagents: [], sideThreads: [], sideThreadsComplete: false });
   await settle();
   assert.deepEqual(closed, ["temporary"]);
@@ -4471,34 +4345,49 @@ test("侧边关联读取不完整时保留持久标签，完整列表才确认�
   assert.ok(closed.includes("saved"));
 });
 
-
 test("关联列表和名称事件同步侧边标签标题，不依赖当前选中的会话", async () => {
-  const h = await sideCreationNavigationHarness(), c = h.context, titles = [];
+  const h = await sideCreationNavigationHarness();
+  const c = h.context;
+  const titles = [];
   c.sessionTools = { updateThreadTitle: (...values) => titles.push(values), closeThread: noop };
-  c.adoptRelatedMenu({ threadId: "main", subagents: [], sideThreads: [
-    { id: "side-a", title: "列表中的新名称", ephemeral: true }
-  ] });
+  c.adoptRelatedMenu({
+    threadId: "main",
+    subagents: [],
+    sideThreads: [{ id: "side-a", title: "列表中的新名称", ephemeral: true }],
+  });
   assert.deepEqual(titles, [["side-a", "列表中的新名称", "related"]]);
   c.receive({ method: "thread/name/updated", params: { threadId: "side-a", name: "命名事件的新名称" } });
   assert.deepEqual(titles.at(-1), ["side-a", "命名事件的新名称"]);
   assert.equal(c.selectedId, "main");
-  c.selectedId = "side-a"; c.thread = { id: "side-a", viewKind: "side", title: "旧名称" };
+  c.selectedId = "side-a";
+  c.thread = { id: "side-a", viewKind: "side", title: "旧名称" };
   c.receive({ method: "thread/name/updated", params: { threadId: "side-a", name: "当前侧边新名称" } });
   assert.equal(c.thread.title, "当前侧边新名称");
   assert.deepEqual(titles.at(-1), ["side-a", "当前侧边新名称"], "名称变化立即同步已打开标签，不依赖运行状态变化");
 });
 
-
 test("临时侧边关闭回执确认后清理对应标签，未确认关闭时保留", async () => {
-  const h = await sideCreationNavigationHarness(), c = h.context, closed = [];
+  const h = await sideCreationNavigationHarness();
+  const c = h.context;
+  const closed = [];
   c.sessionTools = { closeThread: (...values) => closed.push(values) };
-  const record = { id: "close-temporary", action: "closeSideThread", parentThreadId: "main",
-    threadId: "temporary-side", scope: c.privateInputScope(c.session), state: "pending" };
+  const record = {
+    id: "close-temporary",
+    action: "closeSideThread",
+    parentThreadId: "main",
+    threadId: "temporary-side",
+    scope: c.privateInputScope(c.session),
+    state: "pending",
+  };
   c.relatedThreadOperations.set(c.relatedOperationKey(record), record);
   c.selectedId = "other";
   // 未确认关闭（closed: false）时，回执检查拒绝按成功处理并保留标签
-  await c.finishRelatedOperationViaReceipt(record, { ok: true, threadId: record.threadId,
-    parentThreadId: "main", closed: false });
+  await c.finishRelatedOperationViaReceipt(record, {
+    ok: true,
+    threadId: record.threadId,
+    parentThreadId: "main",
+    closed: false,
+  });
   assert.equal(closed.length, 0);
   assert.equal(record.state, "unknown");
   assert.equal(record.terminalUnknown, true);
@@ -4507,15 +4396,21 @@ test("临时侧边关闭回执确认后清理对应标签，未确认关闭时�
   // 确认关闭（closed: true, ephemeral: true）后清理对应标签且不切换主会话
   record.state = "pending";
   c.relatedThreadOperations.set(c.relatedOperationKey(record), record);
-  await c.finishRelatedOperationViaReceipt(record, { ok: true, threadId: record.threadId,
-    parentThreadId: "main", closed: true, ephemeral: true });
+  await c.finishRelatedOperationViaReceipt(record, {
+    ok: true,
+    threadId: record.threadId,
+    parentThreadId: "main",
+    closed: true,
+    ephemeral: true,
+  });
   assert.deepEqual(closed, [["temporary-side", "side", null]]);
   assert.equal(c.selectedId, "other");
 });
 
-
 test("确认关闭侧边会话时关闭同文档标签，手机整页查看中则返回主会话", async () => {
-  const h = await sideCreationNavigationHarness(), c = h.context, closed = [];
+  const h = await sideCreationNavigationHarness();
+  const c = h.context;
+  const closed = [];
   c.selectedId = "main";
   c.sessionTools = { closeThread: (...args) => closed.push(args) };
   await c.retireNativeSideThreads(["temporary-side"]);
@@ -4523,8 +4418,13 @@ test("确认关闭侧边会话时关闭同文档标签，手机整页查看中�
   assert.equal(c.selectedId, "main", "主会话视图不变");
   // 手机整页查看该侧边时先标记为只读已关闭，再自动返回父会话
   c.selectedId = "temporary-side";
-  c.relatedSessionView = { threadId: c.selectedId, kind: "side", parentThreadId: "main",
-    ephemeral: true, scope: c.privateInputScope(c.session) };
+  c.relatedSessionView = {
+    threadId: c.selectedId,
+    kind: "side",
+    parentThreadId: "main",
+    ephemeral: true,
+    scope: c.privateInputScope(c.session),
+  };
   c.thread = { id: c.selectedId, viewKind: "side" };
   c.threadUpdates.length = 0;
   await c.retireNativeSideThreads(["temporary-side"]);
@@ -4534,35 +4434,58 @@ test("确认关闭侧边会话时关闭同文档标签，手机整页查看中�
   assert.equal(c.selectedId, "main");
 });
 
-
 test("菜单失败快照保留上次持久侧边行，临时侧边不由旧快照复活", async () => {
   const snapshots = [];
   let now = 10000;
   const loadQueue = [
-    { ok: true, threadId: "main", completedSubagentCount: 0, sideThreads: [{ id: "saved", ephemeral: false }, { id: "temporary", ephemeral: true }], sideThreadsComplete: true, subagents: [] },
-    { ok: true, threadId: "main", completedSubagentCount: 0, sideThreads: [{ id: "new", ephemeral: false }], sideThreadsComplete: false, subagents: [] },
-    { ok: true, threadId: "main", completedSubagentCount: 0, sideThreads: [], sideThreadsComplete: true, subagents: [] },
+    {
+      ok: true,
+      threadId: "main",
+      completedSubagentCount: 0,
+      sideThreads: [
+        { id: "saved", ephemeral: false },
+        { id: "temporary", ephemeral: true },
+      ],
+      sideThreadsComplete: true,
+      subagents: [],
+    },
+    {
+      ok: true,
+      threadId: "main",
+      completedSubagentCount: 0,
+      sideThreads: [{ id: "new", ephemeral: false }],
+      sideThreadsComplete: false,
+      subagents: [],
+    },
+    {
+      ok: true,
+      threadId: "main",
+      completedSubagentCount: 0,
+      sideThreads: [],
+      sideThreadsComplete: true,
+      subagents: [],
+    },
   ];
   await withHarnessMocks(
-    {
-      "platform.js": { isAndroidContainer: () => false },
-      "ui/position.js": { menuHorizontalLeft: () => 0 },
-      "ui/icons.js": { icon: makeIcon },
-      "format.js": { formatDurationMs: () => "1s" },
-      "session-status.js": { normalizeSessionStatus: () => null, sessionStatusPresentation: () => ({ state: "idle", label: "" }) },
-      "background-tasks.js": { backgroundTaskCount: () => null, normalizeBackgroundTasks: () => [], updateSessionMenuAria: noop },
-    },
+    mockModules(["platform", "position", "format", "sessionStatus", "backgroundTasks"], { icons: { icon: makeIcon } }),
     async loader => {
       const { mountSessionMenu } = await loader.importModule("session-menu.js");
       const menuApi = mountSessionMenu({
         trigger: makeEl("button"),
         getContext: () => ({
-          deviceId: "dev", cacheScope: "scope", threadId: "main", connected: true,
-          subagentsEnabled: true, sideThreadsEnabled: true, relatedScope: "dev:1",
+          deviceId: "dev",
+          cacheScope: "scope",
+          threadId: "main",
+          connected: true,
+          subagentsEnabled: true,
+          sideThreadsEnabled: true,
+          relatedScope: "dev:1",
         }),
         load: async () => loadQueue.shift(),
         onData: data => snapshots.push(Array.from(data.sideThreads, item => item.id)),
-        openChanges: noop, openFiles: noop, openBrowser: noop,
+        openChanges: noop,
+        openFiles: noop,
+        openBrowser: noop,
       });
       await menuApi.refresh({ background: true });
       assert.deepEqual(snapshots.at(-1), ["saved", "temporary"]);
@@ -4576,30 +4499,55 @@ test("菜单失败快照保留上次持久侧边行，临时侧边不由旧快�
     },
     {
       globals: {
-        Date: class extends Date { static now() { return now; } },
+        Date: class extends Date {
+          static now() {
+            return now;
+          }
+        },
         window: { addEventListener: noop, removeEventListener: noop, innerWidth: 1200, innerHeight: 800 },
         document: {
-          body: makeEl("body"), hidden: false, activeElement: null,
-          createElement: tag => makeEl(tag), addEventListener: noop, removeEventListener: noop,
-          querySelector: () => null, querySelectorAll: () => [],
+          body: makeEl("body"),
+          hidden: false,
+          activeElement: null,
+          createElement: tag => makeEl(tag),
+          addEventListener: noop,
+          removeEventListener: noop,
+          querySelector: () => null,
+          querySelectorAll: () => [],
         },
         matchMedia: () => ({ matches: false }),
-        setInterval: () => 1, clearInterval: noop, setTimeout: () => 1, clearTimeout: noop,
+        setInterval: () => 1,
+        clearInterval: noop,
+        setTimeout: () => 1,
+        clearTimeout: noop,
       },
-    }
+    },
   );
 });
 
-
 test("持久侧边关闭的迟到回执绑定原主会话，关闭隐藏标签不操作当前会话", async () => {
-  const h = await sideCreationNavigationHarness(), c = h.context, calls = [];
-  const record = { id: "close-record", action: "closeSideThread", parentThreadId: "main",
-    threadId: "saved-side", scope: c.privateInputScope(c.session), state: "pending" };
+  const h = await sideCreationNavigationHarness();
+  const c = h.context;
+  const calls = [];
+  const record = {
+    id: "close-record",
+    action: "closeSideThread",
+    parentThreadId: "main",
+    threadId: "saved-side",
+    scope: c.privateInputScope(c.session),
+    state: "pending",
+  };
   c.relatedThreadOperations.set(c.relatedOperationKey(record), record);
   c.selectedId = "other";
   c.sessionTools = { closeThread: (...values) => calls.push(values) };
-  await c.finishRelatedOperationViaReceipt(record, { ok: true, threadId: "saved-side", parentThreadId: "main",
-    closed: true, ephemeral: false, historyRetained: true });
+  await c.finishRelatedOperationViaReceipt(record, {
+    ok: true,
+    threadId: "saved-side",
+    parentThreadId: "main",
+    closed: true,
+    ephemeral: false,
+    historyRetained: true,
+  });
   assert.deepEqual(calls, [["saved-side", "side", "main"]]);
   assert.equal(c.selectedId, "other");
 
@@ -4608,8 +4556,13 @@ test("持久侧边关闭的迟到回执绑定原主会话，关闭隐藏标签�
   const body = makeEl("body");
   body.append(workspace);
   let ctxState = {
-    threadId: "main", deviceId: "device", connected: true, readOnly: false,
-    cwd: "E:/repo", backend: "codex", instanceId: "codex:local",
+    threadId: "main",
+    deviceId: "device",
+    connected: true,
+    readOnly: false,
+    cwd: "E:/repo",
+    backend: "codex",
+    instanceId: "codex:local",
   };
   let disposedPaneCount = 0;
   await withHarnessMocks(
@@ -4637,7 +4590,9 @@ test("持久侧边关闭的迟到回执绑定原主会话，关闭隐藏标签�
           setConnection: noop,
           updateTitle: noop,
           focusComposer: noop,
-          dispose: () => { disposedPaneCount += 1; },
+          dispose: () => {
+            disposedPaneCount += 1;
+          },
         }),
       });
       tools.openSideThread({ id: "saved-side", title: "持久侧边", parentThreadId: "main" });
@@ -4665,34 +4620,53 @@ test("持久侧边关闭的迟到回执绑定原主会话，关闭隐藏标签�
     {
       globals: {
         document: {
-          body, hidden: false, activeElement: null, documentElement: makeEl("html"),
-          createElement: tag => makeEl(tag), addEventListener: noop, removeEventListener: noop,
-          querySelector: () => null, querySelectorAll: () => [],
+          body,
+          hidden: false,
+          activeElement: null,
+          documentElement: makeEl("html"),
+          createElement: tag => makeEl(tag),
+          addEventListener: noop,
+          removeEventListener: noop,
+          querySelector: () => null,
+          querySelectorAll: () => [],
         },
         window: {
-          innerWidth: 1280, innerHeight: 800,
-          addEventListener: noop, removeEventListener: noop,
-          matchMedia: query => ({ matches: String(query || "").includes("min-width"), addEventListener: noop, removeEventListener: noop }),
+          innerWidth: 1280,
+          innerHeight: 800,
+          addEventListener: noop,
+          removeEventListener: noop,
+          matchMedia: query => ({
+            matches: String(query || "").includes("min-width"),
+            addEventListener: noop,
+            removeEventListener: noop,
+          }),
         },
         matchMedia: query => ({ matches: String(query || "").includes("min-width") }),
         localStorage: createMemoryStorage(),
         sessionStorage: createMemoryStorage(),
       },
-    }
+    },
   );
 });
 
-
 test("菜单及正文打开子智能体交给右侧只读标签，不切换主会话、草稿和历史", async () => {
-  const h = await sideCreationNavigationHarness(), opened = [];
-  const beforeHistory = JSON.stringify(h.historyEntries), beforeDraft = h.prompt.value;
+  const h = await sideCreationNavigationHarness();
+  const opened = [];
+  const beforeHistory = JSON.stringify(h.historyEntries);
+  const beforeDraft = h.prompt.value;
   h.context.sessionTools = {
-    openSubagent: (item, options) => { opened.push({ item, options }); return true; },
+    openSubagent: (item, options) => {
+      opened.push({ item, options });
+      return true;
+    },
     openSideThread: () => assert.fail("子智能体不能被当成可写侧边会话"),
   };
   let ready = false;
-  await h.context.openRelatedThread({ id: "agent-one", name: "子智能体一", ephemeral: true }, "subagent", "main",
-    { onViewReady: () => { ready = true; } });
+  await h.context.openRelatedThread({ id: "agent-one", name: "子智能体一", ephemeral: true }, "subagent", "main", {
+    onViewReady: () => {
+      ready = true;
+    },
+  });
   assert.equal(opened.length, 1);
   assert.equal(opened[0].item.id, "agent-one");
   assert.equal(opened[0].item.ephemeral, true);
@@ -4707,7 +4681,6 @@ test("菜单及正文打开子智能体交给右侧只读标签，不切换主�
   assert.equal(opened.length, 1, "能力关闭后不能打开子智能体标签");
 });
 
-
 test("新建侧边继承主会话尚未发送的模型和深度，创建后更改主会话不改原请求", async () => {
   const h = await sideCreationNavigationHarness();
   h.context.thread.model = "parent-previous";
@@ -4716,21 +4689,28 @@ test("新建侧边继承主会话尚未发送的模型和深度，创建后更�
   h.context.currentEffort = () => "xhigh";
   const operation = h.start();
   assert.equal(h.writes.length, 1);
-  assert.deepEqual(JSON.parse(JSON.stringify(h.writes[0].payload)),
-    { threadId: "main", model: "parent-selected", reasoningEffort: "xhigh" });
+  assert.deepEqual(JSON.parse(JSON.stringify(h.writes[0].payload)), {
+    threadId: "main",
+    model: "parent-selected",
+    reasoningEffort: "xhigh",
+  });
   h.context.currentModelId = () => "later-choice";
   await h.complete(operation);
   assert.equal(h.writes.length, 1);
   assert.equal(h.writes[0].payload.model, "parent-selected");
 });
 
-
 test("侧边创建等待主会话权限保存，重复点击仅创建一次", async () => {
   const h = await sideCreationNavigationHarness();
   let finish;
-  h.context.permissionWrites.set("main", { scope: h.context.privateInputScope(h.context.session),
-    completion: new Promise(resolve => { finish = resolve; }) });
-  const first = h.start(), second = h.start();
+  h.context.permissionWrites.set("main", {
+    scope: h.context.privateInputScope(h.context.session),
+    completion: new Promise(resolve => {
+      finish = resolve;
+    }),
+  });
+  const first = h.start();
+  const second = h.start();
   assert.equal(h.writes.length, 0);
   assert.equal(h.context.relatedThreadOperations.size, 0);
   finish(true);
@@ -4740,13 +4720,16 @@ test("侧边创建等待主会话权限保存，重复点击仅创建一次", as
   await second.promise;
 });
 
-
 test("等待主会话权限期间保存失败或切换会话，不创建侧边也不留待核对操作", async () => {
   for (const changedThread of [false, true]) {
     const h = await sideCreationNavigationHarness();
     let finish;
-    h.context.permissionWrites.set("main", { scope: h.context.privateInputScope(h.context.session),
-      completion: new Promise(resolve => { finish = resolve; }) });
+    h.context.permissionWrites.set("main", {
+      scope: h.context.privateInputScope(h.context.session),
+      completion: new Promise(resolve => {
+        finish = resolve;
+      }),
+    });
     const operation = h.start();
     if (changedThread) h.context.selectedId = "other";
     finish(changedThread);
@@ -4757,13 +4740,16 @@ test("等待主会话权限期间保存失败或切换会话，不创建侧边�
   }
 });
 
-
 test("PC 新建侧边直接显示右侧等待标签，成功沿用原回执且主会话始终可操作", async () => {
-  const h = await sideCreationNavigationHarness(), opened = [];
+  const h = await sideCreationNavigationHarness();
+  const opened = [];
   let closed = 0;
   h.context.sessionTools = {
     openSideCreation: () => ({ update() {}, close: () => closed++ }),
-    openSideThread: item => { opened.push(item); return true; },
+    openSideThread: item => {
+      opened.push(item);
+      return true;
+    },
   };
   const operation = h.start();
   assert.ok(operation.view.dock);
@@ -4784,13 +4770,19 @@ test("PC 新建侧边直接显示右侧等待标签，成功沿用原回执且�
   assert.equal(operation.record.autoOpen, true);
 });
 
-
 test("PC 关闭新建等待标签后，迟到成功只登记侧边关系，不强行再打开", async () => {
-  const h = await sideCreationNavigationHarness(), opened = [];
+  const h = await sideCreationNavigationHarness();
+  const opened = [];
   let dismiss;
   h.context.sessionTools = {
-    openSideCreation: options => { dismiss = options.onClose; return { update() {}, close() {} }; },
-    openSideThread: item => { opened.push(item); return true; },
+    openSideCreation: options => {
+      dismiss = options.onClose;
+      return { update() {}, close() {} };
+    },
+    openSideThread: item => {
+      opened.push(item);
+      return true;
+    },
   };
   const operation = h.start();
   dismiss();
@@ -4805,12 +4797,15 @@ test("PC 关闭新建等待标签后，迟到成功只登记侧边关系，不�
   assert.equal(h.writes.length, 1);
 });
 
-
 test("PC 只隐藏等待面板时仍登记并接替创建结果，保留面板隐藏状态", async () => {
-  const h = await sideCreationNavigationHarness(), opened = [];
+  const h = await sideCreationNavigationHarness();
+  const opened = [];
   h.context.sessionTools = {
     openSideCreation: () => ({ isVisible: () => false, update() {}, close() {} }),
-    openSideThread: (item, options) => { opened.push({ item, options }); return true; },
+    openSideThread: (item, options) => {
+      opened.push({ item, options });
+      return true;
+    },
   };
   const operation = h.start();
   await h.complete(operation);
@@ -4820,7 +4815,6 @@ test("PC 只隐藏等待面板时仍登记并接替创建结果，保留面板�
   assert.equal(h.context.selectedId, "main");
   assert.equal(h.writes.length, 1);
 });
-
 
 test("新建侧边快捷键兼容 Ctrl+Alt+S 与 Cmd+Option+S，手机、只读与子智能体面板不触发", async () => {
   const calls = [];
@@ -4836,26 +4830,44 @@ test("新建侧边快捷键兼容 Ctrl+Alt+S 与 Cmd+Option+S，手机、只读�
     createCommonBaseMocks({
       paneRegMock: paneReg.mock,
       extra: {
-        "core/state.js": { getConnected: () => true, getPageLeaving: () => false, session: { device: { id: "d1" }, capabilities: { serviceSideThreads: true } }, getSidebar: () => null },
+        "core/state.js": {
+          getConnected: () => true,
+          getPageLeaving: () => false,
+          session: { device: { id: "d1" }, capabilities: { serviceSideThreads: true } },
+          getSidebar: () => null,
+        },
         "core/stores.js": { readCache: { get: async () => null }, transcriptCache: { remove: noop } },
         "core/util.js": { randomId: () => "op-shortcut" },
         "ui/mobile-screen.js": {
-          acquireWorkspaceInertLock: () => noop, clearMobileScreenRoutes: noop, enterMobileScreen: noop,
-          exitMobileScreen: noop, hasTopModalOrPopup: () => false, releaseWorkspaceInertLock: noop, trapMobileScreenTabFocus: () => noop,
+          acquireWorkspaceInertLock: () => noop,
+          clearMobileScreenRoutes: noop,
+          enterMobileScreen: noop,
+          exitMobileScreen: noop,
+          hasTopModalOrPopup: () => false,
+          releaseWorkspaceInertLock: noop,
+          trapMobileScreenTabFocus: () => noop,
         },
         "features/composer/model-choice.js": { currentEffort: () => "", currentModelId: () => "" },
         "features/composer/options-state.js": { permissionWrites: new Map() },
         "features/composer/send-state.js": { pendingFeedbackReady: () => false },
         "features/conversation/live-store.js": { removeLiveThreadStore: noop },
         "features/conversation/selection-state.js": {
-          relatedSelectionVersion: 0, setRelatedReturnTranscript: noop, setRelatedSelectionVersion: noop,
-          setSuppressAutomaticNewChat: noop, syncThreadHash: noop,
+          relatedSelectionVersion: 0,
+          setRelatedReturnTranscript: noop,
+          setRelatedSelectionVersion: noop,
+          setSuppressAutomaticNewChat: noop,
+          syncThreadHash: noop,
         },
         "features/messages/user-content.js": { markVisibleThreadRead: asyncNoop },
         "features/session/capabilities.js": {
-          antigravityThreadId: () => false, normalizeRelatedView: v => v, privateInputScope: () => "d1",
-          sideThreadsEnabled: () => true, subagentsEnabled: () => true, threadOwnedElsewhere: () => false,
-          threadReadOnly: () => readOnlyFlag, validRelatedThreadId: () => true,
+          antigravityThreadId: () => false,
+          normalizeRelatedView: v => v,
+          privateInputScope: () => "d1",
+          sideThreadsEnabled: () => true,
+          subagentsEnabled: () => true,
+          threadOwnedElsewhere: () => false,
+          threadReadOnly: () => readOnlyFlag,
+          validRelatedThreadId: () => true,
         },
         "features/session/side-panel.js": { requestSideComposerFocus: noop },
         "features/shell-state.js": {
@@ -4866,19 +4878,31 @@ test("新建侧边快捷键兼容 Ctrl+Alt+S 与 Cmd+Option+S，手机、只读�
       },
     }),
     async loader => {
-      const [actionsMod, relatedMod] = await Promise.all([
-        loader.importModule("core/actions.js"),
-        loader.importModule("features/session/related.js"),
-      ]);
+      const [actionsMod, relatedMod] = await loadModules(loader, ["coreActions", "related"]);
       actionsMod.registerActions({
         closeComposerMenus: noop,
-        mutate: async action => { calls.push(action); return { ok: true, threadId: "created", parentThreadId: "main" }; },
-        reloadThread: asyncNoop, renderMessages: noop, renderSidebar: noop,
-        retryConnectionRecovery: noop, selectThread: asyncNoop, showWelcome: noop, updateComposer: noop,
+        mutate: async action => {
+          calls.push(action);
+          return { ok: true, threadId: "created", parentThreadId: "main" };
+        },
+        reloadThread: asyncNoop,
+        renderMessages: noop,
+        renderSidebar: noop,
+        retryConnectionRecovery: noop,
+        selectThread: asyncNoop,
+        showWelcome: noop,
+        updateComposer: noop,
       });
       const key = changes => ({
-        key: "s", code: "KeyS", ctrlKey: true, altKey: true, metaKey: false,
-        preventDefault() { this.defaultPrevented = true; }, ...changes,
+        key: "s",
+        code: "KeyS",
+        ctrlKey: true,
+        altKey: true,
+        metaKey: false,
+        preventDefault() {
+          this.defaultPrevented = true;
+        },
+        ...changes,
       });
       const windows = key();
       assert.equal(relatedMod.handleSideThreadShortcut(windows), true);
@@ -4890,8 +4914,14 @@ test("新建侧边快捷键兼容 Ctrl+Alt+S 与 Cmd+Option+S，手机、只读�
       assert.equal(relatedMod.handleSideThreadShortcut(key({ ctrlKey: false, metaKey: true, key: "ß" })), true);
       await settle();
       relatedStateMod.relatedThreadOperations.clear();
-      for (const changes of [{ repeat: true }, { isComposing: true }, { shiftKey: true }, { altKey: false },
-        { getModifierState: () => true }, { code: "KeyA", key: "a" }])
+      for (const changes of [
+        { repeat: true },
+        { isComposing: true },
+        { shiftKey: true },
+        { altKey: false },
+        { getModifierState: () => true },
+        { code: "KeyA", key: "a" },
+      ])
         assert.equal(relatedMod.handleSideThreadShortcut(key(changes)), false);
       desktopMatch = false;
       assert.equal(relatedMod.handleSideThreadShortcut(key()), false);
@@ -4918,20 +4948,26 @@ test("新建侧边快捷键兼容 Ctrl+Alt+S 与 Cmd+Option+S，手机、只读�
         matchMedia: () => ({ matches: desktopMatch }),
         sessionStorage: createMemoryStorage(),
       },
-    }
+    },
   );
 });
 
-
 test("隐藏的侧边标签即使请求打开确认也不标记已读，显示后沿用原确认流程", async () => {
-  const calls = [], readNotified = [], synced = [];
+  const calls = [];
+  const readNotified = [];
+  const synced = [];
   const doc = { hidden: false, documentElement: makeEl("html") };
   const pane = {
     threadId: "side-a",
-    disposed: false, visible: false,
+    disposed: false,
+    visible: false,
     state: {
-      thread: { id: "side-a", hasUnreadTurn: true }, historyInitialized: true, historyError: "",
-      transcriptChecking: false, followMessages: true, messageVersion: 1,
+      thread: { id: "side-a", hasUnreadTurn: true },
+      historyInitialized: true,
+      historyError: "",
+      transcriptChecking: false,
+      followMessages: true,
+      messageVersion: 1,
     },
     callbacks: { onThreadRead: id => readNotified.push(id) },
     syncTabState: force => synced.push(force),
@@ -4947,11 +4983,20 @@ test("隐藏的侧边标签即使请求打开确认也不标记已读，显示�
   await withHarnessMocks(
     createCommonBaseMocks({
       paneRegMock: createPaneRegistryStub({
-        selectedId: "main", thread: { id: "main" }, historyInitialized: true,
-        historyError: "", transcriptChecking: false, followMessages: true, messageVersion: 1,
+        selectedId: "main",
+        thread: { id: "main" },
+        historyInitialized: true,
+        historyError: "",
+        transcriptChecking: false,
+        followMessages: true,
+        messageVersion: 1,
       }).mock,
       extra: {
-        "core/state.js": { getConnected: () => true, session: { device: { id: "fixture-device" } }, getSidebar: () => null },
+        "core/state.js": {
+          getConnected: () => true,
+          session: { device: { id: "fixture-device" } },
+          getSidebar: () => null,
+        },
         "features/session/capabilities.js": { isActiveThread: () => false, threadActionReadOnly: () => false },
         "features/sidebar/deletion-state.js": { threadDeleted: () => false, threadDeletionLocked: () => false },
         "features/sidebar/list-state.js": {
@@ -4959,20 +5004,17 @@ test("隐藏的侧边标签即使请求打开确认也不标记已读，显示�
           recentPrioritySelectionSuppressions: new Set(),
           sidebarReadRefreshSuppressions: new Set(),
         },
-        "features/sidebar/read-state.js": {
-          markSidebarThreadReadLocally: noop,
-          syncSideThreadUnread: noop,
-        },
+        "features/sidebar/read-state.js": { markSidebarThreadReadLocally: noop, syncSideThreadUnread: noop },
         "features/shell-state.js": { sessionMenu: { markSideThreadRead: noop } },
       },
     }),
     async loader => {
-      const [actionsMod, userContentMod] = await Promise.all([
-        loader.importModule("core/actions.js"),
-        loader.importModule("features/messages/user-content.js"),
-      ]);
+      const [actionsMod, userContentMod] = await loadModules(loader, ["coreActions", "userContent"]);
       actionsMod.registerActions({
-        mutate: async (...args) => { calls.push(args); return { ok: true }; },
+        mutate: async (...args) => {
+          calls.push(args);
+          return { ok: true };
+        },
         renderSidebar: noop,
       });
       await userContentMod.markVisibleThreadRead("side-a", { opened: true, pane });
@@ -4986,13 +5028,14 @@ test("隐藏的侧边标签即使请求打开确认也不标记已读，显示�
       assert.deepEqual(readNotified, ["side-a"]);
       assert.deepEqual(synced, [true]);
     },
-    { globals: { document: doc, window: { addEventListener: noop, removeEventListener: noop }, setTimeout: () => 1 } }
+    { globals: { document: doc, window: { addEventListener: noop, removeEventListener: noop }, setTimeout: () => 1 } },
   );
 });
 
-
 test("页面可见性监听同步主页面与所有同文档侧边面板租约，手机侧边输入框延迟聚焦一次", async () => {
-  const handlers = new Map(), focused = [], presenceCalls = [];
+  const handlers = new Map();
+  const focused = [];
+  const presenceCalls = [];
   const doc = {
     hidden: false,
     documentElement: makeEl("html"),
@@ -5000,8 +5043,11 @@ test("页面可见性监听同步主页面与所有同文档侧边面板租约�
     addEventListener: (name, fn) => handlers.set(name, fn),
   };
   const prompt = {
-    isConnected: true, isContentEditable: true, disabled: false,
-    closest: () => null, focus: options => focused.push(options.preventScroll),
+    isConnected: true,
+    isContentEditable: true,
+    disabled: false,
+    closest: () => null,
+    focus: options => focused.push(options.preventScroll),
   };
   const mainState = {
     selectedId: "side-a",
@@ -5017,11 +5063,17 @@ test("页面可见性监听同步主页面与所有同文档侧边面板租约�
     createCommonBaseMocks({
       doc,
       paneRegMock: sidePaneReg.mock,
-      api: async (path, payload) => { presenceCalls.push({ path, payload }); return { ok: true }; },
+      api: async (path, payload) => {
+        presenceCalls.push({ path, payload });
+        return { ok: true };
+      },
       extra: {
         "core/state.js": { getConnected: () => true, getPageLeaving: () => false, session: sessionObj },
         "core/util.js": { randomId: () => "view-1" },
-        "features/composer/prompt-editor.js": { focusPromptEnd: () => false, focusPromptEditor: p => p?.focus?.({ preventScroll: true }) },
+        "features/composer/prompt-editor.js": {
+          focusPromptEnd: () => false,
+          focusPromptEditor: p => p?.focus?.({ preventScroll: true }),
+        },
         "features/session/capabilities.js": {
           backendConnected: () => true,
           privateInputScope: () => "scope",
@@ -5031,13 +5083,18 @@ test("页面可见性监听同步主页面与所有同文档侧边面板租约�
     }),
     async loader => {
       const sidePanelMod = await loader.importModule("features/session/side-panel.js");
-      syncSidePresenceHook = leaving => sidePanelMod.syncPaneSidePresence("pane-1", {
+      syncSidePresenceHook = leaving =>
+        sidePanelMod.syncPaneSidePresence("pane-1", {
+          threadId: "pane-side-1",
+          thread: { id: "pane-side-1", serviceSide: true },
+          visible: !leaving,
+        });
+      sidePanelMod.installSidePanelMessageListener();
+      sidePanelMod.syncPaneSidePresence("pane-1", {
         threadId: "pane-side-1",
         thread: { id: "pane-side-1", serviceSide: true },
-        visible: !leaving,
+        visible: true,
       });
-      sidePanelMod.installSidePanelMessageListener();
-      sidePanelMod.syncPaneSidePresence("pane-1", { threadId: "pane-side-1", thread: { id: "pane-side-1", serviceSide: true }, visible: true });
       presenceCalls.length = 0;
       // 页面可见性与 pagehide/pageshow 同步主页面与全部同文档侧边面板租约
       handlers.get("visibilitychange")();
@@ -5063,8 +5120,10 @@ test("页面可见性监听同步主页面与所有同文档侧边面板租约�
       sidePanelMod.syncRequestedSideInput();
       assert.equal(focused.length, 0, "异步等待期间的新输入意图取消旧聚焦");
       sidePanelMod.requestSideComposerFocus("side-a");
-      prompt.disabled = true; sidePanelMod.syncRequestedSideInput();
-      prompt.disabled = false; sidePanelMod.syncRequestedSideInput();
+      prompt.disabled = true;
+      sidePanelMod.syncRequestedSideInput();
+      prompt.disabled = false;
+      sidePanelMod.syncRequestedSideInput();
       sidePanelMod.syncRequestedSideInput();
       assert.deepEqual(focused, [true], "手机只在输入框可编辑后聚焦一次");
     },
@@ -5075,26 +5134,31 @@ test("页面可见性监听同步主页面与所有同文档侧边面板租约�
         setTimeout: () => 1,
         clearTimeout: noop,
       },
-    }
+    },
   );
 });
 
-
 test("侧边查看租约只为可见页面与同文档可见面板续期，隐藏、切换与旧授权停止续租", async () => {
-  let now = 1000, idSeq = 0, scope = "scope-a";
-  const timers = new Map(), calls = [];
+  let now = 1000;
+  let idSeq = 0;
+  let scope = "scope-a";
+  const timers = new Map();
+  const calls = [];
   const doc = { hidden: false, documentElement: makeEl("html") };
-  const mainState = {
-    selectedId: "side-a",
-    thread: { id: "side-a", serviceSide: true },
-    creating: false,
-  };
-  class FakeDate extends Date { static now() { return now; } }
+  const mainState = { selectedId: "side-a", thread: { id: "side-a", serviceSide: true }, creating: false };
+  class FakeDate extends Date {
+    static now() {
+      return now;
+    }
+  }
   await withHarnessMocks(
     createCommonBaseMocks({
       doc,
       paneRegMock: createPaneRegistryStub(mainState).mock,
-      api: async (path, payload) => { calls.push({ path, payload }); return { ok: true }; },
+      api: async (path, payload) => {
+        calls.push({ path, payload });
+        return { ok: true };
+      },
       extra: {
         "core/state.js": {
           getConnected: () => true,
@@ -5102,7 +5166,10 @@ test("侧边查看租约只为可见页面与同文档可见面板续期，隐�
           session: { device: { id: "device" }, capabilities: { sideIdleRelease: true } },
         },
         "core/util.js": { randomId: () => `page-id-${++idSeq}` },
-        "features/composer/prompt-editor.js": { focusPromptEnd: () => false, focusPromptEditor: p => p?.focus?.({ preventScroll: true }) },
+        "features/composer/prompt-editor.js": {
+          focusPromptEnd: () => false,
+          focusPromptEditor: p => p?.focus?.({ preventScroll: true }),
+        },
         "features/session/capabilities.js": {
           backendConnected: () => true,
           privateInputScope: () => scope,
@@ -5123,36 +5190,55 @@ test("侧边查看租约只为可见页面与同文档可见面板续期，隐�
       assert.equal(calls[1].payload.visible, false);
       calls.length = 0;
       // 2) 主页面/手机整页侧边租约：可见续租、后台/切换/换授权/离页停止续租
-      sidePanelMod.syncSideThreadPresence(); assert.equal(calls[0].payload.visible, true);
-      sidePanelMod.syncSideThreadPresence(); assert.equal(calls.length, 1, "普通重绘不重复发送心跳");
+      sidePanelMod.syncSideThreadPresence();
+      assert.equal(calls[0].payload.visible, true);
+      sidePanelMod.syncSideThreadPresence();
+      assert.equal(calls.length, 1, "普通重绘不重复发送心跳");
       assert.equal([...timers.values()][0].delay, 30000);
-      now += 30000; [...timers.values()][0].callback(); assert.equal(calls.length, 2);
-      doc.hidden = true; sidePanelMod.syncSideThreadPresence();
-      assert.equal(calls.at(-1).payload.visible, false); assert.equal(timers.size, 0);
-      doc.hidden = false; sidePanelMod.syncSideThreadPresence();
-      mainState.selectedId = "side-b"; mainState.thread = { id: "side-b", serviceSide: true }; sidePanelMod.syncSideThreadPresence();
-      assert.equal(calls.at(-2).payload.threadId, "side-a"); assert.equal(calls.at(-2).payload.visible, false);
+      now += 30000;
+      [...timers.values()][0].callback();
+      assert.equal(calls.length, 2);
+      doc.hidden = true;
+      sidePanelMod.syncSideThreadPresence();
+      assert.equal(calls.at(-1).payload.visible, false);
+      assert.equal(timers.size, 0);
+      doc.hidden = false;
+      sidePanelMod.syncSideThreadPresence();
+      mainState.selectedId = "side-b";
+      mainState.thread = { id: "side-b", serviceSide: true };
+      sidePanelMod.syncSideThreadPresence();
+      assert.equal(calls.at(-2).payload.threadId, "side-a");
+      assert.equal(calls.at(-2).payload.visible, false);
       assert.equal(calls.at(-1).payload.threadId, "side-b");
-      const previous = calls.length; scope = "scope-b"; sidePanelMod.syncSideThreadPresence();
+      const previous = calls.length;
+      scope = "scope-b";
+      sidePanelMod.syncSideThreadPresence();
       assert.equal(calls.length, previous + 1, "新授权不能代替旧授权提交隐藏旧页面");
-      assert.ok(calls.every((call, index) => call.path === "/api/read/sidePresence"
-        && call.payload.sequence === index + 1));
-      sidePanelMod.syncSideThreadPresence(true); assert.equal(calls.at(-1).payload.visible, false); assert.equal(timers.size, 0);
+      assert.ok(
+        calls.every((call, index) => call.path === "/api/read/sidePresence" && call.payload.sequence === index + 1),
+      );
+      sidePanelMod.syncSideThreadPresence(true);
+      assert.equal(calls.at(-1).payload.visible, false);
+      assert.equal(timers.size, 0);
     },
     {
       globals: {
         Date: FakeDate,
         document: doc,
         clearTimeout: token => timers.delete(token),
-        setTimeout: (callback, delay) => { const token = {}; timers.set(token, { callback, delay }); return token; },
+        setTimeout: (callback, delay) => {
+          const token = {};
+          timers.set(token, { callback, delay });
+          return token;
+        },
       },
-    }
+    },
   );
 });
 
-
 test("主会话和侧边的完整请求快照同步审批与异步问答，旧快照不恢复已处理请求", async () => {
-  const paneNotified = [], refreshes = [];
+  const paneNotified = [];
+  const refreshes = [];
   const row = { id: "side-a", hasUnreadTurn: false, priority: { active: true, attentionState: "active" } };
   const other = { id: "other-main", hasUnreadTurn: false, priority: { active: false, attentionState: "idle" } };
   const mainState = {
@@ -5183,17 +5269,14 @@ test("主会话和侧边的完整请求快照同步审批与异步问答，旧�
           threadReadOnly: () => false,
         },
         "features/sidebar/deletion-state.js": { threadDeleted: () => false },
-        "features/conversation/receipt-context.js": {
-          captureReceiptOwner: () => ({}),
-          receiptNotice: noop,
-        },
+        "features/conversation/receipt-context.js": { captureReceiptOwner: () => ({}), receiptNotice: noop },
       },
     }),
     async loader => {
-      const [actionsMod, reqMod, listStateMod] = await Promise.all([
-        loader.importModule("core/actions.js"),
-        loader.importModule("features/approval-requests.js"),
-        loader.importModule("features/sidebar/list-state.js"),
+      const [actionsMod, reqMod, listStateMod] = await loadModules(loader, [
+        "coreActions",
+        "approvalRequests",
+        "listState",
       ]);
       actionsMod.registerActions({
         renderSidebar: () => refreshes.push(true),
@@ -5218,7 +5301,10 @@ test("主会话和侧边的完整请求快照同步审批与异步问答，旧�
       assert.equal(sessionStatusPresentation(mainState.thread).state, "reply", "审批处理后自动露出仍未回答的提问");
       const late = { id: row.id, requests: [approval, question], ...snapshot(1) };
       reqMod.mergeBlockingRequestsRead(row.id, late, 0);
-      assert.deepEqual(Array.from(late.requests, request => request.id), [question.id]);
+      assert.deepEqual(
+        Array.from(late.requests, request => request.id),
+        [question.id],
+      );
       mainState.thread.priority = { active: true, attentionState: "waiting" };
       reqMod.applyBlockingRequestsSnapshot(row.id, [], snapshot(3));
       assert.equal(mainState.thread.requests.length, 0);
@@ -5236,18 +5322,15 @@ test("主会话和侧边的完整请求快照同步审批与异步问答，旧�
       assert.equal(mainState.thread.requests.length, 0, "相同版本的迟到读取不恢复已处理问答");
       assert.ok(refreshes.length >= 5);
     },
-    { globals: { document: { hidden: false, documentElement: makeEl("html") } } }
+    { globals: { document: { hidden: false, documentElement: makeEl("html") } } },
   );
 });
 
-
 test("审批面板变化同步主侧栏，并支持按 target 隔离渲染同文档侧边面板审批区", async () => {
-  const calls = [], root = makeEl("div"), paneRoot = makeEl("div");
-  const mainState = {
-    selectedId: "main",
-    creating: false,
-    thread: { id: "main", requests: [] },
-  };
+  const calls = [];
+  const root = makeEl("div");
+  const paneRoot = makeEl("div");
+  const mainState = { selectedId: "main", creating: false, thread: { id: "main", requests: [] } };
   const paneReg = createPaneRegistryStub(mainState, { refs: { approvalArea: root } });
   const doc = {
     hidden: false,
@@ -5287,10 +5370,7 @@ test("审批面板变化同步主侧栏，并支持按 target 隔离渲染同文
       },
     }),
     async loader => {
-      const [actionsMod, approvalsMod] = await Promise.all([
-        loader.importModule("core/actions.js"),
-        loader.importModule("features/approvals.js"),
-      ]);
+      const [actionsMod, approvalsMod] = await loadModules(loader, ["coreActions", "approvals"]);
       actionsMod.registerActions({
         renderSidebar: () => calls.push("sidebar"),
         renderQueueArea: () => calls.push("queue"),
@@ -5313,39 +5393,48 @@ test("审批面板变化同步主侧栏，并支持按 target 隔离渲染同文
       assert.equal(calls.length, beforePane, "渲染侧边面板审批区不影响主会话队列与侧栏签名");
       assert.equal(typeof paneRoot._paneApprovalSignature, "string");
     },
-    { globals: { document: doc, window: { addEventListener: noop, removeEventListener: noop } } }
+    { globals: { document: doc, window: { addEventListener: noop, removeEventListener: noop } } },
   );
 });
-
 
 test("同文档侧边面板九状态与执行判断沿用原生状态，排队占位和等待用户不显示执行中", async () => {
-  await withHarnessMocks(
-    createCommonBaseMocks(),
-    async loader => {
-      const { sidebarAttentionState } = await loader.importModule("features/sidebar/list-state.js");
-      const runningFor = (thread, connected = true) => {
-        const status = thread.status?.status || thread.status;
-        const type = typeof status === "string" ? status : status?.type;
-        const attention = sidebarAttentionState(thread);
-        return connected && thread.sideThreadClosed !== true
-          && ["active", "inProgress", "running"].includes(type) && attention !== "waiting";
-      };
-      assert.equal(runningFor({ id: "side-a", status: { type: "active" } }), true);
-      assert.equal(runningFor({ id: "side-a", status: { type: "idle" }, queuedMessages: [{ text: "尚未执行" }] }), false);
-      assert.equal(runningFor({ id: "side-a", status: { type: "pending" } }), false);
-      assert.equal(runningFor({ id: "side-a", status: { type: "running" } }), true);
-      assert.equal(runningFor({ id: "side-a", status: { type: "active", activeFlags: ["waitingOnApproval"] } }), false);
-      assert.equal(runningFor({ id: "side-a", status: "active" }), true);
-      assert.equal(runningFor({ id: "side-a", status: "active" }, false), false);
-      assert.equal(runningFor({ id: "side-a", status: "active", sideThreadClosed: true }), false);
-      assert.equal(sessionStatusPresentation({ id: "side-a", hasUnreadTurn: false, priority: { attentionState: "unread" } }).state, "idle",
-        "明确的已读状态优先于尚未更新的 priority");
-      assert.equal(sessionStatusPresentation({ id: "side-a", hasUnreadTurn: true }).state, "unread");
-      assert.equal(sessionStatusPresentation({ id: "side-a", hasUnreadTurn: true, requests: [{ method: "item/commandExecution/requestApproval" }] }).state, "approval");
-    }
-  );
+  await withHarnessMocks(createCommonBaseMocks(), async loader => {
+    const { sidebarAttentionState } = await loader.importModule("features/sidebar/list-state.js");
+    const runningFor = (thread, connected = true) => {
+      const status = thread.status?.status || thread.status;
+      const type = typeof status === "string" ? status : status?.type;
+      const attention = sidebarAttentionState(thread);
+      return (
+        connected &&
+        thread.sideThreadClosed !== true &&
+        ["active", "inProgress", "running"].includes(type) &&
+        attention !== "waiting"
+      );
+    };
+    assert.equal(runningFor({ id: "side-a", status: { type: "active" } }), true);
+    assert.equal(runningFor({ id: "side-a", status: { type: "idle" }, queuedMessages: [{ text: "尚未执行" }] }), false);
+    assert.equal(runningFor({ id: "side-a", status: { type: "pending" } }), false);
+    assert.equal(runningFor({ id: "side-a", status: { type: "running" } }), true);
+    assert.equal(runningFor({ id: "side-a", status: { type: "active", activeFlags: ["waitingOnApproval"] } }), false);
+    assert.equal(runningFor({ id: "side-a", status: "active" }), true);
+    assert.equal(runningFor({ id: "side-a", status: "active" }, false), false);
+    assert.equal(runningFor({ id: "side-a", status: "active", sideThreadClosed: true }), false);
+    assert.equal(
+      sessionStatusPresentation({ id: "side-a", hasUnreadTurn: false, priority: { attentionState: "unread" } }).state,
+      "idle",
+      "明确的已读状态优先于尚未更新的 priority",
+    );
+    assert.equal(sessionStatusPresentation({ id: "side-a", hasUnreadTurn: true }).state, "unread");
+    assert.equal(
+      sessionStatusPresentation({
+        id: "side-a",
+        hasUnreadTurn: true,
+        requests: [{ method: "item/commandExecution/requestApproval" }],
+      }).state,
+      "approval",
+    );
+  });
 });
-
 
 // ======================== 测试用例（39 ~ 82） ========================
 
@@ -5362,9 +5451,9 @@ test("自动进入新建页保留用户已经展开的侧栏，显式新建仍�
   assert.equal(h.isSidebarOpen(), false, "用户明确点击新建时仍按原交互关闭侧栏");
 });
 
-
 test("切换会话等待缓存时重新展开侧栏，迟到缓存不得再关闭", async () => {
-  const h = await sideCreationNavigationHarness(), cache = deferred();
+  const h = await sideCreationNavigationHarness();
+  const cache = deferred();
   h.context.readScope = "cache-scope";
   h.context.readCache.get = () => cache.promise;
   h.openSidebar();
@@ -5379,9 +5468,9 @@ test("切换会话等待缓存时重新展开侧栏，迟到缓存不得再关�
   assert.equal(h.writes.length, 0);
 });
 
-
 test("显式新建等待项目读取时重新展开侧栏，迟到读取不得再关闭", async () => {
-  const h = await sideCreationNavigationHarness(), sidebarRead = deferred();
+  const h = await sideCreationNavigationHarness();
+  const sidebarRead = deferred();
   h.context.loadSidebar = () => sidebarRead.promise;
   h.openSidebar();
   const creating = h.context.startNewChat(undefined, { focus: false });
@@ -5394,9 +5483,9 @@ test("显式新建等待项目读取时重新展开侧栏，迟到读取不得�
   assert.equal(h.isSidebarOpen(), true);
 });
 
-
 test("通知切换在侧边创建回执未到时立即解除面板，并保留两端草稿和原事务", async () => {
-  const h = await sideCreationNavigationHarness(), { context, workspace, prompt, historyEntries, disk, relatedStateMod } = h;
+  const h = await sideCreationNavigationHarness();
+  const { context, workspace, prompt, historyEntries, disk, relatedStateMod } = h;
   const creationKey = relatedStateMod.sideCreationHistoryKey;
   const posKey = relatedStateMod.conversationHistoryKey;
   const operation = h.start();
@@ -5430,22 +5519,26 @@ test("通知切换在侧边创建回执未到时立即解除面板，并保留�
   await h.complete(operation);
 });
 
-
 test("同一会话只有缓存历史但缺少设置时，再次选择会话会补读而非直接返回", async () => {
-  const h = await sideCreationNavigationHarness(), before = h.prompt.value;
+  const h = await sideCreationNavigationHarness();
+  const before = h.prompt.value;
   h.context.thread = null;
   h.context.transcriptChecking = true;
   let reads = 0;
-  h.context.reloadThread = async () => { reads++; h.context.thread = { id: "main", title: "M" }; };
+  h.context.reloadThread = async () => {
+    reads++;
+    h.context.thread = { id: "main", title: "M" };
+  };
   await h.context.selectThread("main");
   assert.equal(reads, 1);
   assert.equal(h.prompt.value, before);
   assert.equal(h.writes.length, 0);
 });
 
-
 test("侧边创建迟到回执只登记原父关系，不回退通知会话或覆盖继续编辑的草稿", async () => {
-  const h = await sideCreationNavigationHarness(), { context, prompt } = h, operation = h.start();
+  const h = await sideCreationNavigationHarness();
+  const { context, prompt } = h;
+  const operation = h.start();
   context.openNotificationThread("other");
   await h.settle();
   prompt.value = "C 在等待期间继续编辑";
@@ -5466,14 +5559,18 @@ test("侧边创建迟到回执只登记原父关系，不回退通知会话或�
   assert.equal(context.relatedThreadOperations.size, 0);
   assert.equal(context.relatedThreadViews.get("created-side").parentThreadId, "main");
   assert.equal(context.relatedThreadViews.get("created-side").kind, "side");
-  assert.deepEqual(h.menuChanges.map(change => [change.parent, change.item.id]), [["main", "created-side"]]);
+  assert.deepEqual(
+    h.menuChanges.map(change => [change.parent, change.item.id]),
+    [["main", "created-side"]],
+  );
   assert.equal(h.writes.length, 1);
   assert.equal(h.writes[0].options.receiptId, operation.record.id);
 });
 
-
 test("正常侧边创建仍保留 preparedView 过渡并自动进入新侧边", async () => {
-  const h = await sideCreationNavigationHarness(), { context, workspace, relatedStateMod } = h, operation = h.start();
+  const h = await sideCreationNavigationHarness();
+  const { context, workspace, relatedStateMod } = h;
+  const operation = h.start();
   await h.complete(operation);
   assert.equal(context.selectedId, "created-side");
   assert.equal(context.location.hash, "#thread=created-side");
@@ -5490,9 +5587,10 @@ test("正常侧边创建仍保留 preparedView 过渡并自动进入新侧边", 
   assert.equal(h.writes.length, 1);
 });
 
-
 test("侧边创建主动返回仍后退一次，迟到成功只登记关系且保留父会话草稿", async () => {
-  const h = await sideCreationNavigationHarness(), { context, workspace, prompt } = h, operation = h.start();
+  const h = await sideCreationNavigationHarness();
+  const { context, workspace, prompt } = h;
+  const operation = h.start();
   context.requestSideCreationBack();
   assert.equal(h.backCalls, 1);
   assert.equal(context.sideCreationView, null);
@@ -5509,10 +5607,11 @@ test("侧边创建主动返回仍后退一次，迟到成功只登记关系且�
   assert.equal(h.writes.length, 1);
 });
 
-
 test("离开创建父会话仅清理本页本记录的历史键，不删除其他记录或其他页面的标记", async () => {
   for (const mismatch of [{ owner: "other-page" }, { requestId: "other-operation" }]) {
-    const h = await sideCreationNavigationHarness(), { context, relatedStateMod } = h, operation = h.start();
+    const h = await sideCreationNavigationHarness();
+    const { context, relatedStateMod } = h;
+    const operation = h.start();
     const creationKey = relatedStateMod.sideCreationHistoryKey;
     const foreign = { ...context.history.state[creationKey], ...mismatch };
     context.history.replaceState({ ...context.history.state, [creationKey]: foreign }, "", context.location.href);
@@ -5528,7 +5627,6 @@ test("离开创建父会话仅清理本页本记录的历史键，不删除其�
   }
 });
 
-
 test("文档流 .composer-dock-stage 问答覆盖态（is-qa-overlap）忽略队列高度且 --approval-lift 固定 0px", async () => {
   const h = await approvalAreaHarness({ queueContext: { height: 36, hidden: false }, qaOverlap: true });
   h.fit();
@@ -5536,7 +5634,6 @@ test("文档流 .composer-dock-stage 问答覆盖态（is-qa-overlap）忽略队
   assert.equal(h.styles.get("--approval-lift"), "0px");
   assert.equal(h.styles.get("--approval-available-height"), "596px");
 });
-
 
 test("文档流 .composer-dock-stage 普通权限审批避让可见队列高度，隐藏或零高度队列不扣减", async () => {
   const h = await approvalAreaHarness({ queueContext: { height: 60, hidden: false }, qaOverlap: false });
@@ -5551,7 +5648,6 @@ test("文档流 .composer-dock-stage 普通权限审批避让可见队列高度�
   h.fit();
   assert.equal(h.styles.get("--approval-available-height"), "596px");
 });
-
 
 test("文档流 .composer-dock-stage 随 visualViewport 与 innerHeight 动态收窄并保留正文阅读空间", async () => {
   const h = await approvalAreaHarness({ queueContext: null, qaOverlap: true });
@@ -5571,7 +5667,6 @@ test("文档流 .composer-dock-stage 随 visualViewport 与 innerHeight 动态�
   assert.equal(h.styles.get("--approval-available-height"), "296px");
 });
 
-
 test("权限审批切换为问答覆盖态后立刻释放队列扣减，队列增高时仅普通审批继续扣减", async () => {
   const queueBox = { height: 36 };
   const h = await approvalAreaHarness({ queueContext: queueBox, qaOverlap: false });
@@ -5587,7 +5682,6 @@ test("权限审批切换为问答覆盖态后立刻释放队列扣减，队列�
   assert.equal(h.styles.get("--approval-lift"), "0px");
   assert.equal(h.styles.get("--approval-available-height"), "596px");
 });
-
 
 test("无内容、无父节点或非 .composer-dock-stage 宿主时不写布局，极小视口保持 120px 最小可用高度", async () => {
   const h = await approvalAreaHarness({
@@ -5611,40 +5705,45 @@ test("无内容、无父节点或非 .composer-dock-stage 宿主时不写布局�
   assert.equal(h.styles.size, 0);
 });
 
-
-test("同scope旧空稿页面卸载或切换不删除另一页已持久化的新稿", async () => {
-  for (const leaving of ["unload", "switch"]) {
-    const shared = sharedOrdinaryDraftHarness(), a = await shared.page("A"), b = await shared.page("B");
-    await a.input("QUEUE_EDIT_UNSENT_AFTER_REFRESH_保留");
-    assert.equal(b.context.drafts.has("main"), false);
-    if (leaving === "unload") b.context.suspendPage();
-    else b.context.rememberDraft();
-    await b.settled();
-    assert.equal(shared.disk.get("main")?.text, "QUEUE_EDIT_UNSENT_AFTER_REFRESH_保留", leaving);
-    assert.equal(shared.writes.some(write => write.page === "B"), false, leaving);
-    assert.equal(a.prompt.value, "QUEUE_EDIT_UNSENT_AFTER_REFRESH_保留");
-  }
-});
-
-
-test("同scope旧非空稿页面未编辑时卸载或切换不覆盖另一页的新稿", async () => {
-  const original = { text: "两页最初共同恢复的原稿", skills: [], attachments: [], goalMode: null };
-  for (const leaving of ["unload", "switch"]) {
-    const shared = sharedOrdinaryDraftHarness(original), a = await shared.page("A", original), b = await shared.page("B", original);
-    await a.input("A后来编辑的新稿");
-    if (leaving === "unload") b.context.suspendPage();
-    else b.context.rememberDraft();
-    await b.settled();
-    assert.equal(shared.disk.get("main")?.text, "A后来编辑的新稿", leaving);
-    assert.equal(shared.writes.some(write => write.page === "B"), false, leaving);
-    assert.equal(b.prompt.value, original.text);
-  }
-});
-
+for (const { name, originalText, newText } of [
+  {
+    name: "同scope旧空稿页面卸载或切换不删除另一页已持久化的新稿",
+    originalText: "",
+    newText: "QUEUE_EDIT_UNSENT_AFTER_REFRESH_保留",
+  },
+  {
+    name: "同scope旧非空稿页面未编辑时卸载或切换不覆盖另一页的新稿",
+    originalText: "两页最初共同恢复的原稿",
+    newText: "A后来编辑的新稿",
+  },
+]) {
+  test(name, async () => {
+    for (const leaving of ["unload", "switch"]) {
+      const original = originalText ? { text: originalText, skills: [], attachments: [], goalMode: null } : null;
+      const shared = sharedOrdinaryDraftHarness(original);
+      const a = await shared.page("A", original);
+      const b = await shared.page("B", original);
+      await a.input(newText);
+      if (!original) assert.equal(b.context.drafts.has("main"), false);
+      if (leaving === "unload") b.context.suspendPage();
+      else b.context.rememberDraft();
+      await b.settled();
+      assert.equal(shared.disk.get("main")?.text, newText, leaving);
+      assert.equal(
+        shared.writes.some(write => write.page === "B"),
+        false,
+        leaving,
+      );
+      if (original) assert.equal(b.prompt.value, original.text);
+      else assert.equal(a.prompt.value, newText);
+    }
+  });
+}
 
 test("同scope页面主动清空自己的普通草稿仍删除持久记录，卸载不重复保存", async () => {
   const original = { text: "用户准备主动清空的草稿", skills: [], attachments: [], goalMode: null };
-  const shared = sharedOrdinaryDraftHarness(original), b = await shared.page("B", original);
+  const shared = sharedOrdinaryDraftHarness(original);
+  const b = await shared.page("B", original);
   await b.input("");
   assert.equal(shared.disk.has("main"), false);
   assert.deepEqual(shared.writes, [{ page: "B", kind: "remove" }]);
@@ -5653,28 +5752,34 @@ test("同scope页面主动清空自己的普通草稿仍删除持久记录，卸
   assert.equal(shared.writes.length, 1);
 });
 
-
 test("普通输入及Skill位置、附件和目标模式的实际改动继续持久化，未改动离开不重写", async () => {
-  const shared = sharedOrdinaryDraftHarness(), a = await shared.page("A");
+  const shared = sharedOrdinaryDraftHarness();
+  const a = await shared.page("A");
   await a.input("普通输入");
   assert.equal(shared.disk.get("main").text, "普通输入");
   a.context.selectedSkills = [{ name: "chosen", path: "/test/SKILL.md", _offset: 0 }];
-  a.context.rememberDraft(); await a.settled();
+  a.context.rememberDraft();
+  await a.settled();
   a.context.selectedSkills = [{ ...a.context.selectedSkills[0], _offset: 2 }];
-  a.context.rememberDraft(); await a.settled();
+  a.context.rememberDraft();
+  await a.settled();
   assert.equal(shared.disk.get("main").skills[0]._offset, 2);
-  a.context.currentAttachments = [{ kind: "inline", name: "draft.png", mime: "image/png",
-    dataUrl: "data:image/png;base64,ZHJhZnQ=", size: 5 }];
-  a.context.rememberDraft(); await a.settled();
+  a.context.currentAttachments = [
+    { kind: "inline", name: "draft.png", mime: "image/png", dataUrl: "data:image/png;base64,ZHJhZnQ=", size: 5 },
+  ];
+  a.context.rememberDraft();
+  await a.settled();
   assert.equal(shared.disk.get("main").attachments[0].dataUrl, a.context.currentAttachments[0].dataUrl);
   a.context.selectedGoal = "goal-draft";
-  a.context.rememberDraft(); await a.settled();
+  a.context.rememberDraft();
+  await a.settled();
   assert.equal(shared.disk.get("main").goalMode, "goal-draft");
   const count = shared.writes.length;
-  a.context.rememberDraft(); a.context.suspendPage(); await a.settled();
+  a.context.rememberDraft();
+  a.context.suspendPage();
+  await a.settled();
   assert.equal(shared.writes.length, count);
 });
-
 
 test("队列内容不变时，运行状态切换仍立即刷新重试和引导按钮", async () => {
   const { context, queue, display, render } = await cachedControlsHarness();
@@ -5700,7 +5805,6 @@ test("队列内容不变时，运行状态切换仍立即刷新重试和引导�
   assert.equal(context.thread.queuedMessages[0].pausedReason, "消息已暂停");
 });
 
-
 test("会话尚未返回时立即渲染缓存目标和队列，相同内容不重建区域", async () => {
   const { context, goal, queue, display, render } = await cachedControlsHarness();
   context.rememberThreadDisplay(display);
@@ -5711,7 +5815,8 @@ test("会话尚未返回时立即渲染缓存目标和队列，相同内容不�
   assert.equal(queue.querySelector(".queued-message-text").textContent, display.queuedMessages[0].text);
   assert.equal(queue.querySelector(".queued-steer-button").disabled, true);
   assert.equal(goal.querySelector(".goal-edit-button").disabled, true);
-  const previousGoal = goal.firstElementChild, previousQueue = queue.firstElementChild;
+  const previousGoal = goal.firstElementChild;
+  const previousQueue = queue.firstElementChild;
   render();
   assert.equal(goal.firstElementChild, previousGoal);
   assert.equal(queue.firstElementChild, previousQueue);
@@ -5720,7 +5825,6 @@ test("会话尚未返回时立即渲染缓存目标和队列，相同内容不�
   assert.equal(queue.querySelector(".queued-steer-button").disabled, false);
   assert.equal(goal.querySelector(".goal-edit-button").disabled, false);
 });
-
 
 test("详情缺少队列字段时保留展示，确认空队列和空目标后不能复活旧缓存", async () => {
   const { context, goal, queue, display, render } = await cachedControlsHarness();
@@ -5742,20 +5846,22 @@ test("详情缺少队列字段时保留展示，确认空队列和空目标后�
   assert.equal(queue.hidden, true);
 });
 
-
 test("查看侧边期间更新父会话缓存，返回时显示最新目标与队列", async () => {
   const { context, goal, queue, display, render } = await cachedControlsHarness();
   context.rememberThreadDisplay(display);
   context.selectedId = "side";
   context.thread = { id: "side", ephemeral: true };
-  context.rememberBackgroundThreadDisplay({ method: "thread/queue/changed" }, {
-    threadId: "main", queuedMessages: [{ id: "queued-b", text: "后台新增排队消息" }],
-  });
-  context.rememberBackgroundThreadDisplay({ method: "thread/goal/updated" }, {
-    threadId: "main", goal: { ...display.goal, objective: "后台修改后的目标", status: "paused" },
-  });
+  context.rememberBackgroundThreadDisplay(
+    { method: "thread/queue/changed" },
+    { threadId: "main", queuedMessages: [{ id: "queued-b", text: "后台新增排队消息" }] },
+  );
+  context.rememberBackgroundThreadDisplay(
+    { method: "thread/goal/updated" },
+    { threadId: "main", goal: { ...display.goal, objective: "后台修改后的目标", status: "paused" } },
+  );
   assert.equal(context.currentThreadDisplay().id, "side");
-  context.selectedId = "main"; context.thread = null;
+  context.selectedId = "main";
+  context.thread = null;
   render();
   assert.equal(goal.querySelector(".goal-preview").textContent, "后台修改后的目标");
   assert.equal(queue.querySelector(".queued-message-text").textContent, "后台新增排队消息");
@@ -5768,20 +5874,22 @@ test("查看侧边期间更新父会话缓存，返回时显示最新目标与�
   assert.equal(queue.hidden, true);
 });
 
-
 test("后台迟到的旧队列事件不能覆盖已清空的较新展示快照", async () => {
   const { context, display } = await cachedControlsHarness();
-  context.rememberThreadDisplay({ ...display, queuedMessages: [],
-    queueSnapshotVersion: { queueEpoch: "native-a", queueRevision: 20 } });
+  context.rememberThreadDisplay({
+    ...display,
+    queuedMessages: [],
+    queueSnapshotVersion: { queueEpoch: "native-a", queueRevision: 20 },
+  });
   context.selectedId = "side";
   for (const version of [{ queueEpoch: "native-a", queueRevision: 19 }, {}])
-    context.rememberBackgroundThreadDisplay({ method: "thread/queue/changed" }, {
-      threadId: "main", queuedMessages: display.queuedMessages, ...version,
-    });
+    context.rememberBackgroundThreadDisplay(
+      { method: "thread/queue/changed" },
+      { threadId: "main", queuedMessages: display.queuedMessages, ...version },
+    );
   context.selectedId = "main";
   assert.equal(context.currentThreadDisplay().queuedMessages.length, 0);
 });
-
 
 test("后台会话收到上下文用量事件同步更新缓存，当前会话先即时刷新上下文环", async () => {
   const { context, display } = await cachedControlsHarness();
@@ -5791,13 +5899,17 @@ test("后台会话收到上下文用量事件同步更新缓存，当前会话�
   });
   context.selectedId = "side";
   context.thread = { id: "side", ephemeral: true };
-  context.rememberBackgroundThreadDisplay({ method: "thread/tokenUsage/updated" }, {
-    threadId: "main",
-    tokenUsage: { modelContextWindow: 1_048_576, last: { totalTokens: 350_818 } },
-  });
+  context.rememberBackgroundThreadDisplay(
+    { method: "thread/tokenUsage/updated" },
+    { threadId: "main", tokenUsage: { modelContextWindow: 1_048_576, last: { totalTokens: 350_818 } } },
+  );
   context.selectedId = "main";
   context.thread = null;
-  assert.equal(context.currentThreadDisplay().tokenUsage.last.totalTokens, 350_818, "切回后台会话时应立即读到最新上下文占用");
+  assert.equal(
+    context.currentThreadDisplay().tokenUsage.last.totalTokens,
+    350_818,
+    "切回后台会话时应立即读到最新上下文占用",
+  );
 
   // 当前会话收到 thread/tokenUsage/updated 时，即使后续 updateComposer 抛错，上下文环也须在之前已刷新。
   const calls = [];
@@ -5805,7 +5917,11 @@ test("后台会话收到上下文用量事件同步更新缓存，当前会话�
     selectedId: "main",
     creating: false,
     lifecycle: { availability: "active" },
-    thread: { id: "main", status: { type: "active" }, tokenUsage: { modelContextWindow: 1_048_576, last: { totalTokens: 100_000 } } },
+    thread: {
+      id: "main",
+      status: { type: "active" },
+      tokenUsage: { modelContextWindow: 1_048_576, last: { totalTokens: 100_000 } },
+    },
     turns: new Map(),
     transcriptEvents: new Map(),
     messageVersion: 0,
@@ -5819,15 +5935,22 @@ test("后台会话收到上下文用量事件同步更新缓存，当前会话�
   };
   const paneReg = createPaneRegistryStub(mainState);
   Object.defineProperty(paneReg.pane, "threadId", { get: () => mainState.selectedId, enumerable: true });
-  paneReg.pane.updateContextUsage = () => calls.push(["updateContextUsage", mainState.thread.tokenUsage?.last?.totalTokens]);
-  paneReg.pane.updateComposer = () => { calls.push(["updateComposer"]); throw new Error("boom"); };
+  paneReg.pane.updateContextUsage = () =>
+    calls.push(["updateContextUsage", mainState.thread.tokenUsage?.last?.totalTokens]);
+  paneReg.pane.updateComposer = () => {
+    calls.push(["updateComposer"]);
+    throw new Error("boom");
+  };
   paneReg.mock.dispatchToSubscribedPanes = (_threadId, handler) => handler(paneReg.pane);
   const mocks = createCommonBaseMocks({
     paneRegMock: paneReg.mock,
     extra: {
       "channels.js": { handleRemoteChannelEvent: () => false },
       "diagnostics.js": { receiveDiagnosticRequest: noop },
-      "core/stores.js": { readCache: { get: async () => null, put: asyncNoop }, transcriptCache: { get: () => null, put: noop, remove: noop } },
+      "core/stores.js": {
+        readCache: { get: async () => null, put: asyncNoop },
+        transcriptCache: { get: () => null, put: noop, remove: noop },
+      },
       "features/approval-state.js": { blockingRequestState: () => ({ epoch: 0, sourceVersion: 0 }) },
       "features/composer/metrics.js": {
         updateContextUsage: () => calls.push(["updateContextUsage", mainState.thread.tokenUsage?.last?.totalTokens]),
@@ -5850,7 +5973,11 @@ test("后台会话收到上下文用量事件同步更新缓存，当前会话�
       "features/session/capabilities.js": { backendAvailable: () => true, privateInputScope: () => "scope" },
       "features/session/connection-state.js": { stream: null, withRecoveryErrorSilence: fn => fn() },
       "features/session/connection.js": { refreshConnectedSession: asyncNoop, setConnection: noop },
-      "features/session/related-state.js": { relatedMenuTimer: null, relatedSessionView: null, setRelatedMenuTimer: noop },
+      "features/session/related-state.js": {
+        relatedMenuTimer: null,
+        relatedSessionView: null,
+        setRelatedMenuTimer: noop,
+      },
       "features/session/related.js": { retireNativeSideThreads: noop },
       "features/session/thread-cache.js": {
         currentThreadDisplay: () => mainState.thread,
@@ -5864,24 +5991,30 @@ test("后台会话收到上下文用量事件同步更新缓存，当前会话�
       },
       "features/shell-state.js": { sessionMenu: { invalidate: () => null }, sessionTools: null },
       "features/sidebar/deletion-state.js": { threadDeleted: () => false },
-      "features/sidebar/list-state.js": { recentPrioritySelectionSuppressions: new Set(), sidebarReadRefreshSuppressions: new Set() },
+      "features/sidebar/list-state.js": {
+        recentPrioritySelectionSuppressions: new Set(),
+        sidebarReadRefreshSuppressions: new Set(),
+      },
       "features/sidebar/thread-deletion.js": { applyThreadDeletion: noop },
     },
   });
   await withHarnessMocks(
     mocks,
     async loader => {
-      const [stateMod, actionsMod, historyMod, readerMod, eventsMod] = await Promise.all([
-        loader.importModule("core/state.js"),
-        loader.importModule("core/actions.js"),
-        loader.importModule("features/conversation/history.js"),
-        loader.importModule("features/conversation/session-reader.js"),
-        loader.importModule("features/conversation/events.js"),
+      const [stateMod, actionsMod, historyMod, readerMod, eventsMod] = await loadModules(loader, [
+        "coreState",
+        "coreActions",
+        "history",
+        "features/conversation/session-reader.js",
+        "events",
       ]);
       stateMod.setSession({ device: { id: "device" } });
       stateMod.setConnected(true);
       actionsMod.registerActions({
-        updateComposer: () => { calls.push(["updateComposer"]); throw new Error("boom"); },
+        updateComposer: () => {
+          calls.push(["updateComposer"]);
+          throw new Error("boom");
+        },
         scheduleMessages: noop,
         renderSidebar: noop,
       });
@@ -5901,31 +6034,41 @@ test("后台会话收到上下文用量事件同步更新缓存，当前会话�
         ...mainCallbacks,
         onEventApplied: (event, params, detail) => mainCallbacks.onEventApplied(event, params, detail, paneReg.pane),
         onUpdateContextUsage: () => calls.push(["updateContextUsage", mainState.thread.tokenUsage?.last?.totalTokens]),
-        onUpdateComposer: () => { calls.push(["updateComposer"]); throw new Error("boom"); },
+        onUpdateComposer: () => {
+          calls.push(["updateComposer"]);
+          throw new Error("boom");
+        },
       });
       paneReg.pane.handleBusEvent = packet => {
         if (packet?.kind === "event") {
-          dataCtrl.handleEvent(packet.event, packet.params, {
-            nativeError: packet.nativeError ?? null,
-            ingestResult: packet.ingestResult ?? null,
-            editHandoff: packet.editHandoff ?? null,
-          });
+          forwardPaneEvent(dataCtrl, packet);
         }
       };
-      assert.throws(() => eventsMod.receive({
-        method: "thread/tokenUsage/updated",
-        params: { threadId: "main", tokenUsage: { modelContextWindow: 1_048_576, last: { totalTokens: 350_818 } } },
-      }), /boom/);
-      assert.deepEqual(calls, [
-        ["remember", 350_818],
-        ["updateContextUsage", 350_818],
-        ["updateComposer"],
-      ]);
+      assert.throws(
+        () =>
+          eventsMod.receive({
+            method: "thread/tokenUsage/updated",
+            params: { threadId: "main", tokenUsage: { modelContextWindow: 1_048_576, last: { totalTokens: 350_818 } } },
+          }),
+        /boom/,
+      );
+      assert.deepEqual(calls, [["remember", 350_818], ["updateContextUsage", 350_818], ["updateComposer"]]);
     },
-    { globals: { document: { documentElement: makeEl("html"), querySelector: () => null, querySelectorAll: () => [], getElementById: () => null, addEventListener: noop, removeEventListener: noop }, window: { addEventListener: noop, removeEventListener: noop } } }
+    {
+      globals: {
+        document: {
+          documentElement: makeEl("html"),
+          querySelector: () => null,
+          querySelectorAll: () => [],
+          getElementById: () => null,
+          addEventListener: noop,
+          removeEventListener: noop,
+        },
+        window: { addEventListener: noop, removeEventListener: noop },
+      },
+    },
   );
 });
-
 
 test("快速操作完成不出现额外回执提示，也不留下延时刷新", async () => {
   const h = await delayFeedbackHarness();
@@ -5942,11 +6085,24 @@ test("快速操作完成不出现额外回执提示，也不留下延时刷新",
   assert.deepEqual(h.notices, []);
 });
 
-
 test("各操作正常在途不按时长提醒，只有结果未知才显示，原草稿与回执锁保持", async () => {
-  for (const action of ["send", "create", "editMessage", "setPermissions", "forkThread", "setGoal",
-    "steerQueued", "removeQueued", "reorderQueued", "beginQueuedEdit", "editQueued", "cancelQueuedEdit", "dismissQueuedEdit"]) {
-    const h = await delayFeedbackHarness(), record = h.pending(action);
+  for (const action of [
+    "send",
+    "create",
+    "editMessage",
+    "setPermissions",
+    "forkThread",
+    "setGoal",
+    "steerQueued",
+    "removeQueued",
+    "reorderQueued",
+    "beginQueuedEdit",
+    "editQueued",
+    "cancelQueuedEdit",
+    "dismissQueuedEdit",
+  ]) {
+    const h = await delayFeedbackHarness();
+    const record = h.pending(action);
     for (const state of [undefined, "pending"]) {
       record.receiptState = state;
       await h.advance(300000);
@@ -5965,19 +6121,18 @@ test("各操作正常在途不按时长提醒，只有结果未知才显示，�
   }
 });
 
-
 test("侧边操作和压缩在途保持静默，真实未知才在原会话显示（删除核对已收口至侧栏行菜单）", async () => {
   for (const kind of ["side-create", "side-close", "compact"]) {
-    const h = await delayFeedbackHarness(), record = { id: kind, time: h.now(), state: "pending",
-      deviceId: "device-a", threadId: "main" };
+    const h = await delayFeedbackHarness();
+    const record = { id: kind, time: h.now(), state: "pending", deviceId: "device-a", threadId: "main" };
     if (kind.startsWith("side")) {
       Object.assign(record, {
-        parentThreadId: "main", scope: h.context.privateInputScope(h.context.session),
+        parentThreadId: "main",
+        scope: h.context.privateInputScope(h.context.session),
         action: kind === "side-create" ? "createSideThread" : "closeSideThread",
       });
       h.context.relatedThreadOperations.set(h.context.relatedOperationKey(record), record);
-    }
-    else h.context.compactions.set("main", Object.assign(record, { receiptId: "compact-receipt" }));
+    } else h.context.compactions.set("main", Object.assign(record, { receiptId: "compact-receipt" }));
     h.context.updateComposer();
     assert.equal(h.area.children.length, 0, kind);
     assert.equal(h.timers.size, 0, kind);
@@ -5992,10 +6147,10 @@ test("侧边操作和压缩在途保持静默，真实未知才在原会话显�
   }
 });
 
-
 test("切换、离开页面或更换授权后旧定时器不能显示迟到提示", async () => {
   for (const change of ["selection", "authorization", "page", "hidden"]) {
-    const h = await delayFeedbackHarness(), record = h.pending("steerQueued");
+    const h = await delayFeedbackHarness();
+    const record = h.pending("steerQueued");
     if (change === "selection") ++h.context.selectionVersion;
     else if (change === "authorization") h.context.session.device.createdAtMs = 2;
     else if (change === "page") h.context.pageLeaving = true;
@@ -6007,13 +6162,13 @@ test("切换、离开页面或更换授权后旧定时器不能显示迟到提�
   }
 });
 
-
 test("明确失败在五秒内立即提示，已确认压缩不继续显示未确认横幅", async () => {
   const h = await delayFeedbackHarness();
   h.context.compactions.set("main", { state: "pending", receiptId: "compact-receipt", time: h.now() });
   h.context.updateComposer();
   await h.context.applyCompactionReceipt("main", "compact-receipt", {
-    state: "failed", result: { message: "压缩请求明确失败" },
+    state: "failed",
+    result: { message: "压缩请求明确失败" },
   });
   assert.deepEqual(h.notices, [{ message: "压缩请求明确失败", error: true }]);
   assert.equal(h.timers.size, 0);
@@ -6023,95 +6178,126 @@ test("明确失败在五秒内立即提示，已确认压缩不继续显示未�
   assert.equal(h.area.children.length, 0);
 });
 
-
 test("压缩完成的回执和实时事件静默解除锁定，失败仍给出错误提示", async () => {
   const h = await delayFeedbackHarness();
   h.context.compactions.set("main", { state: "pending", receiptId: "compact-receipt", time: h.now() });
   await h.context.applyCompactionReceipt("main", "compact-receipt", {
-    state: "completed", result: { compaction: { state: "idle", turnId: "turn", itemId: "compact" } },
+    state: "completed",
+    result: { compaction: { state: "idle", turnId: "turn", itemId: "compact" } },
   });
   assert.equal(h.context.compactionLocked("main"), false);
   assert.deepEqual(h.notices, []);
   for (const source of ["manual", "automatic"]) {
     h.context.compactions.set("main", { state: "running", turnId: "turn", itemId: "compact" });
-    h.context.receiveCompactionLifecycle({ method: "item/completed" }, {
-      threadId: "main", turnId: "turn",
-      item: { type: "contextCompaction", id: "compact", source, completed: true, status: "completed" },
-    });
+    h.context.receiveCompactionLifecycle(
+      { method: "item/completed" },
+      {
+        threadId: "main",
+        turnId: "turn",
+        item: { type: "contextCompaction", id: "compact", source, completed: true, status: "completed" },
+      },
+    );
     assert.equal(h.context.compactionLocked("main"), false);
     assert.deepEqual(h.notices, []);
   }
   h.context.compactions.set("main", { state: "running", turnId: "turn", itemId: "compact" });
-  h.context.receiveCompactionLifecycle({ method: "turn/completed" }, {
-    threadId: "main", turn: { id: "turn", status: "completed", items: [] },
-  });
+  h.context.receiveCompactionLifecycle(
+    { method: "turn/completed" },
+    { threadId: "main", turn: { id: "turn", status: "completed", items: [] } },
+  );
   assert.equal(h.context.compactionLocked("main"), false);
   assert.deepEqual(h.notices, []);
   h.context.compactions.set("main", { state: "running", turnId: "turn", itemId: "compact" });
-  h.context.receiveCompactionLifecycle({ method: "item/completed" }, {
-    threadId: "main", turnId: "turn",
-    item: { type: "contextCompaction", id: "compact", completed: true, status: "failed" },
-  });
+  h.context.receiveCompactionLifecycle(
+    { method: "item/completed" },
+    {
+      threadId: "main",
+      turnId: "turn",
+      item: { type: "contextCompaction", id: "compact", completed: true, status: "failed" },
+    },
+  );
   assert.deepEqual(h.notices, [{ message: "上下文压缩失败，请查看原生会话。", error: true }]);
   // 同一失败压缩紧接着随 turn/completed 到达时，不得重复弹出第二次失败提示。
-  h.context.receiveCompactionLifecycle({ method: "turn/completed" }, {
-    threadId: "main",
-    turn: {
-      id: "turn", status: "failed",
-      items: [{ type: "contextCompaction", id: "compact", completed: true, status: "failed" }],
+  h.context.receiveCompactionLifecycle(
+    { method: "turn/completed" },
+    {
+      threadId: "main",
+      turn: {
+        id: "turn",
+        status: "failed",
+        items: [{ type: "contextCompaction", id: "compact", completed: true, status: "failed" }],
+      },
     },
-  });
+  );
   assert.equal(h.notices.length, 1);
 
   // 普通轮次内早先已完成的自动压缩，在同轮后续因其他原因（如 ACP 进程退出）失败时，不得误报压缩失败。
   h.notices.length = 0;
   h.context.compactions.delete("main");
-  h.context.receiveCompactionLifecycle({ method: "turn/completed" }, {
-    threadId: "main",
-    turn: {
-      id: "agy-turn-1", status: "failed",
-      items: [
-        { type: "userMessage", id: "u-1" },
-        { type: "contextCompaction", id: "agy-local-compact-2123", source: "automatic", status: "completed", completed: true },
-        { type: "commandExecution", id: "cmd-1", status: "completed" },
-      ],
+  h.context.receiveCompactionLifecycle(
+    { method: "turn/completed" },
+    {
+      threadId: "main",
+      turn: {
+        id: "agy-turn-1",
+        status: "failed",
+        items: [
+          { type: "userMessage", id: "u-1" },
+          {
+            type: "contextCompaction",
+            id: "agy-local-compact-2123",
+            source: "automatic",
+            status: "completed",
+            completed: true,
+          },
+          { type: "commandExecution", id: "cmd-1", status: "completed" },
+        ],
+      },
     },
-  });
+  );
   assert.equal(h.context.compactionLocked("main"), false);
   assert.deepEqual(h.notices, []);
 
   // 进行中且尚未收到条目终态的压缩随所属轮次失败结束时，仍须提示压缩失败。
   h.context.compactions.set("main", { state: "running", turnId: "compact-turn", itemId: "compact-in-flight" });
-  h.context.receiveCompactionLifecycle({ method: "turn/completed" }, {
-    threadId: "main",
-    turn: { id: "compact-turn", status: "failed", items: [] },
-  });
+  h.context.receiveCompactionLifecycle(
+    { method: "turn/completed" },
+    { threadId: "main", turn: { id: "compact-turn", status: "failed", items: [] } },
+  );
   assert.equal(h.context.compactionLocked("main"), false);
   assert.deepEqual(h.notices, [{ message: "上下文压缩失败，请查看原生会话。", error: true }]);
 
   // 漏掉 item/completed 时，turn/completed 中明确 status:"failed" 的压缩项仍须提示失败。
   h.notices.length = 0;
   h.context.compactions.delete("main");
-  h.context.receiveCompactionLifecycle({ method: "turn/completed" }, {
-    threadId: "main",
-    turn: {
-      id: "compact-turn-2", status: "failed",
-      items: [{ type: "contextCompaction", id: "compact-missed", completed: true, status: "failed" }],
+  h.context.receiveCompactionLifecycle(
+    { method: "turn/completed" },
+    {
+      threadId: "main",
+      turn: {
+        id: "compact-turn-2",
+        status: "failed",
+        items: [{ type: "contextCompaction", id: "compact-missed", completed: true, status: "failed" }],
+      },
     },
-  });
+  );
   assert.deepEqual(h.notices, [{ message: "上下文压缩失败，请查看原生会话。", error: true }]);
 });
-
 
 test("手动压缩入队回执解除请求占位，迟到回执不覆盖已确认的真实压缩", async () => {
   for (const running of [false, true]) {
     const h = await delayFeedbackHarness();
     let reloads = 0;
     h.context.reloadThread = async () => ++reloads;
-    h.context.compactions.set("main", { state: running ? "running" : "pending",
-      nativeConfirmed: running, receiptId: "compact-receipt", time: h.now() });
+    h.context.compactions.set("main", {
+      state: running ? "running" : "pending",
+      nativeConfirmed: running,
+      receiptId: "compact-receipt",
+      time: h.now(),
+    });
     await h.context.applyCompactionReceipt("main", "compact-receipt", {
-      state: "completed", result: { deliveryState: "queued", queuedMessages: [{ id: "compact", action: "compact" }] },
+      state: "completed",
+      result: { deliveryState: "queued", queuedMessages: [{ id: "compact", action: "compact" }] },
     });
     assert.equal(h.context.compactionLocked("main"), running);
     assert.equal(reloads, 1);
@@ -6119,20 +6305,34 @@ test("手动压缩入队回执解除请求占位，迟到回执不覆盖已确�
   }
 });
 
-
 test("问答只在结果未知时增加说明，正常等待保留提交按钮状态及原回答回执", async () => {
   for (const skip of [false, true]) {
-    const h = await delayFeedbackHarness(), key = JSON.stringify(["device-a", "main", "question"]);
-    const request = { id: "question", method: "remote/requestUserInputAsync", params: { questions: [{ id: "field", question: "问题" }] } };
-    const record = { id: "answer-receipt", deviceId: "device-a", threadId: "main",
-      requestId: "question", state: "pending", time: h.now(), skip };
+    const h = await delayFeedbackHarness();
+    const key = JSON.stringify(["device-a", "main", "question"]);
+    const request = {
+      id: "question",
+      method: "remote/requestUserInputAsync",
+      params: { questions: [{ id: "field", question: "问题" }] },
+    };
+    const record = {
+      id: "answer-receipt",
+      deviceId: "device-a",
+      threadId: "main",
+      requestId: "question",
+      state: "pending",
+      time: h.now(),
+      skip,
+    };
     h.context.questionReplyReceipts.set(key, record);
     h.context.thread = { id: "main", requests: [request] };
-    h.context.renderApprovals(); h.context.updateComposer();
+    h.context.renderApprovals();
+    h.context.updateComposer();
     const card = h.approvalArea;
     assert.equal(card.querySelector(".async-question-status").textContent, "");
-    assert.match(card.querySelectorAll("button").find(node => /中…$/.test(node.textContent)).textContent,
-      skip ? /^跳过中/ : /^提交中/);
+    assert.match(
+      card.querySelectorAll("button").find(node => /中…$/.test(node.textContent)).textContent,
+      skip ? /^跳过中/ : /^提交中/,
+    );
     await h.advance(300000);
     h.context.renderApprovals();
     assert.equal(card.querySelector(".async-question-status").textContent, "");
@@ -6143,14 +6343,16 @@ test("问答只在结果未知时增加说明，正常等待保留提交按钮�
   }
 });
 
-
 test("审批等待期间保留控件锁，确实未知才增加核对入口，不解除原授权状态", async () => {
-  const h = await delayFeedbackHarness(), key = "approval", card = h.context.element("section");
+  const h = await delayFeedbackHarness();
+  const key = "approval";
+  const card = h.context.element("section");
   card.append(h.context.button("允许一次", "允许一次", () => assert.fail("不能重新提交")));
   const record = { deviceId: "device-a", threadId: "main", state: "pending", time: h.now() };
   h.context.approvalReplies.set(key, record);
   h.context.renderApprovalsFn = () => h.context.updateBlockingApprovalControls(card, key);
-  h.context.renderApprovals(); h.context.updateComposer();
+  h.context.renderApprovals();
+  h.context.updateComposer();
   assert.equal(card.querySelector("button").disabled, true);
   assert.equal(card.querySelector(".remote-approval-reply-status"), null);
   await h.advance(300000);
@@ -6163,12 +6365,16 @@ test("审批等待期间保留控件锁，确实未知才增加核对入口，�
   assert.equal(h.context.approvalReplies.get(key), record);
 });
 
-
 test("目标队列缓存按授权隔离，临时侧边仅留内存，缓存不携带审批和权限", async () => {
   const { context, persisted } = await threadDisplayCacheHarness();
-  context.rememberThreadDisplay({ id: "main", goal: { objective: "目标", status: "paused" },
-    queuedMessages: [{ id: "q", text: "排队" }], requests: [{ id: "approval" }],
-    readOnly: false, status: { type: "active" } });
+  context.rememberThreadDisplay({
+    id: "main",
+    goal: { objective: "目标", status: "paused" },
+    queuedMessages: [{ id: "q", text: "排队" }],
+    requests: [{ id: "approval" }],
+    readOnly: false,
+    status: { type: "active" },
+  });
   const saved = context.currentThreadDisplay();
   assert.equal(saved.requests, undefined);
   assert.equal(saved.readOnly, undefined);
@@ -6180,17 +6386,24 @@ test("目标队列缓存按授权隔离，临时侧边仅留内存，缓存不�
   assert.equal(context.currentThreadDisplay(), null);
 });
 
-
 test("从侧边返回时不等待父会话网络响应，迟到侧边详情不能覆盖父会话缓存", async () => {
-  const h = await sideCreationNavigationHarness(), { context } = h;
-  const reads = [], frames = [];
-  context.thread = { id: "main", title: "M", goal: { objective: "主目标", status: "paused" },
-    queuedMessages: [{ id: "main-q", text: "主会话排队" }] };
+  const h = await sideCreationNavigationHarness();
+  const { context } = h;
+  const reads = [];
+  const frames = [];
+  context.thread = {
+    id: "main",
+    title: "M",
+    goal: { objective: "主目标", status: "paused" },
+    queuedMessages: [{ id: "main-q", text: "主会话排队" }],
+  };
   context.rememberTranscript = () => context.rememberThreadDisplay();
   context.prepareRelatedSessionExit = () => null;
   context.updateComposer = () => frames.push(structuredClone(context.currentThreadDisplay()));
   context.api = (path, payload) => {
-    const pending = deferred(); reads.push({ path, payload, ...pending }); return pending.promise;
+    const pending = deferred();
+    reads.push({ path, payload, ...pending });
+    return pending.promise;
   };
   const view = context.rememberRelatedView("side", "side", "main", "侧边", { ephemeral: true });
   const opening = context.selectThread("side", { relatedView: view });
@@ -6201,27 +6414,44 @@ test("从侧边返回时不等待父会话网络响应，迟到侧边详情不�
   assert.equal(context.thread, null);
   assert.equal(frames.at(-1).goal.objective, "主目标");
   assert.equal(frames.at(-1).queuedMessages[0].text, "主会话排队");
-  assert.deepEqual(reads.map(read => read.payload.threadId), ["side", "main"]);
+  assert.deepEqual(
+    reads.map(read => read.payload.threadId),
+    ["side", "main"],
+  );
   reads[1].resolve({ thread: { id: "main", title: "M", goal: null, queuedMessages: [] } });
   await returning;
-  reads[0].resolve({ thread: { id: "side", title: "迟到侧边", goal: { objective: "不能覆盖", status: "active" },
-    queuedMessages: [{ id: "side-q", text: "不能覆盖" }] } });
+  reads[0].resolve({
+    thread: {
+      id: "side",
+      title: "迟到侧边",
+      goal: { objective: "不能覆盖", status: "active" },
+      queuedMessages: [{ id: "side-q", text: "不能覆盖" }],
+    },
+  });
   await opening;
   assert.equal(context.selectedId, "main");
   assert.equal(context.currentThreadDisplay().goal, null);
   assert.equal(context.currentThreadDisplay().queuedMessages.length, 0);
 });
 
-
 test("没有内存记录时先恢复本地展示缓存，再等待会话网络刷新", async () => {
-  const h = await sideCreationNavigationHarness(), { context } = h;
-  const response = deferred(), frames = [];
-  context.selectedId = "other"; context.thread = { id: "other" };
+  const h = await sideCreationNavigationHarness();
+  const { context } = h;
+  const response = deferred();
+  const frames = [];
+  context.selectedId = "other";
+  context.thread = { id: "other" };
   context.readScope = context.privateInputScope(context.session);
-  context.readCache.get = async (_scope, kind, id) => kind === "thread" && id === "main"
-    ? { id: "main", ephemeral: false, model: "cached-model",
-      goal: { objective: "本地保存的目标", status: "paused" },
-      queuedMessages: [{ id: "disk-q", text: "本地保存的排队消息" }] } : null;
+  context.readCache.get = async (_scope, kind, id) =>
+    kind === "thread" && id === "main"
+      ? {
+          id: "main",
+          ephemeral: false,
+          model: "cached-model",
+          goal: { objective: "本地保存的目标", status: "paused" },
+          queuedMessages: [{ id: "disk-q", text: "本地保存的排队消息" }],
+        }
+      : null;
   context.updateComposer = () => frames.push(structuredClone(context.currentThreadDisplay()));
   context.api = () => response.promise;
   const opening = context.selectThread("main");
@@ -6234,7 +6464,6 @@ test("没有内存记录时先恢复本地展示缓存，再等待会话网络�
   assert.equal(context.currentThreadDisplay().goal, null);
   assert.equal(context.currentThreadDisplay().queuedMessages.length, 0);
 });
-
 
 test("模型目录统一保存 Fast 档位、实例限制和缓存身份，Ultra 遵循实例开关", async () => {
   const writes = [];
@@ -6255,14 +6484,20 @@ test("模型目录统一保存 Fast 档位、实例限制和缓存身份，Ultra
         defaultReasoningEffort: "xhigh",
         ultraReasoningEnabled: false,
         fastModeAvailability: { available: true },
-        fastModelAliases: { "API别名": "gpt-6.1-sol" },
-        data: [{
-          model: "gpt-6.1-sol",
-          requestModel: "gpt-6.1-sol",
-          serviceTiers: [{ id: "priority" }],
-          fastModeSupported: true,
-          supportedReasoningEfforts: [{ reasoningEffort: "xhigh" }, { reasoningEffort: "max" }, { reasoningEffort: "ultra" }],
-        }],
+        fastModelAliases: { API别名: "gpt-6.1-sol" },
+        data: [
+          {
+            model: "gpt-6.1-sol",
+            requestModel: "gpt-6.1-sol",
+            serviceTiers: [{ id: "priority" }],
+            fastModeSupported: true,
+            supportedReasoningEfforts: [
+              { reasoningEffort: "xhigh" },
+              { reasoningEffort: "max" },
+              { reasoningEffort: "ultra" },
+            ],
+          },
+        ],
       };
     },
     extra: {
@@ -6283,16 +6518,19 @@ test("模型目录统一保存 Fast 档位、实例限制和缓存身份，Ultra
   await withHarnessMocks(
     mocks,
     async loader => {
-      const [stateMod, actionsMod, optStateMod, modelsMod] = await Promise.all([
-        loader.importModule("core/state.js"),
-        loader.importModule("core/actions.js"),
-        loader.importModule("features/composer/options-state.js"),
-        loader.importModule("features/composer/models.js"),
+      const [stateMod, actionsMod, optStateMod, modelsMod] = await loadModules(loader, [
+        "coreState",
+        "coreActions",
+        "optionsState",
+        "models",
       ]);
       actionsMod.registerActions({ updateComposer: noop, scheduleMessages: noop });
       stateMod.setSession({ device: { id: "device-a" } });
       const models = await modelsMod.loadModels(true);
-      assert.deepEqual(Array.from(models[0].supportedReasoningEfforts, effort => effort.reasoningEffort), ["xhigh", "max"]);
+      assert.deepEqual(
+        Array.from(models[0].supportedReasoningEfforts, effort => effort.reasoningEffort),
+        ["xhigh", "max"],
+      );
       assert.equal(writes[0][2].version, optStateMod.modelCatalogCacheVersion);
       assert.equal(optStateMod.modelDefaults.reasoningEffort, "xhigh");
       assert.equal(writes[0][2].models[0].serviceTiers[0].id, "priority");
@@ -6300,13 +6538,14 @@ test("模型目录统一保存 Fast 档位、实例限制和缓存身份，Ultra
       assert.equal(writes[0][2].models[0].requestModel, "gpt-6.1-sol");
       assert.equal(writes[0][2].defaults.fastModeAvailability.available, true);
       assert.equal(writes[0][2].defaults.fastModelAliases["API别名"], "gpt-6.1-sol");
-      assert.equal(writes[0][2].defaults.fastModeOwner,
-        JSON.stringify(["device-a", "codex:local", stateMod.getNativeConnectionVersion()]));
+      assert.equal(
+        writes[0][2].defaults.fastModeOwner,
+        JSON.stringify(["device-a", "codex:local", stateMod.getNativeConnectionVersion()]),
+      );
     },
-    { globals: { document: doc, window: { addEventListener: noop, removeEventListener: noop } } }
+    { globals: { document: doc, window: { addEventListener: noop, removeEventListener: noop } } },
   );
 });
-
 
 test("模型目录恢复保留 Fast 元数据，缺失 Fast 或 Ultra 过滤的旧目录重新读取", async () => {
   const currentModelCatalogCacheVersion = await readCurrentModelCatalogCacheVersion();
@@ -6318,15 +6557,17 @@ test("模型目录恢复保留 Fast 元数据，缺失 Fast 或 Ultra 过滤的�
       defaults: {
         fastModeAvailability: { available: true },
         fastModeOwner: owner,
-        fastModelAliases: { "API别名": "gpt-6.1-sol" },
+        fastModelAliases: { API别名: "gpt-6.1-sol" },
       },
-      models: [{
-        model: "gpt-6.1-sol",
-        requestModel: "gpt-6.1-sol",
-        serviceTiers: [{ id: "priority" }],
-        fastModeSupported: true,
-        supportedReasoningEfforts: [{ reasoningEffort: "xhigh" }],
-      }],
+      models: [
+        {
+          model: "gpt-6.1-sol",
+          requestModel: "gpt-6.1-sol",
+          serviceTiers: [{ id: "priority" }],
+          fastModeSupported: true,
+          supportedReasoningEfforts: [{ reasoningEffort: "xhigh" }],
+        },
+      ],
     };
     const paneReg = createPaneRegistryStub({ selectedId: null, creating: false, thread: null });
     const locationMock = new URL("https://remote.test/");
@@ -6334,10 +6575,7 @@ test("模型目录恢复保留 Fast 元数据，缺失 Fast 或 Ultra 过滤的�
       paneRegMock: paneReg.mock,
       extra: {
         "core/stores.js": {
-          readCache: {
-            activate: asyncNoop,
-            get: async (_scope, kind) => (kind === "models" ? modelCatalog : null),
-          },
+          readCache: { activate: asyncNoop, get: async (_scope, kind) => (kind === "models" ? modelCatalog : null) },
           recoveryStore: { observe: async () => null },
           transcriptCache: { get: () => null, put: noop, remove: noop },
         },
@@ -6346,26 +6584,18 @@ test("模型目录恢复保留 Fast 元数据，缺失 Fast 或 Ultra 过滤的�
           modelContext: () => ({ backend: "codex", instanceId: "codex:local", projectId: "" }),
           modelContextKey: () => "codex:local",
         },
-        "features/composer/skill-catalog.js": {
-          catalogUsable: () => true,
-        },
-        "features/session/capabilities.js": {
-          privateInputScope: () => "device-a",
-          threadEphemeralState: () => false,
-        },
-        "features/session/instances.js": {
-          activeInstanceId: () => "codex:local",
-          sessionInstanceEnabled: () => true,
-        },
+        "features/composer/skill-catalog.js": { catalogUsable: () => true },
+        "features/session/capabilities.js": { privateInputScope: () => "device-a", threadEphemeralState: () => false },
+        "features/session/instances.js": { activeInstanceId: () => "codex:local", sessionInstanceEnabled: () => true },
       },
     });
     await withHarnessMocks(
       mocks,
       async loader => {
-        const [stateMod, optStateMod, displayMod] = await Promise.all([
-          loader.importModule("core/state.js"),
-          loader.importModule("features/composer/options-state.js"),
-          loader.importModule("features/session/thread-display.js"),
+        const [stateMod, optStateMod, displayMod] = await loadModules(loader, [
+          "coreState",
+          "optionsState",
+          "threadDisplay",
         ]);
         const sess = { device: { id: "device-a" } };
         stateMod.setSession(sess);
@@ -6379,14 +6609,20 @@ test("模型目录恢复保留 Fast 元数据，缺失 Fast 或 Ultra 过滤的�
           assert.equal(optStateMod.models[0].requestModel, "gpt-6.1-sol");
         }
       },
-      { globals: { location: locationMock, window: { location: locationMock, addEventListener: noop, removeEventListener: noop } } }
+      {
+        globals: {
+          location: locationMock,
+          window: { location: locationMock, addEventListener: noop, removeEventListener: noop },
+        },
+      },
     );
   }
 });
 
-
 test("Fast 环境暂不可读时复用目录重试，不清空模型；普通目录失败保留最后已确认能力", async () => {
-  const calls = [], delays = [], state = { now: 1000, available: null, fail: false };
+  const calls = [];
+  const delays = [];
+  const state = { now: 1000, available: null, fail: false };
   const doc = {
     hidden: false,
     querySelector: () => null,
@@ -6423,22 +6659,18 @@ test("Fast 环境暂不可读时复用目录重试，不清空模型；普通目
       },
       "features/session/capabilities.js": { privateInputScope: () => "device-a" },
       "features/session/instances.js": { activeInstanceId: () => "codex:local", sessionInstanceEnabled: () => true },
-      "features/session/thread-cache.js": {
-        cacheDisplayData: noop,
-        optionalCachedRead: v => v,
-        readScope: "device-a",
-      },
+      "features/session/thread-cache.js": { cacheDisplayData: noop, optionalCachedRead: v => v, readScope: "device-a" },
     },
   });
   await withHarnessMocks(
     mocks,
     async loader => {
-      const [stateMod, actionsMod, optStateMod, skillCatalogMod, modelsMod] = await Promise.all([
-        loader.importModule("core/state.js"),
-        loader.importModule("core/actions.js"),
-        loader.importModule("features/composer/options-state.js"),
-        loader.importModule("features/composer/skill-catalog.js"),
-        loader.importModule("features/composer/models.js"),
+      const [stateMod, actionsMod, optStateMod, skillCatalogMod, modelsMod] = await loadModules(loader, [
+        "coreState",
+        "coreActions",
+        "optionsState",
+        "skillCatalog",
+        "models",
       ]);
       actionsMod.registerActions({ updateComposer: noop, scheduleMessages: noop });
       stateMod.setSession({ device: { id: "device-a" }, runtime: { revision: 1 } });
@@ -6464,17 +6696,23 @@ test("Fast 环境暂不可读时复用目录重试，不清空模型；普通目
     },
     {
       globals: {
-        Date: class extends Date { static now() { return state.now; } },
+        Date: class extends Date {
+          static now() {
+            return state.now;
+          }
+        },
         document: doc,
         navigator: { onLine: true },
         window: { addEventListener: noop, removeEventListener: noop },
-        setTimeout: (_cb, delay) => { delays.push(delay); return 1; },
+        setTimeout: (_cb, delay) => {
+          delays.push(delay);
+          return 1;
+        },
         clearTimeout: noop,
       },
-    }
+    },
   );
 });
-
 
 test("首次连接及恢复新建页时，慢侧栏不能阻塞标题、项目区、输入和已有草稿", async () => {
   {
@@ -6498,7 +6736,6 @@ test("首次连接及恢复新建页时，慢侧栏不能阻塞标题、项目�
   }
 });
 
-
 test("初始只读设备及明确禁止自动新建时保留欢迎页约束", async () => {
   for (const options of [{ readOnly: true }, { suppress: true }]) {
     const h = await initialPageHarness(options);
@@ -6512,7 +6749,6 @@ test("初始只读设备及明确禁止自动新建时保留欢迎页约束", as
     assert.equal(h.writes.length, 0);
   }
 });
-
 
 test("服务连接变化后，旧模型读取晚到不能覆盖新目录", async () => {
   const reads = [];
@@ -6545,11 +6781,11 @@ test("服务连接变化后，旧模型读取晚到不能覆盖新目录", async
   await withHarnessMocks(
     mocks,
     async loader => {
-      const [stateMod, actionsMod, optStateMod, modelsMod] = await Promise.all([
-        loader.importModule("core/state.js"),
-        loader.importModule("core/actions.js"),
-        loader.importModule("features/composer/options-state.js"),
-        loader.importModule("features/composer/models.js"),
+      const [stateMod, actionsMod, optStateMod, modelsMod] = await loadModules(loader, [
+        "coreState",
+        "coreActions",
+        "optionsState",
+        "models",
       ]);
       actionsMod.registerActions({ updateComposer: noop, scheduleMessages: noop });
       stateMod.setSession({ device: { id: "model-device" } });
@@ -6568,10 +6804,9 @@ test("服务连接变化后，旧模型读取晚到不能覆盖新目录", async
       assert.equal(optStateMod.modelDefaults.model, "service-model");
       assert.equal(reads[1].payload.forceReload, true);
     },
-    { globals: { document: doc, window: { addEventListener: noop, removeEventListener: noop } } }
+    { globals: { document: doc, window: { addEventListener: noop, removeEventListener: noop } } },
   );
 });
-
 
 test("Claude 会话图标使用品牌色，间距仅由列表 gap 提供", () => {
   const sheet = loadHarnessCss();
@@ -6583,13 +6818,8 @@ test("Claude 会话图标使用品牌色，间距仅由列表 gap 提供", () =>
   );
 });
 
-
 test("Claude 类型跟随已有会话身份，能力与 Codex 分开且新建共用单一草稿", async () => {
-  const mainState = {
-    selectedId: null,
-    creating: true,
-    thread: null,
-  };
+  const mainState = { selectedId: null, creating: true, thread: null };
   const paneReg = createPaneRegistryStub(mainState);
   const mocks = createCommonBaseMocks({
     paneRegMock: paneReg.mock,
@@ -6603,10 +6833,7 @@ test("Claude 类型跟随已有会话身份，能力与 Codex 分开且新建共
         sameSkills: () => true,
         serializeComposerPromptParts: () => ({ prompt: "", skills: [], fileMentions: [], inlineQuotesWithRanges: [] }),
       },
-      "features/session/instances.js": {
-        activeInstanceId: () => "claude:local",
-        sessionInstanceEnabled: () => true,
-      },
+      "features/session/instances.js": { activeInstanceId: () => "claude:local", sessionInstanceEnabled: () => true },
       "features/session/thread-cache.js": {
         currentThreadDisplay: () => mainState.thread,
         readScope: "scope",
@@ -6619,17 +6846,14 @@ test("Claude 类型跟随已有会话身份，能力与 Codex 分开且新建共
   await withHarnessMocks(
     mocks,
     async loader => {
-      const [stateMod, creationMod, capMod, catalogMod, draftsMod] = await Promise.all([
-        loader.importModule("core/state.js"),
-        loader.importModule("features/composer/creation-state.js"),
-        loader.importModule("features/session/capabilities.js"),
-        loader.importModule("features/composer/model-catalog.js"),
-        loader.importModule("features/composer/drafts.js"),
+      const [stateMod, creationMod, capMod, catalogMod, draftsMod] = await loadModules(loader, [
+        "coreState",
+        "creationState",
+        "capabilities",
+        "modelCatalog",
+        "drafts",
       ]);
-      stateMod.setSession({
-        capabilities: { claudeSessions: true, goalComposer: true },
-        claudeAllowApprovals: true,
-      });
+      stateMod.setSession({ capabilities: { claudeSessions: true, goalComposer: true }, claudeAllowApprovals: true });
       creationMod.assignCreationBackend("claude");
       creationMod.setCreationProject("shared-project");
       assert.equal(capMod.activeBackend(), "claude");
@@ -6648,9 +6872,14 @@ test("Claude 类型跟随已有会话身份，能力与 Codex 分开且新建共
     },
     {
       globals: {
-        document: { querySelector: () => null, querySelectorAll: () => [], addEventListener: noop, removeEventListener: noop },
+        document: {
+          querySelector: () => null,
+          querySelectorAll: () => [],
+          addEventListener: noop,
+          removeEventListener: noop,
+        },
         window: { addEventListener: noop, removeEventListener: noop },
       },
-    }
+    },
   );
 });
